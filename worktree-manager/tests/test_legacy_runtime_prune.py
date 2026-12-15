@@ -1295,10 +1295,15 @@ def test_posix_relative_and_path_launched_python_consumers_protected(
     home = tmp_path / "home"
     venv = home / ".agent-index" / ".venv.legacy-100"
     (venv / "bin").mkdir(parents=True)
-    (venv / "bin" / "python").write_text("", encoding="utf-8")
+    venv_py = venv / "bin" / "python"
+    venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
     sys_bin = tmp_path / "sysbin"
     sys_bin.mkdir(parents=True)
-    (sys_bin / "python").write_text("", encoding="utf-8")
+    sys_py = sys_bin / "python"
+    sys_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    if sys.platform != "win32":
+        venv_py.chmod(0o755)
+        sys_py.chmod(0o755)
 
     def make_state(
         procs: list[footprint_migration_processes.ProcessInfo],
@@ -1795,3 +1800,74 @@ def test_engine_slot_defers_when_running_version_marker_appears_before_lock(
         and entry["reason"] == "state-changed-before-lock"
         for entry in summary.skipped
     )
+
+
+def test_unattributed_module_python_and_oversized_text_launcher_fail_closed(
+    tmp_path: Path,
+) -> None:
+    from worktree_manager import legacy_runtime_prune_refs
+
+    proc_info = footprint_migration_processes.ProcessInfo
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    old = now - 3600.0
+    app_root = home / ".agent-worktrees"
+    (app_root / "versions" / "1.0.0").mkdir(parents=True)
+    (app_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    snap = app_root / "snapshots" / "0.1.0"
+    snap.mkdir(parents=True)
+    (snap / "worker.py").write_text("# worker\n", encoding="utf-8")
+    _backdate(snap, old)
+
+    # 1. Live /usr/bin/python3 -m worker without CWD/env evidence (e.g. macOS ps) fails closed.
+    summary_mod = prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=lambda: [
+            proc_info(701, 1, "/usr/bin/python3", "/usr/bin/python3 -m worker", 0, ("/usr/bin/python3", "-m", "worker"))
+        ],
+        process_alive=lambda pid: pid == 701,
+    )
+    assert snap.exists()
+    assert any(
+        entry["path"] == str(snap) and entry["reason"] == "active-process-consumer"
+        for entry in summary_mod.skipped
+    )
+
+    # 2. Large compiled binary (>256 KiB ELF/PE) in ~/.local/bin does NOT block pruning,
+    #    whereas an oversized text script (>256 KiB) DOES fail closed and protect the snapshot.
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    big_binary = local_bin / "external-cli"
+    big_binary.write_bytes(b"\x7fELF" + b"\x00" * (legacy_runtime_prune_refs._MAX_LAUNCHER_BYTES + 64))
+    big_script = local_bin / "huge-wrapper.sh"
+    big_script.write_text(
+        "#!/bin/sh\n" + ("#" * (legacy_runtime_prune_refs._MAX_LAUNCHER_BYTES + 64)),
+        encoding="utf-8",
+    )
+
+    summary_big_script = prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=lambda: [],
+    )
+    assert snap.exists()
+    assert any(
+        entry["path"] == str(snap) and entry["reason"] == "referenced-by-launcher"
+        for entry in summary_big_script.skipped
+    )
+
+    # Remove only the oversized text script; the large ELF binary alone must NOT block pruning.
+    big_script.unlink()
+    prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=lambda: [],
+    )
+    assert not snap.exists()

@@ -303,8 +303,8 @@ def _text_matches_target(
     )
 
 
-def _relative_script_args(proc: ProcessInfo) -> tuple[str, ...]:
-    """Return a relative Python script path argument from ``proc``, if one is executed."""
+def _python_invocation_needs_cwd(proc: ProcessInfo) -> tuple[tuple[str, ...], bool]:
+    """Return ``(relative_script_args, is_module_or_inline)`` for a Python process."""
     if proc.argv:
         args = proc.argv[1:]
     elif proc.cmdline:
@@ -314,14 +314,14 @@ def _relative_script_args(proc: ProcessInfo) -> tuple[str, ...]:
             parts = proc.cmdline.split()
         args = tuple(parts[1:])
     else:
-        return ()
+        return (), False
     skip_next = False
     for token in args:
         if skip_next:
             skip_next = False
             continue
         if token in ("-c", "-m", "-"):
-            return ()
+            return (), True
         if token in ("-W", "-X", "--check-hash-based-pycs"):
             skip_next = True
             continue
@@ -332,9 +332,25 @@ def _relative_script_args(proc: ProcessInfo) -> tuple[str, ...]:
             or token.startswith("\\")
             or (len(token) >= 2 and token[1] == ":")
         ):
-            return ()
-        return (token,)
-    return ()
+            return (), False
+        return (token,), False
+    return (), False
+
+
+def _is_native_binary_header(path: Path) -> bool:
+    """Return True iff ``path`` starts with an ELF, Mach-O, or PE executable header."""
+    with open(path, "rb") as handle:
+        magic = handle.read(4)
+    if magic.startswith(b"MZ") or magic == b"\x7fELF":
+        return True
+    return magic in (
+        b"\xfe\xed\xfa\xce",
+        b"\xce\xfa\xed\xfe",
+        b"\xfe\xed\xfa\xcf",
+        b"\xcf\xfa\xed\xfe",
+        b"\xca\xfe\xba\xbe",
+        b"\xbe\xba\xfe\xca",
+    )
 
 
 def _resolve_posix_path_lookup(
@@ -482,7 +498,8 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
                     if _link_target_references_path(resolved_path, target, ()):
                         return True
         if is_python_proc:
-            for rel_script in _relative_script_args(proc):
+            rel_scripts, is_module_or_inline = _python_invocation_needs_cwd(proc)
+            for rel_script in rel_scripts:
                 if cwd is not None:
                     resolved_script = os.path.normpath(os.path.join(cwd, rel_script))
                     candidates.append(resolved_script)
@@ -492,6 +509,8 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
                             return True
                 elif is_posix_proc:
                     script_unattributed = True
+            if is_module_or_inline and is_posix_proc and (cwd is None or env_vars is None):
+                script_unattributed = True
         if not candidates:
             # Unreadable process attribution: harmless only if the PID already exited.
             if proc.pid in (0, 4) and sys.platform == "win32":
@@ -638,7 +657,12 @@ def _path_referenced_by_launchers(
                 try:
                     info = path.lstat()
                     if info.st_size > _MAX_LAUNCHER_BYTES:
-                        continue
+                        # Skip large compiled binaries (e.g. uv/gh/rg in ~/.local/bin),
+                        # but fail closed on oversized text scripts/wrappers that cannot
+                        # be fully inspected.
+                        if not folded.endswith(_LAUNCHER_SUFFIXES) and _is_native_binary_header(path):
+                            continue
+                        return True
                     text = path.read_text(encoding="utf-8", errors="ignore").casefold()
                 except OSError:
                     return True
