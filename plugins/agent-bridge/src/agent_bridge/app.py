@@ -763,10 +763,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     db.reap_stale_live_sessions, now=time.time()
                 )
                 if n:
-                    log.info(
-                        "Live-session reaper demoted %d lapsed registration(s) "
-                        "(expired/wedged)", n
-                    )
+                    log.info("Live-session reaper demoted %d lapsed registration(s)", n)
+                from .live_memory_bounds import prune_orphaned_live_state
+                await prune_orphaned_live_state(db, app.state)
             except Exception:
                 log.warning("Live-session lease reap failed", exc_info=True)
 
