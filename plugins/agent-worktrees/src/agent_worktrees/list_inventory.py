@@ -11,6 +11,8 @@ from . import output, reciprocal_presentation, repos, tracking
 
 AGENT_BOUND_STATES = frozenset({"bound-here", "handed-off"})
 _WORKTREE_CAPABLE_CLASSES = frozenset({"worktree", "knowledge"})
+_SORT_CHOICES = frozenset({"oldest", "newest"})
+_INVENTORY_SELECTION_KEYS = frozenset({"agent_bound", "headless", "not_active", "not_final", "sort"})
 
 
 def has_inventory_transforms(args: argparse.Namespace) -> bool:
@@ -21,6 +23,55 @@ def has_inventory_transforms(args: argparse.Namespace) -> bool:
         or getattr(args, "not_final", False)
         or getattr(args, "sort", None) is not None
     )
+
+
+def describe_inventory_selection(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Return an explicit client-side inventory selection descriptor when active, else ``None``."""
+    if not has_inventory_transforms(args):
+        return None
+    return {
+        "agent_bound": bool(getattr(args, "agent_bound", False)),
+        "headless": bool(getattr(args, "headless", False)),
+        "not_active": bool(getattr(args, "not_active", False)),
+        "not_final": bool(getattr(args, "not_final", False)),
+        "sort": getattr(args, "sort", None),
+    }
+
+
+def validate_inventory_selection(value: object) -> dict[str, Any]:
+    """Validate a client-side ``inventory_selection`` descriptor."""
+    if not isinstance(value, dict) or set(value) != _INVENTORY_SELECTION_KEYS:
+        raise ValueError("invalid inventory_selection descriptor")
+    for key in ("agent_bound", "headless", "not_active", "not_final"):
+        if type(value[key]) is not bool:
+            raise ValueError(f"invalid inventory_selection.{key}")
+    if value["agent_bound"] and value["headless"]:
+        raise ValueError("inventory_selection cannot enable both agent_bound and headless")
+    sort_val = value["sort"]
+    if sort_val is not None and (not isinstance(sort_val, str) or sort_val not in _SORT_CHOICES):
+        raise ValueError("invalid inventory_selection.sort")
+    return value
+
+
+def inventory_selection_filters_rows(selection: dict[str, Any]) -> bool:
+    return bool(
+        selection.get("agent_bound")
+        or selection.get("headless")
+        or selection.get("not_active")
+        or selection.get("not_final")
+    )
+
+
+def row_matches_inventory_selection(row: dict[str, Any], selection: dict[str, Any]) -> bool:
+    if selection.get("agent_bound") and row.get("agent_bound") is not True:
+        return False
+    if selection.get("headless") and row.get("agent_bound") is not False:
+        return False
+    if selection.get("not_active") and _is_active_row(row):
+        return False
+    if selection.get("not_final") and _is_final_row(row):
+        return False
+    return True
 
 
 def validate_inventory_args(args: argparse.Namespace) -> str | None:

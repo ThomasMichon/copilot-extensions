@@ -344,6 +344,7 @@ def test_emit_current_json_and_stream_rows_round_trip_through_validate_result(
     capfd: pytest.CaptureFixture[str],
 ) -> None:
     from agent_worktrees import list_cache, worktrees_client, worktrees_projection, worktrees_runtime
+    from agent_worktrees.worktrees_projection_index import ProjectionUnavailable
 
     platform = cfg.detect_platform()
     raw_rows = [
@@ -426,4 +427,55 @@ def test_emit_current_json_and_stream_rows_round_trip_through_validate_result(
         ("wt-bound", True, "sid-bound-1"),
         ("wt-headless", False, None),
     ]
+
+    # 3. Filtered full-roster list --current --all --include-other-platforms --agent-bound --json
+    filtered_json_args = _parse_list(
+        "--current", "--all", "--include-other-platforms", "--agent-bound", "--json",
+    )
+    assert worktrees_client.emit_current(filtered_json_args) == 0
+    emitted_filtered = json.loads(capfd.readouterr().out)
+    assert emitted_filtered["projection"]["roster_count"] == 2
+    assert emitted_filtered["projection"]["selected_count"] == 1
+    assert emitted_filtered["inventory_selection"] == {
+        "agent_bound": True,
+        "headless": False,
+        "not_active": False,
+        "not_final": False,
+        "sort": None,
+    }
+    # Resident-style unfiltered request rejects unexpected inventory_selection.
+    with pytest.raises(ProjectionUnavailable, match="inventory_selection"):
+        worktrees_client.validate_result(emitted_filtered, captured_requests[-1])
+    validated_filtered = worktrees_client.validate_result(
+        emitted_filtered,
+        captured_requests[-1],
+        inventory_selection=emitted_filtered["inventory_selection"],
+    )
+    assert [r["id"] for r in validated_filtered["worktrees"]] == ["wt-bound"]
+
+    # 4. Filtered full-roster one-shot --stream round-trip
+    filtered_stream_args = _parse_list(
+        "--current", "--all", "--include-other-platforms", "--agent-bound", "--stream",
+    )
+    assert worktrees_client.emit_current(filtered_stream_args) == 0
+    filtered_frames = [
+        json.loads(line) for line in capfd.readouterr().out.splitlines() if line.strip()
+    ]
+    f_begin = filtered_frames[0]
+    f_rows = [frame["wt"] for frame in filtered_frames if frame.get("type") == "worktree"]
+    f_done = filtered_frames[-1]
+    assert f_begin["inventory_selection"] == emitted_filtered["inventory_selection"]
+    reconstructed_filtered = {
+        "ok": True,
+        "contract_version": f_begin["contract_version"],
+        "projection": f_done["projection"],
+        "inventory_selection": f_begin["inventory_selection"],
+        "worktrees": f_rows,
+    }
+    validated_f_stream = worktrees_client.validate_result(
+        reconstructed_filtered,
+        captured_requests[-1],
+        inventory_selection=f_begin["inventory_selection"],
+    )
+    assert [r["id"] for r in validated_f_stream["worktrees"]] == ["wt-bound"]
 
