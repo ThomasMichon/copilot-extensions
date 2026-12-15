@@ -29,6 +29,7 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
+from typing import Any
 
 from . import reclaim, sessions
 
@@ -170,7 +171,7 @@ def remux_bare_copilot(
     worktree_path: str | None = None,
     force_sudo: bool | None = None,
     verify_timeout: float = 6.0,
-) -> dict:
+) -> dict[str, Any]:
     """Reparent the bare Copilot bound to a worktree/session into its mux pane.
 
     Resolves the exact **bare** (``homing == "bare"``) Copilot bound to the
@@ -188,7 +189,7 @@ def remux_bare_copilot(
     ``ok`` is ``False`` with a human ``reason`` on any guard failure (wrong
     platform, reptyr missing, no bare target, mux/reptyr error). Never raises.
     """
-    def _fail(reason: str, **extra) -> dict:
+    def _fail(reason: str, **extra: Any) -> dict[str, Any]:
         return {"ok": False, "reason": reason, "worktree_id": worktree_id,
                 "session_id": session_id, "pid": None, "session": None,
                 "pane": None, "used_sudo": False, "verified": False, **extra}

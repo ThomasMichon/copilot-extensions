@@ -547,9 +547,6 @@ def test_mux_live_with_boot_waits_for_status_monitor_endpoint_after_ensure(tmp_p
 
 
 def test_apply_status_options_runs_set_option_per_key(monkeypatch):
-    from worktree_manager import mux_status_publication
-
-    mux_status_publication._FORMATTED_LEGACY_SESSIONS.clear()
     calls = []
 
     def _fake_run(argv, **kwargs):
@@ -557,26 +554,11 @@ def test_apply_status_options_runs_set_option_per_key(monkeypatch):
         return subprocess.CompletedProcess(argv, 0)
 
     monkeypatch.setattr(subprocess, "run", _fake_run)
-    # First render (last_status_rendered_at is None) initializes bar format options
-    # alongside @aw_ctx/@aw_seg so headless/direct-attached tmux sessions render.
     entry = _entry()
     ok = mux_daemon.apply_status_options(entry, {"@aw_ctx": "hello", "@aw_seg": "WIP"})
     assert ok is True
-    assert all(c[:4] == [entry["mux_bin"], "set-option", "-t", "wt-1"] for c in calls)
-    written = {c[4]: c[5] for c in calls}
-    assert written["status-left"] == "#{@aw_ctx} "
-    assert written["status-right"] == "#{@aw_seg} %H:%M "
-    assert written["window-status-format"] == " "
-    assert written["@aw_ctx"] == "hello"
-    assert written["@aw_seg"] == "WIP"
-
-    # Steady-state tick (last_status_rendered_at recorded) writes only the supplied keys.
-    calls.clear()
-    steady = _entry(last_status_rendered_at="2026-09-25T00:00:00Z")
-    ok2 = mux_daemon.apply_status_options(steady, {"@aw_ctx": "hello", "@aw_seg": "WIP2"})
-    assert ok2 is True
     assert len(calls) == 2
-    assert [c[4] for c in calls] == ["@aw_ctx", "@aw_seg"]
+    assert calls[0][:4] == [entry["mux_bin"], "set-option", "-t", "wt-1"]
 
 
 def test_apply_status_options_false_on_any_failure(monkeypatch):

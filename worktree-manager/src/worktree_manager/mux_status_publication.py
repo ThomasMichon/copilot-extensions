@@ -50,7 +50,10 @@ def apply_status_options(
     incarnation = str(entry.get("session_incarnation") or "")
     format_key = (session, incarnation)
     with _FORMATTED_LEGACY_LOCK:
-        force_formats = "@aw_ctx" in values and format_key not in _FORMATTED_LEGACY_SESSIONS
+        force_formats = (
+            ("@aw_ctx" in values or "@aw_seg" in values)
+            and format_key not in _FORMATTED_LEGACY_SESSIONS
+        )
     rendered_values = mux_discovery.initial_status_values(
         entry, values, force_formats=force_formats,
     )

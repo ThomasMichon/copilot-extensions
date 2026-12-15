@@ -1,14 +1,26 @@
-"""Tests for session-scoped tmux/psmux options applied on programmatic new-session."""
+"""Strictly-typed tests for session-scoped tmux/psmux options on programmatic new-session."""
 
 from __future__ import annotations
 
 import subprocess
-import types
 from pathlib import Path
+from typing import Any
 
 import pytest
+from agent_remote_driver import mux_creation
 
-from agent_worktrees import mux_session_options, pane_lifecycle, remux, sessions
+from agent_worktrees import (
+    activity,
+    config,
+    manager_launch_cli,
+    mux_session_options,
+    pane_lifecycle,
+    reclaim,
+    remux,
+    sessions,
+    status_monitor_discovery,
+    status_monitor_runtime,
+)
 
 
 def _ok(stdout: str = "") -> subprocess.CompletedProcess[str]:
@@ -27,7 +39,7 @@ def test_apply_tmux_session_options_batches_session_scoped_options(
         calls.append((argv, kwargs))
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(mux_session_options.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
     assert mux_session_options.apply_mux_session_options("wt-demo-1234", mux="tmux") is True
     assert len(calls) == 2
@@ -67,7 +79,7 @@ def test_apply_tmux_tolerates_older_tmux_without_remain_on_exit_failed(
         count[0] += 1
         return subprocess.CompletedProcess(argv, 0 if count[0] == 1 else 1, stdout="", stderr="")
 
-    monkeypatch.setattr(mux_session_options.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     assert mux_session_options.apply_mux_session_options("wt-old-tmux", mux="tmux") is True
     assert count[0] == 2
 
@@ -80,19 +92,25 @@ def test_apply_tmux_returns_false_on_subprocess_error_without_raising(
     def boom(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         raise OSError("tmux missing")
 
-    monkeypatch.setattr(mux_session_options.subprocess, "run", boom)
+    monkeypatch.setattr(subprocess, "run", boom)
     assert mux_session_options.apply_mux_session_options("wt-missing", mux="tmux") is False
 
 
-def test_apply_psmux_session_options_and_passthrough_fragment(
+def test_apply_psmux_resolves_fragment_from_manager_launcher_dir_with_distinct_roots(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    fragment = bin_dir / "psmux-passthrough.conf"
-    fragment.write_text("set -g prefix C-b\n", encoding="utf-8")
-    monkeypatch.setattr(mux_session_options.cfg, "install_dir", lambda: tmp_path)
-    monkeypatch.setattr(sessions, "_mux_bin", lambda mux=None: "psmux.exe")
+    worktrees_root = tmp_path / "agent-worktrees"
+    (worktrees_root / "bin").mkdir(parents=True)
+    manager_bin = tmp_path / "worktree-manager" / "bin"
+    manager_bin.mkdir(parents=True)
+    manager_fragment = manager_bin / "psmux-passthrough.conf"
+    manager_fragment.write_text("set -g prefix C-b\n", encoding="utf-8")
+
+    monkeypatch.setattr(config, "install_dir", lambda: worktrees_root)
+    monkeypatch.setattr(
+        manager_launch_cli, "_usable_worktree_manager_launcher_dir", lambda: manager_bin,
+    )
+    monkeypatch.setattr(sessions, "_mux_bin", lambda mux=None: mux or "psmux.exe")
 
     calls: list[list[str]] = []
 
@@ -100,9 +118,9 @@ def test_apply_psmux_session_options_and_passthrough_fragment(
         calls.append(argv)
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
-    monkeypatch.setattr(mux_session_options.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
 
-    assert mux_session_options.apply_mux_session_options("wt-win-1234", mux="psmux") is True
+    assert mux_session_options.apply_mux_session_options("wt-win-1234", mux="psmux.exe") is True
     set_opts = {argv[4]: argv[5] for argv in calls if argv[1] == "set-option"}
     assert set_opts["status-left"] == "#{@aw_ctx} "
     assert set_opts["status-right"] == "#{@aw_seg} %H:%M "
@@ -110,20 +128,85 @@ def test_apply_psmux_session_options_and_passthrough_fragment(
     assert set_opts["mouse"] == "on"
     assert set_opts["scroll-enter-copy-mode"] == "off"
     assert set_opts["pwsh-mouse-selection"] == "off"
-    assert ["psmux.exe", "source-file", "-t", "wt-win-1234", str(fragment)] in calls
+    assert ["psmux.exe", "source-file", "-t", "wt-win-1234", str(manager_fragment)] in calls
 
 
-def test_mux_new_session_applies_session_options(monkeypatch: pytest.MonkeyPatch) -> None:
-    applied: list[tuple[str, str | None]] = []
+def test_apply_psmux_falls_back_to_legacy_worktrees_bin_when_manager_dir_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    worktrees_root = tmp_path / "agent-worktrees"
+    legacy_bin = worktrees_root / "bin"
+    legacy_bin.mkdir(parents=True)
+    legacy_fragment = legacy_bin / "psmux-passthrough.conf"
+    legacy_fragment.write_text("set -g prefix C-b\n", encoding="utf-8")
+
+    monkeypatch.setattr(config, "install_dir", lambda: worktrees_root)
     monkeypatch.setattr(
-        mux_session_options,
-        "apply_mux_session_options",
-        lambda sess, *, mux=None, timeout=5.0: applied.append((sess, mux)) or True,
+        manager_launch_cli, "_usable_worktree_manager_launcher_dir", lambda: None,
     )
-    monkeypatch.setattr(subprocess, "run", lambda *a, **k: _ok("%2\n"))
+    monkeypatch.setattr(sessions, "_mux_bin", lambda mux=None: mux or "psmux.exe")
+
+    calls: list[list[str]] = []
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    assert mux_session_options.apply_mux_session_options("wt-win-legacy", mux="psmux.exe") is True
+    assert ["psmux.exe", "source-file", "-t", "wt-win-legacy", str(legacy_fragment)] in calls
+
+
+def test_mux_new_session_applies_session_options_on_posix_and_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicitly report session absence to has-session so POSIX run_or_join creates."""
+    applied: list[tuple[str, str | None]] = []
+
+    def record_apply(sess: str, *, mux: str | None = None, timeout: float = 5.0) -> bool:
+        applied.append((sess, mux))
+        return True
+
+    def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        if len(argv) > 1 and argv[1] == "has-session":
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="can't find session: wt-id")
+        return subprocess.CompletedProcess(argv, 0, stdout="%2\n", stderr="")
+
+    monkeypatch.setattr(mux_session_options, "apply_mux_session_options", record_apply)
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(activity, "log_event", lambda *_a, **_k: None)
+
     out = sessions.mux_new_session("id", "/w", ["copilot"], None, mux="tmux")
     assert out["ok"] is True
+    assert out["created"] is True
     assert applied == [("wt-id", "tmux")]
+
+
+def test_mux_new_session_passes_side_by_side_selected_psmux_executable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When run_or_join replaces argv[0] with a side-by-side psmux path, setup reuses it."""
+    selected_exe = r"C:\Apps\side-by-side\psmux.exe"
+    applied: list[tuple[str, str | None]] = []
+
+    def record_apply(sess: str, *, mux: str | None = None, timeout: float = 5.0) -> bool:
+        applied.append((sess, mux))
+        return True
+
+    def fake_run_or_join(
+        argv: list[str], *, binary: str, session: str, prepare: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        argv[:] = [selected_exe, "new-session", "-d", "-s", session]
+        return subprocess.CompletedProcess(argv, 0, stdout="%1\n", stderr="")
+
+    monkeypatch.setattr(mux_session_options, "apply_mux_session_options", record_apply)
+    monkeypatch.setattr(mux_creation, "run_or_join", fake_run_or_join)
+    monkeypatch.setattr(activity, "log_event", lambda *_a, **_k: None)
+
+    out = sessions.mux_new_session("win-id", r"C:\w", ["copilot"], None, mux="psmux")
+    assert out["ok"] is True
+    assert applied == [("wt-win-id", selected_exe)]
 
 
 def test_pane_create_applies_session_options_only_for_new_session(
@@ -131,75 +214,96 @@ def test_pane_create_applies_session_options_only_for_new_session(
 ) -> None:
     receipt = tmp_path / "receipt"
     applied: list[tuple[str, str | None]] = []
-    monkeypatch.setattr(
-        mux_session_options,
-        "apply_mux_session_options",
-        lambda sess, *, mux=None, timeout=5.0: applied.append((sess, mux)) or True,
-    )
-    monkeypatch.setattr(sessions, "_initial_prompt_receipt_path", lambda token: receipt)
-    monkeypatch.setattr(sessions, "_mux_bin", lambda mux=None: "tmux")
-    monkeypatch.setattr(sessions, "_mux_pane_alive", lambda *a, **k: True)
-    monkeypatch.setattr(sessions, "mux_focus_pane", lambda *a, **k: True)
-    monkeypatch.setattr(pane_lifecycle.activity, "log_event", lambda *a, **k: None)
 
-    def _run(argv, **kwargs):
+    def record_apply(sess: str, *, mux: str | None = None, timeout: float = 5.0) -> bool:
+        applied.append((sess, mux))
+        return True
+
+    def fake_run(argv: list[str]) -> subprocess.CompletedProcess[str]:
         receipt.write_text("launching", encoding="utf-8")
         return _ok("%9\n")
 
-    monkeypatch.setattr(pane_lifecycle.mux_creation, "run", lambda argv: _run(argv))
+    monkeypatch.setattr(mux_session_options, "apply_mux_session_options", record_apply)
+    monkeypatch.setattr(sessions, "_initial_prompt_receipt_path", lambda _token: receipt)
+    monkeypatch.setattr(sessions, "_mux_bin", lambda mux=None: mux or "tmux")
+    monkeypatch.setattr(sessions, "_mux_pane_alive", lambda *_a, **_k: True)
+    monkeypatch.setattr(sessions, "mux_focus_pane", lambda *_a, **_k: True)
+    monkeypatch.setattr(activity, "log_event", lambda *_a, **_k: None)
+    monkeypatch.setattr(mux_creation, "run", fake_run)
 
     # Existing session -> new-window -> no session-option re-apply
-    monkeypatch.setattr(sessions, "has_mux_session", lambda wt: True)
-    monkeypatch.setattr(sessions, "build_mux_new_window_argv", lambda *a, **k: ["tmux", "new-window"])
+    monkeypatch.setattr(sessions, "has_mux_session", lambda _wt: True)
+    monkeypatch.setattr(sessions, "build_mux_new_window_argv", lambda *_a, **_k: ["tmux", "new-window"])
     res_win = pane_lifecycle.pane_create("abc", "/w/abc", ["copilot"], mux="tmux", prompt_startup_grace=0.0)
     assert res_win["ok"] is True
     assert applied == []
 
-    # Missing session -> new-session -> applies session options
-    monkeypatch.setattr(sessions, "has_mux_session", lambda wt: False)
-    monkeypatch.setattr(sessions, "build_mux_new_session_argv", lambda *a, **k: ["tmux", "new-session"])
+    # Missing session -> new-session -> applies session options using argv[0]
+    monkeypatch.setattr(sessions, "has_mux_session", lambda _wt: False)
+    monkeypatch.setattr(
+        sessions, "build_mux_new_session_argv", lambda *_a, **_k: ["/usr/bin/tmux", "new-session"],
+    )
     res_sess = pane_lifecycle.pane_create("def", "/w/def", ["copilot"], mux="tmux", prompt_startup_grace=0.0)
     assert res_sess["ok"] is True
-    assert applied == [("wt-def", "tmux")]
+    assert applied == [("wt-def", "/usr/bin/tmux")]
 
 
 def test_remux_applies_session_options_only_when_creating_new_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     applied: list[tuple[str, str | None]] = []
-    monkeypatch.setattr(
-        mux_session_options,
-        "apply_mux_session_options",
-        lambda sess, *, mux=None, timeout=5.0: applied.append((sess, mux)) or True,
-    )
+
+    def record_apply(sess: str, *, mux: str | None = None, timeout: float = 5.0) -> bool:
+        applied.append((sess, mux))
+        return True
+
+    def fake_run(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 0, stdout="%3\n", stderr="")
+
+    monkeypatch.setattr(mux_session_options, "apply_mux_session_options", record_apply)
     monkeypatch.setattr(remux, "is_windows", lambda: False)
     monkeypatch.setattr(remux, "reptyr_path", lambda: "/usr/bin/reptyr")
     monkeypatch.setattr(remux, "_needs_sudo", lambda: False)
-    monkeypatch.setattr(remux.reclaim, "build_process_table", lambda: {})
+    monkeypatch.setattr(reclaim, "build_process_table", lambda: {})
     monkeypatch.setattr(
-        remux.reclaim,
+        reclaim,
         "resolve_bound_copilots",
-        lambda **k: [{
+        lambda **_k: [{
             "session_id": "s1", "pid": 1234, "cwd": "/w/wtA",
             "worktree_id": "wtA", "homing": "bare", "start_time": "start-1234",
         }],
     )
-    monkeypatch.setattr(remux.reclaim, "descendants_of", lambda pid, t: set())
-    monkeypatch.setattr(remux.sessions, "build_mux_new_session_argv", lambda *a, **k: ["tmux", "new-session"])
-    monkeypatch.setattr(remux.sessions, "build_mux_new_window_argv", lambda *a, **k: ["tmux", "new-window"])
-    monkeypatch.setattr(
-        remux.subprocess, "run",
-        lambda *a, **k: types.SimpleNamespace(returncode=0, stdout="%3\n", stderr=""),
-    )
-    monkeypatch.setattr(remux.sessions, "_is_process_alive", lambda p: True)
-    monkeypatch.setattr(remux, "is_in_mux_pane", lambda pid: True)
+    monkeypatch.setattr(reclaim, "descendants_of", lambda _pid, _t: set())
+    monkeypatch.setattr(sessions, "build_mux_new_session_argv", lambda *_a, **_k: ["tmux", "new-session"])
+    monkeypatch.setattr(sessions, "build_mux_new_window_argv", lambda *_a, **_k: ["tmux", "new-window"])
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    monkeypatch.setattr(sessions, "_is_process_alive", lambda _p: True)
+    monkeypatch.setattr(remux, "is_in_mux_pane", lambda _pid: True)
 
-    monkeypatch.setattr(remux.sessions, "has_mux_session", lambda wt: True)
+    monkeypatch.setattr(sessions, "has_mux_session", lambda _wt: True)
     out_win = remux.remux_bare_copilot(worktree_id="wtA")
     assert out_win["ok"] is True
     assert applied == []
 
-    monkeypatch.setattr(remux.sessions, "has_mux_session", lambda wt: False)
+    monkeypatch.setattr(sessions, "has_mux_session", lambda _wt: False)
     out_sess = remux.remux_bare_copilot(worktree_id="wtA")
     assert out_sess["ok"] is True
     assert applied == [("wt-wtA", "tmux")]
+
+
+def test_standalone_presentation_clears_window_status_formats(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    written: dict[str, str] = {}
+
+    def fake_set(mux_bin: str, name: str, option: str, value: str) -> bool:
+        assert mux_bin == "tmux" and name == "wt-one"
+        written[option] = value
+        return True
+
+    monkeypatch.setattr(status_monitor_runtime, "_monitor_mux_set", fake_set)
+    assert status_monitor_discovery._initialize_standalone_presentation("tmux", "wt-one") is True
+    assert written["status-left"] == "#{@aw_ctx} "
+    assert written["status-right"] == "#{@aw_seg} %H:%M "
+    assert written["window-status-format"] == " "
+    assert written["window-status-current-format"] == " "

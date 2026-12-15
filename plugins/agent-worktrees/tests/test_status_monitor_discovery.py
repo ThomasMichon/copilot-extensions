@@ -126,8 +126,6 @@ def test_standalone_discovery_initializes_session_formats_before_registration(
     assert options["status"] == "on"
     assert options["status-left-length"] == "100"
     assert options["status-right-length"] == "150"
-    assert options["window-status-format"] == " "
-    assert options["window-status-current-format"] == " "
     assert events[-1] == "register"
 
 

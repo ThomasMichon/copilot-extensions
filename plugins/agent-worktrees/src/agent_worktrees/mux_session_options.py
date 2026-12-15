@@ -68,11 +68,22 @@ def _build_tmux_batch_argv(
 
 
 def _psmux_passthrough_fragment() -> Path | None:
+    """Resolve ``psmux-passthrough.conf`` from Manager's launcher dir, with legacy fallback."""
     try:
-        candidate = cfg.install_dir() / "bin" / "psmux-passthrough.conf"
+        from .manager_launch_cli import _usable_worktree_manager_launcher_dir
+
+        launch_dir = _usable_worktree_manager_launcher_dir()
+        if launch_dir is not None:
+            managed = launch_dir / "psmux-passthrough.conf"
+            if managed.is_file():
+                return managed
+    except Exception:
+        pass
+    try:
+        legacy = cfg.install_dir() / "bin" / "psmux-passthrough.conf"
     except Exception:
         return None
-    return candidate if candidate.is_file() else None
+    return legacy if legacy.is_file() else None
 
 
 def apply_mux_session_options(

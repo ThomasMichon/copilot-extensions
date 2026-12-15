@@ -162,6 +162,13 @@ def retire_missing_mapping(registry: MuxMappingRegistry, entry: dict[str, Any]) 
     return {"applied": False, "reason": "not-live"}
 
 
+def _is_tmux_binary(binary: object) -> bool:
+    if not isinstance(binary, str) or not binary:
+        return False
+    name = binary.replace("\\", "/").rsplit("/", 1)[-1].casefold().removesuffix(".exe")
+    return name == "tmux"
+
+
 def initial_status_values(
     entry: dict[str, Any],
     values: dict[str, Any],
@@ -169,6 +176,10 @@ def initial_status_values(
     force_formats: bool = False,
 ) -> dict[str, Any]:
     """Use the launcher's cached-option formats through the existing status writer."""
+    is_discovered = bool(entry.get("native_session_incarnation"))
+    is_managed_tmux = bool(entry.get("worktree_id")) and _is_tmux_binary(entry.get("mux_bin"))
+    if not (is_discovered or is_managed_tmux):
+        return values
     if not force_formats and entry.get("last_status_rendered_at"):
         return values
     if not ("@aw_ctx" in values or "@aw_seg" in values):

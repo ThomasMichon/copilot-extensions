@@ -16,7 +16,9 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import activity, mux_creation, output
+from agent_remote_driver import mux_creation
+
+from . import activity, output
 
 # Provisional, intentionally overridable signatures for "Copilot exited cleanly"
 # seen in a pane capture. Liveness remains the authoritative gone/not-gone
@@ -237,7 +239,8 @@ def pane_create(
     if create_kind == "new-session":
         from . import mux_session_options
 
-        mux_session_options.apply_mux_session_options(resolved_session, mux=mux)
+        selected_mux = argv[0] if argv else mux
+        mux_session_options.apply_mux_session_options(resolved_session, mux=selected_mux)
 
     activity.log_event(
         "mux_session_assigned",
