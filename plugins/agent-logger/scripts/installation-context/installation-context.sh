@@ -1555,7 +1555,8 @@ LOCATOR_MARKETPLACE_ROOT=""
 LOCATOR_DECLARED_IN=()
 
 _safe_promoted_rel_dir_matches() {
-    local root="$1" rel="$2" declared="$3" cursor="$root" segment
+    local root="$1" rel="$2" declared="$3" cursor segment
+    cursor="$root"
     [[ -n "$rel" && "$rel" != /* && "$rel" != *\\* && "$rel" != *:* ]] || return 1
     local IFS='/'
     local -a parts=()
@@ -1570,8 +1571,25 @@ _safe_promoted_rel_dir_matches() {
     path_is_within "$cursor" "$root" && paths_equal "$declared" "$cursor"
 }
 
+_raw_path_unlinked_to_root() {
+    local raw_path="$1" footprint_root="$2" cursor parent
+    [[ -n "$raw_path" && "$raw_path" == /* ]] || return 1
+    [[ "$raw_path" != */../* && "$raw_path" != */.. ]] || return 1
+    cursor="${raw_path%/}"
+    [[ -n "$cursor" ]] || cursor="/"
+    while true; do
+        [[ ! -L "$cursor" ]] || return 1
+        if paths_equal "$cursor" "$footprint_root"; then
+            return 0
+        fi
+        dirname_into parent "$cursor" || return 1
+        [[ "$parent" != "$cursor" ]] || return 1
+        cursor="$parent"
+    done
+}
+
 is_verified_promoted_overlay_dir() {
-    local declared="$1" settings_path="$2"
+    local declared="$1" settings_path="$2" raw_declared="$3"
     (
         local raw_root="${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT:-}" override_file schema version
         local footprint_root manifest_path pipeline_path kind commit tree field rel
@@ -1587,6 +1605,7 @@ is_verified_promoted_overlay_dir() {
         [[ "$raw_root" == /* && "$raw_root" != */../* && "$raw_root" != */.. && ! -L "$raw_root" && -d "$raw_root" ]] || exit 1
         [[ ! -e "$raw_root/.changefiles" && ! -L "$raw_root/.changefiles" ]] || exit 1
         canonical_path_into footprint_root "$raw_root" || exit 1
+        _raw_path_unlinked_to_root "$raw_declared" "$footprint_root" || exit 1
         manifest_path="$footprint_root/promoted-footprint.json"
         pipeline_path="$footprint_root/.github/release-pipeline-state.json"
         if [[ -e "$manifest_path" && ! -L "$manifest_path" ]]; then
@@ -1619,12 +1638,14 @@ is_verified_promoted_overlay_dir() {
                     json_optional_string_into schema "$ledger_path" schema
                     version="$(json_optional_path "$ledger_path" version)"
                     if [[ "$schema" == "copilot-extensions.promoted-footprint-overlays" && "$version" == 1 ]]; then
-                        local canonical_settings entry_prefix mkt
+                        local canonical_settings entry_prefix value_prefix source_prefix mkt
                         canonical_path_into canonical_settings "$settings_path" || exit 1
                         entry_prefix="$(path_join entries "$canonical_settings")"
+                        value_prefix="$(path_join "$entry_prefix" value)"
+                        source_prefix="$(path_join "$value_prefix" source)"
                         json_optional_string_into mkt "$ledger_path" "$(path_join "$entry_prefix" marketplace)"
-                        json_optional_string_into entry_src "$ledger_path" "$(path_join "$entry_prefix" value source source)"
-                        json_optional_string_into entry_path "$ledger_path" "$(path_join "$entry_prefix" value source path)"
+                        json_optional_string_into entry_src "$ledger_path" "$(path_join "$source_prefix" source)"
+                        json_optional_string_into entry_path "$ledger_path" "$(path_join "$source_prefix" path)"
                         if [[ "$mkt" == "copilot-extensions" && ( "$entry_src" == "directory" || "$entry_src" == "local" ) && "$entry_path" == /* ]] &&
                             paths_equal "$entry_path" "$declared"; then
                             exit 0
@@ -1647,9 +1668,9 @@ is_verified_promoted_overlay_dir() {
 resolve_installed_evidence() {
     local payload="$1" copilot_home="$2" project_root="$3"
     local installed relative key plugin first_identity="" source_identity settings_path declaration_prefix prefix type
-    local has_conflict=false is_local_overlay declared_dir
+    local has_conflict=false is_local_overlay declared_dir raw_declared_path
     local -a settings_paths=() labels=() bases=() is_copilot_locals=()
-    local -a decl_kinds=() decl_canonicals=() decl_refs=() decl_labels=() decl_paths=() decl_locals=()
+    local -a decl_kinds=() decl_canonicals=() decl_refs=() decl_labels=() decl_paths=() decl_locals=() decl_raw_paths=()
     EVIDENCE_FOUND=false
     canonical_path_into installed "$copilot_home/installed-plugins" || return
     [[ "$payload" == "$installed/"* ]] || return 0
@@ -1693,6 +1714,13 @@ resolve_installed_evidence() {
         prefix="$(path_join "$declaration_prefix" source)"
         [[ "$(json_optional_type_path "$settings_path" "$prefix")" == object ]] ||
             fail "Marketplace '$key' has no source in '$settings_path'."
+        raw_declared_path=""
+        if [[ "${is_copilot_locals[index_value]}" == true ]]; then
+            json_optional_string_into raw_declared_path "$settings_path" "$(path_join "$prefix" path)"
+            if [[ -n "$raw_declared_path" && "$raw_declared_path" != /* ]]; then
+                raw_declared_path="${bases[index_value]}/$raw_declared_path"
+            fi
+        fi
         normalize_source "$settings_path" "$prefix" "${bases[index_value]}"
         source_identity="$SOURCE_KIND"$'\n'"$SOURCE_CANONICAL"$'\n'"$SOURCE_REF"
         decl_kinds+=("$SOURCE_KIND")
@@ -1701,6 +1729,7 @@ resolve_installed_evidence() {
         decl_labels+=("${labels[index_value]}")
         decl_paths+=("$settings_path")
         decl_locals+=("${is_copilot_locals[index_value]}")
+        decl_raw_paths+=("$raw_declared_path")
         if [[ -z "$first_identity" ]]; then
             first_identity="$source_identity"
             RESOLVED_SOURCE_KIND="$SOURCE_KIND"
@@ -1721,7 +1750,7 @@ resolve_installed_evidence() {
                 is_local_overlay=false
                 if [[ "${decl_locals[index_value]}" == true && "${decl_kinds[index_value]}" == directory && -z "${decl_refs[index_value]}" && "${decl_canonicals[index_value]}" == directory:* ]]; then
                     declared_dir="${decl_canonicals[index_value]#directory:}"
-                    if is_verified_promoted_overlay_dir "$declared_dir" "${decl_paths[index_value]}"; then
+                    if is_verified_promoted_overlay_dir "$declared_dir" "${decl_paths[index_value]}" "${decl_raw_paths[index_value]}"; then
                         is_local_overlay=true
                     fi
                 fi

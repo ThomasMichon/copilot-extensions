@@ -1545,7 +1545,113 @@ def test_verified_promoted_overlay_reconciles_across_python_and_posix(
     resolved = json.loads(result.stdout)
     assert resolved["source"]["canonical"] == "github:example/copilot-extensions"
 
+    # Symlink alias pointing to the valid promoted marketplace must still fail closed.
+    alias = tmp_path / "marketplace-alias"
+    alias_created = False
+    try:
+        alias.symlink_to(persistent_mp, target_is_directory=True)
+        alias_created = True
+    except OSError:
+        if os.name == "nt":
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(alias), str(persistent_mp)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            alias_created = proc.returncode == 0
+    if alias_created:
+        _write_json(
+            project / ".github" / "copilot" / "settings.local.json",
+            {
+                "extraKnownMarketplaces": {
+                    key: {"source": {"source": "directory", "path": alias.as_posix()}},
+                }
+            },
+        )
+        alias_failed = _run(
+            command,
+            "resolve",
+            "--copilot-home",
+            copilot,
+            "--payload-root",
+            payload,
+            "--durable-home",
+            durable,
+            "--project-root",
+            project,
+            check=False,
+        )
+        assert alias_failed.returncode != 0
+        assert "Conflicting declarations" in alias_failed.stderr
+
+    # Ledger-owned prior-generation overlay under <footprint>/generations/ reconciles.
+    prior_mp = footprint / "generations" / "gen-prior" / "marketplace"
+    prior_mp.mkdir(parents=True)
+    settings_local = (project / ".github" / "copilot" / "settings.local.json").resolve()
+    _write_json(
+        settings_local,
+        {
+            "extraKnownMarketplaces": {
+                key: {"source": {"source": "directory", "path": prior_mp.as_posix()}},
+            }
+        },
+    )
+    unowned_prior = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert unowned_prior.returncode != 0
+    assert "Conflicting declarations" in unowned_prior.stderr
+    _write_json(
+        durable / "agent-worktrees" / "promoted-footprint-overlays.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint-overlays",
+            "version": 1,
+            "entries": {
+                str(settings_local): {
+                    "marketplace": key,
+                    "value": {
+                        "source": {"source": "directory", "path": prior_mp.as_posix()},
+                    },
+                }
+            },
+        },
+    )
+    ledger_resolved = json.loads(
+        _run(
+            command,
+            "resolve",
+            "--copilot-home",
+            copilot,
+            "--payload-root",
+            payload,
+            "--durable-home",
+            durable,
+            "--project-root",
+            project,
+        ).stdout
+    )
+    assert ledger_resolved["source"]["canonical"] == "github:example/copilot-extensions"
+
     # Removing the override causes the exact same settings.local.json to fail closed.
+    _write_json(
+        settings_local,
+        {
+            "extraKnownMarketplaces": {
+                key: {"source": {"source": "directory", "path": persistent_mp.as_posix()}},
+            }
+        },
+    )
     (durable / "promoted-footprint-override.json").unlink()
     failed = _run(
         command,

@@ -610,3 +610,47 @@ def test_constant_marketplace_receipt_and_pipeline_state_branches(
         environment=p_env,
     )
     assert resolved_pipeline["source"]["canonical"] == "github:example/copilot-extensions"
+
+
+def test_symlink_alias_to_valid_promoted_marketplace_fails_closed(
+    tmp_path: Path, context_module: _PayloadModule,
+) -> None:
+    copilot, payload, project, _durable, footprint, env = _setup_promoted_overlay_case(
+        tmp_path,
+    )
+    alias = tmp_path / "marketplace-alias"
+    target = footprint / "marketplace"
+    try:
+        alias.symlink_to(target, target_is_directory=True)
+    except OSError:
+        if os.name != "nt":
+            pytest.skip("symlinks unavailable in test environment")
+        import subprocess
+
+        proc = subprocess.run(
+            ["cmd", "/c", "mklink", "/J", str(alias), str(target)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode != 0:
+            pytest.skip("symlinks and junctions unavailable in test environment")
+
+    _write_json(
+        project / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": alias.as_posix()},
+                }
+            }
+        },
+    )
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot,
+            project_root=project,
+            environment=env,
+        )

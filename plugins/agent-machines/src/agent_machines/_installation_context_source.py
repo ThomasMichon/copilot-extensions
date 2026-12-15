@@ -531,12 +531,20 @@ def _get_declarations(
             _fail(f"Marketplace '{key}' has no source in '{path}'.")
         if _POWERSHELL_PATHS.get():
             descriptor = _powershell_source_descriptor(descriptor)
+        raw_path_text = _string_property(descriptor, "path")
+        raw_declared_path: Path | None = None
+        if raw_path_text.strip():
+            candidate_raw = Path(raw_path_text)
+            raw_declared_path = (
+                candidate_raw if candidate_raw.is_absolute() else base / candidate_raw
+            )
         declarations.append(
             {
                 "source": normalize_source(descriptor, base),
                 "declaredIn": label,
                 "settingsPath": canonical_path(path),
                 "isProjectCopilotLocal": is_project_copilot_local,
+                "rawDeclaredPath": raw_declared_path,
             }
         )
     if not declarations:

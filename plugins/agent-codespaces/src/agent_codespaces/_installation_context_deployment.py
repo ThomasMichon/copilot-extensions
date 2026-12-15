@@ -406,13 +406,27 @@ def _promoted_overlay_context(
     return footprint_root, tuple(allowed), resolved_durable
 
 
+def _raw_path_unlinked_to_root(raw_path: Path, footprint_root: Path) -> bool:
+    if ".." in raw_path.parts:
+        return False
+    cursor = Path(os.path.abspath(str(raw_path)))
+    while True:
+        if _is_link_or_junction(cursor):
+            return False
+        if paths_equal(cursor, footprint_root):
+            return True
+        if cursor.parent == cursor:
+            return False
+        cursor = cursor.parent
+
+
 def _is_verified_promoted_overlay(
     item: Mapping[str, Any],
     footprint_root: Path | None,
     allowed_dirs: tuple[Path, ...],
     durable_root: Path | None,
 ) -> bool:
-    if not item.get("isProjectCopilotLocal"):
+    if not item.get("isProjectCopilotLocal") or footprint_root is None:
         return False
     source = item["source"]
     if (
@@ -421,10 +435,15 @@ def _is_verified_promoted_overlay(
         or not source.canonical.startswith("directory:")
     ):
         return False
+    raw_declared = item.get("rawDeclaredPath")
+    if not isinstance(raw_declared, Path) or not _raw_path_unlinked_to_root(
+        raw_declared, footprint_root,
+    ):
+        return False
     declared_dir = Path(source.canonical[10:])
     if any(paths_equal(declared_dir, candidate) for candidate in allowed_dirs):
         return True
-    if durable_root is None or footprint_root is None:
+    if durable_root is None:
         return False
     generations_root = footprint_root / "generations"
     if (
