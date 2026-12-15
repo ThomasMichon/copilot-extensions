@@ -778,3 +778,64 @@ def test_public_observer_uses_only_read_commands_and_existing_adapter(
     assert calls == [
         ("export-client", "--machine", "receiver"), ("export-directory",), ("status",),
     ]
+
+
+def test_service_retries_repeated_close_wait_timeouts_until_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated subprocess.TimeoutExpired during ForegroundIngress.close() stays in the retry loop until retirement."""
+    import subprocess as _subprocess
+    from agent_ssh import gateway_receiver
+
+    selected = policy(tmp_path)
+    events: list[str] = []
+    monkeypatch.setattr(native_receiver, "private_directory", lambda _: None)
+    monkeypatch.setattr(native_receiver, "os", SimpleNamespace(name="posix"))
+    monkeypatch.setattr(native_receiver, "SingleInstance", lambda *a, **k: SimpleNamespace(
+        acquire=lambda: events.append("lease-acquire"),
+        release=lambda: events.append("lease-release"),
+    ))
+    monkeypatch.setattr(type(selected), "ingress", lambda _: {"native_gateway": {}})
+
+    async def transport(*_: Any) -> object:
+        events.append("transport")
+        return object()
+
+    monkeypatch.setattr(native_receiver, "_resolve_transport", transport)
+
+    class Receiver:
+        running = False
+        attempts = 0
+
+        def __init__(self, *a: Any, **k: Any) -> None:
+            events.append("receiver")
+
+        async def run(self, stop: asyncio.Event) -> None:
+            self.running = True
+            events.append("serve")
+            raise RuntimeError("stop-triggered")
+
+        async def close(self) -> None:
+            self.attempts += 1
+            events.append(f"cleanup-{self.attempts}")
+            if self.attempts <= 2:
+                raise _subprocess.TimeoutExpired(["sshd"], 5.0)
+            self.running = False
+
+    monkeypatch.setattr(gateway_receiver, "NativeReceiver", Receiver)
+    original_sleep = asyncio.sleep
+
+    async def sleep(_: float) -> None:
+        await original_sleep(0)
+
+    monkeypatch.setattr(asyncio, "sleep", sleep)
+
+    async def exercise() -> None:
+        with pytest.raises(RuntimeError, match="stop-triggered"):
+            await native_receiver.run(selected)
+
+    asyncio.run(exercise())
+    assert events == [
+        "lease-acquire", "transport", "receiver", "serve",
+        "cleanup-1", "cleanup-2", "cleanup-3", "lease-release",
+    ]

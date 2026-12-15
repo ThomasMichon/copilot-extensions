@@ -799,3 +799,85 @@ async def test_stdio_client_streams_binary_before_stdin_closes() -> None:
             client.kill()
             await client.wait()
         await broker.close()
+
+
+@pytest.mark.asyncio
+async def test_nonzero_proxy_exit_with_open_descendant_stderr_retires_child_without_hanging(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Nonzero ProxyCommand exit with a descendant holding stderr open must not hang before child-Job cleanup."""
+    import contextlib
+
+    retired = asyncio.Event()
+    stderr_read_once = asyncio.Event()
+
+    class _OpenStderr:
+        def __init__(self) -> None:
+            self._emitted = False
+
+        async def read(self, _n: int = 4096) -> bytes:
+            if not self._emitted:
+                self._emitted = True
+                stderr_read_once.set()
+                return b"proxy-fatal-tail\n"
+            await retired.wait()
+            return b""
+
+    class _ImmediateEOF:
+        async def read(self, _n: int = 65536) -> bytes:
+            return b""
+
+    class _DummyStdin:
+        def write(self, _data: bytes) -> None:
+            pass
+
+        async def drain(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    class _FakeProcess:
+        def __init__(self) -> None:
+            self.stdin = _DummyStdin()
+            self.stdout = _ImmediateEOF()
+            self.stderr = _OpenStderr()
+            self.returncode: int | None = 2
+
+        async def wait(self) -> int:
+            await stderr_read_once.wait()
+            return 2
+
+    fake_proc = _FakeProcess()
+    fake_job = object()
+
+    async def _fake_spawn(*_args: Any, **_kwargs: Any) -> tuple[Any, Any]:
+        return fake_proc, fake_job
+
+    async def _fake_retire(_self: Any, _proc: Any, job: Any) -> None:
+        assert job is fake_job
+        retired.set()
+
+    broker = proxy._ProxyBroker(["fake-proxy"], None)
+    monkeypatch.setattr(broker, "_spawn_child", _fake_spawn)
+    monkeypatch.setattr(proxy._ProxyBroker, "_retire_child", _fake_retire)
+    port = await broker.start()
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    try:
+        with caplog.at_level("WARNING", logger="ssh-manager.proxy"):
+            writer.write(broker.capability.encode("ascii"))
+            await writer.drain()
+            # Connection closes promptly and cleanup completes without waiting for broker.close()!
+            assert await asyncio.wait_for(reader.read(), timeout=3.0) == b""
+            await asyncio.wait_for(retired.wait(), timeout=3.0)
+            if broker._clients:
+                await asyncio.wait_for(asyncio.gather(*list(broker._clients)), timeout=3.0)
+            if broker._cleanups:
+                await asyncio.wait_for(asyncio.gather(*list(broker._cleanups)), timeout=3.0)
+        assert not broker._child_jobs
+        assert any("exited with code 2: proxy-fatal-tail" in rec.message for rec in caplog.records)
+    finally:
+        writer.close()
+        with contextlib.suppress(OSError):
+            await writer.wait_closed()
+        await broker.close()

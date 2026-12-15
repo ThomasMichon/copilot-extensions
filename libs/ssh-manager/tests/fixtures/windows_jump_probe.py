@@ -344,13 +344,13 @@ async def drive(root: Path) -> dict[str, Any]:
                 jobs.append(job)
         return process, job
 
-    def record_track(process: Any, job_handle: Any) -> None:
+    def record_track(process: Any, job_handle: Any, *, redact: bool = False) -> None:
         processes[process.pid] = process
         if job_handle is None:
             missing_jobs.append(process.pid)
         else:
             jobs.append(job_handle)
-        original_track(process, job_handle)
+        original_track(process, job_handle, redact=redact)
 
     baseline = terminal_windows()
     observed: dict[int, bool] = {}

@@ -10,6 +10,7 @@ from pathlib import PurePosixPath
 import shlex
 import shutil
 import signal
+import subprocess
 from typing import Any, cast
 
 from fleet_manager.private_state import private_directory
@@ -450,7 +451,7 @@ async def run(config: NativeReceiverConfig, *, lifecycle: Any = None,
             while receiver.running:
                 try:
                     await receiver.close()
-                except (OSError, ValueError, RuntimeError):
+                except (OSError, ValueError, RuntimeError, TimeoutError, subprocess.TimeoutExpired):
                     try:
                         await asyncio.sleep(1)
                     except asyncio.CancelledError:

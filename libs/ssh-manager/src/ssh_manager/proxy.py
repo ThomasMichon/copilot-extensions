@@ -297,7 +297,6 @@ class _ProxyBroker:
             for task in drained:
                 task.result()
             if process.returncode not in (None, 0):
-                await errors
                 if self._redact:
                     log.warning(
                         "SSH proxy exited with code %s; diagnostics withheld",
