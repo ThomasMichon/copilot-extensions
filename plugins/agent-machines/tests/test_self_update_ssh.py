@@ -251,3 +251,81 @@ def test_sweep_converges_ssh_driver_when_discovered_repo_has_machines_yaml(
     assert result.steps[-1].status == "changed"
     assert any(call[:2] == ["agent-ssh", "status"] for call in calls)
     assert any(call[:3] == ["agent-ssh", "setup", "--apply"] for call in calls)
+
+
+def test_sweep_converges_harness_only_repo_using_bound_state_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
+    harness_repo = tmp_path / "harness-checkout"
+    (harness_repo / ".agent-worktrees").mkdir(parents=True)
+    (harness_repo / ".agent-worktrees" / "config.yaml").write_text(
+        "state_root:\n  requires_external: true\n", encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        self_update,
+        "sweep_repo_paths",
+        lambda *_a, **_kw: [StepResult("git-pull", "ok", "up to date")],
+    )
+    monkeypatch.setattr(self_update_ssh, "_agent_ssh_argv_prefix", lambda: ["agent-ssh"])
+    monkeypatch.setattr(shutil, "which", lambda _name: "agent-ssh")
+    ssh_cwds: list[Path | None] = []
+
+    def runner(
+        argv: list[str], *, cwd: Path | None = None, timeout: float = 0,
+    ) -> self_update_types.CommandResult:
+        _ = timeout
+        if argv[:2] == ["agent-ssh", "status"]:
+            ssh_cwds.append(cwd)
+            body = _driver_json("planned", "new peer in state root")
+            return CommandResult(list(argv), 0, body, "")
+        if argv[:2] == ["agent-ssh", "setup"]:
+            ssh_cwds.append(cwd)
+            return CommandResult(list(argv), 0, _driver_json("applied", "converged"), "")
+        return CommandResult(list(argv), 0, "ok", "")
+
+    result = self_update.run_tier(
+        "sweep",
+        opted_in=True,
+        machine="node-1",
+        discovered_repos=[SimpleNamespace(name="harness", path=harness_repo)],
+        runner=runner,
+        home=tmp_path,
+    )
+    assert result.ok is True
+    assert result.steps[-1].name == "ssh-driver"
+    assert result.steps[-1].status == "changed"
+    assert ssh_cwds == [harness_repo.resolve(), harness_repo.resolve()]
+
+
+@pytest.mark.parametrize("phase", ["status", "setup"])
+def test_ssh_tier_rejects_timeout_exit_code_with_success_shaped_json(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, phase: str,
+) -> None:
+    repo = tmp_path / "config-repo"
+    repo.mkdir()
+    (repo / "machines.yaml").write_text("machines: {}\n", encoding="utf-8")
+    monkeypatch.setattr(self_update_ssh, "_agent_ssh_argv_prefix", lambda: ["agent-ssh"])
+
+    def runner(
+        argv: list[str], *, cwd: Path | None = None, timeout: float = 0,
+    ) -> CommandResult:
+        _ = cwd, timeout
+        if argv[1] == "status":
+            if phase == "status":
+                return CommandResult(list(argv), 124, _driver_json("ready", "timed out"), "")
+            return CommandResult(list(argv), 0, _driver_json("planned", "drift"), "")
+        return CommandResult(list(argv), 124, _driver_json("applied", "timed out"), "")
+
+    result = self_update.run_tier(
+        "ssh",
+        opted_in=True,
+        machine="node-1",
+        discovered_repos=[SimpleNamespace(name="config-repo", path=repo)],
+        runner=runner,
+        home=tmp_path,
+    )
+    assert result.ok is False
+    assert result.status == "error"
+    assert "124" in result.detail
+    assert self_update_state.tier_status(tmp_path, "ssh").last_success is None

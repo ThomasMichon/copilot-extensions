@@ -21,11 +21,19 @@ from .self_update_dtssh import _agent_ssh_argv_prefix
 from .self_update_types import CommandResult, StepResult, default_command_runner
 
 _DRIVER_SCHEMA = "agent-ssh.driver-result"
+_STATE_EXIT: dict[str, int] = {
+    "ready": 0,
+    "planned": 0,
+    "applied": 0,
+    "operator-action-required": 2,
+    "failed": 1,
+}
 _MACHINES_RELATIVES = (
     Path("machines.yaml"),
     Path(".agent-worktrees/machines.yaml"),  # marketplace-isolation: allow registry
     Path("config/machines.yaml"),
 )
+_WORKTREES_CONFIG = Path(".agent-worktrees/config.yaml")  # marketplace-isolation: allow registry
 
 
 def _repo_has_machines_file(root: Path) -> bool:
@@ -40,11 +48,21 @@ def _repo_has_machines_file(root: Path) -> bool:
     return False
 
 
+def _repo_has_worktrees_config(root: Path) -> bool:
+    candidate = root / _WORKTREES_CONFIG
+    try:
+        return stat.S_ISREG(candidate.stat().st_mode)
+    except OSError:
+        return False
+
+
 def has_ssh_topology(discovered_repos: list[Any] | None) -> bool:
-    """Return True when any discovered repository directly contains ``machines.yaml``."""
+    """Return True when any discovered repo holds ``machines.yaml`` or a bound state config."""
     for repo in discovered_repos or []:
         path = getattr(repo, "path", None)
-        if isinstance(path, Path) and path.is_dir() and _repo_has_machines_file(path):
+        if not isinstance(path, Path) or not path.is_dir():
+            continue
+        if _repo_has_machines_file(path) or _repo_has_worktrees_config(path):
             return True
     return False
 
@@ -53,10 +71,11 @@ def resolve_ssh_driver_cwd(discovered_repos: list[Any] | None) -> Path | None:
     """Pick the best repository directory for ``agent-ssh`` topology discovery.
 
     Prefers a discovered repository that directly holds ``machines.yaml`` (such
-    as the bound configuration repository), then falls back to the first
-    discovered repository directory so ``agent-ssh`` can resolve its bound
-    external state root without ``--machines``.
+    as the bound configuration repository), then an adopted worktrees repository
+    (so ``agent-ssh`` resolves its bound external state root without ``--machines``),
+    then the first discovered repository directory.
     """
+    worktrees_candidate: Path | None = None
     fallback: Path | None = None
     for repo in discovered_repos or []:
         path = getattr(repo, "path", None)
@@ -65,26 +84,36 @@ def resolve_ssh_driver_cwd(discovered_repos: list[Any] | None) -> Path | None:
         resolved = path.resolve()
         if _repo_has_machines_file(resolved):
             return resolved
+        if worktrees_candidate is None and _repo_has_worktrees_config(resolved):
+            worktrees_candidate = resolved
         if fallback is None:
             fallback = resolved
-    return fallback
+    return worktrees_candidate or fallback
 
 
-def _parse_driver_result(stdout: str) -> dict[str, Any] | None:
-    text = stdout.strip()
+def _parse_driver_result(result: CommandResult) -> tuple[dict[str, Any] | None, str | None]:
+    text = result.stdout.strip()
     if not text:
-        return None
+        return None, None
     try:
         payload = json.loads(text)
     except ValueError:
-        return None
+        return None, None
     if not isinstance(payload, dict):
-        return None
+        return None, None
     if payload.get("schema") != _DRIVER_SCHEMA or payload.get("version") != 1:
-        return None
-    if not isinstance(payload.get("state"), str):
-        return None
-    return payload
+        return None, None
+    state = payload.get("state")
+    if not isinstance(state, str) or state not in _STATE_EXIT:
+        return None, None
+    expected_rc = _STATE_EXIT[state]
+    if result.returncode != expected_rc:
+        return (
+            None,
+            f"agent-ssh exited {result.returncode} with mismatched driver state '{state}' "
+            f"(expected exit {expected_rc})",
+        )
+    return payload, None
 
 
 def _driver_argv(prefix: list[str], verb: str, *, machine: str | None, apply: bool) -> list[str]:
@@ -113,12 +142,14 @@ def converge_ssh_driver(
     cwd = resolve_ssh_driver_cwd(discovered_repos)
     status_argv = _driver_argv(prefix, "status", machine=machine, apply=False)
     status_result = runner(status_argv, cwd=cwd, timeout=300)
-    status_payload = _parse_driver_result(status_result.stdout)
+    status_payload, status_err = _parse_driver_result(status_result)
     if status_payload is None:
         return StepResult(
             "ssh-driver",
             "error",
-            status_result.output or "agent-ssh status returned invalid driver output",
+            status_err
+            or status_result.output
+            or "agent-ssh status returned invalid driver output",
             command=status_result.argv,
         )
 
@@ -162,12 +193,14 @@ def converge_ssh_driver(
 
     apply_argv = _driver_argv(prefix, "setup", machine=machine, apply=True)
     apply_result = runner(apply_argv, cwd=cwd, timeout=900)
-    apply_payload = _parse_driver_result(apply_result.stdout)
+    apply_payload, apply_err = _parse_driver_result(apply_result)
     if apply_payload is None:
         return StepResult(
             "ssh-driver",
             "error",
-            apply_result.output or "agent-ssh setup --apply returned invalid driver output",
+            apply_err
+            or apply_result.output
+            or "agent-ssh setup --apply returned invalid driver output",
             command=apply_result.argv,
         )
 

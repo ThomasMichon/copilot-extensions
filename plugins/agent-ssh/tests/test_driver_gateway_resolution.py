@@ -9,6 +9,7 @@ and discovers the packaged ``fleet-manager:gateway-ssh`` driver from BOTH:
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -131,3 +132,66 @@ def test_setup_plans_gateway_ssh_directly_from_bound_configuration_repo(
     assert result["state"] == "planned"
     assert len(calls) == 1
     assert str(machines_path.resolve()) in calls[0]
+
+
+@pytest.mark.parametrize("layout", ["harness-bound-state-root", "config-repo-direct"])
+def test_setup_qualifies_real_packaged_gateway_ssh_driver_from_both_checkouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str,
+) -> None:
+    """Exercise real packaged ``fleet-manager:gateway-ssh`` discovery and planning."""
+    fleet_src = Path(__file__).resolve().parents[3] / "fleet-manager" / "src"
+    if not (fleet_src / "fleet_manager" / "gateway_ssh").is_dir():
+        pytest.skip("fleet-manager package source not present in this test root")
+
+    monkeypatch.syspath_prepend(str(fleet_src))
+    existing_pp = os.environ.get("PYTHONPATH", "")
+    pp = str(fleet_src) if not existing_pp else f"{fleet_src}{os.pathsep}{existing_pp}"
+    monkeypatch.setenv("PYTHONPATH", pp)
+
+    state_repo = tmp_path / "config-state-root"
+    state_repo.mkdir()
+    (state_repo / ".git").mkdir()
+    domain_script = state_repo / "plan_gateway.py"
+    domain_script.write_text(
+        "import json\n"
+        "print(json.dumps({'planned': True, 'domain': 'gateway-ssh'}))\n",
+        encoding="utf-8",
+    )
+    (state_repo / "machines.yaml").write_text(
+        "machines:\n"
+        "  member-a:\n"
+        "    hostname: member-a\n"
+        "    ssh:\n"
+        "      driver:\n"
+        "        plugin: fleet-manager\n"
+        "        module: gateway-ssh\n"
+        "ssh_domains:\n"
+        "  gateway-ssh:\n"
+        "    members: [member-a]\n"
+        "    setup:\n"
+        "      apply: ['{python}', 'plan_gateway.py']\n"
+        "      plan: ['{python}', 'plan_gateway.py']\n",
+        encoding="utf-8",
+    )
+
+    if layout == "harness-bound-state-root":
+        caller_cwd = tmp_path / "harness-checkout"
+        caller_cwd.mkdir()
+        (caller_cwd / ".git").mkdir()
+        monkeypatch.setattr(_worktrees, "validate_context", lambda: None)
+
+        def _state_root(cwd: Path, _own: Any) -> tuple[Path | None, str]:
+            return (state_repo, "bound") if cwd == caller_cwd.resolve() else (None, "unbound")
+
+        monkeypatch.setattr(_worktrees, "state_root", _state_root)
+    else:
+        caller_cwd = state_repo
+        monkeypatch.setattr(_worktrees, "validate_context", lambda: None)
+
+    result = driver.run(
+        driver.Request(verb="setup", apply=False, cwd=caller_cwd),
+        hostname="member-a",
+        home=tmp_path / "home",
+    )
+    assert result["state"] == "planned"
+    assert "gateway-ssh" in result["detail"]
