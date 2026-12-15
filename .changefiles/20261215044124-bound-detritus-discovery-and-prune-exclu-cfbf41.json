@@ -1,0 +1,9 @@
+{
+  "comment": "Normalize relative excluded roots and prune detritus traversal in ChangeTracker",
+  "changes": [
+    {
+      "plugin": "agent-logger",
+      "type": "patch"
+    }
+  ]
+}
