@@ -1176,3 +1176,132 @@ def test_two_repository_plan_portfolio_resolves_and_retains_target_repo_b_lease(
         argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_b_enclosing_c
     )
     assert rc2 == 0
+
+
+def test_update_target_uses_target_repo_b_and_missing_module_in_b_blocks_without_a_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Single-plugin update --target uses target repo B; missing module in B blocks instead of falling back to A."""
+    import argparse
+
+    from agent_worktrees import installation_updates, project_update_controller, update_auth_context
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={
+            "agent-worktrees": {"version": "1.47.1-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.1-dev1", "runtimeScope": "universal"},
+        },
+    )
+    footprint_b_full = _make_promoted_footprint(
+        tmp_path / "footprint-b-full",
+        plugins={
+            "agent-worktrees": {"version": "1.47.9-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.9-dev1", "runtimeScope": "universal"},
+        },
+    )
+    footprint_b_no_bridge = _make_promoted_footprint(
+        tmp_path / "footprint-b-no-bridge",
+        plugins={
+            "agent-worktrees": {"version": "1.47.9-dev1", "runtimeScope": "universal"},
+        },
+    )
+    for fp in (footprint_a, footprint_b_full, footprint_b_no_bridge):
+        _write_json(
+            fp / "marketplace" / "plugins" / "agent-worktrees" / "modules.json",
+            {"modules": [{"name": "agent-bridge", "source": "agent-bridge"}]},
+        )
+        for pname in ("agent-worktrees", "agent-bridge"):
+            pdir = fp / "marketplace" / "plugins" / pname
+            if pdir.is_dir():
+                script = pdir / "scripts" / "install.sh"
+                script.parent.mkdir(parents=True, exist_ok=True)
+                script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+    _write_override_file(home, footprint_a)
+    repo_a = tmp_path / "repo-a"
+    repo_a.mkdir()
+    repo_b_full = tmp_path / "repo-b-full"
+    _write_json(
+        repo_b_full / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint_b_full / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    repo_b_missing = tmp_path / "repo-b-missing"
+    _write_json(
+        repo_b_missing / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint_b_no_bridge / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo_a)
+
+    # 1. update --target agent-bridge invoked from repo A, target registered under repo B -> executes B's payload!
+    executed_steps: list[update_runtime_plan.RuntimeUpdateStep] = []
+    monkeypatch.setattr(
+        update_runtime,
+        "_registered_plugin_targets",
+        lambda: {
+            "agent-bridge": update_runtime._RegisteredPluginTarget(
+                repo_b_full, update_runtime._PluginActivation.ACTIVE
+            ),
+        },
+    )
+    monkeypatch.setattr(update_runtime, "_refresh_marketplace", lambda _m, *, cwd=None: True)
+    monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda _n, _m, *, cwd=None: "OK")
+    def _record_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
+        executed_steps.append(step)
+        return "OK"
+
+    monkeypatch.setattr(update_runtime, "_execute_runtime_step", _record_step)
+    rc_target = project_update_controller.dispatch_update(
+        argparse.Namespace(target="agent-bridge"),
+        lambda _a: 0,
+        lambda _a: None,
+        lambda: installation_updates.update_target("agent-bridge"),
+    )
+    assert rc_target == 0
+    assert len(executed_steps) == 1
+    assert executed_steps[0].payload == (
+        footprint_b_full / "marketplace" / "plugins" / "agent-bridge"
+    ).resolve()
+    assert executed_steps[0].target_version == "0.22.9-dev1"
+
+    # 2. A contains agent-bridge, but target repo B's footprint omits agent-bridge -> blocks instead of falling back to A!
+    plugin_dir_a = (footprint_a / "marketplace" / "plugins" / "agent-worktrees").resolve()
+    steps_missing = update_runtime_plan.plan_modules(
+        plugin_dir_a,
+        "linux",
+        None,
+        targets={
+            "agent-bridge": update_runtime._RegisteredPluginTarget(
+                repo_b_missing, update_runtime._PluginActivation.ACTIVE
+            ),
+        },
+    )
+    assert len(steps_missing) == 1
+    assert steps_missing[0].name == "agent-bridge"
+    assert steps_missing[0].status == "payload not installed"
+    assert steps_missing[0].payload == Path()

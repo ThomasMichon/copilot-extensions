@@ -607,17 +607,27 @@ def plan_modules(
                 name, "module_update", pdir, status="SKIPPED (inactive inventory)", required=False,
             )
         else:
-            with _promoted_scope(target_ctx):
-                if target_ctx is not None:
-                    scoped_pdir = reconcile.core_installed_payload_dir(name)
-                    if scoped_pdir is not None:
-                        pdir = scoped_pdir
-                step = plan_module(
-                    name, pdir, platform_name, force=force or name in force_runtimes,
-                    gate_context=target_ctx,
-                    repository_contexts=target.planning_contexts(name) if target else (),
-                    source=sources.get(name) if sources is not None else None,
-                )
+            with _promoted_scope(target_ctx) as active_override:
+                if active_override is not None:
+                    promoted_pdir = active_override.plugin_dir(name)
+                    if promoted_pdir is None:
+                        step = RuntimeUpdateStep(
+                            name, "module_update", Path(), status="payload not installed",
+                        )
+                    else:
+                        step = plan_module(
+                            name, promoted_pdir, platform_name, force=force or name in force_runtimes,
+                            gate_context=target_ctx,
+                            repository_contexts=target.planning_contexts(name) if target else (),
+                            source=sources.get(name) if sources is not None else None,
+                        )
+                else:
+                    step = plan_module(
+                        name, pdir, platform_name, force=force or name in force_runtimes,
+                        gate_context=target_ctx,
+                        repository_contexts=target.planning_contexts(name) if target else (),
+                        source=sources.get(name) if sources is not None else None,
+                    )
         steps.append(step)
     return tuple(steps)
 
