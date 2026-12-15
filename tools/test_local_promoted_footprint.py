@@ -2230,15 +2230,37 @@ def test_host_containerd_and_podman_services_do_not_fail_closed(
         output, candidates, proc_root=fake_proc, uid=1001,
     ) == candidates
 
-    # 5. Caller itself inside that Podman `--cgroups=disabled --cgroupns=host` container under `podman-demo.service`:
-    #    sibling root-owned unreadable processes in the same container are NOT treated as foreign containers.
-    (fake_proc / "self" / "cgroup").write_text("0::/system.slice/podman-demo.service\n", encoding="utf-8")
+    # 5. Host updater running under `update-docker.service` (PID 1 is host `/init.scope`, no container sentinel):
+    #    must NOT classify itself as containerized, so foreign container detection stays active in both scans.
+    (fake_proc / "1").mkdir(exist_ok=True)
+    (fake_proc / "1" / "cgroup").write_text("0::/init.scope\n", encoding="utf-8")
+    (fake_proc / "self" / "cgroup").write_text("0::/system.slice/update-docker.service\n", encoding="utf-8")
     (fake_proc / "self" / "status").write_text("Name:\tpython3\nUid:\t1001\t1001\t1001\t1001\nNSpid:\t42\n", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+    inconclusive_host_svc, _ns_index_host_svc = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_host_svc is True
+
+    # 6. Caller itself inside that Podman `--cgroups=disabled --cgroupns=host` container under `podman-demo.service`:
+    #    PID 1 shares `podman-demo.service` (or `/run/.containerenv` exists), so siblings are NOT foreign containers.
+    (fake_proc / "self" / "cgroup").write_text("0::/system.slice/podman-demo.service\n", encoding="utf-8")
+    (fake_proc / "1" / "cgroup").write_text("0::/system.slice/podman-demo.service\n", encoding="utf-8")
     assert producer_liveness._linux_process_generations(
         output, candidates, proc_root=fake_proc, uid=1001,
     ) == frozenset()
     inconclusive_self, _ns_index_self = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
     assert inconclusive_self is False
+
+    # 6b. Even with `--pid=host` (PID 1 in `/init.scope`), `/run/.containerenv` identifies the caller container.
+    (fake_proc / "1" / "cgroup").write_text("0::/init.scope\n", encoding="utf-8")
+    (fake_proc / "self" / "root" / "run").mkdir(parents=True)
+    (fake_proc / "self" / "root" / "run" / ".containerenv").write_text("", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == frozenset()
+    inconclusive_sentinel, _ns_index_sentinel = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_sentinel is False
 
 
 

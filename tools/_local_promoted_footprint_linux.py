@@ -225,8 +225,38 @@ def _linux_in_foreign_container(
 
 
 def _linux_self_in_container(proc_root: Path) -> bool:
-    """Classify ``/proc/self`` with the same cgroup, NSpid, and runtime-daemon rules as scanned PIDs."""
-    return _linux_in_foreign_container(proc_root / "self", False)
+    """Return True only when ``/proc/self`` has concrete container evidence.
+
+    A service-unit cgroup name alone (e.g. a host updater running under
+    ``update-docker.service``) is not sufficient to disable foreign-container
+    checks; require either a container cgroup scope/subtree, a container rootfs
+    sentinel under ``self/root``, or PID 1 sharing the caller's container-named
+    ``.service`` cgroup.
+    """
+    try:
+        self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        self_cgroup = ""
+    if self_cgroup and _cgroup_indicates_container(self_cgroup):
+        return True
+    self_root = proc_root / "self" / "root"
+    for sentinel in (".dockerenv", "run/.containerenv"):
+        try:
+            if (self_root / sentinel).exists():
+                return True
+        except OSError:
+            pass
+    if self_cgroup and _cgroup_has_container_service_unit(self_cgroup):
+        meta = _linux_proc_status_meta(proc_root / "self")
+        comm = _linux_proc_comm(proc_root / "self", meta)
+        if comm not in _HOST_CONTAINER_RUNTIME_COMMS:
+            try:
+                pid1_cgroup = (proc_root / "1" / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
+            except OSError:
+                pid1_cgroup = ""
+            if pid1_cgroup and pid1_cgroup == self_cgroup:
+                return True
+    return False
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
