@@ -803,13 +803,16 @@ class CoreV2SessionFacade(
                 self, sid, reap_host=reap_host, allow_background_recovery=allow_background_recovery, dedup_key=dedup_key,
             )
         actor = await self._ensure_actor_for_record(record)
+        can_adopt_for_stop = not reap_host and not _automatic_reap and cancel_turn
         if not force:
             from agent_bridge.session_manager import SessionBusyError
             if (reap_host or _automatic_reap) and sid in self._reattach_pending:
                 raise SessionBusyError(sid, ["reattach_pending"])
             if _automatic_reap and sid in self._adopted_hosts:
                 raise SessionBusyError(sid, ["adopted_turn"])
-            if busy_items := self._active_async_busy_items(sid, actor):
+            if busy_items := self._active_async_busy_items(
+                sid, actor, include_in_flight=(reap_host or _automatic_reap), allow_unadopted=can_adopt_for_stop,
+            ):
                 raise SessionBusyError(sid, busy_items)
 
         self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1
@@ -829,7 +832,7 @@ class CoreV2SessionFacade(
                 if cancel_turn:
                     from .adopted_reconcile import adopt_reattached_for_stop
 
-                    await adopt_reattached_for_stop(self, sid, actor, record)
+                    await adopt_reattached_for_stop(self, sid, actor, record, check_busy=(not force))
                 driver = actor.driver
                 client = getattr(driver, "acp_client", None) if driver is not None else None
                 force_adopted = (
@@ -949,7 +952,7 @@ class CoreV2SessionFacade(
                     elif actor.snapshot().state is not SessionState.STOPPED:
                         from agent_bridge.session_manager import SessionBusyError
                         raise SessionBusyError(sid, [])
-                busy_items = self._active_async_busy_items(sid, actor)
+                busy_items = self._active_async_busy_items(sid, actor, include_in_flight=True)
                 if busy_items:
                     from agent_bridge.session_manager import SessionBusyError
                     raise SessionBusyError(sid, busy_items)
@@ -970,7 +973,7 @@ class CoreV2SessionFacade(
                         or self._oldest_legacy_managed_created_at(sid) is not None
                         or self._registry.peek_next_admitted_turn(sid) is not None
                         or bool(self._registry.list_pending_receipt_turns(sid))
-                        or bool(self._active_async_busy_items(sid, actor))
+                        or bool(self._active_async_busy_items(sid, actor, include_in_flight=True))
                         or sid in self._adopted_hosts
                         or sid in self._reattach_pending
                         # The caller's own eligibility, re-checked after every await above.

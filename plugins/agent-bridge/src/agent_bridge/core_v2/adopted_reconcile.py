@@ -253,6 +253,8 @@ async def adopt_reattached_for_stop(
     sid: str,
     actor: SessionActor,
     record: Any,
+    *,
+    check_busy: bool = False,
 ) -> None:
     """Reattach and connect an ACP driver inside an explicit non-reaping stop so cancel can reach the Host."""
     from .transports import TransportUnavailableError
@@ -271,21 +273,26 @@ async def adopt_reattached_for_stop(
             )
     needs_connect = reattached or (
         actor.driver is not None
-        and actor.reattached_host
         and hasattr(actor.driver, "acp_client")
         and getattr(actor.driver, "acp_client", None) is None
     )
     if needs_connect:
-        adopted_ok = await facade._adopt_if_reattached(
+        _acp_sid, adopted_ok = await complete_reattached_host_adoption(
+            facade,
             sid,
             actor,
-            acp_session_id=record.acp_session_id,
+            record.acp_session_id,
             allow_stopping=True,
         )
         if not adopted_ok:
             raise TransportUnavailableError(
                 f"Cannot cancel active turn on {sid}: ACP connection could not be adopted"
             )
+    if check_busy:
+        from agent_bridge.session_manager import SessionBusyError
+
+        if busy_after := facade._active_async_busy_items(sid, actor):
+            raise SessionBusyError(sid, busy_after)
 
 
 async def inspect_adopted_hosts_due(
@@ -460,14 +467,21 @@ def active_async_busy_items(
     facade: CoreV2SessionFacade,
     session_id: str,
     actor: SessionActor | None,
+    *,
+    include_in_flight: bool = False,
+    allow_unadopted: bool = False,
 ) -> list[str]:
     """Return active async obligations (subagents, shells, schedules, subscriptions) for a v2 session."""
-    from agent_bridge.session_activity import active_status_subscriptions
+    from agent_bridge.session_activity import (
+        _has_live_continuation,
+        _pending_tool_ids,
+        active_status_subscriptions,
+    )
 
     items: list[str] = list(facade._active_background_tasks(actor))
     driver = actor.driver if actor is not None else None
     client = getattr(driver, "acp_client", None) if driver is not None else None
-    if driver is not None and hasattr(driver, "acp_client") and client is None:
+    if not allow_unadopted and driver is not None and hasattr(driver, "acp_client") and client is None:
         # Attached Host whose ACP client is not yet connected/restored cannot be
         # assumed empty: fail closed until adoption restores durable activity.
         items.append("unadopted_host")
@@ -478,6 +492,10 @@ def active_async_busy_items(
         scheds = getattr(client, "active_schedules", None)
         if isinstance(scheds, list):
             items.extend(f"schedule:{s}" for s in scheds)
+        if include_in_flight:
+            items.extend(f"tool:{tid}" for tid in _pending_tool_ids(client))
+            if _has_live_continuation(client):
+                items.append("out_of_turn_continuation")
     rec = facade._registry.get(session_id)
     acp_sid = rec.acp_session_id if rec is not None else None
     for sub_id in active_status_subscriptions(facade._legacy_db(), session_id, acp_sid):

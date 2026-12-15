@@ -329,7 +329,7 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
                 or bool(facade._registry.list_pending_receipt_turns(sid))
                 or sid in facade._adopted_hosts
                 or sid in facade._reattach_pending
-                or bool(facade._active_async_busy_items(sid, actor))
+                or bool(facade._active_async_busy_items(sid, actor, include_in_flight=True))
             )
 
         for rec in facade._registry.list_all():

@@ -470,7 +470,7 @@ class _SessionLifecycleMixin:
 
         require_automatic_reap()
         if not force:
-            assert_not_busy_for_stop(session, self, if_quiescent=if_quiescent, exact=exact)
+            assert_not_busy_for_stop(session, self, if_quiescent=if_quiescent, exact=exact, reap_host=reap_host)
 
         if allow_background_recovery is None:
             allow_background_recovery = not cancel_turn
@@ -499,7 +499,7 @@ class _SessionLifecycleMixin:
             require_exact_stop(before_teardown=True)
             if defer_stop_intent:
                 if not force:
-                    assert_not_busy_for_stop(session, self, if_quiescent=if_quiescent, exact=exact, own_stopping_count=1)
+                    assert_not_busy_for_stop(session, self, if_quiescent=if_quiescent, exact=exact, own_stopping_count=1, reap_host=reap_host)
                 if exact or (not allow_background_recovery and not _pending_retry):
                     stop_token = self._db.request_cold_recovery_stop(session_id, exact_stop=exact)
                     session.background_recovery_enabled = False

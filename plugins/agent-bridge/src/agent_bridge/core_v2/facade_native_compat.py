@@ -70,7 +70,7 @@ class _FacadeNativeCompatMixin:
                 raise ValueError("native_end_owner_unsupported")
 
             actor = await facade._ensure_actor_for_record(fresh)
-            busy_items = facade._active_async_busy_items(sid, actor)
+            busy_items = facade._active_async_busy_items(sid, actor, include_in_flight=if_idle)
             if busy_items:
                 raise SessionBusyError(sid, busy_items)
 
@@ -120,7 +120,7 @@ class _FacadeNativeCompatMixin:
                                 or facade._registry.count_pending_prompts(sid) > 0
                                 or facade._registry.peek_next_admitted_turn(sid) is not None
                                 or bool(facade._registry.list_pending_receipt_turns(sid))
-                                or bool(facade._active_async_busy_items(sid, actor))
+                                or bool(facade._active_async_busy_items(sid, actor, include_in_flight=True))
                                 or sid in facade._adopted_hosts
                                 or sid in facade._reattach_pending
                             ),

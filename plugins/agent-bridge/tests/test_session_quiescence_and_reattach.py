@@ -1273,4 +1273,86 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     with pytest.raises(SessionBusyError):
         await f_idle.end_session_if_idle(sid_idle)
     assert len(t_idle.live_regs) == 1
+
+    # 6. Restored unfinished tool call blocks quiescence & conditional parking before completion arrives.
+    pend_dir = tmp_path / "pend"
+    pend_dir.mkdir()
+    db_p = Database(pend_dir / "s.db")
+    reg_p = SessionRegistryStore(pend_dir / "reg_pend.db")
+    sid_pend = "v2-pending-tool-park"
+    _seed_record(reg_p, pend_dir, sid_pend, state=SessionState.IDLE, bg_recovery=True)
+    t_pend = _Transport(live_regs=[HostRegistration(sid_pend, _LAUNCH_A, 52042, 4272, 10, _BOOT_ID)])
+    c_pend = AcpClient()
+    f_pend = _make_facade(pend_dir, reg_p, host, t_pend, db=db_p, acp_client=c_pend)
+    f_pend._event_log_for(sid_pend).append(
+        "tool_call_start",
+        {"tool_call_id": "pend-tc-1", "title": "manage_schedule", "raw_input": {"action": "create", "interval": "5m", "prompt": "p"}},
+    )
+    db_p.flush()
+    assert await f_pend.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+    q_pend = evaluate_session_quiescence(f_pend.get_session(sid_pend), f_pend)
+    assert q_pend.quiescent is False and "pending_tools" in q_pend.busy_reasons
+    with pytest.raises(SessionBusyError):
+        await f_pend.stop_session(sid_pend, force=False, reap_host=True, if_quiescent=True)
+    with pytest.raises(SessionBusyError):
+        await f_pend.stop_session(sid_pend, force=False, reap_host=True)
+
+    # 7. Auto-woken parent out-of-turn continuation blocks quiescence & parking even after background work clears.
+    c_pend._activity.pending_tool_starts.clear()
+    c_pend._out_of_turn_open = True
+    q_cont = evaluate_session_quiescence(f_pend.get_session(sid_pend), f_pend)
+    assert q_cont.quiescent is False and "out_of_turn_continuation" in q_cont.busy_reasons
+    with pytest.raises(SessionBusyError):
+        await f_pend.stop_session(sid_pend, force=False, reap_host=True, if_quiescent=True)
+    c_pend._out_of_turn_open = False
+    assert evaluate_session_quiescence(f_pend.get_session(sid_pend), f_pend).quiescent is True
+
+    # 8. Already-attached driver with acp_client=None lets explicit non-reaping stop connect & cancel turn.
+    sid_att = "v2-attached-unconnected"
+    _seed_record(reg_p, pend_dir, sid_att, state=SessionState.RUNNING, bg_recovery=True)
+    t_att = _Transport(live_regs=[HostRegistration(sid_att, _LAUNCH_A, 52043, 4273, 10, _BOOT_ID)])
+    att_connects: list[bool] = []
+    att_cancels: list[bool] = []
+
+    class _AttachedUnconnectedDriver:
+        def __init__(self, conn: ConnectedHost) -> None:
+            self._connected = conn
+            self.last_acked = 0
+            self.acp_client: AcpClient | None = None
+
+        async def connect(self, *, adopt: bool = False) -> str:
+            att_connects.append(adopt)
+            self.acp_client = AcpClient()
+            return f"acp-{sid_att}"
+
+        async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]:
+            _ = (prompt, dedup_key)
+            return {"stop_reason": "end_turn"}
+
+        async def interrupt(self, *, force: bool = False) -> None:
+            if self.acp_client is not None:
+                att_cancels.append(force)
+
+        async def close(self) -> None:
+            await self._connected.close()
+
+    async def _att_fn(_h: str, _p: int, _r: HostRegistration, _t: Any) -> _Attachment:
+        return _Attachment(client=host)
+
+    eng_att = SessionEngine(
+        pend_dir / "ops_att.db",
+        reconciler=RegistrationReconciler(attach_fn=_att_fn),
+        driver_factory=lambda c: _AttachedUnconnectedDriver(c),
+    )
+    f_att = CoreV2SessionFacade(
+        legacy_manager=_LegacyStub(), engine=eng_att, registry=reg_p,
+        transport_factory=lambda _s, _m: t_att, enabled=True,
+    )
+    actor_att = await f_att._ensure_actor_for_record(reg_p.get(sid_att))  # type: ignore[arg-type]
+    assert await actor_att.try_reattach(passive=True) is not None
+    assert actor_att.driver is not None and getattr(actor_att.driver, "acp_client", None) is None
+    await f_att.stop_session(sid_att, force=False, reap_host=False, cancel_turn=True)
+    assert att_connects == [True]
+    assert att_cancels == [True]
+    db_p.close()
     db.close()

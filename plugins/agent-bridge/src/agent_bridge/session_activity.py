@@ -691,6 +691,23 @@ def _pending_interaction_count(client: Any) -> int:
     return total
 
 
+def _pending_tool_ids(client: Any) -> list[str]:
+    tracker = getattr(client, "_activity", None) if client is not None else None
+    pending = getattr(tracker, "pending_tool_starts", None) if tracker is not None else None
+    if isinstance(pending, Mapping):
+        return sorted(k for k in pending if isinstance(k, str) and k)
+    return []
+
+
+def _has_live_continuation(client: Any) -> bool:
+    if client is None:
+        return False
+    return bool(
+        getattr(client, "_out_of_turn_open", False)
+        or getattr(client, "_prompt_in_flight", False)
+    )
+
+
 @dataclass(frozen=True)
 class SessionQuiescence:
     """Computed quiescence/parkability snapshot for one Bridge session."""
@@ -702,14 +719,20 @@ class SessionQuiescence:
     active_background_shells: list[str] = field(default_factory=list)
     active_schedules: list[str] = field(default_factory=list)
     active_subscriptions: list[str] = field(default_factory=list)
+    pending_tools: list[str] = field(default_factory=list)
+    out_of_turn_continuation: bool = False
     busy_reasons: list[str] = field(default_factory=list)
 
-    def async_busy_items(self) -> list[str]:
+    def async_busy_items(self, *, include_in_flight: bool = False) -> list[str]:
         """Return concrete identifiers of active async obligations for ``SessionBusyError``."""
         items: list[str] = list(self.active_background_tasks)
         items.extend(f"shell:{sid}" for sid in self.active_background_shells)
         items.extend(f"schedule:{sid}" for sid in self.active_schedules)
         items.extend(f"subscription:{sid}" for sid in self.active_subscriptions)
+        if include_in_flight:
+            items.extend(f"tool:{tid}" for tid in self.pending_tools)
+            if self.out_of_turn_continuation:
+                items.append("out_of_turn_continuation")
         return items
 
 
@@ -825,6 +848,8 @@ def evaluate_session_quiescence(
             except Exception:
                 pass
     interactions = _pending_interaction_count(client)
+    pending_tools = _pending_tool_ids(client)
+    live_continuation = _has_live_continuation(client)
 
     reasons: list[str] = []
     if is_stopping:
@@ -839,6 +864,8 @@ def evaluate_session_quiescence(
         reasons.append("adopted_turn")
     if status == SessionStatus.RUNNING and not reattach_pending and not adopted_turn:
         reasons.append("running_turn")
+    elif live_continuation and not reattach_pending and not adopted_turn:
+        reasons.append("out_of_turn_continuation")
     if status not in (SessionStatus.IDLE, SessionStatus.RUNNING, SessionStatus.STARTING) and not is_stopping:
         reasons.append(f"state:{status.value}")
     if queued > 0:
@@ -851,6 +878,8 @@ def evaluate_session_quiescence(
         reasons.append("active_schedules")
     if subscriptions:
         reasons.append("active_subscriptions")
+    if pending_tools:
+        reasons.append("pending_tools")
     if interactions > 0:
         reasons.append("pending_interaction")
 
@@ -863,6 +892,8 @@ def evaluate_session_quiescence(
         active_background_shells=bg_shells,
         active_schedules=schedules,
         active_subscriptions=subscriptions,
+        pending_tools=pending_tools,
+        out_of_turn_continuation=live_continuation,
         busy_reasons=reasons,
     )
 
@@ -874,12 +905,13 @@ def assert_not_busy_for_stop(
     if_quiescent: bool = False,
     exact: bool = False,
     own_stopping_count: int = 0,
+    reap_host: bool = False,
 ) -> None:
     """Raise ``SessionBusyError`` if ``session`` holds active async obligations (or is non-quiescent)."""
     from .session_manager import SessionBusyError
 
     q = evaluate_session_quiescence(session, manager, own_stopping_count=own_stopping_count)
-    busy_items = q.async_busy_items()
+    busy_items = q.async_busy_items(include_in_flight=(if_quiescent or reap_host))
     if busy_items or (if_quiescent and not q.quiescent):
         if not exact:
             session._stop_requested = False

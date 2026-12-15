@@ -212,10 +212,23 @@ class _FacadeOpsMixin:
             return ["background"]
         return []
 
-    def _active_async_busy_items(self, session_id: str, actor: SessionActor | None) -> list[str]:
+    def _active_async_busy_items(
+        self,
+        session_id: str,
+        actor: SessionActor | None,
+        *,
+        include_in_flight: bool = False,
+        allow_unadopted: bool = False,
+    ) -> list[str]:
         from .adopted_reconcile import active_async_busy_items
 
-        return active_async_busy_items(cast("CoreV2SessionFacade", self), session_id, actor)
+        return active_async_busy_items(
+            cast("CoreV2SessionFacade", self),
+            session_id,
+            actor,
+            include_in_flight=include_in_flight,
+            allow_unadopted=allow_unadopted,
+        )
 
     async def _adopt_if_reattached(
         self,
@@ -840,7 +853,7 @@ class _FacadeOpsMixin:
                 or facade._has_active_turn_task(sid)
                 or sid in facade._adopted_hosts
                 or sid in facade._reattach_pending
-                or bool(facade._active_async_busy_items(sid, actor))
+                or bool(facade._active_async_busy_items(sid, actor, include_in_flight=True))
                 or (
                     record.venue_id != "local"
                     and (
