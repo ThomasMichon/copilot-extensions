@@ -37,13 +37,10 @@ from .legacy_runtime_prune_io import (
     _default_group_exists,
     _default_process_alive,
     _default_process_domain,
-    _has_live_process_referencing_path,
     _IndirectPathError,
     _is_contained_ordinary,
     _iter_scandir_bounded,
     _latest_mtime,
-    _path_referenced_by_launchers,
-    _prune_unused_tool_dir,
     _read_selector_text,
     _remove_if_empty_dir,
     _RunState,
@@ -55,6 +52,11 @@ from .legacy_runtime_prune_managed import (
     FAILED_MIN_AGE_SECONDS,
     _drain_detached_dir,
     _prune_managed_runtime_root,
+)
+from .legacy_runtime_prune_refs import (
+    _is_candidate_in_use,
+    _path_referenced_by_launchers,
+    _prune_unused_tool_dir,
 )
 from .runtime_identity import running_payload_dir, runtime_scripts
 from .self_install_runtime import load_runtime_installer
@@ -201,6 +203,12 @@ def _prune_orphaned_snapshots(app_root: Path, state: _RunState) -> None:
             if state.exhausted():
                 return
             candidate = snapshots_dir / name
+            snapshot_needles = (f"snapshots/{name}", f"snapshots\\{name}")
+            in_use = _is_candidate_in_use(app_root, candidate, snapshot_needles, state)
+            if in_use is not None:
+                if not state.budget_exhausted:
+                    state.skip(candidate, in_use)
+                continue
             detached: Path | None = None
             # Acquire construction, retention, selector-publication, and redirect-publication
             # ownership before revalidating protection and detaching outside the locks.
@@ -237,6 +245,10 @@ def _prune_orphaned_snapshots(app_root: Path, state: _RunState) -> None:
                     continue
                 latest_locked = _latest_mtime(candidate, state)
                 if latest_locked is None or state.now - latest_locked < state.min_age_seconds:
+                    continue
+                if _path_referenced_by_launchers(app_root, candidate, snapshot_needles, state):
+                    if not state.budget_exhausted:
+                        state.skip(candidate, "referenced-by-launcher")
                     continue
                 if not os.path.lexists(pruning_dir):
                     pruning_dir.mkdir(exist_ok=True)
@@ -293,12 +305,10 @@ def _prune_legacy_venvs(
         latest = _latest_mtime(candidate, state)
         if latest is None or state.now - latest < state.min_age_seconds:
             continue
-        if _has_live_process_referencing_path(candidate, state):
-            state.skip(candidate, "active-process-consumer")
-            continue
-        if _path_referenced_by_launchers(app_root, candidate, (candidate.name,), state):
+        in_use = _is_candidate_in_use(app_root, candidate, (candidate.name,), state)
+        if in_use is not None:
             if not state.budget_exhausted:
-                state.skip(candidate, "referenced-by-launcher")
+                state.skip(candidate, in_use)
             continue
         with _try_hold_file_lock(app_root / ".install.lock", create=False) as install_ok:
             if not install_ok:
@@ -748,12 +758,11 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
             latest = _latest_mtime(legacy_venv, state)
             if latest is None or state.now - latest < state.min_age_seconds:
                 continue
-            if _has_live_process_referencing_path(legacy_venv, state):
-                state.skip(legacy_venv, "active-process-consumer")
-                continue
-            if _path_referenced_by_launchers(engine_root, legacy_venv, (legacy_venv.name,), state):
+            launcher_root = engine_root.parent if engine_root.name == "engine" else engine_root
+            in_use = _is_candidate_in_use(launcher_root, legacy_venv, (legacy_venv.name,), state)
+            if in_use is not None:
                 if not state.budget_exhausted:
-                    state.skip(legacy_venv, "referenced-by-launcher")
+                    state.skip(legacy_venv, in_use)
                 continue
             with _try_hold_file_lock(engine_root / ".install.lock", create=False) as install_ok:
                 if not install_ok:
@@ -800,18 +809,17 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
                 return
             candidate = versions_dir / name
             # Protect foreground engines (including on macOS without /proc) and
-            # launcher-embedded slot interpreter paths before detaching.
-            if _has_live_process_referencing_path(candidate, state):
-                state.skip(candidate, "active-process-consumer")
-                continue
-            if _path_referenced_by_launchers(
-                engine_root,
+            # launcher-embedded or symlinked slot interpreter paths before detaching.
+            launcher_root = engine_root.parent if engine_root.name == "engine" else engine_root
+            in_use = _is_candidate_in_use(
+                launcher_root,
                 candidate,
                 (f"versions/{name}", f"versions\\{name}"),
                 state,
-            ):
+            )
+            if in_use is not None:
                 if not state.budget_exhausted:
-                    state.skip(candidate, "referenced-by-launcher")
+                    state.skip(candidate, in_use)
                 continue
             detached: Path | None = None
             with ExitStack() as held:

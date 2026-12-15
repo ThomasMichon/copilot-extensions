@@ -1,0 +1,587 @@
+"""Process census and launcher-reference guards for legacy runtime pruning."""
+
+from __future__ import annotations
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from .footprint_migration_copy import classify, indirect
+from .footprint_migration_processes import ProcessInfo
+from .footprint_migration_state import suite_root
+from .legacy_runtime_prune_io import (
+    _SCAN_CHECK_INTERVAL,
+    VENDORED_TOOL_FILES,
+    _has_external_uv,
+    _is_contained_ordinary,
+    _iter_scandir_bounded,
+    _latest_mtime,
+    _RunState,
+    _safe_remove_tree,
+    _try_hold_file_lock,
+)
+
+_LAUNCHER_SUFFIXES = (".ps1", ".sh", ".cmd", ".bat", ".env", ".service", ".plist")
+_MAX_LAUNCHER_BYTES = 256 * 1024
+_VENV_ENV_KEYS = frozenset({
+    "PATH", "VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH", "UV_PROJECT_ENVIRONMENT",
+})
+_POTENTIAL_VENV_EXE_PREFIXES = (
+    "python", "py.", "py3", "uv", "pip", "agent-", "worktree-manager",
+    "fleet-manager", "budget-guidance", "pwsh", "powershell", "cmd.",
+    "bash", "sh.",
+)
+
+
+def _parse_proc_status_uids(text: str) -> tuple[int, ...] | None:
+    """Parse ``Uid:`` fields from Linux ``/proc/<pid>/status``, or ``None`` if invalid."""
+    for line in text.splitlines():
+        if line.startswith("Uid:"):
+            parts = line.split()[1:]
+            if not parts:
+                return None
+            try:
+                return tuple(int(part) for part in parts)
+            except ValueError:
+                return None
+    return None
+
+
+def _parse_proc_environ(raw: bytes) -> dict[str, str]:
+    """Extract only venv-relevant variables from NUL-delimited ``/proc/<pid>/environ``."""
+    found: dict[str, str] = {}
+    for item in raw.split(b"\x00"):
+        if b"=" not in item:
+            continue
+        key_b, val_b = item.split(b"=", 1)
+        key = key_b.decode("utf-8", errors="ignore")
+        if key in _VENV_ENV_KEYS:
+            found[key] = val_b.decode("utf-8", errors="ignore")
+    return found
+
+
+def _enumerate_linux_proc(
+    proc_root: Path, my_uid: int, state: _RunState
+) -> list[ProcessInfo] | None:
+    """Enumerate Linux ``/proc`` processes using ``status`` UIDs, CWD, and venv env vars."""
+    from .footprint_migration_processes import linux_command
+
+    linux_result: list[ProcessInfo] = []
+    try:
+        with os.scandir(proc_root) as listing:
+            scanned = 0
+            for proc_entry in listing:
+                if scanned % _SCAN_CHECK_INTERVAL == 0 and state.expired():
+                    return None
+                scanned += 1
+                if not proc_entry.name.isdigit():
+                    continue
+                pid = int(proc_entry.name)
+                proc_path = Path(proc_entry.path)
+                # Read credentials from /proc/<pid>/status rather than /proc/<pid>
+                # directory ownership, because non-dumpable processes owned by the
+                # current user have root-owned /proc/<pid> directories on Linux.
+                try:
+                    status_text = (proc_path / "status").read_text(
+                        encoding="utf-8", errors="replace"
+                    )
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except OSError:
+                    linux_result.append(ProcessInfo(pid, 0, None, None))
+                    continue
+                uids = _parse_proc_status_uids(status_text)
+                if uids is None:
+                    linux_result.append(ProcessInfo(pid, 0, None, None))
+                    continue
+                if my_uid not in uids:
+                    continue
+                try:
+                    stat_text = (proc_path / "stat").read_text(
+                        encoding="utf-8", errors="replace"
+                    )
+                    fields = stat_text[stat_text.rindex(")") + 2 :].split()
+                    parent, started = int(fields[1]), int(fields[19])
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except (OSError, ValueError, IndexError):
+                    linux_result.append(ProcessInfo(pid, 0, None, None))
+                    continue
+                try:
+                    proc_exe: str | None = os.readlink(proc_path / "exe")
+                except OSError:
+                    proc_exe = None
+                try:
+                    proc_cmd, proc_argv = linux_command((proc_path / "cmdline").read_bytes())
+                except OSError:
+                    proc_cmd, proc_argv = None, None
+                try:
+                    proc_cwd: str | None = os.readlink(proc_path / "cwd")
+                except OSError:
+                    proc_cwd = None
+                try:
+                    proc_env: dict[str, str] | None = _parse_proc_environ(
+                        (proc_path / "environ").read_bytes()
+                    )
+                except OSError:
+                    proc_env = None
+                state._linux_proc_meta[pid] = (proc_cwd, proc_env)
+                linux_result.append(
+                    ProcessInfo(pid, parent, proc_exe, proc_cmd, started, proc_argv)
+                )
+    except OSError:
+        return None
+    return linux_result
+
+
+def _bounded_enumerate_processes(state: _RunState) -> list[ProcessInfo] | None:
+    """Deadline-aware cross-platform process census; returns ``None`` on expiry or failure."""
+    if state.expired():
+        return None
+    if sys.platform == "win32":
+        import ctypes as c
+        from ctypes import wintypes as w
+
+        from .windows_daemon_observation import (
+            _close,
+            _native,
+            _ProcessEntry,
+            process_command_line,
+        )
+
+        native = _native()
+        kernel = native.k
+        kernel.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+        kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
+        kernel.Process32FirstW.argtypes = [w.HANDLE, c.POINTER(_ProcessEntry)]
+        kernel.Process32FirstW.restype = w.BOOL
+        kernel.Process32NextW.argtypes = [w.HANDLE, c.POINTER(_ProcessEntry)]
+        kernel.Process32NextW.restype = w.BOOL
+        kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+        kernel.OpenProcess.restype = w.HANDLE
+        kernel.QueryFullProcessImageNameW.argtypes = [
+            w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD),
+        ]
+        kernel.QueryFullProcessImageNameW.restype = w.BOOL
+
+        snapshot_handle = kernel.CreateToolhelp32Snapshot(2, 0)
+        if snapshot_handle == c.c_void_p(-1).value:
+            return None
+        entries: list[tuple[int, int, str]] = []
+        try:
+            entry = _ProcessEntry()
+            entry.size = c.sizeof(entry)
+            if not kernel.Process32FirstW(snapshot_handle, c.byref(entry)):
+                return None
+            while True:
+                if len(entries) % _SCAN_CHECK_INTERVAL == 0 and state.expired():
+                    return None
+                entries.append(
+                    (int(entry.pid), int(entry.parent), str(entry.name).casefold())
+                )
+                if not kernel.Process32NextW(snapshot_handle, c.byref(entry)):
+                    break
+        finally:
+            _close(native, snapshot_handle)
+
+        result: list[ProcessInfo] = []
+        for idx, (pid, parent, exe_name) in enumerate(entries):
+            if idx % 16 == 0 and state.expired():
+                return None
+            if pid in (0, 4):
+                continue
+            handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                last_error = c.get_last_error()
+                if last_error == 87:  # ERROR_INVALID_PARAMETER -> exited
+                    continue
+                # On Windows, SYSTEM/PPL services (e.g. Defender, csrss) deny OpenProcess
+                # while CreateToolhelp32Snapshot still supplies their executable basename.
+                # Retain unreadable attribution for any unknown or Python/shell/agent binary;
+                # treat unrelated OS binaries as known non-consumers by recording their basename.
+                if last_error == 5 and exe_name and not exe_name.startswith(
+                    _POTENTIAL_VENV_EXE_PREFIXES
+                ):
+                    result.append(ProcessInfo(pid, parent, exe_name, None))
+                    continue
+                result.append(ProcessInfo(pid, parent, None, None))
+                continue
+            exe: str | None = None
+            try:
+                size = w.DWORD(32768)
+                buf = c.create_unicode_buffer(size.value)
+                if kernel.QueryFullProcessImageNameW(handle, 0, buf, c.byref(size)):
+                    exe = buf.value or None
+            finally:
+                _close(native, handle)
+            try:
+                command: str | None = process_command_line(pid)
+            except OSError:
+                command = None
+            result.append(ProcessInfo(pid, parent, exe, command))
+        return result
+
+    if sys.platform.startswith("linux") and Path("/proc/self/stat").exists():
+        return _enumerate_linux_proc(Path("/proc"), os.getuid(), state)
+
+    remaining = state.deadline - state.monotonic()
+    if remaining <= 0:
+        state.budget_exhausted = True
+        return None
+    try:
+        completed = subprocess.run(
+            ["ps", "-u", str(os.getuid()), "-ww", "-o", "pid=,ppid=,command="],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=remaining,
+        )
+    except (OSError, subprocess.SubprocessError):
+        if state.monotonic() >= state.deadline:
+            state.budget_exhausted = True
+        return None
+    ps_result: list[ProcessInfo] = []
+    for line in completed.stdout.splitlines():
+        if state.expired():
+            return None
+        fields = line.split(None, 2)
+        if len(fields) < 2 or not fields[0].isdigit() or not fields[1].isdigit():
+            continue
+        command_str = fields[2] if len(fields) > 2 else None
+        ps_result.append(ProcessInfo(int(fields[0]), int(fields[1]), None, command_str))
+    return ps_result
+
+
+def _strip_win_extended_prefix(raw: str) -> str:
+    if raw.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + raw[8:]
+    if raw.startswith("\\\\?\\"):
+        return raw[4:]
+    return raw
+
+
+def _extract_argv0(proc: ProcessInfo) -> str | None:
+    if proc.argv:
+        return proc.argv[0] or None
+    if not proc.cmdline:
+        return None
+    stripped = proc.cmdline.strip()
+    if not stripped:
+        return None
+    if stripped[0] in ("'", '"'):
+        end = stripped.find(stripped[0], 1)
+        if end > 1:
+            return stripped[1:end]
+    return stripped.split(None, 1)[0]
+
+
+def _is_python_token(value: str | None) -> bool:
+    if not value:
+        return False
+    base = value.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    return base == "py" or base.startswith(("python", "pypy", "py3"))
+
+
+def _text_matches_target(
+    text: str, target_norm: str, target_slash: str, prefixes: tuple[str, str]
+) -> bool:
+    folded = os.path.normcase(text)
+    folded_slash = folded.replace("\\", "/")
+    return (
+        folded == target_norm
+        or folded_slash == target_slash
+        or any(p in folded or p in folded_slash for p in prefixes)
+        or target_norm in folded
+        or target_slash in folded_slash
+    )
+
+
+def _resolve_posix_path_lookup(
+    name: str, path_env: str, cwd: str | None
+) -> tuple[str | None, bool]:
+    """Resolve a bare POSIX executable name along ``PATH`` without following symlinks."""
+    for segment in path_env.split(":"):
+        if not segment or not segment.startswith("/"):
+            if cwd is None:
+                return None, False
+            base_dir = cwd if not segment else os.path.normpath(os.path.join(cwd, segment))
+        else:
+            base_dir = segment
+        candidate = os.path.normpath(os.path.join(base_dir, name))
+        if os.path.lexists(candidate):
+            return candidate, True
+    return None, False
+
+
+def _link_target_references_path(
+    link_path: Path, target: Path, needles: tuple[str, ...]
+) -> bool:
+    """Inspect symlink/reparse destinations without reading contents; fail closed on errors."""
+    target_norm = os.path.normcase(os.path.abspath(str(target)))
+    target_slash = target_norm.replace("\\", "/")
+    prefixes = (target_norm + os.sep, target_slash + "/")
+    current = link_path
+    seen: set[str] = set()
+    for _ in range(8):
+        key = os.path.normcase(str(current))
+        if key in seen:
+            return False
+        seen.add(key)
+        try:
+            raw = os.readlink(current)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True
+        cleaned = _strip_win_extended_prefix(raw)
+        resolved = (
+            os.path.normpath(cleaned)
+            if os.path.isabs(cleaned)
+            else os.path.normpath(os.path.join(str(current.parent), cleaned))
+        )
+        for text in (cleaned, resolved):
+            if _text_matches_target(text, target_norm, target_slash, prefixes):
+                return True
+            folded = text.casefold()
+            folded_slash = folded.replace("\\", "/")
+            if any(needle in folded or needle in folded_slash for needle in needles):
+                return True
+        next_path = Path(resolved)
+        if not os.path.lexists(next_path) or not indirect(next_path):
+            return False
+        current = next_path
+    return True
+
+
+def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
+    """Fail-closed check whether any live process executes from or references ``target``."""
+    processes = state.processes()
+    if processes is None:
+        return True
+    target_norm = os.path.normcase(os.path.abspath(str(target)))
+    target_slash = target_norm.replace("\\", "/")
+    prefixes = (
+        target_norm + os.sep,
+        target_slash + "/",
+    )
+    my_pid = os.getpid()
+    for idx, proc in enumerate(processes):
+        if idx % _SCAN_CHECK_INTERVAL == 0 and state.expired():
+            return True
+        if proc.pid == my_pid:
+            own_paths = [
+                sys.executable,
+                sys.prefix,
+                sys.base_prefix,
+                *(os.environ.get(k, "") for k in ("VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH")),
+            ]
+            try:
+                own_paths.append(os.getcwd())
+            except OSError:
+                pass
+            if any(
+                text and _text_matches_target(text, target_norm, target_slash, prefixes)
+                for text in own_paths
+            ):
+                return True
+            continue
+        candidates: list[str] = []
+        if proc.exe:
+            candidates.append(proc.exe)
+        if proc.cmdline:
+            candidates.append(proc.cmdline)
+        if proc.argv:
+            candidates.extend(proc.argv)
+        cwd, env_vars = state._linux_proc_meta.get(proc.pid, (None, None))
+        if cwd:
+            candidates.append(cwd)
+        if env_vars:
+            for key in ("VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH", "UV_PROJECT_ENVIRONMENT"):
+                val = env_vars.get(key)
+                if val:
+                    candidates.append(val)
+        argv0 = _extract_argv0(proc)
+        is_posix_proc = (
+            sys.platform != "win32"
+            or (proc.exe is not None and proc.exe.startswith("/"))
+            or (
+                proc.exe is None
+                and argv0 is not None
+                and not (len(argv0) >= 2 and argv0[1] == ":")
+                and "\\" not in argv0
+            )
+        )
+        resolved_argv0: str | None = None
+        argv0_attributed = False
+        if argv0 and is_posix_proc:
+            if argv0.startswith("/"):
+                resolved_argv0 = os.path.normpath(argv0)
+                argv0_attributed = True
+            elif "/" in argv0:
+                if cwd is not None:
+                    resolved_argv0 = os.path.normpath(os.path.join(cwd, argv0))
+                    argv0_attributed = True
+            elif env_vars is not None and "PATH" in env_vars:
+                resolved_argv0, argv0_attributed = _resolve_posix_path_lookup(
+                    argv0, env_vars["PATH"], cwd
+                )
+            if resolved_argv0:
+                candidates.append(resolved_argv0)
+                resolved_path = Path(resolved_argv0)
+                if os.path.lexists(resolved_path) and indirect(resolved_path):
+                    if _link_target_references_path(resolved_path, target, ()):
+                        return True
+        if not candidates:
+            # Unreadable process attribution: harmless only if the PID already exited.
+            if proc.pid in (0, 4) and sys.platform == "win32":
+                continue
+            try:
+                if state.process_alive(proc.pid):
+                    return True
+            except OSError:
+                return True
+            continue
+        if any(
+            _text_matches_target(text, target_norm, target_slash, prefixes)
+            for text in candidates
+        ):
+            return True
+        # On POSIX, /proc/<pid>/exe resolves venv symlinks to the shared base interpreter.
+        # Retain candidates whenever a live Python process cannot be attributed to a
+        # concrete non-matching invocation path (relative argv0 without CWD, PATH launch
+        # without resolvable environ PATH, or unreadable /proc/<pid>/exe).
+        if is_posix_proc and (_is_python_token(argv0) or _is_python_token(proc.exe)):
+            if not argv0_attributed or (sys.platform.startswith("linux") and proc.exe is None):
+                try:
+                    if state.process_alive(proc.pid):
+                        return True
+                except OSError:
+                    return True
+    return False
+
+
+def _path_referenced_by_launchers(
+    app_root: Path,
+    target: Path,
+    extra_needles: tuple[str, ...],
+    state: _RunState,
+) -> bool:
+    """Fail-closed check for launchers/scripts referencing ``target`` (including symlinked ones)."""
+    needles = (
+        str(target).casefold(),
+        str(target).replace("\\", "/").casefold(),
+        *(needle.casefold() for needle in extra_needles),
+    )
+    scan_dirs = [
+        app_root,
+        app_root / "bin",
+        app_root / "scripts",
+        app_root / "engine",
+        app_root / "engine" / "bin",
+        app_root / "engine" / "scripts",
+        suite_root(state.home) / "footprint-migration" / "legacy-shims-backups",
+        state.home / ".local" / "bin",
+    ]
+    top_level_filtered = {app_root, app_root / "engine"}
+    for directory in scan_dirs:
+        if state.expired():
+            return True
+        if not os.path.lexists(directory):
+            continue
+        if not _is_contained_ordinary(state.home, directory) or classify(directory) != "directory":
+            return True
+        try:
+            for entry in _iter_scandir_bounded(directory, state):
+                path = Path(entry.path)
+                if indirect(path):
+                    if _link_target_references_path(path, target, needles):
+                        return True
+                    continue
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                folded = entry.name.casefold()
+                if directory in top_level_filtered and not folded.endswith(_LAUNCHER_SUFFIXES):
+                    continue
+                try:
+                    info = path.lstat()
+                    if info.st_size > _MAX_LAUNCHER_BYTES:
+                        continue
+                    text = path.read_text(encoding="utf-8", errors="ignore").casefold()
+                except OSError:
+                    return True
+                if any(needle in text for needle in needles):
+                    return True
+            if state.budget_exhausted:
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _is_candidate_in_use(
+    app_root: Path,
+    candidate: Path,
+    extra_needles: tuple[str, ...],
+    state: _RunState,
+) -> str | None:
+    """Return a skip reason if ``candidate`` is referenced by a live process or launcher."""
+    if _has_live_process_referencing_path(candidate, state):
+        return "active-process-consumer"
+    if _path_referenced_by_launchers(app_root, candidate, extra_needles, state):
+        return "referenced-by-launcher"
+    return None
+
+
+def _tool_dir_referenced_by_launchers(
+    app_root: Path, tool_dir: Path, state: _RunState
+) -> bool:
+    """Fail-closed check for launchers/scripts embedding ``<app_root>/tool/uv`` paths."""
+    return _path_referenced_by_launchers(
+        app_root, tool_dir, ("tool/uv", "tool\\uv"), state
+    )
+
+
+def _prune_unused_tool_dir(app_root: Path, state: _RunState) -> None:
+    if state.exhausted():
+        return
+    tool_dir = app_root / "tool"
+    if not os.path.lexists(tool_dir):
+        return
+    if not _is_contained_ordinary(state.home, tool_dir):
+        state.skip(tool_dir, "indirect-path")
+        return
+    if classify(tool_dir) != "directory":
+        return
+    if not _has_external_uv(tool_dir, state):
+        state.skip(tool_dir, "no-external-uv")
+        return
+    if _tool_dir_referenced_by_launchers(app_root, tool_dir, state):
+        if not state.budget_exhausted:
+            state.skip(tool_dir, "referenced-by-launcher")
+        return
+    with _try_hold_file_lock(app_root / ".install.lock", create=False) as install_ok:
+        if not install_ok:
+            state.skip(tool_dir, "active-install-lock")
+            return
+        latest = _latest_mtime(tool_dir, state)
+        if latest is None or state.now - latest < state.min_age_seconds:
+            return
+        try:
+            for entry in _iter_scandir_bounded(tool_dir, state):
+                child = Path(entry.path)
+                if indirect(child):
+                    state.skip(tool_dir, "indirect-path")
+                    return
+                if not entry.is_file(follow_symlinks=False):
+                    state.skip(tool_dir, "unexpected-tool-content")
+                    return
+                if entry.name.casefold() not in VENDORED_TOOL_FILES:
+                    state.skip(tool_dir, "unexpected-tool-content")
+                    return
+            if state.budget_exhausted:
+                return
+        except OSError as exc:
+            state.error(tool_dir, exc)
+            return
+        _safe_remove_tree(app_root, tool_dir, state)

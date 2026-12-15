@@ -1175,3 +1175,260 @@ def test_update_orchestration_runs_non_fatal_post_update_prune(
     )
     assert rc2 == 0
     assert any("deferred 1 path(s)" in msg and "PermissionError: busy" in msg for msg in messages)
+
+
+def test_snapshot_protected_by_live_process_and_launcher_reference(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    old = now - 3600.0
+    app_root = home / ".agent-worktrees"
+    (app_root / "versions" / "1.0.0").mkdir(parents=True)
+    (app_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    snap_proc = app_root / "snapshots" / "0.1.0"
+    snap_launcher = app_root / "snapshots" / "0.2.0"
+    snap_free = app_root / "snapshots" / "0.3.0"
+    for snap in (snap_proc, snap_launcher, snap_free):
+        snap.mkdir(parents=True)
+        payload = snap / "payload.py"
+        payload.write_text("# payload\n", encoding="utf-8")
+        _backdate(snap, old)
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    (local_bin / "custom-wrapper").write_text(
+        f"#!/bin/sh\nexec python '{snap_launcher}/payload.py'\n", encoding="utf-8"
+    )
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=lambda: [
+            footprint_migration_processes.ProcessInfo(
+                pid=4242,
+                parent=1,
+                exe="/usr/bin/python3",
+                cmdline=f"/usr/bin/python3 {snap_proc}/payload.py",
+                argv=("/usr/bin/python3", f"{snap_proc}/payload.py"),
+            )
+        ],
+        process_alive=lambda pid: pid == 4242,
+    )
+    assert snap_proc.exists()
+    assert snap_launcher.exists()
+    assert not snap_free.exists()
+    assert any(
+        entry["path"] == str(snap_proc) and entry["reason"] == "active-process-consumer"
+        for entry in summary.skipped
+    )
+    assert any(
+        entry["path"] == str(snap_launcher) and entry["reason"] == "referenced-by-launcher"
+        for entry in summary.skipped
+    )
+
+
+def test_linux_proc_status_uid_retains_non_dumpable_and_unreadable_processes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from worktree_manager import legacy_runtime_prune_refs
+
+    proc_root = tmp_path / "proc"
+    # 1. Own non-dumpable process: status Uid matches 1000, exe/cmdline/cwd/environ unreadable.
+    p_nondump = proc_root / "101"
+    p_nondump.mkdir(parents=True)
+    (p_nondump / "status").write_text(
+        "Name:\tpython3\nUid:\t1000\t1000\t1000\t1000\n", encoding="utf-8"
+    )
+    (p_nondump / "stat").write_text("101 (python3) S 1 " + "0 " * 20, encoding="utf-8")
+
+    # 2. Other-user process: Uid is 0 -> must be skipped.
+    p_other = proc_root / "102"
+    p_other.mkdir(parents=True)
+    (p_other / "status").write_text("Name:\tsshd\nUid:\t0\t0\t0\t0\n", encoding="utf-8")
+    (p_other / "stat").write_text("102 (sshd) S 1 " + "0 " * 20, encoding="utf-8")
+
+    # 3. Unreadable status -> must fail closed as unknown attribution.
+    p_unreadable = proc_root / "103"
+    p_unreadable.mkdir(parents=True)
+    unreadable_status = p_unreadable / "status"
+    unreadable_status.write_text("Uid:\t1000\t1000\t1000\t1000\n", encoding="utf-8")
+
+    real_read_text = Path.read_text
+
+    def patched_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self == unreadable_status:
+            raise PermissionError("EACCES")
+        return real_read_text(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", patched_read_text)
+    state = legacy_runtime_prune_io._RunState(
+        home=tmp_path,
+        now=1_800_000_000.0,
+        monotonic=lambda: 0.0,
+        deadline=60.0,
+        max_entries=100,
+        min_age_seconds=1800.0,
+        uv_on_path=lambda: None,
+        process_alive=lambda _pid: True,
+        group_exists=lambda _pid: False,
+        domain_source=lambda: "test",
+        process_enumerator=None,
+        removed=[],
+        skipped=[],
+        errors=[],
+    )
+    procs = legacy_runtime_prune_refs._enumerate_linux_proc(proc_root, 1000, state)
+    assert procs is not None
+    by_pid = {p.pid: p for p in procs}
+    assert 101 in by_pid and by_pid[101].exe is None and by_pid[101].cmdline is None
+    assert 102 not in by_pid
+    assert 103 in by_pid and by_pid[103].exe is None and by_pid[103].cmdline is None
+
+
+def test_posix_relative_and_path_launched_python_consumers_protected(
+    tmp_path: Path,
+) -> None:
+    from worktree_manager import legacy_runtime_prune_refs
+
+    proc_info = footprint_migration_processes.ProcessInfo
+    home = tmp_path / "home"
+    venv = home / ".agent-index" / ".venv.legacy-100"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin" / "python").write_text("", encoding="utf-8")
+    sys_bin = tmp_path / "sysbin"
+    sys_bin.mkdir(parents=True)
+    (sys_bin / "python").write_text("", encoding="utf-8")
+
+    def make_state(
+        procs: list[footprint_migration_processes.ProcessInfo],
+        meta: dict[int, tuple[str | None, dict[str, str] | None]] | None = None,
+    ) -> legacy_runtime_prune_io._RunState:
+        st = legacy_runtime_prune_io._RunState(
+            home=home,
+            now=1_800_000_000.0,
+            monotonic=lambda: 0.0,
+            deadline=60.0,
+            max_entries=100,
+            min_age_seconds=1800.0,
+            uv_on_path=lambda: None,
+            process_alive=lambda _pid: True,
+            group_exists=lambda _pid: False,
+            domain_source=lambda: "test",
+            process_enumerator=lambda: procs,
+            removed=[],
+            skipped=[],
+            errors=[],
+        )
+        if meta:
+            st._linux_proc_meta.update(meta)
+        return st
+
+    # 1. Relative ./bin/python resolved against CWD matching venv -> protected.
+    st_rel = make_state(
+        [proc_info(201, 1, "/usr/bin/python3.11", "./bin/python -m agent_index", 0, ("./bin/python", "-m", "agent_index"))],
+        meta={201: (str(venv), None)},
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(venv, st_rel)
+
+    # 2. Relative ./bin/python WITHOUT CWD -> live Python unattributable -> fail closed.
+    st_rel_nocwd = make_state(
+        [proc_info(202, 1, "/usr/bin/python3.11", "./bin/python -m agent_index", 0, ("./bin/python", "-m", "agent_index"))]
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(venv, st_rel_nocwd)
+
+    # 3. Bare PATH launch with activated venv in environ PATH -> protected.
+    venv_path_env = (
+        f"{venv / 'bin'}:{sys_bin}" if sys.platform != "win32" else "home/.agent-index/.venv.legacy-100/bin:sysbin"
+    )
+    st_path_venv = make_state(
+        [proc_info(203, 1, "/usr/bin/python3.11", "python -m agent_index", 0, ("python", "-m", "agent_index"))],
+        meta={203: (str(tmp_path), {"PATH": venv_path_env})},
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(venv, st_path_venv)
+
+    # 4. Bare PATH launch WITHOUT readable environ -> live Python unattributable -> fail closed.
+    st_path_noenv = make_state(
+        [proc_info(204, 1, "/usr/bin/python3.11", "python -m agent_index", 0, ("python", "-m", "agent_index"))]
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(venv, st_path_noenv)
+
+    # 5. Bare PATH launch positively attributed to unrelated system python -> NOT blocking.
+    sys_path_env = str(sys_bin) if sys.platform != "win32" else "sysbin"
+    st_path_sys = make_state(
+        [proc_info(205, 1, "/usr/bin/python3.11", "python -m other_tool", 0, ("python", "-m", "other_tool"))],
+        meta={205: (str(tmp_path), {"PATH": sys_path_env})},
+    )
+    assert not legacy_runtime_prune_refs._has_live_process_referencing_path(venv, st_path_sys)
+
+
+def test_symlinked_launcher_protects_target_and_fails_closed_on_unreadable_reparse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from worktree_manager import footprint_migration_copy, legacy_runtime_prune_refs
+
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    old = now - 3600.0
+    app_root = home / ".agent-index"
+    (app_root / "versions" / "1.0.0").mkdir(parents=True)
+    legacy_venv = app_root / ".venv.legacy-100"
+    (legacy_venv / "bin").mkdir(parents=True)
+    target_bin = legacy_venv / "bin" / "agent-index"
+    target_bin.write_text("#!/bin/sh\n", encoding="utf-8")
+    _backdate(legacy_venv, old)
+
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    launcher = local_bin / "agent-index"
+    launcher.write_text("placeholder", encoding="utf-8")
+
+    # Simulate symlink launcher pointing into .venv.legacy-100 (works even without Windows
+    # symlink privileges) and assert its target contents are never read.
+    real_indirect = footprint_migration_copy.indirect
+    real_readlink = os.readlink
+
+    monkeypatch.setattr(
+        legacy_runtime_prune_refs,
+        "indirect",
+        lambda p: True if p == launcher else real_indirect(p),
+    )
+
+    def fake_readlink(p: str | os.PathLike[str]) -> str:
+        if Path(p) == launcher:
+            return str(target_bin)
+        return real_readlink(p)
+
+    monkeypatch.setattr(os, "readlink", fake_readlink)
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=lambda: [],
+    )
+    assert legacy_venv.exists()
+    assert any(
+        entry["path"] == str(legacy_venv) and entry["reason"] == "referenced-by-launcher"
+        for entry in summary.skipped
+    )
+
+    # Unreadable reparse destination must also fail closed and protect the candidate.
+    def failing_readlink(p: str | os.PathLike[str]) -> str:
+        if Path(p) == launcher:
+            raise PermissionError("cannot read reparse point")
+        return real_readlink(p)
+
+    monkeypatch.setattr(os, "readlink", failing_readlink)
+    summary2 = prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=lambda: [],
+    )
+    assert legacy_venv.exists()
+    assert any(
+        entry["path"] == str(legacy_venv) and entry["reason"] == "referenced-by-launcher"
+        for entry in summary2.skipped
+    )

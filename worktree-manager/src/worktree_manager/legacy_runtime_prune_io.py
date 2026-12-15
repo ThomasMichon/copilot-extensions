@@ -12,22 +12,14 @@ import subprocess
 import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 from .footprint_migration_copy import classify, first_indirect, indirect
 from .footprint_migration_processes import Enumerator, ProcessInfo
-from .footprint_migration_state import suite_root
 
 _SCAN_CHECK_INTERVAL = 64
 VENDORED_TOOL_FILES = frozenset({"uv", "uvx", "uv.exe", "uvx.exe"})
-_LAUNCHER_SUFFIXES = (".ps1", ".sh", ".cmd", ".bat", ".env", ".service", ".plist")
-_MAX_LAUNCHER_BYTES = 256 * 1024
-_POTENTIAL_VENV_EXE_PREFIXES = (
-    "python", "py.", "py3", "uv", "pip", "agent-", "worktree-manager",
-    "fleet-manager", "budget-guidance", "pwsh", "powershell", "cmd.",
-    "bash", "sh.",
-)
 
 
 class _IndirectPathError(RuntimeError):
@@ -63,6 +55,9 @@ class _RunState:
     budget_exhausted: bool = False
     _processes_cache: list[ProcessInfo] | None = None
     _processes_failed: bool = False
+    _linux_proc_meta: dict[int, tuple[str | None, dict[str, str] | None]] = field(
+        default_factory=dict
+    )
 
     def processes(self) -> list[ProcessInfo] | None:
         """Lazily snapshot running processes once per pass within ``self.deadline``."""
@@ -73,6 +68,8 @@ class _RunState:
                 if self.process_enumerator is not None:
                     self._processes_cache = list(self.process_enumerator())
                 else:
+                    from .legacy_runtime_prune_refs import _bounded_enumerate_processes
+
                     snapshot = _bounded_enumerate_processes(self)
                     if snapshot is None:
                         self._processes_failed = True
@@ -542,311 +539,3 @@ def _has_external_uv(tool_dir: Path, state: _RunState) -> bool:
         return True
     return False
 
-
-def _bounded_enumerate_processes(state: _RunState) -> list[ProcessInfo] | None:
-    """Deadline-aware cross-platform process census; returns ``None`` on expiry or failure."""
-    if state.expired():
-        return None
-    if sys.platform == "win32":
-        import ctypes as c
-        from ctypes import wintypes as w
-
-        from .windows_daemon_observation import (
-            _close,
-            _native,
-            _ProcessEntry,
-            process_command_line,
-        )
-
-        native = _native()
-        kernel = native.k
-        kernel.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
-        kernel.CreateToolhelp32Snapshot.restype = w.HANDLE
-        kernel.Process32FirstW.argtypes = [w.HANDLE, c.POINTER(_ProcessEntry)]
-        kernel.Process32FirstW.restype = w.BOOL
-        kernel.Process32NextW.argtypes = [w.HANDLE, c.POINTER(_ProcessEntry)]
-        kernel.Process32NextW.restype = w.BOOL
-        kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
-        kernel.OpenProcess.restype = w.HANDLE
-        kernel.QueryFullProcessImageNameW.argtypes = [
-            w.HANDLE, w.DWORD, w.LPWSTR, c.POINTER(w.DWORD),
-        ]
-        kernel.QueryFullProcessImageNameW.restype = w.BOOL
-
-        snapshot_handle = kernel.CreateToolhelp32Snapshot(2, 0)
-        if snapshot_handle == c.c_void_p(-1).value:
-            return None
-        entries: list[tuple[int, int, str]] = []
-        try:
-            entry = _ProcessEntry()
-            entry.size = c.sizeof(entry)
-            if not kernel.Process32FirstW(snapshot_handle, c.byref(entry)):
-                return None
-            while True:
-                if len(entries) % _SCAN_CHECK_INTERVAL == 0 and state.expired():
-                    return None
-                entries.append(
-                    (int(entry.pid), int(entry.parent), str(entry.name).casefold())
-                )
-                if not kernel.Process32NextW(snapshot_handle, c.byref(entry)):
-                    break
-        finally:
-            _close(native, snapshot_handle)
-
-        result: list[ProcessInfo] = []
-        for idx, (pid, parent, exe_name) in enumerate(entries):
-            if idx % 16 == 0 and state.expired():
-                return None
-            if pid in (0, 4):
-                continue
-            handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
-            if not handle:
-                last_error = c.get_last_error()
-                if last_error == 87:  # ERROR_INVALID_PARAMETER -> exited
-                    continue
-                # On Windows, SYSTEM/PPL services (e.g. Defender, csrss) deny OpenProcess
-                # while CreateToolhelp32Snapshot still supplies their executable basename.
-                # Retain unreadable attribution for any unknown or Python/shell/agent binary;
-                # treat unrelated OS binaries as known non-consumers by recording their basename.
-                if last_error == 5 and exe_name and not exe_name.startswith(
-                    _POTENTIAL_VENV_EXE_PREFIXES
-                ):
-                    result.append(ProcessInfo(pid, parent, exe_name, None))
-                    continue
-                result.append(ProcessInfo(pid, parent, None, None))
-                continue
-            exe: str | None = None
-            try:
-                size = w.DWORD(32768)
-                buf = c.create_unicode_buffer(size.value)
-                if kernel.QueryFullProcessImageNameW(handle, 0, buf, c.byref(size)):
-                    exe = buf.value or None
-            finally:
-                _close(native, handle)
-            try:
-                command: str | None = process_command_line(pid)
-            except OSError:
-                command = None
-            result.append(ProcessInfo(pid, parent, exe, command))
-        return result
-
-    if sys.platform.startswith("linux") and Path("/proc/self/stat").exists():
-        from .footprint_migration_processes import linux_command
-
-        my_uid = os.getuid()
-        linux_result: list[ProcessInfo] = []
-        try:
-            with os.scandir("/proc") as listing:
-                scanned = 0
-                for proc_entry in listing:
-                    if scanned % _SCAN_CHECK_INTERVAL == 0 and state.expired():
-                        return None
-                    scanned += 1
-                    if not proc_entry.name.isdigit():
-                        continue
-                    pid = int(proc_entry.name)
-                    proc_path = Path(proc_entry.path)
-                    try:
-                        if proc_path.lstat().st_uid != my_uid:
-                            continue
-                        stat_text = (proc_path / "stat").read_text(
-                            encoding="utf-8", errors="replace"
-                        )
-                        fields = stat_text[stat_text.rindex(")") + 2 :].split()
-                        parent, started = int(fields[1]), int(fields[19])
-                    except (OSError, ValueError, IndexError):
-                        continue
-                    try:
-                        proc_exe: str | None = os.readlink(proc_path / "exe")
-                    except OSError:
-                        proc_exe = None
-                    try:
-                        proc_cmd, proc_argv = linux_command((proc_path / "cmdline").read_bytes())
-                    except OSError:
-                        proc_cmd, proc_argv = None, None
-                    linux_result.append(
-                        ProcessInfo(pid, parent, proc_exe, proc_cmd, started, proc_argv)
-                    )
-        except OSError:
-            return None
-        return linux_result
-
-    remaining = state.deadline - state.monotonic()
-    if remaining <= 0:
-        state.budget_exhausted = True
-        return None
-    try:
-        completed = subprocess.run(
-            ["ps", "-u", str(os.getuid()), "-ww", "-o", "pid=,ppid=,command="],
-            capture_output=True,
-            text=True,
-            check=True,
-            timeout=remaining,
-        )
-    except (OSError, subprocess.SubprocessError):
-        if state.monotonic() >= state.deadline:
-            state.budget_exhausted = True
-        return None
-    ps_result: list[ProcessInfo] = []
-    for line in completed.stdout.splitlines():
-        if state.expired():
-            return None
-        fields = line.split(None, 2)
-        if len(fields) < 2 or not fields[0].isdigit() or not fields[1].isdigit():
-            continue
-        command_str = fields[2] if len(fields) > 2 else None
-        ps_result.append(ProcessInfo(int(fields[0]), int(fields[1]), None, command_str))
-    return ps_result
-
-
-def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
-    """Fail-closed check whether any live process executes from or references ``target``."""
-    processes = state.processes()
-    if processes is None:
-        return True
-    target_norm = os.path.normcase(os.path.abspath(str(target)))
-    target_slash = target_norm.replace("\\", "/")
-    prefixes = (
-        target_norm + os.sep,
-        target_slash + "/",
-    )
-    for idx, proc in enumerate(processes):
-        if idx % _SCAN_CHECK_INTERVAL == 0 and state.expired():
-            return True
-        candidates: list[str] = []
-        if proc.exe:
-            candidates.append(proc.exe)
-        if proc.cmdline:
-            candidates.append(proc.cmdline)
-        if proc.argv:
-            candidates.extend(proc.argv)
-        if not candidates:
-            # Unreadable process attribution: harmless only if the PID already exited.
-            if proc.pid in (0, 4) and sys.platform == "win32":
-                continue
-            try:
-                if state.process_alive(proc.pid):
-                    return True
-            except OSError:
-                return True
-            continue
-        for text in candidates:
-            folded = os.path.normcase(text)
-            folded_slash = folded.replace("\\", "/")
-            if (
-                folded == target_norm
-                or folded_slash == target_slash
-                or any(p in folded or p in folded_slash for p in prefixes)
-                or target_norm in folded
-                or target_slash in folded_slash
-            ):
-                return True
-    return False
-
-
-def _path_referenced_by_launchers(
-    app_root: Path,
-    target: Path,
-    extra_needles: tuple[str, ...],
-    state: _RunState,
-) -> bool:
-    """Fail-closed check for launchers/scripts referencing ``target`` (including engine launchers)."""
-    needles = (
-        str(target).casefold(),
-        str(target).replace("\\", "/").casefold(),
-        *(needle.casefold() for needle in extra_needles),
-    )
-    scan_dirs = [
-        app_root,
-        app_root / "bin",
-        app_root / "scripts",
-        app_root / "engine",
-        app_root / "engine" / "bin",
-        app_root / "engine" / "scripts",
-        suite_root(state.home) / "footprint-migration" / "legacy-shims-backups",
-        state.home / ".local" / "bin",
-    ]
-    top_level_filtered = {app_root, app_root / "engine"}
-    for directory in scan_dirs:
-        if state.expired():
-            return True
-        if not os.path.lexists(directory):
-            continue
-        if not _is_contained_ordinary(state.home, directory) or classify(directory) != "directory":
-            return True
-        try:
-            for entry in _iter_scandir_bounded(directory, state):
-                path = Path(entry.path)
-                if indirect(path) or not entry.is_file(follow_symlinks=False):
-                    continue
-                folded = entry.name.casefold()
-                if directory in top_level_filtered and not folded.endswith(_LAUNCHER_SUFFIXES):
-                    continue
-                try:
-                    info = path.lstat()
-                    if info.st_size > _MAX_LAUNCHER_BYTES:
-                        continue
-                    text = path.read_text(encoding="utf-8", errors="ignore").casefold()
-                except OSError:
-                    return True
-                if any(needle in text for needle in needles):
-                    return True
-            if state.budget_exhausted:
-                return True
-        except OSError:
-            return True
-    return False
-
-
-def _tool_dir_referenced_by_launchers(
-    app_root: Path, tool_dir: Path, state: _RunState
-) -> bool:
-    """Fail-closed check for launchers/scripts embedding ``<app_root>/tool/uv`` paths."""
-    return _path_referenced_by_launchers(
-        app_root, tool_dir, ("tool/uv", "tool\\uv"), state
-    )
-
-
-def _prune_unused_tool_dir(app_root: Path, state: _RunState) -> None:
-    if state.exhausted():
-        return
-    tool_dir = app_root / "tool"
-    if not os.path.lexists(tool_dir):
-        return
-    if not _is_contained_ordinary(state.home, tool_dir):
-        state.skip(tool_dir, "indirect-path")
-        return
-    if classify(tool_dir) != "directory":
-        return
-    if not _has_external_uv(tool_dir, state):
-        state.skip(tool_dir, "no-external-uv")
-        return
-    if _tool_dir_referenced_by_launchers(app_root, tool_dir, state):
-        if not state.budget_exhausted:
-            state.skip(tool_dir, "referenced-by-launcher")
-        return
-    with _try_hold_file_lock(app_root / ".install.lock", create=False) as install_ok:
-        if not install_ok:
-            state.skip(tool_dir, "active-install-lock")
-            return
-        latest = _latest_mtime(tool_dir, state)
-        if latest is None or state.now - latest < state.min_age_seconds:
-            return
-        try:
-            for entry in _iter_scandir_bounded(tool_dir, state):
-                child = Path(entry.path)
-                if indirect(child):
-                    state.skip(tool_dir, "indirect-path")
-                    return
-                if not entry.is_file(follow_symlinks=False):
-                    state.skip(tool_dir, "unexpected-tool-content")
-                    return
-                if entry.name.casefold() not in VENDORED_TOOL_FILES:
-                    state.skip(tool_dir, "unexpected-tool-content")
-                    return
-            if state.budget_exhausted:
-                return
-        except OSError as exc:
-            state.error(tool_dir, exc)
-            return
-        _safe_remove_tree(app_root, tool_dir, state)
