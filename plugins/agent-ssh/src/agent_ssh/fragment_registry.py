@@ -284,6 +284,8 @@ def _parse_metadata(line: str) -> FragmentMetadata:
         raise ValueError("metadata registry path is required")
     if not isinstance(module, str) or not module:
         raise ValueError("metadata module path is required")
+    if module.startswith(ssh_profile.BUILTIN_MODULE_PREFIX):
+        ssh_profile.parse_builtin_module_ref(module)
     return FragmentMetadata(
         transport=transport,
         registry=registry,
@@ -533,7 +535,24 @@ def _classify_fragment(
         ("registry", metadata.registry),
         ("module", metadata.module),
     ):
-        source, reason, detail = _source_file(source_text)
+        lookup_text = source_text
+        if role == "module" and source_text.startswith(ssh_profile.BUILTIN_MODULE_PREFIX):
+            builtin_name = ssh_profile.parse_builtin_module_ref(source_text)
+            if builtin_name != transport:
+                return (
+                    _inactive(
+                        path,
+                        "identity-mismatch",
+                        target=source_text,
+                        detail=(
+                            f"built-in module reference {source_text!r} does not "
+                            f"match fragment transport {transport!r}"
+                        ),
+                    ),
+                    claims,
+                )
+            lookup_text = str(ssh_profile.resolve_builtin_module(source_text))
+        source, reason, detail = _source_file(lookup_text)
         if reason == "entry-indeterminate":
             if _same_document(previous, current):
                 finding = _finding(
@@ -625,11 +644,16 @@ def _classify_fragment(
         )
 
     try:
+        rendered_module_ref: Path | str = (
+            metadata.module
+            if metadata.module.startswith(ssh_profile.BUILTIN_MODULE_PREFIX)
+            else sources["module"]
+        )
         expected = ssh_profile.render_fragment(
             registry,
             module,
             registry_path=sources["registry"],
-            module_path=sources["module"],
+            module_path=rendered_module_ref,
         )
     except (KeyError, TypeError, ValueError) as exc:
         return (

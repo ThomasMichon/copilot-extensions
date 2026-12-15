@@ -62,7 +62,14 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
         return 2
     try:
         cfg = ssh_profile.load_file(args.config)
-        module = ssh_profile.load_file(args.module)
+        raw_module = str(args.module)
+        if raw_module.startswith(ssh_profile.BUILTIN_MODULE_PREFIX):
+            resolved_module = ssh_profile.resolve_builtin_module(raw_module)
+            stamped_module: Path | str = raw_module
+        else:
+            resolved_module = Path(raw_module).resolve(strict=True)
+            stamped_module = resolved_module
+        module = ssh_profile.load_file(resolved_module)
     except (OSError, ValueError) as exc:
         print(f"[FAIL] invalid profile sources: {exc}", file=sys.stderr)
         return 2
@@ -84,7 +91,7 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
                     cfg,
                     module,
                     registry_path=args.config.resolve(strict=True),
-                    module_path=args.module.resolve(strict=True),
+                    module_path=stamped_module,
                 )
             )
             return 0
@@ -95,7 +102,7 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
             config_d=args.config_d,
             ssh_config=args.ssh_config,
             registry_path=args.config.resolve(strict=True),
-            module_path=args.module.resolve(strict=True),
+            module_path=stamped_module,
             target=args.target,
             previous_registry=args.previous_registry,
         )
@@ -373,7 +380,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit a managed SSH config.d fragment from a transport module and registry.",
     )
     emit.add_argument("config", type=Path, help="Normalized machine registry (YAML/JSON).")
-    emit.add_argument("--module", type=Path, required=True, help="Transport module.yaml recipe.")
+    emit.add_argument(
+        "--module",
+        type=str,
+        required=True,
+        help="Transport module.yaml recipe path or durable built-in ref (builtin:<transport>).",
+    )
     emit.add_argument("--config-d", type=Path, default=None, help="Override ~/.ssh/config.d.")
     emit.add_argument("--ssh-config", type=Path, default=None, help="Override ~/.ssh/config.")
     emit.add_argument("--print", action="store_true", help="Print the fragment; do not write.")
