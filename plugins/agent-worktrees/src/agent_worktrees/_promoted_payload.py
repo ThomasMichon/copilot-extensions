@@ -32,6 +32,7 @@ class _ScopeKey:
     repo_dir: str
     override_env: str
     disable_env: str
+    context_env: str
 
 
 @dataclass
@@ -41,10 +42,12 @@ class _ScopeEntry:
     override: PromotedMarketplaceOverride | None
     suppressed: bool = False
     machine_override: PromotedMarketplaceOverride | None = None
+    global_override: PromotedMarketplaceOverride | None = None
     leases: contextlib.ExitStack | None = None
     external_overrides: dict[str, PromotedMarketplaceOverride] = field(
         default_factory=dict
     )
+    cell_active_cache: dict[str, bool] = field(default_factory=dict)
 
 
 _ACTIVE_SCOPE: contextvars.ContextVar[_ScopeEntry | None] = contextvars.ContextVar(
@@ -72,6 +75,17 @@ def _current_scope_key(
         repo_dir=_lexical_path(repo_dir) if repo_dir is not None else "",
         override_env=os.environ.get(OVERRIDE_ENV, ""),
         disable_env=os.environ.get(OVERRIDE_DISABLE_ENV, ""),
+        context_env=os.environ.get("COPILOT_EXTENSIONS_CONTEXT", ""),
+    )
+
+
+def _same_env_and_homes(left: _ScopeKey, right: _ScopeKey) -> bool:
+    return (
+        left.home == right.home
+        and left.copilot_home == right.copilot_home
+        and left.override_env == right.override_env
+        and left.disable_env == right.disable_env
+        and left.context_env == right.context_env
     )
 
 
@@ -122,6 +136,11 @@ def _external_repo_marketplace(
         pass
     if _is_ledger_owned_overlay(repo_dir, local_mp, suite_root=suite_root):
         return None
+    from . import promoted_footprint_overlay as pfo
+
+    entry = {"source": {"source": "directory", "path": os.fspath(local_mp)}}
+    if pfo._is_healable_footprint_marketplace_entry(entry, active):
+        return None
     return local_mp
 
 
@@ -139,35 +158,83 @@ def _external_promoted_root(marketplace_dir: Path) -> Path:
     return marketplace_dir
 
 
+def _lease_repo_override(
+    repo_dir: Path,
+    *,
+    machine_override: PromotedMarketplaceOverride,
+    suite_root: Path,
+    lease_stack: contextlib.ExitStack,
+    externals: dict[str, PromotedMarketplaceOverride],
+) -> PromotedMarketplaceOverride:
+    """Resolve and lease ``repo_dir``'s external promoted footprint, or return ``machine_override``."""
+    external = _external_repo_marketplace(repo_dir, machine_override, suite_root=suite_root)
+    if external is None:
+        return machine_override
+    machine_root = machine_override.footprint_root
+    candidate_root = _external_promoted_root(external)
+    ext_key = _lexical_path(candidate_root)
+    resolved_external = externals.get(ext_key)
+    if resolved_external is None:
+        try:
+            resolved_external = lease_stack.enter_context(
+                resolve_leased_promoted_marketplace_override(
+                    explicit=candidate_root, root=suite_root
+                )
+            )
+        except PromotedOverrideError as exc:
+            raise PromotedOverrideError(
+                f"Repository {repo_dir} selects external local marketplace "
+                f"{external} outside active promoted footprint "
+                f"{machine_root}: {exc}"
+            ) from exc
+        if resolved_external is not None:
+            externals[ext_key] = resolved_external
+    if resolved_external is None or not _same_path(
+        resolved_external.marketplace_dir, external
+    ):
+        actual = (
+            resolved_external.marketplace_dir
+            if resolved_external is not None
+            else None
+        )
+        raise PromotedOverrideError(
+            f"Repository {repo_dir} pins marketplace {external}, which does "
+            f"not match resolved promoted marketplace {actual}"
+        )
+    return resolved_external
+
+
 @contextlib.contextmanager
 def promoted_marketplace_scope(
-    *, home: Path, copilot_home: Path, repo_dir: Path | None = None
+    *,
+    home: Path,
+    copilot_home: Path,
+    repo_dir: Path | None = None,
+    inherit_repo: bool = False,
 ) -> Iterator[PromotedMarketplaceOverride | None]:
     """Hold the shared promoted-footprint read lease and reuse one validated mapping.
 
     Reuses an already-active enclosing scope for the same ``(home, copilot_home,
-    repo_dir, env)`` key (or any enclosing scope when ``repo_dir`` is omitted)
-    with zero extra filesystem work. Delegates locking and post-lock selection
-    rechecks to ``resolve_leased_promoted_marketplace_override``. When ``repo_dir``
-    selects an external local marketplace outside the machine promoted footprint,
-    leases and validates that external promoted target or fails closed on mismatch.
+    repo_dir, env)`` key. When ``repo_dir`` is omitted: ``inherit_repo=True``
+    inherits the enclosing scope's repository override, whereas ``inherit_repo=False``
+    selects the enclosing scope's global-target override (defaulting to the machine
+    override, or the fallback checkout's override recorded during acquisition).
+    Suppresses host overrides when ``COPILOT_EXTENSIONS_CONTEXT`` is set or when
+    ``copilot_home`` is isolated without an explicit override env var.
     """
     key = _current_scope_key(home=home, copilot_home=copilot_home, repo_dir=repo_dir)
     existing = _ACTIVE_SCOPE.get()
-    if existing is not None and (
-        existing.key == key
-        or (
-            repo_dir is None
-            and existing.key.home == key.home
-            and existing.key.copilot_home == key.copilot_home
-            and existing.key.override_env == key.override_env
-            and existing.key.disable_env == key.disable_env
-        )
-    ):
-        yield existing.override
-        return
+    if existing is not None:
+        if existing.key == key:
+            yield existing.override
+            return
+        if repo_dir is None and _same_env_and_homes(existing.key, key):
+            yield existing.override if inherit_repo else existing.global_override
+            return
 
-    if not key.override_env and not _same_path(copilot_home, home / ".copilot"):
+    if key.context_env or (
+        not key.override_env and not _same_path(copilot_home, home / ".copilot")
+    ):
         token = _ACTIVE_SCOPE.set(
             _ScopeEntry(key=key, active=False, override=None, suppressed=True)
         )
@@ -178,66 +245,38 @@ def promoted_marketplace_scope(
         return
 
     suite_root = home / ".copilot-extensions"
-    parent_leases = (
-        existing.leases
-        if existing is not None
+    same_parent = (
+        existing is not None
         and existing.leases is not None
-        and existing.key.home == key.home
-        and existing.key.copilot_home == key.copilot_home
-        and existing.key.override_env == key.override_env
-        and existing.key.disable_env == key.disable_env
-        else None
+        and _same_env_and_homes(existing.key, key)
     )
+    parent_leases = existing.leases if same_parent and existing is not None else None
     parent_externals = (
-        existing.external_overrides
-        if existing is not None and parent_leases is not None
-        else None
+        existing.external_overrides if same_parent and existing is not None else None
+    )
+    parent_cell_cache = (
+        existing.cell_active_cache if same_parent and existing is not None else None
     )
     with contextlib.ExitStack() as local_stack:
         lease_stack = parent_leases if parent_leases is not None else local_stack
         externals = parent_externals if parent_externals is not None else {}
-        if existing is not None and parent_leases is not None:
+        if same_parent and existing is not None:
             machine_override = existing.machine_override
+            global_override = existing.global_override
         else:
             machine_override = lease_stack.enter_context(
                 resolve_leased_promoted_marketplace_override(root=suite_root)
             )
+            global_override = machine_override
         override = machine_override
         if override is not None and repo_dir is not None:
-            external = _external_repo_marketplace(repo_dir, override, suite_root=suite_root)
-            if external is not None:
-                machine_root = override.footprint_root
-                candidate_root = _external_promoted_root(external)
-                ext_key = _lexical_path(candidate_root)
-                resolved_external = externals.get(ext_key)
-                if resolved_external is None:
-                    try:
-                        resolved_external = lease_stack.enter_context(
-                            resolve_leased_promoted_marketplace_override(
-                                explicit=candidate_root, root=suite_root
-                            )
-                        )
-                    except PromotedOverrideError as exc:
-                        raise PromotedOverrideError(
-                            f"Repository {repo_dir} selects external local marketplace "
-                            f"{external} outside active promoted footprint "
-                            f"{machine_root}: {exc}"
-                        ) from exc
-                    if resolved_external is not None:
-                        externals[ext_key] = resolved_external
-                if resolved_external is None or not _same_path(
-                    resolved_external.marketplace_dir, external
-                ):
-                    actual = (
-                        resolved_external.marketplace_dir
-                        if resolved_external is not None
-                        else None
-                    )
-                    raise PromotedOverrideError(
-                        f"Repository {repo_dir} pins marketplace {external}, which does "
-                        f"not match resolved promoted marketplace {actual}"
-                    )
-                override = resolved_external
+            override = _lease_repo_override(
+                repo_dir,
+                machine_override=override,
+                suite_root=suite_root,
+                lease_stack=lease_stack,
+                externals=externals,
+            )
         token = _ACTIVE_SCOPE.set(
             _ScopeEntry(
                 key=key,
@@ -245,8 +284,12 @@ def promoted_marketplace_scope(
                 override=override,
                 suppressed=False,
                 machine_override=machine_override,
+                global_override=global_override,
                 leases=lease_stack,
                 external_overrides=externals,
+                cell_active_cache=(
+                    parent_cell_cache if parent_cell_cache is not None else {}
+                ),
             )
         )
         try:
@@ -262,8 +305,62 @@ def acquire_promoted_override() -> Iterator[tuple[bool, PromotedMarketplaceOverr
     if entry is not None:
         yield entry.suppressed, entry.machine_override
         return
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+        yield True, None
+        return
     with resolve_leased_promoted_marketplace_override() as override:
         yield False, override
+
+
+def lease_acquisition_targets(
+    stack: contextlib.ExitStack,
+    contexts: list[Path | None],
+    *,
+    machine_override: PromotedMarketplaceOverride,
+    fallback: Path | None,
+) -> dict[str, PromotedMarketplaceOverride]:
+    """Acquire and retain promoted-footprint read leases for every target checkout before acquisition."""
+    from . import reconcile
+
+    entry = _ACTIVE_SCOPE.get()
+    suite_root = reconcile._home() / ".copilot-extensions"
+    lease_stack = (
+        entry.leases if entry is not None and entry.leases is not None else stack
+    )
+    externals = (
+        entry.external_overrides if entry is not None and entry.leases is not None else {}
+    )
+    target_overrides: dict[str, PromotedMarketplaceOverride] = {}
+    candidates: list[Path] = [c for c in contexts if c is not None and c.is_dir()]
+    if any(c is None for c in contexts) and fallback is not None and fallback.is_dir():
+        candidates.append(fallback)
+    for target in dict.fromkeys(candidates):
+        resolved = _lease_repo_override(
+            target,
+            machine_override=machine_override,
+            suite_root=suite_root,
+            lease_stack=lease_stack,
+            externals=externals,
+        )
+        target_overrides[_lexical_path(target)] = resolved
+    return target_overrides
+
+
+def record_global_acquisition_override(
+    effective_context: Path | None,
+    *,
+    target_overrides: dict[str, PromotedMarketplaceOverride],
+) -> None:
+    """Propagate the effective override materialized for global (`None`) targets to planning."""
+    entry = _ACTIVE_SCOPE.get()
+    if entry is None:
+        return
+    if effective_context is not None:
+        matched = target_overrides.get(_lexical_path(effective_context))
+        if matched is not None:
+            entry.global_override = matched
+            return
+    entry.global_override = entry.machine_override
 
 
 def scoped_promoted_plugin_dir(
@@ -278,10 +375,7 @@ def scoped_promoted_plugin_dir(
     existing = _ACTIVE_SCOPE.get()
     if (
         existing is None
-        or existing.key.home != key.home
-        or existing.key.copilot_home != key.copilot_home
-        or existing.key.override_env != key.override_env
-        or existing.key.disable_env != key.disable_env
+        or not _same_env_and_homes(existing.key, key)
         or not existing.active
         or existing.override is None
     ):
@@ -293,33 +387,39 @@ def namespaced_cell_active(name: str) -> bool:
     """Return True when ``name`` uses a namespaced installation cell (skip promoted override)."""
     if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
         return True
+    entry = _ACTIVE_SCOPE.get()
+    if entry is not None and name in entry.cell_active_cache:
+        return entry.cell_active_cache[name]
     from . import reconcile
     from .reconcile_application_footprint import is_application_footprint_managed
 
-    if is_application_footprint_managed(name, reconcile._home()):
-        return False
-    installed = reconcile.core_installed_payload_dir(name)
-    if installed is None:
-        return False
-    if reconcile.installation_cell_eligibility(name, installed) is not True:
-        return False
-    try:
-        resolution = reconcile.resolve_runtime_installation(name, installed)
-    except (OSError, ValueError):
-        return True
-    return resolution.context is not None
+    result = False
+    if not is_application_footprint_managed(name, reconcile._home()):
+        installed = reconcile.core_installed_payload_dir(name)
+        if (
+            installed is not None
+            and reconcile.installation_cell_eligibility(name, installed) is True
+        ):
+            try:
+                resolution = reconcile.resolve_runtime_installation(name, installed)
+            except (OSError, ValueError):
+                result = True
+            else:
+                result = resolution.context is not None
+    if entry is not None:
+        entry.cell_active_cache[name] = result
+    return result
 
 
 def find_installed_worktrees_plugin_dir(
     *, home: Path, copilot_home: Path, marketplace: str
 ) -> Path | None:
     """Locate the agent-worktrees plugin (active promoted scope or Copilot CLI install tree)."""
-    if not namespaced_cell_active("agent-worktrees"):
-        active, promoted = scoped_promoted_plugin_dir(
-            "agent-worktrees", home=home, copilot_home=copilot_home,
-        )
-        if active:
-            return promoted
+    active, promoted = scoped_promoted_plugin_dir(
+        "agent-worktrees", home=home, copilot_home=copilot_home,
+    )
+    if active and not namespaced_cell_active("agent-worktrees"):
+        return promoted
     plugins_root = copilot_home / "installed-plugins"
     candidate = plugins_root / marketplace / "agent-worktrees"
     if candidate.is_dir() and (candidate / "plugin.json").exists():

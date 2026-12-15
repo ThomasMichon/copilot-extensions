@@ -710,9 +710,224 @@ def test_namespaced_cell_skips_promoted_override_and_preserves_installed_plugins
     )
     assert rc == 0
 
-    # 2. Explicit COPILOT_EXTENSIONS_CONTEXT suppresses promoted override for agent-worktrees too.
+    # 2. Explicit COPILOT_EXTENSIONS_CONTEXT suppresses promoted override for agent-worktrees too,
+    # even when the host override file points to an invalid/corrupt footprint!
+    bad_root = tmp_path / "broken-host-footprint"
+    (bad_root / ".changefiles").mkdir(parents=True)
+    _write_override_file(home, bad_root)
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(cell_receipt))
-    with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+
+    def _standalone_explicit_cell() -> int:
         assert update_runtime._find_installed_plugin_dir() == (
             copilot_home / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
         )
+        step = update_runtime_plan.plan_registered("agent-dispatch", "linux", force=False)
+        assert step.payload == (
+            copilot_home / "installed-plugins" / "copilot-extensions" / "agent-dispatch"
+        )
+        return 0
+
+    rc_cell = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_explicit_cell
+    )
+    assert rc_cell == 0
+
+
+def test_global_target_uses_acquired_context_and_acquisition_holds_target_b_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Global targets follow acquisition context (not invocation repo B) and acquisition holds B's lease."""
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    monkeypatch.setattr(pfo, "_ensure_git_ignored", lambda _checkout: None)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={
+            "agent-worktrees": {"version": "1.47.1-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.1-dev1", "runtimeScope": "universal"},
+        },
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "footprint-b",
+        plugins={
+            "agent-worktrees": {"version": "1.47.9-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.9-dev1", "runtimeScope": "universal"},
+        },
+    )
+    _write_override_file(home, footprint_a)
+
+    repo_a = tmp_path / "repo-a"
+    (repo_a / ".git" / "info").mkdir(parents=True)
+    repo_b = tmp_path / "repo-b"
+    (repo_b / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        repo_b / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint_b / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+
+    # 1. Enclosing scope is repo A; acquisition for target repo B holds B's read lock DURING acquisition!
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo_a)
+    b_free_during_acq: list[bool] = []
+
+    def _standalone_acq_b() -> int:
+        with pfo.promoted_acquisition_contexts([repo_b], fallback_resolver=lambda: repo_a) as ctx_map:
+            assert ctx_map[repo_b] == repo_b
+            b_free_during_acq.append(_rw_lock_free(footprint_b))
+        # B's lease also remains retained on the enclosing dispatch_update scope after acquisition.
+        b_free_during_acq.append(_rw_lock_free(footprint_b))
+        return 0
+
+    rc_acq = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_acq_b
+    )
+    assert rc_acq == 0
+    assert b_free_during_acq == [False, False]
+    if sys.platform != "win32":
+        assert _rw_lock_free(footprint_b) is True
+
+    # 2. Enclosing scope is repo B; user-global target (gate_context=None) acquired via fallback repo A
+    # plans against A (NOT invocation repo B).
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo_b)
+
+    def _standalone_global_a() -> int:
+        with pfo.promoted_acquisition_contexts([None], fallback_resolver=lambda: repo_a) as ctx_map:
+            assert ctx_map[None] == repo_a
+        step = update_runtime_plan.plan_registered("agent-dispatch", "linux", force=False, gate_context=None)
+        assert step.payload == (footprint_a / "marketplace" / "plugins" / "agent-dispatch").resolve()
+        assert step.target_version == "0.28.1-dev1"
+        return 0
+
+    rc_ga = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_global_a
+    )
+    assert rc_ga == 0
+
+    # 3. Enclosing scope is repo A; user-global target acquired via operator-pinned fallback repo B
+    # propagates B into global planning.
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo_a)
+
+    def _standalone_global_b() -> int:
+        with pfo.promoted_acquisition_contexts([None], fallback_resolver=lambda: repo_b) as ctx_map:
+            assert ctx_map[None] == repo_b
+        step = update_runtime_plan.plan_registered("agent-dispatch", "linux", force=False, gate_context=None)
+        assert step.payload == (footprint_b / "marketplace" / "plugins" / "agent-dispatch").resolve()
+        assert step.target_version == "0.28.9-dev1"
+        return 0
+
+    rc_gb = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_global_b
+    )
+    assert rc_gb == 0
+
+
+def test_stale_pruned_generation_path_heals_and_no_override_skips_cell_probes_and_isolated_auth(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers healable stale paths, zero extra cell probes without override, and isolated auth settings."""
+    from agent_worktrees import update_auth_sources
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    monkeypatch.setattr(pfo, "_ensure_git_ignored", lambda _checkout: None)
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: None)
+
+    # 1. When NO promoted override exists, planning makes zero extra cell probes (only _select_inputs resolves once).
+    _make_stale_installed_plugins(copilot_home, {"agent-dispatch": "0.28.0-dev1"})
+    resolve_calls: list[str] = []
+    orig_resolve = reconcile.resolve_runtime_installation
+
+    def _counting_resolve(plugin_name: str, plugin_dir: Path, **kwargs: object) -> reconcile.RuntimeInstallationResolution:
+        resolve_calls.append(plugin_name)
+        return orig_resolve(plugin_name, plugin_dir, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(reconcile, "resolve_runtime_installation", _counting_resolve)
+    step_no_override = update_runtime_plan.plan_registered("agent-dispatch", "linux", force=False)
+    assert step_no_override.payload == (
+        copilot_home / "installed-plugins" / "copilot-extensions" / "agent-dispatch"
+    )
+    assert resolve_calls == ["agent-dispatch"]  # Once inside _select_inputs, zero extra pre-probes.
+
+    # 2. Unindexed checkout pointing at a pruned <footprint>/generations/old/marketplace heals instead of failing.
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted",
+        plugins={"agent-dispatch": {"version": "0.28.7-dev1", "runtimeScope": "universal"}},
+    )
+    _write_override_file(home, footprint)
+    stale_checkout = tmp_path / "stale-checkout"
+    (stale_checkout / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        stale_checkout / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint / "generations" / "pruned-old" / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: stale_checkout)
+
+    def _standalone_heal() -> int:
+        with pfo.promoted_acquisition_contexts([stale_checkout], fallback_resolver=lambda: None) as ctx_map:
+            assert ctx_map[stale_checkout] == stale_checkout
+        healed = json.loads(
+            (stale_checkout / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8")
+        )
+        assert Path(
+            healed["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"]
+        ).resolve() == (footprint / "marketplace").resolve()
+        step = update_runtime_plan.plan_registered(
+            "agent-dispatch", "linux", force=False, gate_context=stale_checkout
+        )
+        assert step.payload == (footprint / "marketplace" / "plugins" / "agent-dispatch").resolve()
+        return 0
+
+    rc_heal = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_heal
+    )
+    assert rc_heal == 0
+
+    # 3. Isolated COPILOT_HOME with a malformed host override does NOT abort update_auth_sources.settings().
+    isolated_copilot = tmp_path / "isolated-copilot"
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: isolated_copilot)
+    bad_root = tmp_path / "corrupt-host-footprint"
+    (bad_root / ".changefiles").mkdir(parents=True)
+    _write_override_file(home, bad_root)
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: None)
+
+    def _standalone_isolated_auth() -> int:
+        auth_settings = update_auth_sources.settings(None)
+        assert "copilot-extensions" not in auth_settings.marketplaces
+        return 0
+
+    rc_iso_auth = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_isolated_auth
+    )
+    assert rc_iso_auth == 0

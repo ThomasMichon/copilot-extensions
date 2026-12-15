@@ -320,7 +320,7 @@ sys.exit(0 if ready else 1)
     return result.returncode == 0
 
 
-def _promoted_scope(repo_dir: Path | None) -> Any:
+def _promoted_scope(repo_dir: Path | None, *, inherit_repo: bool = False) -> Any:
     import contextlib
 
     try:
@@ -331,6 +331,7 @@ def _promoted_scope(repo_dir: Path | None) -> Any:
         home=reconcile._home(),
         copilot_home=reconcile._copilot_home(),
         repo_dir=repo_dir,
+        inherit_repo=inherit_repo,
     )
 
 
@@ -348,19 +349,11 @@ def plan_registered(
     repository_contexts: tuple[Path, ...] | None = (),
     check_footprint: bool = True,
 ) -> RuntimeUpdateStep:
-    if _namespaced_cell_active(name):
-        return _plan_registered_scoped(
-            name, platform_name, force=force, gate_context=gate_context,
-            source=source, repository_contexts=repository_contexts,
-            check_footprint=check_footprint,
-            pdir=reconcile.core_installed_payload_dir(name),
-        )
     with _promoted_scope(gate_context) as active_override:
-        pdir = (
-            active_override.plugin_dir(name)
-            if active_override is not None
-            else reconcile.core_installed_payload_dir(name)
-        )
+        if active_override is not None and not _namespaced_cell_active(name):
+            pdir = active_override.plugin_dir(name)
+        else:
+            pdir = reconcile.core_installed_payload_dir(name)
         return _plan_registered_scoped(
             name, platform_name, force=force, gate_context=gate_context,
             source=source, repository_contexts=repository_contexts,
@@ -627,17 +620,17 @@ def plan_modules(
                 name, "module_update", pdir, status="SKIPPED (inactive inventory)", required=False,
             )
         else:
-            if _namespaced_cell_active(name):
-                cell_pdir = reconcile.core_installed_payload_dir(name) or pdir
-                step = plan_module(
-                    name, cell_pdir, platform_name, force=force or name in force_runtimes,
-                    gate_context=target_ctx,
-                    repository_contexts=target.planning_contexts(name) if target else (),
-                    source=sources.get(name) if sources is not None else None,
-                )
-            else:
-                with _promoted_scope(target_ctx) as active_override:
-                    if active_override is not None:
+            with _promoted_scope(target_ctx) as active_override:
+                if active_override is not None:
+                    if _namespaced_cell_active(name):
+                        cell_pdir = reconcile.core_installed_payload_dir(name) or pdir
+                        step = plan_module(
+                            name, cell_pdir, platform_name, force=force or name in force_runtimes,
+                            gate_context=target_ctx,
+                            repository_contexts=target.planning_contexts(name) if target else (),
+                            source=sources.get(name) if sources is not None else None,
+                        )
+                    else:
                         promoted_pdir = active_override.plugin_dir(name)
                         if promoted_pdir is None:
                             step = RuntimeUpdateStep(
@@ -650,13 +643,13 @@ def plan_modules(
                                 repository_contexts=target.planning_contexts(name) if target else (),
                                 source=sources.get(name) if sources is not None else None,
                             )
-                    else:
-                        step = plan_module(
-                            name, pdir, platform_name, force=force or name in force_runtimes,
-                            gate_context=target_ctx,
-                            repository_contexts=target.planning_contexts(name) if target else (),
-                            source=sources.get(name) if sources is not None else None,
-                        )
+                else:
+                    step = plan_module(
+                        name, pdir, platform_name, force=force or name in force_runtimes,
+                        gate_context=target_ctx,
+                        repository_contexts=target.planning_contexts(name) if target else (),
+                        source=sources.get(name) if sources is not None else None,
+                    )
         steps.append(step)
     return tuple(steps)
 
@@ -669,7 +662,7 @@ def plan_portfolio(
     isolated_engine: bool = False,
 ) -> tuple[RuntimeUpdateStep | None, tuple[RuntimeUpdateStep, ...], tuple[RuntimeUpdateStep, ...]]:
     """Collect the engine, module and remaining active registered runtime owners."""
-    with _promoted_scope(None):
+    with _promoted_scope(None, inherit_repo=True):
         engine = plan_engine(
             plugin_dir, platform_name, force=force or "agent-worktrees" in force_runtimes,
             source=sources.get("agent-worktrees") if sources is not None else None,

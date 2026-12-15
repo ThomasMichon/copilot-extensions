@@ -896,52 +896,46 @@ def promoted_acquisition_contexts(
     fallback_resolver: Callable[[], Path | None],
 ) -> Iterator[dict[Path | None, Path | None]]:
     """Hold the shared promoted-footprint read lease and materialize acquisition contexts."""
-    from contextlib import ExitStack
-    from ._promoted_payload import acquire_promoted_override
+    from contextlib import ExitStack, suppress
+    from ._promoted_payload import (
+        acquire_promoted_override, lease_acquisition_targets, record_global_acquisition_override,
+    )
 
     with ExitStack() as stack:
         suppressed, override = stack.enter_context(acquire_promoted_override())
         if suppressed:
             yield {}
             return
-        if override is None:
-            # When a temporary lease expired or was released and no standing override exists,
-            # retire ledger-owned checkout overlays (including the fallback checkout for user-
-            # global None contexts) before payload acquisition, preserving operator edits.
-            retire_targets: list[Path] = []
-            has_none_ctx = False
-            for raw_ctx in dict.fromkeys(contexts):
-                if raw_ctx is None:
-                    has_none_ctx = True
-                elif raw_ctx.is_dir():
-                    retire_targets.append(raw_ctx)
-            if has_none_ctx:
-                try:
-                    fb = fallback_resolver()
-                except Exception:
-                    fb = None
-                if fb is not None and fb.is_dir():
-                    retire_targets.append(fb)
-                try:
-                    cwd_path = Path.cwd().resolve()
-                except OSError:
-                    cwd_path = None
-                if cwd_path is not None and cwd_path.is_dir():
-                    retire_targets.append(cwd_path)
-            for target_ctx in dict.fromkeys(retire_targets):
-                sync_checkout_overlay(target_ctx, override=None, ensure_trust=False)
-            yield {}
-            return
+        unique_contexts = list(dict.fromkeys(contexts))
         try:
             fallback = fallback_resolver()
         except Exception:
             fallback = None
+        if override is None:
+            # Retire ledger-owned overlays when no override is active, preserving operator edits.
+            retire_targets = [c for c in unique_contexts if c is not None and c.is_dir()]
+            if any(c is None for c in unique_contexts):
+                if fallback is not None and fallback.is_dir():
+                    retire_targets.append(fallback)
+                with suppress(OSError):
+                    cwd_path = Path.cwd().resolve()
+                    if cwd_path.is_dir():
+                        retire_targets.append(cwd_path)
+            for target_ctx in dict.fromkeys(retire_targets):
+                sync_checkout_overlay(target_ctx, override=None, ensure_trust=False)
+            yield {}
+            return
+        target_overrides = lease_acquisition_targets(
+            stack, unique_contexts, machine_override=override, fallback=fallback,
+        )
         iso_path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ce-promoted-acq-")))
-        mapping: dict[Path | None, Path | None] = {}
-        for raw_ctx in dict.fromkeys(contexts):
-            mapping[raw_ctx] = materialize_acquisition_context(
+        mapping: dict[Path | None, Path | None] = {
+            raw_ctx: materialize_acquisition_context(
                 raw_ctx, override=override, fallback=fallback, isolated_dir=iso_path,
-            )
+            ) for raw_ctx in unique_contexts
+        }
+        if None in mapping:
+            record_global_acquisition_override(mapping[None], target_overrides=target_overrides)
         yield mapping
 
 
