@@ -1513,6 +1513,199 @@ async def test_concurrent_direct_v2_start_session_same_key_refcounts_shared_rese
         client.__exit__(None, None, None)
 
 
+def test_incumbent_cli_coresident_with_additional_anchor_survives_shutdown_and_purge_while_newcomer_blocked(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Incumbent CLI co-resident with an additional-anchor bridge can re-register after graceful shutdown or purge; newcomers stay blocked."""
+    anchor_dir = tmp_path / "anchor-coresident-shutdown"
+    anchor_dir.mkdir()
+    host = local_machine_key()
+    t0 = 1_700_000_000.0
+
+    # 1. CLI A registers first on anchor_dir.
+    assert tmp_db.register_live_session(
+        session_id="cli-inc-a", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9950, role="worker", now=t0,
+    ) == "live"
+
+    # 2. Additional-anchor managed bridge B joins at t0 + 10.
+    anchor_target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    tmp_db.create_session(
+        "bridge-add-b", "bridge-add-b", "example", str(anchor_dir), "local", "idle", t0 + 10.0,
+        target_json=anchor_target.to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=str(anchor_dir),
+        allow_additional_anchor=True,
+        local_machine=host,
+    )
+
+    # 3. CLI A performs normal graceful shutdown (deletes live_sessions row, keeps cli_placement_assignments).
+    assert tmp_db.deregister_live_session("cli-inc-a") is True
+    assert tmp_db.get_live_session("cli-inc-a") is None
+
+    # 4. Same conversation resumes (new PID) and later heartbeats -> BOTH succeed!
+    assert tmp_db.register_live_session(
+        session_id="cli-inc-a", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9951, role="worker", now=t0 + 60.0,
+    ) == "live"
+    assert tmp_db.register_live_session(
+        session_id="cli-inc-a", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9951, role="worker", now=t0 + 90.0,
+    ) == "live"
+
+    # 5. CLI A expires and is purged past 3600s -> resuming same conversation STILL succeeds!
+    assert tmp_db.reap_stale_live_sessions(now=t0 + 600.0, pid_alive=lambda _p: False) == 1
+    tmp_db.reap_stale_live_sessions(now=t0 + 5000.0, pid_alive=lambda _p: False)
+    assert tmp_db.get_live_session("cli-inc-a") is None
+    assert tmp_db.register_live_session(
+        session_id="cli-inc-a", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9952, role="worker", now=t0 + 5100.0,
+    ) == "live"
+
+    # 6. Unrelated newcomer at the same anchor is still refused as reserved!
+    assert tmp_db.register_live_session(
+        session_id="cli-unrelated-newcomer", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9953, role="worker", now=t0 + 5110.0,
+    ) == "reserved"
+
+
+@pytest.mark.asyncio
+async def test_direct_v2_start_session_on_stopped_row_reserves_ownership_before_awaits(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Directly restarting a stopped V2 session restores ownership and starting status before awaits, rolling back on failure."""
+    import asyncio
+    from test_core_v2_routes import _make_v2_client
+
+    target_dir = tmp_path / "v2-stopped-reentry"
+    target_dir.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+        target = SpawnTarget(type="local", cwd=str(target_dir), project="example", explicit_cwd=True)
+        v1 = await facade.start_session(target, agent_name="example", use_core_v2=True)
+        sid = v1.session_id
+        await facade.stop_session(sid)
+        row_stopped = db.get_session(sid)
+        assert row_stopped is not None and row_stopped["status"] == "stopped"
+
+        entered = asyncio.Event()
+        release = asyncio.Event()
+        fail_next = {"flag": False}
+        real_policy = facade._check_hosting_policy
+
+        async def _gated_policy(tgt: Any, *, operation: str = "launch") -> None:
+            await real_policy(tgt, operation=operation)
+            entered.set()
+            await release.wait()
+            if fail_next["flag"]:
+                raise RuntimeError("reentry hosting failure")
+
+        monkeypatch.setattr(facade, "_check_hosting_policy", _gated_policy)
+
+        # Case 1: While paused before actor.ensure(), SQLite row is 'starting' and competing CLI is refused!
+        reentry_task = asyncio.create_task(
+            facade.start_session(target, agent_name="example", session_id=sid, use_core_v2=True)
+        )
+        await asyncio.wait_for(entered.wait(), timeout=10.0)
+        row_mid = db.get_session(sid)
+        assert row_mid is not None and row_mid["status"] == "starting"
+        assert db.register_live_session(
+            session_id="cli-racer-mid", machine=host, cwd=str(target_dir),
+            worktree_id=None, repo="example", branch="main", pid=9961, role="worker", now=time.time(),
+        ) == "reserved"
+        release.set()
+        v2 = await reentry_task
+        assert v2.session_id == sid
+        row_idle = db.get_session(sid)
+        assert row_idle is not None and row_idle["status"] == "idle"
+
+        # Case 2: Failed re-entry restores prior 'stopped' status (without deleting the row) and releases ownership.
+        await facade.stop_session(sid)
+        entered.clear()
+        release.clear()
+        fail_next["flag"] = True
+        fail_task = asyncio.create_task(
+            facade.start_session(target, agent_name="example", session_id=sid, use_core_v2=True)
+        )
+        await asyncio.wait_for(entered.wait(), timeout=10.0)
+        release.set()
+        with pytest.raises(RuntimeError, match="reentry hosting failure"):
+            await fail_task
+        row_after_fail = db.get_session(sid)
+        assert row_after_fail is not None and row_after_fail["status"] == "stopped"
+        assert db.register_live_session(
+            session_id="cli-after-fail", machine=host, cwd=str(target_dir),
+            worktree_id=None, repo="example", branch="main", pid=9962, role="worker", now=time.time(),
+        ) == "live"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_stopped_resume_reconciles_current_execution_dir_after_nested_git_init(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Resume checks current execution dir (not only stored placement_dir) after nested git init, blocking live CLI and rebinding on admit."""
+    import json
+
+    from agent_bridge.placement_resume import restore_placement_ownership_for_resume
+    from agent_bridge.session_manager import Session
+    from agent_bridge.session_status import SessionStatus
+
+    outer = tmp_path / "outer-repo"
+    sub = outer / "sub"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(outer)], check=True)
+    host = local_machine_key()
+    t0 = time.time()
+
+    # 1. Start in outer/sub when only outer/.git exists -> placement_dir binds to outer.
+    target = SpawnTarget(type="local", cwd=str(sub), project="example", explicit_cwd=True)
+    tmp_db.create_session(
+        "sess-nested-resume", "sess-nested-resume", "example", str(sub),
+        "local", "idle", t0, target_json=target.to_json(),
+        placement_explicit_dir=norm_path(str(outer)),
+        local_machine=host,
+    )
+    tmp_db.update_session_status("sess-nested-resume", "stopped", t0 + 1.0)
+    tmp_db.release_worktree_ownership(session_id="sess-nested-resume")
+
+    # 2. Initialize nested repo outer/sub/.git and register a fresh CLI in outer/sub.
+    subprocess.run(["git", "init", "-q", str(sub)], check=True)
+    assert tmp_db.register_live_session(
+        session_id="cli-nested-sub", machine=host, cwd=str(sub),
+        worktree_id=None, repo="sub", branch="main", pid=9971, role="worker", now=t0 + 2.0,
+    ) == "live"
+
+    mgr = SessionManager(tmp_db)
+    sess = Session(session_id="sess-nested-resume", name="sess-nested-resume", target=target)
+    sess.status = SessionStatus.STOPPED
+
+    # 3. Resuming MUST detect the CLI in outer/sub and refuse!
+    with pytest.raises(PlacementAdmissionError) as blocked:
+        restore_placement_ownership_for_resume(mgr, sess, now=t0 + 3.0)
+    assert blocked.value.code == "placement_assigned"
+    assert blocked.value.detail()["existing_session_id"] == "cli-nested-sub"
+
+    # 4. Once the CLI exits, resume succeeds and reconciles stored placement_dir + ownership to outer/sub.
+    assert tmp_db.deregister_live_session("cli-nested-sub") is True
+    restore_placement_ownership_for_resume(mgr, sess, now=t0 + 4.0)
+    updated_row = tmp_db.get_session("sess-nested-resume")
+    assert updated_row is not None and updated_row["status"] == "starting"
+    cfg = json.loads(updated_row["config_json"])
+    assert cfg["placement_dir"] == norm_path(str(sub))
+    # Subsequent CLI in outer/sub is now blocked by the reconciled ownership!
+    assert tmp_db.register_live_session(
+        session_id="cli-nested-sub-2", machine=host, cwd=str(sub),
+        worktree_id=None, repo="sub", branch="main", pid=9972, role="worker", now=t0 + 5.0,
+    ) == "reserved"
+
+
 
 def test_v2_handoff_end_successor_allows_new_key_and_avoids_repeated_dir_key_probes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

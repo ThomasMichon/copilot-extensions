@@ -105,6 +105,18 @@ _REGISTER_SQL = (
     "                    AND (COALESCE(ls.canonical_cwd, ls.cwd) = json_extract(s.config_json, '$.placement_dir') "
     "                         OR ls.cwd = json_extract(s.config_json, '$.placement_dir')))"
     "              )"
+    "          ) "
+    "          AND NOT EXISTS ("
+    "            SELECT 1 FROM cli_placement_assignments cpa "
+    "            WHERE cpa.session_id = " + CANONICAL_SESSION_SQL + " "
+    "              AND COALESCE(cpa.registered_at, cpa.updated_at) <= s.created_at "
+    "              AND ("
+    "                (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') IS NOT NULL "
+    "                 AND cpa.worktree_id = json_extract(s.target_json, '$.worktree_id')) "
+    "                OR (json_extract(s.config_json, '$.placement_dir') IS NOT NULL "
+    "                    AND (COALESCE(cpa.canonical_cwd, cpa.cwd) = json_extract(s.config_json, '$.placement_dir') "
+    "                         OR cpa.cwd = json_extract(s.config_json, '$.placement_dir')))"
+    "              )"
     "          ))"
     "    ) "
     "    AND ("
@@ -161,13 +173,27 @@ _REGISTER_SQL = (
     "      OR (json_extract(s.config_json, '$.allow_additional_anchor') = 1 "
     "          AND json_extract(s.config_json, '$.placement_assigned') = 1 "
     "          AND NOT ("
-    "            live_sessions.status != 'taken-over' AND live_sessions.registered_at <= s.created_at "
-    "            AND ("
-    "              (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') IS NOT NULL "
-    "               AND live_sessions.worktree_id = json_extract(s.target_json, '$.worktree_id')) "
-    "              OR (json_extract(s.config_json, '$.placement_dir') IS NOT NULL "
-    "                  AND (COALESCE(live_sessions.canonical_cwd, live_sessions.cwd) = json_extract(s.config_json, '$.placement_dir') "
-    "                       OR live_sessions.cwd = json_extract(s.config_json, '$.placement_dir')))"
+    "            live_sessions.status != 'taken-over' AND ("
+    "              (live_sessions.registered_at <= s.created_at "
+    "               AND ("
+    "                 (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') IS NOT NULL "
+    "                  AND live_sessions.worktree_id = json_extract(s.target_json, '$.worktree_id')) "
+    "                 OR (json_extract(s.config_json, '$.placement_dir') IS NOT NULL "
+    "                     AND (COALESCE(live_sessions.canonical_cwd, live_sessions.cwd) = json_extract(s.config_json, '$.placement_dir') "
+    "                          OR live_sessions.cwd = json_extract(s.config_json, '$.placement_dir')))"
+    "               )) "
+    "              OR EXISTS ("
+    "                SELECT 1 FROM cli_placement_assignments cpa "
+    "                WHERE cpa.session_id = live_sessions.session_id "
+    "                  AND COALESCE(cpa.registered_at, cpa.updated_at) <= s.created_at "
+    "                  AND ("
+    "                    (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') IS NOT NULL "
+    "                     AND cpa.worktree_id = json_extract(s.target_json, '$.worktree_id')) "
+    "                    OR (json_extract(s.config_json, '$.placement_dir') IS NOT NULL "
+    "                        AND (COALESCE(cpa.canonical_cwd, cpa.cwd) = json_extract(s.config_json, '$.placement_dir') "
+    "                             OR cpa.cwd = json_extract(s.config_json, '$.placement_dir')))"
+    "                  )"
+    "              )"
     "            )"
     "          ))"
     "    ) "
@@ -333,6 +359,12 @@ def register_live_session_atomic(
                     if (existing is None and rollover_predecessor is not None)
                     else cur_sid
                 )
+                ensure_cli_placement_assignments_table(conn)
+                durable_incumbent = conn.execute(
+                    "SELECT session_id, worktree_id, cwd, canonical_cwd, registered_at, updated_at "
+                    "FROM cli_placement_assignments WHERE session_id=?",
+                    (incumbent_sid,),
+                ).fetchone()
                 mismatch = _incarnation_mismatch(
                     existing, machine=machine, pid=pid, process_started_at=process_started_at,
                     aliased=cur_sid != requested, now=now)
@@ -379,7 +411,13 @@ def register_live_session_atomic(
                             ).fetchone()
                             if still_active is not None:
                                 exempt = False
+                                not_taken_over = existing is None or (existing["status"] or "live") != "taken-over"
+                                candidates_inc: list[Any] = []
                                 if incumbent_row is not None and (incumbent_row["status"] or "live") != "taken-over":
+                                    candidates_inc.append(incumbent_row)
+                                if durable_incumbent is not None and not_taken_over:
+                                    candidates_inc.append(durable_incumbent)
+                                if candidates_inc:
                                     raw_cfg = still_active["config_json"]
                                     if isinstance(raw_cfg, str) and "allow_additional_anchor" in raw_cfg:
                                         try:
@@ -390,7 +428,6 @@ def register_live_session_atomic(
                                             isinstance(cfg_obj, dict)
                                             and cfg_obj.get("allow_additional_anchor") is True
                                             and cfg_obj.get("placement_assigned") is True
-                                            and (incumbent_row["registered_at"] or 0.0) <= (still_active["created_at"] or 0.0)
                                         ):
                                             pdir_val = cfg_obj.get("placement_dir")
                                             wt_val = None
@@ -402,12 +439,20 @@ def register_live_session_atomic(
                                                         wt_val = tgt_obj.get("worktree_id")
                                                 except ValueError:
                                                     pass
-                                            ex_canon = incumbent_row["canonical_cwd"] or incumbent_row["cwd"]
-                                            if (
-                                                (wt_val is not None and incumbent_row["worktree_id"] == wt_val)
-                                                or (pdir_val is not None and (ex_canon == pdir_val or incumbent_row["cwd"] == pdir_val))
-                                            ):
-                                                exempt = True
+                                            created_at = still_active["created_at"] or 0.0
+                                            for cand in candidates_inc:
+                                                cand_reg = cand["registered_at"]
+                                                if cand_reg is None:
+                                                    cand_reg = cand["updated_at"]
+                                                if (cand_reg or 0.0) > created_at:
+                                                    continue
+                                                ex_canon = cand["canonical_cwd"] or cand["cwd"]
+                                                if (
+                                                    (wt_val is not None and cand["worktree_id"] == wt_val)
+                                                    or (pdir_val is not None and (ex_canon == pdir_val or cand["cwd"] == pdir_val))
+                                                ):
+                                                    exempt = True
+                                                    break
                                 if not exempt:
                                     conn.rollback()
                                     return "reserved"
@@ -459,6 +504,7 @@ def register_live_session_atomic(
                          guarded_wt_insert, guarded_wt_insert, legacy_wt_insert, legacy_wt_insert,
                          eff_dir_key, eff_dir_key,
                          incumbent_sid, incumbent_sid,
+                         incumbent_sid, incumbent_sid,
                          guarded_wt_insert, guarded_wt_insert, eff_dir_key, eff_dir_key,
                          guarded_wt_update, guarded_wt_update, legacy_wt_update, legacy_wt_update,
                          eff_dir_key, eff_dir_key,
@@ -502,8 +548,6 @@ def register_live_session_atomic(
                             conn, worktree_id, cur_sid, now=now, existing_conversation=existing is not None,
                         )
                         membership_changed = membership_changed or predecessor is not None
-                    from .placement_locality import sync_cli_placement_assignment_in_tx
-
                     sync_cli_placement_assignment_in_tx(conn, cur_sid, retired_session_id=predecessor)
                     commit(conn, membership=membership_changed)
                     return "live"
@@ -653,3 +697,179 @@ def _fold_in_predecessor(
         (predecessor_id,),
     )
     return cast(str, predecessor_id)
+
+
+_CLI_ASSIGNMENTS_DDL = (
+    "CREATE TABLE IF NOT EXISTS cli_placement_assignments ("
+    "session_id TEXT PRIMARY KEY, "
+    "worktree_id TEXT, "
+    "cwd TEXT, "
+    "canonical_cwd TEXT, "
+    "machine TEXT, "
+    "venue TEXT, "
+    "registered_at REAL, "
+    "updated_at REAL NOT NULL"
+    ")"
+)
+_CLI_ASSIGNMENTS_IDX_DDL = (
+    "CREATE INDEX IF NOT EXISTS idx_cli_placement_assignments_wt "
+    "ON cli_placement_assignments(worktree_id)"
+)
+_CLI_ASSIGNMENTS_UPSERT_CONFLICT = (
+    "ON CONFLICT(session_id) DO UPDATE SET "
+    "worktree_id=excluded.worktree_id, cwd=excluded.cwd, canonical_cwd=excluded.canonical_cwd, "
+    "machine=excluded.machine, venue=excluded.venue, updated_at=excluded.updated_at, "
+    "registered_at=CASE WHEN ("
+    "  (cli_placement_assignments.worktree_id IS NOT NULL "
+    "   AND cli_placement_assignments.worktree_id = excluded.worktree_id) "
+    "  OR (COALESCE(cli_placement_assignments.canonical_cwd, cli_placement_assignments.cwd) IS NOT NULL "
+    "      AND COALESCE(cli_placement_assignments.canonical_cwd, cli_placement_assignments.cwd) = "
+    "          COALESCE(excluded.canonical_cwd, excluded.cwd))"
+    ") THEN MIN(COALESCE(cli_placement_assignments.registered_at, excluded.registered_at), "
+    "           excluded.registered_at) "
+    "ELSE excluded.registered_at END"
+)
+
+
+def ensure_cli_placement_assignments_table(conn: Any) -> None:
+    """Ensure the durable CLI placement assignment table and columns exist on a writable connection."""
+    conn.execute(_CLI_ASSIGNMENTS_DDL)
+    conn.execute(_CLI_ASSIGNMENTS_IDX_DDL)
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(cli_placement_assignments)").fetchall()}
+    if "registered_at" not in cols:
+        conn.execute("ALTER TABLE cli_placement_assignments ADD COLUMN registered_at REAL")
+
+
+def preserve_cli_assignment_row_in_tx(conn: Any, row: Any) -> None:
+    """Retain durable assignment evidence (including original registered_at) for a non-taken-over CLI."""
+    if row is None or (not row["worktree_id"] and not row["cwd"]) or row["status"] == "taken-over":
+        return
+    ensure_cli_placement_assignments_table(conn)
+    reg_raw = row["registered_at"] if "registered_at" in row.keys() else None
+    reg_at = float(reg_raw) if reg_raw is not None else float(row["updated_at"])
+    conn.execute(
+        "INSERT INTO cli_placement_assignments "
+        "(session_id, worktree_id, cwd, canonical_cwd, machine, venue, registered_at, updated_at) "
+        f"VALUES (?, ?, ?, ?, ?, ?, ?, ?) {_CLI_ASSIGNMENTS_UPSERT_CONFLICT}",
+        (
+            row["session_id"],
+            row["worktree_id"],
+            row["cwd"],
+            row["canonical_cwd"],
+            row["machine"],
+            row["venue"],
+            reg_at,
+            float(row["updated_at"]),
+        ),
+    )
+
+
+def sync_cli_placement_assignment_in_tx(
+    conn: Any,
+    session_id: str,
+    *,
+    retired_session_id: str | None = None,
+) -> None:
+    """Record or update durable CLI assignment evidence inside an active registration transaction."""
+    ensure_cli_placement_assignments_table(conn)
+    if retired_session_id and retired_session_id != session_id:
+        conn.execute(
+            "DELETE FROM cli_placement_assignments WHERE session_id=?",
+            (retired_session_id,),
+        )
+    row = conn.execute(
+        "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, registered_at, updated_at, status "
+        "FROM live_sessions WHERE session_id=?",
+        (session_id,),
+    ).fetchone()
+    if row is not None and (row["worktree_id"] or row["cwd"]) and row["status"] != "taken-over":
+        preserve_cli_assignment_row_in_tx(conn, row)
+    else:
+        conn.execute("DELETE FROM cli_placement_assignments WHERE session_id=?", (session_id,))
+
+
+def clear_cli_placement_assignments_for_worktree(
+    db: Any,
+    worktree_id: str,
+    *,
+    expected_session_id: str | None = None,
+) -> None:
+    """Remove durable assignment evidence on explicit worktree take-over."""
+    if getattr(db, "_read_only", False):
+        return
+    conn = db._get_conn()
+    with db._write_lock:
+        ensure_cli_placement_assignments_table(conn)
+        if expected_session_id is not None:
+            resolved = db.resolve_live_session_id(expected_session_id)
+            conn.execute(
+                "DELETE FROM cli_placement_assignments "
+                "WHERE worktree_id=? AND session_id IN (?, ?)",
+                (worktree_id, expected_session_id, resolved),
+            )
+        else:
+            conn.execute(
+                "DELETE FROM cli_placement_assignments WHERE worktree_id=?",
+                (worktree_id,),
+            )
+        conn.commit()
+
+
+def preserve_expired_cli_assignments_before_purge(db: Any, dead_ids: list[str]) -> None:
+    """Copy expired CLI rows to durable assignment evidence and drop taken-over rows before purge."""
+    if not dead_ids or getattr(db, "_read_only", False):
+        return
+    placeholders = ",".join("?" * len(dead_ids))
+    conn = db._get_conn()
+    with db._write_lock:
+        ensure_cli_placement_assignments_table(conn)
+        conn.execute(
+            "INSERT INTO cli_placement_assignments "
+            "(session_id, worktree_id, cwd, canonical_cwd, machine, venue, registered_at, updated_at) "
+            "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, "
+            "COALESCE(registered_at, updated_at), updated_at "
+            "FROM live_sessions "
+            "WHERE status='expired' AND (worktree_id IS NOT NULL OR cwd IS NOT NULL) "
+            f"AND session_id IN ({placeholders}) {_CLI_ASSIGNMENTS_UPSERT_CONFLICT}",
+            tuple(dead_ids),
+        )
+        conn.execute(
+            "DELETE FROM cli_placement_assignments "
+            "WHERE session_id IN ("
+            f"SELECT session_id FROM live_sessions WHERE status='taken-over' AND session_id IN ({placeholders})"
+            ")",
+            tuple(dead_ids),
+        )
+        conn.commit()
+
+
+def durable_cli_assignment_session_ids(
+    db: Any,
+    worktree_id: str,
+    *,
+    local_machine: str,
+    foreign_machines: frozenset[str],
+) -> set[str]:
+    """Return local CLI session IDs retained in ``cli_placement_assignments`` for ``worktree_id``."""
+    from .placement_locality import _is_local_live_row
+
+    exec_read = getattr(db, "execute_read", None)
+    if not callable(exec_read):
+        return set()
+    try:
+        rows = exec_read(
+            "SELECT session_id, machine, venue FROM cli_placement_assignments "
+            "WHERE worktree_id = ?",
+            (worktree_id,),
+        )
+    except Exception:
+        return set()
+    out: set[str] = set()
+    for row in rows:
+        if not _is_local_live_row(dict(row), local_machine, foreign_machines=foreign_machines):
+            continue
+        sid = row["session_id"]
+        if isinstance(sid, str) and sid:
+            out.add(sid)
+    return out
+

@@ -286,7 +286,7 @@ def known_worktree_session_ids(mgr: Any, worktree_id: str) -> set[str]:
                 sid = row["session_id"]
                 if isinstance(sid, str) and sid:
                     known.add(sid)
-            from .placement_locality import durable_cli_assignment_session_ids
+            from .db_live_session_aliases import durable_cli_assignment_session_ids
 
             known.update(
                 durable_cli_assignment_session_ids(

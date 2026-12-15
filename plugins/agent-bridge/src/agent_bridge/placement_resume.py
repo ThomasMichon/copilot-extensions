@@ -347,24 +347,27 @@ def restore_placement_ownership_for_resume(
     is_anchor_session = has_anchor_dir or (
         isinstance(worktree_id, str) and repo_name_from_anchor_key(worktree_id) is not None
     )
-    if placement_dir is None:
-        persisted_dir = row.get("target_dir") if row else None
-        if (
-            getattr(target, "explicit_cwd", False)
-            or (not getattr(target, "uses_worktree_owner", False) and not worktree_id)
-        ):
-            placement_dir = target.cwd or persisted_dir
-        elif worktree_id:
-            placement_dir = persisted_dir or target.cwd
-        elif isinstance(persisted_dir, str) and persisted_dir.strip() not in ("", "."):
-            placement_dir = persisted_dir
-        elif isinstance(target.cwd, str) and target.cwd.strip() not in ("", "."):
-            placement_dir = target.cwd
-    canonical_dir = canonical_placement_dir(placement_dir) if placement_dir else None
-    dir_keys = _dir_keys(placement_dir) if placement_dir else frozenset()
-    canon_dir_owner = (
-        dir_ownership_key(canonical_dir)
-        if canonical_dir and not allow_additional
+    persisted_dir = row.get("target_dir") if row else None
+    exec_dir: str | None = None
+    if (
+        getattr(target, "explicit_cwd", False)
+        or (not getattr(target, "uses_worktree_owner", False) and not worktree_id)
+    ):
+        exec_dir = target.cwd or persisted_dir
+    elif worktree_id:
+        exec_dir = persisted_dir or target.cwd
+    elif isinstance(persisted_dir, str) and persisted_dir.strip() not in ("", "."):
+        exec_dir = persisted_dir
+    elif isinstance(target.cwd, str) and target.cwd.strip() not in ("", "."):
+        exec_dir = target.cwd
+    effective_dir = exec_dir or placement_dir
+    canonical_dir = canonical_placement_dir(effective_dir) if effective_dir else None
+    stored_canonical = canonical_placement_dir(placement_dir) if placement_dir else None
+    dir_keys = _dir_keys(effective_dir) | (_dir_keys(placement_dir) if placement_dir else frozenset())
+    canon_dir_owner = dir_ownership_key(canonical_dir) if canonical_dir and not allow_additional else None
+    stored_dir_owner = (
+        dir_ownership_key(stored_canonical)
+        if stored_canonical and stored_canonical != canonical_dir and not allow_additional
         else None
     )
     local_host = _manager_local_machine(manager)
@@ -417,7 +420,7 @@ def restore_placement_ownership_for_resume(
                         worktree_id=lrow["worktree_id"] or worktree_id,
                         existing_session_id=lrow["session_id"],
                     )
-            for key in (worktree_id, canon_dir_owner):
+            for key in (worktree_id, canon_dir_owner, stored_dir_owner):
                 if not key:
                     continue
                 holder = conn.execute(
@@ -471,7 +474,8 @@ def restore_placement_ownership_for_resume(
             "SELECT successor_id, config_json FROM sessions WHERE id=?",
             (session.session_id,),
         ).fetchone()
-        if cur_row is not None and cur_row["successor_id"]:
+        rebind_dir = bool(canonical_dir and stored_canonical and canonical_dir != stored_canonical)
+        if cur_row is not None and (cur_row["successor_id"] or rebind_dir):
             cfg_dict: dict[str, Any] = {}
             raw_cfg = cur_row["config_json"]
             if isinstance(raw_cfg, str) and raw_cfg:
@@ -481,9 +485,10 @@ def restore_placement_ownership_for_resume(
                         cfg_dict = parsed_cfg
                 except ValueError:
                     cfg_dict = {}
-            cfg_dict["placement_reactivated"] = True
-            cfg_dict["placement_assigned"] = True
-            if canonical_dir and not cfg_dict.get("placement_dir"):
+            if cur_row["successor_id"]:
+                cfg_dict["placement_reactivated"] = True
+                cfg_dict["placement_assigned"] = True
+            if canonical_dir and (rebind_dir or not cfg_dict.get("placement_dir")):
                 cfg_dict["placement_dir"] = canonical_dir
             conn.execute(
                 "UPDATE sessions SET config_json=?, updated_at=? WHERE id=?",
@@ -499,6 +504,11 @@ def restore_placement_ownership_for_resume(
                 foreign_machines=foreign_hosts,
                 live_canonical_overrides=live_overrides,
             )
+            if stored_dir_owner:
+                conn.execute(
+                    "DELETE FROM worktree_ownership WHERE worktree_id=? AND session_id=?",
+                    (stored_dir_owner, session.session_id),
+                )
             if worktree_id:
                 conn.execute(
                     "INSERT OR REPLACE INTO worktree_ownership "

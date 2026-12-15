@@ -230,156 +230,6 @@ async def preflight_anchor_target_before_resolve(
                 raise _refuse()
 
 
-_CLI_ASSIGNMENTS_DDL = (
-    "CREATE TABLE IF NOT EXISTS cli_placement_assignments ("
-    "session_id TEXT PRIMARY KEY, "
-    "worktree_id TEXT, "
-    "cwd TEXT, "
-    "canonical_cwd TEXT, "
-    "machine TEXT, "
-    "venue TEXT, "
-    "updated_at REAL NOT NULL"
-    ")"
-)
-_CLI_ASSIGNMENTS_IDX_DDL = (
-    "CREATE INDEX IF NOT EXISTS idx_cli_placement_assignments_wt "
-    "ON cli_placement_assignments(worktree_id)"
-)
-
-
-def ensure_cli_placement_assignments_table(conn: Any) -> None:
-    """Ensure the durable CLI placement assignment table exists on a writable connection."""
-    conn.execute(_CLI_ASSIGNMENTS_DDL)
-    conn.execute(_CLI_ASSIGNMENTS_IDX_DDL)
-
-
-def sync_cli_placement_assignment_in_tx(
-    conn: Any,
-    session_id: str,
-    *,
-    retired_session_id: str | None = None,
-) -> None:
-    """Record or update durable CLI assignment evidence inside an active registration transaction."""
-    ensure_cli_placement_assignments_table(conn)
-    if retired_session_id and retired_session_id != session_id:
-        conn.execute(
-            "DELETE FROM cli_placement_assignments WHERE session_id=?",
-            (retired_session_id,),
-        )
-    row = conn.execute(
-        "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at, status "
-        "FROM live_sessions WHERE session_id=?",
-        (session_id,),
-    ).fetchone()
-    if row is not None and row["worktree_id"] and row["status"] != "taken-over":
-        preserve_cli_assignment_row_in_tx(conn, row)
-    else:
-        conn.execute("DELETE FROM cli_placement_assignments WHERE session_id=?", (session_id,))
-
-
-def preserve_cli_assignment_row_in_tx(conn: Any, row: Any) -> None:
-    """Retain durable assignment evidence for a non-taken-over CLI row being deregistered."""
-    if row is None or not row["worktree_id"] or row["status"] == "taken-over":
-        return
-    ensure_cli_placement_assignments_table(conn)
-    conn.execute(
-        "INSERT OR REPLACE INTO cli_placement_assignments "
-        "(session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (
-            row["session_id"],
-            row["worktree_id"],
-            row["cwd"],
-            row["canonical_cwd"],
-            row["machine"],
-            row["venue"],
-            float(row["updated_at"]),
-        ),
-    )
-
-
-def clear_cli_placement_assignments_for_worktree(
-    db: Any,
-    worktree_id: str,
-    *,
-    expected_session_id: str | None = None,
-) -> None:
-    """Remove durable assignment evidence on explicit worktree take-over."""
-    if getattr(db, "_read_only", False):
-        return
-    conn = db._get_conn()
-    with db._write_lock:
-        ensure_cli_placement_assignments_table(conn)
-        if expected_session_id is not None:
-            resolved = db.resolve_live_session_id(expected_session_id)
-            conn.execute(
-                "DELETE FROM cli_placement_assignments "
-                "WHERE worktree_id=? AND session_id IN (?, ?)",
-                (worktree_id, expected_session_id, resolved),
-            )
-        else:
-            conn.execute(
-                "DELETE FROM cli_placement_assignments WHERE worktree_id=?",
-                (worktree_id,),
-            )
-        conn.commit()
-
-
-def preserve_expired_cli_assignments_before_purge(db: Any, dead_ids: list[str]) -> None:
-    """Copy expired CLI rows to durable assignment evidence and drop taken-over rows before purge."""
-    if not dead_ids or getattr(db, "_read_only", False):
-        return
-    placeholders = ",".join("?" * len(dead_ids))
-    conn = db._get_conn()
-    with db._write_lock:
-        ensure_cli_placement_assignments_table(conn)
-        conn.execute(
-            "INSERT OR REPLACE INTO cli_placement_assignments "
-            "(session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at) "
-            "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at "
-            "FROM live_sessions "
-            f"WHERE status='expired' AND worktree_id IS NOT NULL AND session_id IN ({placeholders})",
-            tuple(dead_ids),
-        )
-        conn.execute(
-            "DELETE FROM cli_placement_assignments "
-            "WHERE session_id IN ("
-            f"SELECT session_id FROM live_sessions WHERE status='taken-over' AND session_id IN ({placeholders})"
-            ")",
-            tuple(dead_ids),
-        )
-        conn.commit()
-
-
-def durable_cli_assignment_session_ids(
-    db: Any,
-    worktree_id: str,
-    *,
-    local_machine: str,
-    foreign_machines: frozenset[str],
-) -> set[str]:
-    """Return local CLI session IDs retained in ``cli_placement_assignments`` for ``worktree_id``."""
-    exec_read = getattr(db, "execute_read", None)
-    if not callable(exec_read):
-        return set()
-    try:
-        rows = exec_read(
-            "SELECT session_id, machine, venue FROM cli_placement_assignments "
-            "WHERE worktree_id = ?",
-            (worktree_id,),
-        )
-    except Exception:
-        return set()
-    out: set[str] = set()
-    for row in rows:
-        if not _is_local_live_row(dict(row), local_machine, foreign_machines=foreign_machines):
-            continue
-        sid = row["session_id"]
-        if isinstance(sid, str) and sid:
-            out.add(sid)
-    return out
-
-
 def find_stale_cli_worktree_candidates(
     db: Any,
     *,
@@ -891,34 +741,55 @@ async def ensure_v2_local_placement_admitted(
                 existing_session_id=rec.session_id,
                 existing_status=rec.state.value,
             )
-    if db is not None and legacy is not None and db.get_session(sid) is None:
-        venue = dict(target.venue) if isinstance(target.venue, dict) else {}
-        venue["_core_v2_owned"] = True
-        shadow = _replace(target, venue=venue)
-        p_kwargs = start_placement_kwargs(
-            legacy,
-            target,
-            prepared_local_cwd=target.cwd,
-            placement_anchor_dir=None,
-            allow_additional_anchor=False,
-            replace_session_id=replace_session_id,
-        )
-        db.create_session(
-            sid,
-            sid,
-            agent_name,
-            target.cwd or ".",
-            "local",
-            "starting",
-            time.time(),
-            target_json=shadow.to_json(),
-            caller_id=caller_id,
-            caller_session_id=caller_session_id,
-            background_recovery_enabled=True,
-            **p_kwargs,
-        )
-        inflight[sid] = inflight.get(sid, 0) + 1
-        return sid
+    if db is not None and legacy is not None:
+        existing_row = db.get_session(sid)
+        if existing_row is None:
+            venue = dict(target.venue) if isinstance(target.venue, dict) else {}
+            venue["_core_v2_owned"] = True
+            shadow = _replace(target, venue=venue)
+            p_kwargs = start_placement_kwargs(
+                legacy,
+                target,
+                prepared_local_cwd=target.cwd,
+                placement_anchor_dir=None,
+                allow_additional_anchor=False,
+                replace_session_id=replace_session_id,
+            )
+            db.create_session(
+                sid,
+                sid,
+                agent_name,
+                target.cwd or ".",
+                "local",
+                "starting",
+                time.time(),
+                target_json=shadow.to_json(),
+                caller_id=caller_id,
+                caller_session_id=caller_session_id,
+                background_recovery_enabled=True,
+                **p_kwargs,
+            )
+            inflight[sid] = inflight.get(sid, 0) + 1
+            return sid
+        prior_status = str(existing_row.get("status") or "")
+        if prior_status not in ("created", "starting", "running", "idle"):
+            import types
+
+            from .placement_resume import restore_placement_ownership_for_resume
+
+            stub = types.SimpleNamespace(
+                session_id=sid,
+                target=target,
+                status=types.SimpleNamespace(value=prior_status),
+                acp_session_id=existing_row.get("acp_session_id"),
+            )
+            restore_placement_ownership_for_resume(legacy, stub, now=time.time())
+            reentry_prior: dict[str, str] = facade.__dict__.setdefault(
+                "_v2_direct_reentry_prior_status", {}
+            )
+            reentry_prior.setdefault(sid, prior_status)
+            inflight[sid] = inflight.get(sid, 0) + 1
+            return sid
     return None
 
 
@@ -935,6 +806,9 @@ def finalize_v2_local_placement_reservation(
     if reserved_sid is None:
         return
     inflight: dict[str, int] = facade.__dict__.setdefault("_v2_guarded_start_inflight", {})
+    reentry_prior: dict[str, str] = facade.__dict__.setdefault(
+        "_v2_direct_reentry_prior_status", {}
+    )
     remaining = inflight.get(reserved_sid, 1) - 1
     if remaining <= 0:
         inflight.pop(reserved_sid, None)
@@ -942,16 +816,32 @@ def finalize_v2_local_placement_reservation(
         inflight[reserved_sid] = remaining
     db = facade._legacy_db() if hasattr(facade, "_legacy_db") else None
     if db is None:
+        if remaining <= 0:
+            reentry_prior.pop(reserved_sid, None)
         return
     if succeeded:
+        if remaining <= 0:
+            reentry_prior.pop(reserved_sid, None)
         with contextlib.suppress(Exception):
             db.update_session_status(reserved_sid, "idle", time.time())
         return
+    if remaining > 0:
+        return
+    prior_status = reentry_prior.pop(reserved_sid, None)
     actors = getattr(facade, "_actors", None)
-    has_actor = isinstance(actors, Mapping) and reserved_sid in actors
+    actor = actors.get(reserved_sid) if isinstance(actors, Mapping) else None
+    has_actor = actor is not None
     is_starting_fn = getattr(facade, "_is_starting", None)
     starting = bool(callable(is_starting_fn) and is_starting_fn(reserved_sid))
-    if remaining <= 0 and facade._registry.get(reserved_sid) is None and not has_actor and not starting:
+    if prior_status is not None:
+        actor_state = getattr(getattr(actor.snapshot(), "state", None), "value", None) if actor is not None else None
+        actor_active = actor is not None and actor_state != "stopped"
+        if not actor_active and not starting:
+            with contextlib.suppress(Exception):
+                db.update_session_status(reserved_sid, prior_status, time.time())
+                db.release_worktree_ownership(session_id=reserved_sid)
+        return
+    if facade._registry.get(reserved_sid) is None and not has_actor and not starting:
         with contextlib.suppress(Exception):
             db.delete_session(reserved_sid, release_ownership=True)
 

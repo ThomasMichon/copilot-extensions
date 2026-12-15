@@ -309,7 +309,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
                     PROCESS_START_TOLERANCE_SECONDS,
                 )
                 row = conn.execute(
-                    "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, updated_at, status "
+                    "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, registered_at, updated_at, status "
                     "FROM live_sessions WHERE session_id=? "
                     "AND (? IS NULL OR pid IS NULL OR pid = ?) "
                     "AND (? IS NULL OR process_started_at IS NULL "
@@ -319,7 +319,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
                 if row is None:
                     conn.rollback()
                     return False
-                from .placement_locality import preserve_cli_assignment_row_in_tx
+                from .db_live_session_aliases import preserve_cli_assignment_row_in_tx
 
                 # Normal CLI shutdown deregisters the process without concluding the
                 # Worktrees conversation; retain assignment evidence until conclusion/takeover.
@@ -398,7 +398,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
                 "WHERE worktree_id=? AND status='taken-over')",
                 (worktree_id,),
             )
-        from .placement_locality import clear_cli_placement_assignments_for_worktree
+        from .db_live_session_aliases import clear_cli_placement_assignments_for_worktree
 
         clear_cli_placement_assignments_for_worktree(
             self, worktree_id, expected_session_id=expected_session_id,
@@ -537,7 +537,7 @@ class _LiveSessionsMixin(LiveControlsMixin):
         )
         if dead:
             dead_ids = [r["session_id"] for r in dead]
-            from .placement_locality import preserve_expired_cli_assignments_before_purge
+            from .db_live_session_aliases import preserve_expired_cli_assignments_before_purge
 
             preserve_expired_cli_assignments_before_purge(self, dead_ids)
             self.execute_write(

@@ -290,6 +290,7 @@ CREATE TABLE IF NOT EXISTS cli_placement_assignments (
     canonical_cwd TEXT,
     machine TEXT,
     venue TEXT,
+    registered_at REAL,
     updated_at REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_cli_placement_assignments_wt
