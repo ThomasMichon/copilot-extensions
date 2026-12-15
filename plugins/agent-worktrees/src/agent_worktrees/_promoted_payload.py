@@ -15,13 +15,11 @@ from typing import ParamSpec, TypeVar
 from plugin_resolve import (
     PromotedMarketplaceOverride,
     PromotedOverrideError,
-    resolve_promoted_marketplace_override,
 )
 from plugin_resolve.promoted_override import (
     OVERRIDE_DISABLE_ENV,
     OVERRIDE_ENV,
-    configured_promoted_footprint_root,
-    hold_promoted_footprint_read_lease,
+    resolve_leased_promoted_marketplace_override,
 )
 
 _P = ParamSpec("_P")
@@ -48,18 +46,21 @@ _ACTIVE_SCOPE: contextvars.ContextVar[_ScopeEntry | None] = contextvars.ContextV
 )
 
 
-def _norm_path(path: Path) -> str:
-    return os.path.normcase(os.path.realpath(path))
+def _lexical_path(path: Path) -> str:
+    """Filesystem-free normalized path string for fast active-scope cache lookups."""
+    return os.path.normcase(os.path.normpath(os.fspath(path)))
 
 
 def _same_path(left: Path, right: Path) -> bool:
-    return _norm_path(left) == _norm_path(right)
+    return os.path.normcase(os.path.realpath(left)) == os.path.normcase(
+        os.path.realpath(right)
+    )
 
 
 def _current_scope_key(*, home: Path, copilot_home: Path) -> _ScopeKey:
     return _ScopeKey(
-        home=_norm_path(home),
-        copilot_home=_norm_path(copilot_home),
+        home=_lexical_path(home),
+        copilot_home=_lexical_path(copilot_home),
         override_env=os.environ.get(OVERRIDE_ENV, ""),
         disable_env=os.environ.get(OVERRIDE_DISABLE_ENV, ""),
     )
@@ -72,11 +73,10 @@ def promoted_marketplace_scope(
     """Hold the shared promoted-footprint read lease and reuse one validated mapping.
 
     Reuses an already-active enclosing scope for the same ``(home, copilot_home,
-    env)`` key with zero extra filesystem work. Honors
-    ``COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT`` unconditionally; honors the
-    user-profile override/lease under ``<home>/.copilot-extensions`` only when
-    ``copilot_home`` matches ``<home>/.copilot`` so isolated ``COPILOT_HOME``
-    environments and tests never inherit an ambient host override.
+    env)`` key with zero extra filesystem work. Delegates locking and post-lock
+    selection rechecks to ``resolve_leased_promoted_marketplace_override`` so a
+    selection change or lease expiry during lock acquisition retries against the
+    new target instead of consuming an unlocked footprint.
     """
     key = _current_scope_key(home=home, copilot_home=copilot_home)
     existing = _ACTIVE_SCOPE.get()
@@ -93,11 +93,7 @@ def promoted_marketplace_scope(
         return
 
     suite_root = home / ".copilot-extensions"
-    configured_root = configured_promoted_footprint_root(root=suite_root)
-    with contextlib.ExitStack() as stack:
-        if configured_root is not None:
-            stack.enter_context(hold_promoted_footprint_read_lease(configured_root))
-        override = resolve_promoted_marketplace_override(root=suite_root)
+    with resolve_leased_promoted_marketplace_override(root=suite_root) as override:
         token = _ACTIVE_SCOPE.set(
             _ScopeEntry(key=key, active=override is not None, override=override)
         )

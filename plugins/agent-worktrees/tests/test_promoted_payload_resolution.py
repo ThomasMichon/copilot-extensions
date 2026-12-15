@@ -386,16 +386,24 @@ def test_build_plan_and_running_version_lag_validate_promoted_marketplace_once(
         },
     )
 
-    from plugin_resolve import resolve_promoted_marketplace_override
+    import contextlib
+    import os
+    from collections.abc import Iterator
+
+    from plugin_resolve.promoted_override import resolve_leased_promoted_marketplace_override
 
     calls = 0
 
-    def _counting_resolve(*args: object, **kwargs: object) -> object:
+    @contextlib.contextmanager
+    def _counting_resolve(*args: object, **kwargs: object) -> Iterator[object]:
         nonlocal calls
         calls += 1
-        return resolve_promoted_marketplace_override(*args, **kwargs)  # type: ignore[arg-type]
+        with resolve_leased_promoted_marketplace_override(*args, **kwargs) as ov:  # type: ignore[arg-type]
+            yield ov
 
-    monkeypatch.setattr(_promoted_payload, "resolve_promoted_marketplace_override", _counting_resolve)
+    monkeypatch.setattr(
+        _promoted_payload, "resolve_leased_promoted_marketplace_override", _counting_resolve
+    )
 
     reconcile.build_plan(repo, machine="test-host", save=False)
     assert calls == 1
@@ -403,3 +411,71 @@ def test_build_plan_and_running_version_lag_validate_promoted_marketplace_once(
     calls = 0
     reconcile.running_version_lag(repo)
     assert calls == 1
+
+    # Cached payload lookups inside an active scope must perform zero os.path.realpath() calls.
+    with _promoted_payload.promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+        realpath_calls = 0
+        real_realpath = os.path.realpath
+
+        def _counting_realpath(path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, strict: bool = False) -> str | bytes:
+            nonlocal realpath_calls
+            realpath_calls += 1
+            return real_realpath(path, strict=strict)
+
+        monkeypatch.setattr(os.path, "realpath", _counting_realpath)
+        for pname in ("agent-worktrees", "agent-bridge", "agent-dispatch", "agent-logger"):
+            assert reconcile.core_installed_payload_dir(pname) is not None
+            assert reconcile.installed_payload_dir(pname) is not None
+        assert realpath_calls == 0
+
+
+def test_selection_change_during_lock_acquisition_rechecks_and_locks_final_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the override switches from footprint A to B while acquiring the lock, B is locked and returned."""
+    import contextlib
+    from collections.abc import Iterator
+
+    from plugin_resolve import promoted_override as po
+    from agent_worktrees import _promoted_payload
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={"agent-bridge": {"version": "0.22.1-dev1", "runtimeScope": "universal"}},
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "footprint-b",
+        plugins={"agent-bridge": {"version": "0.22.9-dev1", "runtimeScope": "universal"}},
+    )
+    _write_override_file(home, footprint_a)
+
+    locked_roots: list[Path] = []
+    switched = False
+    real_hold = po.hold_promoted_footprint_read_lease
+
+    @contextlib.contextmanager
+    def _switching_hold(footprint_root: Path, *, timeout: float = 30.0) -> Iterator[Path]:
+        nonlocal switched
+        locked_roots.append(footprint_root.resolve())
+        with real_hold(footprint_root, timeout=timeout) as lock_file:
+            if not switched:
+                switched = True
+                _write_override_file(home, footprint_b)
+            yield lock_file
+
+    monkeypatch.setattr(po, "hold_promoted_footprint_read_lease", _switching_hold)
+
+    with _promoted_payload.promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+        bridge_dir = reconcile.core_installed_payload_dir("agent-bridge")
+        assert bridge_dir == (footprint_b / "marketplace" / "plugins" / "agent-bridge").resolve()
+        assert bridge_dir is not None
+        assert reconcile.payload_version(bridge_dir) == "0.22.9-dev1"
+
+    assert locked_roots == [footprint_a.resolve(), footprint_b.resolve()]
