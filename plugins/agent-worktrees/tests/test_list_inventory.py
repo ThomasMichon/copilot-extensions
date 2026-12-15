@@ -337,3 +337,93 @@ def test_cached_not_final_bypasses_closureless_cache_avoids_live_git_and_expires
     assert json.loads(capfd.readouterr().out)["worktrees"] == []
     assert list_cli.cmd_list(args) == 0
     assert json.loads(capfd.readouterr().out)["worktrees"] == []
+
+
+def test_emit_current_json_and_stream_rows_round_trip_through_validate_result(
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import list_cache, worktrees_client, worktrees_projection, worktrees_runtime
+
+    platform = cfg.detect_platform()
+    raw_rows = [
+        {
+            "id": "wt-bound",
+            "platform": platform,
+            "checkout_present": True,
+            "status": "active",
+            "reciprocal_relation": {
+                "binding": {"state": "bound-here", "session_id": "sid-bound-1"},
+            },
+        },
+        {
+            "id": "wt-headless",
+            "platform": platform,
+            "checkout_present": True,
+            "status": "active",
+            "reciprocal_relation": {
+                "binding": {"state": "unbound"},
+            },
+        },
+    ]
+    projection_head: dict[str, Any] = {
+        "quality": "current",
+        "schema_version": worktrees_projection.SCHEMA_VERSION,
+        "generation": "a" * 32,
+        "revision": 3,
+        "observed_at": 1700000000.0,
+        "roster_count": len(raw_rows),
+        "selected_count": len(raw_rows),
+    }
+    base_result: dict[str, Any] = {
+        "ok": True,
+        "contract_version": worktrees_runtime.CONTRACT_VERSION,
+        "projection": projection_head,
+        "worktrees": raw_rows,
+    }
+    captured_requests: list[dict[str, Any]] = []
+
+    def fake_read_current(request: dict[str, Any], **_kwargs: Any) -> dict[str, Any]:
+        captured_requests.append(dict(request))
+        return {
+            **base_result,
+            "projection": dict(projection_head),
+            "worktrees": [dict(r) for r in raw_rows],
+        }
+
+    monkeypatch.setattr(cfg, "project_name", lambda: "proj-a")
+    monkeypatch.setattr(list_cache, "note_demand", lambda *a, **k: None)
+    monkeypatch.setattr(worktrees_client, "read_current", fake_read_current)
+
+    # 1. list --current --json round-trip
+    json_args = _parse_list("--current", "--json")
+    assert worktrees_client.emit_current(json_args) == 0
+    emitted_json = json.loads(capfd.readouterr().out)
+    validated_json = worktrees_client.validate_result(emitted_json, captured_requests[-1])
+    assert [(r["id"], r["agent_bound"], r["head_session_id"]) for r in validated_json["worktrees"]] == [
+        ("wt-bound", True, "sid-bound-1"),
+        ("wt-headless", False, None),
+    ]
+
+    # 2. one-shot list --current --stream round-trip
+    stream_args = _parse_list("--current", "--stream")
+    assert worktrees_client.emit_current(stream_args) == 0
+    frames = [json.loads(line) for line in capfd.readouterr().out.splitlines() if line.strip()]
+    begin_frame = frames[0]
+    row_frames = [frame["wt"] for frame in frames if frame.get("type") == "worktree"]
+    done_frame = frames[-1]
+    assert begin_frame["type"] == "begin" and done_frame["type"] == "done"
+    for row in row_frames:
+        worktrees_projection._encode_row(row)
+    reconstructed = {
+        "ok": True,
+        "contract_version": begin_frame["contract_version"],
+        "projection": done_frame["projection"],
+        "worktrees": row_frames,
+    }
+    validated_stream = worktrees_client.validate_result(reconstructed, captured_requests[-1])
+    assert [(r["id"], r["agent_bound"], r["head_session_id"]) for r in validated_stream["worktrees"]] == [
+        ("wt-bound", True, "sid-bound-1"),
+        ("wt-headless", False, None),
+    ]
+
