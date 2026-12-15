@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
@@ -191,3 +192,77 @@ def test_iter_item_representations_preserves_canonical_line_order_pooling(
     assert ref2 is not None and len(bulk2) == 1
     assert np.array_equal(bulk2[0].centroids["small"], ref2.centroids["small"])
     assert np.allclose(bulk2[0].centroids["small"], np.array([1.0, 0.0], dtype=np.float32))
+
+
+def test_pool_item_centroids_bounds_pending_buffer_for_mixed_and_scattered_items(
+    tmp_path: Path,
+) -> None:
+    """Mixed-model items flush at their model-local count and scattered items respect the cap."""
+    config = IndexConfig(
+        data_dir=tmp_path / "data",
+        model_profiles={
+            "code": ModelProfile("code", "fixture-code", dim=2, table_name="vectors_code"),
+            "prose": ModelProfile("prose", "fixture-prose", dim=2, table_name="vectors_prose"),
+        },
+        cluster_enabled=True,
+    )
+    config.ensure_dirs()
+    store = MultiModelStore(config.lance_dir)
+    for profile in config.model_profiles.values():
+        store.register_model(profile)
+
+    # 10 mixed-model items: each has 3 content chunks, only 1 embedded in `code`
+    # and 2 embedded in `prose`. In `code`, every item has model-local count 1
+    # so pending peak MUST be 0; in `prose` with interleaved order and cap=4,
+    # peak buffered vectors MUST stay <= 4 while preserving exact centroids.
+    code_chunks: list[Chunk] = []
+    code_vecs: list[np.ndarray[Any, Any]] = []
+    prose_first: list[Chunk] = []
+    prose_second: list[Chunk] = []
+    prose_first_vecs: list[np.ndarray[Any, Any]] = []
+    prose_second_vecs: list[np.ndarray[Any, Any]] = []
+    for i in range(10):
+        c_code = Chunk(f"code-{i}", f"doc_{i:02d}.md", "code", "python", 1, 2, "git:mixed")
+        c_p1 = Chunk(f"p1-{i}", f"doc_{i:02d}.md", "text", "markdown", 3, 4, "git:mixed")
+        c_p2 = Chunk(f"p2-{i}", f"doc_{i:02d}.md", "text", "markdown", 5, 6, "git:mixed")
+        code_chunks.append(c_code)
+        code_vecs.append(np.array([1.0, float(i) * 0.1], dtype=np.float32))
+        prose_first.append(c_p1)
+        prose_first_vecs.append(np.array([1.0, 0.0], dtype=np.float32))
+        prose_second.append(c_p2)
+        prose_second_vecs.append(np.array([0.0, 1.0], dtype=np.float32))
+
+    # Upsert all content chunks, then vectors in scattered order (all p1 before all p2).
+    store.upsert("code", code_chunks, np.vstack(code_vecs))
+    store.upsert(
+        "prose",
+        prose_first + prose_second,
+        np.vstack(prose_first_vecs + prose_second_vecs),
+    )
+
+    grouped = store.content_store.all_item_chunk_meta(strict=True)
+    keys = sorted(grouped)
+    chunk_to_item: dict[str, tuple[int, int, float]] = {}
+    for idx, key in enumerate(keys):
+        for pos, (cid, _chash, lstart, lend) in enumerate(grouped[key]):
+            chunk_to_item[cid] = (idx, pos, float(max(lend - lstart + 1, 1)))
+
+    code_peak: list[int] = []
+    code_pooled = store._vector_tables["code"].pool_item_centroids(
+        chunk_to_item, strict=True, max_pending_vectors=4, _peak_observer=code_peak,
+    )
+    assert code_peak == [0]
+    assert len(code_pooled) == 10
+
+    prose_peak: list[int] = []
+    prose_pooled = store._vector_tables["prose"].pool_item_centroids(
+        chunk_to_item, strict=True, max_pending_vectors=4, _peak_observer=prose_peak,
+    )
+    assert prose_peak[0] <= 4
+    assert len(prose_pooled) == 10
+
+    for idx, (src, fpath) in enumerate(keys):
+        ref = store.item_representation(src, fpath, strict=True)
+        assert ref is not None
+        assert np.array_equal(code_pooled[idx], ref.centroids["code"])
+        assert np.array_equal(prose_pooled[idx], ref.centroids["prose"])

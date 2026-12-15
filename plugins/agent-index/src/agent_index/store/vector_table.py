@@ -461,117 +461,251 @@ class VectorTable:
                 out[r["chunk_id"]] = arr
         return out
 
+    #: Peak multi-chunk vectors retained in memory during streaming centroid pooling.
+    _MAX_PENDING_VECTORS = 4096
+
     @source_read
     def pool_item_centroids(
         self,
         chunk_to_item: dict[str, tuple[int, int, float]],
-        item_chunk_counts: list[int],
         *,
         strict: bool = False,
+        max_pending_vectors: int = _MAX_PENDING_VECTORS,
+        _peak_observer: list[int] | None = None,
     ) -> dict[int, np.ndarray[Any, Any]]:
-        """Stream all stored vectors once and pool per-item L2-normalized centroids.
+        """Stream stored vectors and pool per-item L2-normalized centroids.
 
         Replaces per-item ``get_vectors`` N+1 queries during offline clustering
         while preserving canonical chunk line-order float32 reduction parity
-        with ``_item_from_records``.
+        with ``_item_from_records`` and bounding retained multi-chunk vectors
+        even for mixed-model or out-of-order tables.
         """
         from .item_repr import pool_vectors
 
-        if not item_chunk_counts or not chunk_to_item:
+        if not chunk_to_item:
             return {}
+        if max_pending_vectors <= 0:
+            raise ValueError("max_pending_vectors must be positive")
         table = self._get_or_create_table()
         out: dict[int, np.ndarray[Any, Any]] = {}
-        pending: dict[int, dict[int, tuple[float, np.ndarray[Any, Any]]]] = {}
         try:
             total = table.count_rows()
             if total == 0:
                 return {}
-            scanned = 0
-            query = table.search().select(["chunk_id", "vector"]).limit(total)
-            to_batches = getattr(query, "to_batches", None)
-            if callable(to_batches):
-                for batch in to_batches():
-                    n = batch.num_rows
-                    scanned += n
-                    if n == 0:
-                        continue
-                    cids = batch.column("chunk_id").to_pylist()
-                    vec_col = batch.column("vector")
-                    if strict and vec_col.null_count > 0:
-                        raise RuntimeError("Stored vector is missing")
-                    # Fast path: FixedSizeListArray of matching dim with no nulls.
-                    # flatten() honors non-zero Arrow slice offsets.
-                    if (
-                        vec_col.null_count == 0
-                        and pa.types.is_fixed_size_list(vec_col.type)
-                        and vec_col.type.list_size == self._dim
-                    ):
-                        flat = vec_col.flatten().to_numpy(zero_copy_only=False)
-                        mat = np.asarray(flat, dtype=np.float32).reshape(n, self._dim)
-                        if strict and not np.isfinite(mat).all():
-                            raise RuntimeError(
-                                "Stored vector has invalid dimensions or values"
-                            )
-                        for row_i, cid in enumerate(cids):
-                            hit = chunk_to_item.get(cid)
-                            if hit is not None:
-                                self._record_pooled_chunk(
-                                    hit, mat[row_i], item_chunk_counts,
-                                    pending, out, pool_vectors,
-                                )
-                    else:
-                        vecs = vec_col.to_pylist()
-                        self._accumulate_py_vectors(
-                            cids, vecs, chunk_to_item, item_chunk_counts,
-                            pending, out, pool_vectors, strict=strict,
-                        )
-            else:
-                rows = query.to_list()
-                scanned = len(rows)
-                cids = [r.get("chunk_id") for r in rows]
-                vecs = [r.get("vector") for r in rows]
-                self._accumulate_py_vectors(
-                    cids, vecs, chunk_to_item, item_chunk_counts,
-                    pending, out, pool_vectors, strict=strict,
+            # Pass 1 (chunk_id only, no vectors): count exact chunks per item
+            # present in THIS model table so mixed-model items flush as soon as
+            # their model-local chunks finish rather than waiting until EOF.
+            model_counts = self._count_model_item_chunks(
+                table, total, chunk_to_item, strict=strict,
+            )
+            if not model_counts:
+                return {}
+
+            peak = [0]
+            # Primary pass processes all single-chunk items (0 buffer) and as
+            # many multi-chunk items as fit within max_pending_vectors; any
+            # overflow multi-chunk items are deferred to bounded item-group
+            # passes below so peak buffered vectors stay strictly bounded.
+            deferred = self._scan_pool_pass(
+                table,
+                total,
+                chunk_to_item,
+                model_counts,
+                allowed_items=None,
+                out=out,
+                pool_fn=pool_vectors,
+                max_pending_vectors=max_pending_vectors,
+                peak=peak,
+                strict=strict,
+            )
+            while deferred:
+                batch_items: set[int] = set()
+                budget = 0
+                for item_idx in sorted(deferred):
+                    need = model_counts[item_idx]
+                    if batch_items and budget + need > max_pending_vectors:
+                        break
+                    batch_items.add(item_idx)
+                    budget += need
+                deferred -= batch_items
+                self._scan_pool_pass(
+                    table,
+                    total,
+                    chunk_to_item,
+                    model_counts,
+                    allowed_items=batch_items,
+                    out=out,
+                    pool_fn=pool_vectors,
+                    max_pending_vectors=max(max_pending_vectors, budget),
+                    peak=peak,
+                    strict=strict,
                 )
-            if strict and scanned != total:
-                raise RuntimeError("Incomplete vector table scan")
+            if _peak_observer is not None:
+                _peak_observer.append(peak[0])
         except Exception:
             if strict:
                 raise
             logger.warning("Bulk vector pooling scan failed", exc_info=True)
             return {}
+        return out
 
+    def _count_model_item_chunks(
+        self,
+        table: Any,
+        total: int,
+        chunk_to_item: dict[str, tuple[int, int, float]],
+        *,
+        strict: bool,
+    ) -> dict[int, int]:
+        counts: dict[int, int] = {}
+        seen_cids: set[str] = set()
+        scanned = 0
+        query = table.search().select(["chunk_id"]).limit(total)
+        to_batches = getattr(query, "to_batches", None)
+        if callable(to_batches):
+            for batch in to_batches():
+                scanned += batch.num_rows
+                for cid in batch.column("chunk_id").to_pylist():
+                    if isinstance(cid, str) and cid not in seen_cids:
+                        hit = chunk_to_item.get(cid)
+                        if hit is not None:
+                            seen_cids.add(cid)
+                            counts[hit[0]] = counts.get(hit[0], 0) + 1
+        else:
+            rows = query.to_list()
+            scanned = len(rows)
+            for row in rows:
+                cid = row.get("chunk_id")
+                if isinstance(cid, str) and cid not in seen_cids:
+                    hit = chunk_to_item.get(cid)
+                    if hit is not None:
+                        seen_cids.add(cid)
+                        counts[hit[0]] = counts.get(hit[0], 0) + 1
+        if strict and scanned != total:
+            raise RuntimeError("Incomplete vector table scan")
+        return counts
+
+    def _scan_pool_pass(
+        self,
+        table: Any,
+        total: int,
+        chunk_to_item: dict[str, tuple[int, int, float]],
+        model_counts: dict[int, int],
+        *,
+        allowed_items: set[int] | None,
+        out: dict[int, np.ndarray[Any, Any]],
+        pool_fn: Any,
+        max_pending_vectors: int,
+        peak: list[int],
+        strict: bool,
+    ) -> set[int]:
+        pending: dict[int, dict[int, tuple[float, np.ndarray[Any, Any]]]] = {}
+        buffered = [0]
+        deferred: set[int] = set()
+        scanned = 0
+        query = table.search().select(["chunk_id", "vector"]).limit(total)
+        to_batches = getattr(query, "to_batches", None)
+        if callable(to_batches):
+            for batch in to_batches():
+                n = batch.num_rows
+                scanned += n
+                if n == 0:
+                    continue
+                cids = batch.column("chunk_id").to_pylist()
+                vec_col = batch.column("vector")
+                if strict and vec_col.null_count > 0:
+                    raise RuntimeError("Stored vector is missing")
+                # Fast path: FixedSizeListArray of matching dim with no nulls.
+                # flatten() honors non-zero Arrow slice offsets.
+                if (
+                    vec_col.null_count == 0
+                    and pa.types.is_fixed_size_list(vec_col.type)
+                    and vec_col.type.list_size == self._dim
+                ):
+                    flat = vec_col.flatten().to_numpy(zero_copy_only=False)
+                    mat = np.asarray(flat, dtype=np.float32).reshape(n, self._dim)
+                    if strict and not np.isfinite(mat).all():
+                        raise RuntimeError(
+                            "Stored vector has invalid dimensions or values"
+                        )
+                    for row_i, cid in enumerate(cids):
+                        hit = chunk_to_item.get(cid)
+                        if hit is None:
+                            continue
+                        if allowed_items is not None and hit[0] not in allowed_items:
+                            continue
+                        self._record_pooled_chunk(
+                            hit, mat[row_i], model_counts, pending, buffered,
+                            deferred, out, pool_fn, max_pending_vectors, peak,
+                        )
+                else:
+                    vecs = vec_col.to_pylist()
+                    self._accumulate_py_vectors(
+                        cids, vecs, chunk_to_item, model_counts, allowed_items,
+                        pending, buffered, deferred, out, pool_fn,
+                        max_pending_vectors, peak, strict=strict,
+                    )
+        else:
+            rows = query.to_list()
+            scanned = len(rows)
+            cids = [r.get("chunk_id") for r in rows]
+            vecs = [r.get("vector") for r in rows]
+            self._accumulate_py_vectors(
+                cids, vecs, chunk_to_item, model_counts, allowed_items,
+                pending, buffered, deferred, out, pool_fn,
+                max_pending_vectors, peak, strict=strict,
+            )
+        if strict and scanned != total:
+            raise RuntimeError("Incomplete vector table scan")
         for item_idx, slots in pending.items():
             ordered = [slots[pos] for pos in sorted(slots)]
-            out[item_idx] = pool_vectors(
+            out[item_idx] = pool_fn(
                 np.vstack([v for _w, v in ordered]),
                 np.asarray([w for w, _v in ordered], dtype=np.float32),
             )
-        return out
+        return deferred
 
     @staticmethod
     def _record_pooled_chunk(
         hit: tuple[int, int, float],
         vec: np.ndarray[Any, Any],
-        item_chunk_counts: list[int],
+        model_counts: dict[int, int],
         pending: dict[int, dict[int, tuple[float, np.ndarray[Any, Any]]]],
+        buffered: list[int],
+        deferred: set[int],
         out: dict[int, np.ndarray[Any, Any]],
         pool_fn: Any,
+        max_pending_vectors: int,
+        peak: list[int],
     ) -> None:
         item_idx, pos, weight = hit
-        expected = item_chunk_counts[item_idx]
-        if expected == 1:
+        if item_idx in deferred:
+            return
+        expected = model_counts.get(item_idx, 1)
+        if expected <= 1:
             out[item_idx] = pool_fn(
                 vec.reshape(1, -1), np.asarray([weight], dtype=np.float32),
             )
             return
         slots = pending.get(item_idx)
         if slots is None:
+            if buffered[0] >= max_pending_vectors:
+                deferred.add(item_idx)
+                return
             slots = {}
             pending[item_idx] = slots
+        if pos not in slots:
+            if buffered[0] >= max_pending_vectors:
+                buffered[0] -= len(slots)
+                del pending[item_idx]
+                deferred.add(item_idx)
+                return
+            buffered[0] += 1
+            if buffered[0] > peak[0]:
+                peak[0] = buffered[0]
         slots[pos] = (weight, vec.copy())
         if len(slots) == expected:
+            buffered[0] -= len(slots)
             del pending[item_idx]
             ordered = [slots[p] for p in sorted(slots)]
             out[item_idx] = pool_fn(
@@ -584,10 +718,15 @@ class VectorTable:
         cids: list[Any],
         vecs: list[Any],
         chunk_to_item: dict[str, tuple[int, int, float]],
-        item_chunk_counts: list[int],
+        model_counts: dict[int, int],
+        allowed_items: set[int] | None,
         pending: dict[int, dict[int, tuple[float, np.ndarray[Any, Any]]]],
+        buffered: list[int],
+        deferred: set[int],
         out: dict[int, np.ndarray[Any, Any]],
         pool_fn: Any,
+        max_pending_vectors: int,
+        peak: list[int],
         *,
         strict: bool,
     ) -> None:
@@ -603,8 +742,11 @@ class VectorTable:
                 continue
             hit = chunk_to_item.get(cid)
             if hit is not None:
+                if allowed_items is not None and hit[0] not in allowed_items:
+                    continue
                 self._record_pooled_chunk(
-                    hit, arr, item_chunk_counts, pending, out, pool_fn,
+                    hit, arr, model_counts, pending, buffered, deferred,
+                    out, pool_fn, max_pending_vectors, peak,
                 )
 
     # -- maintenance ---------------------------------------------------------
