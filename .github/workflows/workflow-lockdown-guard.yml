@@ -108,8 +108,9 @@
 # enabled speculatively ahead of that.
 #
 # The signal also fires on `edited` (covering a PR retargeted to `dev`) and on
-# review/label activity; re-evaluating is harmless -- the checks are small and
-# always recompute the same correct result for the current head.
+# label/review activity. `pull_request_review` signals never alter PR files,
+# commits, descriptions, or review-request eligibility, so `resolve` skips them
+# to avoid booting four redundant guard/attribution VMs per review.
 name: Workflow lockdown guard
 run-name: ${{ inputs.promotion_run != '' && format('Workflow lockdown guard promotion {0} at {1}', inputs.promotion_run, inputs.promotion_sha) || '' }}
 
@@ -154,7 +155,7 @@ jobs:
   resolve:
     name: resolve-pull-requests
     if: >-
-      github.event_name == 'workflow_run' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.event != 'pull_request_review') ||
       (github.event_name == 'workflow_dispatch' && inputs.pull_request_number != '')
     runs-on: ubuntu-latest
     timeout-minutes: 5
