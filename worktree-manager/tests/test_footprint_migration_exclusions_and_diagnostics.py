@@ -273,6 +273,14 @@ def test_e33a_prepare_footprint_surfaces_stderr_and_bounds_long_output(
             assert leaked not in redacted_msg, (leaked, redacted_msg)
         assert "[redacted]" in redacted_msg
 
+    # 4. Long delimiter-free input stays linear-time (no quadratic URL-scheme backtracking).
+    started = time.monotonic()
+    redacted_long = prepare._redact_preparer_text(("a" * 40000) + " https://u:pw@host.example/p")
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, elapsed
+    assert "pw" not in redacted_long
+    assert "https://[redacted]@host.example/p" in redacted_long
+
 
 def test_e33a_prepare_local_footprint_surfaces_stderr_on_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

@@ -72,15 +72,15 @@ _CREDENTIAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
         r"\1[redacted]",
     ),
     (
-        re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)([^\s/@\"']+?)@"),
+        re.compile(r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^\s/@\"']+?)@"),
         r"\1[redacted]@",
     ),
     (
         re.compile(
-            r"(?i)\b((?:[a-z0-9_.-]*?(?:token|secret|password|passwd|api[_-]?key|credential|auth))"
-            r"\s*[:=]\s*[\"']?)([^\s\"'&,;\]})]+)"
+            r"(?i)(?<![a-zA-Z0-9_.-])([a-z0-9_.-]{0,64}(?:token|secret|password|passwd|api[_-]?key|credential|auth))"
+            r"(\s*[:=]\s*[\"']?)([^\s\"'&,;\]})]+)"
         ),
-        r"\1[redacted]",
+        r"\1\2[redacted]",
     ),
     (
         re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b"),
