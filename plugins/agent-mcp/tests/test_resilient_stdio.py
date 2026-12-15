@@ -1570,3 +1570,35 @@ def test_invalid_utf8_snapshot_is_treated_as_cache_miss(tmp_path: Path) -> None:
         },
     })
     assert CatalogSnapshotStore(cfg).load() == (None, None, None)
+
+
+async def test_client_using_amcp_id_does_not_collide_with_internal_requests(
+    tmp_path: Path,
+) -> None:
+    script, state = _write_server(tmp_path)
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict[str, Any]] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        # Client deliberately picks internal-looking IDs ("amcp-1", "amcp-2").
+        r_init = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": "amcp-1", "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        })
+        assert r_init["id"] == "amcp-1"
+        r_call = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": "amcp-2", "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        assert r_call["id"] == "amcp-2"
+        assert r_call["result"]["content"][0]["text"] == "ro_annotated:spawn-1"
+    finally:
+        await session.aclose()
