@@ -898,7 +898,8 @@ def promoted_acquisition_contexts(
     """Hold the shared promoted-footprint read lease and materialize acquisition contexts."""
     from contextlib import ExitStack, suppress
     from ._promoted_payload import (
-        acquire_promoted_override, lease_acquisition_targets, record_global_acquisition_override,
+        acquire_promoted_override, lease_acquisition_targets,
+        materialize_leased_context, record_global_acquisition_override,
     )
 
     with ExitStack() as stack:
@@ -912,14 +913,12 @@ def promoted_acquisition_contexts(
         except Exception:
             fallback = None
         if override is None:
-            # Retire ledger-owned overlays when no override is active, preserving operator edits.
             retire_targets = [c for c in unique_contexts if c is not None and c.is_dir()]
             if any(c is None for c in unique_contexts):
                 if fallback is not None and fallback.is_dir():
                     retire_targets.append(fallback)
                 with suppress(OSError):
-                    cwd_path = Path.cwd().resolve()
-                    if cwd_path.is_dir():
+                    if (cwd_path := Path.cwd().resolve()).is_dir():
                         retire_targets.append(cwd_path)
             for target_ctx in dict.fromkeys(retire_targets):
                 sync_checkout_overlay(target_ctx, override=None, ensure_trust=False)
@@ -928,14 +927,18 @@ def promoted_acquisition_contexts(
         target_overrides = lease_acquisition_targets(
             stack, unique_contexts, machine_override=override, fallback=fallback,
         )
-        iso_path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ce-promoted-acq-")))
+        iso_by_root: dict[str, Path] = {}
         mapping: dict[Path | None, Path | None] = {
-            raw_ctx: materialize_acquisition_context(
-                raw_ctx, override=override, fallback=fallback, isolated_dir=iso_path,
+            raw_ctx: materialize_leased_context(
+                raw_ctx, machine_override=override, fallback=fallback,
+                target_overrides=target_overrides, iso_by_root=iso_by_root,
+                stack=stack, materialize_fn=materialize_acquisition_context,
             ) for raw_ctx in unique_contexts
         }
         if None in mapping:
-            record_global_acquisition_override(mapping[None], target_overrides=target_overrides)
+            record_global_acquisition_override(
+                mapping[None], fallback=fallback, target_overrides=target_overrides,
+            )
         yield mapping
 
 

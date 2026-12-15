@@ -225,11 +225,11 @@ def promoted_marketplace_scope(
     key = _current_scope_key(home=home, copilot_home=copilot_home, repo_dir=repo_dir)
     existing = _ACTIVE_SCOPE.get()
     if existing is not None:
-        if existing.key == key:
-            yield existing.override
-            return
         if repo_dir is None and _same_env_and_homes(existing.key, key):
             yield existing.override if inherit_repo else existing.global_override
+            return
+        if existing.key == key:
+            yield existing.override
             return
 
     if key.context_env or (
@@ -308,7 +308,10 @@ def acquire_promoted_override() -> Iterator[tuple[bool, PromotedMarketplaceOverr
     if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
         yield True, None
         return
-    with resolve_leased_promoted_marketplace_override() as override:
+    from . import reconcile
+
+    suite_root = reconcile._home() / ".copilot-extensions"
+    with resolve_leased_promoted_marketplace_override(root=suite_root) as override:
         yield False, override
 
 
@@ -346,20 +349,67 @@ def lease_acquisition_targets(
     return target_overrides
 
 
+def materialize_leased_context(
+    raw_ctx: Path | None,
+    *,
+    machine_override: PromotedMarketplaceOverride,
+    fallback: Path | None,
+    target_overrides: dict[str, PromotedMarketplaceOverride],
+    iso_by_root: dict[str, Path],
+    stack: contextlib.ExitStack,
+    materialize_fn: Callable[..., Path | None],
+) -> Path | None:
+    """Materialize one acquisition context using its leased override without overwriting external pins."""
+    import tempfile
+
+    effective_target = (
+        raw_ctx
+        if (raw_ctx is not None and raw_ctx.is_dir())
+        else (fallback if (fallback is not None and fallback.is_dir()) else None)
+    )
+    target_override = (
+        target_overrides.get(_lexical_path(effective_target), machine_override)
+        if effective_target is not None
+        else machine_override
+    )
+    root_key = _lexical_path(target_override.footprint_root)
+    iso_path = iso_by_root.get(root_key)
+    if iso_path is None:
+        iso_path = Path(
+            stack.enter_context(tempfile.TemporaryDirectory(prefix="ce-promoted-acq-"))
+        )
+        iso_by_root[root_key] = iso_path
+    if target_override is not machine_override and effective_target is not None:
+        try:
+            repo_settings = read_repo_settings(effective_target)
+            local_mp = local_marketplace_path(
+                PROMOTED_MARKETPLACE_NAME, repo_settings, repo_dir=effective_target
+            )
+            if local_mp is not None and _same_path(local_mp, target_override.marketplace_dir):
+                return effective_target
+        except (OSError, ValueError):
+            pass
+    return materialize_fn(
+        raw_ctx, override=target_override, fallback=fallback, isolated_dir=iso_path,
+    )
+
+
 def record_global_acquisition_override(
     effective_context: Path | None,
     *,
+    fallback: Path | None = None,
     target_overrides: dict[str, PromotedMarketplaceOverride],
 ) -> None:
     """Propagate the effective override materialized for global (`None`) targets to planning."""
     entry = _ACTIVE_SCOPE.get()
     if entry is None:
         return
-    if effective_context is not None:
-        matched = target_overrides.get(_lexical_path(effective_context))
-        if matched is not None:
-            entry.global_override = matched
-            return
+    for candidate in (effective_context, fallback):
+        if candidate is not None:
+            matched = target_overrides.get(_lexical_path(candidate))
+            if matched is not None:
+                entry.global_override = matched
+                return
     entry.global_override = entry.machine_override
 
 

@@ -106,6 +106,17 @@ def _can_update_payload(step: update_runtime_plan.RuntimeUpdateStep) -> bool:
 
 
 def inventory() -> dict[str, Any]:
+    from ._promoted_payload import promoted_marketplace_scope
+
+    with promoted_marketplace_scope(
+        home=reconcile._home(),
+        copilot_home=reconcile._copilot_home(),
+        repo_dir=None,
+    ):
+        return _inventory_scoped()
+
+
+def _inventory_scoped() -> dict[str, Any]:
     from .project_update_controller import delegation_capability
     from .update_driver_cli import (
         PROMOTED_FOOTPRINT_REQUEST_CONTEXT,
@@ -198,12 +209,14 @@ def inventory() -> dict[str, Any]:
 
 
 def print_inventory() -> int:
+    from plugin_resolve import PromotedOverrideError
+
     try:
         with contextlib.redirect_stdout(sys.stderr):
             result = inventory()
         print(json.dumps(result))
         return 0
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, PromotedOverrideError) as error:
         output.err(f"Installation inventory: {error}")
         return 1
 

@@ -931,3 +931,142 @@ def test_stale_pruned_generation_path_heals_and_no_override_skips_cell_probes_an
         argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_isolated_auth
     )
     assert rc_iso_auth == 0
+
+
+def test_none_repo_scope_global_override_settings_json_pin_isolated_b_and_inventory_single_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers repo_dir=None global override, settings.json B pin, isolated B fallback, and inventory single lease."""
+    from agent_worktrees import _promoted_payload, installation_updates
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    monkeypatch.setattr(pfo, "_ensure_git_ignored", lambda _checkout: None)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={
+            "agent-worktrees": {"version": "1.47.1-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.1-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.1-dev1", "runtimeScope": "universal"},
+        },
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "footprint-b",
+        plugins={
+            "agent-worktrees": {"version": "1.47.9-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.9-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.9-dev1", "runtimeScope": "universal"},
+        },
+    )
+    _write_override_file(home, footprint_a)
+
+    # Checkout pinning footprint B in committed settings.json (NOT settings.local.json).
+    repo_b_settings_json = tmp_path / "repo-b-settings-json"
+    (repo_b_settings_json / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        repo_b_settings_json / ".github" / "copilot" / "settings.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint_b / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+
+    # 1. Enclosing scope has repo_dir=None; acquisition uses fallback repo_b_settings_json.
+    #    - Must NOT overwrite repo_b_settings_json with an A settings.local.json overlay.
+    #    - Subsequent plan_registered(..., gate_context=None) must return B (not A via identical-key shortcut).
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: None)
+
+    def _standalone_none_repo_b_fallback() -> int:
+        with pfo.promoted_acquisition_contexts(
+            [None], fallback_resolver=lambda: repo_b_settings_json
+        ) as ctx_map:
+            assert ctx_map[None] == repo_b_settings_json
+        assert not (repo_b_settings_json / ".github" / "copilot" / "settings.local.json").exists()
+        step = update_runtime_plan.plan_registered(
+            "agent-dispatch", "linux", force=False, gate_context=None
+        )
+        assert step.payload == (footprint_b / "marketplace" / "plugins" / "agent-dispatch").resolve()
+        assert step.target_version == "0.28.9-dev1"
+        return 0
+
+    rc1 = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_none_repo_b_fallback
+    )
+    assert rc1 == 0
+
+    # 2. When a B-pinned checkout cannot be used directly (forced read_repo_settings failure during
+    #    materialization), the isolated fallback directory must be stamped with B, NOT machine footprint A.
+    orig_read = _promoted_payload.read_repo_settings
+    read_calls = 0
+
+    def _fail_second_read(repo_dir: Path) -> object:
+        nonlocal read_calls
+        read_calls += 1
+        if read_calls >= 2:
+            raise OSError("simulated settings read denial")
+        return orig_read(repo_dir)
+
+    monkeypatch.setattr(_promoted_payload, "read_repo_settings", _fail_second_read)
+    monkeypatch.setattr(
+        pfo,
+        "sync_checkout_overlay",
+        lambda *_a, **_kw: (_ for _ in ()).throw(pfo.PromotedFootprintOverlayError("denied")),
+    )
+    with pfo.promoted_acquisition_contexts([repo_b_settings_json], fallback_resolver=lambda: None) as ctx_map:
+        iso_dir = ctx_map[repo_b_settings_json]
+        assert iso_dir is not None and iso_dir != repo_b_settings_json
+        iso_settings = json.loads(
+            (iso_dir / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8")
+        )
+        assert Path(
+            iso_settings["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"]
+        ).resolve() == (footprint_b / "marketplace").resolve()
+    monkeypatch.setattr(_promoted_payload, "read_repo_settings", orig_read)
+
+    # 3. installation_updates.inventory() acquires/validates the promoted override ONCE across all runtimes.
+    _make_stale_installed_plugins(
+        copilot_home,
+        {
+            "agent-worktrees": "1.46.0-dev1",
+            "agent-bridge": "0.22.0-dev1",
+            "agent-dispatch": "0.28.0-dev1",
+        },
+    )
+    monkeypatch.setattr(
+        update_runtime,
+        "_registered_plugin_targets",
+        lambda: {
+            "agent-bridge": update_runtime._RegisteredPluginTarget(
+                None, update_runtime._PluginActivation.ACTIVE
+            ),
+            "agent-dispatch": update_runtime._RegisteredPluginTarget(
+                None, update_runtime._PluginActivation.ACTIVE
+            ),
+        },
+    )
+    lease_calls = 0
+    orig_lease = _promoted_payload.resolve_leased_promoted_marketplace_override
+
+    def _counting_lease(*args: object, **kwargs: object) -> object:
+        nonlocal lease_calls
+        lease_calls += 1
+        return orig_lease(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_promoted_payload, "resolve_leased_promoted_marketplace_override", _counting_lease)
+    inv = installation_updates.inventory()
+    assert len(inv["entries"]) >= 3
+    assert lease_calls == 1
