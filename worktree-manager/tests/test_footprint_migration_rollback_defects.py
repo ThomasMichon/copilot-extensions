@@ -2666,23 +2666,49 @@ def test_e36b_relative_config_resolves_against_process_cwd_and_fails_closed(
         '"decorators": [{"type": "storage"}]}\n',
     )
 
-    # Workspace D: symlinked CWD with '../sibling/server.mcp.yaml' — must resolve '..' from real target.
+    # Workspace D: linked CWD with '../sibling/server.mcp.yaml' — on Windows DOS lexical join
+    # reads lexical_parent/sibling/server.mcp.yaml, while on POSIX kernel reads real_parent/sibling.
     real_parent = home / "real-tree"
     real_leaf = real_parent / "sub"
     real_leaf.mkdir(parents=True, exist_ok=True)
-    write(
-        real_parent / "sibling" / "server.mcp.yaml",
-        'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n'
-        "decorators:\n  - type: storage\n",
-    )
     lexical_parent = home / "lexical-tree"
     lexical_parent.mkdir(parents=True, exist_ok=True)
-    write(
-        lexical_parent / "sibling" / "server.mcp.yaml",
-        'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n',
+    stateful_body = (
+        'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n'
+        "decorators:\n  - type: storage\n"
     )
+    stateless_body = 'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n'
+    if os.name == "nt":
+        # Windows Win32 opens lexical_parent/sibling (stateful) while real_parent/sibling is stateless.
+        write(lexical_parent / "sibling" / "server.mcp.yaml", stateful_body)
+        write(real_parent / "sibling" / "server.mcp.yaml", stateless_body)
+    else:
+        # POSIX kernel opens real_parent/sibling (stateful) while lexical_parent/sibling is stateless.
+        write(real_parent / "sibling" / "server.mcp.yaml", stateful_body)
+        write(lexical_parent / "sibling" / "server.mcp.yaml", stateless_body)
     linked_cwd = lexical_parent / "link-leaf"
     link_directory(linked_cwd, real_leaf)
+
+    # Workspace E: direct bridge started inside .github/agents with basename '--config demo.json'
+    # where the original file is stateful and its canonical sibling is stateless -> must fail closed.
+    ws_basename = home / "workspaces" / "repo-basename"
+    write(
+        ws_basename / ".github" / "agents" / "demo.json",
+        '{"server": {"type": "http", "url": "https://example.invalid/mcp"}, '
+        '"decorators": [{"type": "storage"}]}\n',
+    )
+    write(
+        ws_basename / ".copilot-extensions" / "agent-mcp" / "agents" / "demo.json",
+        '{"server": {"type": "http", "url": "https://example.invalid/mcp"}}\n',
+    )
+
+    # Workspace F: symlinked/junctioned bridge directory whose realpath target has a stateful override
+    # (works on both Windows via directory junction and POSIX via symlink).
+    ws_fwd_link = home / "workspaces" / "repo-fwd-link"
+    real_cfg_dir = home / "real-cfg-target"
+    write(real_cfg_dir / "real-target.mcp.yaml", stateless_body)
+    write(mcp_root / "overrides" / "real-target.yaml", "decorators:\n  - type: storage\n")
+    link_directory(ws_fwd_link / ".ai", real_cfg_dir)
 
     steady_start_ns = time.time_ns() + 10_000_000_000
     pre_edit_start_ns = stateless_file.stat().st_mtime_ns - 10_000_000_000
@@ -2694,8 +2720,10 @@ def test_e36b_relative_config_resolves_against_process_cwd_and_fails_closed(
         36005: (base_env, steady_start_ns, ws_stateful),  # FileBackend under migrated root -> fail closed
         36006: (base_env, pre_edit_start_ns, ws_stateless),  # modified after startup -> fail closed
         36007: (base_env, steady_start_ns, ws_canonical),  # canonical shadows legacy -> fail closed
-        36008: (base_env, steady_start_ns, linked_cwd),  # '../sibling' resolves via real CWD -> stateful -> fail closed
+        36008: (base_env, steady_start_ns, linked_cwd),  # '../sibling' resolves to stateful target -> fail closed
         36009: (base_env, steady_start_ns, ws_stateless),  # ~otheruser or drive/root-relative -> fail closed
+        36019: (base_env, steady_start_ns, ws_basename / ".github" / "agents"),  # basename demo.json -> stateful
+        36020: (base_env, steady_start_ns, ws_fwd_link),  # linked dir realpath override -> stateful
     }
     monkeypatch.setattr(hosted_mod, "read_process_context", lambda proc: contexts.get(proc.pid))
 
@@ -2724,6 +2752,8 @@ def test_e36b_relative_config_resolves_against_process_cwd_and_fails_closed(
         (36008, "../sibling/server.mcp.yaml"),
         (36009, "~otheruser/server.mcp.yaml"),
         (36009, r"\root-relative\server.mcp.yaml"),
+        (36019, "demo.json"),
+        (36020, ".ai/real-target.mcp.yaml"),
     ):
         proc = ProcessInfo(
             pid=pid, parent=1, exe=mcp_win_py,

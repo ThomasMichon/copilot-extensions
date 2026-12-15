@@ -420,11 +420,10 @@ def _resolve_mcp_config_candidates(
                 candidates_raw.append(raw_path)
             elif raw_path.drive or raw_path.root or cwd is None or not cwd.is_absolute() or not cwd.is_dir():
                 return [], [], []
-            elif os.name != "nt":
-                # Keep the joined declaration path (preserves symlinked .github/agents/<name>,
-                # filename-derived override IDs, final-symlink lstat, and POSIX kernel '..'
-                # after intermediate symlinks) AND validate the realpath forwarding variant
-                # produced by agent_mcp.forward._abs_bridge_ref().
+            else:
+                # Validate both the direct declaration path (lexical DOS join on Windows,
+                # uncollapsed joined path on POSIX) and the resolved realpath forwarding
+                # variant produced by agent_mcp.forward._abs_bridge_ref().
                 joined = cwd / raw_path
                 real_joined = _resolve_real_path(joined)
                 if real_joined is None:
@@ -435,26 +434,30 @@ def _resolve_mcp_config_candidates(
                     if part != ".." and cur.is_symlink():
                         extra_watched.append(cur)
                 extra_watched.append(cwd)
-                candidates_raw.append(joined)
-                if str(real_joined) != str(joined):
+                direct_path = Path(os.path.abspath(str(joined))) if os.name == "nt" else joined
+                candidates_raw.append(direct_path)
+                if str(real_joined) != str(direct_path):
                     candidates_raw.append(real_joined)
-            else:
-                base_cwd = _resolve_real_path(cwd) if ".." in raw_path.parts else cwd
-                if base_cwd is None or not base_cwd.is_dir():
-                    return [], [], []
-                extra_watched.append(cwd)
-                candidates_raw.append(Path(os.path.abspath(str(base_cwd / raw_path))))
         candidates: list[Path] = []
+        seen_candidates: set[str] = set()
         watched = list(extra_watched)
         startup_dirs: list[Path] = []
         for expanded in candidates_raw:
-            candidate = _select_repository_bridge(expanded)
-            if not candidate.is_absolute() or not candidate.is_file():
-                if candidate.is_absolute():
-                    watched.append(candidate.parent)
-                return [], watched, []
-            candidates.append(candidate)
-            watched.append(candidate.parent)
+            selected = _select_repository_bridge(expanded)
+            # When target is a basename/shorter relative path from inside .github/agents,
+            # direct resolve_config_path() reads expanded itself while forwarded paths select
+            # canonical; validate both when they differ.
+            variants = [selected] if str(selected) == str(expanded) else [expanded, selected]
+            for candidate in variants:
+                if not candidate.is_absolute() or not candidate.is_file():
+                    if candidate.is_absolute():
+                        watched.append(candidate.parent)
+                    return [], watched, []
+                key = str(candidate)
+                if key not in seen_candidates:
+                    seen_candidates.add(key)
+                    candidates.append(candidate)
+                watched.append(candidate.parent)
             if (
                 expanded.suffix.casefold() in _CONFIG_EXTS
                 and expanded.parent.name == "agents"
