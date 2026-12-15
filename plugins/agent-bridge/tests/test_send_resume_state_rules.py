@@ -708,6 +708,15 @@ async def test_core_v2_queued_resume_revalidates_stop_seq_after_hosting_policy(
             transport.stop_gate = None
             await facade.stop_session(sid, reap_host=True)
 
+            # Sends after Stop B completes (before Resume A's policy check returns) MUST
+            # receive 409 session_stopped, NOT 202 queued under stale STARTING!
+            r_msg_after_b = await client.post(
+                f"/api/v1/sessions/{sid}/messages",
+                json={"prompt": "must-not-queue-after-stop-b", "idempotency_key": "k-after-b"},
+            )
+            assert r_msg_after_b.status_code == 409
+            assert r_msg_after_b.json()["detail"]["code"] == "session_stopped"
+
             # Release hosting policy -> Resume A MUST see stale stop_seq and NOT launch!
             policy_gate.set()
             await asyncio.sleep(0.05)
@@ -1044,6 +1053,38 @@ async def test_core_v2_same_key_stop_replay_preserves_queued_resume(
             assert transport.launch_calls == launches_before + 1
             st_final = (await client.get(f"/api/v1/sessions/{sid}")).json()
             assert st_final["status"] == "idle"
+
+            # Interleaved historical key retry: Stop A (kA) completes, Stop B (kB) starts,
+            # Resume B is queued, then historical retry of kA arrives -> must NOT invalidate Resume B!
+            transport.stop_entered = None
+            transport.stop_gate = None
+            await facade.stop_session(sid, reap_host=True, dedup_key="stop-kA")
+            await facade.resume_session(sid)
+
+            transport.stop_entered = asyncio.Event()
+            transport.stop_gate = asyncio.Event()
+            stop_b = asyncio.create_task(
+                facade.stop_session(sid, reap_host=True, dedup_key="stop-kB")
+            )
+            await asyncio.wait_for(transport.stop_entered.wait(), timeout=2.0)
+
+            launches_before_b = transport.launch_calls
+            r_res_b = await client.post(f"/api/v1/sessions/{sid}/resume")
+            assert r_res_b.status_code == 202 and r_res_b.json()["resume_queued"] is True
+
+            # Historical retry of already-completed kA while Stop B is stopping!
+            await facade.stop_session(sid, reap_host=True, dedup_key="stop-kA")
+
+            transport.stop_gate.set()
+            await stop_b
+            for _ in range(100):
+                if transport.launch_calls == launches_before_b + 1:
+                    st_b = (await client.get(f"/api/v1/sessions/{sid}")).json()
+                    if st_b["status"] == "idle" and st_b["stopping"] is False:
+                        break
+                await asyncio.sleep(0.02)
+            assert transport.launch_calls == launches_before_b + 1
+            assert (await client.get(f"/api/v1/sessions/{sid}")).json()["status"] == "idle"
     finally:
         await facade.shutdown_core_v2()
         facade._legacy.db.close()
@@ -1110,4 +1151,42 @@ async def test_legacy_remote_acp_queued_resume_cancelled_by_newer_stop(
         assert session.status is SessionStatus.STOPPED
     finally:
         await cancel_all_queued_resumes(mgr)
+        db.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_stale_queued_resume_paused_before_requeue_does_not_revive_after_stop_b(
+    tmp_path: Path,
+) -> None:
+    from agent_bridge.queued_resume import (
+        _EXPECTED_STOP_SEQ,
+        has_queued_resume,
+        maybe_queue_resume_after_stop,
+        stopping_scope,
+    )
+    from agent_bridge.session_manager import Session
+    from agent_bridge.turn_admission import TeardownRacedError
+
+    db = Database(tmp_path / "legacy-requeue-stale.db")
+    mgr = SessionManager(db)
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    session = Session("leg-stale-rq", "leg-stale-rq", target)
+    session.status = SessionStatus.STOPPED
+    session.acp_session_id = "acp-leg-stale"
+    mgr._sessions["leg-stale-rq"] = session
+    try:
+        # Stop A completes (stop_seq = 1).
+        with stopping_scope(session):
+            pass
+        # Queued Resume A enters resume_session with expected_stop_seq=1, pauses in
+        # session_writer verification, and Stop B starts (stop_seq = 2).
+        tok = _EXPECTED_STOP_SEQ.set(1)
+        try:
+            with stopping_scope(session):
+                with pytest.raises(TeardownRacedError):
+                    maybe_queue_resume_after_stop(mgr, session)
+                assert has_queued_resume(mgr, "leg-stale-rq") is False
+        finally:
+            _EXPECTED_STOP_SEQ.reset(tok)
+    finally:
         db.close()

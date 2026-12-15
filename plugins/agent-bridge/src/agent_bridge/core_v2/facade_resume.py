@@ -37,11 +37,11 @@ class _FacadeResumeMixin:
             facade.__dict__.setdefault("_stopping_session_counts", {}),
         )
 
-    def _starting_counts(self) -> dict[str, int]:
+    def _starting_entries(self) -> dict[str, list[int]]:
         facade = cast("CoreV2SessionFacade", self)
         return cast(
-            "dict[str, int]",
-            facade.__dict__.setdefault("_starting_session_counts", {}),
+            "dict[str, list[int]]",
+            facade.__dict__.setdefault("_starting_session_entries", {}),
         )
 
     def _stop_seqs(self) -> dict[str, int]:
@@ -76,8 +76,10 @@ class _FacadeResumeMixin:
         facade = cast("CoreV2SessionFacade", self)
         if self._is_stopping(session_id, actor=actor):
             return False
-        if self._starting_counts().get(session_id, 0) > 0:
-            return True
+        current_seq = self._stop_seqs().get(session_id, 0)
+        entries = self._starting_entries().get(session_id)
+        if entries:
+            return any(seq == current_seq for seq in entries)
         eff_actor = actor if actor is not None else facade._engine.get_actor(session_id)
         return eff_actor is not None and eff_actor.is_starting
 
@@ -85,40 +87,38 @@ class _FacadeResumeMixin:
         task = self._queued_resume_tasks().get(session_id)
         return task is not None and not task.done()
 
-    def _active_stop_keys(self) -> dict[str, dict[str, int]]:
+    def _seen_stop_keys(self) -> dict[str, set[str]]:
         facade = cast("CoreV2SessionFacade", self)
         return cast(
-            "dict[str, dict[str, int]]",
-            facade.__dict__.setdefault("_active_stop_key_counts", {}),
+            "dict[str, set[str]]",
+            facade.__dict__.setdefault("_seen_stop_key_sets", {}),
         )
 
-    def _last_stop_keys(self) -> dict[str, str]:
+    def _is_known_stop_key(self, session_id: str, dedup_key: str) -> bool:
         facade = cast("CoreV2SessionFacade", self)
-        return cast(
-            "dict[str, str]",
-            facade.__dict__.setdefault("_last_stop_key_map", {}),
-        )
+        if dedup_key in self._seen_stop_keys().get(session_id, ()):
+            return True
+        coordinator = getattr(facade._engine, "_coordinator", None)
+        store = getattr(coordinator, "_store", None)
+        if store is not None:
+            with contextlib.suppress(Exception):
+                existing = store.get(scope=f"session:{session_id}", dedup_key=dedup_key)
+                if existing is not None and getattr(existing, "kind", None) == "stop":
+                    return True
+        return False
 
     @contextlib.contextmanager
     def _stopping_scope(self, session_id: str, *, dedup_key: str | None = None) -> Iterator[None]:
         counts = self._stopping_counts()
         seqs = self._stop_seqs()
         events = self._stop_done_events()
-        active_keys = self._active_stop_keys().setdefault(session_id, {})
-        last_keys = self._last_stop_keys()
-        is_replay = (
-            dedup_key is not None
-            and (dedup_key in active_keys or last_keys.get(session_id) == dedup_key)
-        )
+        seen_keys = self._seen_stop_keys().setdefault(session_id, set())
+        is_replay = dedup_key is not None and self._is_known_stop_key(session_id, dedup_key)
         counts[session_id] = counts.get(session_id, 0) + 1
         if not is_replay:
             seqs[session_id] = seqs.get(session_id, 0) + 1
-            if dedup_key is not None:
-                last_keys[session_id] = dedup_key
-            else:
-                last_keys.pop(session_id, None)
         if dedup_key is not None:
-            active_keys[dedup_key] = active_keys.get(dedup_key, 0) + 1
+            seen_keys.add(dedup_key)
         ev = events.get(session_id)
         if ev is None:
             ev = asyncio.Event()
@@ -127,12 +127,6 @@ class _FacadeResumeMixin:
         try:
             yield
         finally:
-            if dedup_key is not None:
-                krem = active_keys.get(dedup_key, 1) - 1
-                if krem <= 0:
-                    active_keys.pop(dedup_key, None)
-                else:
-                    active_keys[dedup_key] = krem
             rem = counts.get(session_id, 1) - 1
             if rem <= 0:
                 counts.pop(session_id, None)
@@ -141,17 +135,26 @@ class _FacadeResumeMixin:
                 counts[session_id] = rem
 
     @contextlib.contextmanager
-    def _starting_scope(self, session_id: str) -> Iterator[None]:
-        counts = self._starting_counts()
-        counts[session_id] = counts.get(session_id, 0) + 1
+    def _starting_scope(
+        self,
+        session_id: str,
+        *,
+        expected_stop_seq: int | None = None,
+    ) -> Iterator[None]:
+        entries = self._starting_entries().setdefault(session_id, [])
+        bound_seq = (
+            self._stop_seqs().get(session_id, 0)
+            if expected_stop_seq is None
+            else expected_stop_seq
+        )
+        entries.append(bound_seq)
         try:
             yield
         finally:
-            rem = counts.get(session_id, 1) - 1
-            if rem <= 0:
-                counts.pop(session_id, None)
-            else:
-                counts[session_id] = rem
+            with contextlib.suppress(ValueError):
+                entries.remove(bound_seq)
+            if not entries:
+                self._starting_entries().pop(session_id, None)
 
     async def _wait_stop_settled(self, session_id: str) -> None:
         facade = cast("CoreV2SessionFacade", self)
@@ -217,7 +220,7 @@ class _FacadeResumeMixin:
         fence_seq = self._stop_seqs().get(sid, 0) if expected_stop_seq is None else expected_stop_seq
         facade._active_v2_starts += 1
         try:
-            with self._starting_scope(sid):
+            with self._starting_scope(sid, expected_stop_seq=fence_seq):
                 record = facade._require_record(sid)
                 await facade._check_hosting_policy(record, operation="resume")
                 self._check_resume_stop_fence(sid, fence_seq)

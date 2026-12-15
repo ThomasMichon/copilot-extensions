@@ -289,6 +289,7 @@ def maybe_queue_resume_after_stop(
     recovery_operation: Any | None = None,
 ) -> Session | None:
     """Queue a resume if ``session`` is actively stopping on an ordinary resume call."""
+    require_queued_resume_stop_seq(session)
     if (
         is_session_stopping(session)
         and recovery_operation is None
