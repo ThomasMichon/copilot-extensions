@@ -728,7 +728,7 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
             return f"prepared source execution refused: {error}"
         try:
             result = run(command)
-            if result.status.startswith("installer exited"):
+            if step.source is None and step.fallback_argv and result.status.startswith("installer exited"):
                 published_target = result.receipt_complete
             if step.name == "agent-worktrees":
                 update_events.installer_diagnostics(
