@@ -338,7 +338,7 @@ class CoreV2SessionFacade(
             client = getattr(actor.driver, "acp_client", None) if actor.driver is not None else None
             if client is not None:
                 from agent_bridge.session_activity import restore_client_activity_from_event_log
-                restore_client_activity_from_event_log(client, self._event_log_for(session_id))
+                restore_client_activity_from_event_log(client, self._event_log_for(session_id), launch_id=actor.snapshot().launch_id)
             self._sync_record(actor.snapshot())
         self._schedule_pending_drain(session_id)
         self._schedule_managed_message_drain(session_id)
@@ -804,12 +804,12 @@ class CoreV2SessionFacade(
             )
         actor = await self._ensure_actor_for_record(record)
         if not force:
-            if _automatic_reap and (sid in self._reattach_pending or sid in self._adopted_hosts):
-                from agent_bridge.session_manager import SessionBusyError
-                raise SessionBusyError(sid, ["reattach_pending" if sid in self._reattach_pending else "adopted_turn"])
-            busy_items = self._active_async_busy_items(sid, actor)
-            if busy_items:
-                from agent_bridge.session_manager import SessionBusyError
+            from agent_bridge.session_manager import SessionBusyError
+            if (reap_host or _automatic_reap) and sid in self._reattach_pending:
+                raise SessionBusyError(sid, ["reattach_pending"])
+            if _automatic_reap and sid in self._adopted_hosts:
+                raise SessionBusyError(sid, ["adopted_turn"])
+            if busy_items := self._active_async_busy_items(sid, actor):
                 raise SessionBusyError(sid, busy_items)
 
         self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1

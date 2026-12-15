@@ -42,12 +42,11 @@ def sync_effective_state(facade: CoreV2SessionFacade, snap: Any) -> SessionState
     existing = facade._registry.get(snap.session_id)
     if (
         existing is not None
-        and existing.launch_id
         and snap.launch_id
         and snap.launch_id != existing.launch_id
     ):
         facade._event_log_for(snap.session_id).append(
-            "host_child_retired", {"reason": "launch_replaced", "launch_id": snap.launch_id},
+            "host_launch_bound", {"launch_id": snap.launch_id},
         )
     state: SessionState = snap.state
     if (
@@ -222,11 +221,14 @@ async def complete_reattached_host_adoption(
     finally:
         in_progress.discard(sid)
     client = getattr(actor.driver, "acp_client", None) if actor.driver is not None else None
-    if client is None:
+    if actor.driver is None or (hasattr(actor.driver, "acp_client") and client is None):
         return acp_sid, False
-    with contextlib.suppress(Exception):
-        client.adopted_hosted_turn = True
-    restore_client_activity_from_event_log(client, facade._event_log_for(sid))
+    if client is not None:
+        with contextlib.suppress(Exception):
+            client.adopted_hosted_turn = True
+        restore_client_activity_from_event_log(
+            client, facade._event_log_for(sid), launch_id=actor.snapshot().launch_id,
+        )
     facade._reattach_pending.discard(sid)
     return acp_sid, True
 
@@ -428,8 +430,11 @@ async def stop_session_if_quiescent(
             reason = "reattach_pending" if sid in facade._reattach_pending else "running_turn"
             raise SessionBusyError(sid, [reason])
         actor = await facade._ensure_actor_for_record(fresh)
+        snap_now = actor.snapshot()
+        if snap_now.state is SessionState.DISCONNECTED or actor.driver is None:
+            raise SessionBusyError(sid, ["disconnected"])
         if (
-            actor.snapshot().state is SessionState.RUNNING
+            snap_now.state is SessionState.RUNNING
             or await facade._is_adopted_turn_live(sid, actor)
         ):
             raise SessionBusyError(sid, ["running_turn"])

@@ -260,7 +260,9 @@ class _FacadeResumeMixin:
                             with contextlib.suppress(Exception):
                                 client.adopted_hosted_turn = True
                             from agent_bridge.session_activity import restore_client_activity_from_event_log
-                            restore_client_activity_from_event_log(client, facade._event_log_for(sid))
+                            restore_client_activity_from_event_log(
+                                client, facade._event_log_for(sid), launch_id=actor.snapshot().launch_id,
+                            )
                             facade._reattach_pending.discard(sid)
                     elif not was_connected and not newly_reattached:
                         facade._event_log_for(sid).append(

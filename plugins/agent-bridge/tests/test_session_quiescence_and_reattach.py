@@ -358,6 +358,27 @@ def test_acp_client_tracks_background_shells_and_schedules() -> None:
     )
     assert client.active_background_shells == ["sh-42"]
 
+    # SDK mapping rawOutput containing textual shell launch marker MUST be unwrapped and tracked!
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call", tool_call_id="tc-sdk-sh", title="bash",
+        kind="other", status="pending", raw_input={"command": "sleep 30", "mode": "async"},
+    ))
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update", tool_call_id="tc-sdk-sh", status="completed",
+        raw_output={"content": "Command started in background with shellId: sh-sdk"},
+    ))
+    assert "sh-sdk" in client.active_background_shells
+
+    # Cancelled stop_bash, manage_schedule(stop), and stop_agent MUST preserve tracked obligations!
+    client._activity.scan_settled_tool(
+        "tc-sh-cancel", None, "", tool_title="stop_bash", raw_input={"shellId": "sh-sdk"}, tool_status="cancelled",
+    )
+    assert "sh-sdk" in client.active_background_shells
+    _emit_settled_tool(
+        client, tool_call_id="tc-sh-sdk-stop", title="stop_bash", raw_input={"shellId": "sh-sdk"}, output_text="stopped",
+    )
+    assert "sh-sdk" not in client.active_background_shells
+
     # Failed stop_bash / stop_powershell MUST preserve the shell obligation.
     _emit_settled_tool(
         client, tool_call_id="tc-sh-stop-fail", title="stop_bash",
@@ -394,6 +415,23 @@ def test_acp_client_tracks_background_shells_and_schedules() -> None:
     ))
     assert "7" in client.active_schedules
     assert client.has_active_background_tasks is True
+
+    # Non-empty schedule list whose prompt contains "no active schedules" MUST NOT clear active schedules!
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-sched-list-nonempty",
+        title="manage_schedule",
+        raw_input={"action": "list"},
+        output_text='[{"id": 7, "prompt": "Report no active schedules after cleanup"}]',
+    )
+    assert "7" in client.active_schedules
+
+    # Cancelled manage_schedule(stop) MUST NOT clear schedule 7!
+    client._activity.scan_settled_tool(
+        "tc-sched-cancel", None, "", tool_title="manage_schedule",
+        raw_input={"action": "stop", "id": 7}, tool_status="cancelled",
+    )
+    assert "7" in client.active_schedules
 
     # Stopping schedule 7 clears it cleanly (not stranded under tool_call_id).
     _emit_settled_tool(
@@ -673,13 +711,36 @@ async def test_round2_guards_placement_incomplete_connect_reap_resume_legacy_his
     assert await inspect_adopted_hosts_due(facade, budget_seconds=1.0) == []
     assert sid_place in facade._reattach_pending
 
-    # 2. Automatic idle reap (_automatic_reap=True) is refused while reattach_pending.
+    # 2. Non-forced Host reaping (both _automatic_reap and Dispatch park) is refused while reattach_pending.
     with pytest.raises(SessionBusyError):
         await facade.stop_session(sid_place, force=False, reap_host=True, _automatic_reap=True)
+    with pytest.raises(SessionBusyError):
+        await facade.stop_session(sid_place, force=False, reap_host=True)
     assert len(transport.live_regs) == 1
 
-    # 3. Incomplete ACP driver connect keeps sid in _reattach_pending until connect succeeds.
+    # 2b. Unmarked DISCONNECTED actor (after transport loss) MUST refuse conditional park!
+    sid_disc = "v2-disconnected-park"
+    _seed_record(reg, tmp_path, sid_disc, state=SessionState.DISCONNECTED, bg_recovery=True)
+    f_disc = _make_facade(tmp_path, reg, host, transport)
+    with pytest.raises(SessionBusyError):
+        await f_disc.stop_session(sid_disc, force=False, reap_host=True, if_quiescent=True)
+
+    # 2c. end_session_exact_v2(if_idle=True) refuses shell-only and schedule-only obligations!
     monkeypatch.setattr(placement_resume, "v2_resume_placement_guard", lambda *_a, **_kw: contextlib.nullcontext())
+    sid_exact = "v2-exact-end-busy"
+    _seed_record(reg, tmp_path, sid_exact, state=SessionState.IDLE, bg_recovery=True)
+    t_exact = _Transport(live_regs=[HostRegistration(sid_exact, _LAUNCH_A, 52012, 4252, 10, _BOOT_ID)])
+    c_exact = AcpClient()
+    f_exact = _make_facade(tmp_path, reg, host, t_exact, acp_client=c_exact)
+    assert await f_exact.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+    _emit_settled_tool(
+        c_exact, tool_call_id="ex-1", title="bash", raw_input={"mode": "async"},
+        output_text="Command started in background with shellId: sh-exact",
+    )
+    with pytest.raises(SessionBusyError):
+        await f_exact.end_session_exact_v2(sid_exact, f"acp-{sid_exact}", if_idle=True)
+
+    # 3. Incomplete ACP driver connect keeps sid in _reattach_pending until connect succeeds.
     sid_conn = "v2-conn-fail"
     _seed_record(reg, tmp_path, sid_conn, state=SessionState.IDLE, bg_recovery=True)
     transport.live_regs.append(HostRegistration(sid_conn, _LAUNCH_A, 52001, 4243, 10, _BOOT_ID))

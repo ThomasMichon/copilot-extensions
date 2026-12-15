@@ -26,7 +26,6 @@ from .acp_subagents import (
     BG_TASK_INACTIVE_STATUSES,
     BG_TASK_LAUNCH_RE,
     BG_TASK_STATUS_RE,
-    background_task_text,
 )
 from .session_status import SessionStatus
 
@@ -103,10 +102,45 @@ _SCHEDULE_ID_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bschedule\s+(?:id\s*[:=#]?\s*|#)(\d+)\b", re.IGNORECASE),
     re.compile(r"\bid\s*[:=#]\s*(\d+)\b", re.IGNORECASE),
 )
-_NO_ACTIVE_SCHEDULES_RE = re.compile(
-    r"(?:no\s+active\s+schedules|active\s+schedules\s*:\s*(?:none|0|\[\])|^\s*\[\s*\]\s*$)",
-    re.IGNORECASE | re.MULTILINE,
+_NO_ACTIVE_SCHEDULES_FULL_RE = re.compile(
+    r"^(?:no\s+active\s+schedules\.?|active\s+schedules\s*:\s*(?:none|0|\[\])\.?|\[\s*\])$",
+    re.IGNORECASE,
 )
+
+
+def _unwrap_tool_text(content: list[str] | None, raw_output: Any) -> str:
+    """Extract textual tool output, unwrapping SDK result mappings before repr fallback."""
+    parts = [c for c in (content or []) if isinstance(c, str) and c]
+    if isinstance(raw_output, str) and raw_output:
+        parts.append(raw_output)
+    elif isinstance(raw_output, Mapping):
+        extracted: list[str] = []
+        for key in ("content", "detailedContent", "output", "text", "stdout"):
+            val = raw_output.get(key)
+            if isinstance(val, str) and val:
+                extracted.append(val)
+        if extracted:
+            parts.extend(extracted)
+        elif not parts:
+            parts.append(repr(raw_output))
+    elif raw_output is not None:
+        parts.append(repr(raw_output))
+    return "\n".join(parts)
+
+
+def _is_empty_schedule_list(text: str, raw_output: Any) -> bool:
+    """Return True only when a ``manage_schedule(list)`` result is explicitly empty."""
+    if isinstance(raw_output, list):
+        return len(raw_output) == 0
+    if isinstance(raw_output, Mapping):
+        for key in ("schedules", "items", "active_schedules"):
+            val = raw_output.get(key)
+            if isinstance(val, list):
+                return len(val) == 0
+        if "id" in raw_output or "prompt" in raw_output:
+            return False
+    stripped = text.strip()
+    return bool(stripped and _NO_ACTIVE_SCHEDULES_FULL_RE.match(stripped))
 
 
 def _extract_schedule_id(text: str, raw_input: Any, raw_output: Any = None) -> str | None:
@@ -181,17 +215,19 @@ class SessionActivityTracker:
         self.active_schedules.clear()
         self.pending_tool_starts.clear()
 
-    def restore_from_events(self, events: Any) -> None:
+    def restore_from_events(self, events: Any, *, expected_launch_id: str | None = None) -> None:
         """Rebuild in-process async activity from durable EventLog entries after reattach.
 
         Resets ONLY on confirmed child retirement (``host_child_exit``,
-        ``host_child_retired``, or terminal ``ended``/``failed``) -- never on a
-        plain frontend detach -- and reconstructs obligations from both explicit
-        activity events and legacy ``tool_call_start``/``tool_call_update`` pairs
-        (supporting first-upgrade reattach from older Bridge logs).
+        ``host_child_retired``, or terminal ``ended``/``failed``) or when an
+        explicit ``host_launch_bound`` event binds a different ``launch_id``
+        than ``expected_launch_id`` -- never on a plain frontend detach -- and
+        reconstructs obligations from both explicit activity events and legacy
+        ``tool_call_start``/``tool_call_update`` pairs.
         """
         self.clear()
         starts: dict[str, tuple[str, Any]] = {}
+        active_launch_id: str | None = None
         orig_emit = self._emit
         self._emit = lambda _k, _d: None
         try:
@@ -200,12 +236,21 @@ class SessionActivityTracker:
                 data = getattr(ev, "data", None)
                 if not isinstance(kind, str) or not isinstance(data, Mapping):
                     continue
-                if kind in {"host_child_exit", "host_child_retired"} or (
+                if kind == "host_launch_bound":
+                    lid = data.get("launch_id")
+                    if isinstance(lid, str) and lid and lid != active_launch_id:
+                        self.clear()
+                        starts.clear()
+                        active_launch_id = lid
+                elif kind in {"host_child_exit", "host_child_retired"} or (
                     kind == "session_state_changed"
                     and str(data.get("status") or "").lower() in {"ended", "failed"}
                 ):
                     self.clear()
                     starts.clear()
+                    ev_lid = data.get("launch_id")
+                    if isinstance(ev_lid, str) and ev_lid:
+                        active_launch_id = ev_lid
                 elif kind == "tool_call_start":
                     tc_id = data.get("tool_call_id")
                     if isinstance(tc_id, str) and tc_id:
@@ -253,6 +298,9 @@ class SessionActivityTracker:
                         self.active_schedules.clear()
                     elif isinstance(sc_id, str):
                         self.active_schedules.pop(sc_id, None)
+            if expected_launch_id and active_launch_id and active_launch_id != expected_launch_id:
+                self.clear()
+                starts.clear()
             self.pending_tool_starts.update(starts)
         finally:
             self._emit = orig_emit
@@ -287,8 +335,10 @@ class SessionActivityTracker:
             tool_title, raw_input = self.pending_tool_starts.pop(tool_call_id)
         else:
             self.pending_tool_starts.pop(tool_call_id, None)
-        text = background_task_text(content, raw_output)
-        failed = bool(tool_status and tool_status.lower() in {"failed", "error"})
+        text = _unwrap_tool_text(content, raw_output)
+        failed = bool(
+            tool_status and tool_status.lower() in {"failed", "error", "cancelled", "canceled"}
+        )
         self._scan_subagents(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
         self._scan_shells(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
         self._scan_schedules(
@@ -461,7 +511,7 @@ class SessionActivityTracker:
                     "schedule_id": stop_id,
                     "active_schedules": self.active_schedule_ids,
                 })
-        elif action == "list" and not failed and text and _NO_ACTIVE_SCHEDULES_RE.search(text):
+        elif action == "list" and not failed and _is_empty_schedule_list(text, raw_output):
             if self.active_schedules:
                 self.active_schedules.clear()
                 self._emit("schedule_stopped", {
@@ -560,14 +610,19 @@ def _resolve_db(manager: Any) -> Any:
     return getattr(manager, "db", None)
 
 
-def restore_client_activity_from_event_log(client: Any, event_log: Any) -> None:
+def restore_client_activity_from_event_log(
+    client: Any,
+    event_log: Any,
+    *,
+    launch_id: str | None = None,
+) -> None:
     """Restore in-process activity maps onto a freshly reattached ACP client."""
     tracker = getattr(client, "_activity", None)
     restore_fn = getattr(tracker, "restore_from_events", None)
     get_events = getattr(event_log, "get_events", None)
     if callable(restore_fn) and callable(get_events):
         try:
-            restore_fn(get_events(0))
+            restore_fn(get_events(0), expected_launch_id=launch_id)
         except Exception:
             log.debug("Failed restoring client activity from EventLog", exc_info=True)
 
@@ -579,7 +634,7 @@ def evaluate_session_quiescence(
     own_stopping_count: int = 0,
 ) -> SessionQuiescence:
     """Evaluate whether ``session`` is genuinely quiescent (safe to park or idle-reap)."""
-    status, _at_rest, _liveness = session.public_state()
+    status, _at_rest, liveness = session.public_state()
     stopping_count = int(getattr(session, "_stopping_count", 0) or 0)
     is_stopping = bool(
         (getattr(session, "stopping", False) and own_stopping_count == 0)
@@ -643,6 +698,8 @@ def evaluate_session_quiescence(
         reasons.append("starting")
     if reattach_pending:
         reasons.append("reattach_pending")
+    if liveness == "disconnected" or str(getattr(getattr(session, "state", None), "value", "")).lower() == "disconnected":
+        reasons.append("disconnected")
     if adopted_turn:
         reasons.append("adopted_turn")
     if status == SessionStatus.RUNNING and not reattach_pending and not adopted_turn:
