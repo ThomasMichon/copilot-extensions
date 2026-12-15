@@ -38,7 +38,7 @@ from agent_index.indexing import provider_sources
 configure_utf8_stdio()
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable, Iterator
+    from collections.abc import Callable, Iterable
 
     from agent_index.chunking.base import Chunk
     from agent_index.engine.client import EngineClient
@@ -863,36 +863,21 @@ def _crawl_source(
 
 
 def _embed_and_store_files(
-    files: Iterable[FileEntry],
-    *,
-    multi_store: MultiModelStore,
+    files: Iterable[FileEntry], *, multi_store: MultiModelStore,
     multi_clients: dict[str, EngineClient],
     model_profiles: dict[str, ModelProfile] | None = None,
-    path_index: PathIndex,
-    reconcile_file: Callable[[str, str, set[str]], None],
-    stream_batch_size: int = STREAM_BATCH_SIZE,
-    stream_yield_ms: float = 0.0,
-    progress_cb: ProgressCallback | None = None,
-    resume_since: float | None = None,
-    force: bool = False,
-    before_store: Callable[[], None] | None = None,
+    path_index: PathIndex, reconcile_file: Callable[[str, str, set[str]], None],
+    stream_batch_size: int = STREAM_BATCH_SIZE, stream_yield_ms: float = 0.0,
+    progress_cb: ProgressCallback | None = None, resume_since: float | None = None,
+    force: bool = False, before_store: Callable[[], None] | None = None,
     before_model_embed: Callable[[str], None] | None = None,
-    chunker_revision: str = "1",
-    prepared: PreparedApplication | None = None,
+    chunker_revision: str = "1", prepared: PreparedApplication | None = None,
 ) -> tuple[int, set[tuple[str, str]]]:
-    """Phase 2: Chunk files, embed via the engine, upsert to stores.
-
-    Reconciles stale chunks before checkpointing EACH completed batch, so an
-    interruption never publishes reusable work with unfinished cleanup. Compatible
-    file checkpoints are reused on normal rounds. An explicit full rebuild
-    forces writes, except for compatible work committed in its retry window.
-
-    Returns ``(total_chunks_stored, stored_files)`` where ``stored_files`` is the
-    set of ``(source, path)`` this run actually (re)stored — excluding skipped
-    files, so Phase 3 stale-cleanup does not delete their still-valid chunks.
-    """
+    """Phase 2: chunk files, embed, upsert, reconcile stale chunks per batch."""
     from agent_index.indexing.embedding_coverage import EmbeddingCoverage
-    from agent_index.indexing.file_batches import file_batches
+    from agent_index.indexing.file_batches import (
+        CountingFileStream, file_batches, pause_between_batches, validate_stream_yield_ms,
+    )
 
     coverage = EmbeddingCoverage(path_index)
     batch: list[Chunk] = []
@@ -952,46 +937,23 @@ def _embed_and_store_files(
         if progress_cb:
             progress_cb.batch_complete(total_stored, total_chunks)
 
-    if (
-        isinstance(stream_yield_ms, bool)
-        or not isinstance(stream_yield_ms, (int, float))
-        or stream_yield_ms < 0.0
-        or stream_yield_ms != stream_yield_ms
-        or stream_yield_ms == float("inf")
-    ):
-        raise ValueError("stream_yield_ms must be a finite nonnegative number")
-    total_files_seen = 0
-
-    def _counting_files() -> Iterator[FileEntry]:
-        nonlocal total_files_seen
-        for entry in files:
-            total_files_seen += 1
-            yield entry
-
-    if prepared is not None:
-        if isinstance(files, (list, tuple)):
-            total_files_seen = len(files)
-        batches = prepared.batches()
-    else:
-        batches = file_batches(
-            _counting_files(), path_index=path_index, model_profiles=model_profiles,
-            stream_batch_size=stream_batch_size, force=force, resume_since=resume_since,
-            chunker_revision=chunker_revision, progress_cb=progress_cb,
-        )
-    flushed_batches = 0
-    for planned in batches:
-        if flushed_batches > 0 and stream_yield_ms > 0.0:
-            if progress_cb:
-                progress_cb.check_cancelled()
-            time.sleep(stream_yield_ms / 1000.0)
+    stream_yield_ms = validate_stream_yield_ms(stream_yield_ms)
+    stream = CountingFileStream(files)
+    batches = prepared.batches() if prepared is not None else file_batches(
+        stream, path_index=path_index, model_profiles=model_profiles,
+        stream_batch_size=stream_batch_size, force=force, resume_since=resume_since,
+        chunker_revision=chunker_revision, progress_cb=progress_cb,
+    )
+    for index, planned in enumerate(batches):
+        if prepared is None and index > 0:
+            pause_between_batches(stream_yield_ms, progress_cb)
         batch, pending = planned.chunks, planned.checkpoints
         total_chunks += len(batch)
         stored_files.update((source, path) for source, path, _hash, _count in pending)
         _flush()
-        flushed_batches += 1
 
     msg = f"  Embedded: {total_chunks} chunks generated, {total_stored} stored"
-    skipped = max(0, total_files_seen - len(stored_files))
+    skipped = max(0, stream.count - len(stored_files))
     if skipped:
         msg += f" ({skipped} compatible file checkpoints reused)"
     print(msg)

@@ -149,3 +149,105 @@ def test_index_config_stream_yield_env_and_validation(monkeypatch: pytest.Monkey
     monkeypatch.setenv("AGENT_INDEX_STREAM_YIELD_MS", "-5")
     with pytest.raises(ValueError):
         IndexConfig()
+
+
+def test_zero_chunk_files_flush_within_lookup_window(tmp_path: Path) -> None:
+    path_index = PathIndex(tmp_path / "paths.db")
+    yielded = 0
+
+    def _empty_stream() -> Iterator[FileEntry]:
+        nonlocal yielded
+        for i in range(9):
+            yielded += 1
+            yield FileEntry(
+                path=f"empty_{i}.txt",
+                content="   \n\n\t ",
+                language="text",
+                source="test:empty",
+            )
+
+    gen = file_batches(
+        _empty_stream(),
+        path_index=path_index,
+        model_profiles=None,
+        stream_batch_size=64,
+        force=False,
+        resume_since=None,
+        chunker_revision="1",
+        lookup_window=3,
+    )
+    first = next(gen)
+    assert first.chunks == []
+    assert len(first.checkpoints) == 3
+    assert yielded == 3
+
+    batches = [first, *list(gen)]
+    assert yielded == 9
+    assert [len(b.checkpoints) for b in batches] == [3, 3, 3]
+
+
+def test_prepared_path_paces_outside_store_write_fence(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_index.index_config import ModelProfile
+    from agent_index.indexing.manifest import CrawlManifest, CrawlStats
+    from agent_index.indexing.pending_crawl import PendingCrawls
+    from agent_index.indexing.prepared_application import PreparedApplication
+    from agent_index.store.multi_model_store import MultiModelStore
+
+    config = IndexConfig(
+        data_dir=tmp_path,
+        stream_batch_size=1,
+        stream_yield_ms=12.0,
+        model_profiles={
+            "code": ModelProfile("code", "fake/model", dim=4, table_name="vectors_code"),
+        },
+    )
+    store = MultiModelStore(config.lance_dir)
+    store.register_model(config.model_profiles["code"])
+    paths = PathIndex(tmp_path / "paths.db")
+    entries = _make_entries(3)
+    manifest = CrawlManifest(
+        source="test:stream",
+        upserts=entries,
+        commit="rev-1",
+        stats=CrawlStats(files_scanned=3, files_changed=3),
+    )
+    PendingCrawls(paths).save(manifest, scope="scope-1", full=False)
+
+    fake_client = MagicMock()
+    fake_client.embed_texts.side_effect = lambda texts: np.ones((len(texts), 4), dtype=np.float32)
+
+    prep_sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", prep_sleeps.append)
+    prepared = PreparedApplication(
+        manifest,
+        scope="scope-1",
+        config=config,
+        paths=paths,
+        store=store,
+        clients={"code": fake_client},
+        full=False,
+    )
+    assert prepared.batch_count == 3
+    # Pacing happens during preparation (outside writer fence): 3 batches -> 2 pauses.
+    assert prep_sleeps == [pytest.approx(0.012)] * 2
+
+    # Publishing a prepared manifest must perform ZERO sleeps under the writer fence.
+    publish_sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", publish_sleeps.append)
+    stored, stored_files = index_engine._embed_and_store_files(
+        entries,
+        multi_store=store,
+        multi_clients={"code": fake_client},
+        model_profiles=config.model_profiles,
+        path_index=paths,
+        reconcile_file=lambda _s, _p, _k: None,
+        stream_batch_size=1,
+        stream_yield_ms=12.0,
+        prepared=prepared,
+    )
+    assert stored == 3
+    assert len(stored_files) == 3
+    assert publish_sleeps == []
