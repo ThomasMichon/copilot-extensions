@@ -69,6 +69,17 @@ def _is_connection_error(exc: BaseException) -> bool:
     return isinstance(exc, httpx.TransportError)
 
 
+def _is_coordinator_demoted(exc: BaseException) -> bool:
+    """True when a draining coordinator explicitly reports it lost active route ownership."""
+    from .client_errors import DispatchError
+
+    return (
+        isinstance(exc, DispatchError)
+        and exc.status_code == 503
+        and exc.detail == "coordinator does not own the active route"
+    )
+
+
 def supervisor_lease_scope(machine: str | None, env: str) -> str:
     """The single-instance election scope for a host's supervisor daemon."""
     return f"supervisor:{machine or 'local'}:{env or 'default'}"

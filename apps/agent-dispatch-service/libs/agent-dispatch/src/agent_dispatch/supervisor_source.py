@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable, Mapping, Sequence
 import json
 import hashlib
 import logging
@@ -10,12 +11,16 @@ from pathlib import Path
 import re
 import sys
 import time
+from typing import Any, cast
 
 from . import __version__
 from .supervisor_registration import supervisor_lease_scope
 from .supervisor_status_io import read_status
 
 log = logging.getLogger("agent-dispatch.supervisor-source")
+_CANDIDATE_HANDOFF_POLL_MIN_S = 0.5
+_CANDIDATE_HANDOFF_POLL_MAX_S = 5.0
+_SOURCE_HANDOFF_WAIT_SLICE_S = 1.0
 
 
 def _directory(root: Path) -> Path:
@@ -23,9 +28,16 @@ def _directory(root: Path) -> Path:
 
 
 def read_prepared(
-    root: Path, version: str, scope: str, *,
-    authority=None, instance_id=None, pid=None, exclude_pid=None, expected=None,
-):
+    root: Path,
+    version: str,
+    scope: str,
+    *,
+    authority: str | None = None,
+    instance_id: str | None = None,
+    pid: int | None = None,
+    exclude_pid: int | None = None,
+    expected: Mapping[str, Any] | None = None,
+) -> dict[str, Any] | None:
     from agent_procutil._daemon_instance_identity import identity_state, path_identity
     from agent_procutil.daemon_instances import inspect_instances
     from .source_start import _path_name
@@ -112,13 +124,21 @@ def read_prepared(
 
 
 class CandidateAdmission:
-    def __init__(self, root, version, guard, admitted, *, probe):
+    def __init__(
+        self,
+        root: Path,
+        version: str,
+        guard: Any,
+        admitted: Callable[[], None],
+        *,
+        probe: Callable[[], None],
+    ) -> None:
         self.root, self.version, self.guard = root, version, guard
         self.admitted, self.probe = admitted, probe
-        self.record = None
-        self.artifact = None
+        self.record: dict[str, Any] | None = None
+        self.artifact: tuple[Path, tuple[str, str]] | None = None
 
-    def prepare(self, daemon):
+    def prepare(self, daemon: Any) -> None:
         from .action_controls import action_inhibited
         from .source_start import require_selected_source
 
@@ -135,7 +155,7 @@ class CandidateAdmission:
         self.probe()
         self._publish(daemon)
 
-    def _publish(self, daemon):
+    def _publish(self, daemon: Any) -> None:
         from agent_procutil._daemon_instance_identity import birth_identity, path_identity
         from .client_authority import supervisor_authority_target
         from .companion import process_start_token
@@ -176,21 +196,29 @@ class CandidateAdmission:
         self.artifact = path, path_identity(path)
         self.guard.add_artifact(path)
 
-    def check(self):
+    def check_selection(self) -> None:
         from .self_update import read_current_version
 
+        record = self.record
+        if record is None:
+            raise RuntimeError("supervisor candidate preparation is uninitialized")
         if read_current_version(self.root) != self.version:
             raise RuntimeError("supervisor candidate Source selection changed")
-        if not _profile_current(self.record.get("profile_binding")):
+        if not _profile_current(record.get("profile_binding")):
             raise RuntimeError("supervisor candidate profile generation changed")
+
+    def check(self) -> None:
+        self.check_selection()
+        record = self.record
+        assert record is not None
         if read_prepared(
-            self.root, self.version, self.record["scope"],
-            instance_id=self.record["instance_id"],
-            expected={key: self.record.get(key) for key in ("settings", "profile_binding")},
+            self.root, self.version, record["scope"],
+            instance_id=record["instance_id"],
+            expected={key: record.get(key) for key in ("settings", "profile_binding")},
         ) is None:
             raise RuntimeError("supervisor candidate preparation lost native custody")
 
-    def close(self):
+    def close(self) -> None:
         if self.artifact is not None:
             from agent_procutil._daemon_instance_identity import delete_owned_file
 
@@ -198,7 +226,9 @@ class CandidateAdmission:
             delete_owned_file(path, identity)
 
 
-def acquire_candidate(daemon, admission, *, once, single_instance):
+def acquire_candidate(
+    daemon: Any, admission: Any, *, once: bool, single_instance: bool,
+) -> bool:
     from .companion import process_start_token
     from .config import run_dir
     from .single_instance import is_locked, lock_path_for, read_holder_pid
@@ -207,8 +237,18 @@ def acquire_candidate(daemon, admission, *, once, single_instance):
     if once or not single_instance:
         raise ValueError("passive supervisor cannot bypass singleton admission")
     admission.prepare(daemon)
+    fast_check = cast(Callable[[], None], getattr(admission, "check_selection", admission.check))
+    backoff = min(float(daemon.poll_interval), _CANDIDATE_HANDOFF_POLL_MIN_S)
+    max_backoff = min(float(daemon.poll_interval), _CANDIDATE_HANDOFF_POLL_MAX_S)
+    waited_since_full_check = 0.0
+    first_iteration = True
     while True:
-        admission.check()
+        if first_iteration or waited_since_full_check >= float(daemon.poll_interval):
+            admission.check()
+            waited_since_full_check = 0.0
+            first_iteration = False
+        else:
+            fast_check()
         verdict = daemon._recheck_governance("source-passive-admission")
         if verdict is None or verdict.get("status") == "ready":
             if daemon.acquire_singleton():
@@ -224,31 +264,76 @@ def acquire_candidate(daemon, admission, *, once, single_instance):
             status, error = read_status(runtime_status_path(scope))
             peer = status.get("generation") if isinstance(status, dict) else None
             if (
-                error is None and isinstance(peer, dict)
+                error is None and isinstance(status, dict) and isinstance(peer, dict)
                 and peer.get("pid") != os.getpid()
                 and status.get("runtime_version") == admission.version
                 and peer.get("start_token")
                 and process_start_token(peer["pid"]) == peer["start_token"]
                 and is_locked(lock_path_for(run_dir(), scope))
                 and read_holder_pid(lock_path_for(run_dir(), scope)) == peer["pid"]
-                and read_prepared(
-                    admission.root, admission.version, scope, pid=peer["pid"],
-                    **({
-                        "authority": admission.record["owner"]["authority_target"],
-                        "expected": {key: admission.record.get(key) for key in ("settings", "profile_binding")},
-                    } if getattr(admission, "record", None) is not None else {}),
-                ) is not None
             ):
-                return False
-        daemon.sleep(daemon.poll_interval)
+                record = getattr(admission, "record", None)
+                peer_authority = (
+                    record["owner"]["authority_target"] if isinstance(record, dict) else None
+                )
+                peer_expected = (
+                    {key: record.get(key) for key in ("settings", "profile_binding")}
+                    if isinstance(record, dict) else None
+                )
+                if read_prepared(
+                    admission.root, admission.version, scope, pid=peer["pid"],
+                    authority=peer_authority, expected=peer_expected,
+                ) is not None:
+                    return False
+            daemon.sleep(backoff)
+            waited_since_full_check += backoff
+            backoff = min(backoff * 2.0, max_backoff)
+        else:
+            daemon.sleep(daemon.poll_interval)
+            waited_since_full_check += float(daemon.poll_interval)
+            backoff = min(float(daemon.poll_interval), _CANDIDATE_HANDOFF_POLL_MIN_S)
 
 
-def configure_admission(daemon, args, guard, clients):
+def try_self_update(daemon: Any) -> bool:
+    """Invoke ``_maybe_self_update`` without letting a transient error kill the incumbent."""
+    try:
+        return bool(daemon._maybe_self_update())
+    except Exception:
+        log.exception("supervisor self-update check failed; incumbent retained")
+        return False
+
+
+def wait_or_handoff(daemon: Any, interval: float) -> bool:
+    """Poll active source handoff preparation without accelerating reconcile cadence."""
+    state = daemon._source_handoff
+    if (
+        state is None
+        or state.get("phase") != "preparing"
+        or daemon._managed_uncertain
+        or interval <= 0
+    ):
+        daemon.sleep(interval)
+        return False
+    waited = 0.0
+    while waited < interval:
+        step = min(interval - waited, _SOURCE_HANDOFF_WAIT_SLICE_S)
+        daemon.sleep(step)
+        waited += step
+        if try_self_update(daemon):
+            return True
+        current = daemon._source_handoff
+        if current is None or current.get("phase") != "preparing":
+            return False
+    return False
+
+
+def configure_admission(daemon: Any, args: Any, guard: Any, clients: Any) -> CandidateAdmission:
     from zdd.diagnostics import process_start_time
+    from .client_authority import supervisor_authority_target
     from .config import load_config
     from .install_paths import install_dir
     from .source_start import _path_name, config_identity, require_selected_source
-    from .supervise_cli import _client, _supervisor_authority_target, _write_supervisor_cycle_start
+    from .supervise_cli import _client, _write_supervisor_cycle_start
 
     root = _path_name(require_selected_source())
     if args is not None and getattr(daemon, "_master_profile", None) is None:
@@ -256,7 +341,7 @@ def configure_admission(daemon, args, guard, clients):
     if getattr(args, "no_declared", False):
         daemon.declared_source = lambda: read_legacy_declarations(enabled=args.legacy_env)
 
-    def probe():
+    def probe() -> None:
         with _client(args, ensure=False, allow_ssh_failover=False) as peer:
             health = peer.health()
         slot = health.get("slot", {})
@@ -270,11 +355,11 @@ def configure_admission(daemon, args, guard, clients):
         ):
             raise RuntimeError("supervisor bootstrap data access is not ready")
 
-    def admitted():
+    def admitted() -> None:
         daemon.client = clients.enter_context(_client(args, ensure=False, allow_ssh_failover=False))
         _write_supervisor_cycle_start(
             supervisor_lease_scope(daemon.machine, daemon.env), 0, time.time(),
-            authority_target=_supervisor_authority_target(args),
+            authority_target=supervisor_authority_target(args),
         )
 
     admission = CandidateAdmission(
@@ -284,7 +369,7 @@ def configure_admission(daemon, args, guard, clients):
     return admission
 
 
-def _adopt_declared_primary(daemon, args, root):
+def _adopt_declared_primary(daemon: Any, args: Any, root: Path) -> None:
     from .client_authority import supervisor_authority_target
     from .source_start import SupervisorStartupPlan, supervisor_plan
     from .supervisor_profile import MasterProfile, configure_master_profile
@@ -303,34 +388,43 @@ def _adopt_declared_primary(daemon, args, root):
             or supervisor_authority_target(args) != supervisor_authority_target(plan.args)
         ):
             return
-        binding = MasterProfile(
+        binding = cast(Callable[..., Any], MasterProfile)(
             plan.profile, plan.profile_generation, daemon._self_update_argv, source_primary=True,
         )
     except (OSError, ValueError, RuntimeError, RegistrarError):
         # An unknown primary is not evidence that an unmarked custom role owns it.
         log.warning("Source primary binding is unconfirmed; unmarked candidate remains unbound")
         return
-    configure_master_profile(daemon, binding)
+    cast(Callable[..., None], configure_master_profile)(daemon, binding)
 
 
-def spawn_candidate(python, argv, *, root, version, profile_binding=None):
+def spawn_candidate(
+    python: str | Path,
+    argv: Sequence[str],
+    *,
+    root: Path,
+    version: str,
+    profile_binding: Mapping[str, str] | None = None,
+) -> Any:
     from .procutil import spawn_dispatch_daemon
 
+    child_env = dict(os.environ, **profile_binding) if profile_binding is not None else None
     return spawn_dispatch_daemon(
         [str(python), "-m", "agent_dispatch", *argv, "--source-candidate", version],
-        log_name="logs/supervisor-candidate.log", cwd=root,
-        **({"env": dict(os.environ, **profile_binding)} if profile_binding is not None else {}),
+        log_name="logs/supervisor-candidate.log",
+        cwd=root,
+        env=child_env,
     )
 
 
-def _authority(daemon):
+def _authority(daemon: Any) -> str:
     from .supervise_registration_cli import parse_supervisor_arguments
     from .client_authority import supervisor_authority_target
 
     return supervisor_authority_target(parse_supervisor_arguments(daemon._self_update_argv))
 
 
-def is_profiled_application(root, version, target):
+def is_profiled_application(root: Path, version: str, target: str | Path) -> bool:
     from .source_build import _SOURCE_VERSION
     from .source_start import _path_name
 
@@ -341,7 +435,7 @@ def is_profiled_application(root, version, target):
     )
 
 
-def effective_settings(args):
+def effective_settings(args: Any) -> dict[str, Any]:
     from .supervisor_registration import registration_scope
 
     machine, env = registration_scope(args)
@@ -351,7 +445,7 @@ def effective_settings(args):
     }
 
 
-def read_legacy_declarations(*, enabled):
+def read_legacy_declarations(*, enabled: bool) -> Any:
     from .pool_source_snapshot import DeclarationRead
     from .registrar import RegistrarError
     from .registrar_discovery import read_legacy_env_profiles
@@ -363,7 +457,7 @@ def read_legacy_declarations(*, enabled):
     return DeclarationRead(tuple(profiles), True)
 
 
-def _expected_preparation(daemon):
+def _expected_preparation(daemon: Any) -> dict[str, Any]:
     from .supervise_registration_cli import parse_supervisor_arguments
 
     binding = getattr(daemon, "_master_profile", None)
@@ -373,16 +467,16 @@ def _expected_preparation(daemon):
     }
 
 
-def _profile_current(binding):
+def _profile_current(binding: Mapping[str, Any] | None) -> bool:
     if binding is None:
         return True
     try:
-        return hashlib.sha256(Path(binding["path"]).read_bytes()).hexdigest() == binding["generation"]
+        return bool(hashlib.sha256(Path(binding["path"]).read_bytes()).hexdigest() == binding["generation"])
     except OSError:
         return False
 
 
-def _cancel_owned_candidate(child, root):
+def _cancel_owned_candidate(child: Any, root: Path) -> bool:
     from agent_procutil.daemon_instances import cleanup_instance, inspect_instances
     from agent_procutil._daemon_instance_identity import identity_state, stop_identity
 
@@ -393,7 +487,7 @@ def _cancel_owned_candidate(child, root):
     if result.status == "settled":
         return True
     if result.status == "missing":
-        return child.poll() is not None
+        return bool(child.poll() is not None)
     if result.status != "live":
         return False
     row = next((item for item in inspect_instances(receipt.registry_root)
@@ -405,7 +499,7 @@ def _cancel_owned_candidate(child, root):
         or not Path(row.get("runtime_root", "")).samefile(root)
     ):
         return False
-    targets = []
+    targets: list[tuple[int, str, bool]] = []
     for pid_key, birth_key in (("supervisor_pid", "supervisor_birth"), ("pid", "birth")):
         if not row.get(pid_key):
             continue
@@ -421,10 +515,10 @@ def _cancel_owned_candidate(child, root):
     for pid, birth, graceful in targets:
         if not stop_identity(pid, birth, graceful=graceful):
             return False
-    return cleanup_instance(receipt, terminate=False).status in {"settled", "missing"}
+    return bool(cleanup_instance(receipt, terminate=False).status in {"settled", "missing"})
 
 
-def _settled_launch_error(state):
+def _settled_launch_error(state: dict[str, Any]) -> bool:
     from agent_procutil.daemon_instances import cleanup_instance, inspect_instances
     from agent_procutil._daemon_instance_identity import identity_state
 
@@ -439,7 +533,7 @@ def _settled_launch_error(state):
             identity = state.get("spawn_binding")
             if identity is None or identity_state(*identity) != "dead":
                 return False
-            return cleanup_instance(receipt, terminate=False).status == "settled"
+            return bool(cleanup_instance(receipt, terminate=False).status == "settled")
         if (
             row.get("state") in {"reserved", "pending", "starting"}
             or not Path(row.get("runtime_root", "")).samefile(state["root"])
@@ -455,20 +549,22 @@ def _settled_launch_error(state):
         state["spawn_binding"] = identity
         if identity_state(*identity) != "dead":
             return False
-        return cleanup_instance(receipt, terminate=False).status == "settled"
+        return bool(cleanup_instance(receipt, terminate=False).status == "settled")
     except (OSError, RuntimeError, TypeError, ValueError):
         log.warning("retained supervisor launch outcome is still unconfirmed", exc_info=True)
         return False
 
 
-def _restore_admission(daemon, state):
+def _restore_admission(daemon: Any, state: dict[str, Any]) -> bool:
     from .supervisor_retirement import _retire_owned_workers, _tracked_work
     from .supervisor_daemon import _SHUTDOWN_GRACE_SECONDS
 
+    tracked_work = cast(Callable[[Any], set[Any]], _tracked_work)
+    retire_workers = cast(Callable[[set[Any], float], bool], _retire_owned_workers)
     pools = state.get("pools", set())
-    if any(not future.done() for future in _tracked_work(daemon)):
+    if any(not future.done() for future in tracked_work(daemon)):
         return False
-    if pools and not _retire_owned_workers(pools, time.monotonic() + _SHUTDOWN_GRACE_SECONDS):
+    if pools and not retire_workers(pools, time.monotonic() + _SHUTDOWN_GRACE_SECONDS):
         return False
     if daemon._owns_runtime_executor and daemon._runtime_executor in pools:
         daemon._runtime_executor = None
@@ -479,7 +575,7 @@ def _restore_admission(daemon, state):
     return True
 
 
-def _settle_handoff_candidate(daemon, state):
+def _settle_handoff_candidate(daemon: Any, state: dict[str, Any]) -> bool:
     child = state.get("child")
     if child is None:
         ready = state.get("prepared")
@@ -506,7 +602,7 @@ def _settle_handoff_candidate(daemon, state):
     return True
 
 
-def _retarget_handoff(daemon, state):
+def _retarget_handoff(daemon: Any, state: dict[str, Any]) -> bool:
     if not _settle_handoff_candidate(daemon, state):
         return False
     if _restore_admission(daemon, state):
@@ -514,7 +610,7 @@ def _retarget_handoff(daemon, state):
     return False
 
 
-def _pause_handoff(daemon):
+def _pause_handoff(daemon: Any) -> bool:
     state = daemon._source_handoff
     if state is not None:
         settled = _settle_handoff_candidate(daemon, state)
@@ -526,13 +622,16 @@ def _pause_handoff(daemon):
     return False
 
 
-def advance_handoff(daemon, root, version, target):
+def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -> bool:
     from .action_controls import action_inhibited
     from .self_update import read_current_version
     from .supervisor_retirement import _owned_pools, _retire_owned_workers, _tracked_work
     from .supervisor_daemon import _SHUTDOWN_GRACE_SECONDS
     from .supervisor_daemon import native_restart_unit
 
+    owned_pools = cast(Callable[[Any], set[Any]], _owned_pools)
+    retire_workers = cast(Callable[[set[Any], float], bool], _retire_owned_workers)
+    tracked_work = cast(Callable[[Any], set[Any]], _tracked_work)
     state = daemon._source_handoff
     if action_inhibited("supervisor-self-update", root=root, automatic=True, logger=log):
         return _pause_handoff(daemon)
@@ -553,10 +652,19 @@ def advance_handoff(daemon, root, version, target):
     if verdict is not None and verdict.get("status") != "ready":
         return _pause_handoff(daemon)
     scope = supervisor_lease_scope(daemon.machine, daemon.env)
+    now = float(daemon.clock())
     try:
         expected = _expected_preparation(daemon)
         if not _profile_current(expected["profile_binding"]):
             return _retarget_handoff(daemon, state) if state is not None else False
+        if (
+            state is not None
+            and state.get("phase") == "withdrawing"
+            and state.get("prepared") is not None
+            and any(not future.done() for future in tracked_work(daemon))
+            and now - float(state.get("last_prepared_check", float("-inf"))) < float(daemon.poll_interval)
+        ):
+            return False
         ready = read_prepared(
             root, version, scope, authority=_authority(daemon),
             exclude_pid=os.getpid(), expected=expected,
@@ -572,10 +680,13 @@ def advance_handoff(daemon, root, version, target):
 
             daemon._self_update_last_spawn = daemon.clock()
             try:
+                binding_env = (
+                    daemon._master_profile.environment()
+                    if getattr(daemon, "_master_profile", None) is not None else None
+                )
                 child = spawn_candidate(
                     target, list(daemon._self_update_argv), root=root, version=version,
-                    **({"profile_binding": daemon._master_profile.environment()}
-                       if getattr(daemon, "_master_profile", None) is not None else {}),
+                    profile_binding=binding_env,
                 )
             except Exception as error:
                 if (
@@ -610,19 +721,20 @@ def advance_handoff(daemon, root, version, target):
         state = {"root": root, "version": version, "target": target, "phase": "preparing"}
         daemon._source_handoff = state
     state["prepared"] = ready
+    state["last_prepared_check"] = now
     if daemon._managed_uncertain:
         return False
     state["phase"] = "withdrawing"
-    if any(not future.done() for future in _tracked_work(daemon)):
+    if any(not future.done() for future in tracked_work(daemon)):
         return False
     pools = state.setdefault("pools", set())
-    pools.update(_owned_pools(daemon))
+    pools.update(owned_pools(daemon))
     if not daemon.shutdown() or daemon._units or daemon._managed_uncertain:
         return False
-    pools.update(_owned_pools(daemon))
-    if not _retire_owned_workers(pools, time.monotonic() + _SHUTDOWN_GRACE_SECONDS):
+    pools.update(owned_pools(daemon))
+    if not retire_workers(pools, time.monotonic() + _SHUTDOWN_GRACE_SECONDS):
         return False
-    if any(not future.done() for future in _tracked_work(daemon)):
+    if any(not future.done() for future in tracked_work(daemon)):
         return False
     try:
         confirmed = read_prepared(
@@ -646,7 +758,35 @@ def advance_handoff(daemon, root, version, target):
     return True
 
 
-def entry(args):
+def unconfirmed_readiness_detail(
+    *,
+    elapsed: float,
+    lock: Path,
+    status: dict[str, Any] | None,
+    child: Any,
+    read_prepared_pid: Callable[[], int | None],
+) -> str:
+    from .single_instance import is_locked, read_holder_pid
+
+    locked = is_locked(lock)
+    holder_pid = read_holder_pid(lock) if locked else None
+    status_version = status.get("runtime_version") if isinstance(status, dict) else None
+    cycle_state = status.get("cycle_state") if isinstance(status, dict) else None
+    try:
+        prepared_pid = read_prepared_pid()
+    except Exception:
+        prepared_pid = None
+    candidate_pid = getattr(child, "pid", None) if child is not None else None
+    candidate_exit = child.poll() if child is not None else None
+    return (
+        f"elapsed={elapsed:.1f}s, locked={locked}, holder_pid={holder_pid}, "
+        f"status_version={status_version}, cycle_state={cycle_state}, "
+        f"prepared_pid={prepared_pid}, candidate_pid={candidate_pid}, "
+        f"candidate_exit={candidate_exit}"
+    )
+
+
+def entry(args: Any) -> int:
     from agent_procutil.daemon_instances import admit_daemon_instance
     from .source_start import _path_name, require_selected_source
     from .supervise_cli import _cmd_supervise_serve
@@ -658,4 +798,6 @@ def entry(args):
     with admit_daemon_instance(
         "agent-dispatch", runtime_root=root, source=__file__, purpose="production",
     ) as guard:
-        return _cmd_supervise_serve(args, source_guard=guard, source_argv=arguments[:-2])
+        return int(cast(Callable[..., int], _cmd_supervise_serve)(
+            args, source_guard=guard, source_argv=arguments[:-2],
+        ))
