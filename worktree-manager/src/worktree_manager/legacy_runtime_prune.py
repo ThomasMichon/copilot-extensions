@@ -23,7 +23,7 @@ from typing import Any
 
 from .footprint_follow import _selector as read_footprint_selector
 from .footprint_migration_copy import classify, indirect
-from .footprint_migration_processes import Enumerator, enumerate_processes
+from .footprint_migration_processes import Enumerator
 from .footprint_migration_state import (
     APPLICATIONS,
     SHARED_ROOTS,
@@ -659,15 +659,23 @@ def _protected_engine_versions(
             raise _DeadlineExceeded()
 
     try:
+        # Legacy agent-index/engine uses ``.venv`` as its compatibility link; also
+        # check the default ``current`` link name in case one is present.
         canonical = runtime._gc_protected_versions(
-            engine_root, None, True, runtime.CURRENT_LINK, check=check_deadline
+            engine_root, None, True, ".venv", check=check_deadline
         )
         protected: set[str] = {str(v).casefold() for v in canonical}
+        current_default = runtime.current_version(engine_root, runtime.CURRENT_LINK)
+        if current_default:
+            protected.add(str(current_default).casefold())
         protected.add("dev")
         versions = runtime.list_versions(engine_root, check=check_deadline)
         for candidate in reversed(versions):
             check_deadline()
-            if runtime.is_complete(engine_root, candidate):
+            if (
+                runtime.is_complete(engine_root, candidate)
+                and runtime.slot_python(engine_root, candidate) is not None
+            ):
                 protected.add(str(candidate).casefold())
                 break
         # Also keep explicit plain-text selectors even if their slot is absent/incomplete.
@@ -709,30 +717,38 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
     except (OSError, ValueError, _IndirectPathError):
         state.skip(engine_root, "unverifiable-selectors")
         return
-    # Remove pre-versioned .venv / venv only once versions/<current> exists.
+    # Remove pre-versioned .venv / venv only once versions/<current> exists and no live
+    # foreground engine process or launcher references it.
     has_current_slot = bool(
         current
         and _VERSION_NAME_RE.fullmatch(current)
         and classify(versions_dir / current) == "directory"
     )
     if has_current_slot:
-        with _try_hold_file_lock(engine_root / ".install.lock", create=False) as install_ok:
-            if not install_ok:
-                state.skip(engine_root, "active-install-lock")
+        for legacy_name in (".venv", "venv"):
+            if state.exhausted():
                 return
-            for legacy_name in (".venv", "venv"):
-                if state.exhausted():
-                    return
-                legacy_venv = engine_root / legacy_name
-                if not os.path.lexists(legacy_venv):
-                    continue
-                if indirect(legacy_venv):
-                    state.skip(legacy_venv, "indirect-path")
-                    continue
-                if classify(legacy_venv) != "directory":
-                    continue
-                latest = _latest_mtime(legacy_venv, state)
-                if latest is None or state.now - latest < state.min_age_seconds:
+            legacy_venv = engine_root / legacy_name
+            if not os.path.lexists(legacy_venv):
+                continue
+            if indirect(legacy_venv):
+                state.skip(legacy_venv, "indirect-path")
+                continue
+            if classify(legacy_venv) != "directory":
+                continue
+            latest = _latest_mtime(legacy_venv, state)
+            if latest is None or state.now - latest < state.min_age_seconds:
+                continue
+            if _has_live_process_referencing_path(legacy_venv, state):
+                state.skip(legacy_venv, "active-process-consumer")
+                continue
+            if _path_referenced_by_launchers(engine_root, legacy_venv, (legacy_venv.name,), state):
+                if not state.budget_exhausted:
+                    state.skip(legacy_venv, "referenced-by-launcher")
+                continue
+            with _try_hold_file_lock(engine_root / ".install.lock", create=False) as install_ok:
+                if not install_ok:
+                    state.skip(legacy_venv, "active-install-lock")
                     continue
                 _safe_remove_tree(engine_root, legacy_venv, state, allow_posix_venv_links=True)
     if state.exhausted() or classify(versions_dir) != "directory":
@@ -886,9 +902,7 @@ def prune_disposable_legacy_runtimes(
         process_alive=process_alive if process_alive is not None else _default_process_alive,
         group_exists=group_exists if group_exists is not None else _default_group_exists,
         domain_source=domain_source if domain_source is not None else _default_process_domain,
-        process_enumerator=(
-            process_enumerator if process_enumerator is not None else enumerate_processes
-        ),
+        process_enumerator=process_enumerator,
         removed=[],
         skipped=[],
         errors=[],

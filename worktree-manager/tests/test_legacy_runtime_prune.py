@@ -296,9 +296,40 @@ def test_preserves_legacy_venv_when_live_process_or_unavailable_census(tmp_path:
     )
     assert venv.exists()
 
-    # Once no live process references it, it is pruned cleanly.
+    # Partially unreadable census: a live PID with unreadable exe/cmdline fails closed,
+    # whereas an already-exited PID with empty attribution does not block pruning.
+    unreadable = footprint_migration_processes.ProcessInfo(
+        pid=8888, parent=1, exe=None, cmdline=None
+    )
+    prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        process_alive=lambda pid: pid == 8888,
+        process_enumerator=lambda: [unreadable],
+    )
+    assert venv.exists()
+
+    # Deadline expiry before/during process census stops conservatively and preserves venv.
+    ticks = iter([10.0, 10.0, 10.0, 10.0, 999.0])
+    expired_summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        monotonic=lambda: next(ticks, 999.0),
+        budget_seconds=1.0,
+        process_alive=lambda _pid: False,
+    )
+    assert venv.exists()
+    assert expired_summary.budget_exhausted is True
+
+    # Once the unreadable PID has exited and no live process references venv, it is pruned.
     summary_clean = prune_disposable_legacy_runtimes(
-        home, selector="legacy", clock=lambda: now, process_enumerator=lambda: []
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        process_alive=lambda _pid: False,
+        process_enumerator=lambda: [unreadable],
     )
     assert venv in summary_clean.removed
     assert not venv.exists()
@@ -688,7 +719,7 @@ def test_cross_domain_transition_group_receipt_protects_cells_after_reboot(
 def test_legacy_index_engine_honors_runtime_references_and_newest_complete_fallback(
     tmp_path: Path,
 ) -> None:
-    """Preserve runtime-references.json pins, pending transactions, and newest complete fallback."""
+    """Preserve runtime-references.json pins, pending transactions, usable fallback, link-only .venv, and foreground engines."""
     home = tmp_path / "home"
     home.mkdir()
     now = time.time()
@@ -698,15 +729,27 @@ def test_legacy_index_engine_honors_runtime_references_and_newest_complete_fallb
     v_old = engine / "versions" / "0.1.0"
     v_ref = engine / "versions" / "0.2.0"
     v_fallback = engine / "versions" / "0.3.0"
-    for version, directory in (("0.1.0", v_old), ("0.2.0", v_ref), ("0.3.0", v_fallback)):
+    v_broken_newest = engine / "versions" / "0.4.0"
+    py_rel = Path("Scripts/python.exe") if sys.platform == "win32" else Path("bin/python")
+    for version, directory, has_python in (
+        ("0.1.0", v_old, True),
+        ("0.2.0", v_ref, True),
+        ("0.3.0", v_fallback, True),
+        ("0.4.0", v_broken_newest, False),  # marker present, interpreter missing -> broken
+    ):
         directory.mkdir(parents=True)
         (directory / ".install-complete.json").write_text(
             json.dumps({"version": version, "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
             encoding="utf-8",
         )
+        if has_python:
+            py_path = directory / py_rel
+            py_path.parent.mkdir(parents=True, exist_ok=True)
+            py_path.write_bytes(b"py")
         _backdate(directory, old)
 
-    # Point current-version and last-known-good at missing slots so resolver falls back to 0.3.0.
+    # Point current-version and last-known-good at missing slots so resolver skips broken 0.4.0
+    # and falls back to usable 0.3.0!
     (engine / "current-version").write_text("0.9.9\n", encoding="utf-8")
     (engine / "last-known-good").write_text("0.9.8\n", encoding="utf-8")
 
@@ -729,11 +772,12 @@ def test_legacy_index_engine_honors_runtime_references_and_newest_complete_fallb
         clock=lambda: now,
         process_alive=lambda _pid: False,
         group_exists=lambda _pid: False,
+        process_enumerator=lambda: [],
     )
     assert not v_old.exists()
     assert v_old in summary.removed
     assert v_ref.exists()  # pinned by runtime-references.json
-    assert v_fallback.exists()  # newest complete fallback slot preserved!
+    assert v_fallback.exists()  # usable newest-complete fallback preserved even though 0.4.0 has marker!
 
     # Pending reference transaction fails closed and preserves even an older unreferenced slot.
     v_tx = engine / "versions" / "0.1.5"
@@ -756,8 +800,74 @@ def test_legacy_index_engine_honors_runtime_references_and_newest_complete_fallb
         clock=lambda: now,
         process_alive=lambda _pid: False,
         group_exists=lambda _pid: False,
+        process_enumerator=lambda: [],
     )
     assert v_tx.exists()
+
+
+def test_legacy_index_engine_protects_dot_venv_link_selection_and_foreground_engine(
+    tmp_path: Path,
+) -> None:
+    """Link-only `.venv -> versions/0.1.0` selection and foreground `.venv` engines are preserved."""
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+    py_rel = Path("Scripts/python.exe") if sys.platform == "win32" else Path("bin/python")
+
+    # 1. Link-only selection: no current-version file, `.venv` points at versions/0.1.0 while
+    # a newer complete versions/0.2.0 also exists.
+    engine = home / ".agent-index" / "engine"
+    v_linked = engine / "versions" / "0.1.0"
+    v_newer = engine / "versions" / "0.2.0"
+    for version, directory in (("0.1.0", v_linked), ("0.2.0", v_newer)):
+        directory.mkdir(parents=True)
+        (directory / ".install-complete.json").write_text(
+            json.dumps({"version": version, "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
+            encoding="utf-8",
+        )
+        py_path = directory / py_rel
+        py_path.parent.mkdir(parents=True, exist_ok=True)
+        py_path.write_bytes(b"py")
+        _backdate(directory, old)
+    _create_junction_or_symlink(engine / ".venv", v_linked)
+
+    prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        process_alive=lambda _pid: False,
+        group_exists=lambda _pid: False,
+        process_enumerator=lambda: [],
+    )
+    assert v_linked.exists()  # protected via `.venv` link selection!
+    assert v_newer.exists()
+
+    # 2. Foreground engine running from pre-versioned `.venv` with NO engine.pid or running-version.json.
+    home2 = tmp_path / "home2"
+    home2.mkdir()
+    engine2 = home2 / ".agent-index" / "engine"
+    (engine2 / "versions" / "0.2.0").mkdir(parents=True)
+    (engine2 / "current-version").write_text("0.2.0\n", encoding="utf-8")
+    fg_venv = engine2 / ".venv"
+    fg_py = fg_venv / py_rel
+    fg_py.parent.mkdir(parents=True)
+    fg_py.write_bytes(b"py")
+    _backdate(fg_venv, old)
+
+    fg_proc = footprint_migration_processes.ProcessInfo(
+        pid=6060, parent=1, exe=str(fg_py), cmdline=f'"{fg_py}" -m agent_index_engine'
+    )
+    summary_fg = prune_disposable_legacy_runtimes(
+        home2,
+        selector="legacy",
+        clock=lambda: now,
+        process_alive=lambda pid: pid == 6060,
+        group_exists=lambda _pid: False,
+        process_enumerator=lambda: [fg_proc],
+    )
+    assert fg_venv.exists()
+    assert any(item["reason"] == "active-process-consumer" for item in summary_fg.skipped)
 
 
 def test_legacy_index_engine_preserves_rollback_generations_even_when_sibling_is_complete(
