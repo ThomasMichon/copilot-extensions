@@ -1,5 +1,5 @@
 {
-  "comment": "Bound detritus discovery and prune excluded signature subtrees",
+  "comment": "Normalize relative excluded roots and prune detritus traversal in ChangeTracker",
   "changes": [
     {
       "plugin": "agent-logger",

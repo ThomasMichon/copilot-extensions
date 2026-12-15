@@ -26,10 +26,6 @@ MAX_DETRITUS_DEPTH = 16
 MAX_DETRITUS_ROOTS = 100
 
 
-class DetritusLimitExceeded(OSError):
-    """Raised when bounded detritus discovery exceeds a scan limit."""
-
-
 @dataclass(frozen=True)
 class DetritusSummary:
     """Detected source subtrees and their bounded footprint."""
@@ -236,19 +232,19 @@ def discover_session_tree_detritus(session: Path) -> DetritusSummary:
         directory, depth = pending.pop()
         directories += 1
         if directories > MAX_DETRITUS_DIRECTORIES:
-            raise DetritusLimitExceeded(
+            raise OSError(
                 f"detritus discovery exceeds {MAX_DETRITUS_DIRECTORIES} directories"
             )
         entries = _scan_entries(directory)
         entries_seen += len(entries)
         if entries_seen > MAX_DETRITUS_ENTRIES:
-            raise DetritusLimitExceeded(
+            raise OSError(
                 f"detritus discovery exceeds {MAX_DETRITUS_ENTRIES} entries"
             )
         if _is_detritus_root(directory.name, entries):
             roots.append(directory.relative_to(session))
             if len(roots) > MAX_DETRITUS_ROOTS:
-                raise DetritusLimitExceeded(
+                raise OSError(
                     f"detritus discovery exceeds {MAX_DETRITUS_ROOTS} roots"
                 )
             files, nbytes, complete = _measure_tree(directory)

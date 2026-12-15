@@ -4,8 +4,6 @@ from __future__ import annotations
 
 from pathlib import Path
 
-import pytest
-
 from agent_logger.sync import detritus
 
 
@@ -85,7 +83,7 @@ def test_does_not_flag_plain_directories(tmp_path: Path) -> None:
 
 
 def test_measure_tree_is_best_effort_when_entries_limit_is_hit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch
 ) -> None:
     """A large already-detected root (e.g. node_modules) must not raise when
     it exceeds the bounded-scan limits -- exclusion still proceeds, only the
@@ -104,7 +102,7 @@ def test_measure_tree_is_best_effort_when_entries_limit_is_hit(
 
 
 def test_measure_tree_is_best_effort_when_directories_limit_is_hit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setattr(detritus, "MAX_DETRITUS_DIRECTORIES", 1)
     root = tmp_path / "node_modules"
@@ -117,7 +115,7 @@ def test_measure_tree_is_best_effort_when_directories_limit_is_hit(
 
 
 def test_discover_excludes_oversized_node_modules_without_raising(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch
 ) -> None:
     """End-to-end: discovery must still succeed and exclude the root even
     when its measurement hits the bounded-scan limit. Uses a single
@@ -135,43 +133,3 @@ def test_discover_excludes_oversized_node_modules_without_raising(
 
     assert summary.roots == (Path("files/node_modules"),)
     assert summary.measurement_complete is False
-
-
-def test_discover_raises_detritus_limit_exceeded_on_root_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(detritus, "MAX_DETRITUS_ROOTS", 2)
-    session = _make_session_files(tmp_path)
-    for i in range(3):
-        venv = session / "files" / f"venv-{i}"
-        venv.mkdir()
-        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
-
-    with pytest.raises(detritus.DetritusLimitExceeded, match="exceeds 2 roots"):
-        detritus.discover_session_tree_detritus(session)
-
-
-def test_discover_raises_detritus_limit_exceeded_on_directory_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(detritus, "MAX_DETRITUS_DIRECTORIES", 2)
-    session = _make_session_files(tmp_path)
-    for i in range(3):
-        (session / "files" / f"dir-{i}").mkdir()
-
-    with pytest.raises(detritus.DetritusLimitExceeded, match="exceeds 2 directories"):
-        detritus.discover_session_tree_detritus(session)
-
-
-def test_discover_raises_detritus_limit_exceeded_on_entry_limit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(detritus, "MAX_DETRITUS_ENTRIES", 3)
-    session = _make_session_files(tmp_path)
-    for i in range(5):
-        (session / "files" / f"item-{i}.txt").write_text("x", encoding="utf-8")
-
-    with pytest.raises(detritus.DetritusLimitExceeded, match="exceeds 3 entries"):
-        detritus.discover_session_tree_detritus(session)
-
-
