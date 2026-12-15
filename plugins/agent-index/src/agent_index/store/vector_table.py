@@ -461,6 +461,44 @@ class VectorTable:
                 out[r["chunk_id"]] = arr
         return out
 
+    #: Peak multi-chunk vectors retained in memory during streaming centroid pooling.
+    _MAX_PENDING_VECTORS = 4096
+
+    @source_read
+    def pool_item_centroids(
+        self,
+        chunk_to_item: dict[str, tuple[int, int, float]],
+        *,
+        strict: bool = False,
+        max_pending_vectors: int = _MAX_PENDING_VECTORS,
+        _peak_observer: list[int] | None = None,
+    ) -> dict[int, np.ndarray[Any, Any]]:
+        """Stream stored vectors once and pool per-item L2-normalized centroids.
+
+        Replaces per-item ``get_vectors`` N+1 queries during offline clustering
+        while preserving canonical chunk line-order float32 reduction and
+        enforcing a hard ``max_pending_vectors`` RAM cap via temporary spill.
+        """
+        from .centroid_pooling import stream_pool_item_centroids
+
+        if not chunk_to_item:
+            return {}
+        table = self._get_or_create_table()
+        try:
+            return stream_pool_item_centroids(
+                table,
+                self._dim,
+                chunk_to_item,
+                strict=strict,
+                max_pending_vectors=max_pending_vectors,
+                peak_observer=_peak_observer,
+            )
+        except Exception:
+            if strict:
+                raise
+            logger.warning("Bulk vector pooling scan failed", exc_info=True)
+            return {}
+
     # -- maintenance ---------------------------------------------------------
 
     @source_write
