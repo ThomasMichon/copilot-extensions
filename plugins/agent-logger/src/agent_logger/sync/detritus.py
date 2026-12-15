@@ -232,20 +232,29 @@ def discover_session_tree_detritus(session: Path) -> DetritusSummary:
         directory, depth = pending.pop()
         directories += 1
         if directories > MAX_DETRITUS_DIRECTORIES:
-            raise OSError(
-                f"detritus discovery exceeds {MAX_DETRITUS_DIRECTORIES} directories"
+            return DetritusSummary(
+                (Path("files"),),
+                file_count,
+                byte_count,
+                False,
             )
         entries = _scan_entries(directory)
         entries_seen += len(entries)
         if entries_seen > MAX_DETRITUS_ENTRIES:
-            raise OSError(
-                f"detritus discovery exceeds {MAX_DETRITUS_ENTRIES} entries"
+            return DetritusSummary(
+                (Path("files"),),
+                file_count,
+                byte_count,
+                False,
             )
         if _is_detritus_root(directory.name, entries):
             roots.append(directory.relative_to(session))
             if len(roots) > MAX_DETRITUS_ROOTS:
-                raise OSError(
-                    f"detritus discovery exceeds {MAX_DETRITUS_ROOTS} roots"
+                return DetritusSummary(
+                    (Path("files"),),
+                    file_count,
+                    byte_count,
+                    False,
                 )
             files, nbytes, complete = _measure_tree(directory)
             file_count += files

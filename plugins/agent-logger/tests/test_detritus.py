@@ -133,3 +133,51 @@ def test_discover_excludes_oversized_node_modules_without_raising(
 
     assert summary.roots == (Path("files/node_modules"),)
     assert summary.measurement_complete is False
+
+
+def test_discover_collapses_to_files_root_when_root_limit_is_exceeded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Exceeding MAX_DETRITUS_ROOTS in one session must degrade fail-closed to
+    excluding that session's ``files`` subtree rather than raising and aborting
+    sync for every other session."""
+    monkeypatch.setattr(detritus, "MAX_DETRITUS_ROOTS", 2)
+    session = _make_session_files(tmp_path)
+    for i in range(3):
+        venv = session / "files" / f"venv-{i}"
+        venv.mkdir()
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+
+    summary = detritus.discover_session_tree_detritus(session)
+
+    assert summary.roots == (Path("files"),)
+    assert summary.measurement_complete is False
+
+
+def test_discover_collapses_to_files_root_when_directory_limit_is_exceeded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(detritus, "MAX_DETRITUS_DIRECTORIES", 2)
+    session = _make_session_files(tmp_path)
+    for i in range(3):
+        (session / "files" / f"dir-{i}").mkdir()
+
+    summary = detritus.discover_session_tree_detritus(session)
+
+    assert summary.roots == (Path("files"),)
+    assert summary.measurement_complete is False
+
+
+def test_discover_collapses_to_files_root_when_entry_limit_is_exceeded(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.setattr(detritus, "MAX_DETRITUS_ENTRIES", 3)
+    session = _make_session_files(tmp_path)
+    for i in range(5):
+        (session / "files" / f"item-{i}.txt").write_text("x", encoding="utf-8")
+
+    summary = detritus.discover_session_tree_detritus(session)
+
+    assert summary.roots == (Path("files"),)
+    assert summary.measurement_complete is False
+

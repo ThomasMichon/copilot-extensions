@@ -58,6 +58,42 @@ def test_compute_signature_ignores_excluded_roots(tmp_path: Path) -> None:
     assert before == after
 
 
+def test_compute_signature_ignores_relative_excluded_roots(tmp_path: Path) -> None:
+    """``discover_session_tree_detritus`` returns session-relative roots (e.g.
+    ``Path('files/.../node_modules')``); ``compute_signature`` must prune them
+    without descending into the excluded subtree."""
+    sess = _make_session(tmp_path, "abc-123")
+    node_modules = sess / "files" / "tool-output" / "proj" / "node_modules"
+    node_modules.mkdir(parents=True)
+    (node_modules / "pkg.js").write_text("v1", encoding="utf-8")
+
+    rel_root = Path("files/tool-output/proj/node_modules")
+    before = compute_signature(sess, excluded_roots=(rel_root,))
+    (node_modules / "pkg.js").write_text("v2-longer", encoding="utf-8")
+    (node_modules / "new.js").write_text("new", encoding="utf-8")
+    after = compute_signature(sess, excluded_roots=(rel_root,))
+    assert before == after
+
+
+def test_change_tracker_ignores_churn_inside_detected_detritus(tmp_path: Path) -> None:
+    """End-to-end: mutating files inside a detected venv/node_modules subtree
+    must not mark the session changed in ChangeTracker."""
+    source = tmp_path / "copilot"
+    sess = _make_session(source, "abc-123")
+    venv = sess / "files" / "probe-venv"
+    venv.mkdir(parents=True)
+    (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (venv / "site.py").write_text("v1", encoding="utf-8")
+
+    tracker = ChangeTracker(tmp_path / "state.db")
+    tracker.record(source, ["abc-123"])
+    assert tracker.changed_sessions(source) == set()
+
+    (venv / "site.py").write_text("v2-modified", encoding="utf-8")
+    (venv / "extra.py").write_text("added", encoding="utf-8")
+    assert tracker.changed_sessions(source) == set()
+
+
 def test_compute_signature_without_excluded_roots_still_sees_the_change(
     tmp_path: Path,
 ) -> None:
