@@ -21,7 +21,19 @@ from pathlib import Path
 from typing import Any
 
 from .footprint_migration_cmd_unwrap import unwrap_cmd_launcher as _unwrap_cmd_launcher
+from .footprint_migration_mcp_config import (
+    CONFIG_EXTS as _CONFIG_EXTS,
+    contains as _contains,
+    default_cache_dirs_are_stateless as _default_cache_dirs_are_stateless,
+    expand_path as _expand_path,
+    mapping_is_stateless as _mapping_is_stateless,
+    norm_path as _norm_path,
+    overlay_id as _overlay_id,
+    resolve_real_path as _resolve_real_path,
+    select_repository_bridge as _select_repository_bridge,
+)
 from .footprint_migration_process_env import (
+    ProcessContext as ProcessContext,
     read_process_context as read_process_context,
     read_process_env as read_process_env,
 )
@@ -39,7 +51,8 @@ from .footprint_migration_state import (
     suite_root,
 )
 
-ContextReader = Callable[[ProcessInfo], tuple[Mapping[str, str], int] | None]
+ContextValue = tuple[Mapping[str, str], int] | ProcessContext
+ContextReader = Callable[[ProcessInfo], ContextValue | None]
 EnvReader = Callable[[ProcessInfo], Mapping[str, str] | None]
 
 LAUNCHER_SUFFIXES = ("", ".ps1", ".cmd", ".bat", ".sh", ".exe")
@@ -74,7 +87,6 @@ _MCP_HOSTED_VERBS = frozenset({"bridge", "forward"})
 _MCP_GLOBAL_VALUED = frozenset({"--log-level"})
 _MCP_BRIDGE_VALUED = frozenset({"--config", "--session-owner-pid", "--session-owner-birth"})
 _MCP_FORWARD_VALUED = _MCP_BRIDGE_VALUED | frozenset({"--socket"})
-_CONFIG_EXTS = (".yaml", ".yml", ".json")
 
 
 def _shell_script(launch: _Launch) -> str | None:
@@ -269,50 +281,6 @@ def _extract_mcp_target(verb: str, args: Sequence[str]) -> str | None:
     return target if target else None
 
 
-def _expand_path(raw: str, home: Path) -> Path:
-    if raw == "~":
-        return home
-    if raw.startswith(("~/", "~\\")):
-        return home / raw[2:]
-    return Path(raw)
-
-
-def _norm_path(path: Path) -> str:
-    return os.path.normcase(os.path.abspath(str(path)))
-
-
-def _resolve_real_path(path: Path) -> Path | None:
-    """Resolve symlinks and Windows junctions safely; ``None`` on loop or OS error."""
-    try:
-        resolved = path.resolve(strict=False)
-        real = Path(os.path.realpath(str(resolved)))
-    except (OSError, RuntimeError, ValueError):
-        return None
-    return real
-
-
-def _contains(target: Path, root: Path) -> bool:
-    norm_target = _norm_path(target)
-    norm_root = _norm_path(root).rstrip("\\/")
-    return norm_target == norm_root or norm_target.startswith(norm_root + os.sep)
-
-
-def _path_outside_migrated_roots(path: Path, roots: Sequence[Path]) -> bool:
-    """True only when neither ``path`` nor its symlink/junction target is under any root."""
-    real_target = _resolve_real_path(path)
-    if real_target is None:
-        return False
-    for root in roots:
-        if _contains(path, root) or _contains(real_target, root):
-            return False
-        real_root = _resolve_real_path(root)
-        if real_root is None:
-            return False
-        if _contains(path, real_root) or _contains(real_target, real_root):
-            return False
-    return True
-
-
 def _read_mapping(path: Path) -> dict[str, Any] | None:
     import yaml
 
@@ -322,136 +290,6 @@ def _read_mapping(path: Path) -> dict[str, Any] | None:
     except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def _overlay_id(data: Mapping[str, Any], path: Path) -> str:
-    explicit = data.get("id")
-    if explicit:
-        return str(explicit)
-    stem = path.stem
-    return stem[: -len(".mcp")] if stem.endswith(".mcp") else stem
-
-
-def _select_repository_bridge(path: Path) -> Path:
-    """Match ``agent_mcp.repository_bridges.select_repository_bridge`` canonical precedence."""
-    if path.suffix.casefold() not in _CONFIG_EXTS or path.parent.name != "agents":
-        return path
-    if path.parent.parent.name == ".github":
-        canonical = (
-            path.parent.parent.parent / ".copilot-extensions" / "agent-mcp" / "agents" / path.name
-        )
-        if os.path.lexists(canonical):
-            return canonical
-    return path
-
-
-def _decorators_are_stateless(
-    raw: Any,
-    home: Path,
-    migrated_roots: Sequence[Path],
-    link_deps: list[tuple[Path, str]],
-) -> bool:
-    if raw is None:
-        return True
-    if not isinstance(raw, list):
-        return False
-    for entry in raw:
-        if not isinstance(entry, dict):
-            return False
-        if str(entry.get("type", "")).strip().lower() != "storage":
-            continue
-        backend = str(entry.get("backend", "file")).strip().lower()
-        if backend == "http":
-            continue
-        raw_dir = entry.get("dir")
-        if not isinstance(raw_dir, str) or not raw_dir.strip():
-            return False
-        expanded = _expand_path(raw_dir.strip(), home)
-        real = _resolve_real_path(expanded)
-        if real is None or not expanded.is_absolute() or not _path_outside_migrated_roots(
-            expanded, migrated_roots,
-        ):
-            return False
-        link_deps.append((expanded, _norm_path(real)))
-    return True
-
-
-def _default_cache_dirs_are_stateless(
-    mcp_homes: Sequence[Path], migrated_roots: Sequence[Path], link_deps: list[tuple[Path, str]],
-) -> bool:
-    """Validate default ``token-cache`` and ``catalog-cache`` dirs against link redirection."""
-    for mcp_home in mcp_homes:
-        for cache_name in ("token-cache", "catalog-cache"):
-            cache_dir = mcp_home / cache_name
-            real = _resolve_real_path(cache_dir)
-            if real is None:
-                return False
-            link_deps.append((cache_dir, _norm_path(real)))
-            if _path_outside_migrated_roots(cache_dir, migrated_roots):
-                continue
-            if cache_name not in {part.casefold() for part in real.parts}:
-                return False
-    return True
-
-
-def _catalog_cache_path_is_stateless(
-    server: Any, source_path: Path, profile_home: Path,
-    migrated_roots: Sequence[Path], link_deps: list[tuple[Path, str]],
-) -> bool:
-    if not isinstance(server, dict):
-        return True
-    cache = server.get("catalog_cache")
-    if cache is None or isinstance(cache, bool):
-        return True
-    if not isinstance(cache, dict):
-        return False
-    raw_path = cache.get("path")
-    if raw_path is None or raw_path == "":
-        return True
-    if not isinstance(raw_path, str):
-        return False
-    expanded = _expand_path(raw_path.strip(), profile_home)
-    if not expanded.is_absolute():
-        expanded = source_path.parent / expanded
-    real = _resolve_real_path(expanded)
-    if real is None:
-        return False
-    link_deps.append((expanded, _norm_path(real)))
-    if _path_outside_migrated_roots(expanded, migrated_roots):
-        return True
-    return (
-        "catalog-cache" in {part.casefold() for part in Path(os.path.abspath(str(expanded))).parts}
-        and "catalog-cache" in {part.casefold() for part in real.parts}
-    )
-
-
-def _mapping_is_stateless(
-    data: Mapping[str, Any],
-    source_path: Path,
-    profile_home: Path,
-    migrated_roots: Sequence[Path],
-    link_deps: list[tuple[Path, str]],
-) -> bool:
-    if not _decorators_are_stateless(data.get("decorators"), profile_home, migrated_roots, link_deps):
-        return False
-    if not _catalog_cache_path_is_stateless(
-        data.get("server"), source_path, profile_home, migrated_roots, link_deps,
-    ):
-        return False
-    routing = data.get("routing")
-    if isinstance(routing, dict) and isinstance(routing.get("targets"), dict):
-        for target_cfg in routing["targets"].values():
-            if not isinstance(target_cfg, dict):
-                return False
-            if not _decorators_are_stateless(
-                target_cfg.get("decorators"), profile_home, migrated_roots, link_deps,
-            ):
-                return False
-            if not _catalog_cache_path_is_stateless(
-                target_cfg.get("server"), source_path, profile_home, migrated_roots, link_deps,
-            ):
-                return False
-    return True
 
 
 def _env_get(env: Mapping[str, str], name: str) -> str | None:
@@ -566,31 +404,81 @@ def _effective_mcp_homes(
 
 
 def _resolve_mcp_config_candidates(
-    target: str, home: Path, mcp_homes: Sequence[Path],
+    target: str, home: Path, mcp_homes: Sequence[Path], *, cwd: Path | None = None,
 ) -> tuple[list[Path], list[Path], list[Path]]:
     """Return ``(candidates, watched_dirs, startup_checked_dirs)``; empty candidates fail closed."""
     if bool(Path(target).suffix) or os.sep in target or "/" in target:
-        expanded = _expand_path(target, home)
-        candidate = _select_repository_bridge(expanded)
-        if not candidate.is_absolute() or not candidate.is_file():
-            return [], ([candidate.parent] if candidate.is_absolute() else []), []
-        watched = [candidate.parent]
+        extra_watched: list[Path] = []
+        candidates_raw: list[Path] = []
+        if target == "~" or target.startswith(("~/", "~\\")):
+            candidates_raw.append(_expand_path(target, home))
+        elif target.startswith("~"):
+            return [], [], []
+        else:
+            raw_path = Path(target)
+            if raw_path.is_absolute():
+                candidates_raw.append(raw_path)
+            elif raw_path.drive or raw_path.root or cwd is None or not cwd.is_absolute() or not cwd.is_dir():
+                return [], [], []
+            else:
+                # Validate both the direct declaration path (lexical DOS join on Windows,
+                # uncollapsed joined path on POSIX) and the resolved realpath forwarding
+                # variant produced by agent_mcp.forward._abs_bridge_ref().
+                joined = cwd / raw_path
+                real_joined = _resolve_real_path(joined)
+                if real_joined is None:
+                    return [], [], []
+                cur = cwd
+                for part in raw_path.parts[:-1]:
+                    cur = cur / part
+                    if part != ".." and cur.is_symlink():
+                        extra_watched.append(cur)
+                extra_watched.append(cwd)
+                direct_path = Path(os.path.abspath(str(joined))) if os.name == "nt" else joined
+                candidates_raw.append(direct_path)
+                if str(real_joined) != str(direct_path):
+                    candidates_raw.append(real_joined)
+        original_path = Path(target)
+        explicit_legacy_repo = (
+            original_path.suffix.casefold() in _CONFIG_EXTS
+            and original_path.parent.name == "agents"
+            and original_path.parent.parent.name == ".github"
+        )
+        candidates: list[Path] = []
+        seen_candidates: set[str] = set()
+        watched = list(extra_watched)
         startup_dirs: list[Path] = []
-        # If legacy .github/agents/<name> was named, also guard the canonical sibling dir
-        # in case a stateful canonical config was deleted after process startup.
-        if (
-            expanded.suffix.casefold() in _CONFIG_EXTS
-            and expanded.parent.name == "agents"
-            and expanded.parent.parent.name == ".github"
-        ):
-            canonical_dir = (
-                expanded.parent.parent.parent / ".copilot-extensions" / "agent-mcp" / "agents"
+        for expanded in candidates_raw:
+            selected = _select_repository_bridge(expanded)
+            # When the original spelling already names .github/agents/<name>, both direct and
+            # forwarded execution select canonical exclusively; when target is a basename/short
+            # relative path from inside .github/agents, direct execution reads expanded itself.
+            variants = (
+                [selected]
+                if str(selected) == str(expanded) or explicit_legacy_repo
+                else [expanded, selected]
             )
-            watched.append(canonical_dir)
-            startup_dirs.append(canonical_dir)
-        return [candidate], watched, startup_dirs
-    # Bare bridge name: only user-space ``<mcp_home>/bridges`` is authoritative (priority #1);
-    # never fall back to installed-plugin globs that a live workspace marketplace could shadow.
+            for candidate in variants:
+                if not candidate.is_absolute() or not candidate.is_file():
+                    if candidate.is_absolute():
+                        watched.append(candidate.parent)
+                    return [], watched, []
+                key = str(candidate)
+                if key not in seen_candidates:
+                    seen_candidates.add(key)
+                    candidates.append(candidate)
+                watched.append(candidate.parent)
+            if (
+                expanded.suffix.casefold() in _CONFIG_EXTS
+                and expanded.parent.name == "agents"
+                and expanded.parent.parent.name == ".github"
+            ):
+                canonical_dir = (
+                    expanded.parent.parent.parent / ".copilot-extensions" / "agent-mcp" / "agents"
+                )
+                watched.append(canonical_dir)
+                startup_dirs.append(canonical_dir)
+        return candidates, watched, startup_dirs
     if Path(target).name != target or target in (".", ".."):
         return [], [], []
     bridge_dirs = [mcp_home / "bridges" for mcp_home in mcp_homes]
@@ -636,8 +524,16 @@ class _BackoffEntry:
 
 @dataclass
 class _ContextEntry:
-    context: tuple[Mapping[str, str], int] | None
+    context: ProcessContext | None
     expires_at: float
+
+
+def _normalize_context(raw: ContextValue | None) -> ProcessContext | None:
+    if raw is None:
+        return None
+    if len(raw) == 2:
+        return raw[0], raw[1], None
+    return raw
 
 
 class HostedSessionCache:
@@ -693,21 +589,21 @@ class HostedSessionCache:
         *,
         context_reader: ContextReader | None = None,
         env_reader: EnvReader | None = None,
-    ) -> tuple[Mapping[str, str], int] | None:
+    ) -> ProcessContext | None:
         now = self._monotonic()
         key = (process.pid, process.started)
         cached = self._contexts.get(key)
         if cached is not None and now < cached.expires_at:
             return cached.context
         if context_reader is not None:
-            ctx = context_reader(process)
+            ctx = _normalize_context(context_reader(process))
         elif env_reader is not None:
             env = env_reader(process)
-            ctx = (env, time.time_ns()) if env is not None else None
+            ctx = (env, time.time_ns(), None) if env is not None else None
         elif self._context_reader is not None:
-            ctx = self._context_reader(process)
+            ctx = _normalize_context(self._context_reader(process))
         else:
-            ctx = read_process_context(process)
+            ctx = _normalize_context(read_process_context(process))
         self._evict_if_full(self._contexts)
         self._contexts[key] = _ContextEntry(ctx, now + self._ttl)
         return ctx
@@ -737,7 +633,7 @@ class HostedSessionCache:
         if ctx is None:
             self._record_backoff(backoff_key, now)
             return False
-        env, started_epoch_ns = ctx
+        env, started_epoch_ns, proc_cwd = ctx
         profile_home = _process_profile_home(env)
         if profile_home is None:
             self._record_backoff(backoff_key, now)
@@ -751,8 +647,9 @@ class HostedSessionCache:
             self._record_backoff(backoff_key, now)
             return False
         roots = self._roots_for(home, migrated_roots)
+        cwd_key = _norm_path(proc_cwd) if proc_cwd is not None else ""
         verdict_key = (
-            _norm_path(profile_home), target, tuple(_norm_path(h) for h in mcp_homes),
+            _norm_path(profile_home), cwd_key, target, tuple(_norm_path(h) for h in mcp_homes),
             tuple(_norm_path(r) for r in roots),
         )
         entry = self._verdicts.get(verdict_key)
@@ -763,7 +660,8 @@ class HostedSessionCache:
             ):
                 return entry.verdict and entry.max_mtime_ns < started_epoch_ns
         verdict, watched, resolved, max_mtime_ns, link_deps = _evaluate_mcp_bridge(
-            target, profile_home, mcp_homes, roots, observed_dirs=self._observed_dirs,
+            target, profile_home, mcp_homes, roots,
+            cwd=proc_cwd, observed_dirs=self._observed_dirs,
         )
         if not resolved:
             self._record_backoff(backoff_key, now)
@@ -812,9 +710,81 @@ class HostedSessionCache:
         self, home: Path, migrated_roots: Sequence[Path],
     ) -> Callable[[ProcessInfo], bool]:
         frozen_roots = tuple(migrated_roots)
-        return lambda process: hosted_session(
-            process, home=home, migrated_roots=frozen_roots, cache=self,
+
+        def _match(process: ProcessInfo) -> bool:
+            return hosted_session(
+                process, home=home, migrated_roots=frozen_roots, cache=self,
+            )
+
+        setattr(
+            _match,
+            "trampoline_parent",
+            lambda parent, child: is_mcp_trampoline_parent(parent, child, cache=self),
         )
+        return _match
+
+
+_WIN_VENV_TRAMPOLINE = re.compile(r"/scripts/pythonw?(?:\d+(?:\.\d+)*)?\.exe$", re.IGNORECASE)
+
+
+def _same_trampoline_env(
+    parent: ProcessInfo, child: ProcessInfo, *, cache: HostedSessionCache | None,
+) -> bool:
+    active = cache if cache is not None else HostedSessionCache()
+    p_ctx = active.read_context(parent)
+    c_ctx = active.read_context(child)
+    if p_ctx is None or c_ctx is None:
+        return False
+    p_env, c_env = p_ctx[0], c_ctx[0]
+    for key in ("AGENT_MCP_HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH", "HOME"):
+        if _env_get(p_env, key) != _env_get(c_env, key):
+            return False
+    return True
+
+
+def is_mcp_trampoline_parent(
+    parent: ProcessInfo, child: ProcessInfo, *, cache: HostedSessionCache | None = None,
+) -> bool:
+    """Whether ``parent`` is a native Windows venv trampoline waiting on its verified MCP ``child``.
+
+    On Windows, ``uv`` venv ``Scripts\\python.exe`` trampolines spawn the base
+    interpreter with the exact verbatim command line and environment, then
+    chdir themselves to ``%TEMP%``. Restricting promotion to verified Windows
+    venv trampolines (``Scripts\\python*.exe`` backed by ``pyvenv.cfg``, base
+    interpreter ``child.exe`` outside that venv, identical ``cmdline``, and
+    identical ``AGENT_MCP_HOME``/profile env) ensures a real Python bridge
+    parent spawning a child bridge with a different ``AGENT_MCP_HOME`` stays
+    held in ``drain``.
+    """
+    from .footprint_migration_processes import _INTERPRETER
+
+    if not parent.exe or not child.exe or not parent.cmdline or parent.cmdline != child.cmdline:
+        return False
+    parent_exe_norm = parent.exe.replace("\\", "/")
+    if _WIN_VENV_TRAMPOLINE.search(parent_exe_norm) is None:
+        return False
+    venv_dir = Path(parent.exe).parent.parent
+    if not (venv_dir / "pyvenv.cfg").is_file():
+        return False
+    if not _INTERPRETER.fullmatch(_stem(child.exe)):
+        return False
+    if _norm_path(Path(child.exe)) == _norm_path(Path(parent.exe)) or _contains(
+        Path(child.exe), venv_dir,
+    ):
+        return False
+    p_launch = _launch(parent)
+    c_launch = _launch(child)
+    if p_launch is None or c_launch is None or p_launch.inline or c_launch.inline:
+        return False
+    p_mcp = _mcp_bridge_verb_and_args(parent, p_launch)
+    c_mcp = _mcp_bridge_verb_and_args(child, c_launch)
+    if p_mcp is None or c_mcp is None or p_mcp[2] or c_mcp[2] or p_mcp[0] != c_mcp[0]:
+        return False
+    p_target = _extract_mcp_target(p_mcp[0], p_mcp[1])
+    c_target = _extract_mcp_target(c_mcp[0], c_mcp[1])
+    if p_target is None or p_target != c_target:
+        return False
+    return _same_trampoline_env(parent, child, cache=cache)
 
 
 def _resolved_paths_unchanged(resolved_paths: Sequence[tuple[Path, str]]) -> bool:
@@ -901,11 +871,12 @@ def _evaluate_mcp_bridge(
     mcp_homes: Sequence[Path],
     migrated_roots: Sequence[Path],
     *,
+    cwd: Path | None = None,
     observed_dirs: set[str] | None = None,
 ) -> tuple[bool, list[Path], bool, int, list[tuple[Path, str]]]:
     """Return ``(is_stateless, watched_paths, target_resolved, max_mtime_ns, link_deps)``."""
     candidates, watched_dirs, startup_dirs = _resolve_mcp_config_candidates(
-        target, profile_home, mcp_homes,
+        target, profile_home, mcp_homes, cwd=cwd,
     )
     if not candidates:
         return False, watched_dirs, False, sys.maxsize, []
@@ -915,6 +886,16 @@ def _evaluate_mcp_bridge(
     if not _default_cache_dirs_are_stateless(mcp_homes, migrated_roots, link_deps):
         return False, watched, True, sys.maxsize, link_deps
     max_mtime = -1
+    for watched_dir in watched_dirs:
+        if not os.path.lexists(watched_dir):
+            continue
+        real_dir = _resolve_real_path(watched_dir)
+        if real_dir is None:
+            return False, watched, True, sys.maxsize, link_deps
+        if _norm_path(real_dir) != _norm_path(watched_dir):
+            dir_mtime, dir_extra = _file_declaration_mtime(watched_dir, link_deps)
+            max_mtime = max(max_mtime, dir_mtime)
+            watched.extend(p for p in dir_extra if p not in watched)
     for dir_path in (*startup_dirs, *override_dirs):
         mtime, extra = _declaration_mtime_and_watch(dir_path, observed_dirs=observed_dirs)
         max_mtime = max(max_mtime, mtime)
@@ -983,3 +964,6 @@ def hosted_session(
         elif launch.script is None and launch.module is None:
             programs += [launch.argv0, _shell_script(launch)]
     return any(_hosted_program(program) for program in programs if program)
+
+
+setattr(hosted_session, "trampoline_parent", is_mcp_trampoline_parent)

@@ -25,14 +25,18 @@ import yaml
 from . import activity, tracking
 from agent_remote_driver import mux_creation
 from agent_remote_driver.mux_creation import is_psmux as _is_psmux
-from .sessions_pane_args import cleanup_mux_pane_args, file_mux_pane_cmd, prompt_controls
+from .sessions_pane_args import (
+    cleanup_mux_pane_args as cleanup_mux_pane_args,
+    file_mux_pane_cmd as file_mux_pane_cmd,
+    prompt_controls as prompt_controls,
+)
 from .sessions_pane_retire import (
-    _mux_bin,
-    _mux_last_window_guard,  # noqa: F401 -- re-export for tests
-    _mux_pane_alive,
-    _mux_pane_process_tree,
-    _retire_failed_successor,
-    mux_retire_pane,  # noqa: F401 -- re-export for callers (e.g. pane_reaper, __main__)
+    _mux_bin as _mux_bin,
+    _mux_last_window_guard as _mux_last_window_guard,  # noqa: F401 -- re-export for tests
+    _mux_pane_alive as _mux_pane_alive,
+    _mux_pane_process_tree as _mux_pane_process_tree,
+    _retire_failed_successor as _retire_failed_successor,
+    mux_retire_pane as mux_retire_pane,  # noqa: F401 -- re-export for callers (e.g. pane_reaper, __main__)
 )
 
 _YamlSafeLoader: Any = getattr(yaml, "CSafeLoader", yaml.SafeLoader)
@@ -1840,6 +1844,10 @@ def mux_new_session(
     # Stage 2 (mux_session_assigned): the programmatic cutover path's own
     # emitter -- the ordinary-launch path already emits mux_attached (mapped
     # to the same stage) from bin/launch-session.{sh,ps1}.
+    from . import mux_session_options
+
+    selected_mux = argv[0] if argv else mux
+    mux_session_options.apply_mux_session_options(sess, mux=selected_mux)
     activity.log_event(
         "mux_session_assigned", worktree_id=worktree_id, mux_session=sess,
         method="mux_new_session",

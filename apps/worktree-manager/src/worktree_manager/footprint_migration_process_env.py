@@ -1,20 +1,33 @@
-"""Read-only OS process environment and start-time observation for footprint migration."""
+"""Read-only OS process environment, CWD, and start-time observation for footprint migration."""
 
 from __future__ import annotations
 
 import ctypes as _ctypes
+import ntpath
 import os
 import sys
-from collections.abc import Mapping
-from pathlib import Path
+from collections.abc import Callable, Mapping
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 from .footprint_migration_processes import ProcessInfo
 
 _PEB_PROCESS_PARAMETERS_OFFSET_64 = 0x20
+_PARAMS_CWD_OFFSET_64 = 0x38
 _PARAMS_ENVIRONMENT_OFFSET_64 = 0x80
 _PARAMS_ENVIRONMENT_SIZE_OFFSET_64 = 0x3F0
+_MAX_CWD_BYTES = 65536
 _MAX_ENVIRONMENT_BYTES = 512 * 1024
 _WINDOWS_EPOCH_OFFSET_100NS = 116_444_736_000_000_000
+
+ProcessContext = tuple[Mapping[str, str], int, Path | None]
+
+
+class _UnicodeString(_ctypes.Structure):
+    _fields_ = [
+        ("length", _ctypes.c_uint16),
+        ("maximum", _ctypes.c_uint16),
+        ("buffer", _ctypes.c_void_p),
+    ]
 
 
 class _ProcessBasicInformation(_ctypes.Structure):
@@ -28,9 +41,34 @@ class _ProcessBasicInformation(_ctypes.Structure):
     ]
 
 
+def _decode_windows_cwd(raw: bytes, *, length: int, maximum: int) -> str | None:
+    """Validate and decode a Windows PEB ``CurrentDirectory.DosPath`` UTF-16LE buffer."""
+    if (
+        length <= 0
+        or length > _MAX_CWD_BYTES
+        or length % 2 != 0
+        or length > maximum
+        or len(raw) < length
+    ):
+        return None
+    try:
+        text = raw[:length].decode("utf-16-le")
+    except UnicodeError:
+        return None
+    if not text or "\x00" in text:
+        return None
+    if text.startswith("\\\\?\\UNC\\"):
+        text = "\\\\" + text[8:]
+    elif text.startswith("\\\\?\\"):
+        text = text[4:]
+    if not PureWindowsPath(text).is_absolute():
+        return None
+    return ntpath.normpath(text)
+
+
 def _read_windows_process_context(
     pid: int, *, expected_start: int | None,
-) -> tuple[dict[str, str], int] | None:
+) -> ProcessContext | None:
     if sys.platform != "win32" or _ctypes.sizeof(_ctypes.c_void_p) != 8:
         return None
     from ctypes import wintypes as _wintypes
@@ -82,6 +120,31 @@ def _read_windows_process_context(
             _ctypes.byref(params_ptr), _ctypes.sizeof(params_ptr), _ctypes.byref(read),
         ) or not params_ptr.value:
             return None
+        cwd: Path | None = None
+        dos = _UnicodeString()
+        if (
+            kernel.ReadProcessMemory(
+                handle, params_ptr.value + _PARAMS_CWD_OFFSET_64,
+                _ctypes.byref(dos), _ctypes.sizeof(dos), _ctypes.byref(read),
+            )
+            and int(read.value) == _ctypes.sizeof(dos)
+            and 0 < dos.length <= _MAX_CWD_BYTES
+            and dos.length % 2 == 0
+            and dos.length <= dos.maximum
+            and dos.buffer
+        ):
+            cwd_buf = _ctypes.create_string_buffer(dos.length)
+            if (
+                kernel.ReadProcessMemory(
+                    handle, dos.buffer, cwd_buf, dos.length, _ctypes.byref(read),
+                )
+                and int(read.value) == dos.length
+            ):
+                decoded = _decode_windows_cwd(
+                    cwd_buf.raw, length=dos.length, maximum=dos.maximum,
+                )
+                if decoded is not None:
+                    cwd = Path(decoded)
         env_ptr = _ctypes.c_void_p()
         env_size = _ctypes.c_size_t()
         if not kernel.ReadProcessMemory(
@@ -115,7 +178,7 @@ def _read_windows_process_context(
             if "=" in item and not item.startswith("="):
                 key, value = item.split("=", 1)
                 result[key] = value
-        return result, started_epoch_ns
+        return result, started_epoch_ns, cwd
     finally:
         try:
             _close(native, handle)
@@ -123,9 +186,16 @@ def _read_windows_process_context(
             pass
 
 
-def _linux_boot_time_seconds() -> int | None:
+def _parse_linux_stat_starttime(stat_text: str) -> int | None:
     try:
-        for line in Path("/proc/stat").read_text(encoding="utf-8", errors="replace").splitlines():
+        return int(stat_text[stat_text.rindex(")") + 2 :].split()[19])
+    except (ValueError, IndexError):
+        return None
+
+
+def _linux_boot_time_seconds(proc_root: Path = Path("/proc")) -> int | None:
+    try:
+        for line in (proc_root / "stat").read_text(encoding="utf-8", errors="replace").splitlines():
             if line.startswith("btime "):
                 return int(line.split()[1])
     except (OSError, ValueError, IndexError):
@@ -133,34 +203,68 @@ def _linux_boot_time_seconds() -> int | None:
     return None
 
 
-def read_process_context(process: ProcessInfo) -> tuple[Mapping[str, str], int] | None:
-    """Read a live process's ``(environment, started_epoch_ns)``; ``None`` if unavailable."""
+def _parse_linux_cwd(raw_target: str) -> Path | None:
+    if not raw_target or "\x00" in raw_target or raw_target.endswith(" (deleted)"):
+        return None
+    if not PurePosixPath(raw_target).is_absolute():
+        return None
+    return Path(raw_target)
+
+
+def _read_linux_process_context(
+    pid: int,
+    *,
+    expected_start: int | None,
+    proc_root: Path = Path("/proc"),
+    ticks_per_second: int | None = None,
+    readlink: Callable[[Path], str] = os.readlink,
+) -> ProcessContext | None:
+    proc_dir = proc_root / str(pid)
+    try:
+        before = _parse_linux_stat_starttime(
+            (proc_dir / "stat").read_text(encoding="utf-8", errors="replace"),
+        )
+        if before is None or (expected_start is not None and before != expected_start):
+            return None
+        btime = _linux_boot_time_seconds(proc_root)
+        sysconf_fn = getattr(os, "sysconf", None)
+        if ticks_per_second is not None:
+            tck = ticks_per_second
+        elif callable(sysconf_fn):
+            tck = int(sysconf_fn("SC_CLK_TCK"))
+        else:
+            return None
+        if btime is None or tck <= 0:
+            return None
+        started_epoch_ns = (btime * tck + before) * (1_000_000_000 // tck)
+        raw = (proc_dir / "environ").read_bytes()
+        try:
+            cwd = _parse_linux_cwd(readlink(proc_dir / "cwd"))
+        except OSError:
+            cwd = None
+        # Re-verify PID start time after reading environ/cwd so PID reuse fails closed.
+        after = _parse_linux_stat_starttime(
+            (proc_dir / "stat").read_text(encoding="utf-8", errors="replace"),
+        )
+        if after != before:
+            return None
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+    env: dict[str, str] = {}
+    for item in raw.split(b"\0"):
+        if b"=" not in item:
+            continue
+        key, value = item.split(b"=", 1)
+        env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
+    return env, started_epoch_ns, cwd
+
+
+def read_process_context(process: ProcessInfo) -> ProcessContext | None:
+    """Read a live process's ``(environment, started_epoch_ns, cwd)``; ``None`` if unavailable."""
     if sys.platform == "win32":
         return _read_windows_process_context(process.pid, expected_start=process.started)
     if sys.platform.startswith("linux"):
-        proc_dir = Path(f"/proc/{process.pid}")
-        try:
-            stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
-            actual = int(stat_text[stat_text.rindex(")") + 2 :].split()[19])
-            if process.started is not None and actual != process.started:
-                return None
-            btime = _linux_boot_time_seconds()
-            ticks_per_second = os.sysconf("SC_CLK_TCK")
-            if btime is None or ticks_per_second <= 0:
-                return None
-            started_epoch_ns = (btime * ticks_per_second + actual) * (
-                1_000_000_000 // ticks_per_second
-            )
-            raw = (proc_dir / "environ").read_bytes()
-        except (OSError, ValueError, IndexError, AttributeError):
-            return None
-        env: dict[str, str] = {}
-        for item in raw.split(b"\0"):
-            if b"=" not in item:
-                continue
-            key, value = item.split(b"=", 1)
-            env[key.decode("utf-8", "replace")] = value.decode("utf-8", "replace")
-        return env, started_epoch_ns
+        return _read_linux_process_context(process.pid, expected_start=process.started)
     return None
 
 

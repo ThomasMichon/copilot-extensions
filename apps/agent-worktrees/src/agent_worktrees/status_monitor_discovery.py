@@ -182,6 +182,7 @@ def _initialize_standalone_presentation(mux_bin: str, name: str) -> bool:
         "status": "on", "status-interval": "15",
         "status-left-length": "100", "status-left": "#{@aw_ctx} ",
         "status-right-length": "150", "status-right": "#{@aw_seg} %H:%M ",
+        "window-status-format": " ", "window-status-current-format": " ",
     }
     applied = [_monitor_mux_set(mux_bin, name, option, value) for option, value in options.items()]
     return all(applied)
