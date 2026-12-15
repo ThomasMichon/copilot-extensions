@@ -555,9 +555,9 @@ def test_openssh_syntax_error_strips_windows_posix_fd_state_and_closes_stdin(
         captured.append({"argv": argv, **kwargs})
         return subprocess.CompletedProcess(argv, 0, "", "")
 
-    monkeypatch.setattr(ssh_profile.sys, "platform", "win32")
-    monkeypatch.setattr(ssh_profile.shutil, "which", lambda name: "ssh.exe")
-    monkeypatch.setattr(ssh_profile.subprocess, "run", fake_run)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(shutil, "which", lambda name: "ssh.exe")
+    monkeypatch.setattr(subprocess, "run", fake_run)
     monkeypatch.setenv("c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE", "inherited-fd-state")
 
     assert ssh_profile.openssh_syntax_error(cfg, ("example",)) is None
