@@ -1311,3 +1311,59 @@ def test_update_target_uses_target_repo_b_and_missing_module_in_b_blocks_without
     rows_ab = {row["id"]: row for row in inv_ab["entries"]}
     assert rows_ab["agent-worktrees"]["payload"] == "1.47.1-dev1"
     assert rows_ab["agent-bridge"]["payload"] == "0.22.9-dev1"
+
+
+def test_acquisition_and_planning_share_single_leased_selection_across_mid_run_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the override switches A->B after dispatch_update opens its scope, acquisition and planning both stay on leased A."""
+    import argparse
+
+    from agent_worktrees import project_update_controller, update_auth_context
+    from agent_worktrees import promoted_footprint_overlay as pfo
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    monkeypatch.setattr(pfo, "_ensure_git_ignored", lambda _checkout: None)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={"agent-bridge": {"version": "0.22.1-dev1", "runtimeScope": "universal"}},
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "footprint-b",
+        plugins={"agent-bridge": {"version": "0.22.9-dev1", "runtimeScope": "universal"}},
+    )
+    _write_override_file(home, footprint_a)
+
+    repo = tmp_path / "repo"
+    (repo / ".git" / "info").mkdir(parents=True)
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo)
+
+    def _standalone() -> int:
+        # Simulate override switching from A -> B AFTER dispatch_update opened its scope.
+        _write_override_file(home, footprint_b)
+        with pfo.promoted_acquisition_contexts([repo], fallback_resolver=lambda: None) as ctx_map:
+            assert ctx_map[repo] == repo
+        settings_local = json.loads(
+            (repo / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8")
+        )
+        stamped = Path(
+            settings_local["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"]
+        ).resolve()
+        # Both acquisition's stamped marketplace AND runtime planning's payload use the SAME leased A!
+        assert stamped == (footprint_a / "marketplace").resolve()
+        bridge_dir = reconcile.core_installed_payload_dir("agent-bridge")
+        assert bridge_dir == (footprint_a / "marketplace" / "plugins" / "agent-bridge").resolve()
+        return 0
+
+    rc = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone
+    )
+    assert rc == 0

@@ -898,11 +898,17 @@ def promoted_acquisition_contexts(
     """Hold the shared promoted-footprint read lease and materialize acquisition contexts."""
     from contextlib import ExitStack
     from plugin_resolve.promoted_override import resolve_leased_promoted_marketplace_override
+    from ._promoted_payload import active_scoped_machine_override
 
     with ExitStack() as stack:
-        # Lock, recheck selection on concurrent lease expiry/release, and validate fail-closed
-        # so acquisition never reads a mutating target or silently falls back to GitHub.
-        override = stack.enter_context(resolve_leased_promoted_marketplace_override())
+        # Share the enclosing scope's already-leased selection when inside an update/reconcile
+        # scope so acquisition and runtime planning cannot diverge if the override changes mid-run;
+        # otherwise lock, recheck selection, and validate fail-closed here.
+        in_scope, scoped_override = active_scoped_machine_override()
+        if in_scope:
+            override = scoped_override
+        else:
+            override = stack.enter_context(resolve_leased_promoted_marketplace_override())
         if override is None:
             # When a temporary lease expired or was released and no standing override exists,
             # retire ledger-owned checkout overlays (including the fallback checkout for user-

@@ -258,6 +258,14 @@ def promoted_marketplace_scope(
             _ACTIVE_SCOPE.reset(token)
 
 
+def active_scoped_machine_override() -> tuple[bool, PromotedMarketplaceOverride | None]:
+    """Return ``(in_scope, machine_override)`` when inside an active promoted scope."""
+    entry = _ACTIVE_SCOPE.get()
+    if entry is None:
+        return False, None
+    return True, entry.machine_override
+
+
 def effective_repo_context() -> Path | None:
     """Resolve the invocation/project repository directory for marketplace selection."""
     from . import update_auth_context, update_cli
