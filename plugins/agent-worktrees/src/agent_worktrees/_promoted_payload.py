@@ -74,8 +74,35 @@ def _current_scope_key(
     )
 
 
+def _is_ledger_owned_overlay(
+    repo_dir: Path, local_mp: Path, *, suite_root: Path
+) -> bool:
+    """Return True when ``local_mp`` matches a ledger-owned stamp (not an operator edit)."""
+    from . import promoted_footprint_overlay as pfo
+
+    try:
+        entries = pfo._load_ledger_unlocked(pfo.ledger_path(suite_root))
+        settings_path = repo_dir / pfo._SETTINGS_REL
+        entry = entries.get(pfo._normalize_key(settings_path))
+    except (OSError, ValueError, pfo.PromotedFootprintOverlayError):
+        return False
+    if not isinstance(entry, dict):
+        return False
+    value = entry.get("value")
+    source = value.get("source") if isinstance(value, dict) else None
+    recorded = source.get("path") if isinstance(source, dict) else None
+    if not isinstance(recorded, str) or not recorded:
+        return False
+    recorded_path = Path(recorded).expanduser()
+    if not recorded_path.is_absolute():
+        recorded_path = (repo_dir / recorded_path).resolve(strict=False)
+    return _lexical_path(recorded_path) == _lexical_path(local_mp) or _same_path(
+        recorded_path, local_mp
+    )
+
+
 def _external_repo_marketplace(
-    repo_dir: Path, active: PromotedMarketplaceOverride
+    repo_dir: Path, active: PromotedMarketplaceOverride, *, suite_root: Path
 ) -> Path | None:
     """Return an operator-selected repo local marketplace outside ``active``, if any."""
     try:
@@ -94,16 +121,22 @@ def _external_repo_marketplace(
             return None
     except OSError:
         return None
+    if _is_ledger_owned_overlay(repo_dir, local_mp, suite_root=suite_root):
+        return None
     return local_mp
 
 
 def _external_promoted_root(marketplace_dir: Path) -> Path:
     """Map an external local marketplace path to its candidate promoted footprint root."""
-    if (
-        marketplace_dir.name == "marketplace"
-        and os.path.lexists(marketplace_dir.parent / LOCAL_MANIFEST_NAME)
-    ):
-        return marketplace_dir.parent
+    if marketplace_dir.name == "marketplace":
+        if os.path.lexists(marketplace_dir.parent / LOCAL_MANIFEST_NAME):
+            return marketplace_dir.parent
+        gen_parent = marketplace_dir.parent.parent
+        if (
+            gen_parent.name == "generations"
+            and os.path.lexists(gen_parent.parent / LOCAL_MANIFEST_NAME)
+        ):
+            return gen_parent.parent
     return marketplace_dir
 
 
@@ -149,7 +182,7 @@ def promoted_marketplace_scope(
             resolve_leased_promoted_marketplace_override(root=suite_root)
         )
         if override is not None and repo_dir is not None:
-            external = _external_repo_marketplace(repo_dir, override)
+            external = _external_repo_marketplace(repo_dir, override, suite_root=suite_root)
             if external is not None:
                 machine_root = override.footprint_root
                 candidate_root = _external_promoted_root(external)

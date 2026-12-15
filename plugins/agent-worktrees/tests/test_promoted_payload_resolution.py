@@ -637,3 +637,95 @@ def test_apply_holds_one_lease_across_diagnostic_and_execution_and_rejects_paylo
     assert res["ok"] is True
     assert observed == [("diagnostic", False), ("execute", False)]
     assert _exclusive_lock_free() is True
+
+
+def test_ledger_owned_stale_overlay_follows_switched_machine_override_and_generation_layout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stale ledger-owned B->A switch follows machine A even if B is gone; generation layout B is recognized."""
+    import shutil
+
+    from agent_worktrees import _promoted_payload
+    from agent_worktrees import promoted_footprint_overlay as pfo
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={"agent-bridge": {"version": "0.22.9-dev1", "runtimeScope": "universal"}},
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "footprint-b",
+        plugins={"agent-bridge": {"version": "0.22.1-dev1", "runtimeScope": "universal"}},
+    )
+
+    # 1. Stamp repo under footprint B (recorded in overlay ownership ledger), then switch machine override to A and delete B.
+    repo = tmp_path / "repo"
+    (repo / ".git" / "info").mkdir(parents=True)
+    _write_override_file(home, footprint_b)
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    monkeypatch.setattr(pfo, "_ensure_git_ignored", lambda _checkout: None)
+    sync_res = pfo.sync_checkout_overlay(repo, suite_root=suite_root, ensure_trust=False)
+    assert sync_res["action"] == "stamped"
+
+    _write_override_file(home, footprint_a)
+    shutil.rmtree(footprint_b)
+
+    with _promoted_payload.promoted_marketplace_scope(
+        home=home, copilot_home=copilot_home, repo_dir=repo
+    ):
+        bridge_dir = reconcile.core_installed_payload_dir("agent-bridge")
+        assert bridge_dir == (footprint_a / "marketplace" / "plugins" / "agent-bridge").resolve()
+        assert bridge_dir is not None
+        assert reconcile.payload_version(bridge_dir) == "0.22.9-dev1"
+
+    # 2. External operator-selected generation marketplace (<root>/generations/gen-1/marketplace) resolves cleanly.
+    gen_root = tmp_path / "footprint-gen"
+    gen_mp = gen_root / "generations" / "gen-1" / "marketplace"
+    _write_json(
+        gen_mp / "plugins" / "agent-bridge" / "plugin.json",
+        {"name": "agent-bridge", "version": "0.22.7-dev1", "runtimeScope": "universal"},
+    )
+    _write_json(
+        gen_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-bridge", "source": "./plugins/agent-bridge"}],
+        },
+    )
+    _write_json(
+        gen_root / "promoted-footprint.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "c" * 40,
+            "source_tree": "d" * 40,
+            "generation_dir": "generations/gen-1",
+            "marketplace_dir": "generations/gen-1/marketplace",
+        },
+    )
+    repo_gen = tmp_path / "repo-gen"
+    _write_json(
+        repo_gen / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": gen_mp.as_posix()}
+                }
+            }
+        },
+    )
+    with _promoted_payload.promoted_marketplace_scope(
+        home=home, copilot_home=copilot_home, repo_dir=repo_gen
+    ):
+        bridge_dir = reconcile.core_installed_payload_dir("agent-bridge")
+        assert bridge_dir == (gen_mp / "plugins" / "agent-bridge").resolve()
+        assert bridge_dir is not None
+        assert reconcile.payload_version(bridge_dir) == "0.22.7-dev1"
