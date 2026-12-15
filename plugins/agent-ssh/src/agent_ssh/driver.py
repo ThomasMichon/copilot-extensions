@@ -372,6 +372,22 @@ def _payload_root() -> Path | None:
         return None
 
 
+def _fleet_manager_module_path(driver: Driver) -> Path | None:
+    """Resolve packaged Gateway SSH driver modules shipped by ``fleet-manager``."""
+    module_name: str | None = None
+    if driver.plugin == "fleet-manager":
+        module_name = driver.module
+    elif driver.plugin == "gateway-ssh" and driver.module == "topology":
+        module_name = "topology"
+    if module_name is None:
+        return None
+    try:
+        from fleet_manager.gateway_ssh import driver_module_path
+    except ImportError:
+        return None
+    return driver_module_path(module_name)
+
+
 def find_module(
     driver: Driver,
     cwd: Path,
@@ -381,18 +397,24 @@ def find_module(
 ) -> Path:
     """Locate ``<plugin-root>/transports/<module>/module.yaml``.
 
-    Tiers are searched in order (agent-ssh payload, calling repo's directory
-    marketplaces, installed plugins); the first tier with any hit wins and
-    must contain exactly one distinct match. Repository marketplaces are
-    consulted only when Copilot trusts the checkout (``trustedFolders``),
-    and marketplace/installed candidates must be effectively enabled
-    (``enabledPlugins`` in repo local, repo, then user settings, else the
-    installed inventory record).
+    Tiers are searched in order (agent-ssh payload, installed fleet-manager
+    package for ``fleet-manager:*``, calling repo's directory marketplaces,
+    installed plugins, then compatibility alias ``gateway-ssh:topology`` in
+    installed ``fleet-manager`` when no explicit ``gateway-ssh`` plugin is
+    disabled); the first tier with any hit wins and must contain exactly one
+    distinct match. Repository marketplaces are consulted only when Copilot
+    trusts the checkout (``trustedFolders``), and marketplace/installed
+    candidates must be effectively enabled (``enabledPlugins`` in repo local,
+    repo, then user settings, else the installed inventory record).
     """
     tiers: list[list[Path]] = []
     if driver.plugin == "agent-ssh":
         root = payload_root()
         tiers.append([root] if root is not None else [])
+    if driver.plugin == "fleet-manager":
+        packaged = _fleet_manager_module_path(driver)
+        if packaged is not None:
+            tiers.append([packaged.parents[2]])
     repo_root = _git_toplevel(cwd)
     trusted = repo_root is not None and repository_trusted(repo_root, home)
     untrusted_repo = bool(repo_root) and not trusted
@@ -415,6 +437,10 @@ def find_module(
         elif (root / "transports" / driver.module / "module.yaml").is_file():
             disabled.append(identity)
     tiers.append(installed)
+    if driver.plugin == "gateway-ssh" and driver.module == "topology" and not disabled:
+        compat = _fleet_manager_module_path(driver)
+        if compat is not None:
+            tiers.append([compat.parents[2]])
     for roots in tiers:
         hits: list[Path] = []
         for root in roots:
