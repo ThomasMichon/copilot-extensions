@@ -276,15 +276,12 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         )
     merged_env.pop(_CONTAINERS_POLICY_CONTEXT_ENV, None)
     merged_env.pop(_CONTAINERS_COPILOT_ARGS_ENV, None)
-    driver_exec_venue: dict[str, Any] | None = None
     if target.spawn_command and _is_agent_containers_target(target):
         extra_args = _extra_copilot_args(target, metadata)
         if extra_args:
             merged_env[_CONTAINERS_COPILOT_ARGS_ENV] = json.dumps(extra_args)
         if _declares_driver_exec_policy(target):
             merged_env[_CONTAINERS_POLICY_CONTEXT_ENV] = policy_context
-            if isinstance(target.venue, dict):
-                driver_exec_venue = dict(target.venue)
     return LocalDriverVenueTransport(
         child_argv=_local_child_argv(target, metadata),
         venue_id="local",
@@ -293,8 +290,4 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         base_env=merged_env or None,
         prepare_target=prepare_target,
         manual_permissions=bool(metadata.get("requires_manual_permission")),
-        reresolve_stale_launcher=bool(
-            target.spawn_command and os.path.isabs(str(target.spawn_command[0]))
-        ),
-        driver_exec_venue=driver_exec_venue,
     )

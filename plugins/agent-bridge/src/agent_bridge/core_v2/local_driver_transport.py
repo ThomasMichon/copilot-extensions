@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import os
 import signal
 import sys
@@ -200,8 +199,6 @@ class LocalDriverVenueTransport:
         local_stop_wait_s: float = 5.0,
         prepare_target: SpawnTarget | None = None,
         manual_permissions: bool = False,
-        reresolve_stale_launcher: bool = False,
-        driver_exec_venue: Mapping[str, Any] | None = None,
     ) -> None:
         if not child_argv or not all(isinstance(arg, str) and arg for arg in child_argv):
             raise ValueError("child_argv must be a non-empty sequence of non-empty strings")
@@ -225,10 +222,6 @@ class LocalDriverVenueTransport:
         self._local_stop_wait_s = local_stop_wait_s
         self._prepare_target = prepare_target
         self._manual_permissions = bool(manual_permissions)
-        self._reresolve_stale_launcher = bool(reresolve_stale_launcher)
-        self._driver_exec_venue: dict[str, Any] | None = (
-            dict(driver_exec_venue) if driver_exec_venue is not None else None
-        )
         self._prepared_once: tuple[tuple[str, ...], dict[str, str] | None] | None = None
         self._bundle_lock = asyncio.Lock()
         self._secrets: dict[tuple[str, str], str] = {}
@@ -368,92 +361,13 @@ class LocalDriverVenueTransport:
     async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
         return DirectTunnel(local_host=reg.host or "127.0.0.1", local_port=reg.remote_port)
 
-    async def _verify_driver_exec_replacement(
-        self,
-        resolved_argv: tuple[str, ...],
-    ) -> None:
-        """Confirm a replaced driver-exec launcher still declares compatible policy support."""
-        venue = self._driver_exec_venue
-        if venue is None:
-            return
-        try:
-            exec_idx = resolved_argv.index("exec")
-        except ValueError as exc:
-            raise RuntimeError(
-                "Replacement container launcher has unexpected exec command shape; "
-                "resolve the container again"
-            ) from exc
-        provider_prefix = list(resolved_argv[:exec_idx])
-        target_id = venue.get("target_id")
-        member = (
-            target_id[len("container:"):]
-            if isinstance(target_id, str) and target_id.startswith("container:")
-            else (resolved_argv[-1] if exec_idx + 1 < len(resolved_argv) else "")
-        )
-        if not provider_prefix or not member:
-            raise RuntimeError(
-                "Replacement container launcher lacks member identity; resolve the container again"
-            )
-        from agent_bridge.session_host.container_transport import _run_provider
-
-        rc, output, _error = await _run_provider(
-            [*provider_prefix, "namespace-resolve", member, "--driver-exec-only"],
-            timeout=70,
-        )
-        if rc:
-            raise RuntimeError(
-                "Replacement container launcher does not support driver-exec policy verification; "
-                "resolve the container again"
-            )
-        try:
-            spec = json.loads(output)
-        except ValueError as exc:
-            raise RuntimeError(
-                "Replacement container launcher returned invalid namespace-resolve JSON; "
-                "resolve the container again"
-            ) from exc
-        refreshed = spec.get("venue") if isinstance(spec, dict) else None
-        if not isinstance(refreshed, dict):
-            raise RuntimeError(
-                "Replacement container launcher omitted venue metadata; resolve the container again"
-            )
-        for key in ("target_id", "fleet", "driver", "instance_id"):
-            expected_val = venue.get(key)
-            if expected_val is not None and refreshed.get(key) != expected_val:
-                raise RuntimeError(
-                    "Replacement container launcher resolved a different member; "
-                    "resolve the container again"
-                )
-        declaration = refreshed.get("portable_receiving_policy")
-        if (
-            refreshed.get("transport") != "driver-exec"
-            or not isinstance(declaration, dict)
-            or type(declaration.get("version")) is not int
-            or declaration["version"] != 1
-        ):
-            raise RuntimeError(
-                "Replacement container launcher does not declare portable receiving policy v1; "
-                "resolve the container again"
-            )
-
     async def _resolve_launch_inputs(
         self,
         env: Mapping[str, str] | None,
     ) -> tuple[tuple[str, ...], dict[str, str] | None]:
         """Resolve local plugin preparation and launch env defaults before ``--launch-v2``."""
         if self._prepare_target is None:
-            if self._reresolve_stale_launcher and os.path.isabs(self._child_argv[0]):
-                from agent_bridge.stale_launcher import _reresolve_stale_interpreter
-
-                resolved_argv = tuple(_reresolve_stale_interpreter(list(self._child_argv)))
-                if (
-                    resolved_argv[0] != self._child_argv[0]
-                    and self._driver_exec_venue is not None
-                ):
-                    await self._verify_driver_exec_replacement(resolved_argv)
-            else:
-                resolved_argv = self._child_argv
-            return resolved_argv, (dict(env) if env is not None else None)
+            return self._child_argv, (dict(env) if env is not None else None)
         from agent_bridge.acp_permission_posture import preapproved_target
         from agent_bridge.hosting_policy import require_path_hosting
         from agent_bridge.local_launch_env import apply_local_launch_env_defaults
