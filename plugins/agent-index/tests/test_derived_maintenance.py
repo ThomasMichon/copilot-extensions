@@ -321,6 +321,73 @@ def test_metadata_only_content_write_invalidates_coverage_without_changing_searc
     assert refreshed["clusters"] == 1
 
 
+def test_iter_item_representations_uses_bulk_scan_without_n_plus_one(corpus, monkeypatch):
+    config, store, _selected = corpus
+    # Add a multi-chunk item and a second model to exercise length-weighted
+    # pooling and multi-space isolation.
+    config.model_profiles["extra"] = ModelProfile("extra", "fixture-extra", dim=2)
+    store.register_model(config.model_profiles["extra"])
+    c1 = Chunk("line 1", "multi.md", "text", "markdown", 1, 2, "git:sample")
+    c2 = Chunk("lines 3-10", "multi.md", "text", "markdown", 3, 10, "git:sample")
+    store.upsert("small", [c1, c2], np.array([[1.0, 0.0], [0.0, 1.0]], np.float32))
+    store.upsert_vectors("extra", [c2], np.array([[0.0, 1.0]], np.float32))
+
+    # Capture per-item reference representations before forbidding N+1 calls.
+    expected = {
+        (src, path): store.item_representation(src, path, strict=True)
+        for src, path in store.content_store.distinct_items(strict=True)
+    }
+
+    monkeypatch.setattr(store.content_store, "distinct_items", forbidden)
+    monkeypatch.setattr(store.content_store, "get_chunks_for_file", forbidden)
+    for vt in store._vector_tables.values():
+        monkeypatch.setattr(vt, "get_vectors", forbidden)
+
+    bulk = list(store.iter_item_representations(strict=True))
+    assert [(r.source, r.file_path) for r in bulk] == sorted(expected)
+    for rep in bulk:
+        ref = expected[(rep.source, rep.file_path)]
+        assert ref is not None
+        assert rep.content_hash == ref.content_hash
+        assert rep.chunk_count == ref.chunk_count
+        assert set(rep.centroids) == set(ref.centroids)
+        for model_id, vec in rep.centroids.items():
+            assert np.allclose(vec, ref.centroids[model_id], atol=1e-6)
+
+
+def test_build_clusters_blocked_matches_unblocked_across_tile_boundaries():
+    rng = np.random.default_rng(42)
+    entries: list[ClusterEntry] = []
+    # Build 3 tight clusters + 1 exact-dup pair across block boundaries + singletons.
+    centers = [
+        np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
+        np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
+    ]
+    idx = 0
+    for c_i, center in enumerate(centers):
+        for m in range(7):
+            v = center + rng.normal(0.0, 0.03, size=4).astype(np.float32)
+            v = v / np.linalg.norm(v)
+            entries.append(ClusterEntry("git:sample", f"c{c_i}_{m}.md", v, f"h_{idx}"))
+            idx += 1
+    # Exact-duplicate pair with orthogonal vectors (must cluster via content_hash).
+    entries.append(ClusterEntry("git:sample", "dup_a.md", np.array([0, 0, 0, 1], np.float32), "dup_hash"))
+    entries.append(ClusterEntry("git:sample", "dup_b.md", np.array([0, 0, 0, -1], np.float32), "dup_hash"))
+
+    unblocked = build_clusters(entries, bucket="git:sample", model_id="small", threshold=0.9, block_size=100)
+    blocked = build_clusters(entries, bucket="git:sample", model_id="small", threshold=0.9, block_size=3)
+    assert len(blocked) == len(unblocked) == 4
+    for b_cl, u_cl in zip(blocked, unblocked, strict=True):
+        assert b_cl.size == u_cl.size
+        assert b_cl.has_exact_dupes == u_cl.has_exact_dupes
+        assert [(m.source, m.file_path, m.is_exact_dupe) for m in b_cl.members] == [
+            (m.source, m.file_path, m.is_exact_dupe) for m in u_cl.members
+        ]
+        for bm, um in zip(b_cl.members, u_cl.members, strict=True):
+            assert np.isclose(bm.score, um.score, atol=1e-6)
+
+
 def test_failed_cluster_pass_keeps_old_coverage_and_retry_remains_due(corpus, monkeypatch):
     config, store, selected = corpus
     assert engine._refresh_clusters(store, config) is not None
@@ -349,7 +416,7 @@ def test_failed_cluster_pass_keeps_old_coverage_and_retry_remains_due(corpus, mo
     assert artifact.covered_stats(new_key)["maintenance_skipped"] == 1
 
 
-@pytest.mark.parametrize("phase", ["items", "chunks", "vectors"])
+@pytest.mark.parametrize("phase", ["content", "vectors"])
 def test_native_read_failure_cannot_publish_covered_partial_clusters(corpus, monkeypatch, phase):
     config, store, selected = corpus
     assert engine._refresh_clusters(store, config)["clusters"] == 1
@@ -367,7 +434,7 @@ def test_native_read_failure_cannot_publish_covered_partial_clusters(corpus, mon
         nonlocal calls
         if handle.name == table.name:
             calls += 1
-            if calls == (2 if phase == "chunks" else 1):
+            if calls == 1:
                 raise RuntimeError(f"fixture {phase} read failure")
         return native_search(handle, *args, **kwargs)
 

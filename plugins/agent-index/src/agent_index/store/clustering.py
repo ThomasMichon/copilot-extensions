@@ -110,6 +110,34 @@ class _UnionFind:
             self._parent[rb] = ra
 
 
+#: Row-block size for tiled cosine edge discovery and large-component medoids.
+#: Bounds peak scratch memory to O(block_size * n) (~tens of MiB even at tens
+#: of thousands of items) instead of materializing an n x n float32 matrix plus
+#: int64 upper-triangle index arrays.
+_SIMILARITY_BLOCK_SIZE = 512
+
+
+def _component_medoid(
+    sub_matrix: np.ndarray,
+    *,
+    block_size: int = _SIMILARITY_BLOCK_SIZE,
+) -> tuple[int, np.ndarray]:
+    """Return ``(rep_local_index, cosine_scores_to_rep)`` for one component."""
+    m = sub_matrix.shape[0]
+    if m <= block_size:
+        sub = np.clip(sub_matrix @ sub_matrix.T, -1.0, 1.0)
+        rep_local = int(np.argmax(sub.sum(axis=1)))
+        return rep_local, sub[:, rep_local]
+    row_sums = np.empty(m, dtype=np.float64)
+    for start in range(0, m, block_size):
+        end = min(start + block_size, m)
+        tile = np.clip(sub_matrix[start:end] @ sub_matrix.T, -1.0, 1.0)
+        row_sums[start:end] = tile.sum(axis=1, dtype=np.float64)
+    rep_local = int(np.argmax(row_sums))
+    rep_scores = np.clip(sub_matrix @ sub_matrix[rep_local], -1.0, 1.0)
+    return rep_local, rep_scores
+
+
 def build_clusters(
     entries: list[ClusterEntry],
     *,
@@ -117,6 +145,7 @@ def build_clusters(
     model_id: str,
     threshold: float,
     min_size: int = 2,
+    block_size: int = _SIMILARITY_BLOCK_SIZE,
 ) -> list[Cluster]:
     """Cluster one ``(bucket, model_id)`` slice into near-duplicate groups.
 
@@ -125,6 +154,7 @@ def build_clusters(
         bucket / model_id: Slice identity, stamped onto each ``Cluster``.
         threshold: Minimum centroid cosine for a similarity edge.
         min_size: Smallest component reported as a cluster (default 2).
+        block_size: Row-tile size for upper-triangle similarity scans.
 
     Returns:
         Clusters sorted largest/tightest first; the representative (cluster
@@ -133,20 +163,25 @@ def build_clusters(
     n = len(entries)
     if n < min_size:
         return []
+    if block_size <= 0:
+        raise ValueError("block_size must be positive")
 
-    matrix = np.vstack([e.centroid for e in entries]).astype(np.float32)
-    sims = matrix @ matrix.T  # cosine, since centroids are normalized
-    # Clamp float rounding so a self/identical pair reads exactly 1.0.
-    sims = np.clip(sims, -1.0, 1.0)
-
+    matrix = np.vstack([e.centroid for e in entries]).astype(np.float32, copy=False)
     uf = _UnionFind(n)
 
-    # Similarity edges (vectorized upper triangle).
-    iu, ju = np.triu_indices(n, k=1)
-    if iu.size:
-        edge_mask = sims[iu, ju] >= threshold
-        for a, b in zip(iu[edge_mask], ju[edge_mask], strict=True):
-            uf.union(int(a), int(b))
+    # Blocked upper-triangle similarity edges: computes (B x (n - start)) tiles
+    # so large slices never materialize an n x n matrix or int64 triu_indices.
+    for start in range(0, n, block_size):
+        end = min(start + block_size, n)
+        width = end - start
+        tile = matrix[start:end] @ matrix[start:].T
+        np.clip(tile, -1.0, 1.0, out=tile)
+        # Mask diagonal and lower triangle of the leading square block.
+        tril_r, tril_c = np.tril_indices(width)
+        tile[tril_r, tril_c] = -2.0
+        edge_r, edge_c = np.nonzero(tile >= threshold)
+        for r, c in zip(edge_r.tolist(), edge_c.tolist(), strict=True):
+            uf.union(start + r, start + c)
 
     # Exact-duplicate edges: identical content always lands in one cluster,
     # even if a (mis)tuned threshold would otherwise separate it.
@@ -167,8 +202,8 @@ def build_clusters(
         if len(member_idxs) < min_size:
             continue
 
-        sub = sims[np.ix_(member_idxs, member_idxs)]
-        rep_local = int(np.argmax(sub.sum(axis=1)))  # medoid: most central
+        sub_matrix = matrix[member_idxs]
+        rep_local, rep_scores = _component_medoid(sub_matrix, block_size=block_size)
         rep_global = member_idxs[rep_local]
 
         hash_counts = Counter(hashes[i] for i in member_idxs)
@@ -176,10 +211,10 @@ def build_clusters(
             ClusterMember(
                 source=entries[gi].source,
                 file_path=entries[gi].file_path,
-                score=float(sims[gi, rep_global]),
+                score=float(rep_scores[local_i]),
                 is_exact_dupe=hash_counts[hashes[gi]] > 1,
             )
-            for gi in member_idxs
+            for local_i, gi in enumerate(member_idxs)
         ]
         # Representative first, then by descending score.
         members.sort(

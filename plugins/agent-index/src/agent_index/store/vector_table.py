@@ -461,6 +461,126 @@ class VectorTable:
                 out[r["chunk_id"]] = arr
         return out
 
+    @source_read
+    def pool_item_centroids(
+        self,
+        chunk_to_item: dict[str, tuple[int, float]],
+        item_count: int,
+        *,
+        strict: bool = False,
+    ) -> dict[int, np.ndarray[Any, Any]]:
+        """Stream all stored vectors once and pool per-item L2-normalized centroids.
+
+        Replaces per-item ``get_vectors`` N+1 queries during offline clustering
+        without retaining every chunk vector simultaneously in RAM.
+        """
+        if item_count <= 0 or not chunk_to_item:
+            return {}
+        table = self._get_or_create_table()
+        try:
+            total = table.count_rows()
+            if total == 0:
+                return {}
+            acc = np.zeros((item_count, self._dim), dtype=np.float32)
+            wsum = np.zeros(item_count, dtype=np.float64)
+            scanned = 0
+            query = table.search().select(["chunk_id", "vector"]).limit(total)
+            to_batches = getattr(query, "to_batches", None)
+            if callable(to_batches):
+                for batch in to_batches():
+                    n = batch.num_rows
+                    scanned += n
+                    if n == 0:
+                        continue
+                    cids = batch.column("chunk_id").to_pylist()
+                    vec_col = batch.column("vector")
+                    if strict and vec_col.null_count > 0:
+                        raise RuntimeError("Stored vector is missing")
+                    # Fast path: FixedSizeListArray of matching dim with no nulls.
+                    # flatten() honors non-zero Arrow slice offsets.
+                    if (
+                        vec_col.null_count == 0
+                        and pa.types.is_fixed_size_list(vec_col.type)
+                        and vec_col.type.list_size == self._dim
+                    ):
+                        flat = vec_col.flatten().to_numpy(zero_copy_only=False)
+                        mat = np.asarray(flat, dtype=np.float32).reshape(n, self._dim)
+                        if strict and not np.isfinite(mat).all():
+                            raise RuntimeError(
+                                "Stored vector has invalid dimensions or values"
+                            )
+                        row_idxs: list[int] = []
+                        item_idxs: list[int] = []
+                        weights: list[float] = []
+                        for row_i, cid in enumerate(cids):
+                            hit = chunk_to_item.get(cid)
+                            if hit is not None:
+                                row_idxs.append(row_i)
+                                item_idxs.append(hit[0])
+                                weights.append(hit[1])
+                        if row_idxs:
+                            sub = mat[row_idxs]
+                            w_arr = np.asarray(weights, dtype=np.float32)
+                            idx_arr = np.asarray(item_idxs, dtype=np.intp)
+                            np.add.at(acc, idx_arr, sub * w_arr[:, None])
+                            np.add.at(wsum, idx_arr, w_arr.astype(np.float64))
+                    else:
+                        vecs = vec_col.to_pylist()
+                        self._accumulate_py_vectors(
+                            cids, vecs, chunk_to_item, acc, wsum, strict=strict,
+                        )
+            else:
+                rows = query.to_list()
+                scanned = len(rows)
+                cids = [r.get("chunk_id") for r in rows]
+                vecs = [r.get("vector") for r in rows]
+                self._accumulate_py_vectors(
+                    cids, vecs, chunk_to_item, acc, wsum, strict=strict,
+                )
+            if strict and scanned != total:
+                raise RuntimeError("Incomplete vector table scan")
+        except Exception:
+            if strict:
+                raise
+            logger.warning("Bulk vector pooling scan failed", exc_info=True)
+            return {}
+
+        out: dict[int, np.ndarray[Any, Any]] = {}
+        present = np.nonzero(wsum > 0)[0]
+        for idx in present.tolist():
+            centroid = (acc[idx] / np.float32(wsum[idx])).astype(np.float32)
+            norm = float(np.linalg.norm(centroid))
+            if norm > 0:
+                centroid = centroid / norm
+            out[idx] = centroid
+        return out
+
+    def _accumulate_py_vectors(
+        self,
+        cids: list[Any],
+        vecs: list[Any],
+        chunk_to_item: dict[str, tuple[int, float]],
+        acc: np.ndarray[Any, Any],
+        wsum: np.ndarray[Any, Any],
+        *,
+        strict: bool,
+    ) -> None:
+        for cid, vec in zip(cids, vecs, strict=True):
+            if vec is None:
+                if strict:
+                    raise RuntimeError("Stored vector is missing")
+                continue
+            arr = np.asarray(vec, dtype=np.float32)
+            if strict and (arr.shape != (self._dim,) or not np.isfinite(arr).all()):
+                raise RuntimeError("Stored vector has invalid dimensions or values")
+            if arr.shape != (self._dim,):
+                continue
+            hit = chunk_to_item.get(cid)
+            if hit is not None:
+                item_idx, weight = hit
+                acc[item_idx] += arr * np.float32(weight)
+                wsum[item_idx] += weight
+
     # -- maintenance ---------------------------------------------------------
 
     @source_write

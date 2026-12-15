@@ -110,10 +110,35 @@ class _ItemRepresentationMixin:
     def iter_item_representations(self, *, strict: bool = False) -> Iterator[ItemRepresentation]:
         """Yield an ``ItemRepresentation`` for every distinct content item.
 
-        Drives the offline clustering pass.  Items with no pooled centroid
-        (no vectors yet) are skipped.
+        Drives the offline clustering pass via one bulk content-metadata scan
+        plus one streaming scan per registered model table, avoiding N+1
+        per-item queries while preserving deterministic ``(source, file_path)``
+        ordering. Items with no pooled centroid (no vectors yet) are skipped.
         """
-        for source, file_path in self._content.distinct_items(strict=strict):
-            rep = self.item_representation(source, file_path, strict=strict)
-            if rep is not None and rep.centroids:
-                yield rep
+        grouped = self._content.all_item_chunk_meta(strict=strict)
+        if not grouped:
+            return
+        keys = sorted(grouped)
+        chunk_to_item: dict[str, tuple[int, float]] = {}
+        for idx, key in enumerate(keys):
+            for cid, _chash, lstart, lend in grouped[key]:
+                chunk_to_item[cid] = (idx, float(max(lend - lstart + 1, 1)))
+
+        item_centroids: list[dict[str, np.ndarray]] = [{} for _ in keys]
+        for model_id, vt in self._vector_tables.items():
+            pooled = vt.pool_item_centroids(chunk_to_item, len(keys), strict=strict)
+            for idx, centroid in pooled.items():
+                item_centroids[idx][model_id] = centroid
+
+        for idx, (source, file_path) in enumerate(keys):
+            centroids = item_centroids[idx]
+            if not centroids:
+                continue
+            chunks = grouped[(source, file_path)]
+            yield ItemRepresentation(
+                source=source,
+                file_path=file_path,
+                centroids=centroids,
+                content_hash=item_content_hash([c[1] for c in chunks]),
+                chunk_count=len(chunks),
+            )
