@@ -26,6 +26,7 @@ from .auth.base import CredentialUnavailableError
 from .config import BridgeConfig
 from .decorators import BridgeContext, build_decorators
 from .pipeline import Pipeline, UpstreamClient, error_response, is_request
+from .resilience import ResilientStdioCore
 from .transports import build_transport
 from .transports.base import Transport
 
@@ -63,10 +64,12 @@ class BridgeSession:
         self.cfg = cfg
         self._write = write_to_client
         self._transport = transport
+        self._external_transport = transport is not None
         self._checkpoint_binding = checkpoint_binding
         self._checkpoint_identity: str | None = None
         self._resume = resume
         self._client: UpstreamClient | None = None
+        self._resilient: ResilientStdioCore | None = None
         self._pipeline: Pipeline | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._router: RoutedCore | None = None
@@ -113,11 +116,27 @@ class BridgeSession:
         if self._transport is None:
             injector = build_injector(self.cfg)
             self._transport = build_transport(self.cfg, injector)
-        self._client = UpstreamClient(self._transport)
+        use_resilient = (
+            self.cfg.server.uses_resilient_stdio
+            and self._checkpoint_binding is None
+            and not self._external_transport
+        )
+        self._client = UpstreamClient(
+            self._transport, raise_on_disconnect=use_resilient
+        )
         # Server-initiated / uncorrelated upstream messages pass straight to the
         # client; a decorator's emit_to_client does too.
         self._client.on_unsolicited(self._write)
         ctx = BridgeContext(new_id=self._client.new_id, emit_to_client=self._write)
+        if use_resilient:
+            self._resilient = ResilientStdioCore(
+                self.cfg, self._transport, self._client, emit_to_client=self._write
+            )
+            self._pipeline = Pipeline(
+                build_decorators(self.cfg, ctx), self._resilient.handle
+            )
+            await self._resilient.start()
+            return
         self._pipeline = Pipeline(build_decorators(self.cfg, ctx), self._client.request)
         if restored is not None:
             cp.restore_client(self._client, restored["client"])
@@ -183,6 +202,7 @@ class BridgeSession:
             or self._client is None
             or self._checkpoint_binding is None
             or self._router is not None
+            or self._resilient is not None
         ):
             raise cp.CheckpointRefused("session has not quiesced with qualified custody")
         if self._checkpoint_binding.identity(self.cfg) != self._checkpoint_identity:  # type: ignore[no-untyped-call]
@@ -199,6 +219,8 @@ class BridgeSession:
     async def aclose(self) -> None:
         """Drain in-flight dispatches and tear the upstream down."""
         await self.quiesce()
+        if self._resilient is not None:
+            await self._resilient.aclose()
         if self._pipeline is not None:
             await self._pipeline.aclose()
         if self._router is not None:
