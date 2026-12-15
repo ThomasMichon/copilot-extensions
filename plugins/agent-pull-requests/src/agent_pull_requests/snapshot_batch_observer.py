@@ -133,6 +133,7 @@ def consume(
     owner: ReplayObserver, targets: Iterable[ObservationTarget], *, expires_at: int,
     checkpoint: Checkpoint | None, cache_keys: Collection[TargetKey],
     on_read: Callable[[ObservationTarget, PRSnapshot | None], None] | None,
+    on_read_batch: Callable[[list[Read]], None] | None = None,
     member_keys: Collection[TargetKey] = frozenset(),
     deferred_scopes: set[str] | None = None,
     deferred_keys: set[TargetKey] | None = None,
@@ -171,6 +172,7 @@ def consume(
 
     concurrency = owner.native_read_concurrency or 4
     readers = ThreadPoolExecutor(max_workers=concurrency)
+    next_sweep = 0.0
     try:
         while groups or pending:
             owner.store.check_current(expires_at, checkpoint)
@@ -212,9 +214,11 @@ def consume(
                     pending[future] = key
                     if key is not None:
                         busy.add(key)
+            completed_any = False
             if pending:
                 done, _ = wait(pending, timeout=.1, return_when=FIRST_COMPLETED)
                 for future in done:
+                    completed_any = True
                     scope_key = pending.pop(future)
                     reads, deferred = future.result()
                     if deferred:
@@ -237,11 +241,17 @@ def consume(
                                 if result["status"] == "uncertain":
                                     return result
                                 observed += 1
-                        if on_read is not None:
+                    if on_read_batch is not None and len(reads) > 1:
+                        on_read_batch(reads)
+                    elif on_read is not None:
+                        for target, snapshot in reads:
                             on_read(target, snapshot)
-            result = owner._disk_call(lambda: owner.store.sweep_timeouts(**authority), **authority)
-            if result["status"] == "uncertain":
-                return result
+            now_mono = time.monotonic()
+            if completed_any or now_mono >= next_sweep:
+                result = owner._disk_call(lambda: owner.store.sweep_timeouts(**authority), **authority)
+                if result["status"] == "uncertain":
+                    return result
+                next_sweep = now_mono + 0.5
     finally:
         stopped.set()
         readers.shutdown(wait=True, cancel_futures=True)

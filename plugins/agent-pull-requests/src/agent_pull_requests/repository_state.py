@@ -27,6 +27,39 @@ def _integer(value: object, minimum: int = 0) -> None:
         raise ValueError("invalid repository cache integer")
 
 
+def _facts_bytes_upper_bound(value: dict[str, Any]) -> int:
+    """Cheap guaranteed upper bound on UTF-8 JSON bytes of a validated facts dict.
+
+    Each JSON string character encodes to at most 6 bytes (worst-case ``\\uXXXX``
+    escape); fixed keys, punctuation, booleans and integers add bounded overhead.
+    When this upper bound is <= 65536, exact ``json.dumps`` is guaranteed <= 65536.
+    """
+    # Fixed key names + punctuation + scalar fields (provider, pr_state, shas, etc.)
+    total = 512
+    for key in ("head_sha", "base_ref", "base_sha", "checks_state", "title", "author", "updated_at"):
+        text = value.get(key)
+        if isinstance(text, str):
+            total += len(text) * 6 + 4
+    for review in value["reviews"]:
+        total += 128
+        for field in ("state", "user", "commit_id", "submitted_at"):
+            text = review.get(field)
+            if isinstance(text, str):
+                total += len(text) * 6 + 4
+    for failure in value["check_failures"]:
+        total += 96
+        for field in ("name", "state", "source", "url"):
+            text = failure.get(field)
+            if isinstance(text, str):
+                total += len(text) * 6 + 4
+    fingerprints = value["fingerprints"]
+    if fingerprints is not None:
+        total += 128
+        for part in fingerprints.values():
+            total += len(part) * 6 + 4
+    return total
+
+
 def facts(value: object, *, activity: bool = False) -> None:
     value = _fields(value, "provider pr_state merged head_sha base_ref base_sha mergeable checks_state "
             "checks_complete title draft author reviews check_failures fingerprints" + (
@@ -74,7 +107,10 @@ def facts(value: object, *, activity: bool = False) -> None:
         _fields(fingerprints, "votes approvals discussions policies gates")
         if any(not isinstance(part, str) or not part for part in fingerprints.values()):
             raise ValueError("invalid normalized fingerprints")
-    if len(json.dumps(value, allow_nan=False).encode()) > 65536:
+    if (
+        _facts_bytes_upper_bound(value) > 65536
+        and len(json.dumps(value, allow_nan=False).encode()) > 65536
+    ):
         raise ValueError("normalized facts exceed byte bound")
 
 
@@ -188,7 +224,8 @@ def validate(value: object, namespace: str, *, version: int = 1, activity: bool 
 
 def encoded_sizes(value: dict[str, Any]) -> tuple[int, int]:
     total = len(json.dumps(value, allow_nan=False).encode())
-    payload = len(json.dumps({**value, "registrations": []}, allow_nan=False).encode())
+    regs = len(json.dumps(value["registrations"], allow_nan=False).encode())
+    payload = total - regs + 2  # empty list "[]" is 2 bytes
     return total, payload
 
 

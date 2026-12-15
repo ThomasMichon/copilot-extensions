@@ -1125,3 +1125,92 @@ def test_transient_value_error_recovers_after_opt_in_cooldown_and_backoff(
     clock[0] = 1360.
     assert owner.cycle(expires_at=5000)["observed"] == 1
     assert batch_calls == [(1,), (1,)]
+
+
+def test_encoded_sizes_and_facts_upper_bound_preserve_exact_limits() -> None:
+    from agent_pull_requests.repository_state import encoded_sizes, facts as validate_facts
+
+    state = {
+        "repositories": [],
+        "registrations": [{"registration_id": "r1", "consumer": "c", "target": "t"}],
+        "events": [{"sequence": 1, "kind": "change"}],
+        "next_sequence": 2,
+    }
+    total, payload = encoded_sizes(state)
+    expected_total = len(json.dumps(state, allow_nan=False).encode())
+    expected_payload = len(json.dumps({**state, "registrations": []}, allow_nan=False).encode())
+    assert (total, payload) == (expected_total, expected_payload)
+
+    base_facts = {
+        "provider": "github",
+        "pr_state": "open",
+        "merged": False,
+        "head_sha": "a" * 40,
+        "base_ref": "main",
+        "base_sha": "b" * 40,
+        "mergeable": True,
+        "checks_state": "success",
+        "checks_complete": True,
+        "title": "normal title",
+        "draft": False,
+        "author": "alice",
+        "reviews": [],
+        "check_failures": [],
+        "fingerprints": None,
+    }
+    validate_facts(base_facts)
+    oversized = {**base_facts, "title": "x" * 66_000}
+    with pytest.raises(ValueError, match="byte bound"):
+        validate_facts(oversized)
+
+
+def test_snapshot_batch_commits_multi_pr_group_in_single_apply_facts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    payload, contract = native
+    clock = [1000.0]
+    selected = binding(tmp_path)
+    store = ReplayStore(
+        tmp_path, "test", clock=lambda: clock[0],
+        repository_cache=True, repository_continuing=True, repository_activity=True,
+        github_snapshot_batches=True,
+    )
+    store.provision()
+    owner = ReplayObserver(store, bindings=(selected,), native_read_concurrency=1)
+
+    def invoke(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--contract" in argv:
+            value: Document = {
+                "protocol": "agent-worktrees.pr-inventory/v1", "providers": ["github", "gitea"],
+                "credential": "observe/per-request", "effects": "none",
+                "snapshot_request_budget": 64, "snapshot_capture_bytes": 1_048_584,
+                "snapshot_batch": contract,
+            }
+        elif argv[1:3] == ["pr-watch", "inventory"]:
+            value = {
+                "schema": "agent-worktrees.pr-inventory", "version": 1, "provider": "github",
+                "api_base": "https://github.com", "repo": "owner/repository",
+                "outcome": "complete", "numbers": [1, 2, 3, 4, 5], "pages": 1,
+                "error": "", "max_pages": 4, "max_pulls": 200,
+            }
+        else:
+            assert argv[1:3] == ["pr-watch", "snapshot-batch"]
+            numbers = tuple(int(n) for n in argv[4:argv.index("--config")])
+            value = envelope(payload, numbers)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    monkeypatch.setattr(repository_native, "run_command", invoke)
+    apply_snapshot_counts: list[int] = []
+    assert owner.repositories is not None
+    real_apply = owner.repositories.apply_facts
+
+    def counted_apply(inventories: Any, snapshots: Any, **kw: Any) -> Any:
+        if snapshots:
+            apply_snapshot_counts.append(len(snapshots))
+        return real_apply(inventories, snapshots, **kw)
+
+    monkeypatch.setattr(owner.repositories, "apply_facts", counted_apply)
+    result = owner.cycle(expires_at=5000)
+    assert result["observed"] == 5
+    # All 5 PRs returned in one batch must commit in ONE apply_facts call, not 5.
+    assert apply_snapshot_counts == [5]

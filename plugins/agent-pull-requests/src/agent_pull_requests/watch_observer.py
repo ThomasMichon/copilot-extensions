@@ -221,8 +221,7 @@ class ReplayObserver:
         inventoried = False
         backpressured = False
 
-        def capture(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
-            nonlocal backpressured
+        def _prepare_one(target: ObservationTarget, snapshot: PRSnapshot | None) -> TargetKey:
             key = (target.account, target.repo, target.number)
             try:
                 prepared[key] = normalized(
@@ -238,15 +237,19 @@ class ReplayObserver:
             except (ValueError, TypeError):
                 prepared[key] = None
                 prepared_ancestry.pop(key, None)
-            if backpressured and not inventoried:
+            return key
+
+        def capture_batch(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
+            nonlocal backpressured
+            keys = [_prepare_one(target, snapshot) for target, snapshot in reads]
+            if not keys or (backpressured and not inventoried):
                 return
-            ancestry_arg = (
-                {key: prepared_ancestry[key]} if key in prepared_ancestry else None
-            )
+            batch_snaps = {k: prepared[k] for k in keys}
+            batch_anc = {k: prepared_ancestry[k] for k in keys if k in prepared_ancestry}
             try:
                 self._disk_call(lambda: repositories.apply_facts(
-                    {}, {key: prepared[key]}, observed_at=observed_at,
-                    **({"commit_ancestry": ancestry_arg} if ancestry_arg is not None else {}),
+                    {}, batch_snaps, observed_at=observed_at,
+                    **({"commit_ancestry": batch_anc} if batch_anc else {}),
                     **authority,
                 ), **authority)
             except RepositoryBackpressure:
@@ -254,8 +257,12 @@ class ReplayObserver:
                     raise
                 backpressured = True
             if inventoried:
-                prepared.pop(key)
-                prepared_ancestry.pop(key, None)
+                for k in keys:
+                    prepared.pop(k, None)
+                    prepared_ancestry.pop(k, None)
+
+        def capture(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
+            capture_batch([(target, snapshot)])
 
         for binding in self.bindings.values():
             if binding.repository_identity is None:
@@ -276,7 +283,8 @@ class ReplayObserver:
                 target.account, target.repo
             ) == (binding.account, binding.repo)]
             result = self._consume(
-                current, on_read=capture, deferred_scopes=deferred_scopes, **authority,
+                current, on_read=capture, on_read_batch=capture_batch,
+                deferred_scopes=deferred_scopes, **authority,
             )
             if result["status"] != "observed":
                 return result
@@ -363,18 +371,27 @@ class ReplayObserver:
                 completed[0 if key in member_keys else 1] += 1
                 capture(target, snapshot)
 
+            def progress_batch(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
+                for target, _snapshot in reads:
+                    key = (target.account, target.repo, target.number)
+                    completed_keys.add(key)
+                    completed[0 if key in member_keys else 1] += 1
+                capture_batch(reads)
+
             targets = [repository_targets[key] for key in selected]
             result = {}
             try:
                 if any(binding.snapshot_batch is not None for binding in self.bindings.values()):
                     result = self._consume(
                         targets, cache_keys=selected_set, member_keys=member_keys,
-                        on_read=progress, deferred_scopes=deferred_scopes,
+                        on_read=progress, on_read_batch=progress_batch,
+                        deferred_scopes=deferred_scopes,
                         deferred_keys=deferred_keys, **authority,
                     )
                 else:
                     result = self._consume(
                         targets, cache_keys=selected_set, on_read=progress,
+                        on_read_batch=progress_batch,
                         deferred_scopes=deferred_scopes, deferred_keys=deferred_keys,
                         **authority,
                     )
@@ -542,6 +559,7 @@ class ReplayObserver:
         self, targets: Iterable[ObservationTarget], *, expires_at: int, checkpoint: Checkpoint | None,
         cache_keys: Collection[TargetKey] = frozenset(),
         on_read: Callable[[ObservationTarget, PRSnapshot | None], None] | None = None,
+        on_read_batch: Callable[[list[tuple[ObservationTarget, PRSnapshot | None]]], None] | None = None,
         member_keys: Collection[TargetKey] = frozenset(),
         deferred_scopes: set[str] | None = None,
         deferred_keys: set[TargetKey] | None = None,
@@ -549,23 +567,27 @@ class ReplayObserver:
         authority: Authority = {"expires_at": expires_at, "checkpoint": checkpoint}
         if self.store.github_snapshot_batches:
             from .snapshot_batch_observer import consume
+            batch_kw = {"on_read_batch": on_read_batch} if on_read_batch is not None else {}
             if member_keys and any(binding.snapshot_batch is not None for binding in self.bindings.values()):
                 if deferred_scopes is not None or deferred_keys is not None:
                     return consume(
                         self, targets, cache_keys=cache_keys, member_keys=member_keys,
                         on_read=on_read, deferred_scopes=deferred_scopes,
-                        deferred_keys=deferred_keys, **authority,
+                        deferred_keys=deferred_keys, **batch_kw, **authority,
                     )
                 return consume(
                     self, targets, cache_keys=cache_keys, member_keys=member_keys,
-                    on_read=on_read, **authority,
+                    on_read=on_read, **batch_kw, **authority,
                 )
             if deferred_scopes is not None or deferred_keys is not None:
                 return consume(
                     self, targets, cache_keys=cache_keys, on_read=on_read,
-                    deferred_scopes=deferred_scopes, deferred_keys=deferred_keys, **authority,
+                    deferred_scopes=deferred_scopes, deferred_keys=deferred_keys,
+                    **batch_kw, **authority,
                 )
-            return consume(self, targets, cache_keys=cache_keys, on_read=on_read, **authority)
+            return consume(
+                self, targets, cache_keys=cache_keys, on_read=on_read, **batch_kw, **authority,
+            )
         targets = iter(targets)
         observed = unbound = 0
         unavailable = 0
@@ -576,14 +598,18 @@ class ReplayObserver:
         # Joining the executor retains cycle/writer custody even after authority
         # loss; cancelling a Future is not proof that its native read settled.
         readers = ThreadPoolExecutor(max_workers=concurrency)
+        next_sweep = 0.0
         try:
             while pending or not exhausted:
                 self.store.check_current(expires_at, checkpoint)
-                result = self._disk_call(lambda: self.store.sweep_timeouts(**authority), **authority) if (
-                    pending
-                ) else self.store.sweep_timeouts(**authority)
-                if result["status"] == "uncertain":
-                    return result
+                now_mono = time.monotonic()
+                if now_mono >= next_sweep:
+                    result = self._disk_call(lambda: self.store.sweep_timeouts(**authority), **authority) if (
+                        pending
+                    ) else self.store.sweep_timeouts(**authority)
+                    if result["status"] == "uncertain":
+                        return result
+                    next_sweep = now_mono + 0.5
                 while not exhausted and len(pending) < concurrency:
                     self.store.check_current(expires_at, checkpoint)
                     target = next(targets, None)
