@@ -259,6 +259,7 @@ def _select_bounded_stems(
     after = _BoundedSmallest(limit)
     before = _BoundedSmallest(limit)
     noncanonical = 0
+    total_canonical = 0
     truncated = False
     suffix_len = len(suffix)
     seen = 0
@@ -276,6 +277,7 @@ def _select_bounded_stems(
                 if count_noncanonical:
                     noncanonical += 1
                 continue
+            total_canonical += 1
             if stem > cursor:
                 after.offer(stem)
             else:
@@ -284,7 +286,7 @@ def _select_bounded_stems(
     if len(selected) < limit:
         need = limit - len(selected)
         selected.extend(before.sorted_values()[:need])
-    hit_limit = truncated or after.overflowed or (len(selected) >= limit and before.overflowed)
+    hit_limit = truncated or total_canonical > limit
     return selected, noncanonical, hit_limit
 
 

@@ -660,3 +660,27 @@ def test_cap_eviction_rereads_respect_classify_deadline_and_preserve_deferred(
     )
     assert third.settled == 2
     assert [r.record_path.exists() for r in records] == [False, False, True, True]
+
+
+def test_hit_limit_reports_true_when_wrap_around_combined_count_exceeds_batch(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import _daemon_instance_prune as prune_mod
+
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "matching")
+
+    # 6 records with cursor at #3 => 3 after + 3 before = 6 > limit=4,
+    # even though neither heap (3 <= 4) overflows individually.
+    for i in range(6):
+        _seed_record(root, runtime, i + 1, state="running", updated=now - 100)
+    prune_mod._write_prune_cursor(store, root, "instances", f"{3:032x}")
+
+    result = prune_finished_instances(
+        registry_root=root, max_retained_finished=10, finished_ttl_seconds=3600.0,
+        batch_limit=4, max_seconds=5.0,
+    )
+    assert result.inspected == 4
+    assert result.hit_limit is True
