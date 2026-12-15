@@ -17,6 +17,26 @@ MAX_PAGES = 4
 MAX_EVENTS = 4096
 MAX_REGISTRATIONS = 128
 MAX_CACHE_BYTES = 16 * 1024 * 1024
+MAX_EXCLUDE_AUTHORS = 64
+
+
+def normalize_exclude_authors(value: object, provider: str) -> tuple[str, ...]:
+    """Validate and canonicalize an explicit actor-exclusion list for one forge provider."""
+    if value is None:
+        return ()
+    if not isinstance(value, list) or len(value) > MAX_EXCLUDE_AUTHORS:
+        raise ValueError("exclude_authors must be a bounded list of actor logins")
+    suffix = r"(?:\[[Bb][Oo][Tt]\])?" if provider == "github" else ""
+    pattern = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*" + suffix)
+    seen: set[str] = set()
+    for item in value:
+        if not isinstance(item, str) or len(item) > 128 or pattern.fullmatch(item) is None:
+            raise ValueError("invalid excluded author identity")
+        folded = item.casefold()
+        if folded in seen:
+            raise ValueError("duplicate excluded author identity")
+        seen.add(folded)
+    return tuple(sorted(seen))
 
 
 class RepositoryBackpressure(ValueError):

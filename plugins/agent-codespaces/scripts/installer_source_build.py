@@ -311,6 +311,9 @@ def retained_input_graph(
     environment = dict(os.environ)
     for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
         environment.pop(name, None)
+    from installer_engine_health import clamp_same_volume_uv_cache, resolve_uv_working_directory
+    retention_cwd = resolve_uv_working_directory(inputs.plugin.resolve(), environment)
+    environment = clamp_same_volume_uv_cache(environment, python, cwd=retention_cwd)
     selected = engine._installed_packages(inputs)
     with engine.retain_uv_install(
         str(Path(engine._select_uv_executable(str(Path.cwd() / uv))).resolve(strict=True)),

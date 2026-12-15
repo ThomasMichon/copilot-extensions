@@ -9,7 +9,7 @@ from typing import Any
 
 from . import attention
 from .repository_author import next_action
-from .repository_contract import RepositoryIdentity
+from .repository_contract import RepositoryIdentity, normalize_exclude_authors
 from .repository_reviewer import _activity as _reviewer_activity
 from .repository_reviewer import projection
 from .repository_subscriptions import RESPONSE_BYTES, _integer
@@ -79,9 +79,11 @@ def _authors(
 def _reviewers(
     state: dict[str, Any], pulls: list[dict[str, Any]], identity: RepositoryIdentity,
     consumer: str, reviewer: str, now: int, max_age_seconds: int,
+    exclude_authors: tuple[str, ...] = (),
 ) -> list[dict[str, Any]]:
     view, actions = projection(
         state, identity, consumer, reviewer=reviewer, now=now, max_age_seconds=max_age_seconds,
+        exclude_authors=exclude_authors,
     )
     pending = [{**row, "status": "actionable"} for row in actions if row["actor_role"] == "reviewer"]
     selected = {row["pr"] for row in pending}
@@ -132,12 +134,15 @@ def page(
     state: dict[str, Any], identity: RepositoryIdentity, consumer: str, *, role: str,
     now: int, reviewer: str | None = None, max_age_seconds: int = 1800,
     after: int = 0, limit: int = 16, cursor: str | None = None,
+    exclude_authors: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return paginated actor groups; recommendations never grant execution authority."""
     _integer(now)
     _integer(max_age_seconds, 1, 86400)
     _integer(after, 0, 800)
     _integer(limit, 1, 16)
+    excluded = normalize_exclude_authors(exclude_authors, identity.provider)
+    excluded_set = frozenset(excluded)
     if role not in ("author", "reviewer") or (role == "author" and reviewer is not None):
         raise ValueError("explicit author or reviewer worklist role required")
     if cursor is not None and (
@@ -147,12 +152,23 @@ def page(
     repository = next((row for row in state["repositories"]
                        if RepositoryIdentity.parse(row["identity"]).key == identity.key), None)
     pulls = [pull for pull in repository["pulls"] if pull["member"]] if repository else []
+    if excluded_set:
+        pulls = [
+            pull for pull in pulls
+            if not (
+                isinstance((pull.get("facts") or {}).get("author"), str)
+                and pull["facts"]["author"].casefold() in excluded_set
+            )
+        ]
     inventory = repository["inventory"] if repository else {"outcome": "unknown"}
     sequence = state["next_sequence"] - 1
     if role == "reviewer":
         if not isinstance(reviewer, str):
             raise ValueError("explicit reviewer identity required")
-        rows = _reviewers(state, pulls, identity, consumer, reviewer, now, max_age_seconds)
+        rows = _reviewers(
+            state, pulls, identity, consumer, reviewer, now, max_age_seconds,
+            exclude_authors=excluded,
+        )
     else:
         rows = _authors(pulls, identity, consumer, sequence, now, max_age_seconds)
     observed = inventory.get("observed_at")
@@ -176,7 +192,9 @@ def page(
         "inventory": inventory, "coverage": coverage, "counts": counts, "total": len(rows),
         "next_action": next((row for row in rows if row["status"] == "actionable"), None),
     }
-    fingerprint = {**result, "rows": rows, "max_age_seconds": max_age_seconds}
+    fingerprint: dict[str, Any] = {**result, "rows": rows, "max_age_seconds": max_age_seconds}
+    if excluded:
+        fingerprint["exclude_authors"] = list(excluded)
     result.update(
         now=now, cursor=hashlib.sha256(json.dumps(
             fingerprint, sort_keys=True, separators=(",", ":"), allow_nan=False,

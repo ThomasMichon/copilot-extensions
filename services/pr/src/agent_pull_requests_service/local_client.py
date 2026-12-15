@@ -107,6 +107,7 @@ class LocalClient:
         self.worklists = False
         self.streaming = False
         self.webhook_ping_supported = False
+        self.author_exclusions = False
 
     def _http(self, method: str, operation: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.deadline is not None and time.monotonic() >= self.deadline:
@@ -213,6 +214,12 @@ class LocalClient:
             and feature.get("ack_on_write") is False
             and feature.get("resume") == "registration-scoped-current-views"
         )
+        feature = selected.get("author_exclusions")
+        self.author_exclusions = isinstance(feature, dict) and (
+            feature.get("protocol") == "agent-pull-requests.author-exclusions/v1"
+            and type(feature.get("max_authors")) is int
+            and feature["max_authors"] >= 1
+        )
 
     def _envelope(self, payload: dict[str, Any]) -> dict[str, Any]:
         assert self.binding is not None
@@ -228,6 +235,8 @@ class LocalClient:
             raise LocalClientError("selected local audit profile unsupported")
         if operation == "worklists" and not self.worklists:
             raise LocalClientError("selected local worklists profile unsupported")
+        if "exclude_authors" in payload and not self.author_exclusions:
+            raise LocalClientError("selected local author-exclusions profile unsupported")
         value = self._http("POST", operation, self._envelope(payload))
         result = value.get("result")
         if value.get("repository_key") != self.binding["repository_key"] or not isinstance(result, dict):
@@ -345,10 +354,12 @@ def add_commands(commands: Any) -> None:
                 parser.add_argument("--number", type=int)
             parser.add_argument("--after", type=int, default=0)
             parser.add_argument("--limit", type=int, default=16)
+            parser.add_argument("--exclude-author", action="append", default=None)
         elif name == "subscribe":
             parser.add_argument("--request-id", required=True)
             parser.add_argument("--ttl", type=int, default=3600)
             parser.add_argument("--after", type=int)
+            parser.add_argument("--exclude-author", action="append", default=None)
         else:
             parser.add_argument("--registration-id", required=True)
             if name in ("events", "follow", "stream"):
@@ -403,8 +414,12 @@ def run(args: argparse.Namespace) -> int:
                     payload["cursor"] = args.cursor
             elif args.number is not None:
                 payload["number"] = args.number
+            if args.exclude_author:
+                payload["exclude_authors"] = list(args.exclude_author)
         elif args.command == "subscribe":
             payload = {"request_id": args.request_id, "ttl": args.ttl, "after": args.after}
+            if args.exclude_author:
+                payload["exclude_authors"] = list(args.exclude_author)
         else:
             payload = {"registration_id": args.registration_id}
             if args.command in ("events", "follow"):

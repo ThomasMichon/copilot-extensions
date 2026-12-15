@@ -48,7 +48,7 @@ BUDGET = {"setup": 870.0, "status": 285.0}
 PLACEHOLDERS = {"{python}", "{agent-ssh-argv-json}"}
 
 _NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
-_DOMAIN_KEYS = {"members", "controller", "transport", "auth", "summary", "setup", "status"}
+_DOMAIN_KEYS = {"members", "controller", "transport", "auth", "summary", "setup", "status", "gateway"}
 _INBOUND_KEYS = {"domain", "driver"}
 
 

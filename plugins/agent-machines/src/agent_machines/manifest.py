@@ -93,7 +93,7 @@ REQUIRED_FIELDS = {
 #: Accepted values for a resource's ``state`` / ``strategy`` selectors.
 RESOURCE_STATES = ("present", "absent")
 RESOURCE_STRATEGIES = ("enforce", "ensure-present", "managed-block")
-SELF_UPDATE_TIERS = ("watchdog", "sweep")
+SELF_UPDATE_TIERS = ("watchdog", "sweep", "ssh")
 FLEET_UPDATE_TIERS = ("sweep",)
 
 #: Registry value types accepted by the ``registry`` resource (friendly names

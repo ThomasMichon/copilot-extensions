@@ -19,6 +19,7 @@ from . import output
 from . import claimant as claimant_mod
 from . import config as cfg
 from . import managed_worktree_guard, terminal_pair_progress
+from . import worktree_git_facts
 from .checkout_hydration_catalog import is_dehydrated
 
 
@@ -38,7 +39,6 @@ _NO_AUTO_CLEAN_ENV = "AGENT_WORKTREES_NO_AUTO_CLEAN"
 _AUTO_CLEAN_GRACE_ENV = "AGENT_WORKTREES_AUTO_CLEAN_GRACE_SECS"
 
 def _enumerate_launcher_shells() -> list[dict[str, Any]] | None: return cast(list[dict[str, Any]] | None, _core()._enumerate_launcher_shells())
-def _apply_tracking_override(*args: Any, **kwargs: Any) -> git_ops.WorktreeStateInfo: return cast(git_ops.WorktreeStateInfo, _core()._apply_tracking_override(*args, **kwargs))
 def _build_active_paths(*args: Any, **kwargs: Any) -> set[str]: return cast(set[str], _core()._build_active_paths(*args, **kwargs))
 def _iso_epoch(*args: Any, **kwargs: Any) -> float | None: return cast(float | None, _core()._iso_epoch(*args, **kwargs))
 def _reap_worktree(*args: Any, **kwargs: Any) -> Any: return _core()._reap_worktree(*args, **kwargs)
@@ -848,7 +848,7 @@ def sweep_finished_session_worktrees(
                 default_branch=repo.default_branch,
                 active_paths=active_paths,
             )
-            info = _apply_tracking_override(rec, info)
+            info = worktree_git_facts.apply_tracking_override(rec, info)
         elif is_dehydrated(rec):
             result["skipped"].append({"id": rec.worktree_id, "reason": "checkout dehydrated"})
             continue

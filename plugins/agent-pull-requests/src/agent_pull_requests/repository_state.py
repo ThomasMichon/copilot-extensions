@@ -7,7 +7,7 @@ from typing import Any
 
 from .repository_contract import (
     MAX_CACHE_BYTES, MAX_EVENTS, MAX_PULLS, MAX_REGISTRATIONS, MAX_TARGETS,
-    RepositoryBackpressure, RepositoryIdentity,
+    RepositoryBackpressure, RepositoryIdentity, normalize_exclude_authors,
 )
 
 METADATA_RESERVE_BYTES = 1_048_576
@@ -127,13 +127,13 @@ def validate(value: object, namespace: str, *, version: int = 1, activity: bool 
     for name, limit in limits.items():
         if not isinstance(value[name], list) or len(value[name]) > limit:
             raise ValueError("repository cache capacity exceeded")
-    targets: set[str] = set()
+    targets: dict[str, str] = {}
     for row in value["repositories"]:
         _fields(row, "identity inventory pulls")
         identity = RepositoryIdentity.parse(row["identity"])
         if identity.namespace != namespace or identity.key in targets:
             raise ValueError("repository namespace mismatch or repeated target")
-        targets.add(identity.key)
+        targets[identity.key] = identity.provider
         coverage = row["inventory"]
         _fields(coverage, "outcome observed_at last_complete_at error pages")
         if coverage["outcome"] not in ("complete", "partial", "unavailable", "unknown"):
@@ -179,7 +179,13 @@ def validate(value: object, namespace: str, *, version: int = 1, activity: bool 
             raise ValueError("invalid continuing cursor")
         if version == 2:
             bounded = isinstance(row["request"], dict) and "not_after" in row["request"]
-            _fields(row["request"], "after ttl" + (" not_after" if bounded else ""))
+            filtered = isinstance(row["request"], dict) and "exclude_authors" in row["request"]
+            _fields(
+                row["request"],
+                "after ttl"
+                + (" not_after" if bounded else "")
+                + (" exclude_authors" if filtered else ""),
+            )
             after = row["request"]["after"]
             if after is not None:
                 _integer(after)
@@ -191,6 +197,11 @@ def validate(value: object, namespace: str, *, version: int = 1, activity: bool 
                 _integer(cutoff, 1)
                 if cutoff > 2**53 - 1 or row["expires_at"] > cutoff:
                     raise ValueError("invalid continuing request cutoff")
+            if filtered:
+                raw_excluded = row["request"]["exclude_authors"]
+                normalized_excluded = normalize_exclude_authors(raw_excluded, targets[row["target"]])
+                if not normalized_excluded or raw_excluded != list(normalized_excluded):
+                    raise ValueError("invalid continuing request exclude_authors")
             _integer(row["delivered"])
             if not row["acknowledged"] <= row["delivered"] < value["next_sequence"] or (
                 row["acknowledged_event"] is not None and (

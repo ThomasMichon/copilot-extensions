@@ -16,6 +16,7 @@ from . import finalize as fin, finalize_local, git_ops, output, prune, reap_cli,
 from . import session_lease
 from . import claimant as claimant_mod
 from . import config as cfg
+from . import worktree_git_facts
 from .cleanup_blockers import (
     _closure_blockers as _closure_blockers,
     _enrich_reason_with_blockers as _enrich_reason_with_blockers,
@@ -40,7 +41,6 @@ def _core_helper(name: str, local: Callable[..., Any]) -> Callable[..., Any]:
 
 
 def _age_str(*args: Any, **kwargs: Any) -> Any: return _core()._age_str(*args, **kwargs)
-def _apply_tracking_override(*args: Any, **kwargs: Any) -> Any: return _core()._apply_tracking_override(*args, **kwargs)
 def _build_active_paths(*args: Any, **kwargs: Any) -> Any: return _core()._build_active_paths(*args, **kwargs)
 def _hosted_session_blocks_cleanup(*args: Any, **kwargs: Any) -> Any: return _core()._hosted_session_blocks_cleanup(*args, **kwargs)
 def _local_claimant_alive(*args: Any, **kwargs: Any) -> Any: return _core()._local_claimant_alive(*args, **kwargs)
@@ -268,7 +268,7 @@ def _revalidate_cleanup_safety(
                 default_branch=repo.default_branch,
                 active_paths=active_paths,
             )
-            fresh_info = _apply_tracking_override(latest, fresh_info)
+            fresh_info = worktree_git_facts.apply_tracking_override(latest, fresh_info)
         elif latest.status == "finalized":
             fresh_info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
         else:
@@ -480,7 +480,7 @@ def cmd_cleanup(args: argparse.Namespace) -> int:
                 default_branch=repo.default_branch,
                 active_paths=active_paths,
             )
-            info = _apply_tracking_override(rec, info)
+            info = worktree_git_facts.apply_tracking_override(rec, info)
             state_str = info.state.value
         elif is_dehydrated(rec):
             info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.DEHYDRATED)

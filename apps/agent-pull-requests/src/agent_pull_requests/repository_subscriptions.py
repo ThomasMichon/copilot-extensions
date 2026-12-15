@@ -8,18 +8,20 @@ import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
-from .repository_contract import MAX_REGISTRATIONS, PROTOCOL, RepositoryIdentity
+from .repository_contract import (
+    MAX_EXCLUDE_AUTHORS, MAX_REGISTRATIONS, PROTOCOL, RepositoryIdentity, normalize_exclude_authors,
+)
 
 if TYPE_CHECKING:
     from .repository_projection import RepositoryProjection
 
 RESPONSE_BYTES = 1_048_576
 OPERATIONS: dict[str, tuple[set[str], set[str]]] = {
-    "query": (set(), {"after", "limit", "number"}),
-    "next-actions": ({"reviewer"}, {"after", "limit", "cursor", "max_age_seconds"}),
+    "query": (set(), {"after", "limit", "number", "exclude_authors"}),
+    "next-actions": ({"reviewer"}, {"after", "limit", "cursor", "max_age_seconds", "exclude_authors"}),
     "audit": (set(), {"number", "reviewer", "max_age_seconds"}),
-    "worklists": ({"role"}, {"reviewer", "after", "limit", "cursor", "max_age_seconds"}),
-    "subscribe": ({"request_id", "ttl"}, {"after", "not_after"}),
+    "worklists": ({"role"}, {"reviewer", "after", "limit", "cursor", "max_age_seconds", "exclude_authors"}),
+    "subscribe": ({"request_id", "ttl"}, {"after", "not_after", "exclude_authors"}),
     "inspect-request": ({"request_id"}, set()),
     "inspect": ({"registration_id"}, set()),
     "events": ({"registration_id"}, {"after", "limit"}),
@@ -60,18 +62,36 @@ def _status(row: dict[str, Any], now: int) -> str:
     )
 
 
+def _author_excluded(facts: object, excluded: frozenset[str]) -> bool:
+    if not excluded or not isinstance(facts, dict):
+        return False
+    author = facts.get("author")
+    return isinstance(author, str) and author.casefold() in excluded
+
+
+def _event_excluded(event: dict[str, Any], excluded: frozenset[str]) -> bool:
+    """Evaluate exclusion solely from immutable event facts so replay eligibility never drifts."""
+    if not excluded or event["kind"] == "coverage" or event["number"] is None:
+        return False
+    return _author_excluded(event.get("facts"), excluded)
+
+
 def _page(
     state: dict[str, Any], identity: RepositoryIdentity, after: int = 0, limit: int = 16,
     number: int | None = None, now: int = 0, *, budget: int | None = None,
+    exclude_authors: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     budget = RESPONSE_BYTES - 8192 if budget is None else budget
+    excluded = frozenset(exclude_authors)
     row = next((row for row in state["repositories"]
                 if RepositoryIdentity.parse(row["identity"]).key == identity.key), None)
     if row is None:
         from .repository_projection import _new_repository
         row = _new_repository(identity)
     rows = sorted((pull for pull in row["pulls"] if pull["number"] > after
-                   and (number is None or pull["number"] == number)), key=lambda pull: pull["number"])
+                   and (number is None or pull["number"] == number)
+                   and not _author_excluded(pull.get("facts"), excluded)),
+                  key=lambda pull: pull["number"])
     result: dict[str, Any] = {"identity": identity.document(), "inventory": row["inventory"],
               "pulls": [], "more": False, "cursor": state["next_sequence"] - 1, "now": now}
     for pull in rows[:limit]:
@@ -155,12 +175,15 @@ class RepositorySubscriptions:
             result: dict[str, Any]
             if operation == "subscribe":
                 request_id = _text(payload["request_id"])
+                excluded = normalize_exclude_authors(payload.get("exclude_authors"), identity.provider)
                 request: dict[str, Any] = {"after": payload.get("after"),
                            "ttl": _integer(payload["ttl"], 1, 86400)}
                 if request["after"] is not None:
                     _integer(request["after"])
                 if "not_after" in payload:
                     request["not_after"] = _integer(payload["not_after"], 1)
+                if excluded:
+                    request["exclude_authors"] = list(excluded)
                 existing = next((row for row in state["registrations"]
                                  if row["consumer"] == consumer and row["request_id"] == request_id), None)
                 if existing is not None:
@@ -203,6 +226,7 @@ class RepositorySubscriptions:
                 overhead = len(json.dumps(result, allow_nan=False).encode()) - len(b"null")
                 result["baseline"] = _page(
                     state, identity, now=now, budget=RESPONSE_BYTES - 8192 - overhead,
+                    exclude_authors=excluded,
                 )
             elif operation == "inspect-request":
                 request_id = _text(payload["request_id"])
@@ -232,9 +256,12 @@ class RepositorySubscriptions:
                     limit = _integer(payload.get("limit", 16), 1, 16)
                     if not row["acknowledged"] <= after <= row["delivered"]:
                         raise ValueError("event cursor must retain the admitted delivery position")
+                    raw_excluded = row["request"].get("exclude_authors")
+                    excluded_set = frozenset(raw_excluded) if isinstance(raw_excluded, list) else frozenset()
                     events = [event for event in state["events"] if (
                         event["target"] == key and event["sequence"] > after
                         and (status == "active" or event["sequence"] <= row["delivered"])
+                        and not _event_excluded(event, excluded_set)
                     )]
                     batch: list[dict[str, Any]] = []
                     result = {"status": status, "registration_id": registration_id,
@@ -285,6 +312,11 @@ def contract(*, reviewer_actions: bool = False) -> dict[str, object]:
         "protocol": "agent-pull-requests.repository-request-recovery/v1",
         "inspection": "inspect-request", "cutoff": "not_after",
         "clock": "unix-seconds", "expiry": "min-ttl-cutoff",
+    }
+    result["author_exclusions"] = {
+        "protocol": "agent-pull-requests.author-exclusions/v1",
+        "max_authors": MAX_EXCLUDE_AUTHORS,
+        "operations": ["query", "worklists", "next-actions", "subscribe"],
     }
     from .repository_audit import capability as audit_capability
     result["audit"] = audit_capability()

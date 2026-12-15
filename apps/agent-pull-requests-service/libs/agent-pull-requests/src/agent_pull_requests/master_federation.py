@@ -403,6 +403,7 @@ class _TargetBinding:
     repo: str
     provider: str
     endpoint: str
+    author_exclusions_supported: bool = False
 
 
 def _validate_target_slug(target: str) -> str:
@@ -635,6 +636,13 @@ class MasterClient:
             raise MasterUnavailableError(
                 "master_response_invalid", f"invalid capabilities for {slug!r}",
             )
+        ae = payload.get("author_exclusions")
+        author_exclusions_supported = (
+            isinstance(ae, dict)
+            and ae.get("protocol") == "agent-pull-requests.author-exclusions/v1"
+            and type(ae.get("max_authors")) is int
+            and ae["max_authors"] >= 1
+        )
         self._bindings[slug] = _TargetBinding(
             protocol=payload["protocol"],
             namespace=payload["namespace"],
@@ -643,6 +651,7 @@ class MasterClient:
             repo=identity["repo"],
             provider=str(identity.get("provider") or ""),
             endpoint=str(identity.get("endpoint") or ""),
+            author_exclusions_supported=author_exclusions_supported,
         )
         return payload
 
@@ -658,6 +667,11 @@ class MasterClient:
         self, target: str, operation: str, payload: dict[str, Any],
     ) -> dict[str, Any]:
         binding = self._binding(target)
+        if "exclude_authors" in payload and not binding.author_exclusions_supported:
+            raise MasterUnavailableError(
+                "master_author_exclusions_unsupported",
+                f"target {binding.target!r} does not advertise author-exclusions support",
+            )
         envelope = {
             "protocol": binding.protocol,
             "namespace": binding.namespace,
@@ -735,6 +749,24 @@ class MasterClient:
 
     def audit(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._repository_operation(target, "audit", payload)
+
+    def subscribe(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "subscribe", payload)
+
+    def inspect_request(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "inspect-request", payload)
+
+    def inspect(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "inspect", payload)
+
+    def events(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "events", payload)
+
+    def acknowledge(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "acknowledge", payload)
+
+    def cancel(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
+        return self._repository_operation(target, "cancel", payload)
 
     def fetch_pr(
         self, repo: str, number: int, *, expected_provider: str | None = None,

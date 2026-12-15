@@ -739,34 +739,6 @@ def _fresh_bound_live_hint(rec: tracking.WorktreeRecord) -> bool | None:
     return bool(live)
 
 
-def _apply_tracking_override(
-    rec: tracking.WorktreeRecord,
-    info: git_ops.WorktreeStateInfo,
-) -> git_ops.WorktreeStateInfo:
-    """Let tracking metadata override ambiguous git-state classification.
-
-    Finalized/complete/completed tracking overrides misleading zero-commit
-    UNUSED or squash-merged WIP classifications (#1447). ``finalize`` verifies
-    upstream content first; ``create-pr`` clears that terminal tracking status.
-
-    A **GONE** worktree's missing checkout is never masked.
-
-    ACTIVE liveness wins over durable finalization: hiding a reopened mux/lock
-    session as COMPLETED would strand its lifecycle controls (bb68/ca29).
-
-    Neither DIRTY state nor a positive ``dirty`` count may be masked.
-    Both checks matter: cached state can retain DIRTY with a zero count;
-    an ORPHAN classification can carry a positive count without DIRTY state.
-
-    Post-finalization edits are new, unlanded content, not a stale classifier
-    view of already-landed work. Masking them as COMPLETED would allow
-    ``cleanup --clean`` to delete them without ``--force``.
-    """
-    from .worktree_git_facts import apply_tracking_override
-
-    return apply_tracking_override(rec, info)
-
-
 def _classify_records(
     records: list[tracking.WorktreeRecord],
     session_ctx: sessions.SessionContext | None = None,
@@ -1150,7 +1122,7 @@ def _classify_one_record(
         fetch=False,
         active_paths=active_paths,
         session_turns=turns,
-        tracking_override=_apply_tracking_override,
+        tracking_override=worktree_git_facts.apply_tracking_override,
     )
 
 
@@ -4542,6 +4514,7 @@ def reap_one(
     """
     # Import the owner directly so cleanup stays cluster-free.
     from . import cleanup_gc_cli as _cleanup_gc_cli
+    from . import worktree_git_facts
 
     _revalidate_cleanup_safety = _self_override("_revalidate_cleanup_safety", _cleanup_gc_cli._revalidate_cleanup_safety)
 
@@ -4601,7 +4574,7 @@ def reap_one(
             default_branch=repo.default_branch,
             active_paths=active_paths,
         )
-        info = _apply_tracking_override(rec, info)
+        info = worktree_git_facts.apply_tracking_override(rec, info)
     elif rec.status == "finalized" and not hydration_catalog.is_dehydrated(rec):
         info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
     else:  # revalidation refuses a dehydrated checkout even with force
