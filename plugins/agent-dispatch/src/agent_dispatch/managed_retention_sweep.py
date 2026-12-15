@@ -303,11 +303,17 @@ def _sweep_bucket(
     candidates: list[Path] = []
     seen_keys: set[str] = set()
     scan_complete = True
+    # Reserve half of the remaining sweep budget for reclaiming discovered debris and
+    # stop scanning once enough aged candidates have been collected for this pass.
+    scan_start = monotonic()
+    remaining_budget = max(0.0, deadline - scan_start)
+    scan_deadline = scan_start + (remaining_budget * 0.5)
+    remaining_slots = max(1, max_entries - len(swept))
     try:
         with os.scandir(bucket) as listing:
             scanned = 0
             for entry in listing:
-                if scanned % _SCAN_CHECK_INTERVAL == 0 and monotonic() >= deadline:
+                if scanned > 0 and scanned % _SCAN_CHECK_INTERVAL == 0 and monotonic() >= scan_deadline:
                     scan_complete = False
                     break
                 scanned += 1
@@ -327,6 +333,9 @@ def _sweep_bucket(
                 if now - entered_at < min_age_seconds:
                     continue
                 candidates.append(candidate)
+                if len(candidates) >= remaining_slots:
+                    scan_complete = False
+                    break
     except OSError as exc:
         _log.warning("unable to scan managed %s directory %s: %s", bucket_name, bucket, exc)
         return

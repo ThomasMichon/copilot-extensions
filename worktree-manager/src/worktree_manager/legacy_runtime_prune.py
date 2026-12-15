@@ -541,7 +541,7 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
                 engine_root / "runtime-references.json",
                 engine_root / "dev-claim.json",
                 engine_root / "engine.pid",
-                engine_root / "running.json",
+                engine_root / "running-version.json",
                 engine_root / ".reference-transaction-leases",
             )
             before_fp = _stat_fingerprint(fp_paths)

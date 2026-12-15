@@ -104,6 +104,8 @@ def _enumerate_linux_proc(
                         encoding="utf-8", errors="replace"
                     )
                     fields = stat_text[stat_text.rindex(")") + 2 :].split()
+                    if fields[0] == "Z":
+                        continue
                     parent, started = int(fields[1]), int(fields[19])
                 except (FileNotFoundError, ProcessLookupError):
                     continue
@@ -183,6 +185,8 @@ def _bounded_enumerate_processes(state: _RunState) -> list[ProcessInfo] | None:
                     (int(entry.pid), int(entry.parent), str(entry.name).casefold())
                 )
                 if not kernel.Process32NextW(snapshot_handle, c.byref(entry)):
+                    if c.get_last_error() != 18:  # ERROR_NO_MORE_FILES
+                        return None
                     break
         finally:
             _close(native, snapshot_handle)
@@ -503,6 +507,28 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
             for text in candidates
         ):
             return True
+        # A live Python/shell/agent process with an unreadable command line (e.g. Windows
+        # readable python.exe/pwsh.exe whose process_command_line() failed) could be
+        # executing a retired snapshot script or venv; fail closed if still alive.
+        exe_base = (
+            proc.exe.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+            if proc.exe
+            else ""
+        )
+        if (
+            proc.cmdline is None
+            and not proc.argv
+            and exe_base
+            and (
+                exe_base.startswith(_POTENTIAL_VENV_EXE_PREFIXES)
+                or _is_python_token(exe_base)
+            )
+        ):
+            try:
+                if state.process_alive(proc.pid):
+                    return True
+            except OSError:
+                return True
         # On POSIX, /proc/<pid>/exe resolves venv symlinks to the shared base interpreter.
         # Retain candidates whenever a live Python process cannot be attributed to a
         # concrete non-matching invocation/script path (relative argv0 or script arg

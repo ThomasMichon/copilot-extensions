@@ -638,36 +638,51 @@ def _prune_managed_runtime_root(
                     continue
                 eligible: list[Path] = []
                 seen_keys: set[str] = set()
+                scan_complete = True
+                # Reserve half of the remaining budget for reclaiming discovered debris and
+                # stop scanning once enough aged candidates fill this pass's entry cap.
+                scan_start = state.monotonic()
+                scan_deadline = scan_start + max(0.0, (state.deadline - scan_start) * 0.5)
+                remaining_slots = max(1, state.max_entries - len(state.removed))
                 try:
-                    for entry in _iter_scandir_bounded(bucket, state):
-                        if not _HEX32_RE.fullmatch(entry.name):
-                            continue
-                        candidate = Path(entry.path)
-                        if indirect(candidate):
-                            state.skip(candidate, "indirect-path")
-                            continue
-                        key = f"{bucket_name}/{entry.name}"
-                        seen_keys.add(key)
-                        entered_at = observed.get(key)
-                        if entered_at is None:
-                            if len(observed) < _MAX_OBSERVED_ENTRIES:
-                                observed[key] = state.now
-                                observed_dirty = True
-                            continue
-                        if state.now - entered_at >= min_age:
-                            eligible.append(candidate)
+                    with os.scandir(bucket) as listing:
+                        scanned = 0
+                        for entry in listing:
+                            if scanned > 0 and scanned % 64 == 0 and state.monotonic() >= scan_deadline:
+                                scan_complete = False
+                                break
+                            scanned += 1
+                            if not _HEX32_RE.fullmatch(entry.name):
+                                continue
+                            candidate = Path(entry.path)
+                            if indirect(candidate):
+                                state.skip(candidate, "indirect-path")
+                                continue
+                            key = f"{bucket_name}/{entry.name}"
+                            seen_keys.add(key)
+                            entered_at = observed.get(key)
+                            if entered_at is None:
+                                if len(observed) < _MAX_OBSERVED_ENTRIES:
+                                    observed[key] = state.now
+                                    observed_dirty = True
+                                continue
+                            if state.now - entered_at >= min_age:
+                                eligible.append(candidate)
+                                if len(eligible) >= remaining_slots:
+                                    scan_complete = False
+                                    break
                 except OSError as exc:
                     state.error(bucket, exc)
                     continue
-                if not state.budget_exhausted:
+                if scan_complete:
                     prefix = f"{bucket_name}/"
                     for stale_key in [
                         k for k in observed if k.startswith(prefix) and k not in seen_keys
                     ]:
                         del observed[stale_key]
                         observed_dirty = True
-                if state.budget_exhausted:
-                    return
+                if not eligible or state.exhausted():
+                    continue
                 sweeping = mr_root / _SWEEPING_DIR
                 for candidate in sorted(eligible):
                     if state.exhausted():

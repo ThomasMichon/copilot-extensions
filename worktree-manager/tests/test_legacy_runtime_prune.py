@@ -1647,3 +1647,151 @@ def test_snapshot_defers_when_state_changes_before_lock(
         entry["path"] == str(snap) and entry["reason"] == "state-changed-before-lock"
         for entry in summary.skipped
     )
+
+
+def test_windows_python_or_shell_without_cmdline_fails_closed(tmp_path: Path) -> None:
+    from worktree_manager import legacy_runtime_prune_refs
+
+    proc_info = footprint_migration_processes.ProcessInfo
+    home = tmp_path / "home"
+    target = home / ".agent-worktrees" / "snapshots" / "0.1.0"
+    target.mkdir(parents=True)
+
+    def make_state(procs: list[footprint_migration_processes.ProcessInfo]) -> legacy_runtime_prune_io._RunState:
+        return legacy_runtime_prune_io._RunState(
+            home=home,
+            now=1_800_000_000.0,
+            monotonic=lambda: 0.0,
+            deadline=60.0,
+            max_entries=100,
+            min_age_seconds=1800.0,
+            uv_on_path=lambda: None,
+            process_alive=lambda _pid: True,
+            group_exists=lambda _pid: False,
+            domain_source=lambda: "test",
+            process_enumerator=lambda: procs,
+            removed=[],
+            skipped=[],
+            errors=[],
+        )
+
+    # Live Windows python.exe or pwsh.exe with unreadable cmdline must fail closed.
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        target, make_state([proc_info(501, 1, r"C:\Python311\python.exe", None)])
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        target, make_state([proc_info(502, 1, r"C:\Program Files\PowerShell\7\pwsh.exe", None)])
+    )
+    # Unrelated OS service binary without cmdline does not block pruning.
+    assert not legacy_runtime_prune_refs._has_live_process_referencing_path(
+        target, make_state([proc_info(503, 1, r"C:\Windows\System32\svchost.exe", None)])
+    )
+
+
+def test_linux_proc_skips_zombie_processes(tmp_path: Path) -> None:
+    from worktree_manager import legacy_runtime_prune_refs
+
+    proc_root = tmp_path / "proc"
+    zombie = proc_root / "601"
+    zombie.mkdir(parents=True)
+    (zombie / "status").write_text("Name:\tdefunct\nUid:\t1000\t1000\t1000\t1000\n", encoding="utf-8")
+    (zombie / "stat").write_text("601 (defunct) Z 1 " + "0 " * 20, encoding="utf-8")
+
+    state = legacy_runtime_prune_io._RunState(
+        home=tmp_path,
+        now=1_800_000_000.0,
+        monotonic=lambda: 0.0,
+        deadline=60.0,
+        max_entries=100,
+        min_age_seconds=1800.0,
+        uv_on_path=lambda: None,
+        process_alive=lambda _pid: True,
+        group_exists=lambda _pid: False,
+        domain_source=lambda: "test",
+        process_enumerator=None,
+        removed=[],
+        skipped=[],
+        errors=[],
+    )
+    procs = legacy_runtime_prune_refs._enumerate_linux_proc(proc_root, 1000, state)
+    assert procs == []
+
+
+def test_nested_dot_venv_posix_symlinks_allowed_during_slot_removal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    slot = tmp_path / "slot"
+    nested_bin = slot / ".venv" / "bin"
+    nested_bin.mkdir(parents=True)
+    nested_lib = slot / ".venv" / "lib"
+    nested_lib.mkdir(parents=True)
+    py_link = nested_bin / "python3"
+    lib64_link = slot / ".venv" / "lib64"
+    escape_link = slot / ".venv" / "escape"
+
+    if sys.platform != "win32":
+        py_link.symlink_to("/usr/bin/python3")
+        lib64_link.symlink_to("lib")
+        escape_link.symlink_to("/etc")
+    else:
+        monkeypatch.setattr(sys, "platform", "linux")
+        real_readlink = os.readlink
+
+        def fake_readlink(p: str | os.PathLike[str]) -> str:
+            if Path(p) == lib64_link:
+                return "lib"
+            if Path(p) == escape_link:
+                return "/etc"
+            return real_readlink(p)
+
+        monkeypatch.setattr(os, "readlink", fake_readlink)
+
+    assert legacy_runtime_prune_io._is_allowed_posix_venv_link(slot, py_link)
+    assert legacy_runtime_prune_io._is_allowed_posix_venv_link(slot, lib64_link)
+    assert not legacy_runtime_prune_io._is_allowed_posix_venv_link(slot, escape_link)
+
+
+def test_engine_slot_defers_when_running_version_marker_appears_before_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    old = now - 3600.0
+    engine_root = home / ".agent-index" / "engine"
+    for ver in ("0.1.0", "1.0.0"):
+        slot = engine_root / "versions" / ver
+        (slot / ".venv" / "bin").mkdir(parents=True)
+        (slot / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+        (slot / ".install-complete.json").write_text(
+            json.dumps({"version": ver, "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
+            encoding="utf-8",
+        )
+        _backdate(slot, old)
+    (engine_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+
+    calls = {"count": 0}
+    real_fp = legacy_runtime_prune_io._stat_fingerprint
+
+    def mutating_fp(paths: tuple[Path, ...]) -> tuple[tuple[int, int, int, int] | None, ...] | None:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            (engine_root / "running-version.json").write_text(
+                json.dumps({"pid": 99999, "version": "0.1.0"}), encoding="utf-8"
+            )
+        return real_fp(paths)
+
+    monkeypatch.setattr(legacy_runtime_prune, "_stat_fingerprint", mutating_fp)
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="legacy",
+        clock=lambda: now,
+        uv_on_path=lambda: None,
+        process_enumerator=lambda: [],
+        process_alive=lambda pid: pid == 99999,
+    )
+    assert (engine_root / "versions" / "0.1.0").exists()
+    assert any(
+        entry["path"] == str(engine_root / "versions" / "0.1.0")
+        and entry["reason"] == "state-changed-before-lock"
+        for entry in summary.skipped
+    )

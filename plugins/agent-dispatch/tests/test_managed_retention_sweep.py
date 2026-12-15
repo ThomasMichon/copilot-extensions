@@ -343,3 +343,50 @@ def test_sweep_bounds_observed_ledger_admission_and_preserves_existing_timestamp
     assert len(swept) == 2
     assert sum(1 for entry in dirs if entry.exists()) == 3
 
+
+def test_sweep_reserves_budget_to_reclaim_partial_page_and_keeps_unvisited_observed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When scanning hits the discovery sub-deadline, discovered aged entries are still swept."""
+    monkeypatch.setattr(managed_retention_sweep, "_SCAN_CHECK_INTERVAL", 2)
+    root = tmp_path / "mr"
+    root.mkdir()
+    t0 = 1_700_900_000.0
+    dirs = []
+    for index in range(6):
+        entry = root / ".deleting" / f"{index:032x}"
+        entry.mkdir(parents=True)
+        (entry / "f.bin").write_bytes(b"x")
+        dirs.append(entry)
+
+    # Pass 1 observes all 6 entries.
+    assert sweep_managed_debris(root, clock=lambda: t0) == ()
+    assert len(managed_retention_sweep._read_observed_ledger(root)) == 6
+
+    # Pass 2: budget=10s (deadline=110s, scan_deadline=105s). Clock advances past scan_deadline
+    # (106s) partway through scanning, but stays well below overall deadline (110s), so the
+    # discovered aged candidates MUST be reclaimed and unvisited observed keys MUST be retained.
+    t1 = t0 + DELETING_MIN_AGE_SECONDS + 10.0
+    calls = {"n": 0}
+
+    def phased_monotonic() -> float:
+        calls["n"] += 1
+        # Initial deadline setup + scan_start see 100.0; during scan check advance to 106.0
+        # (past 105.0 scan_deadline, still before 110.0 overall deadline).
+        if calls["n"] <= 4:
+            return 100.0
+        return 106.0
+
+    swept = sweep_managed_debris(
+        root,
+        clock=lambda: t1,
+        monotonic=phased_monotonic,
+        budget_seconds=10.0,
+        max_entries=10,
+    )
+    assert len(swept) >= 1
+    assert sum(1 for entry in dirs if entry.exists()) < 6
+    remaining_ledger = managed_retention_sweep._read_observed_ledger(root)
+    assert len(remaining_ledger) == sum(1 for entry in dirs if entry.exists())
+
+

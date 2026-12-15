@@ -368,6 +368,10 @@ def _is_allowed_posix_venv_link(root: Path, path: Path) -> bool:
         rel = path.relative_to(root).parts
     except ValueError:
         return False
+    # Support both direct venv roots (bin/python, lib64) and nested slot
+    # layouts (<slot>/.venv/bin/python, <slot>/.venv/lib64).
+    if len(rel) >= 2 and rel[0] in (".venv", "venv"):
+        rel = rel[1:]
     if len(rel) == 1 and rel[0] == "lib64":
         try:
             return os.readlink(path) == "lib"
