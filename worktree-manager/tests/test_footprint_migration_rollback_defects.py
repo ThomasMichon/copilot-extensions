@@ -1784,6 +1784,20 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         "auth:\n  kind: entra\n  resource: https://example.invalid\n"
         "  cache:\n    scope: shared\n",
     )
+    # String cache policy (cache: memory) is valid and stateless.
+    str_cache_cfg = home / "configs" / "string-cache.mcp.yaml"
+    write(
+        str_cache_cfg,
+        "name: string-cache\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "auth:\n  kind: entra\n  resource: https://example.invalid\n  cache: memory\n",
+    )
+    # server.url_secrets with redirected token-cache must fail closed.
+    url_secret_cfg = home / "configs" / "url-secret.mcp.yaml"
+    write(
+        url_secret_cfg,
+        "name: url-secret\nserver:\n  type: http\n  url: https://example.invalid/{tok}\n"
+        "  url_secrets:\n    tok:\n      kind: entra\n      cache: shared\n",
+    )
     bad_cache_cfg = home / "configs" / "custom-cache.mcp.yaml"
     write(
         bad_cache_cfg,
@@ -1813,6 +1827,7 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         32043: ({**base_env, "AGENT_MCP_HOME": str(redirected_cache_home)}, steady_start_ns),
         32044: ({**base_env, "AGENT_MCP_HOME": str(redirected_cache_home)}, steady_start_ns),
         32045: ({**base_env, "AGENT_MCP_HOME": str(redirected_token_home)}, steady_start_ns),
+        32046: ({**base_env, "AGENT_MCP_HOME": str(redirected_token_home)}, steady_start_ns),
     }
     monkeypatch.setattr(
         hosted_mod,
@@ -1966,6 +1981,11 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
                 mcp_posix_py, "-I", "-S", "-B", str(mcp_bootstrap), mcp_cmd_errors,
                 "run", "agent-mcp", "agent-mcp-runtime", "agent_mcp", "--", "forward", "named",
             ),
+        ),
+        # String cache policy (cache: memory) is valid and stateless.
+        ProcessInfo(
+            pid=31024, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{str_cache_cfg}"',
         ),
     ]
     for proc in hosted_cases:
@@ -2178,6 +2198,11 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
             pid=32045, parent=1, exe=mcp_win_py,
             cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{shared_token_cfg}"',
         ),
+        # server.url_secrets with redirected token-cache -> fail closed.
+        ProcessInfo(
+            pid=32046, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{url_secret_cfg}"',
+        ),
     ]
     for proc in non_hosted_cases:
         assert services.hosted_session(proc, home=home) is False, proc.cmdline
@@ -2226,20 +2251,36 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
     assert blocked["outcome"] == "stopped-before-copy", blocked
 
     # End-to-end apply succeeds with the full stateless cmd -> pwsh -> python launch chain running,
-    # migrates durable bridge config, and excludes the rebuildable catalog-cache directory.
+    # migrates durable bridge config, excludes catalog-cache, and subsequent rollback planning
+    # still recognizes the pre-copy outgoing launcher as hosted (no incoming-writers refusal).
+    pre_copy_start_ns = time.time_ns() - 10_000_000_000
+    os.utime(stateless_cfg, ns=(pre_copy_start_ns - 5_000_000_000, pre_copy_start_ns - 5_000_000_000))
+    os.utime(mcp_root / "overrides", ns=(pre_copy_start_ns - 5_000_000_000, pre_copy_start_ns - 5_000_000_000))
+    bare_cmd = ProcessInfo(
+        pid=33004, parent=1, exe=r"C:\Windows\System32\cmd.exe",
+        cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {cfg_str}"',
+    )
+    custom_contexts[33004] = (base_env, pre_copy_start_ns)
     world = World(home)
     world.running["live-mcp-cmd"] = cmd_parent
+    world.running["live-mcp-bare-cmd"] = bare_cmd
     world.running["live-mcp-pwsh"] = pwsh_mid
     world.running["live-mcp-bridge"] = py_child
     footprints = FakeFootprints(home, DISPATCH)
     applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
     assert applied["outcome"] == "applied", applied
-    assert {"live-mcp-cmd", "live-mcp-pwsh", "live-mcp-bridge"} <= set(world.running)
+    assert {"live-mcp-cmd", "live-mcp-bare-cmd", "live-mcp-pwsh", "live-mcp-bridge"} <= set(world.running)
     apps = home / ".copilot-extensions" / "apps"
     assert (apps / "agent-mcp" / "bridges" / "example.mcp.yaml").read_text(encoding="utf-8") == (
         "name: example\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
     )
     assert not (apps / "agent-mcp" / "catalog-cache").exists()
+    # Rollback plan after forward apply must not reject the pre-copy outgoing launcher.
+    rollback_plan = run(
+        migration.plan, home, world.steps(footprints), enumerator=world.enumerate,
+    )
+    assert rollback_plan["direction"] == "new-to-legacy", rollback_plan
+    assert not any(r.get("reason") == "incoming-writers-running" for r in rollback_plan.get("refusals", [])), rollback_plan
 
 
 def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
@@ -2418,6 +2459,49 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     link_directory(retarget_link, retarget_migrated_target)
     clock[0] = 300.5  # still well within 5.0s TTL!
     assert services.hosted_session(retarget_proc, home=retarget_home, cache=retarget_cache) is False
+
+    # Config symlink/linked-dir retargeted to an older stateless file after startup MUST fail closed.
+    cfg_retarget_home = home / "cfg-retarget-case"
+    old_stateless_dir = cfg_retarget_home / "old-stateless"
+    old_stateless_cfg = old_stateless_dir / "demo.mcp.yaml"
+    write(old_stateless_cfg, "name: demo\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    very_old_ts = old_stateless_cfg.stat().st_mtime_ns - 20_000_000_000
+    os.utime(old_stateless_cfg, ns=(very_old_ts, very_old_ts))
+    stateful_dir = cfg_retarget_home / "stateful-dir"
+    write(
+        stateful_dir / "demo.mcp.yaml",
+        "name: demo\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n",
+    )
+    cfg_link_dir = cfg_retarget_home / "active-cfg"
+    link_directory(cfg_link_dir, stateful_dir)
+    (cfg_retarget_home / ".agent-mcp" / "overrides").mkdir(parents=True, exist_ok=True)
+    os.utime(
+        cfg_retarget_home / ".agent-mcp" / "overrides",
+        ns=(very_old_ts, very_old_ts),
+    )
+    cfg_start_ns = very_old_ts + 5_000_000_000
+    # After startup: retarget directory link from stateful_dir -> pre-existing older old_stateless_dir!
+    if cfg_link_dir.is_symlink():
+        cfg_link_dir.unlink()
+    else:
+        os.rmdir(cfg_link_dir)
+    link_directory(cfg_link_dir, old_stateless_dir)
+    cfg_retarget_env = {"HOME": str(cfg_retarget_home), "USERPROFILE": str(cfg_retarget_home)}
+    cfg_retarget_proc = ProcessInfo(
+        pid=35008, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{cfg_link_dir / "demo.mcp.yaml"}"',
+    )
+    cfg_retarget_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (cfg_retarget_env, cfg_start_ns),
+    )
+    assert services.hosted_session(cfg_retarget_proc, home=cfg_retarget_home, cache=cfg_retarget_cache) is False
+
+    # On Windows, HOME alone without USERPROFILE or HOMEDRIVE+HOMEPATH must NOT resolve a profile.
+    if os.name == "nt":
+        assert hosted_mod._process_profile_home({"HOME": str(home)}) is None
+        assert hosted_mod._process_profile_home({"USERPROFILE": str(home)}) == Path(os.path.abspath(str(home)))
 
     # Unresolved target backs off instead of hitting context_reader on every 0.5s poll.
     env_calls = 0
