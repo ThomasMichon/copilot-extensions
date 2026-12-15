@@ -248,7 +248,11 @@ class ReplayObserver:
                 **authority,
             ), **authority)
 
-        def capture_batch(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
+        def capture_batch(
+            reads: list[tuple[ObservationTarget, PRSnapshot | None]],
+            *,
+            on_committed: Callable[[list[TargetKey]], None] | None = None,
+        ) -> None:
             nonlocal backpressured
             keys = list(dict.fromkeys(_prepare_one(target, snapshot) for target, snapshot in reads))
             if not keys or (backpressured and not inventoried):
@@ -273,10 +277,15 @@ class ReplayObserver:
                                 raise
                             backpressured = True
                             break
+                        if on_committed is not None:
+                            on_committed([key])
                         if inventoried:
                             prepared.pop(key, None)
                             prepared_ancestry.pop(key, None)
                     return
+            else:
+                if on_committed is not None:
+                    on_committed(keys)
             if inventoried:
                 for k in keys:
                     prepared.pop(k, None)
@@ -386,18 +395,17 @@ class ReplayObserver:
             completed_keys: set[TargetKey] = set()
             deferred_keys: set[TargetKey] = set()
 
+            def _record_committed(committed_keys: list[TargetKey]) -> None:
+                for key in committed_keys:
+                    if key not in completed_keys:
+                        completed_keys.add(key)
+                        completed[0 if key in member_keys else 1] += 1
+
             def progress(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
-                key = (target.account, target.repo, target.number)
-                completed_keys.add(key)
-                completed[0 if key in member_keys else 1] += 1
-                capture(target, snapshot)
+                capture_batch([(target, snapshot)], on_committed=_record_committed)
 
             def progress_batch(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
-                for target, _snapshot in reads:
-                    key = (target.account, target.repo, target.number)
-                    completed_keys.add(key)
-                    completed[0 if key in member_keys else 1] += 1
-                capture_batch(reads)
+                capture_batch(reads, on_committed=_record_committed)
 
             targets = [repository_targets[key] for key in selected]
             result = {}
