@@ -900,7 +900,10 @@ def promoted_acquisition_contexts(
     from ._promoted_payload import acquire_promoted_override
 
     with ExitStack() as stack:
-        override = stack.enter_context(acquire_promoted_override())
+        suppressed, override = stack.enter_context(acquire_promoted_override())
+        if suppressed:
+            yield {}
+            return
         if override is None:
             # When a temporary lease expired or was released and no standing override exists,
             # retire ledger-owned checkout overlays (including the fallback checkout for user-

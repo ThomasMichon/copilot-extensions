@@ -8,14 +8,12 @@ import json
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
-from typing import Any
 
-from . import config as cfg
-from . import reconcile, services as svc, update_cli, update_stage
-from .reconcile_deployment import execution_diagnostic, run_plan_step
+from . import reconcile, update_cli, update_stage
+from .reconcile_deployment import execution_diagnostic
 
 
-def add_parsers(sub: Any) -> None:
+def add_parsers(sub) -> None:
     parser = sub.add_parser("launch-update", help="Submit durable native launch maintenance", allow_abbrev=False)
     parser.add_argument("phase", choices=("bootstrap", "reconcile", "staged", "automatic"))
     parser.add_argument("--status", help="Staged acquisition status path")
@@ -30,9 +28,7 @@ def add_parsers(sub: Any) -> None:
     parser.add_argument("--with-reconcile", action="store_true", help="Include automatic reconciliation")
 
 
-def _staged_snapshot(path: Path) -> tuple[dict[str, Any], str]:
-    from ._promoted_payload import effective_repo_context, promoted_marketplace_scope
-
+def _staged_snapshot(path: Path) -> tuple[dict, str]:
     content = path.read_bytes()
     if len(content) > 1024 * 1024:
         raise ValueError("Staged status exceeds the protocol limit")
@@ -44,16 +40,11 @@ def _staged_snapshot(path: Path) -> tuple[dict[str, Any], str]:
             raise ValueError(f"Staged acquisition has an invalid {field}")
     if not isinstance(status.get("plugin_changed"), bool):
         raise ValueError("Staged acquisition has no boolean change decision")
-    with promoted_marketplace_scope(
-        home=reconcile._home(),
-        copilot_home=reconcile._copilot_home(),
-        repo_dir=effective_repo_context(),
-    ):
-        payload, _layout = update_stage.discover_plugin_dir()
-        if payload is None or not reconcile._same_path(Path(status.get("plugin_dir", "")), payload):
-            raise ValueError("Staged acquisition no longer names the installed payload")
-        identity = content + b"\0" + str(payload.resolve()).encode("utf-8")
-        identity += b"\0" + update_stage.fingerprint(payload).encode("utf-8")
+    payload, _layout = update_stage.discover_plugin_dir()
+    if payload is None or not reconcile._same_path(Path(status.get("plugin_dir", "")), payload):
+        raise ValueError("Staged acquisition no longer names the installed payload")
+    identity = content + b"\0" + str(payload.resolve()).encode("utf-8")
+    identity += b"\0" + update_stage.fingerprint(payload).encode("utf-8")
     return status, hashlib.sha256(identity).hexdigest()
 
 
@@ -107,25 +98,16 @@ def _log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def _apply(update: dict[str, Any], *, staged: bool = False) -> dict[str, Any]:
-    from ._promoted_payload import effective_repo_context, promoted_marketplace_scope
-
+def _apply(update: dict, *, staged: bool = False) -> dict:
     service = update.get("service", "?")
-    with promoted_marketplace_scope(
-        home=reconcile._home(),
-        copilot_home=reconcile._copilot_home(),
-        repo_dir=effective_repo_context(),
-    ):
-        diagnostic = execution_diagnostic(update, staged=staged)
-        if diagnostic:
-            _log(f"launch: {service} [{diagnostic['reason']}] {diagnostic['message']}")
-            return {"service": service, "ok": False, "returncode": 3, "diagnostic": diagnostic}
-        _log(f"launch: {service} starting")
-        step_update = {**update, "_staged": True} if staged else update
-        runner = getattr(reconcile, "_run_plan_step", run_plan_step)
-        code = int(runner(update["argv"], step_update, _log, output_fd=2))
-        _log(f"launch: {service} {'done' if code == 0 else 'failed'} (exit {code})")
-        return {"service": service, "ok": code == 0, "returncode": code}
+    diagnostic = execution_diagnostic(update, staged=staged)
+    if diagnostic:
+        _log(f"launch: {service} [{diagnostic['reason']}] {diagnostic['message']}")
+        return {"service": service, "ok": False, "returncode": 3, "diagnostic": diagnostic}
+    _log(f"launch: {service} starting")
+    code = reconcile._run_plan_step(update["argv"], update, _log, output_fd=2)
+    _log(f"launch: {service} {'done' if code == 0 else 'failed'} (exit {code})")
+    return {"service": service, "ok": code == 0, "returncode": code}
 
 
 def _execute(args: argparse.Namespace) -> int:
@@ -146,12 +128,12 @@ def _execute_automatic(args: argparse.Namespace) -> int:
     results = []
     diagnostics = []
 
-    def run_phase(phase: str, **options: Any) -> int:
+    def run_phase(phase: str, **options) -> int:
         selected = argparse.Namespace(
             phase=phase, status=None, snapshot=None, defer_worktrees=False,
         )
         vars(selected).update(options)
-        buffer: Any = _ProtocolBuffer()  # type: ignore[no-untyped-call]
+        buffer = _ProtocolBuffer()
         with redirect_stdout(buffer):
             code = _execute(selected)
         result = json.loads(buffer.getvalue())
@@ -201,68 +183,62 @@ def _execute_phase(args: argparse.Namespace) -> int:
         args.apply = True
         args.installer_output_fd = 2
         return update_cli.cmd_reconcile_plugins(args)
-    from ._promoted_payload import effective_repo_context, promoted_marketplace_scope
-
-    repo_dir = effective_repo_context()
     executed = []
-    with promoted_marketplace_scope(
-        home=reconcile._home(), copilot_home=reconcile._copilot_home(), repo_dir=repo_dir,
-    ):
-        if args.phase == "bootstrap":
-            plan = update_cli._core_helper("plan_pre_launch", update_cli.plan_pre_launch)()
-            for diagnostic in plan.get("diagnostics", []):
-                _log(f"launch: [{diagnostic.get('reason')}] {diagnostic.get('message')}")
-            if plan.get("action") == "self-update":
-                for update in plan.get("updates", []):
-                    if args.defer_worktrees and update.get("service") == "agent-worktrees":
-                        _log("launch: agent-worktrees deferred to the staged request")
-                        continue
-                    # Repository bootstrap services do not inherit runtime-only unsets.
-                    update.setdefault("unset_environment", [])
-                    executed.append(_apply(update))
-                remaining = update_cli._core_helper("plan_pre_launch", update_cli.plan_pre_launch)()
-                if remaining.get("action") == "self-update":
-                    _log("launch: still stale after update; continuing with existing runtime")
-        else:
-            _prior, stage_path, stage_lock = update_stage.application_status(Path(args.status))
-            status, digest = _staged_snapshot(Path(args.status))
-            if digest != args.snapshot:
-                raise ValueError("Staged source changed after submission; acquire a new result")
-            if status.get("runtime_apply_blocked"):
-                raise ValueError(f"Staged runtime apply blocked: {status['runtime_apply_blocked']}")
-            if status.get("plugin_changed") is True:
-                payload, _layout = update_stage.discover_plugin_dir()
-                if payload is None:
-                    raise ValueError("Staged payload disappeared")
-                environment, root = reconcile.runtime_installer_environment(
-                    "agent-worktrees", payload, base={},
+    if args.phase == "bootstrap":
+        plan = update_cli._core_helper("plan_pre_launch", update_cli.plan_pre_launch)()
+        for diagnostic in plan.get("diagnostics", []):
+            _log(f"launch: [{diagnostic.get('reason')}] {diagnostic.get('message')}")
+        if plan.get("action") == "self-update":
+            for update in plan.get("updates", []):
+                if args.defer_worktrees and update.get("service") == "agent-worktrees":
+                    _log("launch: agent-worktrees deferred to the staged request")
+                    continue
+                # Repository bootstrap services do not inherit runtime-only unsets.
+                update.setdefault("unset_environment", [])
+                executed.append(_apply(update))
+            remaining = update_cli._core_helper("plan_pre_launch", update_cli.plan_pre_launch)()
+            if remaining.get("action") == "self-update":
+                _log("launch: still stale after update; continuing with existing runtime")
+    else:
+        _prior, stage_path, stage_lock = update_stage.application_status(Path(args.status))
+        status, digest = _staged_snapshot(Path(args.status))
+        if digest != args.snapshot:
+            raise ValueError("Staged source changed after submission; acquire a new result")
+        if status.get("runtime_apply_blocked"):
+            raise ValueError(f"Staged runtime apply blocked: {status['runtime_apply_blocked']}")
+        if status.get("plugin_changed") is True:
+            payload, _layout = update_stage.discover_plugin_dir()
+            if payload is None:
+                raise ValueError("Staged payload disappeared")
+            environment, root = reconcile.runtime_installer_environment(
+                "agent-worktrees", payload, base={},
+            )
+            if not reconcile._same_path(Path(status.get("runtime_root", "")), root):
+                raise ValueError("Staged runtime installation changed")
+            installer = next((
+                payload / "scripts" / name for name in update_cli.svc._preferred_installer_order()
+                if (payload / "scripts" / name).is_file()
+            ), None)
+            command = update_cli._build_installer_argv(installer, install_dir=root) if installer else None
+            if command is None:
+                raise ValueError("Staged payload has no supported installer")
+            argv = command[1]
+            if installer.suffix == ".ps1":
+                argv.insert(1, "-NoProfile")
+            project = update_cli.cfg.active_project()
+            if project:
+                argv += ["-ProjectName" if installer.suffix == ".ps1" else "--project-name", project]
+            applied_fingerprint = update_stage.fingerprint(payload)
+            executed.append(_apply({
+                "service": "agent-worktrees", "phase": "runtime",
+                "payload_root": str(payload), "runtime_root": str(root),
+                "runtime_freshness": status.get("runtime_freshness"),
+                "environment": environment,
+                "unset_environment": list(reconcile._RUNTIME_ENV_UNSET), "argv": argv,
+            }, staged=True))
+            if executed[-1]["ok"] and stage_lock is not None:
+                update_stage.acknowledge_applied(
+                    status, payload, root, applied_fingerprint, status=stage_path, lock=stage_lock,
                 )
-                if not reconcile._same_path(Path(status.get("runtime_root", "")), root):
-                    raise ValueError("Staged runtime installation changed")
-                installer = next((
-                    payload / "scripts" / name for name in svc._preferred_installer_order()
-                    if (payload / "scripts" / name).is_file()
-                ), None)
-                command = update_cli._build_installer_argv(installer, install_dir=root) if installer else None
-                if installer is None or command is None:
-                    raise ValueError("Staged payload has no supported installer")
-                argv = command[1]
-                if installer.suffix == ".ps1":
-                    argv.insert(1, "-NoProfile")
-                project = cfg.active_project()
-                if project:
-                    argv += ["-ProjectName" if installer.suffix == ".ps1" else "--project-name", project]
-                applied_fingerprint = update_stage.fingerprint(payload)
-                executed.append(_apply({
-                    "service": "agent-worktrees", "phase": "runtime",
-                    "payload_root": str(payload), "runtime_root": str(root),
-                    "runtime_freshness": status.get("runtime_freshness"),
-                    "environment": environment,
-                    "unset_environment": list(reconcile._RUNTIME_ENV_UNSET), "argv": argv,
-                }, staged=True))
-                if executed[-1]["ok"] and stage_lock is not None:
-                    update_stage.acknowledge_applied(
-                        status, payload, root, applied_fingerprint, status=stage_path, lock=stage_lock,
-                    )
     print(json.dumps({"action": "launch-update", "phase": args.phase, "executed": executed}))
     return 1 if any(not item["ok"] for item in executed) else 0

@@ -4,13 +4,11 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
-import functools
 import json
 import os
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import ParamSpec, TypeVar
 
 from plugin_resolve import (
     PROMOTED_MARKETPLACE_NAME,
@@ -25,9 +23,6 @@ from plugin_resolve.promoted_override import (
     OVERRIDE_ENV,
     resolve_leased_promoted_marketplace_override,
 )
-
-_P = ParamSpec("_P")
-_R = TypeVar("_R")
 
 
 @dataclass(frozen=True)
@@ -44,13 +39,12 @@ class _ScopeEntry:
     key: _ScopeKey
     active: bool
     override: PromotedMarketplaceOverride | None
+    suppressed: bool = False
     machine_override: PromotedMarketplaceOverride | None = None
     leases: contextlib.ExitStack | None = None
-    external_overrides: dict[str, PromotedMarketplaceOverride] = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        if self.external_overrides is None:
-            self.external_overrides = {}
+    external_overrides: dict[str, PromotedMarketplaceOverride] = field(
+        default_factory=dict
+    )
 
 
 _ACTIVE_SCOPE: contextvars.ContextVar[_ScopeEntry | None] = contextvars.ContextVar(
@@ -174,7 +168,9 @@ def promoted_marketplace_scope(
         return
 
     if not key.override_env and not _same_path(copilot_home, home / ".copilot"):
-        token = _ACTIVE_SCOPE.set(_ScopeEntry(key=key, active=False, override=None))
+        token = _ACTIVE_SCOPE.set(
+            _ScopeEntry(key=key, active=False, override=None, suppressed=True)
+        )
         try:
             yield None
         finally:
@@ -247,6 +243,7 @@ def promoted_marketplace_scope(
                 key=key,
                 active=override is not None,
                 override=override,
+                suppressed=False,
                 machine_override=machine_override,
                 leases=lease_stack,
                 external_overrides=externals,
@@ -259,22 +256,88 @@ def promoted_marketplace_scope(
 
 
 @contextlib.contextmanager
-def acquire_promoted_override() -> Iterator[PromotedMarketplaceOverride | None]:
-    """Yield the enclosing scope's leased machine override, or lease one fresh."""
+def acquire_promoted_override() -> Iterator[tuple[bool, PromotedMarketplaceOverride | None]]:
+    """Yield ``(suppressed, machine_override)`` from an enclosing scope or a fresh lease."""
     entry = _ACTIVE_SCOPE.get()
     if entry is not None:
-        yield entry.machine_override
+        yield entry.suppressed, entry.machine_override
         return
     with resolve_leased_promoted_marketplace_override() as override:
-        yield override
+        yield False, override
 
 
-def active_scoped_machine_override() -> tuple[bool, PromotedMarketplaceOverride | None]:
-    """Return ``(in_scope, machine_override)`` when inside an active promoted scope."""
-    entry = _ACTIVE_SCOPE.get()
-    if entry is None:
+def scoped_promoted_plugin_dir(
+    name: str, *, home: Path, copilot_home: Path
+) -> tuple[bool, Path | None]:
+    """Return ``(override_active, plugin_dir)`` from an already-held promoted scope.
+
+    Never opens or closes a transient read lease: returns ``(False, None)`` when no
+    matching enclosing ``promoted_marketplace_scope`` is active.
+    """
+    key = _current_scope_key(home=home, copilot_home=copilot_home)
+    existing = _ACTIVE_SCOPE.get()
+    if (
+        existing is None
+        or existing.key.home != key.home
+        or existing.key.copilot_home != key.copilot_home
+        or existing.key.override_env != key.override_env
+        or existing.key.disable_env != key.disable_env
+        or not existing.active
+        or existing.override is None
+    ):
         return False, None
-    return True, entry.machine_override
+    return True, existing.override.plugin_dir(name)
+
+
+def namespaced_cell_active(name: str) -> bool:
+    """Return True when ``name`` uses a namespaced installation cell (skip promoted override)."""
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+        return True
+    from . import reconcile
+    from .reconcile_application_footprint import is_application_footprint_managed
+
+    if is_application_footprint_managed(name, reconcile._home()):
+        return False
+    installed = reconcile.core_installed_payload_dir(name)
+    if installed is None:
+        return False
+    if reconcile.installation_cell_eligibility(name, installed) is not True:
+        return False
+    try:
+        resolution = reconcile.resolve_runtime_installation(name, installed)
+    except (OSError, ValueError):
+        return True
+    return resolution.context is not None
+
+
+def find_installed_worktrees_plugin_dir(
+    *, home: Path, copilot_home: Path, marketplace: str
+) -> Path | None:
+    """Locate the agent-worktrees plugin (active promoted scope or Copilot CLI install tree)."""
+    if not namespaced_cell_active("agent-worktrees"):
+        active, promoted = scoped_promoted_plugin_dir(
+            "agent-worktrees", home=home, copilot_home=copilot_home,
+        )
+        if active:
+            return promoted
+    plugins_root = copilot_home / "installed-plugins"
+    candidate = plugins_root / marketplace / "agent-worktrees"
+    if candidate.is_dir() and (candidate / "plugin.json").exists():
+        return candidate
+    direct = plugins_root / "_direct"
+    if direct.is_dir():
+        for entry in direct.iterdir():
+            if entry.is_dir() and "agent-worktrees" in entry.name and (entry / "plugin.json").exists():
+                return entry
+    if plugins_root.is_dir():
+        for pj in plugins_root.rglob("plugin.json"):
+            try:
+                data = json.loads(pj.read_text(encoding="utf-8"))
+                if isinstance(data, dict) and data.get("name") == "agent-worktrees":
+                    return pj.parent
+            except (OSError, UnicodeError, ValueError):
+                continue
+    return None
 
 
 def effective_repo_context() -> Path | None:
@@ -315,140 +378,3 @@ def run_with_promoted_marketplace_scope(
     except PromotedOverrideError as error:
         output.err(f"Promoted-footprint override error: {error}")
         return 1
-
-
-def scoped_promoted_marketplace(
-    home_fn: Callable[[], Path],
-    copilot_home_fn: Callable[[], Path],
-    *,
-    repo_dir_from_first_arg: bool = False,
-) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
-    """Decorate a multi-plugin operation so it leases and validates the override once."""
-    def decorator(fn: Callable[_P, _R]) -> Callable[_P, _R]:
-        @functools.wraps(fn)
-        def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-            repo_dir: Path | None = None
-            if repo_dir_from_first_arg:
-                candidate = args[0] if args else kwargs.get("repo_dir")
-                if isinstance(candidate, Path):
-                    repo_dir = candidate
-            with promoted_marketplace_scope(
-                home=home_fn(), copilot_home=copilot_home_fn(), repo_dir=repo_dir
-            ):
-                return fn(*args, **kwargs)
-
-        return wrapper
-
-    return decorator
-
-
-def resolve_active_promoted_marketplace(
-    *, home: Path, copilot_home: Path, repo_dir: Path | None = None
-) -> PromotedMarketplaceOverride | None:
-    """Return the validated promoted marketplace override for this context, or ``None``."""
-    with promoted_marketplace_scope(
-        home=home, copilot_home=copilot_home, repo_dir=repo_dir
-    ) as override:
-        return override
-
-
-def promoted_payload_dir(
-    name: str, *, home: Path, copilot_home: Path
-) -> tuple[bool, Path | None]:
-    """Return ``(override_active, plugin_dir)`` for ``name``.
-
-    When an override is active, returns ``(True, override.plugin_dir(name))`` so
-    callers never silently fall back to a stale ``~/.copilot/installed-plugins``
-    copy if ``name`` is absent from the promoted marketplace.
-    """
-    key = _current_scope_key(home=home, copilot_home=copilot_home)
-    existing = _ACTIVE_SCOPE.get()
-    if (
-        existing is not None
-        and existing.key.home == key.home
-        and existing.key.copilot_home == key.copilot_home
-        and existing.key.override_env == key.override_env
-        and existing.key.disable_env == key.disable_env
-    ):
-        if not existing.active or existing.override is None:
-            return False, None
-        return True, existing.override.plugin_dir(name)
-    with promoted_marketplace_scope(home=home, copilot_home=copilot_home) as override:
-        if override is None:
-            return False, None
-        return True, override.plugin_dir(name)
-
-
-def installed_payload_dir(
-    name: str, *, home: Path, copilot_home: Path, marketplace: str
-) -> Path | None:
-    """Locate an installed plugin payload (promoted override, marketplace, or _direct)."""
-    active, promoted = promoted_payload_dir(name, home=home, copilot_home=copilot_home)
-    if active:
-        return promoted
-    mkt = copilot_home / "installed-plugins" / marketplace / name
-    if (mkt / "plugin.json").is_file():
-        return mkt
-    direct = copilot_home / "installed-plugins" / "_direct"
-    if direct.is_dir():
-        for entry in sorted(direct.iterdir()):
-            manifest = entry / "plugin.json"
-            if not manifest.is_file():
-                continue
-            try:
-                data = json.loads(manifest.read_text(encoding="utf-8"))
-            except (OSError, UnicodeError, ValueError):
-                continue
-            if isinstance(data, dict) and data.get("name") == name:
-                return entry
-    return None
-
-
-def core_installed_payload_dir(
-    name: str, *, home: Path, copilot_home: Path, marketplace: str
-) -> Path | None:
-    """Locate only the canonical copilot-extensions marketplace payload."""
-    active, promoted = promoted_payload_dir(name, home=home, copilot_home=copilot_home)
-    if active:
-        return promoted
-    payload = copilot_home / "installed-plugins" / marketplace / name
-    return payload if (payload / "plugin.json").is_file() else None
-
-
-def expected_core_payload_dir(
-    name: str, *, home: Path, copilot_home: Path, marketplace: str
-) -> Path | None:
-    """Return the authoritative core payload path for cell-eligibility validation."""
-    active, promoted = promoted_payload_dir(name, home=home, copilot_home=copilot_home)
-    if active:
-        return promoted
-    return copilot_home / "installed-plugins" / marketplace / name
-
-
-def find_installed_worktrees_plugin_dir(
-    *, home: Path, copilot_home: Path, marketplace: str
-) -> Path | None:
-    """Locate the agent-worktrees plugin (promoted override or Copilot CLI install tree)."""
-    active, promoted = promoted_payload_dir(
-        "agent-worktrees", home=home, copilot_home=copilot_home
-    )
-    if active:
-        return promoted
-    plugins_root = copilot_home / "installed-plugins"
-    candidate = plugins_root / marketplace / "agent-worktrees"
-    if candidate.is_dir() and (candidate / "plugin.json").exists():
-        return candidate
-    direct = plugins_root / "_direct"
-    if direct.is_dir():
-        for entry in direct.iterdir():
-            if entry.is_dir() and "agent-worktrees" in entry.name and (entry / "plugin.json").exists():
-                return entry
-    if plugins_root.is_dir():
-        for pj in plugins_root.rglob("plugin.json"):
-            try:
-                data = json.loads(pj.read_text(encoding="utf-8"))
-                if isinstance(data, dict) and data.get("name") == "agent-worktrees":
-                    return pj.parent
-            except (OSError, UnicodeError, ValueError):
-                continue
-    return None

@@ -367,15 +367,23 @@ def read_installed_plugins() -> list[str]:
 # --------------------------------------------------------------------------
 
 def installed_payload_dir(name: str) -> Path | None:
-    """Locate an installed plugin payload (promoted override, marketplace, or _direct)."""
-    from ._promoted_payload import installed_payload_dir as _resolve
-    return _resolve(name, home=_home(), copilot_home=_copilot_home(), marketplace=MARKETPLACE)
+    """Locate an installed plugin payload (marketplace or _direct layout)."""
+    mkt = _copilot_home() / "installed-plugins" / MARKETPLACE / name
+    if (mkt / "plugin.json").is_file():
+        return mkt
+    direct = _copilot_home() / "installed-plugins" / "_direct"
+    if direct.is_dir():
+        for d in sorted(direct.iterdir()):
+            data = _read_json(d / "plugin.json")
+            if data and data.get("name") == name:
+                return d
+    return None
 
 
 def core_installed_payload_dir(name: str) -> Path | None:
     """Locate only the canonical copilot-extensions marketplace payload."""
-    from ._promoted_payload import core_installed_payload_dir as _resolve
-    return _resolve(name, home=_home(), copilot_home=_copilot_home(), marketplace=MARKETPLACE)
+    payload = _copilot_home() / "installed-plugins" / MARKETPLACE / name
+    return payload if (payload / "plugin.json").is_file() else None
 
 
 def payload_version(plugin_dir: Path) -> str | None:
@@ -407,10 +415,7 @@ def installation_cell_eligibility(
     """
     if not name.startswith("agent-"):
         return False
-    from ._promoted_payload import expected_core_payload_dir
-    expected = expected_core_payload_dir(name, home=_home(), copilot_home=_copilot_home(), marketplace=MARKETPLACE)
-    if expected is None:
-        return False
+    expected = _copilot_home() / "installed-plugins" / MARKETPLACE / name
     try:
         if plugin_dir.resolve() != expected.resolve():
             return False
@@ -419,11 +424,18 @@ def installation_cell_eligibility(
     manifest = plugin_dir / "plugin.json"
     if not manifest.is_file():
         return None
-    data = _read_json(manifest)
-    if data is None:
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
         return None
     scope = data.get("runtimeScope")
-    return False if scope == "none" else True if scope in {"universal", "machine-gated"} else None
+    if scope == "none":
+        return False
+    if scope in {"universal", "machine-gated"}:
+        return True
+    return None
 
 
 # --------------------------------------------------------------------------
@@ -1180,33 +1192,28 @@ def running_version_lag(repo_dir: Path) -> list[dict[str, Any]]:
         names = read_enabled_plugins(repo_dir, include_self=True)
     except Exception:
         return lags
-    from ._promoted_payload import promoted_marketplace_scope
-    try:
-        with promoted_marketplace_scope(home=_home(), copilot_home=_copilot_home(), repo_dir=repo_dir):
-            for name in names:
-                try:
-                    pdir = core_installed_payload_dir(name)
-                    if pdir is None:
-                        continue
-                    payload = payload_version(pdir)
-                    _, root = runtime_installer_environment(name, pdir)
-                    record = _runtime_running_record(name, root)
-                    running = str(record["version"]) if record else None
-                    drift = runtime_identity.lag_evidence(
-                        pdir, root, running, payload, _read_json(root / "deploy-manifest.json"),
-                        record, _versions_equal,
-                    )
-                    if drift is not None:
-                        lags.append({
-                            "service": name,
-                            "running": running,
-                            "payload": payload,
-                            **drift,
-                        })
-                except Exception:
-                    continue
-    except Exception:
-        return lags
+    for name in names:
+        try:
+            pdir = core_installed_payload_dir(name)
+            if pdir is None:
+                continue
+            payload = payload_version(pdir)
+            _, root = runtime_installer_environment(name, pdir)
+            record = _runtime_running_record(name, root)
+            running = str(record["version"]) if record else None
+            drift = runtime_identity.lag_evidence(
+                pdir, root, running, payload, _read_json(root / "deploy-manifest.json"),
+                record, _versions_equal,
+            )
+            if drift is not None:
+                lags.append({
+                    "service": name,
+                    "running": running,
+                    "payload": payload,
+                    **drift,
+                })
+        except Exception:
+            continue
     return lags
 def _zero_downtime_update(plugin_dir: Path) -> bool:
     """Whether the manifest declares zero-downtime updates."""
@@ -1719,10 +1726,6 @@ def save_cache(cache: dict[str, Any]) -> None:
 # Plan builder
 # --------------------------------------------------------------------------
 
-from ._promoted_payload import scoped_promoted_marketplace as _scoped_promoted_marketplace
-
-
-@_scoped_promoted_marketplace(lambda: _home(), lambda: _copilot_home(), repo_dir_from_first_arg=True)
 def build_plan(
     repo_dir: Path,
     *,
@@ -1930,7 +1933,6 @@ def build_plan(
     return result
 
 
-@_scoped_promoted_marketplace(lambda: _home(), lambda: _copilot_home(), repo_dir_from_first_arg=True)
 def apply_plan(
     repo_dir: Path,
     *,

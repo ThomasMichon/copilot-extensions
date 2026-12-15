@@ -24,17 +24,6 @@ def run_plan_step(
 ) -> int:
     """Run one plan step under its installer deadline, killing its tree on expiry."""
     from . import reconcile
-    from ._promoted_payload import promoted_marketplace_scope
-
-    with promoted_marketplace_scope(home=reconcile._home(), copilot_home=reconcile._copilot_home()):
-        return _run_plan_step_leased(argv, update, log, output_fd=output_fd)
-
-
-def _run_plan_step_leased(
-    argv: Sequence[str], update: dict[str, Any], log: Callable[[str], None],
-    *, output_fd: int | None = None,
-) -> int:
-    from . import reconcile
     from .installer_run import run_installer
     from . import update_runtime
 
@@ -48,27 +37,10 @@ def _run_plan_step_leased(
     for key, value in update.get("environment", {}).items():
         env[str(key)] = str(value)
     service = str(update.get("service", "plugin"))
-    from ._promoted_payload import promoted_payload_dir
-
-    promoted_active, _ = promoted_payload_dir(
-        service, home=reconcile._home(), copilot_home=reconcile._copilot_home()
-    )
-    leased_payload = reconcile.core_installed_payload_dir(service)
-    expected_payload = update.get("payload_root")
-    if (
-        update.get("phase") == "runtime"
-        and isinstance(expected_payload, str)
-        and expected_payload
-        and (promoted_active or not update.get("_staged"))
-    ):
-        if leased_payload is None or not reconcile._same_path(Path(expected_payload), leased_payload):
-            log(
-                f"    The runtime plan's payload_root ({expected_payload}) no longer matches "
-                f"the leased payload ({leased_payload}); rebuild the plan."
-            )
-            return 3
     try:
-        deadline = _installer_timeout(service, env, leased_payload)
+        deadline = _installer_timeout(
+            service, env, reconcile.core_installed_payload_dir(service),
+        )
     except (OSError, ValueError) as error:
         log(f"    {error}")
         return 1

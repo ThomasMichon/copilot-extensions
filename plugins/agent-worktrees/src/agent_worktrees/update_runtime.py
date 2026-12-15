@@ -968,9 +968,10 @@ def _refresh_module_payload(name: str) -> None:
 
 
 def _find_installed_plugin_dir() -> Path | None:
-    """Locate the agent-worktrees plugin (promoted override or Copilot CLI install tree)."""
+    """Locate the agent-worktrees plugin (active promoted scope or Copilot CLI install tree)."""
     from . import reconcile as _reconcile
     from ._promoted_payload import find_installed_worktrees_plugin_dir
+
     return find_installed_worktrees_plugin_dir(
         home=_reconcile._home(), copilot_home=cfg.copilot_home(), marketplace=_reconcile.MARKETPLACE,
     )

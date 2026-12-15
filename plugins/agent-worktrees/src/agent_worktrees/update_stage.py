@@ -170,21 +170,13 @@ def release_lock(lock: Path | None = None, *, pid: int | None = None) -> None:
 def discover_plugin_dir(home: Path | None = None) -> tuple[Path | None, str]:
     """Locate the active agent-worktrees plugin payload dir and its layout.
 
-    Honors an active promoted-footprint marketplace override first, then mirrors
-    the launcher's discovery: prefer the marketplace layout, fall back to a
-    ``_direct`` install. Only the marketplace layout is updatable via
+    Mirrors the launcher's discovery: prefer the marketplace layout, fall back
+    to a ``_direct`` install. Only the marketplace layout is updatable via
     ``copilot plugin update``.
     """
-    from . import config as cfg, reconcile
-    from ._promoted_payload import promoted_payload_dir
+    from . import config as cfg
 
-    effective_home = home if home is not None else reconcile._home()
     copilot_root = home / ".copilot" if home is not None else cfg.copilot_home()
-    active, promoted = promoted_payload_dir(
-        "agent-worktrees", home=effective_home, copilot_home=copilot_root
-    )
-    if active:
-        return (promoted, "marketplace") if promoted is not None else (None, "")
     marketplace = (
         copilot_root / "installed-plugins" / "copilot-extensions"
         / "agent-worktrees"
@@ -431,21 +423,7 @@ def stage(
         result.update(stage_done=True, skipped="locked", plugin_changed=False)
         return result
 
-    from contextlib import ExitStack
-    from . import config as cfg, reconcile
-    from ._promoted_payload import effective_repo_context, promoted_marketplace_scope
-
-    scope_stack = ExitStack()
     try:
-        effective_home = home if home is not None else reconcile._home()
-        copilot_root = home / ".copilot" if home is not None else cfg.copilot_home()
-        scope_stack.enter_context(
-            promoted_marketplace_scope(
-                home=effective_home,
-                copilot_home=copilot_root,
-                repo_dir=effective_repo_context(),
-            )
-        )
         result.update(stage_status=str(status.resolve()), stage_lock=str(lock.resolve()))
         prior = read_status(status)
         _write_status(status, result)
@@ -553,7 +531,6 @@ def stage(
         _write_status(status, result)
         return result
     finally:
-        scope_stack.close()
         release_lock(lock)
 
 
