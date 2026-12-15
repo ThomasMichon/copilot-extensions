@@ -184,19 +184,29 @@ def _push_incremental(
         # so every batch below rebuilds trustworthy state from scratch.
         tracker.reset()
 
+    skipped: dict[str, str] = {}
+
     if not do_full:
-        changed = tracker.changed_sessions(source, include)
+        changed = tracker.changed_sessions(source, include, skipped=skipped)
         final_include = changed if include is None else (changed & include)
         index_due = track_index and tracker.index_changed(source)
         if not final_include and not index_due:
+            for sid, reason in sorted(skipped.items()):
+                print(f"session-sync: skipped {sid}: {reason}", file=sys.stderr)
             target.heartbeat(machine)
             return PushResult(ok=True, detail="no session changes detected")
         # Snapshot before the transfer, not after: a signature recomputed
         # post-push could capture a live append that happened during the
         # push but was never actually transferred, permanently masking it.
-        snapshot = tracker.snapshot(source, final_include)
+        snapshot = tracker.snapshot(source, final_include, skipped=skipped)
+        push_ids = set(snapshot)
+        for sid, reason in sorted(skipped.items()):
+            print(f"session-sync: skipped {sid}: {reason}", file=sys.stderr)
+        if not push_ids and not index_due:
+            target.heartbeat(machine)
+            return PushResult(ok=True, detail="no inspectable session changes detected")
         index_snapshot = tracker.snapshot_index(source) if track_index else None
-        result = target.push(source, machine, final_include, batch_mode=unfiltered)
+        result = target.push(source, machine, push_ids, batch_mode=unfiltered)
         if result.ok:
             _record_push_result(tracker, snapshot, result, unfiltered, index_snapshot)
         return result
@@ -221,9 +231,12 @@ def _push_incremental(
         batch_count += 1
         if verbose:
             print(f"session-sync: full sync batch {batch_count} ({len(batch)} session(s))")
-        snapshot = tracker.snapshot(source, batch)
+        snapshot = tracker.snapshot(source, batch, skipped=skipped)
+        push_ids = set(snapshot)
+        if batch and not push_ids and not (unfiltered and track_index):
+            continue
         index_snapshot = tracker.snapshot_index(source) if track_index else None
-        result = target.push(source, machine, set(batch), batch_mode=unfiltered)
+        result = target.push(source, machine, push_ids, batch_mode=unfiltered)
         if not result.ok:
             return result
         total_files += result.file_count
@@ -233,6 +246,9 @@ def _push_incremental(
         measurement_complete = measurement_complete and result.excluded_measurement_complete
         _record_push_result(tracker, snapshot, result, unfiltered, index_snapshot)
         pp.add(result)
+
+    for sid, reason in sorted(skipped.items()):
+        print(f"session-sync: skipped {sid}: {reason}", file=sys.stderr)
 
     if failed := pp.repush(source, machine, unfiltered, verbose, _record_push_result):
         return failed

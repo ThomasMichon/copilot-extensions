@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from agent_logger.sync import detritus
 
 
@@ -83,7 +85,7 @@ def test_does_not_flag_plain_directories(tmp_path: Path) -> None:
 
 
 def test_measure_tree_is_best_effort_when_entries_limit_is_hit(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A large already-detected root (e.g. node_modules) must not raise when
     it exceeds the bounded-scan limits -- exclusion still proceeds, only the
@@ -102,7 +104,7 @@ def test_measure_tree_is_best_effort_when_entries_limit_is_hit(
 
 
 def test_measure_tree_is_best_effort_when_directories_limit_is_hit(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(detritus, "MAX_DETRITUS_DIRECTORIES", 1)
     root = tmp_path / "node_modules"
@@ -115,7 +117,7 @@ def test_measure_tree_is_best_effort_when_directories_limit_is_hit(
 
 
 def test_discover_excludes_oversized_node_modules_without_raising(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """End-to-end: discovery must still succeed and exclude the root even
     when its measurement hits the bounded-scan limit. Uses a single
@@ -135,12 +137,9 @@ def test_discover_excludes_oversized_node_modules_without_raising(
     assert summary.measurement_complete is False
 
 
-def test_discover_collapses_to_files_root_when_root_limit_is_exceeded(
-    tmp_path: Path, monkeypatch
+def test_discover_raises_detritus_limit_exceeded_on_root_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Exceeding MAX_DETRITUS_ROOTS in one session must degrade fail-closed to
-    excluding that session's ``files`` subtree rather than raising and aborting
-    sync for every other session."""
     monkeypatch.setattr(detritus, "MAX_DETRITUS_ROOTS", 2)
     session = _make_session_files(tmp_path)
     for i in range(3):
@@ -148,100 +147,31 @@ def test_discover_collapses_to_files_root_when_root_limit_is_exceeded(
         venv.mkdir()
         (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
 
-    summary = detritus.discover_session_tree_detritus(session)
-
-    assert summary.roots == (Path("files"),)
-    assert summary.measurement_complete is False
-    assert Path("files") not in summary.confirmed_cleanup_roots
-    assert len(summary.confirmed_cleanup_roots) == 3
+    with pytest.raises(detritus.DetritusLimitExceeded, match="exceeds 2 roots"):
+        detritus.discover_session_tree_detritus(session)
 
 
-def test_discover_collapses_to_files_root_when_directory_limit_is_exceeded(
-    tmp_path: Path, monkeypatch
+def test_discover_raises_detritus_limit_exceeded_on_directory_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(detritus, "MAX_DETRITUS_DIRECTORIES", 2)
     session = _make_session_files(tmp_path)
     for i in range(3):
         (session / "files" / f"dir-{i}").mkdir()
 
-    summary = detritus.discover_session_tree_detritus(session)
-
-    assert summary.roots == (Path("files"),)
-    assert summary.measurement_complete is False
-    assert summary.confirmed_cleanup_roots == ()
+    with pytest.raises(detritus.DetritusLimitExceeded, match="exceeds 2 directories"):
+        detritus.discover_session_tree_detritus(session)
 
 
-def test_discover_collapses_to_files_root_when_entry_limit_is_exceeded(
-    tmp_path: Path, monkeypatch
+def test_discover_raises_detritus_limit_exceeded_on_entry_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(detritus, "MAX_DETRITUS_ENTRIES", 3)
     session = _make_session_files(tmp_path)
     for i in range(5):
         (session / "files" / f"item-{i}.txt").write_text("x", encoding="utf-8")
 
-    summary = detritus.discover_session_tree_detritus(session)
-
-    assert summary.roots == (Path("files"),)
-    assert summary.measurement_complete is False
-    assert summary.confirmed_cleanup_roots == ()
-
-
-def test_filesystem_push_preserves_archived_files_on_source_detritus_overflow(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """When source detritus discovery overflows, ``files/`` is excluded from
-    transfer, but previously archived ordinary artifacts under ``dest/.../files``
-    must NOT be recursively deleted."""
-    from agent_logger.sync.targets.filesystem import LocalTarget
-
-    monkeypatch.setattr(detritus, "MAX_DETRITUS_ENTRIES", 3)
-    source = tmp_path / "src"
-    dest_root = tmp_path / "dst"
-    src_session = _make_session_files(source)
-    (src_session / "events.jsonl").write_text('{"type":"session.start"}\n', encoding="utf-8")
-    for i in range(5):
-        (src_session / "files" / f"item-{i}.txt").write_text("x", encoding="utf-8")
-
-    # Pre-seed destination with an already-archived ordinary artifact under files/.
-    archived_note = (
-        dest_root / "host-a" / "session-state" / "abc-123" / "files" / "archived-note.md"
-    )
-    archived_note.parent.mkdir(parents=True)
-    archived_note.write_text("keep me\n", encoding="utf-8")
-
-    target = LocalTarget({"path": str(dest_root)})
-    result = target.push(source, "host-a")
-
-    assert result.ok is True
-    assert archived_note.read_text(encoding="utf-8") == "keep me\n"
-    assert not (archived_note.parent / "item-0.txt").exists()
-    assert (dest_root / "host-a" / "session-state" / "abc-123" / "events.jsonl").exists()
-
-
-def test_filesystem_push_preserves_archived_files_on_destination_detritus_overflow(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """When destination detritus discovery overflows, destination-only ordinary
-    artifacts under ``dest/.../files`` must survive untouched."""
-    from agent_logger.sync.targets.filesystem import LocalTarget
-
-    monkeypatch.setattr(detritus, "MAX_DETRITUS_ENTRIES", 3)
-    source = tmp_path / "src"
-    dest_root = tmp_path / "dst"
-    src_session = source / "session-state" / "abc-123"
-    src_session.mkdir(parents=True)
-    (src_session / "events.jsonl").write_text('{"type":"session.start"}\n', encoding="utf-8")
-
-    dest_files = dest_root / "host-a" / "session-state" / "abc-123" / "files"
-    dest_files.mkdir(parents=True)
-    for i in range(5):
-        (dest_files / f"dest-only-{i}.md").write_text(f"note-{i}\n", encoding="utf-8")
-
-    target = LocalTarget({"path": str(dest_root)})
-    result = target.push(source, "host-a")
-
-    assert result.ok is True
-    for i in range(5):
-        assert (dest_files / f"dest-only-{i}.md").read_text(encoding="utf-8") == f"note-{i}\n"
+    with pytest.raises(detritus.DetritusLimitExceeded, match="exceeds 3 entries"):
+        detritus.discover_session_tree_detritus(session)
 
 

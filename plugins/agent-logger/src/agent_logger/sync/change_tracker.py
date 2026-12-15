@@ -37,7 +37,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from agent_logger.sync.detritus import discover_session_tree_detritus
+from agent_logger.sync.detritus import (
+    DetritusLimitExceeded,
+    discover_session_tree_detritus,
+)
 
 
 def resolve_settings(raw: dict[str, Any]) -> dict[str, Any]:
@@ -256,15 +259,34 @@ class ChangeTracker:
             self.member_filter,
         )
 
+    def _try_signature(
+        self,
+        session_dir: Path,
+        provenance_dir: Path,
+        skipped: dict[str, str] | None = None,
+    ) -> str | None:
+        try:
+            return self._signature(session_dir, provenance_dir)
+        except DetritusLimitExceeded as exc:
+            if skipped is not None:
+                skipped[session_dir.name] = str(exc)
+            return None
+
     def changed_sessions(
-        self, source: Path, session_ids: Iterable[str] | None = None
+        self,
+        source: Path,
+        session_ids: Iterable[str] | None = None,
+        *,
+        skipped: dict[str, str] | None = None,
     ) -> set[str]:
         """Session ids whose on-disk signature differs from (or has no)
         stored record.
 
         ``session_ids``, when given, scopes the scan to just those ids (e.g.
         a repo-allowlist's already-narrowed set) rather than every session
-        under *source*.
+        under *source*. Sessions whose ``files/`` tree exceeds bounded detritus
+        discovery limits are omitted (and recorded in *skipped* when given) so
+        one oversized session cannot abort sync for every other session.
         """
         session_state = source / "session-state"
         if not session_state.is_dir():
@@ -280,7 +302,9 @@ class ChangeTracker:
             for candidate in candidates:
                 if not candidate.is_dir():
                     continue
-                signature = self._signature(candidate, provenance_dir)
+                signature = self._try_signature(candidate, provenance_dir, skipped)
+                if signature is None:
+                    continue
                 row = conn.execute(
                     "SELECT signature FROM session_signatures WHERE session_id = ?",
                     (candidate.name,),
@@ -300,7 +324,13 @@ class ChangeTracker:
         """
         self.record_signatures(self.snapshot(source, session_ids))
 
-    def snapshot(self, source: Path, session_ids: Iterable[str]) -> dict[str, str]:
+    def snapshot(
+        self,
+        source: Path,
+        session_ids: Iterable[str],
+        *,
+        skipped: dict[str, str] | None = None,
+    ) -> dict[str, str]:
         """Capture each of *session_ids*'s current signature.
 
         Call this **before** invoking the target's transport, then persist
@@ -309,7 +339,8 @@ class ChangeTracker:
         (as a naive ``record()`` would) can capture a live session's append
         that happened during the push but was never actually transferred --
         permanently marking it "synced" until some other change or a full
-        reconciliation happens to catch it.
+        reconciliation happens to catch it. Sessions exceeding detritus
+        discovery bounds are omitted and recorded in *skipped* when provided.
         """
         session_state = source / "session-state"
         provenance_dir = source / "provenance"
@@ -318,7 +349,10 @@ class ChangeTracker:
             session_dir = session_state / session_id
             if not session_dir.is_dir():
                 continue
-            signatures[session_id] = self._signature(session_dir, provenance_dir)
+            signature = self._try_signature(session_dir, provenance_dir, skipped)
+            if signature is None:
+                continue
+            signatures[session_id] = signature
         return signatures
 
     def record_signatures(self, signatures: dict[str, str]) -> None:

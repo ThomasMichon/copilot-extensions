@@ -5,6 +5,9 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
+import pytest
+
+from agent_logger.sync import detritus
 from agent_logger.sync.change_tracker import (
     ChangeTracker,
     chunked,
@@ -260,16 +263,93 @@ def test_should_full_sync_false_right_after_marking(tmp_path: Path) -> None:
     assert tracker.should_full_sync(24) is False
 
 
-def test_should_full_sync_true_once_interval_elapses(tmp_path: Path, monkeypatch) -> None:
-    from agent_logger.sync import change_tracker as mod
-
+def test_should_full_sync_true_once_interval_elapses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     tracker = ChangeTracker(tmp_path / "state.db")
     now = time.time()
-    monkeypatch.setattr(mod.time, "time", lambda: now)
+    monkeypatch.setattr(time, "time", lambda: now)
     tracker.mark_full_sync()
     assert tracker.should_full_sync(1) is False
-    monkeypatch.setattr(mod.time, "time", lambda: now + 3601)
+    monkeypatch.setattr(time, "time", lambda: now + 3601)
     assert tracker.should_full_sync(1) is True
+
+
+def test_change_tracker_skips_session_exceeding_detritus_bounds(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One session exceeding detritus discovery limits must be omitted (and
+    reported via *skipped*) without aborting tracking for healthy sessions."""
+    monkeypatch.setattr(detritus, "MAX_DETRITUS_ROOTS", 1)
+    source = tmp_path / "copilot"
+    _make_session(source, "good-sess")
+    bad = _make_session(source, "bad-sess")
+    for i in range(2):
+        venv = bad / "files" / f"venv-{i}"
+        venv.mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+
+    tracker = ChangeTracker(tmp_path / "state.db")
+    skipped: dict[str, str] = {}
+    changed = tracker.changed_sessions(source, skipped=skipped)
+    assert changed == {"good-sess"}
+    assert "bad-sess" in skipped
+
+    skipped_snap: dict[str, str] = {}
+    snap = tracker.snapshot(source, ["good-sess", "bad-sess"], skipped=skipped_snap)
+    assert set(snap) == {"good-sess"}
+    assert "bad-sess" in skipped_snap
+
+
+def test_push_incremental_isolates_detritus_overflow_and_preserves_archived_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """End-to-end: a full sync with one overflowing session syncs all healthy
+    siblings cleanly and leaves any previously archived files/ on the
+    destination completely untouched."""
+    from agent_logger.config import Config
+    from agent_logger.sync.engine import _push_incremental
+    from agent_logger.sync.targets.filesystem import LocalTarget
+
+    monkeypatch.setattr(detritus, "MAX_DETRITUS_ROOTS", 1)
+    source = tmp_path / "src"
+    dest_root = tmp_path / "dst"
+    _make_session(source, "good-sess", '{"type":"session.start"}\n')
+    bad = _make_session(source, "bad-sess", '{"type":"session.start"}\n')
+    for i in range(2):
+        venv = bad / "files" / f"venv-{i}"
+        venv.mkdir(parents=True)
+        (venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+
+    archived_note = (
+        dest_root / "host-a" / "session-state" / "bad-sess" / "files" / "archived-note.md"
+    )
+    archived_note.parent.mkdir(parents=True)
+    archived_note.write_text("keep me\n", encoding="utf-8")
+
+    cfg = Config(
+        {
+            "sync": {
+                "source": str(source),
+                "target": "local",
+                "change_tracking": {
+                    "enabled": True,
+                    "db_path": str(tmp_path / "sync-state.db"),
+                    "batch_size": 10,
+                },
+            }
+        },
+        home=tmp_path / "home",
+    )
+    target = LocalTarget({"path": str(dest_root)})
+    result = _push_incremental(
+        cfg, target, source, "host-a", None, force_full=True, verbose=False
+    )
+
+    assert result.ok is True
+    assert (dest_root / "host-a" / "session-state" / "good-sess" / "events.jsonl").exists()
+    assert archived_note.read_text(encoding="utf-8") == "keep me\n"
+    assert not (archived_note.parent / "venv-0").exists()
 
 
 def test_should_full_sync_zero_interval_disables_cadence(tmp_path: Path) -> None:
