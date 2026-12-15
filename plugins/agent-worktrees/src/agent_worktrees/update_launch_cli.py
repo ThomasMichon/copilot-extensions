@@ -31,6 +31,8 @@ def add_parsers(sub: Any) -> None:
 
 
 def _staged_snapshot(path: Path) -> tuple[dict[str, Any], str]:
+    from ._promoted_payload import effective_repo_context, promoted_marketplace_scope
+
     content = path.read_bytes()
     if len(content) > 1024 * 1024:
         raise ValueError("Staged status exceeds the protocol limit")
@@ -42,11 +44,16 @@ def _staged_snapshot(path: Path) -> tuple[dict[str, Any], str]:
             raise ValueError(f"Staged acquisition has an invalid {field}")
     if not isinstance(status.get("plugin_changed"), bool):
         raise ValueError("Staged acquisition has no boolean change decision")
-    payload, _layout = update_stage.discover_plugin_dir()
-    if payload is None or not reconcile._same_path(Path(status.get("plugin_dir", "")), payload):
-        raise ValueError("Staged acquisition no longer names the installed payload")
-    identity = content + b"\0" + str(payload.resolve()).encode("utf-8")
-    identity += b"\0" + update_stage.fingerprint(payload).encode("utf-8")
+    with promoted_marketplace_scope(
+        home=reconcile._home(),
+        copilot_home=reconcile._copilot_home(),
+        repo_dir=effective_repo_context(),
+    ):
+        payload, _layout = update_stage.discover_plugin_dir()
+        if payload is None or not reconcile._same_path(Path(status.get("plugin_dir", "")), payload):
+            raise ValueError("Staged acquisition no longer names the installed payload")
+        identity = content + b"\0" + str(payload.resolve()).encode("utf-8")
+        identity += b"\0" + update_stage.fingerprint(payload).encode("utf-8")
     return status, hashlib.sha256(identity).hexdigest()
 
 

@@ -431,7 +431,21 @@ def stage(
         result.update(stage_done=True, skipped="locked", plugin_changed=False)
         return result
 
+    from contextlib import ExitStack
+    from . import config as cfg, reconcile
+    from ._promoted_payload import effective_repo_context, promoted_marketplace_scope
+
+    scope_stack = ExitStack()
     try:
+        effective_home = home if home is not None else reconcile._home()
+        copilot_root = home / ".copilot" if home is not None else cfg.copilot_home()
+        scope_stack.enter_context(
+            promoted_marketplace_scope(
+                home=effective_home,
+                copilot_home=copilot_root,
+                repo_dir=effective_repo_context(),
+            )
+        )
         result.update(stage_status=str(status.resolve()), stage_lock=str(lock.resolve()))
         prior = read_status(status)
         _write_status(status, result)
@@ -539,6 +553,7 @@ def stage(
         _write_status(status, result)
         return result
     finally:
+        scope_stack.close()
         release_lock(lock)
 
 

@@ -952,3 +952,203 @@ def test_inventory_bootstrap_and_staged_discovery_honor_repo_b_and_reject_staged
     )
     assert rc_staged_mismatch == 3
     assert any("no longer matches the leased payload" in line for line in logs)
+
+
+def test_staged_ab_flow_holds_lease_during_staging_and_matches_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Complete A/B staged flow: stage() leases B during fingerprinting and _staged_snapshot() accepts B."""
+    import errno
+    import sys
+
+    from agent_worktrees import update_auth_context, update_launch_cli, update_stage
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={"agent-worktrees": {"version": "1.47.1-dev1", "runtimeScope": "universal"}},
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "footprint-b",
+        plugins={"agent-worktrees": {"version": "1.47.9-dev1", "runtimeScope": "universal"}},
+    )
+    _write_override_file(home, footprint_a)
+
+    repo_b = tmp_path / "repo-b"
+    _write_json(
+        repo_b / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint_b / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo_b)
+    monkeypatch.setattr(update_stage, "_run_copilot_update", lambda: (True, "ok"))
+
+    lease_free_during_fingerprint: list[bool] = []
+    real_fp = update_stage.fingerprint
+    lock_b = footprint_b.parent / f".{footprint_b.name}.rw.lock"
+
+    def _exclusive_free() -> bool:
+        if sys.platform == "win32":
+            return False
+        import fcntl
+
+        with lock_b.open("a+b") as stream:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                    return False
+                raise
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            return True
+
+    def _spy_fp(pdir: Path) -> str:
+        lease_free_during_fingerprint.append(_exclusive_free())
+        return real_fp(pdir)
+
+    monkeypatch.setattr(update_stage, "fingerprint", _spy_fp)
+
+    status_file = tmp_path / "stage-status.json"
+    lock_file = tmp_path / "stage.lock"
+    staged_res = update_stage.stage(status=status_file, lock=lock_file, home=home)
+    expected_aw_b = (footprint_b / "marketplace" / "plugins" / "agent-worktrees").resolve()
+    assert Path(staged_res["plugin_dir"]).resolve() == expected_aw_b
+    assert staged_res["payload_version"] == "1.47.9-dev1"
+    assert lease_free_during_fingerprint and all(v is False for v in lease_free_during_fingerprint)
+
+    # Standalone _staged_snapshot() also leases B and accepts the staged status cleanly.
+    lease_free_during_fingerprint.clear()
+    snap_status, snap_digest = update_launch_cli._staged_snapshot(status_file)
+    assert Path(snap_status["plugin_dir"]).resolve() == expected_aw_b
+    assert len(snap_digest) == 64
+    assert lease_free_during_fingerprint == [False]
+    if sys.platform != "win32":
+        assert _exclusive_free() is True
+
+
+def test_two_repository_plan_portfolio_resolves_and_retains_target_repo_b_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When invocation selects A but registered/module targets belong to repo B, plan_portfolio resolves B and retains B's lease."""
+    import argparse
+    import errno
+    import sys
+
+    from agent_worktrees import project_update_controller, update_auth_context
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={
+            "agent-worktrees": {"version": "1.47.1-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.1-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.1-dev1", "runtimeScope": "universal"},
+        },
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "footprint-b",
+        plugins={
+            "agent-worktrees": {"version": "1.47.9-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.9-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.9-dev1", "runtimeScope": "universal"},
+        },
+    )
+    for fp in (footprint_a, footprint_b):
+        _write_json(
+            fp / "marketplace" / "plugins" / "agent-worktrees" / "modules.json",
+            {"modules": [{"name": "agent-bridge", "source": "agent-bridge"}]},
+        )
+        for pname in ("agent-worktrees", "agent-bridge", "agent-dispatch"):
+            script = fp / "marketplace" / "plugins" / pname / "scripts" / "install.sh"
+            script.parent.mkdir(parents=True, exist_ok=True)
+            script.write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+
+    _write_override_file(home, footprint_a)
+    repo_a = tmp_path / "repo-a"
+    repo_a.mkdir()
+    repo_b = tmp_path / "repo-b"
+    _write_json(
+        repo_b / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint_b / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo_a)
+
+    lock_b = footprint_b.parent / f".{footprint_b.name}.rw.lock"
+
+    def _b_lock_free() -> bool:
+        if sys.platform == "win32":
+            return False
+        import fcntl
+
+        with lock_b.open("a+b") as stream:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                    return False
+                raise
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            return True
+
+    observed_b_lock_after_plan: list[bool] = []
+
+    def _standalone() -> int:
+        plugin_dir = update_runtime._find_installed_plugin_dir()
+        assert plugin_dir == (footprint_a / "marketplace" / "plugins" / "agent-worktrees").resolve()
+        targets = {
+            "agent-bridge": update_runtime._RegisteredPluginTarget(
+                repo_b, update_runtime._PluginActivation.ACTIVE
+            ),
+            "agent-dispatch": update_runtime._RegisteredPluginTarget(
+                repo_b, update_runtime._PluginActivation.ACTIVE
+            ),
+        }
+        _engine, modules, registered = update_runtime_plan.plan_portfolio(
+            plugin_dir, "linux", None, force=False, targets=targets, force_runtimes=()
+        )
+        assert len(modules) == 1
+        assert modules[0].payload == (footprint_b / "marketplace" / "plugins" / "agent-bridge").resolve()
+        assert modules[0].target_version == "0.22.9-dev1"
+        assert len(registered) == 1
+        assert registered[0].payload == (footprint_b / "marketplace" / "plugins" / "agent-dispatch").resolve()
+        assert registered[0].target_version == "0.28.9-dev1"
+        # Footprint B's read lease remains held inside dispatch_update after plan_portfolio returns!
+        observed_b_lock_after_plan.append(_b_lock_free())
+        return 0
+
+    rc = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone
+    )
+    assert rc == 0
+    assert observed_b_lock_after_plan == [False]
+    if sys.platform != "win32":
+        assert _b_lock_free() is True

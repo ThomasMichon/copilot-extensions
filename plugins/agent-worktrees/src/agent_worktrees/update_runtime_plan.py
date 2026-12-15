@@ -326,6 +326,26 @@ def plan_registered(
     repository_contexts: tuple[Path, ...] | None = (),
     check_footprint: bool = True,
 ) -> RuntimeUpdateStep:
+    from ._promoted_payload import promoted_marketplace_scope
+
+    with promoted_marketplace_scope(
+        home=reconcile._home(),
+        copilot_home=reconcile._copilot_home(),
+        repo_dir=gate_context,
+    ):
+        return _plan_registered_scoped(
+            name, platform_name, force=force, gate_context=gate_context,
+            source=source, repository_contexts=repository_contexts,
+            check_footprint=check_footprint,
+        )
+
+
+def _plan_registered_scoped(
+    name: str, platform_name: str, *, force: bool, gate_context: Path | None = None,
+    source: PreparedRuntimeSource | None = None,
+    repository_contexts: tuple[Path, ...] | None = (),
+    check_footprint: bool = True,
+) -> RuntimeUpdateStep:
 
     pdir = reconcile.core_installed_payload_dir(name)
     step = RuntimeUpdateStep(name, "runtime_reconcile", pdir or Path())
@@ -569,8 +589,9 @@ def plan_modules(
         name = mod["name"]
         if selected_plugins and name not in selected_plugins:
             continue
-        pdir = plugin_dir.parent / mod.get("source", name)
         target = targets.get(name) if targets is not None else None
+        target_ctx = target.context if target is not None else None
+        pdir = plugin_dir.parent / mod.get("source", name)
         if skip_modules and name in skip_modules:
             step = RuntimeUpdateStep(name, "module_update", pdir, status="SKIPPED")
         elif targets is not None and (target is None or not target.required):
@@ -578,12 +599,23 @@ def plan_modules(
                 name, "module_update", pdir, status="SKIPPED (inactive inventory)", required=False,
             )
         else:
-            step = plan_module(
-                name, pdir, platform_name, force=force or name in force_runtimes,
-                gate_context=target.context if target else None,
-                repository_contexts=target.planning_contexts(name) if target else (),
-                source=sources.get(name) if sources is not None else None,
-            )
+            from ._promoted_payload import promoted_marketplace_scope
+
+            with promoted_marketplace_scope(
+                home=reconcile._home(),
+                copilot_home=reconcile._copilot_home(),
+                repo_dir=target_ctx,
+            ):
+                if target_ctx is not None:
+                    scoped_pdir = reconcile.core_installed_payload_dir(name)
+                    if scoped_pdir is not None:
+                        pdir = scoped_pdir
+                step = plan_module(
+                    name, pdir, platform_name, force=force or name in force_runtimes,
+                    gate_context=target_ctx,
+                    repository_contexts=target.planning_contexts(name) if target else (),
+                    source=sources.get(name) if sources is not None else None,
+                )
         steps.append(step)
     return tuple(steps)
 

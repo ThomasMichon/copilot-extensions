@@ -39,11 +39,17 @@ class _ScopeKey:
     disable_env: str
 
 
-@dataclass(frozen=True)
+@dataclass
 class _ScopeEntry:
     key: _ScopeKey
     active: bool
     override: PromotedMarketplaceOverride | None
+    leases: contextlib.ExitStack | None = None
+    external_overrides: dict[str, PromotedMarketplaceOverride] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.external_overrides is None:
+            self.external_overrides = {}
 
 
 _ACTIVE_SCOPE: contextvars.ContextVar[_ScopeEntry | None] = contextvars.ContextVar(
@@ -175,27 +181,52 @@ def promoted_marketplace_scope(
         return
 
     suite_root = home / ".copilot-extensions"
-    with contextlib.ExitStack() as stack:
-        override = stack.enter_context(
-            resolve_leased_promoted_marketplace_override(root=suite_root)
-        )
+    parent_leases = (
+        existing.leases
+        if existing is not None
+        and existing.leases is not None
+        and existing.key.home == key.home
+        and existing.key.copilot_home == key.copilot_home
+        and existing.key.override_env == key.override_env
+        and existing.key.disable_env == key.disable_env
+        else None
+    )
+    parent_externals = (
+        existing.external_overrides
+        if existing is not None and parent_leases is not None
+        else None
+    )
+    with contextlib.ExitStack() as local_stack:
+        lease_stack = parent_leases if parent_leases is not None else local_stack
+        externals = parent_externals if parent_externals is not None else {}
+        if existing is not None and parent_leases is not None:
+            override = existing.override
+        else:
+            override = lease_stack.enter_context(
+                resolve_leased_promoted_marketplace_override(root=suite_root)
+            )
         if override is not None and repo_dir is not None:
             external = _external_repo_marketplace(repo_dir, override, suite_root=suite_root)
             if external is not None:
                 machine_root = override.footprint_root
                 candidate_root = _external_promoted_root(external)
-                try:
-                    resolved_external = stack.enter_context(
-                        resolve_leased_promoted_marketplace_override(
-                            explicit=candidate_root, root=suite_root
+                ext_key = _lexical_path(candidate_root)
+                resolved_external = externals.get(ext_key)
+                if resolved_external is None:
+                    try:
+                        resolved_external = lease_stack.enter_context(
+                            resolve_leased_promoted_marketplace_override(
+                                explicit=candidate_root, root=suite_root
+                            )
                         )
-                    )
-                except PromotedOverrideError as exc:
-                    raise PromotedOverrideError(
-                        f"Repository {repo_dir} selects external local marketplace "
-                        f"{external} outside active promoted footprint "
-                        f"{machine_root}: {exc}"
-                    ) from exc
+                    except PromotedOverrideError as exc:
+                        raise PromotedOverrideError(
+                            f"Repository {repo_dir} selects external local marketplace "
+                            f"{external} outside active promoted footprint "
+                            f"{machine_root}: {exc}"
+                        ) from exc
+                    if resolved_external is not None:
+                        externals[ext_key] = resolved_external
                 if resolved_external is None or not _same_path(
                     resolved_external.marketplace_dir, external
                 ):
@@ -210,7 +241,13 @@ def promoted_marketplace_scope(
                     )
                 override = resolved_external
         token = _ACTIVE_SCOPE.set(
-            _ScopeEntry(key=key, active=override is not None, override=override)
+            _ScopeEntry(
+                key=key,
+                active=override is not None,
+                override=override,
+                leases=lease_stack,
+                external_overrides=externals,
+            )
         )
         try:
             yield override
