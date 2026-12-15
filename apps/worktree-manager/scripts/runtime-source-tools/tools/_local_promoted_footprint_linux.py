@@ -14,7 +14,26 @@ _LINUX_SYSTEM_DAEMON_COMMS = frozenset({
     "dbus-daemon", "polkitd", "gnome-keyring-d",
     "sudo", "su", "passwd", "pkexec",
 })
-_CONTAINER_CGROUP_TOKENS = ("docker-", "/docker/", "containerd", "kubepods", "podman", "libpod")
+_CONTAINER_SCOPE_PREFIXES = (
+    "docker-",
+    "cri-containerd-",
+    "containerd-",
+    "podman-",
+    "libpod-",
+    "libpod_",
+)
+_CONTAINER_DIR_SEGMENTS = frozenset({"docker", "containerd", "podman", "libpod"})
+_CONTAINER_SERVICE_TOKENS = ("docker", "containerd", "podman", "libpod")
+_HOST_CONTAINER_RUNTIME_COMMS = frozenset({
+    "containerd",
+    "containerd-shim",
+    "dockerd",
+    "docker-proxy",
+    "podman",
+    "conmon",
+    "runc",
+    "crun",
+})
 
 
 def is_exited_error(error: OSError) -> bool:
@@ -135,14 +154,142 @@ def _linux_proc_status_meta(proc_dir: Path) -> tuple[set[int], bool, str, tuple[
     return (uids, has_caps, name, nspids)
 
 
-def _linux_in_foreign_container(proc_dir: Path, self_in_container: bool) -> bool:
-    if self_in_container:
+def _cgroup_indicates_container(cgroup_text: str) -> bool:
+    """Return True when a ``/proc/<pid>/cgroup`` body denotes a container rather than a host service."""
+    for raw_line in cgroup_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(":", 2)
+        cgroup_path = parts[2] if len(parts) == 3 else line
+        segments = [seg for seg in cgroup_path.split("/") if seg]
+        for idx, seg in enumerate(segments):
+            if seg.endswith(".service"):
+                continue
+            if seg.startswith(_CONTAINER_SCOPE_PREFIXES) or "kubepods" in seg:
+                return True
+            if seg in _CONTAINER_DIR_SEGMENTS and idx + 1 < len(segments):
+                return True
+    return False
+
+
+def _cgroup_has_container_service_unit(cgroup_text: str) -> bool:
+    for raw_line in cgroup_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(":", 2)
+        cgroup_path = parts[2] if len(parts) == 3 else line
+        for seg in cgroup_path.split("/"):
+            if seg.endswith(".service") and any(tok in seg for tok in _CONTAINER_SERVICE_TOKENS):
+                return True
+    return False
+
+
+def _linux_proc_comm(
+    proc_dir: Path,
+    status_meta: tuple[set[int], bool, str, tuple[int, ...]] | None,
+) -> str | None:
+    if status_meta is not None and status_meta[2]:
+        return status_meta[2]
+    try:
+        comm = (proc_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        return comm or None
+    except OSError:
+        return None
+
+
+def _linux_self_container_context(proc_root: Path) -> tuple[bool, str | None, int]:
+    """Return ``(self_pid_isolated, self_mnt_ns, self_nspid_depth)`` for ``/proc/self``.
+
+    ``self_pid_isolated`` is True only when ``/proc/self`` has concrete evidence of running
+    inside an isolated container PID namespace (not ``--pid=host`` and not a host updater
+    under a container-named ``.service`` unit like ``update-docker.service``).
+    When ``/proc/self`` is containerized with ``--pid=host`` or a host-mounted ``/proc``,
+    ``self_pid_isolated`` stays False and ``self_mnt_ns`` (from ``self/ns/mnt``) is returned
+    so only processes proven to share the caller's own mount namespace (and not in a deeper
+    nested PID namespace than ``self_nspid_depth``) are exempted.
+    """
+    try:
+        self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        self_cgroup = ""
+    try:
+        pid1_cgroup = (proc_root / "1" / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pid1_cgroup = ""
+    self_meta = _linux_proc_status_meta(proc_root / "self")
+    self_nspid_depth = len(self_meta[3]) if self_meta is not None and self_meta[3] else 1
+
+    # Multi-entry caller NSpid proves proc_root belongs to an outer PID namespace (host or
+    # outer container), so never enable global self_pid_isolated; scope only to own mnt ns.
+    if self_nspid_depth > 1:
+        try:
+            return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")), self_nspid_depth)
+        except OSError:
+            return (False, None, self_nspid_depth)
+
+    if self_cgroup and _cgroup_indicates_container(self_cgroup):
+        if not pid1_cgroup or pid1_cgroup == self_cgroup:
+            return (True, None, self_nspid_depth)
+        # Caller has a container cgroup but a different PID 1 cgroup (--pid=host / shared PID ns): scope to own mnt ns.
+        try:
+            return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")), self_nspid_depth)
+        except OSError:
+            return (False, None, self_nspid_depth)
+
+    if self_cgroup and _cgroup_has_container_service_unit(self_cgroup):
+        comm = _linux_proc_comm(proc_root / "self", self_meta)
+        if comm not in _HOST_CONTAINER_RUNTIME_COMMS and pid1_cgroup and pid1_cgroup == self_cgroup:
+            return (True, None, self_nspid_depth)
+
+    self_root = proc_root / "self" / "root"
+    for sentinel in (".dockerenv", "run/.containerenv"):
+        try:
+            if (self_root / sentinel).exists():
+                try:
+                    return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")), self_nspid_depth)
+                except OSError:
+                    return (False, None, self_nspid_depth)
+        except OSError:
+            pass
+    return (False, None, self_nspid_depth)
+
+
+def _linux_in_foreign_container(
+    proc_dir: Path,
+    self_context: tuple[bool, str | None, int],
+    *,
+    status_meta: tuple[set[int], bool, str, tuple[int, ...]] | None = None,
+) -> bool:
+    self_pid_isolated, self_mnt_ns, self_nspid_depth = self_context
+    meta = _linux_proc_status_meta(proc_dir) if status_meta is None else status_meta
+    nspid_depth = len(meta[3]) if meta is not None else 0
+    # Any process in a deeper nested PID namespace than the caller is always a foreign container.
+    if nspid_depth > self_nspid_depth:
+        return True
+    if self_pid_isolated:
         return False
+    if self_mnt_ns is not None:
+        try:
+            if os.readlink(str(proc_dir / "ns" / "mnt")) == self_mnt_ns:
+                return False
+        except OSError:
+            pass
+    # Multi-entry NSpid without a matching caller mount namespace denotes a sibling container
+    # (e.g. `podman run --cgroups=disabled` under an arbitrary `.service` unit).
+    if nspid_depth > 1:
+        return True
     try:
         cgroup = (proc_dir / "cgroup").read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return False
-    return any(token in cgroup for token in _CONTAINER_CGROUP_TOKENS)
+        cgroup = ""
+    if cgroup and _cgroup_indicates_container(cgroup):
+        return True
+    if cgroup and _cgroup_has_container_service_unit(cgroup):
+        comm = _linux_proc_comm(proc_dir, meta)
+        return comm not in _HOST_CONTAINER_RUNTIME_COMMS
+    return False
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
@@ -211,7 +358,18 @@ def _linux_container_mount_prefixes(
     )
     try:
         lines = (proc_dir / "mountinfo").read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    except OSError as error:
+        if is_exited_error(error):
+            return (True, (), set())
+        if error.errno == errno.EINVAL:
+            try:
+                pid = int(proc_dir.name)
+            except ValueError:
+                pid = -1
+            if pid > 0:
+                recheck = read_linux_proc_stat(pid, proc_root=proc_dir.parent)
+                if recheck is None or recheck[0] in {"Z", "X", "x"}:
+                    return (True, (), set())
         return (False, (), set())
     if not lines:
         return (False, (), set())
@@ -299,12 +457,7 @@ def build_foreign_pid_namespace_index(
     except OSError:
         return (True, {})
 
-    self_in_container = False
-    try:
-        self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace")
-        self_in_container = any(token in self_cgroup for token in _CONTAINER_CGROUP_TOKENS)
-    except OSError:
-        pass
+    self_context = _linux_self_container_context(proc_root)
 
     inconclusive = False
     ns_index: dict[str, dict[int, int]] = {}
@@ -321,12 +474,12 @@ def build_foreign_pid_namespace_index(
         try:
             proc_ns = os.readlink(str(proc_dir / "ns" / "pid"))
         except OSError as error:
-            if not is_exited_error(error) and _linux_in_foreign_container(proc_dir, self_in_container):
+            if not is_exited_error(error) and _linux_in_foreign_container(proc_dir, self_context):
                 inconclusive = True
             continue
         meta = _linux_proc_status_meta(proc_dir)
         if meta is None or not meta[3]:
-            if _linux_in_foreign_container(proc_dir, self_in_container):
+            if _linux_in_foreign_container(proc_dir, self_context, status_meta=meta):
                 inconclusive = True
             continue
         inner_pid = meta[3][-1]
@@ -389,12 +542,7 @@ def linux_process_generations(
     incomplete = False
     del self_pid
     my_uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
-    self_in_container = False
-    try:
-        self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace")
-        self_in_container = any(token in self_cgroup for token in _CONTAINER_CGROUP_TOKENS)
-    except OSError:
-        pass
+    self_context = _linux_self_container_context(proc_root)
     footprint_mount: tuple[str, str] | None = None
     footprint_mount_loaded = False
 
@@ -414,7 +562,7 @@ def linux_process_generations(
         if proc_stat is not None and proc_stat[0] in {"Z", "X", "x"}:
             continue
 
-        in_foreign_ctr = _linux_in_foreign_container(proc_dir, self_in_container)
+        in_foreign_ctr = _linux_in_foreign_container(proc_dir, self_context)
         proc_prefixes = prefixes
         ctr_lacks_mount = False
         ctr_has_mount = False
