@@ -119,7 +119,7 @@ def test_posix_bootstrap_reader_uses_prepared_owner_without_ambient_python(
     if scenario in {"raw", "packaged"}:
         assert calls.read_text(encoding="utf-8").splitlines() == [
             "--version",
-            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
         ] * expected
         record_property("dispatch_posix_reader_performance", json.dumps({
             "status": "measured", "scenario": scenario, "expected": expected,
@@ -150,7 +150,7 @@ def test_actual_cold_readers_select_managed_python_before_policy(
     selector = scripts / "_bootstrap_python" / "bootstrap-uv.sh"
     shutil.copyfile(fixture.REPO / "libs/installer-engine/bootstrap-uv.sh", selector)
     request = scripts / "bootstrap-python-version.txt"
-    request.write_text("cpython@3.11.18\n", encoding="utf-8")
+    request.write_text("cpython@3.12.16\n", encoding="utf-8")
     if scenario == "missing-provider":
         selector.rename(selector.with_suffix(".unavailable"))
     if scenario == "missing-request":
@@ -213,7 +213,7 @@ def test_actual_cold_readers_select_managed_python_before_policy(
     if scenario == "managed":
         assert calls.read_text(encoding="utf-8").splitlines() == [
             "--version",
-            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
         ] * count
         record_property("dispatch_cold_reader_performance", json.dumps({
             "entry": entry, "samples_seconds": samples, "network": "disabled",

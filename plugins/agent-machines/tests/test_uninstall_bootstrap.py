@@ -111,7 +111,7 @@ def test_uninstall_reuses_prepared_python_and_preserves_durable_state(
     _assert_no_acquisition(removal)
     calls = removal.calls.read_text().splitlines()
     assert calls.count(
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
     ) == 2
     uv_calls = sum(call == "--version" or call.startswith("python ") for call in calls)
     assert uv_calls == 6

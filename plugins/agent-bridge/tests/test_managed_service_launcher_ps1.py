@@ -96,12 +96,12 @@ def windows_service(tmp_path_factory: pytest.TempPathFactory) -> ServiceFixture:
     environment.update(UV_NO_CONFIG="1", UV_PYTHON_DOWNLOADS="never")
     prepared = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         env=environment, capture_output=True, text=True, timeout=15,
         creationflags=NO_WINDOW,
     )
     if prepared.returncode:
-        pytest.skip("Explicitly prepare managed CPython 3.11.18 before offline execution")
+        pytest.skip("Explicitly prepare managed CPython 3.12.16 before offline execution")
     for version in ("1.0.0", "2.0.0"):
         slot = root / "versions" / version
         subprocess.run(

@@ -2077,11 +2077,11 @@ function New-DispatchRuntimeVenv {
         if ($diagnostic) { $diagnostic }
         $global:LASTEXITCODE = $code
     }
-    # A bare 3.11 request records uv's minor-version junction as the venv home.
+    # A bare 3.12 request records uv's minor-version junction as the venv home.
     # Windows RedirectionGuard refuses that junction in SSH/network logons
     # (os error 448), so the runtime would only start interactively. Pin the
     # installed exact managed patch so the venv home is a real directory.
-    $pythonRequest = '3.11'
+    $pythonRequest = '3.12'
     $exact = $null
     $signedBase = $BasePython
     if (-not $signedBase) {
@@ -2108,9 +2108,9 @@ function New-DispatchRuntimeVenv {
     if ($exact) {
         # Already pinned; neither fallback below applies.
     } elseif ($result.ExitCode -eq 0) {
-        # uv may have just installed 3.11 for this request; re-home the new venv
+        # uv may have just installed 3.12 for this request; re-home the new venv
         # onto that exact patch instead of the minor-version junction.
-        $exact = Resolve-UvManagedPatchVersion -PythonVersion '3.11' -UvCommand Invoke-DispatchRuntimeUv
+        $exact = Resolve-UvManagedPatchVersion -PythonVersion '3.12' -UvCommand Invoke-DispatchRuntimeUv
         if ($exact) {
             $uvArguments[1] = $exact
             $result = Invoke-UvVenvResilient -VenvDir $VenvDir -UvCommand Invoke-DispatchRuntimeUv `
@@ -2118,17 +2118,17 @@ function New-DispatchRuntimeVenv {
         }
     } elseif (Test-IsUntrustedMountPointRefusal ($result.Output | Out-String)) {
         # Windows RedirectionGuard (e.g. Microsoft Dev Box) refuses uv's minor
-        # junction; retry once with the installed exact managed 3.11 patch.
-        $exact = Resolve-UvManagedPatchVersion -PythonVersion '3.11' -UvCommand Invoke-DispatchRuntimeUv
+        # junction; retry once with the installed exact managed 3.12 patch.
+        $exact = Resolve-UvManagedPatchVersion -PythonVersion '3.12' -UvCommand Invoke-DispatchRuntimeUv
         if ($exact) {
-            Write-Warn "uv refused the managed Python 3.11 link (os error 448) -- retrying with the installed $exact interpreter"
+            Write-Warn "uv refused the managed Python 3.12 link (os error 448) -- retrying with the installed $exact interpreter"
             $uvArguments[1] = $exact
             $result = Invoke-UvVenvResilient -VenvDir $VenvDir -UvCommand Invoke-DispatchRuntimeUv `
                 -Arguments $uvArguments
         }
     }
     if ($result.ExitCode -ne 0 -or -not (Test-DispatchVenv -Dir $VenvDir -Python $VenvPython)) {
-        throw "Managed Python 3.11 venv failed validation (exit $($result.ExitCode)): $($result.Output)"
+        throw "Managed Python 3.12 venv failed validation (exit $($result.ExitCode)): $($result.Output)"
     }
 }
 
@@ -2215,7 +2215,7 @@ function Install-Runtime {
         throw 'uv is required for Dispatch runtime construction and dependency installation'
     }
     if (-not (Test-DispatchVenv -Dir $VenvDir -Python $VenvPython)) {
-        Write-Step 'Creating venv with the selected base or uv-managed Python 3.11...'
+        Write-Step 'Creating venv with the selected base or uv-managed Python 3.12...'
         New-DispatchRuntimeVenv -UvCommand $UvCommand -BasePython $selectedBasePython
         if (-not (Test-DispatchVenv -Dir $VenvDir -Python $VenvPython)) {
             Write-Fail "Venv creation failed validation at $VenvDir"

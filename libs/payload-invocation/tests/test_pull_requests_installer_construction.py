@@ -131,7 +131,7 @@ def test_pull_requests_application_construction(
         assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     record_property("pull_requests_application_construction", json.dumps({
         "shell": shell, "materialized": materialized, "scenario": scenario,
-        "bootstrap_python": "3.10.20", "application_python": "3.11.18",
+        "bootstrap_python": "3.10.20", "application_python": "3.12.16",
         "network": "disabled", "samples_seconds": samples, "ambient_calls": 0,
     }, sort_keys=True))
 

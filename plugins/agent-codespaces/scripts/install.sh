@@ -636,7 +636,7 @@ _create_application_venv() (
     invoke_uv_bootstrap_environment "$BASH" --noprofile --norc -c '
         . "$1/installer-engine.sh" || exit
         _warn() { printf "%s\n" "$1" >&2; }
-        invoke_uv_venv_resilient "$2" "$3" --python 3.11 --managed-python --allow-existing
+        invoke_uv_venv_resilient "$2" "$3" --python 3.12 --managed-python --allow-existing
     ' codespaces-application-construction "$support" "$UV_CMD" "$1"
 )
 

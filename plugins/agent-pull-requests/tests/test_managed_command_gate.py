@@ -235,7 +235,7 @@ def test_ready_command_admits_exact_prepared_application(
     application_lookup = f"python find --no-project --managed-python --no-python-downloads {python}"
     bootstrap_lookup = (
         "python find --no-project --system --managed-python --no-python-downloads "
-        + ("cpython@3.99.0" if scenario == "cell-missing-bootstrap" else "cpython@3.11.18")
+        + ("cpython@3.99.0" if scenario == "cell-missing-bootstrap" else "cpython@3.12.16")
     )
     expected_lookups = (
         [bootstrap_lookup] + ([] if scenario in ("cell-missing-bootstrap", "cell-missing-admission") else [application_lookup])
@@ -309,5 +309,5 @@ def test_ready_command_admits_exact_prepared_application(
     record_property("pull_requests_command_admission", json.dumps({
         "shell": host, "scenario": scenario, "materialized": materialized,
         "samples_seconds": samples, "network": "disabled", "runtime_python": "3.10.20",
-        "bootstrap_python": "3.11.18" if cell else None, "uv_calls": len(lookups),
+        "bootstrap_python": "3.12.16" if cell else None, "uv_calls": len(lookups),
     }))

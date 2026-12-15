@@ -140,7 +140,7 @@ def test_containers_construction_selects_the_managed_floor_independently(
     output = _run_containers_construction(
         tmp_path, python_ok=python_ok, have_uv=True,
     )
-    assert f"uv venv --python 3.11 --managed-python {tmp_path / 'venv'}" in output
+    assert f"uv venv --python 3.12 --managed-python {tmp_path / 'venv'}" in output
     assert "ambient Python" not in output
     assert "selectors ,," in output
     assert "exit 0" in output
@@ -160,5 +160,5 @@ def test_containers_construction_refuses_without_managed_floor(
 def test_containers_powershell_init_selects_the_managed_floor() -> None:
     text = (ROOT / "plugins/agent-containers/scripts/runtime-construction.ps1").read_text(encoding="utf-8")
     assert "New-SignedVenv -VenvDir $VenvDir" in text
-    assert "-PythonVersion '3.11' -MinimumSignedBaseVersion ([version]'3.11')" in text
+    assert "-PythonVersion '3.12' -MinimumSignedBaseVersion ([version]'3.11')" in text
     assert "-WithoutPip" in text

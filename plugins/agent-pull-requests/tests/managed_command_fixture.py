@@ -30,7 +30,7 @@ def prepared_python() -> tuple[Path, Path, Path, Path]:
     if not uv:
         pytest.skip("This acquisition-free control requires prepared uv")
     interpreters: list[Path] = []
-    for version in ("3.10.20", "3.11.18"):
+    for version in ("3.10.20", "3.12.16"):
         result = subprocess.run(
             [uv, "python", "find", "--no-project", "--system", "--managed-python",
              "--no-python-downloads", f"cpython@{version}"],

@@ -92,7 +92,7 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
         "expected_files"
     ](
         scripts.parent / "payload-invocation.json",
-        {"bootstrapPython": "3.11.18", "bootstrapLauncher": "uv"},
+        {"bootstrapPython": "3.12.16", "bootstrapLauncher": "uv"},
     )
     for path, content in outputs.items():
         path.write_bytes(content if isinstance(content, bytes) else content.encode("utf-8"))
@@ -307,7 +307,7 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
         "current", "lkg", "newest", "namespaced", "setup", "readiness", "missing-marker", "provisioned",
     }
     bootstrap_lookup = (
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16"
     )
     application_lookup = f"python find --no-project --managed-python --no-python-downloads {python}"
     expected_uv_calls = ["--version", bootstrap_lookup] if successful or scenario == "unprepared" else []
@@ -388,7 +388,7 @@ def test_command_gate_retains_prepared_bindings_without_ambient_fallback(
     record_property("index_command_gate_performance", json.dumps({
         "shell": host, "scenario": scenario, "status": "measured",
         "samples_seconds": samples, "completed": len(samples), "network": "disabled",
-        "bootstrap_python": "3.11.18", "application_python": "3.10.20",
+        "bootstrap_python": "3.12.16", "application_python": "3.10.20",
         "uv_invocations": len(uv_calls), "bootstrap_uv_lookups": uv_calls.count(bootstrap_lookup),
         "application_uv_lookups": uv_calls.count(application_lookup),
     }))

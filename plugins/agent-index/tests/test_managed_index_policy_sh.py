@@ -134,7 +134,7 @@ def test_effective_index_policy_never_launches_ambient_pip(
     if scenario == "pip-environment":
         assert Path(env["UV_PROBE_LOG"]).read_text().splitlines() == [
             "--version",
-            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
             "--version",
         ] * 2
         request.node.user_properties.append(("index_posix_policy_performance", json.dumps({

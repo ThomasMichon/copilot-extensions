@@ -2554,7 +2554,7 @@ if ($Force -or -not (Test-Path $VenvPython)) {
             }
         }
         if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $VenvPython `
-            -PythonVersion '3.11' -UvCommand $runtimeUv)) {
+            -PythonVersion '3.12' -UvCommand $runtimeUv)) {
             throw 'Managed application environment construction failed.'
         }
     } finally {

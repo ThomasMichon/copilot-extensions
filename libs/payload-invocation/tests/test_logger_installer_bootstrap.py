@@ -211,12 +211,12 @@ def test_logger_installer_seed(
         assert not calls
     elif success:
         assert any(
-            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16"
             in call for call in calls
         )
     record_property("logger_installer_seed", json.dumps({
         "shell": shell, "materialized": materialized, "mode": mode,
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": [time.monotonic() - started],
     }, sort_keys=True))
 
@@ -337,6 +337,6 @@ def test_logger_published_snapshot_keeps_bootstrap_support(
     assert not any("python install" in call or " pip " in call or " run " in call for call in calls)
     record_property("logger_installer_seed", json.dumps({
         "shell": shell, "materialized": materialized, "mode": "snapshot",
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": [time.monotonic() - started],
     }, sort_keys=True))

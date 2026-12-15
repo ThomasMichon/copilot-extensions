@@ -148,6 +148,6 @@ def test_logger_prepared_uninstall_preserves_state_without_ambient_python(
         assert "another product" in detail, detail
     record_property("logger_prepared_uninstall", json.dumps({
         "shell": shell, "materialized": materialized, "mode": mode,
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": samples, "removal_supported": removal_supported,
     }, sort_keys=True))

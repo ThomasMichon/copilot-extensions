@@ -61,7 +61,7 @@ def _copy_payload(target: Path) -> None:
 
 @pytest.fixture(scope="module")
 def prepared_lifecycle_python() -> tuple[Path, Path, Path]:
-    return prepared_python_inputs("cpython@3.11.18")
+    return prepared_python_inputs("cpython@3.12.16")
 
 
 def _environment(home: Path) -> dict[str, str]:

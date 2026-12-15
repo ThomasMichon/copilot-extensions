@@ -95,7 +95,7 @@ def native_fixture(tmp_path: Path, ownership: str) -> tuple[Path, dict[str, byte
             Path(__file__).resolve().parents[1]
             / "plugins/agent-machines/tests/managed_command_fixture.py"
         ))
-        uv, _, store = prepared["prepared_python_inputs"]("cpython@3.11.18")
+        uv, _, store = prepared["prepared_python_inputs"]("cpython@3.12.16")
     finally:
         sys.path[:] = previous
     root, durable, environment = fixture(tmp_path, ownership)

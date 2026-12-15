@@ -36,12 +36,12 @@ def _managed_guidance_support(payload: Path) -> None:
         pytest.skip("This acquisition-free control requires prepared uv")
     selected = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         capture_output=True, timeout=15,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
     )
     if selected.returncode:
-        pytest.skip("This acquisition-free control requires prepared CPython 3.11.18")
+        pytest.skip("This acquisition-free control requires prepared CPython 3.12.16")
     producer = runpy.run_path(str(_PLUGIN.parents[1] / "libs/payload-invocation/generate.py"))
     outputs = producer["expected_files"](_PLUGIN / "payload-invocation.json")
     for path, content in outputs.items():

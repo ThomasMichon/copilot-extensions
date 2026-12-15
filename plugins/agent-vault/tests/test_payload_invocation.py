@@ -440,7 +440,7 @@ def test_payload_manifest_describes_agent_vault_runtime() -> None:
         "provisionMode": "direct",
         "payloadRootEnv": "AGENT_VAULT_PAYLOAD_ROOT",
         "bootstrapLauncher": "uv",
-        "bootstrapPython": "3.11.18",
+        "bootstrapPython": "3.12.16",
         "payloadDispatcher": {
             "posix": "scripts/runtime-gate.sh",
             "windows": "scripts/runtime-gate.ps1",

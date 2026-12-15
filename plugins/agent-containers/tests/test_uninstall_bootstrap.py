@@ -95,7 +95,7 @@ def test_uninstall_reuses_prepared_python_without_ambient_fallback(
         assert {name: (removal.root / name).read_bytes() for name in removal.durable} == removal.durable
     assert removal.calls.read_text(encoding="utf-8").splitlines() == [
         "--version",
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
     ] * 2
     record_property("containers_uninstall_bootstrap", json.dumps({
         "shell": Path(host).stem, "samples_seconds": samples, "uv_calls": 4,

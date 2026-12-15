@@ -1549,7 +1549,7 @@ function New-SignedVenv {
         return [bool](New-SignedVenvShared `
             -VenvDir $VenvDir `
             -VenvPython $VenvPython `
-            -PythonVersion '3.11' `
+            -PythonVersion '3.12' `
             -UvCommand $script:BridgeInstallerSelection.Uv `
             -RequireSignedBase ($env:OS -eq 'Windows_NT') `
             -AllowExisting $true `

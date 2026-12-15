@@ -19,7 +19,7 @@ def test_payload_manifest_describes_agent_containers_runtime() -> None:
         "module": "agent_containers",
         "legacyRuntimeRoot": ".agent-containers",
         "installationContext": "required",
-        "bootstrapPython": "3.11.18",
+        "bootstrapPython": "3.12.16",
         "bootstrapLauncher": "uv",
         "installerLifecycle": True,
         "inProcessCatalog": True,

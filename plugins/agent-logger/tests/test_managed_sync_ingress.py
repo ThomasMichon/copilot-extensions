@@ -203,11 +203,11 @@ def test_sync_real_uv_repeats_offline_managed_execution(
     clean.update(UV_NO_CONFIG="1", UV_PYTHON_DOWNLOADS="never")
     prepared = subprocess.run(
         [actual_uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         env=clean, capture_output=True, text=True, timeout=15,
     )
     if prepared.returncode:
-        pytest.skip("Prepare managed CPython 3.11.18 before this offline witness")
+        pytest.skip("Prepare managed CPython 3.12.16 before this offline witness")
     slot = root / "versions/1.0.0"
     subprocess.run(
         [actual_uv, "venv", "--no-project", "--python", prepared.stdout.strip(),

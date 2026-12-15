@@ -305,5 +305,5 @@ def test_ready_command_admits_managed_application_without_acquisition(
             assert "private reported value" not in json.dumps(reports)
     record_property("dispatch_ready_admission", json.dumps({
         "shell": shell, "scenario": scenario, "samples_seconds": samples,
-        "network": "disabled", "runtime_python": "3.10.20", "bootstrap_python": "3.11.18",
+        "network": "disabled", "runtime_python": "3.10.20", "bootstrap_python": "3.12.16",
     }))

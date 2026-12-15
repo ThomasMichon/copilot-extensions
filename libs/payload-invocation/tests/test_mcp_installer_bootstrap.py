@@ -164,12 +164,12 @@ def test_mcp_installer_seed(
     if mode in ("Prepare", "Inspect", "cold-uv", "source-install", "source-stamp"):
         assert sum("python find" in call for call in calls) == len(samples), calls
         assert any(
-            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16"
             in call for call in calls
         )
     record_property("mcp_installer_seed", json.dumps({
         "plugin": "agent-mcp", "shell": shell, "materialized": materialized, "mode": mode,
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": samples,
     }, sort_keys=True))
 
@@ -249,6 +249,6 @@ def test_mcp_stamp_retains_bootstrap_after_checkout_removal(
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     record_property("mcp_installer_seed", json.dumps({
         "plugin": "agent-mcp", "shell": shell, "materialized": materialized, "mode": "snapshot",
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "samples_seconds": [time.monotonic() - started],
     }, sort_keys=True))

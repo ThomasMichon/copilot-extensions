@@ -447,7 +447,7 @@ function New-SignedVenv {
     param(
         [Parameter(Mandatory)][string]$VenvDir,
         [Parameter(Mandatory)][string]$VenvPython,
-        [string]$PythonVersion = '3.11',
+        [string]$PythonVersion = '3.12',
         [string]$UvCommand = 'uv',
         [bool]$RequireSignedBase = $false,
         [bool]$AllowExisting = $true,

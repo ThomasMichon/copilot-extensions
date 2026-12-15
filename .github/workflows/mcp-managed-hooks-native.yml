@@ -64,7 +64,7 @@ jobs:
         shell: pwsh
         run: |
           $env:UV_PYTHON_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'mcp-hook-python'
-          uv python install --no-bin --no-registry cpython@3.11.18
+          uv python install --no-bin --no-registry cpython@3.12.16
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "UV_PYTHON_INSTALL_DIR=$env:UV_PYTHON_INSTALL_DIR" >> $env:GITHUB_ENV
       - name: Qualify actual offline guidance wrappers
@@ -180,7 +180,7 @@ jobs:
         shell: pwsh
         run: |
           $env:UV_PYTHON_INSTALL_DIR = Join-Path $env:RUNNER_TEMP 'guidance-deadline-python'
-          uv python install --no-bin --no-registry cpython@3.11.18
+          uv python install --no-bin --no-registry cpython@3.12.16
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "UV_PYTHON_INSTALL_DIR=$env:UV_PYTHON_INSTALL_DIR" >> $env:GITHUB_ENV
       - name: Qualify held input and contributor settlement

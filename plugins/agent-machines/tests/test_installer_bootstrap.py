@@ -99,7 +99,7 @@ def test_inspect_reuses_managed_bootstrap_without_acquisition(
     calls = bootstrap.calls.read_text().splitlines()
     expected = [
         "--version", "--version",
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
     ]
     if bootstrap.host == "bash":
         expected.append("-I -S -B -c import sys; sys.exit(sys.version_info < (3, 10))")
@@ -221,7 +221,7 @@ def test_prepare_reaches_declared_managed_python_without_ambient_interpreter(
     assert not bootstrap.poison.exists()
     assert snapshot(bootstrap.payload.parents[1]) == before
     calls = bootstrap.calls.read_text().splitlines()
-    assert calls.count("python install --no-bin --no-registry cpython@3.11.18") == 1
+    assert calls.count("python install --no-bin --no-registry cpython@3.12.16") == 1
     assert not any("pip" in call for call in calls)
 
 

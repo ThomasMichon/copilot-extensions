@@ -65,7 +65,7 @@ def windows_owner(tmp_path_factory: pytest.TempPathFactory) -> OwnerFixture:
     environment.update(UV_NO_CONFIG="1", UV_PYTHON_DOWNLOADS="never")
     prepared = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         env=environment, capture_output=True, text=True, timeout=15, creationflags=NO_WINDOW,
     )
     assert prepared.returncode == 0, prepared.stderr

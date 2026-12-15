@@ -190,7 +190,7 @@ exit "$result"
     record_property("index_posix_management", json.dumps({
         "scenario": scenario, "status": "measured", "completed": len(samples),
         "samples_seconds": samples, "uv_calls": 2 if successful else 0,
-        "runtime_python": "3.10.20", "helper_python": "3.11.18", "network": "disabled",
+        "runtime_python": "3.10.20", "helper_python": "3.12.16", "network": "disabled",
         "unavailable": ["full installation", "installed service lifetime", "child CPU", "tails"],
     }))
 

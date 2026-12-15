@@ -129,7 +129,7 @@ def test_mcp_application_construction(
         assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     record_property("mcp_application_construction", json.dumps({
         "shell": shell, "materialized": materialized, "scenario": scenario,
-        "bootstrap_request": "cpython@3.11.18", "application_request": "3.11",
+        "bootstrap_request": "cpython@3.12.16", "application_request": "3.12",
         "network": "disabled", "samples_seconds": samples, "ambient_calls": 0,
     }, sort_keys=True))
 
