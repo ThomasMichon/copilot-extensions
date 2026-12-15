@@ -673,7 +673,7 @@ def _internal_store(root: Path, bootstrap: Path, store: Path) -> Path:
             _link(prefix / "DLLs", original_prefix / "DLLs")
     else:
         (prefix / "lib").mkdir()
-        _link(prefix / "lib/python3.11", original_prefix / "lib/python3.11")
+        _link(prefix / "lib/python3.12", original_prefix / "lib/python3.12")
     return private
 
 
