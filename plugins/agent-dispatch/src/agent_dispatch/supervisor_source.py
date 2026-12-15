@@ -230,6 +230,7 @@ def _predecessor_registration_children_settled(admission: Any) -> bool:
     """True when no orphaned registration child from a dead predecessor remains live."""
     from agent_procutil._daemon_instance_identity import identity_state
     from agent_procutil.daemon_instances import inspect_instances
+    from .source_start import _path_name
 
     record = getattr(admission, "record", None)
     raw_registry = record.get("registry_root") if isinstance(record, dict) else None
@@ -242,19 +243,27 @@ def _predecessor_registration_children_settled(admission: Any) -> bool:
         rows = inspect_instances(registry_root)
     except (OSError, RuntimeError, ValueError):
         return False
+    install_root = _path_name(Path(admission.root).resolve(strict=False))
+    root_supervisors: set[tuple[str, str]] = set()
+    for row in rows:
+        if row.get("service") not in {"agent-dispatch", "agent-dispatch-supervisor"}:
+            continue
+        raw_root = row.get("runtime_root")
+        row_pid = row.get("pid")
+        row_birth = row.get("birth")
+        if not isinstance(raw_root, str) or not raw_root or not isinstance(row_pid, str) or not isinstance(row_birth, str):
+            continue
+        try:
+            if Path(raw_root).samefile(admission.root):
+                root_supervisors.add((row_pid, row_birth))
+        except OSError:
+            if _path_name(Path(raw_root).resolve(strict=False)) == install_root:
+                root_supervisors.add((row_pid, row_birth))
     for row in rows:
         if (
             row.get("service") != "agent-dispatch-registration"
             or row.get("state") not in {"running", "bound", "starting", "reserved"}
         ):
-            continue
-        raw_root = row.get("runtime_root")
-        if not isinstance(raw_root, str) or not raw_root:
-            continue
-        try:
-            if not Path(raw_root).samefile(admission.root):
-                continue
-        except OSError:
             continue
         launcher_pid_raw = row.get("launcher_pid", "")
         launcher_birth = row.get("launcher_birth")
@@ -263,6 +272,13 @@ def _predecessor_registration_children_settled(admission: Any) -> bool:
         except (TypeError, ValueError):
             continue
         if launcher_pid <= 0 or launcher_pid == os.getpid() or not isinstance(launcher_birth, str) or not launcher_birth:
+            continue
+        owned_by_root = (str(launcher_pid), launcher_birth) in root_supervisors
+        if not owned_by_root:
+            raw_root = row.get("runtime_root")
+            if isinstance(raw_root, str) and raw_root:
+                owned_by_root = _path_name(Path(raw_root).resolve(strict=False)).is_relative_to(install_root)
+        if not owned_by_root:
             continue
         if identity_state(launcher_pid, launcher_birth) not in {"dead", "reused"}:
             continue

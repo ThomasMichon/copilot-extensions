@@ -420,16 +420,29 @@ def test_acquire_candidate_gates_admission_while_dead_predecessor_child_survives
         child_alive[0] = False
 
     monkeypatch.setattr(daemon, "release_singleton", track_release)
-    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [{
-        "instance_id": "c" * 32,
-        "service": "agent-dispatch-registration",
-        "state": "bound",
-        "runtime_root": str(tmp_path),
-        "launcher_pid": "700",
-        "launcher_birth": "old-birth",
-        "pid": "801",
-        "birth": "child-birth-1",
-    }])
+    # Default SubprocessLauncher records the installed package directory as runtime_root,
+    # not admission.root -- exercise both predecessor-record linkage and package-dir root.
+    package_root = tmp_path / "versions" / "0.1.0-old" / ".venv" / "Lib" / "site-packages" / "agent_dispatch"
+    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [
+        {
+            "instance_id": "d" * 32,
+            "service": "agent-dispatch",
+            "state": "exited",
+            "runtime_root": str(tmp_path),
+            "pid": "700",
+            "birth": "old-birth",
+        },
+        {
+            "instance_id": "c" * 32,
+            "service": "agent-dispatch-registration",
+            "state": "bound",
+            "runtime_root": str(package_root),
+            "launcher_pid": "700",
+            "launcher_birth": "old-birth",
+            "pid": "801",
+            "birth": "child-birth-1",
+        },
+    ])
 
     def fake_identity_state(pid: int, _birth: str) -> str:
         if pid == 700:
@@ -468,3 +481,62 @@ def test_acquire_candidate_gates_admission_while_dead_predecessor_child_survives
     assert releases[0] == 1
     assert sleeps == [0.5]
     assert admitted_calls == [True]
+
+
+@pytest.mark.parametrize("child_identity", ["reused", "dead", "unknown"])
+def test_retire_superseded_predecessor_refuses_mismatched_or_unknown_child_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, child_identity: str,
+) -> None:
+    """Child-termination safety test: reused, dead, or unknown child identities
+    must never be signalled via stop_identity(), and unknown identity must leave
+    retirement unconfirmed (returning False)."""
+    from agent_dispatch import companion, source_start, supervisor_source
+    from agent_procutil import _daemon_instance_identity, daemon_instances
+
+    registry = tmp_path / "registry"
+    child_id = "e" * 32
+    stopped: list[tuple[int, str, bool]] = []
+    cleaned: list[str] = []
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda *_a, **_k: {"birth": "old-birth", "registry_root": str(registry)},
+    )
+    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [{
+        "instance_id": child_id,
+        "service": "agent-dispatch-registration",
+        "state": "running",
+        "launcher_pid": "700",
+        "launcher_birth": "old-birth",
+        "pid": "801",
+        "birth": "child-birth-1",
+    }])
+    monkeypatch.setattr(
+        _daemon_instance_identity, "identity_state",
+        lambda pid, _birth: "matching" if pid == 700 else child_identity,
+    )
+    monkeypatch.setattr(companion, "process_start_token", lambda _pid: "old-token")
+
+    def fake_stop(pid: int, birth: str, timeout: float = 5.0, *, graceful: bool = False) -> bool:
+        stopped.append((pid, birth, graceful))
+        return True
+
+    def fake_cleanup(receipt: Any, *, terminate: bool = False) -> Any:
+        assert terminate is False
+        cleaned.append(receipt.instance_id)
+        return type("_R", (), {"status": "settled"})()
+
+    monkeypatch.setattr(_daemon_instance_identity, "stop_identity", fake_stop)
+    monkeypatch.setattr(daemon_instances, "cleanup_instance", fake_cleanup)
+
+    result = supervisor_source.retire_superseded_predecessor(
+        tmp_path, "supervisor:host:default", "0.1.0-old", 700, "old-token",
+    )
+    # Child PID 801 must NEVER be signalled on reused, dead, or unknown identity.
+    assert stopped == [(700, "old-birth", True)]
+    if child_identity == "unknown":
+        assert result is False
+        assert cleaned == []
+    else:
+        assert result is True
+        assert cleaned == [child_id]
