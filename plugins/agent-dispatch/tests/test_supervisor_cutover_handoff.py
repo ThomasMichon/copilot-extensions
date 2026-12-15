@@ -385,8 +385,17 @@ def test_retire_superseded_predecessor_retires_attributable_registration_childre
         tmp_path, "supervisor:host:default", "0.1.0-old", 700, "old-token",
     )
     assert result is child_stop_ok
-    assert stopped == [(700, "old-birth", True), (801, "child-birth-1", True)]
-    assert cleaned == ([owned_id] if child_stop_ok else [])
+    if child_stop_ok:
+        assert stopped == [(700, "old-birth", True), (801, "child-birth-1", True)]
+        assert cleaned == [owned_id]
+    else:
+        # When graceful stop fails while child identity still matches, hard stop escalates once.
+        assert stopped == [
+            (700, "old-birth", True),
+            (801, "child-birth-1", True),
+            (801, "child-birth-1", False),
+        ]
+        assert cleaned == []
 
 
 @pytest.mark.parametrize("orphan_stop_attempts", [1, 2])
@@ -494,10 +503,17 @@ def test_acquire_candidate_recovers_orphan_child_without_live_predecessor(
     assert supervisor_source.acquire_candidate(
         daemon, _Admission(), once=False, single_instance=True,
     ) is True
-    assert stopped == [(801, "child-birth-1", True)] * orphan_stop_attempts
+    if orphan_stop_attempts == 1:
+        assert stopped == [(801, "child-birth-1", True)]
+        assert releases[0] == 0
+        assert sleeps == []
+    else:
+        # Attempt 1 (graceful) fails while identity still matches -> immediate hard-stop escalation
+        # succeeds within the same admission pass without releasing the singleton lock.
+        assert stopped == [(801, "child-birth-1", True), (801, "child-birth-1", False)]
+        assert releases[0] == 0
+        assert sleeps == []
     assert cleaned == [orphan_id]
-    assert releases[0] == (0 if orphan_stop_attempts == 1 else 1)
-    assert sleeps == ([] if orphan_stop_attempts == 1 else [0.5])
     assert admitted_calls == [True]
 
 
@@ -669,27 +685,33 @@ def test_settle_orphaned_registration_children_closes_prebind_reservation_agains
     assert stopped == [(802, "bound-birth", True)]
 
 
-@pytest.mark.parametrize("after_stop", ["dead", "reused", "matching", "unknown"])
+@pytest.mark.parametrize("after_stop", ["dead", "reused", "matching-escalates", "matching-fails", "unknown"])
 def test_settle_registration_child_row_rechecks_identity_after_concurrent_stop(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, after_stop: str,
 ) -> None:
-    """When updater and successor concurrently retire the same child and the
-    second stop_identity() fails, rechecking pinned identity accepts dead/reused
-    while refusing live (matching) or unknown targets."""
+    """When graceful stop fails: dead/reused settles without escalating; matching
+    escalates once to identity-pinned hard stop (graceful=False); unknown refuses
+    escalation and leaves retirement unconfirmed."""
     from agent_dispatch import supervisor_source
     from agent_procutil import _daemon_instance_identity, daemon_instances
 
     registry = tmp_path / "registry"
     child_id = "2" * 32
-    states = iter(["matching", after_stop])
+    post_graceful = "matching" if after_stop.startswith("matching") else after_stop
+    states = iter(["matching", post_graceful, post_graceful])
+    calls: list[bool] = []
     cleaned: list[str] = []
     monkeypatch.setattr(
         _daemon_instance_identity, "identity_state", lambda _pid, _birth: next(states),
     )
-    monkeypatch.setattr(
-        _daemon_instance_identity, "stop_identity",
-        lambda _pid, _birth, timeout=5.0, *, graceful=False: False,
-    )
+
+    def fake_stop(_pid: int, _birth: str, timeout: float = 5.0, *, graceful: bool = False) -> bool:
+        calls.append(graceful)
+        if not graceful and after_stop == "matching-escalates":
+            return True
+        return False
+
+    monkeypatch.setattr(_daemon_instance_identity, "stop_identity", fake_stop)
 
     def fake_cleanup(receipt: Any, *, terminate: bool = False) -> Any:
         assert terminate is False
@@ -705,6 +727,19 @@ def test_settle_registration_child_row_rechecks_identity_after_concurrent_stop(
         "birth": "child-birth-1",
     }
     ok = supervisor_source._settle_registration_child_row(registry, row)
-    expected = after_stop in {"dead", "reused"}
-    assert ok is expected
-    assert cleaned == ([child_id] if expected else [])
+    if after_stop == "matching-escalates":
+        assert ok is True
+        assert calls == [True, False]
+        assert cleaned == [child_id]
+    elif after_stop == "matching-fails":
+        assert ok is False
+        assert calls == [True, False]
+        assert cleaned == []
+    elif after_stop in {"dead", "reused"}:
+        assert ok is True
+        assert calls == [True]
+        assert cleaned == [child_id]
+    else:
+        assert ok is False
+        assert calls == [True]
+        assert cleaned == []

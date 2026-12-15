@@ -47,9 +47,31 @@ def _close_prebind_reservation(
         return False, None
 
 
+def _stop_pinned_identity(pid: int, birth: str) -> bool:
+    """Stop a pinned process gracefully, escalating to hard stop only while identity matches."""
+    from agent_procutil._daemon_instance_identity import identity_state, stop_identity
+
+    try:
+        if stop_identity(pid, birth, timeout=3.0, graceful=True):
+            return True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    observed = identity_state(pid, birth)
+    if observed in {"dead", "reused"}:
+        return True
+    if observed != "matching":
+        return False
+    try:
+        if stop_identity(pid, birth, timeout=2.0, graceful=False):
+            return True
+    except (OSError, RuntimeError, ValueError):
+        pass
+    return bool(identity_state(pid, birth) in {"dead", "reused"})
+
+
 def _settle_registration_child_row(registry_root: Path, row: Mapping[str, Any]) -> bool:
     """Identity-bound retirement and receipt settlement for one dead-launcher child."""
-    from agent_procutil._daemon_instance_identity import identity_state, stop_identity
+    from agent_procutil._daemon_instance_identity import identity_state
     from agent_procutil.daemon_instances import DaemonInstanceReceipt, cleanup_instance
 
     current: Mapping[str, Any] = row
@@ -81,11 +103,7 @@ def _settle_registration_child_row(registry_root: Path, row: Mapping[str, Any]) 
         return True
     if observed != "matching":
         return False
-    try:
-        stopped = bool(stop_identity(child_pid, child_birth, timeout=5.0, graceful=True))
-    except (OSError, RuntimeError, ValueError):
-        stopped = False
-    if not stopped and identity_state(child_pid, child_birth) not in {"dead", "reused"}:
+    if not _stop_pinned_identity(child_pid, child_birth):
         return False
     if isinstance(instance_id, str) and instance_id:
         try:
@@ -189,7 +207,7 @@ def retire_superseded_predecessor(
     holder_start_token: str,
 ) -> bool:
     """Identity-scoped fallback retirement for a verified superseded supervisor."""
-    from agent_procutil._daemon_instance_identity import identity_state, stop_identity
+    from agent_procutil._daemon_instance_identity import identity_state
     from agent_procutil.daemon_instances import default_registry_root, inspect_instances
     from . import supervisor_source
     from .companion import process_start_token
@@ -233,10 +251,7 @@ def retire_superseded_predecessor(
         or process_start_token(holder_pid) != holder_start_token
     ):
         return False
-    try:
-        if not stop_identity(holder_pid, birth, timeout=5.0, graceful=True):
-            return False
-    except (OSError, RuntimeError, ValueError):
+    if not _stop_pinned_identity(holder_pid, birth):
         return False
     if registry_root is None:
         registry_root = default_registry_root()
