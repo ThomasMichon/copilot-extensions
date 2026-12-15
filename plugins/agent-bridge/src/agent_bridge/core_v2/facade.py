@@ -98,9 +98,6 @@ class CoreV2SessionFacade(
         self._register_lock = asyncio.Lock()
         self._closed = False
         self._hook_legacy_drain_gate()
-        from agent_bridge.placement_locality import reconcile_interrupted_v2_reservations
-
-        reconcile_interrupted_v2_reservations(self)
 
     def _hook_legacy_drain_gate(self) -> None:
         """Wake queued v2 prompts whenever the shared drain gate closes (including watchdog)."""

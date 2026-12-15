@@ -468,6 +468,9 @@ def reconcile_interrupted_v2_reservations(facade: Any) -> int:
             continue
         if not (isinstance(venue, dict) and venue.get("_core_v2_owned") is True):
             continue
+        inflight = getattr(facade, "__dict__", {}).get("_v2_guarded_start_inflight") or {}
+        if inflight.get(sid, 0) > 0:
+            continue
         if facade._registry.get(sid) is not None:
             continue
         with contextlib.suppress(Exception):

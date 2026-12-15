@@ -1133,7 +1133,11 @@ def test_v2_end_persists_shadow_deletion_before_removing_registry_and_reconciles
         assert facade._registry.get(sid) is None
         assert db.get_session(sid) is None
 
-        # Interrupted pre-registration _core_v2_owned STARTING row is reconciled on startup.
+        # Interrupted pre-registration _core_v2_owned STARTING row is preserved during passive
+        # facade construction while an active daemon's guarded start is paused in preparation,
+        # and reconciled only once the lifecycle owner activates (reattach_session_hosts).
+        from agent_bridge.core_v2.facade import CoreV2SessionFacade
+
         dir_int = tmp_path / "v2-interrupted"
         dir_int.mkdir()
         shadow = SpawnTarget(
@@ -1145,9 +1149,24 @@ def test_v2_end_persists_shadow_deletion_before_removing_registry_and_reconciles
             "local", "starting", time.time(), target_json=shadow.to_json(),
             placement_explicit_dir=norm_path(str(dir_int)),
         )
+        # Passive cutover daemon constructs a second CoreV2SessionFacade against the shared DB:
+        # must NOT delete the active daemon's paused pre-registration reservation!
+        passive_facade = CoreV2SessionFacade(
+            legacy_manager=facade._legacy,
+            engine=facade._engine,
+            registry=facade._registry,
+            transport_factory=facade._transport_factory,
+            enabled=True,
+        )
         assert db.get_session("v2-interrupted-1") is not None
-        assert reconcile_interrupted_v2_reservations(facade) == 1
+        # Pre-retirement reattach (recover_cold=False) also preserves incumbent reservations.
+        asyncio.run(passive_facade.reattach_session_hosts(recover_cold=False))
+        assert db.get_session("v2-interrupted-1") is not None
+        # Lifecycle-owner activation (recover_cold=True) reconciles the interrupted reservation.
+        asyncio.run(passive_facade.reattach_session_hosts(recover_cold=True))
         assert db.get_session("v2-interrupted-1") is None
+        # Direct helper stays safe when no interrupted rows remain.
+        assert reconcile_interrupted_v2_reservations(facade) == 0
         r2 = client.post(
             "/api/v1/sessions/workspace-creations",
             json={"creation_key": "k-after-reconcile", "caller_id": "k-after-reconcile", "target_dir": str(dir_int)},

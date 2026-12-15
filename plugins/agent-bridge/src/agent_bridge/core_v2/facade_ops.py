@@ -537,6 +537,10 @@ class _FacadeOpsMixin:
     ) -> int:
         """Passively rediscover/reattach persisted ``core_v2`` sessions plus legacy hosts."""
         facade = cast("CoreV2SessionFacade", self)
+        if recover_cold:
+            from agent_bridge.placement_locality import reconcile_interrupted_v2_reservations
+
+            reconcile_interrupted_v2_reservations(facade)
         budget = max(0.0, float(remote_recovery_timeout))
         deadline = _monotonic() + budget
         eligible = []
