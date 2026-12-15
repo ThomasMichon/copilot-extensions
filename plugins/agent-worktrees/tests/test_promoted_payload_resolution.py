@@ -479,3 +479,161 @@ def test_selection_change_during_lock_acquisition_rechecks_and_locks_final_targe
         assert reconcile.payload_version(bridge_dir) == "0.22.9-dev1"
 
     assert locked_roots == [footprint_a.resolve(), footprint_b.resolve()]
+
+
+def test_repo_external_marketplace_b_overrides_or_refuses_machine_footprint_a(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With machine footprint A and repo marketplace B, resolve B when promoted or refuse mismatch."""
+    from agent_worktrees import _promoted_payload
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={"agent-bridge": {"version": "0.22.1-dev1", "runtimeScope": "universal"}},
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "footprint-b",
+        plugins={"agent-bridge": {"version": "0.22.9-dev1", "runtimeScope": "universal"}},
+    )
+    _write_override_file(home, footprint_a)
+
+    # Case 1: repo explicitly selects promoted footprint B's marketplace -> resolves B, not A.
+    repo_b = tmp_path / "repo-b"
+    _write_json(
+        repo_b / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (footprint_b / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    with _promoted_payload.promoted_marketplace_scope(
+        home=home, copilot_home=copilot_home, repo_dir=repo_b
+    ):
+        bridge_dir = reconcile.core_installed_payload_dir("agent-bridge")
+        assert bridge_dir == (footprint_b / "marketplace" / "plugins" / "agent-bridge").resolve()
+        assert bridge_dir is not None
+        assert reconcile.payload_version(bridge_dir) == "0.22.9-dev1"
+
+    # Case 2: repo explicitly selects an unpromoted/non-footprint external local marketplace C -> fails closed.
+    raw_c = tmp_path / "raw-marketplace-c"
+    (raw_c / ".changefiles").mkdir(parents=True)
+    repo_c = tmp_path / "repo-c"
+    _write_json(
+        repo_c / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": raw_c.as_posix()}
+                }
+            }
+        },
+    )
+    with pytest.raises(PromotedOverrideError, match="outside active promoted footprint"):
+        with _promoted_payload.promoted_marketplace_scope(
+            home=home, copilot_home=copilot_home, repo_dir=repo_c
+        ):
+            pass
+
+
+def test_apply_holds_one_lease_across_diagnostic_and_execution_and_rejects_payload_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """update_launch_cli._apply keeps the read lease across diagnostic+execution, and run_plan_step rejects A->B switch."""
+    import errno
+    import sys
+
+    from agent_worktrees import reconcile_deployment, update_launch_cli
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "footprint-a",
+        plugins={"agent-bridge": {"version": "0.22.1-dev1", "runtimeScope": "universal"}},
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "footprint-b",
+        plugins={"agent-bridge": {"version": "0.22.9-dev1", "runtimeScope": "universal"}},
+    )
+    _write_override_file(home, footprint_a)
+
+    # 1. If a saved plan targeted footprint A's payload_root but override switched to B before run_plan_step, reject (rc=3).
+    _write_override_file(home, footprint_b)
+    logs: list[str] = []
+    ran_installer = False
+
+    def _forbid_run(*_a: object, **_k: object) -> object:
+        nonlocal ran_installer
+        ran_installer = True
+        raise AssertionError("installer must not run when payload_root no longer matches leased payload")
+
+    monkeypatch.setattr("agent_worktrees.installer_run.run_installer", _forbid_run)
+    rc_mismatch = reconcile_deployment.run_plan_step(
+        ["bash", str(footprint_a / "marketplace" / "plugins" / "agent-bridge" / "scripts" / "install.sh"), "update"],
+        {
+            "service": "agent-bridge",
+            "phase": "runtime",
+            "payload_root": str((footprint_a / "marketplace" / "plugins" / "agent-bridge").resolve()),
+            "environment": {},
+        },
+        logs.append,
+    )
+    assert rc_mismatch == 3
+    assert not ran_installer
+    assert any("no longer matches the leased payload" in line for line in logs)
+
+    # 2. update_launch_cli._apply holds ONE read lease continuously across execution_diagnostic and _run_plan_step.
+    if sys.platform == "win32":
+        return
+    import fcntl
+
+    lock_b = footprint_b.parent / f".{footprint_b.name}.rw.lock"
+
+    def _exclusive_lock_free() -> bool:
+        with lock_b.open("a+b") as stream:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                    return False
+                raise
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            return True
+
+    observed: list[tuple[str, bool]] = []
+
+    def _fake_diag(upd: dict[str, object], *, staged: bool = False) -> None:
+        observed.append(("diagnostic", _exclusive_lock_free()))
+        return None
+
+    def _fake_step(
+        argv: object, upd: dict[str, object], log_fn: object, *, output_fd: int | None = None
+    ) -> int:
+        observed.append(("execute", _exclusive_lock_free()))
+        return 0
+
+    monkeypatch.setattr(update_launch_cli, "execution_diagnostic", _fake_diag)
+    monkeypatch.setattr(reconcile, "_run_plan_step", _fake_step)
+    res = update_launch_cli._apply(
+        {"service": "agent-bridge", "phase": "runtime", "argv": ["true"]}
+    )
+    assert res["ok"] is True
+    assert observed == [("diagnostic", False), ("execute", False)]
+    assert _exclusive_lock_free() is True

@@ -8,12 +8,14 @@ import json
 import sys
 from contextlib import redirect_stdout
 from pathlib import Path
+from typing import Any
 
-from . import reconcile, update_cli, update_stage
-from .reconcile_deployment import execution_diagnostic
+from . import config as cfg
+from . import reconcile, services as svc, update_cli, update_stage
+from .reconcile_deployment import execution_diagnostic, run_plan_step
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: Any) -> None:
     parser = sub.add_parser("launch-update", help="Submit durable native launch maintenance", allow_abbrev=False)
     parser.add_argument("phase", choices=("bootstrap", "reconcile", "staged", "automatic"))
     parser.add_argument("--status", help="Staged acquisition status path")
@@ -28,7 +30,7 @@ def add_parsers(sub) -> None:
     parser.add_argument("--with-reconcile", action="store_true", help="Include automatic reconciliation")
 
 
-def _staged_snapshot(path: Path) -> tuple[dict, str]:
+def _staged_snapshot(path: Path) -> tuple[dict[str, Any], str]:
     content = path.read_bytes()
     if len(content) > 1024 * 1024:
         raise ValueError("Staged status exceeds the protocol limit")
@@ -98,16 +100,23 @@ def _log(message: str) -> None:
     print(message, file=sys.stderr, flush=True)
 
 
-def _apply(update: dict, *, staged: bool = False) -> dict:
+def _apply(update: dict[str, Any], *, staged: bool = False) -> dict[str, Any]:
+    from ._promoted_payload import promoted_marketplace_scope
+
     service = update.get("service", "?")
-    diagnostic = execution_diagnostic(update, staged=staged)
-    if diagnostic:
-        _log(f"launch: {service} [{diagnostic['reason']}] {diagnostic['message']}")
-        return {"service": service, "ok": False, "returncode": 3, "diagnostic": diagnostic}
-    _log(f"launch: {service} starting")
-    code = reconcile._run_plan_step(update["argv"], update, _log, output_fd=2)
-    _log(f"launch: {service} {'done' if code == 0 else 'failed'} (exit {code})")
-    return {"service": service, "ok": code == 0, "returncode": code}
+    with promoted_marketplace_scope(
+        home=reconcile._home(), copilot_home=reconcile._copilot_home()
+    ):
+        diagnostic = execution_diagnostic(update, staged=staged)
+        if diagnostic:
+            _log(f"launch: {service} [{diagnostic['reason']}] {diagnostic['message']}")
+            return {"service": service, "ok": False, "returncode": 3, "diagnostic": diagnostic}
+        _log(f"launch: {service} starting")
+        step_update = {**update, "_staged": True} if staged else update
+        runner = getattr(reconcile, "_run_plan_step", run_plan_step)
+        code = int(runner(update["argv"], step_update, _log, output_fd=2))
+        _log(f"launch: {service} {'done' if code == 0 else 'failed'} (exit {code})")
+        return {"service": service, "ok": code == 0, "returncode": code}
 
 
 def _execute(args: argparse.Namespace) -> int:
@@ -128,12 +137,12 @@ def _execute_automatic(args: argparse.Namespace) -> int:
     results = []
     diagnostics = []
 
-    def run_phase(phase: str, **options) -> int:
+    def run_phase(phase: str, **options: Any) -> int:
         selected = argparse.Namespace(
             phase=phase, status=None, snapshot=None, defer_worktrees=False,
         )
         vars(selected).update(options)
-        buffer = _ProtocolBuffer()
+        buffer: Any = _ProtocolBuffer()  # type: ignore[no-untyped-call]
         with redirect_stdout(buffer):
             code = _execute(selected)
         result = json.loads(buffer.getvalue())
@@ -216,16 +225,16 @@ def _execute_phase(args: argparse.Namespace) -> int:
             if not reconcile._same_path(Path(status.get("runtime_root", "")), root):
                 raise ValueError("Staged runtime installation changed")
             installer = next((
-                payload / "scripts" / name for name in update_cli.svc._preferred_installer_order()
+                payload / "scripts" / name for name in svc._preferred_installer_order()
                 if (payload / "scripts" / name).is_file()
             ), None)
             command = update_cli._build_installer_argv(installer, install_dir=root) if installer else None
-            if command is None:
+            if installer is None or command is None:
                 raise ValueError("Staged payload has no supported installer")
             argv = command[1]
             if installer.suffix == ".ps1":
                 argv.insert(1, "-NoProfile")
-            project = update_cli.cfg.active_project()
+            project = cfg.active_project()
             if project:
                 argv += ["-ProjectName" if installer.suffix == ".ps1" else "--project-name", project]
             applied_fingerprint = update_stage.fingerprint(payload)

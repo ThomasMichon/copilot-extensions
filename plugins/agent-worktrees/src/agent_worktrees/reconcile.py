@@ -1182,7 +1182,7 @@ def running_version_lag(repo_dir: Path) -> list[dict[str, Any]]:
         return lags
     from ._promoted_payload import promoted_marketplace_scope
     try:
-        with promoted_marketplace_scope(home=_home(), copilot_home=_copilot_home()):
+        with promoted_marketplace_scope(home=_home(), copilot_home=_copilot_home(), repo_dir=repo_dir):
             for name in names:
                 try:
                     pdir = core_installed_payload_dir(name)
@@ -1722,7 +1722,7 @@ def save_cache(cache: dict[str, Any]) -> None:
 from ._promoted_payload import scoped_promoted_marketplace as _scoped_promoted_marketplace
 
 
-@_scoped_promoted_marketplace(lambda: _home(), lambda: _copilot_home())
+@_scoped_promoted_marketplace(lambda: _home(), lambda: _copilot_home(), repo_dir_from_first_arg=True)
 def build_plan(
     repo_dir: Path,
     *,
@@ -1930,7 +1930,7 @@ def build_plan(
     return result
 
 
-@_scoped_promoted_marketplace(lambda: _home(), lambda: _copilot_home())
+@_scoped_promoted_marketplace(lambda: _home(), lambda: _copilot_home(), repo_dir_from_first_arg=True)
 def apply_plan(
     repo_dir: Path,
     *,

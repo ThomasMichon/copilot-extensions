@@ -48,10 +48,22 @@ def _run_plan_step_leased(
     for key, value in update.get("environment", {}).items():
         env[str(key)] = str(value)
     service = str(update.get("service", "plugin"))
+    leased_payload = reconcile.core_installed_payload_dir(service)
+    expected_payload = update.get("payload_root")
+    if (
+        update.get("phase") == "runtime"
+        and isinstance(expected_payload, str)
+        and expected_payload
+        and not update.get("_staged")
+    ):
+        if leased_payload is None or not reconcile._same_path(Path(expected_payload), leased_payload):
+            log(
+                f"    The runtime plan's payload_root ({expected_payload}) no longer matches "
+                f"the leased payload ({leased_payload}); rebuild the plan."
+            )
+            return 3
     try:
-        deadline = _installer_timeout(
-            service, env, reconcile.core_installed_payload_dir(service),
-        )
+        deadline = _installer_timeout(service, env, leased_payload)
     except (OSError, ValueError) as error:
         log(f"    {error}")
         return 1

@@ -13,10 +13,14 @@ from pathlib import Path
 from typing import ParamSpec, TypeVar
 
 from plugin_resolve import (
+    PROMOTED_MARKETPLACE_NAME,
     PromotedMarketplaceOverride,
     PromotedOverrideError,
+    local_marketplace_path,
+    read_repo_settings,
 )
 from plugin_resolve.promoted_override import (
+    LOCAL_MANIFEST_NAME,
     OVERRIDE_DISABLE_ENV,
     OVERRIDE_ENV,
     resolve_leased_promoted_marketplace_override,
@@ -30,6 +34,7 @@ _R = TypeVar("_R")
 class _ScopeKey:
     home: str
     copilot_home: str
+    repo_dir: str
     override_env: str
     disable_env: str
 
@@ -57,30 +62,76 @@ def _same_path(left: Path, right: Path) -> bool:
     )
 
 
-def _current_scope_key(*, home: Path, copilot_home: Path) -> _ScopeKey:
+def _current_scope_key(
+    *, home: Path, copilot_home: Path, repo_dir: Path | None = None
+) -> _ScopeKey:
     return _ScopeKey(
         home=_lexical_path(home),
         copilot_home=_lexical_path(copilot_home),
+        repo_dir=_lexical_path(repo_dir) if repo_dir is not None else "",
         override_env=os.environ.get(OVERRIDE_ENV, ""),
         disable_env=os.environ.get(OVERRIDE_DISABLE_ENV, ""),
     )
 
 
+def _external_repo_marketplace(
+    repo_dir: Path, active: PromotedMarketplaceOverride
+) -> Path | None:
+    """Return an operator-selected repo local marketplace outside ``active``, if any."""
+    try:
+        repo_settings = read_repo_settings(repo_dir)
+    except (OSError, ValueError):
+        return None
+    local_mp = local_marketplace_path(
+        PROMOTED_MARKETPLACE_NAME, repo_settings, repo_dir=repo_dir
+    )
+    if local_mp is None:
+        return None
+    try:
+        if local_mp.resolve(strict=False).is_relative_to(
+            active.footprint_root.resolve(strict=False)
+        ):
+            return None
+    except OSError:
+        return None
+    return local_mp
+
+
+def _external_promoted_root(marketplace_dir: Path) -> Path:
+    """Map an external local marketplace path to its candidate promoted footprint root."""
+    if (
+        marketplace_dir.name == "marketplace"
+        and os.path.lexists(marketplace_dir.parent / LOCAL_MANIFEST_NAME)
+    ):
+        return marketplace_dir.parent
+    return marketplace_dir
+
+
 @contextlib.contextmanager
 def promoted_marketplace_scope(
-    *, home: Path, copilot_home: Path
+    *, home: Path, copilot_home: Path, repo_dir: Path | None = None
 ) -> Iterator[PromotedMarketplaceOverride | None]:
     """Hold the shared promoted-footprint read lease and reuse one validated mapping.
 
     Reuses an already-active enclosing scope for the same ``(home, copilot_home,
-    env)`` key with zero extra filesystem work. Delegates locking and post-lock
-    selection rechecks to ``resolve_leased_promoted_marketplace_override`` so a
-    selection change or lease expiry during lock acquisition retries against the
-    new target instead of consuming an unlocked footprint.
+    repo_dir, env)`` key (or any enclosing scope when ``repo_dir`` is omitted)
+    with zero extra filesystem work. Delegates locking and post-lock selection
+    rechecks to ``resolve_leased_promoted_marketplace_override``. When ``repo_dir``
+    selects an external local marketplace outside the machine promoted footprint,
+    leases and validates that external promoted target or fails closed on mismatch.
     """
-    key = _current_scope_key(home=home, copilot_home=copilot_home)
+    key = _current_scope_key(home=home, copilot_home=copilot_home, repo_dir=repo_dir)
     existing = _ACTIVE_SCOPE.get()
-    if existing is not None and existing.key == key:
+    if existing is not None and (
+        existing.key == key
+        or (
+            repo_dir is None
+            and existing.key.home == key.home
+            and existing.key.copilot_home == key.copilot_home
+            and existing.key.override_env == key.override_env
+            and existing.key.disable_env == key.disable_env
+        )
+    ):
         yield existing.override
         return
 
@@ -93,7 +144,27 @@ def promoted_marketplace_scope(
         return
 
     suite_root = home / ".copilot-extensions"
-    with resolve_leased_promoted_marketplace_override(root=suite_root) as override:
+    with contextlib.ExitStack() as stack:
+        override = stack.enter_context(
+            resolve_leased_promoted_marketplace_override(root=suite_root)
+        )
+        if override is not None and repo_dir is not None:
+            external = _external_repo_marketplace(repo_dir, override)
+            if external is not None:
+                machine_root = override.footprint_root
+                candidate_root = _external_promoted_root(external)
+                try:
+                    override = stack.enter_context(
+                        resolve_leased_promoted_marketplace_override(
+                            explicit=candidate_root, root=suite_root
+                        )
+                    )
+                except PromotedOverrideError as exc:
+                    raise PromotedOverrideError(
+                        f"Repository {repo_dir} selects external local marketplace "
+                        f"{external} outside active promoted footprint "
+                        f"{machine_root}: {exc}"
+                    ) from exc
         token = _ACTIVE_SCOPE.set(
             _ScopeEntry(key=key, active=override is not None, override=override)
         )
@@ -104,13 +175,19 @@ def promoted_marketplace_scope(
 
 
 def run_with_promoted_marketplace_scope(
-    fn: Callable[[], int], *, home: Path, copilot_home: Path
+    fn: Callable[[], int],
+    *,
+    home: Path,
+    copilot_home: Path,
+    repo_dir: Path | None = None,
 ) -> int:
     """Run ``fn`` under ``promoted_marketplace_scope``, failing closed cleanly on errors."""
     from . import output
 
     try:
-        with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+        with promoted_marketplace_scope(
+            home=home, copilot_home=copilot_home, repo_dir=repo_dir
+        ):
             return fn()
     except PromotedOverrideError as error:
         output.err(f"Promoted-footprint override error: {error}")
@@ -118,13 +195,23 @@ def run_with_promoted_marketplace_scope(
 
 
 def scoped_promoted_marketplace(
-    home_fn: Callable[[], Path], copilot_home_fn: Callable[[], Path]
+    home_fn: Callable[[], Path],
+    copilot_home_fn: Callable[[], Path],
+    *,
+    repo_dir_from_first_arg: bool = False,
 ) -> Callable[[Callable[_P, _R]], Callable[_P, _R]]:
     """Decorate a multi-plugin operation so it leases and validates the override once."""
     def decorator(fn: Callable[_P, _R]) -> Callable[_P, _R]:
         @functools.wraps(fn)
         def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-            with promoted_marketplace_scope(home=home_fn(), copilot_home=copilot_home_fn()):
+            repo_dir: Path | None = None
+            if repo_dir_from_first_arg:
+                candidate = args[0] if args else kwargs.get("repo_dir")
+                if isinstance(candidate, Path):
+                    repo_dir = candidate
+            with promoted_marketplace_scope(
+                home=home_fn(), copilot_home=copilot_home_fn(), repo_dir=repo_dir
+            ):
                 return fn(*args, **kwargs)
 
         return wrapper
@@ -133,10 +220,12 @@ def scoped_promoted_marketplace(
 
 
 def resolve_active_promoted_marketplace(
-    *, home: Path, copilot_home: Path
+    *, home: Path, copilot_home: Path, repo_dir: Path | None = None
 ) -> PromotedMarketplaceOverride | None:
     """Return the validated promoted marketplace override for this context, or ``None``."""
-    with promoted_marketplace_scope(home=home, copilot_home=copilot_home) as override:
+    with promoted_marketplace_scope(
+        home=home, copilot_home=copilot_home, repo_dir=repo_dir
+    ) as override:
         return override
 
 
@@ -151,7 +240,13 @@ def promoted_payload_dir(
     """
     key = _current_scope_key(home=home, copilot_home=copilot_home)
     existing = _ACTIVE_SCOPE.get()
-    if existing is not None and existing.key == key:
+    if (
+        existing is not None
+        and existing.key.home == key.home
+        and existing.key.copilot_home == key.copilot_home
+        and existing.key.override_env == key.override_env
+        and existing.key.disable_env == key.disable_env
+    ):
         if not existing.active or existing.override is None:
             return False, None
         return True, existing.override.plugin_dir(name)

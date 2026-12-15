@@ -186,10 +186,20 @@ def dispatch_update(
     _raw_standalone = standalone
 
     def _leased_standalone() -> int:
+        from . import update_auth_context
+
+        repo_dir: Path | None = None
+        try:
+            active_repo = update_auth_context._marketplace_context()
+            if active_repo is not None and active_repo.is_dir():
+                repo_dir = active_repo
+        except (OSError, ValueError):
+            repo_dir = None
         return run_with_promoted_marketplace_scope(
             _raw_standalone,
             home=_reconcile._home(),
             copilot_home=cfg.copilot_home(fallback_home=_reconcile._home()),
+            repo_dir=repo_dir,
         )
 
     standalone = _leased_standalone
