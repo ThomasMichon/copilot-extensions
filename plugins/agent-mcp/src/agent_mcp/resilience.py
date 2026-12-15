@@ -197,6 +197,8 @@ class ResilientStdioCore:
                     out = {**msg, "params": {**params, "requestId": match}}
                     if not self._server_request_map and self._in_flight == 0:
                         self._arm_idle_timer()
+                else:
+                    return
         res = self._emit_to_client(out)
         if res is not None:
             await res
@@ -843,8 +845,11 @@ class ResilientStdioCore:
                 params = msg.get("params")
                 if isinstance(params, dict) and "requestId" in params:
                     mapped_wire = self._client_wire_ids.get(params["requestId"])
-                    if mapped_wire is not None:
-                        forward_msg = {**msg, "params": {**params, "requestId": mapped_wire}}
+                    if mapped_wire is None:
+                        return None
+                    forward_msg = {**msg, "params": {**params, "requestId": mapped_wire}}
+                else:
+                    return None
             elif "method" not in msg and msg.get("id") is not None:
                 cid = msg.get("id")
                 mapped = self._server_request_map.pop(cid, None) if isinstance(cid, str) else None
