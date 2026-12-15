@@ -172,12 +172,14 @@ class SessionActivityTracker:
         self.background_shells: dict[str, str] = {}
         self.detached_shells: set[str] = set()
         self.active_schedules: dict[str, str] = {}
+        self.pending_tool_starts: dict[str, tuple[str, Any]] = {}
 
     def clear(self) -> None:
         self.background_tasks.clear()
         self.background_shells.clear()
         self.detached_shells.clear()
         self.active_schedules.clear()
+        self.pending_tool_starts.clear()
 
     def restore_from_events(self, events: Any) -> None:
         """Rebuild in-process async activity from durable EventLog entries after reattach.
@@ -251,6 +253,7 @@ class SessionActivityTracker:
                         self.active_schedules.clear()
                     elif isinstance(sc_id, str):
                         self.active_schedules.pop(sc_id, None)
+            self.pending_tool_starts.update(starts)
         finally:
             self._emit = orig_emit
 
@@ -280,6 +283,10 @@ class SessionActivityTracker:
         raw_input: Any = None,
         tool_status: str | None = None,
     ) -> None:
+        if not tool_title and raw_input is None and tool_call_id in self.pending_tool_starts:
+            tool_title, raw_input = self.pending_tool_starts.pop(tool_call_id)
+        else:
+            self.pending_tool_starts.pop(tool_call_id, None)
         text = background_task_text(content, raw_output)
         failed = bool(tool_status and tool_status.lower() in {"failed", "error"})
         self._scan_subagents(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
@@ -409,10 +416,6 @@ class SessionActivityTracker:
                 done_ids.add(m.group(1))
             if m := _BG_SHELL_STOPPED_LINE_RE.match(last_line):
                 done_ids.add(m.group(1))
-            status_match = BG_TASK_STATUS_RE.search(text)
-            if status_match and status_match.group(1).lower() in BG_SHELL_INACTIVE_STATUSES:
-                for id_match in BG_SHELL_ID_RE.finditer(text):
-                    done_ids.add(id_match.group(1))
         for shell_id in sorted(done_ids):
             self.detached_shells.discard(shell_id)
             if self.background_shells.pop(shell_id, None) is not None:

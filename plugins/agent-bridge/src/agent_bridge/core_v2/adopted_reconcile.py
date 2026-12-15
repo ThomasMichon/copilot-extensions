@@ -38,15 +38,25 @@ def mark_startup_reattach_pending(facade: CoreV2SessionFacade) -> None:
 
 
 def sync_effective_state(facade: CoreV2SessionFacade, snap: Any) -> SessionState:
-    """Preserve existing durable ``RUNNING`` while an adopted Host turn is still unsettled."""
+    """Preserve durable ``RUNNING`` while adopted, and record retirement on launch replacement."""
+    existing = facade._registry.get(snap.session_id)
+    if (
+        existing is not None
+        and existing.launch_id
+        and snap.launch_id
+        and snap.launch_id != existing.launch_id
+    ):
+        facade._event_log_for(snap.session_id).append(
+            "host_child_retired", {"reason": "launch_replaced", "launch_id": snap.launch_id},
+        )
     state: SessionState = snap.state
     if (
         snap.session_id in facade._adopted_hosts
         and state in (SessionState.IDLE, SessionState.DISCONNECTED)
+        and existing is not None
+        and existing.state is SessionState.RUNNING
     ):
-        existing = facade._registry.get(snap.session_id)
-        if existing is not None and existing.state is SessionState.RUNNING:
-            return SessionState.RUNNING
+        return SessionState.RUNNING
     return state
 
 
@@ -197,6 +207,7 @@ async def complete_reattached_host_adoption(
     from agent_bridge.session_activity import restore_client_activity_from_event_log
 
     facade._adopted_hosts.add(sid)
+    facade._reattach_pending.add(sid)
     acp_sid: str | None = None
     driver = actor.driver
     if driver is None or (timeout is not None and timeout <= 0.0):

@@ -348,6 +348,14 @@ def test_acp_client_tracks_background_shells_and_schedules() -> None:
         raw_input={"command": "cat tests/test_session_quiescence_and_reattach.py", "mode": "sync"},
         output_text="line 1\nCommand started in background with shellId: sh-stdout\n<shellId: sh-42 completed with exit code 0>\nend of file",
     )
+    # Mixed stdout + running trailer on read_bash MUST NOT clear sh-42!
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-read-mixed",
+        title="read_bash",
+        raw_input={"shellId": "sh-42"},
+        output_text="status: completed\n<shellId: sh-42 running>",
+    )
     assert client.active_background_shells == ["sh-42"]
 
     # Failed stop_bash / stop_powershell MUST preserve the shell obligation.
@@ -804,4 +812,36 @@ async def test_round2_guards_placement_incomplete_connect_reap_resume_legacy_his
     assert await f_dead3.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
     assert fresh_dead3.active_background_shells == []
     assert fresh_dead3.active_schedules == []
+
+    # 6. Tool started before restart and completing after reattach retains start metadata!
+    sid_span = "v2-span-tool"
+    _seed_record(reg_u, tmp_path, sid_span, state=SessionState.IDLE, bg_recovery=True)
+    t_span = _Transport(live_regs=[HostRegistration(sid_span, _LAUNCH_A, 52010, 4250, 10, _BOOT_ID)])
+    f_span1 = _make_facade(tmp_path, reg_u, host, t_span, db=db)
+    f_span1._event_log_for(sid_span).append(
+        "tool_call_start",
+        {"tool_call_id": "span-tc-1", "title": "manage_schedule", "raw_input": {"action": "create", "interval": "5m", "prompt": "p"}},
+    )
+    db.flush()
+    fresh_span = AcpClient()
+    f_span2 = _make_facade(tmp_path, reg_u, host, t_span, db=db, acp_client=fresh_span)
+    assert await f_span2.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+    # Completion arrives on fresh client with NO prior ToolCallStart on this client!
+    fresh_span._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update", tool_call_id="span-tc-1", status="completed", raw_output={"id": 33},
+    ))
+    assert fresh_span.active_schedules == ["33"]
+
+    # 7. Runtime _adopt_if_reattached failure sets and retains _reattach_pending!
+    sid_rt = "v2-rt-adopt"
+    _seed_record(reg_u, tmp_path, sid_rt, state=SessionState.IDLE, bg_recovery=True)
+    f_rt = CoreV2SessionFacade(
+        legacy_manager=_LegacyStub(), engine=eng_conn, registry=reg_u,
+        transport_factory=lambda _s, _m: t_span, enabled=True,
+    )
+    rt_actor = await f_rt._ensure_actor_for_record(reg_u.get(sid_rt))  # type: ignore[arg-type]
+    rt_actor._reattached_host = True
+    rt_actor._driver = _FlakyConnectDriver(ConnectedHost(HostRegistration(sid_rt, _LAUNCH_A, 52010, 4250, 10, _BOOT_ID), DirectTunnel("127.0.0.1", 52010), _Attachment(client=host)))
+    await f_rt._adopt_if_reattached(sid_rt, rt_actor, acp_session_id=f"acp-{sid_rt}")
+    assert sid_rt in f_rt._reattach_pending
     db.close()
