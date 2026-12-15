@@ -229,9 +229,13 @@ def consume(
                         if snapshot is None:
                             unavailable += 1
                         else:
+                            observed_snapshot = snapshot
                             try:
                                 result = owner._disk_call(
-                                    lambda: owner.store.observe(target, snapshot, **authority), **authority,
+                                    lambda: owner.store.observe(
+                                        target, observed_snapshot, **authority
+                                    ),
+                                    **authority,
                                 ) if target.registration_ids or target.retention_epoch is not None else {
                                     "status": "observed",
                                 }

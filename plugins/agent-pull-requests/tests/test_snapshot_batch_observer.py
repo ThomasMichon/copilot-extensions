@@ -1201,7 +1201,9 @@ def test_snapshot_batch_commits_multi_pr_group_in_single_apply_facts(
 
     monkeypatch.setattr(repository_native, "run_command", invoke)
     apply_snapshot_counts: list[int] = []
-    assert owner.repositories is not None
+    from agent_pull_requests.repository_projection import RepositoryProjection
+
+    assert isinstance(owner.repositories, RepositoryProjection)
     real_apply = owner.repositories.apply_facts
 
     def counted_apply(inventories: Any, snapshots: Any, **kw: Any) -> Any:

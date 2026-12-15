@@ -567,26 +567,28 @@ class ReplayObserver:
         authority: Authority = {"expires_at": expires_at, "checkpoint": checkpoint}
         if self.store.github_snapshot_batches:
             from .snapshot_batch_observer import consume
-            batch_kw = {"on_read_batch": on_read_batch} if on_read_batch is not None else {}
             if member_keys and any(binding.snapshot_batch is not None for binding in self.bindings.values()):
                 if deferred_scopes is not None or deferred_keys is not None:
                     return consume(
                         self, targets, cache_keys=cache_keys, member_keys=member_keys,
-                        on_read=on_read, deferred_scopes=deferred_scopes,
-                        deferred_keys=deferred_keys, **batch_kw, **authority,
+                        on_read=on_read, on_read_batch=on_read_batch,
+                        deferred_scopes=deferred_scopes,
+                        deferred_keys=deferred_keys, **authority,
                     )
                 return consume(
                     self, targets, cache_keys=cache_keys, member_keys=member_keys,
-                    on_read=on_read, **batch_kw, **authority,
+                    on_read=on_read, on_read_batch=on_read_batch, **authority,
                 )
             if deferred_scopes is not None or deferred_keys is not None:
                 return consume(
                     self, targets, cache_keys=cache_keys, on_read=on_read,
+                    on_read_batch=on_read_batch,
                     deferred_scopes=deferred_scopes, deferred_keys=deferred_keys,
-                    **batch_kw, **authority,
+                    **authority,
                 )
             return consume(
-                self, targets, cache_keys=cache_keys, on_read=on_read, **batch_kw, **authority,
+                self, targets, cache_keys=cache_keys, on_read=on_read,
+                on_read_batch=on_read_batch, **authority,
             )
         targets = iter(targets)
         observed = unbound = 0
