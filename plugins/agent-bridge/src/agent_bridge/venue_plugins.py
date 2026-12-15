@@ -25,7 +25,7 @@ async def local_plugin_request(
     from plugin_resolve.conventions import SETTINGS_RELS
     from plugin_resolve.registration import _settings_document
     from .related_plugins import (
-        control_plane_anchors, is_harness_plugin, related_planning_roots, related_plugins_for_repo,
+        control_plane_anchors, declared_related_plugins, is_harness_plugin, related_planning_roots,
     )
 
     if not isinstance(workspace, str) or not workspace.strip():
@@ -53,7 +53,7 @@ async def local_plugin_request(
                 _settings_document(root.joinpath(*relative))
         specs = [
             ref.selection()
-            for ref in related_plugins_for_repo(target.project, anchors=anchors)
+            for ref in declared_related_plugins(target.project, anchors)
             if not is_harness_plugin(ref.source)
         ]
         plan = build_plan(
@@ -296,11 +296,17 @@ async def _registered_target_binding(repository: str) -> dict[str, Any]:
 
 async def venue_plugin_plan(
     target: dict[str, Any], *, caller: Any = None, controller_cwd: str | None = None,
-    codespace: bool = False,
+    codespace: bool = False, layered_related: bool = False,
 ) -> dict[str, Any]:
-    """Select current-controller plugins independently of the receiver transport."""
+    """Select current-controller plugins independently of the receiver transport.
+
+    ``layered_related`` reads related selections from the Worktrees owner's
+    layered view (container preparation); CodeSpace and SSH plans keep the
+    committed ``related.yaml`` lane.
+    """
     from .related_plugins import (
-        control_plane_anchors, is_harness_plugin, related_planning_roots, related_plugins_for_repo,
+        control_plane_anchors, is_harness_plugin, layered_related_selection, related_planning_roots,
+        related_plugins_for_repo,
     )
     from .session_host.container_transport import _run_provider
     from .transport import _reresolve_stale_interpreter
@@ -322,7 +328,16 @@ async def venue_plugin_plan(
         spec["source"]: spec for spec in specs if not is_harness_plugin(spec["source"])
     }
     if target.get("repo"):
-        for ref in related_plugins_for_repo(target["repo"], anchors=anchors):
+        layered = None
+        if layered_related and not (target.get("plugin_plan") or codespace):
+            layered = await asyncio.to_thread(layered_related_selection, target["repo"], anchors)
+        if layered is not None:
+            # The seeded ``related_plugins`` come from the committed-file lane; a layered view supersedes them.
+            selected_related = {}
+            refs = layered
+        else:
+            refs = related_plugins_for_repo(target["repo"], anchors=anchors)
+        for ref in refs:
             spec = ref.selection()
             if not is_harness_plugin(spec["source"]):
                 selected_related.setdefault(spec["source"], spec)
@@ -385,9 +400,10 @@ async def prepare_venue_plugins(
     target: dict[str, Any], transport: Any, workspace: str, *, prelude: str = "",
     remote_env: str | None = None, caller: Any = None, controller_cwd: str | None = None,
 ) -> list[str]:
+    codespace = getattr(transport, "boundary", None) == "codespace"
     plan = await venue_plugin_plan(
         target, caller=caller, controller_cwd=controller_cwd,
-        codespace=getattr(transport, "boundary", None) == "codespace",
+        codespace=codespace, layered_related=not codespace,
     )
     environment = f". {shlex.quote(remote_env)};\n" if remote_env else ""
     script = environment + prelude + "\n" + build_prepare_script(plan, workspace)
