@@ -2710,6 +2710,14 @@ def test_e36b_relative_config_resolves_against_process_cwd_and_fails_closed(
     write(mcp_root / "overrides" / "real-target.yaml", "decorators:\n  - type: storage\n")
     link_directory(ws_fwd_link / ".ai", real_cfg_dir)
 
+    # Workspace G: canonical-only migration — legacy .github/agents/demo.json is absent, while
+    # canonical .copilot-extensions/agent-mcp/agents/demo.json is stateless -> MUST stay hosted.
+    ws_canon_only = home / "workspaces" / "repo-canon-only"
+    write(
+        ws_canon_only / ".copilot-extensions" / "agent-mcp" / "agents" / "demo.json",
+        '{"server": {"type": "http", "url": "https://example.invalid/mcp"}}\n',
+    )
+
     steady_start_ns = time.time_ns() + 10_000_000_000
     pre_edit_start_ns = stateless_file.stat().st_mtime_ns - 10_000_000_000
     contexts: dict[int, hosted_mod.ProcessContext | None] = {
@@ -2724,6 +2732,7 @@ def test_e36b_relative_config_resolves_against_process_cwd_and_fails_closed(
         36009: (base_env, steady_start_ns, ws_stateless),  # ~otheruser or drive/root-relative -> fail closed
         36019: (base_env, steady_start_ns, ws_basename / ".github" / "agents"),  # basename demo.json -> stateful
         36020: (base_env, steady_start_ns, ws_fwd_link),  # linked dir realpath override -> stateful
+        36021: (base_env, steady_start_ns, ws_canon_only),  # canonical-only legacy spelling -> stateless
     }
     monkeypatch.setattr(hosted_mod, "read_process_context", lambda proc: contexts.get(proc.pid))
 
@@ -2741,6 +2750,12 @@ def test_e36b_relative_config_resolves_against_process_cwd_and_fails_closed(
     assert services.hosted_session(stateless_proc, home=home, cache=shared_cache) is True
     assert services.classify(stateless_proc, home=home, cache=shared_cache)["class"] == "hosted-session"
     assert services.hosted_session(stateful_same_rel, home=home, cache=shared_cache) is False
+    # Canonical-only bridge named via legacy .github/agents/demo.json spelling stays hosted.
+    canon_only_proc = ProcessInfo(
+        pid=36021, parent=1, exe=mcp_win_py,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" ".github/agents/demo.json"',
+    )
+    assert services.hosted_session(canon_only_proc, home=home, cache=shared_cache) is True
 
     # Fail-closed negative cases.
     for pid, target in (

@@ -438,16 +438,26 @@ def _resolve_mcp_config_candidates(
                 candidates_raw.append(direct_path)
                 if str(real_joined) != str(direct_path):
                     candidates_raw.append(real_joined)
+        original_path = Path(target)
+        explicit_legacy_repo = (
+            original_path.suffix.casefold() in _CONFIG_EXTS
+            and original_path.parent.name == "agents"
+            and original_path.parent.parent.name == ".github"
+        )
         candidates: list[Path] = []
         seen_candidates: set[str] = set()
         watched = list(extra_watched)
         startup_dirs: list[Path] = []
         for expanded in candidates_raw:
             selected = _select_repository_bridge(expanded)
-            # When target is a basename/shorter relative path from inside .github/agents,
-            # direct resolve_config_path() reads expanded itself while forwarded paths select
-            # canonical; validate both when they differ.
-            variants = [selected] if str(selected) == str(expanded) else [expanded, selected]
+            # When the original spelling already names .github/agents/<name>, both direct and
+            # forwarded execution select canonical exclusively; when target is a basename/short
+            # relative path from inside .github/agents, direct execution reads expanded itself.
+            variants = (
+                [selected]
+                if str(selected) == str(expanded) or explicit_legacy_repo
+                else [expanded, selected]
+            )
             for candidate in variants:
                 if not candidate.is_absolute() or not candidate.is_file():
                     if candidate.is_absolute():
