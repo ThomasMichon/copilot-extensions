@@ -1370,7 +1370,7 @@ def test_posix_relative_and_path_launched_python_consumers_protected(
 def test_symlinked_launcher_protects_target_and_fails_closed_on_unreadable_reparse(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from worktree_manager import footprint_migration_copy, legacy_runtime_prune_refs
+    from worktree_manager import footprint_migration_copy, legacy_runtime_prune_launchers
 
     home = tmp_path / "home"
     now = 1_800_000_000.0
@@ -1394,7 +1394,7 @@ def test_symlinked_launcher_protects_target_and_fails_closed_on_unreadable_repar
     real_readlink = os.readlink
 
     monkeypatch.setattr(
-        legacy_runtime_prune_refs,
+        legacy_runtime_prune_launchers,
         "indirect",
         lambda p: True if p == launcher else real_indirect(p),
     )
@@ -1921,7 +1921,7 @@ def test_windows_python_relative_script_without_cwd_fails_closed(tmp_path: Path)
 def test_in_place_launcher_rewrite_before_lock_defers_snapshot_prune(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from worktree_manager import legacy_runtime_prune_refs
+    from worktree_manager import legacy_runtime_prune_launchers
 
     home = tmp_path / "home"
     now = 1_800_000_000.0
@@ -1939,10 +1939,10 @@ def test_in_place_launcher_rewrite_before_lock_defers_snapshot_prune(
     wrapper = local_bin / "tool.sh"
     wrapper.write_text("#!/bin/sh\necho unrelated\n", encoding="utf-8")
 
-    real_reval = legacy_runtime_prune_refs._revalidate_launcher_fingerprint
+    real_reval = legacy_runtime_prune_launchers._revalidate_launcher_fingerprint
 
     def mutating_reval(
-        before: legacy_runtime_prune_refs._LauncherFingerprint,
+        before: legacy_runtime_prune_launchers._LauncherFingerprint,
         st: legacy_runtime_prune_io._RunState,
     ) -> bool:
         # In-place rewrite right before locked revalidation (parent dir mtime unchanged).
@@ -2036,3 +2036,65 @@ def test_engine_preversioned_venv_protected_by_var_relative_and_join_path_launch
             entry["path"] == str(pre_venv) and entry["reason"] == "referenced-by-launcher"
             for entry in summary.skipped
         )
+
+
+def test_attached_python_flags_and_relative_shell_scripts_protect_snapshots(
+    tmp_path: Path,
+) -> None:
+    from worktree_manager import legacy_runtime_prune_refs
+
+    proc_info = footprint_migration_processes.ProcessInfo
+    home = tmp_path / "home"
+    app_root = home / ".agent-worktrees"
+    snap = app_root / "snapshots" / "0.1.0"
+    snap.mkdir(parents=True)
+    (snap / "worker.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+
+    def make_state(
+        procs: list[footprint_migration_processes.ProcessInfo],
+        meta: dict[int, tuple[str | None, dict[str, str] | None]] | None = None,
+    ) -> legacy_runtime_prune_io._RunState:
+        st = legacy_runtime_prune_io._RunState(
+            home=home,
+            now=1_800_000_000.0,
+            monotonic=lambda: 0.0,
+            deadline=60.0,
+            max_entries=100,
+            min_age_seconds=1800.0,
+            uv_on_path=lambda: None,
+            process_alive=lambda _pid: True,
+            group_exists=lambda _pid: False,
+            domain_source=lambda: "test",
+            process_enumerator=lambda: procs,
+            removed=[],
+            skipped=[],
+            errors=[],
+        )
+        if meta:
+            st._linux_proc_meta.update(meta)
+        return st
+
+    # Attached -mworker and -c'import worker' without CWD/env fail closed.
+    for pid, flag in ((901, "-mworker"), (902, "-cimport worker")):
+        p = proc_info(pid, 1, "/usr/bin/python3", f"/usr/bin/python3 {flag}", 0, ("/usr/bin/python3", flag))
+        assert legacy_runtime_prune_refs._has_live_process_referencing_path(snap, make_state([p]))
+
+    # Relative shell script resolved against CWD protects snapshot; missing CWD fails closed;
+    # unrelated CWD or bare interactive shell does NOT block pruning.
+    sh_proc = proc_info(
+        903, 1, "/bin/bash", "/bin/bash snapshots/0.1.0/worker.sh",
+        0, ("/bin/bash", "snapshots/0.1.0/worker.sh"),
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([sh_proc], meta={903: (str(app_root), {})})
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([sh_proc])
+    )
+    assert not legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([sh_proc], meta={903: (str(tmp_path / "other"), {})})
+    )
+    interactive_sh = proc_info(904, 1, "/bin/bash", "/bin/bash", 0, ("/bin/bash",))
+    assert not legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([interactive_sh])
+    )

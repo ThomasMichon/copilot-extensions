@@ -3,27 +3,17 @@
 from __future__ import annotations
 
 import os
-import re
 import shlex
 import stat
 import subprocess
 import sys
-from dataclasses import dataclass
 from pathlib import Path
 
-from .footprint_migration_copy import classify, indirect
+from .footprint_migration_copy import indirect
 from .footprint_migration_processes import ProcessInfo
-from .footprint_migration_state import suite_root
 from .legacy_runtime_prune_io import (
     _SCAN_CHECK_INTERVAL,
-    VENDORED_TOOL_FILES,
-    _has_external_uv,
-    _is_contained_ordinary,
-    _iter_scandir_bounded,
-    _latest_mtime,
     _RunState,
-    _safe_remove_tree,
-    _try_hold_file_lock,
 )
 
 _LAUNCHER_SUFFIXES = (".ps1", ".sh", ".cmd", ".bat", ".env", ".service", ".plist")
@@ -319,7 +309,7 @@ def _bounded_enumerate_processes(state: _RunState) -> list[ProcessInfo] | None:
                 command: str | None = process_command_line(pid)
             except OSError:
                 command = None
-            if _is_python_token(exe):
+            if _is_python_token(exe) or _is_shell_token(exe):
                 win_cwd, win_env = _windows_python_cwd_and_env(pid)
                 state._linux_proc_meta[pid] = (win_cwd, win_env)
             result.append(ProcessInfo(pid, parent, exe, command))
@@ -400,6 +390,55 @@ def _text_matches_target(
     )
 
 
+def _is_shell_token(value: str | None) -> bool:
+    if not value:
+        return False
+    base = value.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    if base.endswith(".exe"):
+        base = base[:-4]
+    return base in ("sh", "bash", "dash", "zsh", "ksh", "pwsh", "powershell", "cmd")
+
+
+def _shell_relative_script_args(proc: ProcessInfo) -> tuple[str, ...]:
+    """Return a relative script path executed by a shell interpreter, if any."""
+    if proc.argv:
+        args = proc.argv[1:]
+    elif proc.cmdline:
+        try:
+            parts = shlex.split(proc.cmdline)
+        except ValueError:
+            parts = proc.cmdline.split()
+        args = tuple(parts[1:])
+    else:
+        return ()
+    take_next_file = False
+    for token in args:
+        folded = token.casefold()
+        if take_next_file:
+            take_next_file = False
+            if (
+                token.startswith("/")
+                or token.startswith("\\")
+                or (len(token) >= 2 and token[1] == ":")
+            ):
+                return ()
+            return (token,)
+        if folded in ("-c", "-command", "/c", "/k", "-encodedcommand", "-enc"):
+            return ()
+        if folded in ("-f", "-file"):
+            take_next_file = True
+            continue
+        if token.startswith("-") or token.startswith("/"):
+            continue
+        if (
+            token.startswith("\\")
+            or (len(token) >= 2 and token[1] == ":")
+        ):
+            return ()
+        return (token,)
+    return ()
+
+
 def _python_invocation_needs_cwd(proc: ProcessInfo) -> tuple[tuple[str, ...], bool]:
     """Return ``(relative_script_args, is_module_or_inline)`` for a Python process."""
     if proc.argv:
@@ -417,7 +456,7 @@ def _python_invocation_needs_cwd(proc: ProcessInfo) -> tuple[tuple[str, ...], bo
         if skip_next:
             skip_next = False
             continue
-        if token in ("-c", "-m", "-"):
+        if token in ("-c", "-m", "-") or (len(token) > 2 and token.startswith(("-c", "-m"))):
             return (), True
         if token in ("-W", "-X", "--check-hash-based-pycs"):
             skip_next = True
@@ -576,6 +615,9 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
         argv0_attributed = False
         script_unattributed = False
         is_python_proc = _is_python_token(argv0) or _is_python_token(proc.exe)
+        is_shell_proc = not is_python_proc and (
+            _is_shell_token(argv0) or _is_shell_token(proc.exe)
+        )
         if argv0 and is_posix_proc:
             if argv0.startswith("/"):
                 resolved_argv0 = os.path.normpath(argv0)
@@ -608,6 +650,17 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
                     script_unattributed = True
             if is_module_or_inline and (cwd is None or env_vars is None):
                 script_unattributed = True
+        elif is_shell_proc:
+            for rel_script in _shell_relative_script_args(proc):
+                if cwd is not None:
+                    resolved_script = os.path.normpath(os.path.join(cwd, rel_script))
+                    candidates.append(resolved_script)
+                    script_path = Path(resolved_script)
+                    if os.path.lexists(script_path) and indirect(script_path):
+                        if _link_target_references_path(script_path, target, ()):
+                            return True
+                else:
+                    script_unattributed = True
         if not candidates:
             # Unreadable process attribution: harmless only if the PID already exited.
             if proc.pid in (0, 4) and sys.platform == "win32":
@@ -649,10 +702,11 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
         # concrete non-matching invocation/script path (relative script or module/inline
         # invocation without CWD/env on any platform, or POSIX relative argv0 / PATH
         # launch without resolvable CWD/PATH / unreadable /proc/<pid>/exe).
-        if is_python_proc and (
+        if (is_python_proc or is_shell_proc) and (
             script_unattributed
             or (
-                is_posix_proc
+                is_python_proc
+                and is_posix_proc
                 and (
                     not argv0_attributed
                     or (sys.platform.startswith("linux") and proc.exe is None)
@@ -665,308 +719,3 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
             except OSError:
                 return True
     return False
-
-
-def _launcher_scan_dirs(app_root: Path, home: Path) -> tuple[Path, ...]:
-    return (
-        app_root,
-        app_root / "bin",
-        app_root / "scripts",
-        app_root / "engine",
-        app_root / "engine" / "bin",
-        app_root / "engine" / "scripts",
-        suite_root(home) / "footprint-migration" / "legacy-shims-backups",
-        home / ".local" / "bin",
-    )
-
-
-_LauncherStat = tuple[int, int, int, int]
-
-
-@dataclass(frozen=True)
-class _LauncherFingerprint:
-    """Pre-collected launcher directory and file metadata for O(1) locked revalidation."""
-
-    top_dirs: tuple[tuple[Path, _LauncherStat | None, tuple[str, ...]], ...]
-    sub_dirs: tuple[tuple[Path, _LauncherStat | None], ...]
-    files: tuple[tuple[Path, _LauncherStat], ...]
-
-
-def _lstat_sig(path: Path) -> _LauncherStat | None:
-    st = path.lstat()
-    return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)
-
-
-def _launcher_fingerprint(
-    app_root: Path, home: Path, state: _RunState
-) -> _LauncherFingerprint | None:
-    """Deadline-aware capture of launcher directory and file metadata (run outside locks)."""
-    top_level = {app_root, app_root / "engine"}
-    top_dirs: list[tuple[Path, _LauncherStat | None, tuple[str, ...]]] = []
-    sub_dirs: list[tuple[Path, _LauncherStat | None]] = []
-    files: list[tuple[Path, _LauncherStat]] = []
-    for directory in _launcher_scan_dirs(app_root, home):
-        if state.expired():
-            return None
-        is_top = directory in top_level
-        if not os.path.lexists(directory):
-            if is_top:
-                top_dirs.append((directory, None, ()))
-            else:
-                sub_dirs.append((directory, None))
-            continue
-        try:
-            dir_sig = _lstat_sig(directory)
-            names: list[str] = []
-            with os.scandir(directory) as listing:
-                for count, entry in enumerate(listing):
-                    if count % 16 == 0 and state.expired():
-                        return None
-                    if count >= 512:
-                        return None
-                    if is_top and entry.name.startswith("."):
-                        continue
-                    path = Path(entry.path)
-                    is_link = indirect(path)
-                    if not is_link and not entry.is_file(follow_symlinks=False):
-                        continue
-                    if is_top and not is_link and not entry.name.casefold().endswith(_LAUNCHER_SUFFIXES):
-                        continue
-                    sig = _lstat_sig(path)
-                    if sig is not None:
-                        files.append((path, sig))
-                    if is_top:
-                        names.append(entry.name)
-            if is_top:
-                top_dirs.append((directory, dir_sig, tuple(sorted(names))))
-            else:
-                sub_dirs.append((directory, dir_sig))
-        except OSError:
-            return None
-    return _LauncherFingerprint(
-        top_dirs=tuple(top_dirs),
-        sub_dirs=tuple(sub_dirs),
-        files=tuple(files),
-    )
-
-
-def _revalidate_launcher_fingerprint(
-    before: _LauncherFingerprint, state: _RunState
-) -> bool:
-    """Deadline-aware locked revalidation of pre-collected launcher metadata (no subdir walks)."""
-    for idx, (directory, expected) in enumerate(before.sub_dirs):
-        if idx % 16 == 0 and state.expired():
-            return False
-        try:
-            actual = _lstat_sig(directory)
-        except FileNotFoundError:
-            actual = None
-        except OSError:
-            return False
-        if actual != expected:
-            return False
-    for directory, expected_dir_sig, expected_names in before.top_dirs:
-        if state.expired():
-            return False
-        try:
-            actual_dir_sig = _lstat_sig(directory)
-        except FileNotFoundError:
-            actual_dir_sig = None
-        except OSError:
-            return False
-        if actual_dir_sig == expected_dir_sig:
-            continue
-        # Only rescan a top-level root when its own directory mtime changed (e.g.
-        # first-run creation of dot-prefixed lease dirs), honoring the deadline.
-        if actual_dir_sig is None:
-            return False
-        try:
-            current_names: list[str] = []
-            with os.scandir(directory) as listing:
-                for count, entry in enumerate(listing):
-                    if count % 16 == 0 and state.expired():
-                        return False
-                    if count >= 512:
-                        return False
-                    if entry.name.startswith("."):
-                        continue
-                    path = Path(entry.path)
-                    is_link = indirect(path)
-                    if not is_link and not entry.is_file(follow_symlinks=False):
-                        continue
-                    if not is_link and not entry.name.casefold().endswith(_LAUNCHER_SUFFIXES):
-                        continue
-                    current_names.append(entry.name)
-            if tuple(sorted(current_names)) != expected_names:
-                return False
-        except OSError:
-            return False
-    for idx, (path, expected_sig) in enumerate(before.files):
-        if idx % 16 == 0 and state.expired():
-            return False
-        try:
-            if _lstat_sig(path) != expected_sig:
-                return False
-        except OSError:
-            return False
-    return not state.expired()
-
-
-def _script_references_preversioned_venv(text: str, venv_name: str) -> bool:
-    """Detect variable-relative, relative, or PowerShell Join-Path references to ``venv_name``."""
-    escaped = re.escape(venv_name.casefold())
-    # Match non-versioned "<var-or-rel>/.venv/bin/python" or "...\.venv\Scripts\python.exe"
-    # and PowerShell "Join-Path ... '.venv'" / 'Join-Path ... ".venv"' on non-comment lines.
-    rel_exec_re = re.compile(
-        rf"(?:^|[\s\"'(=])(?:[^\s\"'(=]*?[/\\])?{escaped}[/\\](?:bin|scripts)[/\\]python"
-    )
-    join_path_re = re.compile(
-        rf"\bjoin-path\b[^\r\n]*['\"]{escaped}(?:[/\\][^\r\n'\"]*)?['\"]"
-    )
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or line.startswith("::") or line.startswith("rem "):
-            continue
-        if "versions/" in line or "versions\\" in line:
-            # Skip canonical versioned-slot resolver loops like "$_rt_root/versions/$1/.venv".
-            if re.search(rf"versions[/\\][^\s\"']+[/\\]{escaped}\b", line):
-                continue
-        if rel_exec_re.search(line) or join_path_re.search(line):
-            return True
-    return False
-
-
-def _path_referenced_by_launchers(
-    app_root: Path,
-    target: Path,
-    extra_needles: tuple[str, ...],
-    state: _RunState,
-    *,
-    preversioned_venv_name: str | None = None,
-) -> bool:
-    """Fail-closed check for launchers/scripts referencing ``target`` (including symlinked ones)."""
-    needles = (
-        str(target).casefold(),
-        str(target).replace("\\", "/").casefold(),
-        *(needle.casefold() for needle in extra_needles),
-    )
-    scan_dirs = _launcher_scan_dirs(app_root, state.home)
-    top_level_filtered = {app_root, app_root / "engine"}
-    for directory in scan_dirs:
-        if state.expired():
-            return True
-        if not os.path.lexists(directory):
-            continue
-        if not _is_contained_ordinary(state.home, directory) or classify(directory) != "directory":
-            return True
-        try:
-            for entry in _iter_scandir_bounded(directory, state):
-                path = Path(entry.path)
-                if indirect(path):
-                    if _link_target_references_path(path, target, needles):
-                        return True
-                    continue
-                if not entry.is_file(follow_symlinks=False):
-                    continue
-                folded = entry.name.casefold()
-                if directory in top_level_filtered and not folded.endswith(_LAUNCHER_SUFFIXES):
-                    continue
-                try:
-                    info = path.lstat()
-                    if info.st_size > _MAX_LAUNCHER_BYTES:
-                        # Skip large compiled binaries (e.g. uv/gh/rg in ~/.local/bin),
-                        # but fail closed on oversized text scripts/wrappers that cannot
-                        # be fully inspected.
-                        if not folded.endswith(_LAUNCHER_SUFFIXES) and _is_native_binary_header(path):
-                            continue
-                        return True
-                    text = path.read_text(encoding="utf-8", errors="ignore").casefold()
-                except OSError:
-                    return True
-                if any(needle in text for needle in needles):
-                    return True
-                if preversioned_venv_name and _script_references_preversioned_venv(
-                    text, preversioned_venv_name
-                ):
-                    return True
-            if state.budget_exhausted:
-                return True
-        except OSError:
-            return True
-    return False
-
-
-def _is_candidate_in_use(
-    app_root: Path,
-    candidate: Path,
-    extra_needles: tuple[str, ...],
-    state: _RunState,
-    *,
-    preversioned_venv_name: str | None = None,
-) -> str | None:
-    """Return a skip reason if ``candidate`` is referenced by a live process or launcher."""
-    if _has_live_process_referencing_path(candidate, state):
-        return "active-process-consumer"
-    if _path_referenced_by_launchers(
-        app_root,
-        candidate,
-        extra_needles,
-        state,
-        preversioned_venv_name=preversioned_venv_name,
-    ):
-        return "referenced-by-launcher"
-    return None
-
-
-def _tool_dir_referenced_by_launchers(
-    app_root: Path, tool_dir: Path, state: _RunState
-) -> bool:
-    """Fail-closed check for launchers/scripts embedding ``<app_root>/tool/uv`` paths."""
-    return _path_referenced_by_launchers(
-        app_root, tool_dir, ("tool/uv", "tool\\uv"), state
-    )
-
-
-def _prune_unused_tool_dir(app_root: Path, state: _RunState) -> None:
-    if state.exhausted():
-        return
-    tool_dir = app_root / "tool"
-    if not os.path.lexists(tool_dir):
-        return
-    if not _is_contained_ordinary(state.home, tool_dir):
-        state.skip(tool_dir, "indirect-path")
-        return
-    if classify(tool_dir) != "directory":
-        return
-    if not _has_external_uv(tool_dir, state):
-        state.skip(tool_dir, "no-external-uv")
-        return
-    if _tool_dir_referenced_by_launchers(app_root, tool_dir, state):
-        if not state.budget_exhausted:
-            state.skip(tool_dir, "referenced-by-launcher")
-        return
-    with _try_hold_file_lock(app_root / ".install.lock", create=False) as install_ok:
-        if not install_ok:
-            state.skip(tool_dir, "active-install-lock")
-            return
-        latest = _latest_mtime(tool_dir, state)
-        if latest is None or state.now - latest < state.min_age_seconds:
-            return
-        try:
-            for entry in _iter_scandir_bounded(tool_dir, state):
-                child = Path(entry.path)
-                if indirect(child):
-                    state.skip(tool_dir, "indirect-path")
-                    return
-                if not entry.is_file(follow_symlinks=False):
-                    state.skip(tool_dir, "unexpected-tool-content")
-                    return
-                if entry.name.casefold() not in VENDORED_TOOL_FILES:
-                    state.skip(tool_dir, "unexpected-tool-content")
-                    return
-            if state.budget_exhausted:
-                return
-        except OSError as exc:
-            state.error(tool_dir, exc)
-            return
-        _safe_remove_tree(app_root, tool_dir, state)

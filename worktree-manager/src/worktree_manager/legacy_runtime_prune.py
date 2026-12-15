@@ -57,7 +57,7 @@ from .legacy_runtime_prune_managed import (
     _drain_detached_dir,
     _prune_managed_runtime_root,
 )
-from .legacy_runtime_prune_refs import (
+from .legacy_runtime_prune_launchers import (
     _is_candidate_in_use,
     _launcher_fingerprint,
     _prune_unused_tool_dir,
@@ -322,6 +322,11 @@ def _prune_legacy_venvs(
         latest = _latest_mtime(candidate, state)
         if latest is None or state.now - latest < state.min_age_seconds:
             continue
+        before_launchers = _launcher_fingerprint(app_root, state.home, state)
+        if before_launchers is None:
+            if not state.budget_exhausted:
+                state.skip(candidate, "unverifiable-fingerprint")
+            continue
         in_use = _is_candidate_in_use(app_root, candidate, (candidate.name,), state)
         if in_use is not None:
             if not state.budget_exhausted:
@@ -330,6 +335,10 @@ def _prune_legacy_venvs(
         with _try_hold_file_lock(app_root / ".install.lock", create=False) as install_ok:
             if not install_ok:
                 state.skip(candidate, "active-install-lock")
+                continue
+            if not _revalidate_launcher_fingerprint(before_launchers, state):
+                if not state.budget_exhausted:
+                    state.skip(candidate, "state-changed-before-lock")
                 continue
             _safe_remove_tree(app_root, candidate, state, allow_posix_venv_links=True)
 
@@ -476,6 +485,11 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
             if latest is None or state.now - latest < state.min_age_seconds:
                 continue
             launcher_root = engine_root.parent if engine_root.name == "engine" else engine_root
+            before_launchers = _launcher_fingerprint(launcher_root, state.home, state)
+            if before_launchers is None:
+                if not state.budget_exhausted:
+                    state.skip(legacy_venv, "unverifiable-fingerprint")
+                continue
             legacy_needles = (
                 f"{engine_root.name}/{legacy_name}",
                 f"{engine_root.name}\\{legacy_name}",
@@ -494,6 +508,10 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
             with _try_hold_file_lock(engine_root / ".install.lock", create=False) as install_ok:
                 if not install_ok:
                     state.skip(legacy_venv, "active-install-lock")
+                    continue
+                if not _revalidate_launcher_fingerprint(before_launchers, state):
+                    if not state.budget_exhausted:
+                        state.skip(legacy_venv, "state-changed-before-lock")
                     continue
                 _safe_remove_tree(engine_root, legacy_venv, state, allow_posix_venv_links=True)
     if state.exhausted() or classify(versions_dir) != "directory":
