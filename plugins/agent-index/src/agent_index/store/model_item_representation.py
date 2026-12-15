@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
@@ -50,7 +50,7 @@ class _ItemRepresentationMixin:
         source, file_path = records[0].source, records[0].file_path
         content_hash = item_content_hash([r.content_hash for r in records])
 
-        centroids: dict[str, np.ndarray] = {}
+        centroids: dict[str, np.ndarray[Any, Any]] = {}
         chunk_ids = [r.chunk_id for r in records]
         for model_id in models:
             vt = self._vector_tables[model_id]
@@ -62,7 +62,7 @@ class _ItemRepresentationMixin:
                 continue
             # Preserve line order; weight each chunk by its line span so longer
             # chunks pull the centroid proportionally.
-            vlist: list[np.ndarray] = []
+            vlist: list[np.ndarray[Any, Any]] = []
             wlist: list[float] = []
             for r in records:
                 v = vec_map.get(r.chunk_id)
@@ -124,7 +124,7 @@ class _ItemRepresentationMixin:
             for cid, _chash, lstart, lend in grouped[key]:
                 chunk_to_item[cid] = (idx, float(max(lend - lstart + 1, 1)))
 
-        item_centroids: list[dict[str, np.ndarray]] = [{} for _ in keys]
+        item_centroids: list[dict[str, np.ndarray[Any, Any]]] = [{} for _ in keys]
         for model_id, vt in self._vector_tables.items():
             pooled = vt.pool_item_centroids(chunk_to_item, len(keys), strict=strict)
             for idx, centroid in pooled.items():

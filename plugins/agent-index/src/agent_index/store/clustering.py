@@ -21,6 +21,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
 
@@ -31,7 +32,7 @@ class ClusterEntry:
 
     source: str
     file_path: str
-    centroid: np.ndarray  # L2-normalized item centroid for this model
+    centroid: np.ndarray[Any, Any]  # L2-normalized item centroid for this model
     content_hash: str  # item-level exact-dup key
 
 
@@ -118,10 +119,10 @@ _SIMILARITY_BLOCK_SIZE = 512
 
 
 def _component_medoid(
-    sub_matrix: np.ndarray,
+    sub_matrix: np.ndarray[Any, Any],
     *,
     block_size: int = _SIMILARITY_BLOCK_SIZE,
-) -> tuple[int, np.ndarray]:
+) -> tuple[int, np.ndarray[Any, Any]]:
     """Return ``(rep_local_index, cosine_scores_to_rep)`` for one component."""
     m = sub_matrix.shape[0]
     if m <= block_size:

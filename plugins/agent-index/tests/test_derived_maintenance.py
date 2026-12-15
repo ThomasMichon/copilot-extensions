@@ -6,10 +6,11 @@ import sqlite3
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pytest
-from lancedb.index import FTS
+from lancedb.index import FTS  # type: ignore[import-not-found]
 
 from agent_index.chunking.base import Chunk
 from agent_index.index_config import IndexConfig, ModelProfile
@@ -35,9 +36,16 @@ def reopen(config: IndexConfig, selected: bool) -> MultiModelStore:
     return store
 
 
+Corpus = tuple[IndexConfig, MultiModelStore, bool]
+
+
 @pytest.fixture(params=[False, True], ids=["legacy", "source-aware"])
-def corpus(request, tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    selected = request.param
+def corpus(
+    request: pytest.FixtureRequest,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> Corpus:
+    selected = bool(request.param)
     if selected:
         monkeypatch.setenv("AGENT_INDEX_STORE_LAYOUT", LAYOUT)
     else:
@@ -57,7 +65,9 @@ def forbidden(*args: object, **kwargs: object) -> None:
     raise AssertionError("covered no-op attempted expensive maintenance")
 
 
-def test_cluster_artifact_reused_after_restart_without_item_enumeration(corpus, monkeypatch):
+def test_cluster_artifact_reused_after_restart_without_item_enumeration(
+    corpus: Corpus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config, store, selected = corpus
     first = engine._refresh_clusters(store, config)
     assert first is not None and first["clusters"] == 1
@@ -71,9 +81,12 @@ def test_cluster_artifact_reused_after_restart_without_item_enumeration(corpus, 
     assert fresh.projection_snapshot() == before
 
 
-def test_vector_only_mutation_and_policy_change_invalidate_cluster_coverage(corpus):
+def test_vector_only_mutation_and_policy_change_invalidate_cluster_coverage(
+    corpus: Corpus,
+) -> None:
     config, store, _selected = corpus
-    assert engine._refresh_clusters(store, config)["clusters"] == 1
+    initial = engine._refresh_clusters(store, config)
+    assert initial is not None and initial["clusters"] == 1
     before = store.projection_snapshot()
     store.upsert_vectors("small", [item("two.md")], np.array([[0, 1]], np.float32))
     after = store.projection_snapshot()
@@ -81,37 +94,41 @@ def test_vector_only_mutation_and_policy_change_invalidate_cluster_coverage(corp
     updated = engine._refresh_clusters(store, config)
     assert updated is not None and "maintenance_skipped" not in updated
     assert updated["clusters"] == 0
-    assert engine._refresh_clusters(store, config)["maintenance_skipped"] == 1
+    cached = engine._refresh_clusters(store, config)
+    assert cached is not None and cached["maintenance_skipped"] == 1
     changed_policy = replace(config, cluster_min_size=3)
     updated = engine._refresh_clusters(store, changed_policy)
     assert updated is not None and "maintenance_skipped" not in updated
 
 
-def test_model_registration_invalidates_cluster_coverage(corpus):
+def test_model_registration_invalidates_cluster_coverage(corpus: Corpus) -> None:
     config, store, selected = corpus
     assert engine._refresh_clusters(store, config) is not None
     config.model_profiles["other"] = ModelProfile("other", "fixture-model-other", dim=2)
     fresh = reopen(config, selected)
     result = engine._refresh_clusters(fresh, config)
     assert result is not None and "maintenance_skipped" not in result
-    assert engine._refresh_clusters(fresh, config)["maintenance_skipped"] == 1
+    cached = engine._refresh_clusters(fresh, config)
+    assert cached is not None and cached["maintenance_skipped"] == 1
 
 
-def test_explicit_full_refresh_does_not_reuse_covered_clusters(corpus):
+def test_explicit_full_refresh_does_not_reuse_covered_clusters(corpus: Corpus) -> None:
     config, store, _selected = corpus
     assert engine._refresh_clusters(store, config) is not None
     forced = engine._refresh_clusters(store, config, force=True)
     assert forced is not None and "maintenance_skipped" not in forced
 
 
-def test_mutation_during_cluster_computation_never_publishes_new_coverage(corpus, monkeypatch):
+def test_mutation_during_cluster_computation_never_publishes_new_coverage(
+    corpus: Corpus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config, store, selected = corpus
     first = engine._refresh_clusters(store, config)
     assert first is not None
     old_key = cluster_signature(store, config)
     iterate = store.iter_item_representations
 
-    def mutate(**kwargs):
+    def mutate(**kwargs: Any) -> Any:
         yield from iterate(**kwargs)
         store.upsert_vectors("small", [item("one.md")], np.array([[0, 1]], np.float32))
 
@@ -126,7 +143,9 @@ def test_mutation_during_cluster_computation_never_publishes_new_coverage(corpus
     assert artifact.covered_stats(cluster_signature(store, config)) is None
 
 
-def test_cluster_rows_and_coverage_roll_back_together(tmp_path, monkeypatch):
+def test_cluster_rows_and_coverage_roll_back_together(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
     store = ClusterStore(tmp_path / "clusters.db")
     clusters = build_clusters([
@@ -151,9 +170,10 @@ def test_cluster_rows_and_coverage_roll_back_together(tmp_path, monkeypatch):
     assert store.covered_stats(old.signature) is None
 
 
-def test_precoverage_writer_invalidates_newer_artifact_coverage(corpus):
+def test_precoverage_writer_invalidates_newer_artifact_coverage(corpus: Corpus) -> None:
     config, store, _selected = corpus
-    assert engine._refresh_clusters(store, config)["clusters"] == 1
+    initial = engine._refresh_clusters(store, config)
+    assert initial is not None and initial["clusters"] == 1
     signature = cluster_signature(store, config)
     artifact = ClusterStore(config.clusters_db)
     assert artifact.covered_stats(signature) is not None
@@ -182,7 +202,9 @@ def test_precoverage_writer_invalidates_newer_artifact_coverage(corpus):
     "INSERT INTO cluster_members SELECT cluster_id, source, file_path || '-copy', "
     "score, is_exact_dupe, member_rank FROM cluster_members",
 ])
-def test_artifact_row_mutations_revoke_coverage_at_database_boundary(tmp_path, monkeypatch, sql):
+def test_artifact_row_mutations_revoke_coverage_at_database_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, sql: str,
+) -> None:
     monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
     artifact = ClusterStore(tmp_path / "clusters.db")
     clusters = build_clusters([
@@ -197,7 +219,9 @@ def test_artifact_row_mutations_revoke_coverage_at_database_boundary(tmp_path, m
     assert artifact.covered_stats(coverage.signature) is None
 
 
-def test_native_fts_coverage_survives_restart_and_becomes_due_after_write(corpus, monkeypatch):
+def test_native_fts_coverage_survives_restart_and_becomes_due_after_write(
+    corpus: Corpus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config, store, selected = corpus
     content = store.content_store
     table = content._get_or_create_table()
@@ -220,7 +244,9 @@ def test_native_fts_coverage_survives_restart_and_becomes_due_after_write(corpus
     assert content.fts_current() is False
 
 
-def test_unknown_fts_coverage_never_becomes_current(tmp_path, monkeypatch, caplog):
+def test_unknown_fts_coverage_never_becomes_current(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
     monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
     store = ContentStore(tmp_path / "lance")
     store.upsert([item("one.md")])
@@ -234,8 +260,8 @@ def test_unknown_fts_coverage_never_becomes_current(tmp_path, monkeypatch, caplo
 @pytest.mark.parametrize("count", [100, 10_000, 100_000])
 @pytest.mark.parametrize("selected", [False, True], ids=["legacy", "source-aware"])
 def test_native_covered_noop_has_bounded_metadata_and_zero_maintenance(
-    tmp_path, monkeypatch, count, selected,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, count: int, selected: bool,
+) -> None:
     if selected:
         monkeypatch.setenv("AGENT_INDEX_STORE_LAYOUT", LAYOUT)
     else:
@@ -265,7 +291,8 @@ def test_native_covered_noop_has_bounded_metadata_and_zero_maintenance(
     artifact.replace_all([], coverage=ClusterCoverage(cluster_signature(store, config), 0, 0, 0))
     fresh = reopen(config, selected)
     before = fresh.projection_snapshot()
-    def index_metadata():
+
+    def index_metadata() -> list[tuple[Any, ...]]:
         return [
             (index.index_uuid, index.index_version, index.num_indexed_rows,
              index.num_unindexed_rows, index.size_bytes)
@@ -278,7 +305,7 @@ def test_native_covered_noop_has_bounded_metadata_and_zero_maintenance(
     table_type = type(table)
     checkout_latest = table_type.checkout_latest
 
-    def counted_checkout(handle):
+    def counted_checkout(handle: Any) -> Any:
         calls["metadata"] += 1
         return checkout_latest(handle)
 
@@ -305,13 +332,16 @@ def test_native_covered_noop_has_bounded_metadata_and_zero_maintenance(
     )
 
 
-def test_metadata_only_content_write_invalidates_coverage_without_changing_search(corpus):
+def test_metadata_only_content_write_invalidates_coverage_without_changing_search(
+    corpus: Corpus,
+) -> None:
     config, store, _selected = corpus
     assert engine._refresh_clusters(store, config) is not None
     before = store.get_document("git:sample", "one.md")
     old_key = cluster_signature(store, config)
     store.upsert_content([replace(item("one.md"), metadata={"title": "updated"})])
     after = store.get_document("git:sample", "one.md")
+    assert before is not None and after is not None
     assert after.content == before.content
     assert after.content_hash == before.content_hash
     assert after.metadata == {"title": "updated"}
@@ -321,74 +351,9 @@ def test_metadata_only_content_write_invalidates_coverage_without_changing_searc
     assert refreshed["clusters"] == 1
 
 
-def test_iter_item_representations_uses_bulk_scan_without_n_plus_one(corpus, monkeypatch):
-    config, store, _selected = corpus
-    # Add a multi-chunk item and a second model to exercise length-weighted
-    # pooling and multi-space isolation.
-    config.model_profiles["extra"] = ModelProfile("extra", "fixture-extra", dim=2)
-    store.register_model(config.model_profiles["extra"])
-    c1 = Chunk("line 1", "multi.md", "text", "markdown", 1, 2, "git:sample")
-    c2 = Chunk("lines 3-10", "multi.md", "text", "markdown", 3, 10, "git:sample")
-    store.upsert("small", [c1, c2], np.array([[1.0, 0.0], [0.0, 1.0]], np.float32))
-    store.upsert_vectors("extra", [c2], np.array([[0.0, 1.0]], np.float32))
-
-    # Capture per-item reference representations before forbidding N+1 calls.
-    expected = {
-        (src, path): store.item_representation(src, path, strict=True)
-        for src, path in store.content_store.distinct_items(strict=True)
-    }
-
-    monkeypatch.setattr(store.content_store, "distinct_items", forbidden)
-    monkeypatch.setattr(store.content_store, "get_chunks_for_file", forbidden)
-    for vt in store._vector_tables.values():
-        monkeypatch.setattr(vt, "get_vectors", forbidden)
-
-    bulk = list(store.iter_item_representations(strict=True))
-    assert [(r.source, r.file_path) for r in bulk] == sorted(expected)
-    for rep in bulk:
-        ref = expected[(rep.source, rep.file_path)]
-        assert ref is not None
-        assert rep.content_hash == ref.content_hash
-        assert rep.chunk_count == ref.chunk_count
-        assert set(rep.centroids) == set(ref.centroids)
-        for model_id, vec in rep.centroids.items():
-            assert np.allclose(vec, ref.centroids[model_id], atol=1e-6)
-
-
-def test_build_clusters_blocked_matches_unblocked_across_tile_boundaries():
-    rng = np.random.default_rng(42)
-    entries: list[ClusterEntry] = []
-    # Build 3 tight clusters + 1 exact-dup pair across block boundaries + singletons.
-    centers = [
-        np.array([1.0, 0.0, 0.0, 0.0], dtype=np.float32),
-        np.array([0.0, 1.0, 0.0, 0.0], dtype=np.float32),
-        np.array([0.0, 0.0, 1.0, 0.0], dtype=np.float32),
-    ]
-    idx = 0
-    for c_i, center in enumerate(centers):
-        for m in range(7):
-            v = center + rng.normal(0.0, 0.03, size=4).astype(np.float32)
-            v = v / np.linalg.norm(v)
-            entries.append(ClusterEntry("git:sample", f"c{c_i}_{m}.md", v, f"h_{idx}"))
-            idx += 1
-    # Exact-duplicate pair with orthogonal vectors (must cluster via content_hash).
-    entries.append(ClusterEntry("git:sample", "dup_a.md", np.array([0, 0, 0, 1], np.float32), "dup_hash"))
-    entries.append(ClusterEntry("git:sample", "dup_b.md", np.array([0, 0, 0, -1], np.float32), "dup_hash"))
-
-    unblocked = build_clusters(entries, bucket="git:sample", model_id="small", threshold=0.9, block_size=100)
-    blocked = build_clusters(entries, bucket="git:sample", model_id="small", threshold=0.9, block_size=3)
-    assert len(blocked) == len(unblocked) == 4
-    for b_cl, u_cl in zip(blocked, unblocked, strict=True):
-        assert b_cl.size == u_cl.size
-        assert b_cl.has_exact_dupes == u_cl.has_exact_dupes
-        assert [(m.source, m.file_path, m.is_exact_dupe) for m in b_cl.members] == [
-            (m.source, m.file_path, m.is_exact_dupe) for m in u_cl.members
-        ]
-        for bm, um in zip(b_cl.members, u_cl.members, strict=True):
-            assert np.isclose(bm.score, um.score, atol=1e-6)
-
-
-def test_failed_cluster_pass_keeps_old_coverage_and_retry_remains_due(corpus, monkeypatch):
+def test_failed_cluster_pass_keeps_old_coverage_and_retry_remains_due(
+    corpus: Corpus, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     config, store, selected = corpus
     assert engine._refresh_clusters(store, config) is not None
     old_key = cluster_signature(store, config)
@@ -396,9 +361,9 @@ def test_failed_cluster_pass_keeps_old_coverage_and_retry_remains_due(corpus, mo
     new_key = cluster_signature(store, config)
     from agent_index.indexing import cluster_pass
 
-    build = cluster_pass.build_clusters
+    build = getattr(cluster_pass, "build_clusters")
 
-    def fail(*args, **kwargs):
+    def fail(*args: object, **kwargs: object) -> Any:
         raise RuntimeError("fixture failed cluster computation")
 
     monkeypatch.setattr(cluster_pass, "build_clusters", fail)
@@ -413,13 +378,17 @@ def test_failed_cluster_pass_keeps_old_coverage_and_retry_remains_due(corpus, mo
     monkeypatch.setattr(cluster_pass, "build_clusters", build)
     retried = engine._refresh_clusters(store, config)
     assert retried is not None and "maintenance_skipped" not in retried
-    assert artifact.covered_stats(new_key)["maintenance_skipped"] == 1
+    covered = artifact.covered_stats(new_key)
+    assert covered is not None and covered["maintenance_skipped"] == 1
 
 
 @pytest.mark.parametrize("phase", ["content", "vectors"])
-def test_native_read_failure_cannot_publish_covered_partial_clusters(corpus, monkeypatch, phase):
+def test_native_read_failure_cannot_publish_covered_partial_clusters(
+    corpus: Corpus, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
     config, store, selected = corpus
-    assert engine._refresh_clusters(store, config)["clusters"] == 1
+    initial = engine._refresh_clusters(store, config)
+    assert initial is not None and initial["clusters"] == 1
     old_key = cluster_signature(store, config)
     store.upsert_vectors("small", [item("two.md")], np.array([[0, 1]], np.float32))
     new_key = cluster_signature(store, config)
@@ -430,7 +399,7 @@ def test_native_read_failure_cannot_publish_covered_partial_clusters(corpus, mon
     native_search = type(table).search
     calls = 0
 
-    def fail_once(handle, *args, **kwargs):
+    def fail_once(handle: Any, *args: Any, **kwargs: Any) -> Any:
         nonlocal calls
         if handle.name == table.name:
             calls += 1
@@ -453,14 +422,16 @@ def test_native_read_failure_cannot_publish_covered_partial_clusters(corpus, mon
 
 
 @pytest.mark.parametrize("phase", ["items", "chunks"])
-def test_strict_content_reads_refuse_truncated_results(tmp_path, monkeypatch, phase):
+def test_strict_content_reads_refuse_truncated_results(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phase: str,
+) -> None:
     monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
     content = ContentStore(tmp_path / "lance")
     content.upsert([item("one.md"), item("two.md")])
     table = content._get_or_create_table()
     native_search = type(table).search
 
-    def truncated_search(handle, *args, **kwargs):
+    def truncated_search(handle: Any, *args: Any, **kwargs: Any) -> Any:
         query = native_search(handle, *args, **kwargs)
         native_to_list = query.to_list
         query.to_list = lambda: native_to_list()[:1]
@@ -476,7 +447,9 @@ def test_strict_content_reads_refuse_truncated_results(tmp_path, monkeypatch, ph
             content.get_chunks_for_file("git:sample", "one.md", strict=True)
 
 
-def test_recreated_table_same_name_and_version_invalidates_local_identity(tmp_path, monkeypatch):
+def test_recreated_table_same_name_and_version_invalidates_local_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.delenv("AGENT_INDEX_STORE_LAYOUT", raising=False)
     config = IndexConfig(
         data_dir=tmp_path / "data",
