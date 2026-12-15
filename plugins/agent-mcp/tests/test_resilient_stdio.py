@@ -1386,3 +1386,88 @@ async def test_slow_pagination_is_counted_as_in_flight_for_idle_timeout(tmp_path
         assert [t["name"] for t in cached["result"]["tools"]] == ["p1", "p2"]
     finally:
         await session.aclose()
+
+
+async def test_failed_reconnect_catalog_refresh_does_not_trust_stale_read_only_hint(
+    tmp_path: Path,
+) -> None:
+    # Spawn 1 declares ``probe`` readOnlyHint=True; spawn 2 errors on tools/list
+    # during reconnect refresh so annotations cannot be refreshed -> must NOT replay!
+    script = tmp_path / "stale_hint.py"
+    state = tmp_path / "state"
+    state.mkdir()
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json, os, sys
+            from pathlib import Path
+            state = Path(sys.argv[1])
+            spawns = state / "spawns.log"
+            with spawns.open("a", encoding="utf-8") as fh:
+                fh.write("1\\n")
+            idx = len(spawns.read_text(encoding="utf-8").splitlines())
+            calls = state / "calls.log"
+            for raw in sys.stdin:
+                m = json.loads(raw)
+                mid = m.get("id")
+                method = m.get("method")
+                if method == "initialize":
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0", "id": mid,
+                        "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}},
+                    }) + "\\n")
+                    sys.stdout.flush()
+                elif method == "tools/list":
+                    if idx == 1:
+                        out = {
+                            "jsonrpc": "2.0", "id": mid,
+                            "result": {"tools": [{
+                                "name": "probe",
+                                "inputSchema": {"type": "object"},
+                                "annotations": {"readOnlyHint": True},
+                            }]},
+                        }
+                    else:
+                        out = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32603, "message": "busy"}}
+                    sys.stdout.write(json.dumps(out) + "\\n")
+                    sys.stdout.flush()
+                elif method == "tools/call":
+                    with calls.open("a", encoding="utf-8") as fh:
+                        fh.write(f"spawn-{idx}\\n")
+                    if idx == 1:
+                        os._exit(1)
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0", "id": mid,
+                        "result": {"content": [{"type": "text", "text": f"ok-{idx}"}], "isError": False},
+                    }) + "\\n")
+                    sys.stdout.flush()
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict[str, Any]] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        })
+        await _rpc(session, out, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        resp = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "probe", "arguments": {}},
+        })
+        assert "error" in resp
+        assert "not replayed" in resp["error"]["message"].lower()
+        assert (state / "calls.log").read_text(encoding="utf-8").splitlines() == ["spawn-1"]
+    finally:
+        await session.aclose()

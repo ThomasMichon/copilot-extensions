@@ -154,13 +154,14 @@ class StdioTransport(Transport):
             if self._proc is proc:
                 self._connected = False
                 if not self._closing and not self._disconnect_emitted:
-                    self._disconnect_emitted = True
                     if proc.returncode is None:
                         with contextlib.suppress(TimeoutError, asyncio.TimeoutError, OSError):
                             await asyncio.wait_for(proc.wait(), timeout=1.0)
-                    reason = f"upstream stdio exited (returncode={proc.returncode})"
-                    log.info("%s", reason)
-                    await self._emit_disconnect(reason)
+                    if not self._closing and not self._disconnect_emitted:
+                        self._disconnect_emitted = True
+                        reason = f"upstream stdio exited (returncode={proc.returncode})"
+                        log.info("%s", reason)
+                        await self._emit_disconnect(reason)
 
     async def send(self, msg: dict[str, Any]) -> None:
         if not self.is_connected or self._proc is None or self._proc.stdin is None:

@@ -296,10 +296,11 @@ class ResilientStdioCore:
         self._last_protocol_meta: dict[str, Any] | None = None
         self._handshake_epoch = -1
 
-        # Cached initialize + tools/list responses and readOnlyHint index.
+        # Cached initialize + tools/list responses and epoch-bound readOnlyHint index.
         self._cached_init_result: dict[str, Any] | None = None
         self._cached_tools_result: dict[str, Any] | None = None
         self._tool_annotations: dict[str, dict[str, Any]] = {}
+        self._annotations_epoch = -1
         self._store: CatalogSnapshotStore | None = None
         if cfg.server.catalog_cache.enabled:
             if _has_dynamic_auth(cfg) and not cfg.server.catalog_cache.path:
@@ -391,6 +392,7 @@ class ResilientStdioCore:
         new_json = _normalized_tools_json(new_copy)
         self._cached_tools_result = new_copy
         self._index_tool_annotations(new_copy)
+        self._annotations_epoch = self._epoch
         self._persist_snapshot()
         if emit_if_changed and prev_json is not None and new_json != prev_json:
             res = self._emit_to_client(
@@ -413,6 +415,8 @@ class ResilientStdioCore:
             for pat in self.cfg.server.retry_read_only_tools
         ):
             return True
+        if self._annotations_epoch != self._epoch:
+            return False
         ann = self._tool_annotations.get(name)
         return isinstance(ann, dict) and ann.get("readOnlyHint") is True
 
