@@ -234,10 +234,11 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
 
     def set_resolver(self, resolver: Any) -> None:
         """Attach the live resolver used for safe provider target refresh."""
+        from .placement_locality import sync_resolver_locality
         self._resolver = resolver
+        sync_resolver_locality(self._db, resolver)
         if self._remote_acp_catalog is not None:
             from .remote_acp_catalog import RemoteAcpCatalog
-
             previous = getattr(resolver, "remote_acp_catalog", None)
             if isinstance(previous, RemoteAcpCatalog):
                 self._remote_acp_catalog.apply(previous.contribution_report)
@@ -741,7 +742,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 # daemon startup -- log and skip on failure rather than aborting
                 # rehydrate (and thus the whole service).
                 try:
-                    self._db.delete_session(sid)
+                    self._db.delete_session(sid, release_ownership=True)
                 except Exception:
                     log.warning("Failed to clean up ENDED session %s on startup", sid, exc_info=True)
                 continue
@@ -770,6 +771,7 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
             session.created_at = row["created_at"]
             session.updated_at = updated_at
             session.acp_session_id = row.get("acp_session_id")
+            session.successor_id = row.get("successor_id")
             # Startup already normalized the persisted row to STOPPED.
             if prepared is not None or not merge or existing is None or status != SessionStatus.STOPPED.value:
                 session.restart_status = status

@@ -258,6 +258,7 @@ CREATE TABLE IF NOT EXISTS live_sessions (
     session_id TEXT PRIMARY KEY,
     machine TEXT,
     cwd TEXT,
+    canonical_cwd TEXT,
     worktree_id TEXT,
     repo TEXT,
     branch TEXT,
@@ -281,6 +282,20 @@ CREATE TABLE IF NOT EXISTS live_session_aliases (
     target_session_id TEXT NOT NULL,
     created_at REAL NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS cli_placement_assignments (
+    session_id TEXT PRIMARY KEY,
+    worktree_id TEXT,
+    cwd TEXT,
+    canonical_cwd TEXT,
+    machine TEXT,
+    venue TEXT,
+    registered_at REAL,
+    updated_at REAL NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_cli_placement_assignments_wt
+    ON cli_placement_assignments(worktree_id);
 
 CREATE TABLE IF NOT EXISTS live_messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -356,6 +371,8 @@ class _CoreMixin:
         self._writer_state_lock = threading.Lock()
         self._writer_thread: threading.Thread | None = None
         self._writer_error: BaseException | None = None
+        self._local_machine: str | None = None
+        self._foreign_machine_keys: frozenset[str] = frozenset()
         self._read_only_file_id: tuple[int, int] | None = None
         if read_only:
             try:

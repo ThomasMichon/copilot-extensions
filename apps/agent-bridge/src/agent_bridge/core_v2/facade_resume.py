@@ -228,42 +228,45 @@ class _FacadeResumeMixin:
                     facade._permission_callbacks[sid] = permission_callback
                     facade._registry.merge_metadata(sid, {"requires_manual_permission": True})
                     record = facade._require_record(sid)
+                from agent_bridge.placement_resume import v2_resume_placement_guard
+
                 actor = await facade._ensure_actor_for_record(record)
                 self._check_resume_stop_fence(sid, fence_seq)
                 facade._sync_transport_permission_posture(sid)
                 was_connected = actor.driver is not None
-                await actor.ensure()
-                self._check_resume_stop_fence(sid, fence_seq)
-                newly_reattached = (not was_connected) and actor.reattached_host
-                driver = actor.driver
-                if permission_callback is not None and driver is not None:
-                    rebind = getattr(driver, "set_permission_callback", None)
-                    if callable(rebind):
-                        rebind(permission_callback)
-                    else:
+                with v2_resume_placement_guard(facade, record, actor=actor):
+                    await actor.ensure()
+                    self._check_resume_stop_fence(sid, fence_seq)
+                    newly_reattached = (not was_connected) and actor.reattached_host
+                    driver = actor.driver
+                    if permission_callback is not None and driver is not None:
+                        rebind = getattr(driver, "set_permission_callback", None)
+                        if callable(rebind):
+                            rebind(permission_callback)
+                        else:
+                            client = getattr(driver, "acp_client", None)
+                            if client is not None:
+                                client._on_permission = permission_callback
+                    if newly_reattached:
+                        facade._adopted_hosts.add(sid)
+                    acp_sid = await facade._connect_driver_if_supported(
+                        actor,
+                        adopt=bool(record.acp_session_id and newly_reattached),
+                    )
+                    self._check_resume_stop_fence(sid, fence_seq)
+                    if newly_reattached and driver is not None:
                         client = getattr(driver, "acp_client", None)
                         if client is not None:
-                            client._on_permission = permission_callback
-                if newly_reattached:
-                    facade._adopted_hosts.add(sid)
-                acp_sid = await facade._connect_driver_if_supported(
-                    actor,
-                    adopt=bool(record.acp_session_id and newly_reattached),
-                )
-                self._check_resume_stop_fence(sid, fence_seq)
-                if newly_reattached and driver is not None:
-                    client = getattr(driver, "acp_client", None)
-                    if client is not None:
-                        with contextlib.suppress(Exception):
-                            client.adopted_hosted_turn = True
-                if newly_reattached:
-                    await facade._is_adopted_turn_live(sid, actor)
-                    self._check_resume_stop_fence(sid, fence_seq)
-                facade._sync_record(
-                    actor.snapshot(),
-                    acp_session_id=acp_sid,
-                    background_recovery_enabled=True,
-                )
+                            with contextlib.suppress(Exception):
+                                client.adopted_hosted_turn = True
+                    if newly_reattached:
+                        await facade._is_adopted_turn_live(sid, actor)
+                        self._check_resume_stop_fence(sid, fence_seq)
+                    facade._sync_record(
+                        actor.snapshot(),
+                        acp_session_id=acp_sid,
+                        background_recovery_enabled=True,
+                    )
             if drain:
                 facade._schedule_pending_drain(sid)
                 facade._schedule_managed_message_drain(sid)
