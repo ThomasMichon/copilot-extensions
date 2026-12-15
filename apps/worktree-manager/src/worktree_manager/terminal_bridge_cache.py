@@ -92,13 +92,15 @@ def _read_or_cas_generation(
 
 
 def _stable_creation_title(tab_title: str, worktree_id: str, origin_env_id: str) -> str:
-    """Build a glyph/pulse-free creation title so concurrent opens share one key and fingerprint."""
-    match = terminal_bridge._BADGE_PREFIX_RE.match(tab_title or "")
-    if match:
-        return f"[{match.group(1).strip()}] {worktree_id}"
+    """Build a glyph/pulse-free ID-first creation title so concurrent opens share one key and fingerprint."""
+    extracted = terminal_bridge.extract_machine_badge(tab_title)
+    if extracted:
+        return terminal_bridge.format_stable_tab_title(worktree_id, badge=extracted)
     origin_machine, _, origin_env = (origin_env_id or "").partition(":")
     if origin_machine:
-        return f"{terminal_bridge.format_machine_tag(origin_machine, origin_env)} {worktree_id}"
+        return terminal_bridge.format_stable_tab_title(
+            worktree_id, machine=origin_machine, env=origin_env,
+        )
     return worktree_id
 
 

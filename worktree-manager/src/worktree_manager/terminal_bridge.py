@@ -9,7 +9,6 @@ through ``terminal-control-v1``.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import re
@@ -34,27 +33,33 @@ from .terminal_bridge_attach import (
     validate_safe_token as _validate_safe_token,
     wrap_remote_attach_argv as wrap_remote_attach_argv,
 )
+from .terminal_bridge_titles import (
+    GLYPH_ATTN as GLYPH_ATTN,
+    GLYPH_CLEAN as GLYPH_CLEAN,
+    GLYPH_DIRTY as GLYPH_DIRTY,
+    GLYPH_PARKED as GLYPH_PARKED,
+    GLYPH_PULSE as GLYPH_PULSE,
+    _ACTIVE_STATES as _ACTIVE_STATES,
+    _ATTENTION_STATES as _ATTENTION_STATES,
+    _BADGE_PREFIX_RE as _BADGE_PREFIX_RE,
+    _INLINE_BADGE_RE as _INLINE_BADGE_RE,
+    _MAX_TAB_TITLE_LEN as _MAX_TAB_TITLE_LEN,
+    _TERMINAL_STATES as _TERMINAL_STATES,
+    _TIMESTAMPED_WT_ID_RE as _TIMESTAMPED_WT_ID_RE,
+    derive_codename_and_id4 as derive_codename_and_id4,
+    disposition_glyph as disposition_glyph,
+    extract_machine_badge as extract_machine_badge,
+    format_machine_tag as format_machine_tag,
+    format_stable_tab_title as format_stable_tab_title,
+    format_tab_title as format_tab_title,
+)
 from .worktree_reporting_contract import parse_reporting_context
 
 _MAX_FRAME_BYTES = 256 * 1024
 _MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 _SNAPSHOT_ACTIONS = frozenset({"worktrees-read", "fleet-mirror-read"})
 _DEFAULT_TIMEOUT_S = 2.0
-_MAX_TAB_TITLE_LEN = 96
 _PULSE_FRESH_SECS = 90.0
-
-_BADGE_PREFIX_RE = re.compile(r"^\s*\[([^\]]{1,48})\]")
-
-_TERMINAL_STATES = frozenset({"completed", "finalized", "archived", "removed", "merged", "closed", "abandoned"})
-_ATTENTION_STATES = frozenset({"attention", "needs_attention", "blocked", "conflict", "error", "failed"})
-_ACTIVE_STATES = frozenset({"active", "working", "in_progress", "running", "dirty"})
-
-# Unicode status glyphs matching the terminal UX spec.
-GLYPH_DIRTY = "\u271a"    # ✚ active / uncommitted changes
-GLYPH_CLEAN = "\u2713"    # ✓ clean / idle
-GLYPH_ATTN = "\u26a0"     # ⚠ needs attention / conflict / error
-GLYPH_PARKED = "\u23f8"   # ⏸ parked recovery candidate
-GLYPH_PULSE = "\u27f3"    # ⟳ live pulse (agent actively running)
 
 
 def _request_bytes(token: str, action: str, payload: dict[str, Any]) -> bytes:
@@ -163,91 +168,6 @@ def call_resident_terminal_control(
     if result is None:
         return _err("monitor-unavailable", "resident status-monitor terminal-control request failed")
     return result
-
-
-def format_machine_tag(machine: str, env: str = "") -> str:
-    """Render a compact, collision-resistant, non-ID-shaped machine/environment badge."""
-    clean_machine = re.sub(r"[^A-Za-z0-9._-]+", "", (machine or "").strip()) or "unknown"
-    if len(clean_machine) > 12:
-        suffix = hashlib.sha256(clean_machine.lower().encode("utf-8")).hexdigest()[:4]
-        clean_machine = f"{clean_machine[:7]}~{suffix}"
-    clean_env = (env or "").strip().lower()
-    if clean_env in {"win", "windows", "win32"}:
-        env_short = "win"
-    elif clean_env == "wsl":
-        env_short = "WSL"
-    elif clean_env == "linux":
-        env_short = "lin"
-    elif clean_env:
-        env_short = re.sub(r"[^A-Za-z0-9]+", "", clean_env)[:4] or "env"
-    else:
-        env_short = "env"
-    # Always include '/<env>' so machine names resembling worktree IDs (e.g. node-a-1234)
-    # are never misparsed as a canonical worktree ID by terminal-control-v1 or Lua.
-    return f"[{clean_machine}/{env_short}]"
-
-
-def derive_codename_and_id4(worktree_id: str, codename: str = "") -> tuple[str, str]:
-    """Split a canonical ``<slug>-<hex4>[-k]`` worktree ID into ``(codename, id4)``."""
-    wt = (worktree_id or "").strip()
-    base = wt[:-2] if wt.endswith("-k") else wt
-    parts = base.rsplit("-", 1)
-    if len(parts) == 2 and len(parts[1]) == 4 and all(c in "0123456789abcdefABCDEF" for c in parts[1]):
-        derived_codename = codename.strip() or parts[0]
-        return derived_codename, parts[1].lower()
-    return (codename.strip() or wt), wt[-4:] if len(wt) >= 4 else wt
-
-
-def disposition_glyph(
-    *,
-    state: str,
-    dirty: bool,
-    recovery_candidate: bool,
-    mux_live: bool,
-) -> str:
-    """Choose the single-character disposition indicator for a tab title."""
-    norm_state = (state or "").strip().lower()
-    if recovery_candidate and not mux_live:
-        return GLYPH_PARKED
-    if norm_state in _ATTENTION_STATES:
-        return GLYPH_ATTN
-    if dirty or norm_state in _ACTIVE_STATES:
-        return GLYPH_DIRTY
-    return GLYPH_CLEAN
-
-
-def format_tab_title(
-    *,
-    machine: str,
-    env: str,
-    worktree_id: str,
-    codename: str = "",
-    state: str = "",
-    dirty: bool = False,
-    live_pulse: bool = False,
-    recovery_candidate: bool = False,
-    mux_live: bool = False,
-    is_final: bool = False,
-) -> str:
-    """Format a monitor-facing dynamic tab title that always preserves canonical ``worktree_id``."""
-    tag = format_machine_tag(machine, env)
-    wt = re.sub(r"[\r\n\t\x00]+", " ", (worktree_id or "").strip()).strip()
-    extra_codename = re.sub(r"[\r\n\t\x00]+", " ", (codename or "").strip()).strip()
-    if is_final:
-        tail = f" {GLYPH_CLEAN} FINAL"
-    else:
-        glyph = disposition_glyph(
-            state=state, dirty=dirty, recovery_candidate=recovery_candidate, mux_live=mux_live,
-        )
-        tail = f" {glyph} {GLYPH_PULSE}" if live_pulse else f" {glyph}"
-    # Always preserve the complete canonical worktree_id token (including -k and timestamped IDs)
-    # so terminal-control-v1's infer_worktree_id() never rejects or mis-resolves the pane.
-    base_title = f"{tag} {wt}{tail}".strip()
-    if extra_codename and extra_codename not in wt:
-        candidate = f"{tag} {extra_codename} {wt}{tail}".strip()
-        if len(candidate) <= _MAX_TAB_TITLE_LEN:
-            return candidate
-    return base_title
 
 
 @dataclass(frozen=True)
@@ -740,9 +660,9 @@ def pane_matches_entry(
 
     pane_machine = str(pane.get("machine") or "").strip().lower()
     if not pane_machine:
-        badge_match = _BADGE_PREFIX_RE.match(str(pane.get("tab_title") or ""))
-        if badge_match:
-            pane_machine = badge_match.group(1).strip().lower()
+        extracted_badge = extract_machine_badge(str(pane.get("tab_title") or ""))
+        if extracted_badge:
+            pane_machine = extracted_badge.lower()
     if pane_machine:
         entry_tag = format_machine_tag(
             str(entry.get("machine") or ""),

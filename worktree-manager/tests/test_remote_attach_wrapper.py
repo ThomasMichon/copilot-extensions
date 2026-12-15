@@ -57,7 +57,7 @@ def test_remote_terminal_launch_plan_derives_origin_from_real_machine_entries(
     assert resumed_wsl["target_machine"] == "host-a"
     assert resumed_wsl["target_env"] == "wsl"
     assert resumed_wsl["origin_env_id"] == "host-a:wsl"
-    assert resumed_wsl["tab_title"] == "[host-a/WSL] tinkling-staple-3024"
+    assert resumed_wsl["tab_title"] == "tinkling-staple-3024 [host-a/WSL]"
 
     # Origin must match terminal_bridge.pane_matches_entry for the corresponding mirrored entry.
     assert terminal_bridge.pane_matches_entry(
@@ -73,7 +73,7 @@ def test_remote_terminal_launch_plan_derives_origin_from_real_machine_entries(
     assert legacy_linux["target_machine"] == "node-b"
     assert legacy_linux["target_env"] == "linux"
     assert legacy_linux["origin_env_id"] == "node-b:linux"
-    assert legacy_linux["tab_title"] == "[node-b/lin] calm-otter-1a2b"
+    assert legacy_linux["tab_title"] == "calm-otter-1a2b [node-b/lin]"
 
     created = remote_terminal_launch.plan(
         "demo", "host-a", "wsl",
