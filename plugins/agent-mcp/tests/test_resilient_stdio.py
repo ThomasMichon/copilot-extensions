@@ -14,12 +14,14 @@ from typing import Any
 
 import pytest
 
-from agent_mcp import execution_context
+from agent_mcp import execution_context, protocol
 from agent_mcp.auth.base import NoneInjector
 from agent_mcp.checkpoint import Binding, CheckpointRefused
 from agent_mcp.config import BridgeConfig, ConfigError, parse_config
 from agent_mcp.pipeline import UpstreamClient
+from agent_mcp.resilience import CatalogSnapshotStore
 from agent_mcp.session import BridgeSession
+from agent_mcp.transports.base import Transport
 from agent_mcp.transports.stdio import StdioTransport
 
 # A configurable synthetic stdio MCP server driven by a state directory:
@@ -800,3 +802,362 @@ def test_bridge_subprocess_survives_child_exit_and_reconnects(tmp_path: Path) ->
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# Review-hardening regressions (findings #1-#9)
+# ---------------------------------------------------------------------------
+
+
+async def test_late_response_after_timeout_is_suppressed_while_notifications_pass() -> None:
+    class _FakeTransport(Transport):
+        async def send(self, msg: dict[str, Any]) -> None:
+            pass
+
+    cfg = parse_config({
+        "server": {"type": "stdio", "command": [sys.executable, "-c", "pass"]},
+    })
+    transport = _FakeTransport(cfg, NoneInjector())
+    client = UpstreamClient(transport, raise_on_disconnect=True)
+    unsolicited: list[dict[str, Any]] = []
+    client.on_unsolicited(unsolicited.append)
+
+    # Simulate a timed-out request whose correlation was cancelled.
+    task = asyncio.create_task(
+        client.request({"jsonrpc": "2.0", "id": 99, "method": "tools/call", "params": {}})
+    )
+    await asyncio.sleep(0)
+    client.cancel_pending(99)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    # Late response for id=99 and internal amcp-1 must be suppressed.
+    await transport._emit_message({"jsonrpc": "2.0", "id": 99, "result": {"late": True}})
+    await transport._emit_message({"jsonrpc": "2.0", "id": "amcp-1", "result": {"late": True}})
+    assert unsolicited == []
+
+    # Server-initiated notifications and requests still pass through.
+    notif = {"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}
+    srv_req = {"jsonrpc": "2.0", "id": "srv-1", "method": "sampling/createMessage"}
+    await transport._emit_message(notif)
+    await transport._emit_message(srv_req)
+    assert unsolicited == [notif, srv_req]
+
+
+def test_default_snapshot_path_isolates_env_values_and_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_MCP_HOME", str(tmp_path / "home"))
+    cfg_a = parse_config(
+        {
+            "server": {
+                "type": "stdio",
+                "command": ["demo-mcp"],
+                "env": {"TARGET": "alpha"},
+                "reconnect": "on-demand",
+                "catalog_cache": True,
+            },
+        },
+        name="shared",
+    )
+    cfg_b = parse_config(
+        {
+            "server": {
+                "type": "stdio",
+                "command": ["demo-mcp"],
+                "env": {"TARGET": "beta"},
+                "reconnect": "on-demand",
+                "catalog_cache": True,
+            },
+        },
+        name="shared",
+    )
+    path_a = CatalogSnapshotStore(cfg_a).path
+    path_b = CatalogSnapshotStore(cfg_b).path
+    assert path_a != path_b
+    assert "alpha" not in str(path_a) and "beta" not in str(path_b)
+
+    dir_a = tmp_path / "dir_a"
+    dir_b = tmp_path / "dir_b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    monkeypatch.chdir(dir_a)
+    cwd_a = CatalogSnapshotStore(cfg_a).path
+    monkeypatch.chdir(dir_b)
+    cwd_b = CatalogSnapshotStore(cfg_a).path
+    assert cwd_a != cwd_b
+
+
+def test_routed_targets_reject_stdio_resilience_options() -> None:
+    with pytest.raises(ConfigError, match="not supported on routed targets"):
+        parse_config({
+            "routing": {
+                "parameter": "env",
+                "catalog": "prod",
+                "targets": {
+                    "prod": {
+                        "server": {
+                            "type": "stdio",
+                            "command": [sys.executable, "-c", "pass"],
+                            "reconnect": "on-demand",
+                        },
+                    },
+                },
+            },
+        })
+
+
+async def test_reconnect_rejects_incompatible_protocol_version(tmp_path: Path) -> None:
+    # Spawn 1 negotiates 2025-06-18; spawn 2 returns a different protocolVersion.
+    script = tmp_path / "ver_shift.py"
+    state = tmp_path / "state"
+    state.mkdir()
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json, sys
+            from pathlib import Path
+            state = Path(sys.argv[1])
+            log = state / "spawns.log"
+            with log.open("a", encoding="utf-8") as fh:
+                fh.write("1\\n")
+            idx = len(log.read_text(encoding="utf-8").splitlines())
+            for raw in sys.stdin:
+                m = json.loads(raw)
+                mid = m.get("id")
+                method = m.get("method")
+                if method == "initialize":
+                    ver = "2025-06-18" if idx == 1 else "2024-11-05"
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0", "id": mid,
+                        "result": {"protocolVersion": ver, "capabilities": {}},
+                    }) + "\\n")
+                    sys.stdout.flush()
+                elif method == "tools/call":
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0", "id": mid,
+                        "result": {"content": [], "isError": False},
+                    }) + "\\n")
+                    sys.stdout.flush()
+                    if idx == 1:
+                        sys.exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict[str, Any]] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        r1 = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        })
+        assert r1["result"]["protocolVersion"] == "2025-06-18"
+        await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "drop", "arguments": {}},
+        })
+        await _wait_for(lambda: session._transport is not None and not session._transport.is_connected)
+
+        r3 = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "after", "arguments": {}},
+        })
+        assert "error" in r3
+        assert "protocolversion" in r3["error"]["message"].lower()
+    finally:
+        await session.aclose()
+
+
+async def test_concurrent_failed_reconnects_share_single_attempt(tmp_path: Path) -> None:
+    script, state = _write_server(tmp_path)
+    (state / "mode.json").write_text(json.dumps({"fail_on_start": True}), encoding="utf-8")
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+            "lazy": True,
+        },
+        "timeout": 2.0,
+        "idle_timeout": 0,
+    })
+    out: list[dict[str, Any]] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        # Record initialize params so reconnect runs handshake replay and fails.
+        await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        })
+        spawns_before = _spawn_count(state)
+
+        t1 = session.submit({
+            "jsonrpc": "2.0", "id": 20, "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        t2 = session.submit({
+            "jsonrpc": "2.0", "id": 21, "method": "tools/call",
+            "params": {"name": "ro_allowlisted", "arguments": {}},
+        })
+        t3 = session.submit({
+            "jsonrpc": "2.0", "id": 22, "method": "tools/call",
+            "params": {"name": "mutate_item", "arguments": {}},
+        })
+        await asyncio.wait_for(asyncio.gather(t1, t2, t3), timeout=10.0)
+        by_id = {m["id"]: m for m in out if "id" in m}
+        assert "error" in by_id[20] and "error" in by_id[21] and "error" in by_id[22]
+        # All three concurrent callers shared ONE failing reconnect attempt.
+        assert _spawn_count(state) - spawns_before == 1
+
+        # Later independent request can still try again and succeed once online.
+        (state / "mode.json").write_text(json.dumps({}), encoding="utf-8")
+        ok = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 23, "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        assert "result" in ok
+    finally:
+        await session.aclose()
+
+
+async def test_paginated_catalog_caches_all_pages_and_preserves_modern_meta(
+    tmp_path: Path,
+) -> None:
+    script = tmp_path / "paginated_modern.py"
+    state = tmp_path / "state"
+    state.mkdir()
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json, sys
+            from pathlib import Path
+            state = Path(sys.argv[1])
+            spawns = state / "spawns.log"
+            with spawns.open("a", encoding="utf-8") as fh:
+                fh.write("1\\n")
+            idx = len(spawns.read_text(encoding="utf-8").splitlines())
+            meta_log = state / "refresh_meta.jsonl"
+            for raw in sys.stdin:
+                m = json.loads(raw)
+                mid = m.get("id")
+                method = m.get("method")
+                params = m.get("params") or {}
+                if method == "tools/list":
+                    meta = params.get("_meta") or {}
+                    with meta_log.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"spawn": idx, "meta": meta}) + "\\n")
+                    if not meta.get("io.modelcontextprotocol/protocolVersion"):
+                        sys.stdout.write(json.dumps({
+                            "jsonrpc": "2.0", "id": mid,
+                            "error": {"code": -32602, "message": "missing modern _meta"},
+                        }) + "\\n")
+                        sys.stdout.flush()
+                        continue
+                    cursor = params.get("cursor")
+                    if not cursor:
+                        res = {
+                            "tools": [{"name": "page1_tool", "inputSchema": {"type": "object"}}],
+                            "nextCursor": "p2",
+                        }
+                    else:
+                        tools = [{
+                            "name": "page2_ro",
+                            "inputSchema": {"type": "object"},
+                            "annotations": {"readOnlyHint": True},
+                        }]
+                        if idx >= 2:
+                            tools.append({"name": "page2_added", "inputSchema": {"type": "object"}})
+                        res = {"tools": tools}
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\\n")
+                    sys.stdout.flush()
+                elif method == "tools/call":
+                    name = params.get("name")
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0", "id": mid,
+                        "result": {"content": [{"type": "text", "text": f"{name}:{idx}"}], "isError": False},
+                    }) + "\\n")
+                    sys.stdout.flush()
+                    if name == "drop":
+                        sys.exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+        },
+        "idle_timeout": 0,
+    })
+    modern_meta = protocol.client_meta(protocol.MODERN, {"name": "modern-test"})
+    out: list[dict[str, Any]] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        # Initial paginated tools/list populates the complete multi-page snapshot.
+        p1 = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 1, "method": "tools/list",
+            "params": {"_meta": modern_meta},
+        })
+        assert [t["name"] for t in p1["result"]["tools"]] == ["page1_tool"]
+        assert p1["result"]["nextCursor"] == "p2"
+
+        # Drop child -> disconnected tools/list serves BOTH pages from cache without spawning!
+        await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {"name": "drop", "arguments": {}, "_meta": modern_meta},
+        })
+        await _wait_for(lambda: session._transport is not None and not session._transport.is_connected)
+        assert _spawn_count(state) == 1
+
+        cached = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/list",
+            "params": {"_meta": modern_meta},
+        })
+        assert [t["name"] for t in cached["result"]["tools"]] == ["page1_tool", "page2_ro"]
+        assert "nextCursor" not in cached["result"]
+        assert _spawn_count(state) == 1
+
+        # Reconnect call preserves modern _meta on refresh, detects page2_added, emits list_changed!
+        r_ok = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "page2_ro", "arguments": {}, "_meta": modern_meta},
+        })
+        assert r_ok["result"]["content"][0]["text"] == "page2_ro:2"
+        assert any(m.get("method") == "notifications/tools/list_changed" for m in out)
+    finally:
+        await session.aclose()
+
+
+async def test_aclose_after_child_exit_settles_pending_before_cancelling_reader() -> None:
+    # Child reads one line, closes nothing explicitly, exits immediately.
+    child = "import sys\nsys.stdin.readline()\nsys.exit(3)\n"
+    cfg = parse_config({
+        "server": {"type": "stdio", "command": [sys.executable, "-c", child]},
+    })
+    transport = StdioTransport(cfg, NoneInjector())
+    client = UpstreamClient(transport, raise_on_disconnect=True)
+    await transport.start()
+    req_task = asyncio.create_task(
+        client.request({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {}})
+    )
+    await asyncio.sleep(0.1)
+    # Explicitly close transport while reader might still be unwinding: pending
+    # request must settle promptly with UpstreamDisconnectedError (never hang).
+    await transport.aclose()
+    with pytest.raises(Exception):
+        await asyncio.wait_for(req_task, timeout=2.0)

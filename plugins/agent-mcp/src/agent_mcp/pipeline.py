@@ -92,7 +92,8 @@ class UpstreamClient:
         """Drop a timed-out or cancelled correlation entry."""
         self._pending.pop(mid, None)
 
-    async def _on_upstream_disconnect(self, reason: str) -> None:
+    def abort_pending(self, reason: str) -> None:
+        """Settle every currently in-flight request as disconnected."""
         for mid, fut in list(self._pending.items()):
             if not fut.done():
                 if self._raise_on_disconnect:
@@ -107,6 +108,9 @@ class UpstreamClient:
                         },
                     })
         self._pending.clear()
+
+    async def _on_upstream_disconnect(self, reason: str) -> None:
+        self.abort_pending(reason)
         if self._disconnect_cb is not None:
             res = self._disconnect_cb(reason)
             if res is not None:
@@ -114,14 +118,22 @@ class UpstreamClient:
 
     async def _on_upstream(self, msg: dict[str, Any]) -> None:
         mid = msg.get("id")
-        # A response (id present, no method) for a request we are awaiting.
-        if mid is not None and "method" not in msg and mid in self._pending:
-            fut = self._pending.pop(mid)
-            if not fut.done():
-                fut.set_result(msg)
-            return
+        # A response (id present, no method).
+        if mid is not None and "method" not in msg:
+            if mid in self._pending:
+                fut = self._pending.pop(mid)
+                if not fut.done():
+                    fut.set_result(msg)
+                return
+            if self._raise_on_disconnect:
+                # Suppress late replies to timed-out requests or internal
+                # handshake/catalog subcalls so they cannot escape downstream
+                # as duplicate or unrequested responses. Server-initiated
+                # requests and notifications carry ``method`` and still pass.
+                log.debug("suppressing uncorrelated upstream response id=%r", mid)
+                return
         # Otherwise it is unsolicited (server notification/request, or a late
-        # response we no longer track) -- hand it to the bridge for passthrough.
+        # response in legacy non-resilient mode) -- hand it to the bridge.
         if self._unsolicited is not None:
             res = self._unsolicited(msg)
             if res is not None:

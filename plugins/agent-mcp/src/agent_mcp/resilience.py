@@ -41,6 +41,7 @@ from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import protocol as _proto
 from .home import default_home_dir
 from .pipeline import (
     UpstreamClient,
@@ -76,6 +77,7 @@ log = logging.getLogger("agent-mcp.resilience")
 
 _SNAPSHOT_SCHEMA_VERSION = 1
 _PAGE_LIMIT = 100
+_MAX_CATALOG_REFRESH_SECONDS = 15.0
 _READ_ONLY_METHODS = frozenset({
     "ping",
     "tools/list",
@@ -90,18 +92,48 @@ _READ_ONLY_METHODS = frozenset({
 # ---------------------------------------------------------------------------
 
 
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _default_snapshot_path(cfg: BridgeConfig) -> Path:
-    """Derive a stable cache path from non-secret static server identity."""
+    """Derive a secret-safe opaque cache path bound to effective launch context."""
+    env_hashes = [
+        [k, _sha256_text(v)] for k, v in sorted(cfg.server.env.items())
+    ]
+    auth_shapes = [
+        {
+            "kind": a.normalized_kind,
+            "target_env": a.target_env or "",
+            "source_env": a.source_env or "",
+            "resource": a.resource or "",
+            "scope": a.scope or "",
+            "tenant": a.tenant or "",
+            "command": list(a.command),
+            "parse": a.parse,
+            "field_name": a.field_name or "",
+            "cache_key": a.cache.key or "",
+            "value_hash": _sha256_text(a.value) if a.value is not None else "",
+        }
+        for a in cfg.auths
+    ]
+    source_str = ""
+    if cfg.source_path is not None:
+        with contextlib.suppress(OSError):
+            source_str = str(cfg.source_path.resolve())
     identity = {
         "name": cfg.name or "",
+        "source_path": source_str,
+        "cwd": os.getcwd(),
         "command": list(cfg.server.command),
         "npm": cfg.server.npm or "",
         "npm_args": list(cfg.server.npm_args),
-        "env_keys": sorted(cfg.server.env.keys()),
+        "env": env_hashes,
+        "auths": auth_shapes,
     }
     digest = hashlib.sha256(
         json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()[:24]
+    ).hexdigest()[:32]
     return default_home_dir() / "catalog-cache" / f"{digest}.json"
 
 
@@ -204,6 +236,22 @@ def _normalized_tools_json(tools_result: dict[str, Any] | None) -> str | None:
     return json.dumps(tools_result["tools"], sort_keys=True, separators=(",", ":"))
 
 
+def _extract_protocol_meta(msg: dict[str, Any]) -> dict[str, Any] | None:
+    """Extract ``io.modelcontextprotocol/*`` keys from ``msg.params._meta``."""
+    params = msg.get("params")
+    if not isinstance(params, dict):
+        return None
+    meta = params.get("_meta")
+    if not isinstance(meta, dict):
+        return None
+    extracted = {
+        k: copy.deepcopy(v)
+        for k, v in meta.items()
+        if isinstance(k, str) and k.startswith(_proto.META_PREFIX)
+    }
+    return extracted or None
+
+
 class ResilientStdioCore:
     """Pipeline core adding on-demand reconnect, caching, and idle reap."""
 
@@ -220,6 +268,7 @@ class ResilientStdioCore:
         self.client = client
         self._emit_to_client = emit_to_client
         self._connect_lock = asyncio.Lock()
+        self._connect_task: asyncio.Task[None] | None = None
         self._epoch = 0
         self._in_flight = 0
         self._last_activity = 0.0
@@ -227,9 +276,11 @@ class ResilientStdioCore:
         self._idle_reap_task: asyncio.Task[None] | None = None
         self._closing = False
 
-        # Recorded client handshake for replay on fresh upstream spawns.
+        # Recorded client handshake and negotiated protocol revision for replay.
         self._client_init_params: dict[str, Any] | None = None
         self._client_initialized: dict[str, Any] | None = None
+        self._negotiated_protocol_version: str | None = None
+        self._last_protocol_meta: dict[str, Any] | None = None
         self._handshake_epoch = -1
 
         # Cached initialize + tools/list responses and readOnlyHint index.
@@ -351,6 +402,8 @@ class ResilientStdioCore:
         if self._store is not None:
             init_res, tools_res = self._store.load()
             self._cached_init_result = init_res
+            if isinstance(init_res, dict) and isinstance(init_res.get("protocolVersion"), str):
+                self._negotiated_protocol_version = init_res["protocolVersion"]
             self._cached_tools_result = tools_res
             self._index_tool_annotations(tools_res)
 
@@ -383,10 +436,13 @@ class ResilientStdioCore:
         self._touch_activity()
         self._arm_idle_timer()
 
-    async def _send_bounded(self, msg: dict[str, Any]) -> dict[str, Any] | None:
+    async def _send_bounded(
+        self, msg: dict[str, Any], *, timeout: float | None = None
+    ) -> dict[str, Any] | None:
         mid = msg.get("id")
+        limit = self.cfg.timeout if timeout is None else timeout
         try:
-            return await asyncio.wait_for(self.client.request(msg), timeout=self.cfg.timeout)
+            return await asyncio.wait_for(self.client.request(msg), timeout=limit)
         except (TimeoutError, asyncio.TimeoutError):
             if mid is not None:
                 self.client.cancel_pending(mid)
@@ -402,23 +458,70 @@ class ResilientStdioCore:
             "params": copy.deepcopy(self._client_init_params),
         }
         resp = await self._send_bounded(init_req)
-        if not isinstance(resp, dict) or "result" not in resp:
+        if not isinstance(resp, dict) or not isinstance(resp.get("result"), dict):
             err = resp.get("error") if isinstance(resp, dict) else resp
             raise RuntimeError(f"upstream initialize replay failed: {err}")
+        replayed_result = resp["result"]
+        replayed_ver = replayed_result.get("protocolVersion")
+        if (
+            self._negotiated_protocol_version is not None
+            and isinstance(replayed_ver, str)
+            and replayed_ver != self._negotiated_protocol_version
+        ):
+            raise RuntimeError(
+                "upstream protocolVersion changed across reconnect "
+                f"(expected {self._negotiated_protocol_version!r}, got {replayed_ver!r}); "
+                "transparent continuation is unsafe"
+            )
+        if self._negotiated_protocol_version is None and isinstance(replayed_ver, str):
+            self._negotiated_protocol_version = replayed_ver
         self._handshake_epoch = self._epoch
-        if isinstance(resp["result"], dict):
-            self._cached_init_result = copy.deepcopy(resp["result"])
-            self._persist_snapshot()
+        self._cached_init_result = copy.deepcopy(replayed_result)
+        self._persist_snapshot()
         if self._client_initialized is not None:
             await self.client.request(copy.deepcopy(self._client_initialized))
 
-    async def _refresh_catalog(self) -> None:
-        """Best-effort catalog refresh after reconnect; emits list_changed on diff."""
+    async def _fetch_complete_catalog(
+        self,
+        *,
+        first_page: dict[str, Any] | None = None,
+        protocol_meta: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Collect a complete paginated ``tools/list`` snapshot under one deadline."""
+        budget = min(self.cfg.timeout, _MAX_CATALOG_REFRESH_SECONDS)
+        deadline = time.monotonic() + budget
+        meta = protocol_meta if protocol_meta is not None else self._last_protocol_meta
+
         tools: list[dict[str, Any]] = []
         cursor: str | None = None
         last_result: dict[str, Any] | None = None
-        for _ in range(_PAGE_LIMIT):
+        pages_left = _PAGE_LIMIT
+
+        if first_page is not None:
+            page = first_page.get("tools")
+            if not isinstance(page, list):
+                return None
+            tools.extend(t for t in page if isinstance(t, dict))
+            last_result = first_page
+            raw_cursor = first_page.get("nextCursor")
+            cursor = raw_cursor if isinstance(raw_cursor, str) and raw_cursor else None
+            pages_left -= 1
+            if not cursor:
+                merged = {k: v for k, v in last_result.items() if k != "nextCursor"}
+                merged["tools"] = tools
+                return merged
+
+        for _ in range(pages_left):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                log.warning(
+                    "catalog refresh exceeded %.1fs total budget; retaining previous snapshot",
+                    budget,
+                )
+                return None
             params: dict[str, Any] = {"cursor": cursor} if cursor else {}
+            if meta:
+                params["_meta"] = copy.deepcopy(meta)
             req = {
                 "jsonrpc": "2.0",
                 "id": self.client.new_id(),
@@ -426,26 +529,33 @@ class ResilientStdioCore:
                 "params": params,
             }
             try:
-                resp = await self._send_bounded(req)
+                resp = await self._send_bounded(req, timeout=remaining)
             except Exception as exc:
-                log.debug("catalog refresh after reconnect skipped: %s", exc)
-                return
+                log.debug("catalog refresh page failed; retaining previous snapshot: %s", exc)
+                return None
             if not isinstance(resp, dict) or not isinstance(resp.get("result"), dict):
-                return
+                return None
             res = resp["result"]
             page = res.get("tools")
             if not isinstance(page, list):
-                return
+                return None
             tools.extend(t for t in page if isinstance(t, dict))
             last_result = res
-            cursor = res.get("nextCursor")
+            raw_cursor = res.get("nextCursor")
+            cursor = raw_cursor if isinstance(raw_cursor, str) and raw_cursor else None
             if not cursor:
-                break
-        if last_result is None:
-            return
-        merged = {k: v for k, v in last_result.items() if k != "nextCursor"}
-        merged["tools"] = tools
-        await self._update_tools_cache(merged, emit_if_changed=True)
+                merged = {k: v for k, v in last_result.items() if k != "nextCursor"}
+                merged["tools"] = tools
+                return merged
+
+        log.warning("catalog refresh exceeded %d pages; retaining previous snapshot", _PAGE_LIMIT)
+        return None
+
+    async def _refresh_catalog(self, *, protocol_meta: dict[str, Any] | None = None) -> None:
+        """Best-effort bounded catalog refresh after reconnect; emits list_changed on diff."""
+        merged = await self._fetch_complete_catalog(protocol_meta=protocol_meta)
+        if merged is not None:
+            await self._update_tools_cache(merged, emit_if_changed=True)
 
     def _should_refresh_catalog(self) -> bool:
         if self._cached_tools_result is not None or self._store is not None:
@@ -456,8 +566,12 @@ class ResilientStdioCore:
                 return True
         return False
 
-    async def _ensure_connected(
-        self, *, failed_epoch: int | None = None, skip_handshake: bool = False
+    async def _run_connect_attempt(
+        self,
+        *,
+        failed_epoch: int | None,
+        skip_handshake: bool,
+        protocol_meta: dict[str, Any] | None,
     ) -> None:
         async with self._connect_lock:
             if self._closing:
@@ -478,6 +592,9 @@ class ResilientStdioCore:
                 raise RuntimeError("upstream disconnected and server.reconnect is 'none'")
 
             self._cancel_idle_timer()
+            # Settle any old-generation pending futures before cancelling the
+            # old reader task so waiting callers never leak into the new epoch.
+            self.client.abort_pending("upstream transport reconnecting")
             await self.transport.aclose()
             try:
                 await asyncio.wait_for(self.transport.start(), timeout=self.cfg.timeout)
@@ -492,13 +609,55 @@ class ResilientStdioCore:
                 if not skip_handshake and self._client_init_params is not None:
                     await self._replay_handshake()
             except Exception:
+                self.client.abort_pending("upstream handshake replay failed")
                 await self.transport.aclose()
                 raise
 
             self._touch_activity()
             if not skip_handshake and reconnected and self._should_refresh_catalog():
-                await self._refresh_catalog()
+                await self._refresh_catalog(protocol_meta=protocol_meta)
             self._arm_idle_timer()
+
+    async def _ensure_connected(
+        self,
+        *,
+        failed_epoch: int | None = None,
+        skip_handshake: bool = False,
+        protocol_meta: dict[str, Any] | None = None,
+    ) -> None:
+        # Single-flight coalescing: concurrent callers share the in-progress
+        # attempt's outcome (both success and failure) instead of serially
+        # launching N failing spawns during an outage.
+        in_flight = self._connect_task
+        if in_flight is not None and not in_flight.done():
+            await asyncio.shield(in_flight)
+            return
+
+        if (
+            self._is_connected()
+            and (failed_epoch is None or self._epoch != failed_epoch)
+            and (
+                skip_handshake
+                or self._client_init_params is None
+                or self._handshake_epoch == self._epoch
+            )
+        ):
+            return
+
+        task = asyncio.create_task(
+            self._run_connect_attempt(
+                failed_epoch=failed_epoch,
+                skip_handshake=skip_handshake,
+                protocol_meta=protocol_meta,
+            )
+        )
+        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
+        self._connect_task = task
+        try:
+            await asyncio.shield(task)
+        finally:
+            if self._connect_task is task:
+                self._connect_task = None
 
     async def _handle_initialize(self, msg: dict[str, Any]) -> dict[str, Any]:
         params = msg.get("params")
@@ -532,7 +691,10 @@ class ResilientStdioCore:
                         self._arm_idle_timer()
             if isinstance(resp, dict) and isinstance(resp.get("result"), dict):
                 self._handshake_epoch = self._epoch
-                self._cached_init_result = copy.deepcopy(resp["result"])
+                init_result = resp["result"]
+                if isinstance(init_result.get("protocolVersion"), str):
+                    self._negotiated_protocol_version = init_result["protocolVersion"]
+                self._cached_init_result = copy.deepcopy(init_result)
                 self._persist_snapshot()
                 self._touch_activity()
             if isinstance(resp, dict):
@@ -550,14 +712,22 @@ class ResilientStdioCore:
     async def _handle_tools_list(self, msg: dict[str, Any]) -> dict[str, Any]:
         params = msg.get("params")
         cursor = params.get("cursor") if isinstance(params, dict) else None
+        meta = _extract_protocol_meta(msg)
         if not cursor and not self._is_connected() and self._cached_tools_result is not None:
             return result_response(msg, copy.deepcopy(self._cached_tools_result))
 
         resp = await self._dispatch_upstream(msg, allow_midflight_retry=True)
         if isinstance(resp, dict) and isinstance(resp.get("result"), dict):
             res = resp["result"]
-            if not cursor and not res.get("nextCursor"):
-                await self._update_tools_cache(res, emit_if_changed=False)
+            if not cursor:
+                if not res.get("nextCursor"):
+                    await self._update_tools_cache(res, emit_if_changed=False)
+                else:
+                    merged = await self._fetch_complete_catalog(
+                        first_page=res, protocol_meta=meta
+                    )
+                    if merged is not None:
+                        await self._update_tools_cache(merged, emit_if_changed=False)
             return resp
         if not cursor and self._cached_tools_result is not None:
             return result_response(msg, copy.deepcopy(self._cached_tools_result))
@@ -566,12 +736,13 @@ class ResilientStdioCore:
     async def _dispatch_upstream(
         self, msg: dict[str, Any], *, allow_midflight_retry: bool
     ) -> dict[str, Any]:
+        meta = _extract_protocol_meta(msg)
         needs_connect = not self._is_connected() or (
             self._client_init_params is not None and self._handshake_epoch != self._epoch
         )
         if needs_connect:
             try:
-                await self._ensure_connected()
+                await self._ensure_connected(protocol_meta=meta)
             except Exception as exc:
                 return error_response(msg, f"upstream reconnect failed: {exc}")
 
@@ -592,7 +763,7 @@ class ResilientStdioCore:
                         "reconnecting and retrying read-only call"
                     )
                     try:
-                        await self._ensure_connected(failed_epoch=gen)
+                        await self._ensure_connected(failed_epoch=gen, protocol_meta=meta)
                     except Exception as rexc:
                         return error_response(
                             msg,
@@ -626,6 +797,9 @@ class ResilientStdioCore:
     async def handle(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Pipeline ``core`` entry point for every client->upstream message."""
         method = msg.get("method")
+        meta = _extract_protocol_meta(msg)
+        if meta is not None:
+            self._last_protocol_meta = meta
 
         if method == "ping" and msg.get("id") is not None:
             if self._reconnect_enabled or not self._is_connected():
@@ -658,11 +832,13 @@ class ResilientStdioCore:
         )
 
     async def aclose(self) -> None:
-        """Cancel idle-reap timers before transport teardown."""
+        """Cancel idle-reap and connect tasks before transport teardown."""
         self._closing = True
         self._cancel_idle_timer()
-        if self._idle_reap_task is not None and not self._idle_reap_task.done():
-            self._idle_reap_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError, Exception):
-                await self._idle_reap_task
+        for task in (self._idle_reap_task, self._connect_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
         self._idle_reap_task = None
+        self._connect_task = None

@@ -69,7 +69,7 @@ call; a running bridge retains its parsed snapshot.
 | `server.npm` | Optional package string; `args` become package arguments when no command. |
 | `server.env` | Optional string-valued map, default empty. |
 | `server.reap` | `child` default, `tree`, `none`; nondefault valid only for stdio. Native process custody still governs actual cleanup. |
-| `server.reconnect` | `none` (default) or `on-demand` (stdio only). Keeps the client-facing bridge alive when the stdio child exits, serves `ping` and cached `tools/list` while disconnected, and respawns + replays `initialize` / `notifications/initialized` on the next live request. |
+| `server.reconnect` | `none` (default) or `on-demand` (stdio only, non-routed bridges). Keeps the client-facing bridge alive when the stdio child exits, serves `ping` and cached `tools/list` while disconnected, and respawns + replays `initialize` / `notifications/initialized` on the next live request (verifying `protocolVersion` compatibility). |
 | `server.lazy` | Boolean, default `false` (stdio only). Defers spawning the stdio child until the first request that requires a live upstream. |
 | `server.upstream_idle_timeout` | Finite non-negative seconds, default `0` (disabled; stdio only, requires `server.reconnect: on-demand`). Reaps an idle stdio child when no requests are in flight while keeping the client-facing bridge alive. |
 | `server.catalog_cache` | Boolean (`false` default) or object `{enabled, path, ttl}` (stdio only; `ttl` defaults to `86400`s, `0` disables expiry). Persists `initialize` and `tools/list` snapshots on disk so cold starts or offline periods serve the last known catalog; refreshes on reconnect and emits `notifications/tools/list_changed` when the tool list changes. |

@@ -45,6 +45,7 @@ class StdioTransport(Transport):
         self._reaper: TreeReaper | None = None
         self._connected = False
         self._closing = False
+        self._disconnect_emitted = False
 
     @property
     def is_connected(self) -> bool:
@@ -60,6 +61,7 @@ class StdioTransport(Transport):
         from ..execution_context import inherited_environment
 
         self._closing = False
+        self._disconnect_emitted = False
         env = inherited_environment(self.cfg)
         env.update(self.cfg.server.env)
         env.update(await self.injector.child_env())
@@ -151,7 +153,8 @@ class StdioTransport(Transport):
         finally:
             if self._proc is proc:
                 self._connected = False
-                if not self._closing:
+                if not self._closing and not self._disconnect_emitted:
+                    self._disconnect_emitted = True
                     if proc.returncode is None:
                         with contextlib.suppress(TimeoutError, asyncio.TimeoutError, OSError):
                             await asyncio.wait_for(proc.wait(), timeout=1.0)
@@ -179,10 +182,21 @@ class StdioTransport(Transport):
                 pass
 
     async def aclose(self) -> None:
+        was_unexpected_exit = (
+            not self._closing
+            and not self._disconnect_emitted
+            and self._proc is not None
+            and (not self._connected or self._proc.returncode is not None)
+        )
+        proc = self._proc
         self._closing = True
         self._connected = False
+        if was_unexpected_exit and proc is not None:
+            self._disconnect_emitted = True
+            await self._emit_disconnect(
+                f"upstream stdio exited (returncode={proc.returncode})"
+            )
         reader = self._reader_task
-        proc = self._proc
         reaper = self._reaper
         self._reader_task = None
         self._proc = None
