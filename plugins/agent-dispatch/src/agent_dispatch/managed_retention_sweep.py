@@ -97,16 +97,23 @@ def _discover_scoped_locks(
     return tuple(sorted(locks))
 
 
-def _any_lock_path_held(locks: tuple[Path, ...]) -> bool:
-    """O(k) lock probe over pre-discovered lock paths; performs no directory walks."""
-    for lock_path in locks:
+def _any_lock_path_held(
+    locks: tuple[Path, ...],
+    *,
+    monotonic: Callable[[], float],
+    deadline: float,
+) -> bool:
+    """Deadline-aware O(k) lock probe over pre-discovered lock paths; fails closed on expiry."""
+    for idx, lock_path in enumerate(locks):
+        if idx % 16 == 0 and monotonic() >= deadline:
+            return True
         _reject_link(lock_path, description="managed runtime lock")
         try:
             if is_locked(lock_path):
                 return True
         except OSError:
             return True
-    return False
+    return monotonic() >= deadline
 
 
 def _read_observed_ledger(root: Path) -> dict[str, float]:
@@ -359,7 +366,9 @@ def _sweep_bucket(
         if discovered is None:
             return
         scoped_locks = discovered
-        if is_locked(root / ".materialize.lock") or _any_lock_path_held(scoped_locks):
+        if is_locked(root / ".materialize.lock") or _any_lock_path_held(
+            scoped_locks, monotonic=monotonic, deadline=deadline
+        ):
             return
 
     for candidate in sorted(candidates):
@@ -371,7 +380,9 @@ def _sweep_bucket(
             with _bounded_root_lock(root, monotonic=monotonic, deadline=deadline):
                 if monotonic() >= deadline:
                     return
-                if require_no_scoped_locks and _any_lock_path_held(scoped_locks):
+                if require_no_scoped_locks and _any_lock_path_held(
+                    scoped_locks, monotonic=monotonic, deadline=deadline
+                ):
                     return
                 _assert_safe_descendant(
                     root, candidate, description=f"managed {bucket_name} debris"

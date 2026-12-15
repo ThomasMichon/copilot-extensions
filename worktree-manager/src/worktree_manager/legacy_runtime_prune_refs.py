@@ -223,6 +223,65 @@ def _windows_python_cwd_and_env(pid: int) -> tuple[str | None, dict[str, str] | 
         kernel.CloseHandle(handle)
 
 
+_WIN_INTERACTIVE_SYSTEM_DAEMONS = frozenset({
+    "csrss.exe", "winlogon.exe", "fontdrvhost.exe", "dwm.exe", "logonui.exe",
+    "system", "registry", "secure system", "memory compression", "smss.exe",
+    "wininit.exe", "services.exe", "lsass.exe", "lsaiso.exe",
+    "msmpeng.exe", "mpdefendercoreservice.exe", "nissrv.exe",
+    "securityhealthservice.exe", "mssense.exe",
+})
+
+
+def _windows_wts_process_ownership() -> tuple[int | None, str | None, dict[int, tuple[int, str | None]]]:
+    """Return ``(my_session, my_sid, {pid: (session_id, sid_or_none)})`` via WTS APIs."""
+    if sys.platform != "win32":
+        return None, None, {}
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class _WtsProc(c.Structure):
+        _fields_ = [
+            ("session_id", w.DWORD),
+            ("pid", w.DWORD),
+            ("name", w.LPWSTR),
+            ("user_sid", c.c_void_p),
+        ]
+
+    wts = c.WinDLL("wtsapi32", use_last_error=True)
+    adv = c.WinDLL("advapi32", use_last_error=True)
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    wts.WTSEnumerateProcessesW.argtypes = [
+        w.HANDLE, w.DWORD, w.DWORD, c.POINTER(c.POINTER(_WtsProc)), c.POINTER(w.DWORD),
+    ]
+    wts.WTSEnumerateProcessesW.restype = w.BOOL
+    wts.WTSFreeMemory.argtypes = [c.c_void_p]
+    adv.ConvertSidToStringSidW.argtypes = [c.c_void_p, c.POINTER(w.LPWSTR)]
+    adv.ConvertSidToStringSidW.restype = w.BOOL
+    kernel.LocalFree.argtypes = [c.c_void_p]
+
+    ptr = c.POINTER(_WtsProc)()
+    count = w.DWORD(0)
+    if not wts.WTSEnumerateProcessesW(0, 0, 1, c.byref(ptr), c.byref(count)):
+        return None, None, {}
+    ownership: dict[int, tuple[int, str | None]] = {}
+    try:
+        for i in range(count.value):
+            proc = ptr[i]
+            sid_str: str | None = None
+            if proc.user_sid:
+                raw_sid = w.LPWSTR()
+                if adv.ConvertSidToStringSidW(proc.user_sid, c.byref(raw_sid)):
+                    sid_str = raw_sid.value
+                    kernel.LocalFree(raw_sid)
+            ownership[int(proc.pid)] = (int(proc.session_id), sid_str)
+    finally:
+        wts.WTSFreeMemory(ptr)
+    my_info = ownership.get(os.getpid())
+    if my_info is None:
+        return None, None, ownership
+    return my_info[0], my_info[1], ownership
+
+
 def _bounded_enumerate_processes(state: _RunState) -> list[ProcessInfo] | None:
     """Deadline-aware cross-platform process census; returns ``None`` on expiry or failure."""
     if state.expired():
@@ -275,6 +334,7 @@ def _bounded_enumerate_processes(state: _RunState) -> list[ProcessInfo] | None:
         finally:
             _close(native, snapshot_handle)
 
+        my_session, my_sid, wts_ownership = _windows_wts_process_ownership()
         result: list[ProcessInfo] = []
         for idx, (pid, parent, exe_name) in enumerate(entries):
             if idx % 16 == 0 and state.expired():
@@ -286,15 +346,28 @@ def _bounded_enumerate_processes(state: _RunState) -> list[ProcessInfo] | None:
                 last_error = c.get_last_error()
                 if last_error == 87:  # ERROR_INVALID_PARAMETER -> exited
                     continue
-                # On Windows, SYSTEM/PPL services (e.g. Defender, csrss) deny OpenProcess
-                # while CreateToolhelp32Snapshot still supplies their executable basename.
-                # Retain unreadable attribution for any unknown or Python/shell/agent binary;
-                # treat unrelated OS binaries as known non-consumers by recording their basename.
-                if last_error == 5 and exe_name and not exe_name.startswith(
-                    _POTENTIAL_VENV_EXE_PREFIXES
-                ):
-                    result.append(ProcessInfo(pid, parent, exe_name, None))
-                    continue
+                # Skip access-denied processes only with positive OS-level evidence that
+                # they belong to another Windows user, a Session-0 system service while we
+                # run in an interactive session, or a core Windows kernel/logon daemon.
+                # Every other unreadable process (including elevated/other-integrity apps
+                # like pytest.exe) remains unattributed so the guard fails closed.
+                wts_info = wts_ownership.get(pid)
+                if last_error == 5 and wts_info is not None:
+                    proc_session, proc_sid = wts_info
+                    if (
+                        (proc_sid is not None and my_sid is not None and proc_sid != my_sid)
+                        or (
+                            proc_sid is None
+                            and my_session is not None
+                            and my_session != 0
+                            and proc_session == 0
+                        )
+                        or (
+                            proc_sid is None
+                            and exe_name in _WIN_INTERACTIVE_SYSTEM_DAEMONS
+                        )
+                    ):
+                        continue
                 result.append(ProcessInfo(pid, parent, None, None))
                 continue
             exe: str | None = None
@@ -399,18 +472,80 @@ def _is_shell_token(value: str | None) -> bool:
     return base in ("sh", "bash", "dash", "zsh", "ksh", "pwsh", "powershell", "cmd")
 
 
-def _shell_relative_script_args(proc: ProcessInfo) -> tuple[str, ...]:
-    """Return a relative script path executed by a shell interpreter, if any."""
+def _split_windows_cmdline(cmdline: str) -> tuple[list[str], bool]:
+    """Split a Windows command line using Microsoft C-runtime double-quote rules."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_quotes = False
+    in_token = False
+    i = 0
+    n = len(cmdline)
+    while i < n:
+        ch = cmdline[i]
+        if ch in (" ", "\t") and not in_quotes:
+            if in_token:
+                tokens.append("".join(buf))
+                buf.clear()
+                in_token = False
+            i += 1
+            continue
+        in_token = True
+        if ch == "\\":
+            bs = 0
+            while i < n and cmdline[i] == "\\":
+                bs += 1
+                i += 1
+            if i < n and cmdline[i] == '"':
+                buf.append("\\" * (bs // 2))
+                if bs % 2 == 1:
+                    buf.append('"')
+                else:
+                    in_quotes = not in_quotes
+                i += 1
+            else:
+                buf.append("\\" * bs)
+            continue
+        if ch == '"':
+            if in_quotes and i + 1 < n and cmdline[i + 1] == '"':
+                buf.append('"')
+                i += 2
+            else:
+                in_quotes = not in_quotes
+                i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if in_token:
+        tokens.append("".join(buf))
+    return tokens, in_quotes
+
+
+def _split_command_args(proc: ProcessInfo) -> tuple[tuple[str, ...], bool]:
+    """Return ``(args_after_argv0, parse_failed)`` preserving Windows path backslashes."""
     if proc.argv:
-        args = proc.argv[1:]
-    elif proc.cmdline:
-        try:
-            parts = shlex.split(proc.cmdline)
-        except ValueError:
-            parts = proc.cmdline.split()
-        args = tuple(parts[1:])
-    else:
-        return ()
+        return proc.argv[1:], False
+    if not proc.cmdline:
+        return (), False
+    use_win_rules = (
+        sys.platform == "win32"
+        or (proc.exe is not None and ("\\" in proc.exe or (len(proc.exe) >= 2 and proc.exe[1] == ":")))
+        or "\\" in proc.cmdline
+    )
+    if use_win_rules:
+        parts, unclosed = _split_windows_cmdline(proc.cmdline)
+        return tuple(parts[1:]), unclosed
+    try:
+        parts = shlex.split(proc.cmdline, posix=True)
+    except ValueError:
+        return (), True
+    return tuple(parts[1:]), False
+
+
+def _shell_relative_script_args(proc: ProcessInfo) -> tuple[tuple[str, ...], bool]:
+    """Return ``(relative_script_args, unparseable)`` for a shell interpreter."""
+    args, failed = _split_command_args(proc)
+    if failed:
+        return (), True
     take_next_file = False
     for token in args:
         folded = token.casefold()
@@ -421,10 +556,10 @@ def _shell_relative_script_args(proc: ProcessInfo) -> tuple[str, ...]:
                 or token.startswith("\\")
                 or (len(token) >= 2 and token[1] == ":")
             ):
-                return ()
-            return (token,)
+                return (), False
+            return (token,), False
         if folded in ("-c", "-command", "/c", "/k", "-encodedcommand", "-enc"):
-            return ()
+            return (), False
         if folded in ("-f", "-file"):
             take_next_file = True
             continue
@@ -434,23 +569,16 @@ def _shell_relative_script_args(proc: ProcessInfo) -> tuple[str, ...]:
             token.startswith("\\")
             or (len(token) >= 2 and token[1] == ":")
         ):
-            return ()
-        return (token,)
-    return ()
+            return (), False
+        return (token,), False
+    return (), False
 
 
 def _python_invocation_needs_cwd(proc: ProcessInfo) -> tuple[tuple[str, ...], bool]:
-    """Return ``(relative_script_args, is_module_or_inline)`` for a Python process."""
-    if proc.argv:
-        args = proc.argv[1:]
-    elif proc.cmdline:
-        try:
-            parts = shlex.split(proc.cmdline)
-        except ValueError:
-            parts = proc.cmdline.split()
-        args = tuple(parts[1:])
-    else:
-        return (), False
+    """Return ``(relative_script_args, is_module_inline_or_unparseable)`` for Python."""
+    args, failed = _split_command_args(proc)
+    if failed:
+        return (), True
     skip_next = False
     for token in args:
         if skip_next:
@@ -570,6 +698,7 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
             return True
         if proc.pid == my_pid:
             own_paths = [
+                proc.exe or "",
                 sys.executable,
                 sys.prefix,
                 sys.base_prefix,
@@ -651,7 +780,10 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
             if is_module_or_inline and (cwd is None or env_vars is None):
                 script_unattributed = True
         elif is_shell_proc:
-            for rel_script in _shell_relative_script_args(proc):
+            shell_rel_scripts, shell_unparseable = _shell_relative_script_args(proc)
+            if shell_unparseable:
+                script_unattributed = True
+            for rel_script in shell_rel_scripts:
                 if cwd is not None:
                     resolved_script = os.path.normpath(os.path.join(cwd, rel_script))
                     candidates.append(resolved_script)

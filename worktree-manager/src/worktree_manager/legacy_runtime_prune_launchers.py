@@ -57,6 +57,31 @@ def _lstat_sig(path: Path) -> _LauncherStat | None:
     return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)
 
 
+def _is_ignored_launcher_infra(name: str) -> bool:
+    folded = name.casefold()
+    return (
+        folded in (".pruning", ".snapshot-pruning")
+        or folded.endswith("-leases")
+        or folded.endswith(".lock")
+        or folded.endswith(".lock.owner")
+    )
+
+
+def _is_inspected_launcher_entry(
+    name: str, *, is_link: bool, is_file: bool, is_top: bool
+) -> bool:
+    """Shared predicate for reference scanning, fingerprint capture, and revalidation."""
+    if _is_ignored_launcher_infra(name):
+        return False
+    if is_link:
+        return True
+    if not is_file:
+        return False
+    if is_top and not name.casefold().endswith(_LAUNCHER_SUFFIXES):
+        return False
+    return True
+
+
 def _launcher_fingerprint(
     app_root: Path, home: Path, state: _RunState
 ) -> _LauncherFingerprint | None:
@@ -84,13 +109,12 @@ def _launcher_fingerprint(
                         return None
                     if count >= 512:
                         return None
-                    if is_top and entry.name.startswith("."):
-                        continue
                     path = Path(entry.path)
                     is_link = indirect(path)
-                    if not is_link and not entry.is_file(follow_symlinks=False):
-                        continue
-                    if is_top and not is_link and not entry.name.casefold().endswith(_LAUNCHER_SUFFIXES):
+                    is_file = not is_link and entry.is_file(follow_symlinks=False)
+                    if not _is_inspected_launcher_entry(
+                        entry.name, is_link=is_link, is_file=is_file, is_top=is_top
+                    ):
                         continue
                     sig = _lstat_sig(path)
                     if sig is not None:
@@ -137,7 +161,7 @@ def _revalidate_launcher_fingerprint(
         if actual_dir_sig == expected_dir_sig:
             continue
         # Only rescan a top-level root when its own directory mtime changed (e.g.
-        # first-run creation of dot-prefixed lease dirs), honoring the deadline.
+        # first-run creation of lease/pruning infrastructure), honoring the deadline.
         if actual_dir_sig is None:
             return False
         try:
@@ -148,13 +172,12 @@ def _revalidate_launcher_fingerprint(
                         return False
                     if count >= 512:
                         return False
-                    if entry.name.startswith("."):
-                        continue
                     path = Path(entry.path)
                     is_link = indirect(path)
-                    if not is_link and not entry.is_file(follow_symlinks=False):
-                        continue
-                    if not is_link and not entry.name.casefold().endswith(_LAUNCHER_SUFFIXES):
+                    is_file = not is_link and entry.is_file(follow_symlinks=False)
+                    if not _is_inspected_launcher_entry(
+                        entry.name, is_link=is_link, is_file=is_file, is_top=True
+                    ):
                         continue
                     current_names.append(entry.name)
             if tuple(sorted(current_names)) != expected_names:
@@ -220,17 +243,20 @@ def _path_referenced_by_launchers(
         if not _is_contained_ordinary(state.home, directory) or classify(directory) != "directory":
             return True
         try:
+            is_top = directory in top_level_filtered
             for entry in _iter_scandir_bounded(directory, state):
                 path = Path(entry.path)
-                if indirect(path):
+                is_link = indirect(path)
+                is_file = not is_link and entry.is_file(follow_symlinks=False)
+                if not _is_inspected_launcher_entry(
+                    entry.name, is_link=is_link, is_file=is_file, is_top=is_top
+                ):
+                    continue
+                if is_link:
                     if _link_target_references_path(path, target, needles):
                         return True
                     continue
-                if not entry.is_file(follow_symlinks=False):
-                    continue
                 folded = entry.name.casefold()
-                if directory in top_level_filtered and not folded.endswith(_LAUNCHER_SUFFIXES):
-                    continue
                 try:
                     info = path.lstat()
                     if info.st_size > _MAX_LAUNCHER_BYTES:

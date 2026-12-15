@@ -505,10 +505,20 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
                 if not state.budget_exhausted:
                     state.skip(legacy_venv, in_use)
                 continue
-            with _try_hold_file_lock(engine_root / ".install.lock", create=False) as install_ok:
-                if not install_ok:
+            with ExitStack() as held:
+                parent_ok = held.enter_context(
+                    _try_hold_file_lock(launcher_root / ".install.lock", create=False)
+                )
+                if not parent_ok:
                     state.skip(legacy_venv, "active-install-lock")
                     continue
+                if launcher_root != engine_root:
+                    child_ok = held.enter_context(
+                        _try_hold_file_lock(engine_root / ".install.lock", create=False)
+                    )
+                    if not child_ok:
+                        state.skip(legacy_venv, "active-install-lock")
+                        continue
                 if not _revalidate_launcher_fingerprint(before_launchers, state):
                     if not state.budget_exhausted:
                         state.skip(legacy_venv, "state-changed-before-lock")
@@ -594,12 +604,19 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
             detached: Path | None = None
             with ExitStack() as held:
                 try:
-                    install_ok = held.enter_context(
-                        _try_hold_file_lock(engine_root / ".install.lock", create=False)
+                    parent_ok = held.enter_context(
+                        _try_hold_file_lock(launcher_root / ".install.lock", create=False)
                     )
-                    if not install_ok:
+                    if not parent_ok:
                         state.skip(candidate, "active-install-lock")
                         continue
+                    if launcher_root != engine_root:
+                        install_ok = held.enter_context(
+                            _try_hold_file_lock(engine_root / ".install.lock", create=False)
+                        )
+                        if not install_ok:
+                            state.skip(candidate, "active-install-lock")
+                            continue
                     admitted = held.enter_context(runtime._cleanup_lease(engine_root, name))
                     if not admitted:
                         state.skip(candidate, "active-runtime-lease")

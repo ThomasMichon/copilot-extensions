@@ -2098,3 +2098,86 @@ def test_attached_python_flags_and_relative_shell_scripts_protect_snapshots(
     assert not legacy_runtime_prune_refs._has_live_process_referencing_path(
         snap, make_state([interactive_sh])
     )
+
+    # Windows cmdlines preserve backslashes for unquoted & quoted Python and PowerShell -File.
+    win_py = proc_info(
+        905, 1, r"C:\Python311\python.exe", r'C:\Python311\python.exe snapshots\0.1.0\worker.py'
+    )
+    win_ps = proc_info(
+        906, 1, r"C:\Program Files\PowerShell\7\pwsh.exe",
+        r'"C:\Program Files\PowerShell\7\pwsh.exe" -File "snapshots\0.1.0\worker.sh"',
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([win_py], meta={905: (str(app_root), {})})
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([win_ps], meta={906: (str(app_root), {})})
+    )
+
+    # Self-process censused executable protects a moved copied-interpreter venv.
+    self_moved = proc_info(os.getpid(), 1, str(snap / "bin" / "python"), None)
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([self_moved])
+    )
+
+
+def test_engine_prune_respects_parent_install_lock_and_dot_env_fingerprint(
+    tmp_path: Path,
+) -> None:
+    from worktree_manager import legacy_runtime_prune_launchers
+
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    old = now - 3600.0
+    app_root = home / ".agent-index"
+    engine_root = app_root / "engine"
+    for ver in ("0.1.0", "1.0.0"):
+        slot = engine_root / "versions" / ver
+        (slot / ".venv" / "bin").mkdir(parents=True)
+        (slot / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+        (slot / ".install-complete.json").write_text(
+            json.dumps({"version": ver, "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
+            encoding="utf-8",
+        )
+        _backdate(slot, old)
+    (engine_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+
+    # Dot-prefixed .env in app_root must be captured by _launcher_fingerprint.
+    dot_env = app_root / ".env"
+    dot_env.write_text("FOO=1\n", encoding="utf-8")
+    st = legacy_runtime_prune_io._RunState(
+        home=home,
+        now=now,
+        monotonic=lambda: 0.0,
+        deadline=60.0,
+        max_entries=100,
+        min_age_seconds=1800.0,
+        uv_on_path=lambda: None,
+        process_alive=lambda _pid: False,
+        group_exists=lambda _pid: False,
+        domain_source=lambda: "test",
+        process_enumerator=lambda: [],
+        removed=[],
+        skipped=[],
+        errors=[],
+    )
+    fp = legacy_runtime_prune_launchers._launcher_fingerprint(app_root, home, st)
+    assert fp is not None
+    assert any(p == dot_env for p, _sig in fp.files)
+    dot_env.write_text("FOO=12345678\n", encoding="utf-8")
+    assert not legacy_runtime_prune_launchers._revalidate_launcher_fingerprint(fp, st)
+
+    # Holding parent ~/.agent-index/.install.lock must skip engine slot pruning.
+    parent_lock = app_root / ".install.lock"
+    parent_lock.write_text("", encoding="utf-8")
+    with legacy_runtime_prune_io._try_hold_file_lock(parent_lock, create=False) as held:
+        assert held
+        summary = prune_disposable_legacy_runtimes(
+            home, selector="legacy", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+        )
+        assert (engine_root / "versions" / "0.1.0").exists()
+        assert any(
+            entry["path"] == str(engine_root / "versions" / "0.1.0")
+            and entry["reason"] == "active-install-lock"
+            for entry in summary.skipped
+        )
