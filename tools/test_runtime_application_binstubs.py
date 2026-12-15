@@ -3590,26 +3590,36 @@ def test_slot_binstubs_override_cross_drive_uv_cache_dir_and_preserve_same_drive
         cross = runner(entry, cross_drive_cache)
         assert os.path.normcase(cross["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
 
+        # UNC network cache against a local slot -> overridden to app-local same-drive cache
+        unc = runner(entry, r"\\server\share\uv-cache")
+        assert os.path.normcase(unc["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
+
         # Same-drive explicit UV_CACHE_DIR -> preserved
         same = runner(entry, same_drive_cache)
         assert os.path.normcase(same["uv_cache_dir"]) == os.path.normcase(same_drive_cache)
 
-    # Extended-length cross-drive path in .ps1 -> overridden to app-local same-drive cache
-    ext_cross = run_ps1(slot / "install.ps1", f"\\\\?\\{cross_drive_cache}")
-    assert os.path.normcase(ext_cross["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
+    # Extended-length cross-drive and extended-length UNC paths in .ps1 -> overridden
+    for extended_cache in (f"\\\\?\\{cross_drive_cache}", r"\\?\UNC\server\share\uv-cache"):
+        ext_cross = run_ps1(slot / "install.ps1", extended_cache)
+        assert os.path.normcase(ext_cross["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
 
-    # POSIX / Git Bash .sh launcher also guards cross-drive Windows paths when cygpath is present
+    # POSIX / Git Bash .sh launcher guards cross-drive and UNC Windows paths when cygpath is present
     sh = shutil.which("sh") or shutil.which("bash")
     if sh and shutil.which("cygpath"):
-        sh_env = dict(base_env, UV_CACHE_DIR=cross_drive_cache)
-        sh_env["COPILOT_INSTALLER_UV"] = str(fake / "uv.cmd")
-        res = subprocess.run(
-            [sh, str(slot / "install.sh"), "--stage"],
-            cwd=tmp_path, env=sh_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            encoding="utf-8", timeout=60, creationflags=vars(subprocess)["CREATE_NO_WINDOW"],
-        )
-        assert res.returncode == 0, res.stdout + res.stderr
-        lines = [line for line in res.stdout.splitlines() if line.startswith("{")]
-        assert len(lines) == 1, res.stdout + res.stderr
-        sh_facts = json.loads(lines[0])
-        assert os.path.normcase(sh_facts["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
+        for sh_cache, expected in (
+            (cross_drive_cache, expected_app_cache),
+            (r"\\server\share\uv-cache", expected_app_cache),
+            (same_drive_cache, same_drive_cache),
+        ):
+            sh_env = dict(base_env, UV_CACHE_DIR=sh_cache)
+            sh_env["COPILOT_INSTALLER_UV"] = str(fake / "uv.cmd")
+            res = subprocess.run(
+                [sh, str(slot / "install.sh"), "--stage"],
+                cwd=tmp_path, env=sh_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding="utf-8", timeout=60, creationflags=vars(subprocess)["CREATE_NO_WINDOW"],
+            )
+            assert res.returncode == 0, res.stdout + res.stderr
+            lines = [line for line in res.stdout.splitlines() if line.startswith("{")]
+            assert len(lines) == 1, res.stdout + res.stderr
+            sh_facts = cast(dict[str, Any], json.loads(lines[0]))
+            assert os.path.normcase(sh_facts["uv_cache_dir"]) == os.path.normcase(expected)
