@@ -6,11 +6,13 @@ import base64
 import hashlib
 import json
 import re
-from collections.abc import Iterable
-from typing import Any
+from collections.abc import Callable, Iterable
+from typing import Any, cast
 
-from ..gateway_ssh_provider import public_key as _provider_public_key
+from ..gateway_ssh_provider import public_key as _raw_provider_public_key
 from ..planning import PlanError
+
+_provider_public_key = cast(Callable[[Any], str], _raw_provider_public_key)
 
 MAX_BYTES = 262144
 MAX_PEERS = 128

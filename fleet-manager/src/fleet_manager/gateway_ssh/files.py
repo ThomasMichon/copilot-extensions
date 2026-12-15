@@ -325,10 +325,10 @@ class FileEffects:
         effect = {"id": uuid.uuid4().hex, "operation": operation, "status": "intent"}
         with self.db.open(create=True) as connection:
             if not connection.execute("SELECT count(*) FROM gateway").fetchone()[0]:
-                value = {"schema": 1, "binding": self.binding, "effect": None}
-                connection.execute("INSERT INTO gateway VALUES(1,0,?)", (encode(value),))
+                init_value: dict[str, Any] = {"schema": 1, "binding": self.binding, "effect": None}
+                connection.execute("INSERT INTO gateway VALUES(1,0,?)", (encode(init_value),))
             revision, value = self._read(connection)
-            if value["effect"] and value["effect"]["status"] in ("intent", "unknown"):
+            if isinstance(value["effect"], dict) and value["effect"]["status"] in ("intent", "unknown"):
                 raise UnknownEffect("durable-owner-reconciliation-required")
             value["effect"] = effect
             self.db.write(connection, revision, value)
