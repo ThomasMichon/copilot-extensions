@@ -391,6 +391,29 @@ def default_known_hosts_path(config_d: Path, domain: str) -> Path:
     return config_d.expanduser().resolve().parent / f"known_hosts.fleet-gateway-{domain}"
 
 
+def _ensure_root_ssh_include(config_d: Path, ssh_config: Path | None = None) -> None:
+    """Ensure the root ``~/.ssh/config`` includes ``config.d/*`` on fresh hosts."""
+    resolved_d = config_d.expanduser().resolve()
+    root_cfg = (
+        ssh_config.expanduser().resolve()
+        if ssh_config is not None
+        else resolved_d.parent / "config"
+    )
+    include_glob = f"{resolved_d.name}/*"
+    include_line = f"Include {include_glob}"
+    existing = root_cfg.read_text(encoding="utf-8") if root_cfg.is_file() else ""
+    for line in existing.splitlines():
+        stripped = line.strip()
+        if stripped.lower().startswith("include ") and (
+            include_glob in stripped or str(resolved_d) in stripped
+        ):
+            return
+    updated = (
+        f"{include_line}\n\n{existing}" if existing.strip() else f"{include_line}\n"
+    )
+    _atomic_write(root_cfg, updated, mode=0o600)
+
+
 def converge_member_profiles(
     topology: MemberTopology,
     directory_doc: dict[str, Any] | None,
@@ -399,6 +422,7 @@ def converge_member_profiles(
     gateway_alias: str,
     identity_file: Path,
     known_hosts_path: Path | None = None,
+    ssh_config: Path | None = None,
     profile_writer: Callable[[Path, str], None] | None = None,
 ) -> dict[str, Any]:
     """Emit managed peer profiles while preserving accepted pins and unrelated files."""
@@ -425,6 +449,7 @@ def converge_member_profiles(
         profile_writer(frag_path, fragment_text)
     else:
         _atomic_write(frag_path, fragment_text, mode=0o600)
+        _ensure_root_ssh_include(resolved_d, ssh_config=ssh_config)
 
     return {
         "schema": MEMBER_SCHEMA,

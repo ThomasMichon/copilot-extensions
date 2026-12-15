@@ -134,6 +134,9 @@ def test_eight_declared_members_emit_all_profiles_and_honest_status_catches_miss
     kh_path = Path(converged["known_hosts_path"])
     assert kh_path == default_known_hosts_path(config_d, "fleet-mesh")
     assert kh_path.parent != config_d.resolve()
+    root_ssh_cfg = config_d.parent / "config"
+    assert root_ssh_cfg.is_file()
+    assert "Include config.d/*" in root_ssh_cfg.read_text(encoding="utf-8")
 
     # Unobserved supervisor (default supervisor_healthy=False) must NOT claim ready.
     unobserved = check_member_status(
