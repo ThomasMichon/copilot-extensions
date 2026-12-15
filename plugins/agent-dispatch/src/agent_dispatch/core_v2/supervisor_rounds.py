@@ -336,6 +336,9 @@ class _SupervisorRoundsMixin:
             ):
                 park_fn(bridge_session_id, dedup_key=dedup_key, if_quiescent=True)
                 return
+            raise BridgeSessionBusyError(
+                "Bridge adapter does not support conditional quiescence parking"
+            )
         park_fn(bridge_session_id, dedup_key=dedup_key)
 
     def _try_auto_suspend_quiescent(

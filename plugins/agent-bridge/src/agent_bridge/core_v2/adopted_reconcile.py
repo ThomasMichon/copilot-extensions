@@ -193,27 +193,30 @@ async def complete_reattached_host_adoption(
     *,
     timeout: float | None = None,
     allow_stopping: bool = False,
+    expected_stop_seq: int | None = None,
 ) -> tuple[str | None, bool]:
     """Connect ACP driver and restore durable activity before clearing ``_reattach_pending``.
 
-    Returns ``(acp_sid, fully_adopted)``. Keeps ``sid`` in ``_reattach_pending``
-    when driver connection times out, fails, or yields no ACP client, so a later
-    foreground-idle probe can never drop unseen shell/schedule obligations.
-    When ``allow_stopping=True``, permits a stop-owned reconnect while still
-    fencing against any newer concurrent stop (``stop_seq``) or driver swap.
+    Returns ``(acp_sid, fully_adopted)``. Validates the caller's ``expected_stop_seq``
+    and driver presence *before* touching ``_adopted_hosts``/``_reattach_pending`` so
+    a reattach racing with an explicit stop can never revive markers on a stopped session.
     """
     from agent_bridge.session_activity import restore_client_activity_from_event_log
 
+    cur_stop_seq = facade._stop_seqs().get(sid, 0)
+    stop_seq = cur_stop_seq if expected_stop_seq is None else expected_stop_seq
+    driver = actor.driver
+    if (
+        facade._engine.get_actor(sid) is not actor
+        or driver is None
+        or cur_stop_seq != stop_seq
+        or (not allow_stopping and facade._is_stopping(sid, actor=actor))
+    ):
+        return None, False
     facade._adopted_hosts.add(sid)
     facade._reattach_pending.add(sid)
     acp_sid: str | None = None
-    driver = actor.driver
-    stop_seq = facade._stop_seqs().get(sid, 0)
-    if (
-        driver is None
-        or (not allow_stopping and facade._is_stopping(sid, actor=actor))
-        or (timeout is not None and timeout <= 0.0)
-    ):
+    if timeout is not None and timeout <= 0.0:
         return None, False
     in_progress: set[str] = facade.__dict__.setdefault("_adoptions_in_progress", set())
     in_progress.add(sid)
@@ -319,7 +322,7 @@ async def inspect_adopted_hosts_due(
                 if snap is not None:
                     reattached_driver = eff_actor.driver
                     acp_sid, adopted_ok = await complete_reattached_host_adoption(
-                        facade, sid, eff_actor, rec.acp_session_id,
+                        facade, sid, eff_actor, rec.acp_session_id, expected_stop_seq=retry_stop_seq,
                     )
                     if (
                         facade._engine.get_actor(sid) is not eff_actor
@@ -462,7 +465,12 @@ def active_async_busy_items(
     from agent_bridge.session_activity import active_status_subscriptions
 
     items: list[str] = list(facade._active_background_tasks(actor))
-    client = getattr(actor.driver, "acp_client", None) if actor and actor.driver else None
+    driver = actor.driver if actor is not None else None
+    client = getattr(driver, "acp_client", None) if driver is not None else None
+    if driver is not None and hasattr(driver, "acp_client") and client is None:
+        # Attached Host whose ACP client is not yet connected/restored cannot be
+        # assumed empty: fail closed until adoption restores durable activity.
+        items.append("unadopted_host")
     if client is not None:
         shells = getattr(client, "active_background_shells", None)
         if isinstance(shells, list):

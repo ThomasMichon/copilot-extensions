@@ -611,7 +611,12 @@ class _FacadeOpsMixin:
 
                     reattached_driver = actor.driver
                     acp_sid, _adopted_ok = await complete_reattached_host_adoption(
-                        facade, sid, actor, record.acp_session_id, timeout=deadline - _monotonic(),
+                        facade,
+                        sid,
+                        actor,
+                        record.acp_session_id,
+                        timeout=deadline - _monotonic(),
+                        expected_stop_seq=stop_seq,
                     )
                     if (
                         facade._engine.get_actor(sid) is not actor

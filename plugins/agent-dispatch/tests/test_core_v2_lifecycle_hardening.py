@@ -80,8 +80,8 @@ class _HardeningFakeBridge:
             session_id=bridge_session_id, state=state, pending_queue_count=0
         )
 
-    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
-        _ = dedup_key
+    def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
+        _ = (dedup_key, if_quiescent)
         self.park_calls.append(bridge_session_id)
         if bridge_session_id in self.sessions:
             self.sessions[bridge_session_id] = "stopped"
@@ -606,10 +606,10 @@ def test_yield_cleanup_failed_park_and_cleanup_exclusive_key_guard(tmp_path: Pat
             super().__init__()
             self.fail_park = False
 
-        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
             if self.fail_park:
                 raise BridgeAdapterError("park failed")
-            super().park_session(bridge_session_id, dedup_key=dedup_key)
+            super().park_session(bridge_session_id, dedup_key=dedup_key, if_quiescent=if_quiescent)
 
     bridge = _FlakyParkBridge()
     sup = SupervisorV2(
@@ -978,10 +978,10 @@ def test_auto_suspend_waits_for_bridge_receiver_queued_work_and_suspended_probes
             _ = bridge_session_id
             return self.receiver_queued
 
-        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
             if self.fail_park:
                 raise BridgeAdapterError("park transiently unavailable")
-            super().park_session(bridge_session_id, dedup_key=dedup_key)
+            super().park_session(bridge_session_id, dedup_key=dedup_key, if_quiescent=if_quiescent)
 
     bridge = _QueuedAndCountingBridge()
     sup = SupervisorV2(

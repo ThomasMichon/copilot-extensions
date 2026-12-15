@@ -359,3 +359,40 @@ def test_suspended_idle_turn_task_restores_to_started_if_session_is_non_quiescen
     assert bridge.park_calls == []
     cur = store.get_task(task.id)
     assert cur is not None and cur.status is TaskStatusV2.STARTED
+
+
+def test_supervisor_rejects_conditional_park_when_adapter_lacks_if_quiescent(
+    tmp_path: Path,
+) -> None:
+    """Legacy/injected adapter lacking if_quiescent must refuse conditional parking instead of dropping the guard."""
+
+    class _LegacyAdapterBridge(_QuiescenceFakeBridge):
+        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:  # type: ignore[override]
+            self.park_calls.append((bridge_session_id, False))
+
+    store = TaskStoreV2(tmp_path / "legacy_adapter.db")
+    bridge = _LegacyAdapterBridge()
+    sup = SupervisorV2(
+        store=store,
+        bridge=bridge,
+        supervisor_id="sup-1",
+        repo="org/repo",
+        target="pr-reviewer",
+        auto_suspend_on_idle=True,
+        idle_suspend_grace_seconds=0.0,
+    )
+    task = store.create_task(repo="org/repo", prompt="Review PR", target="pr-reviewer", now=100.0).task
+    sup.run_cycle(now=100.0)
+    att = store.active_attachment(task.id)
+    assert att is not None
+    sid = att.bridge_session_id
+
+    bridge.statuses[sid] = BridgeSessionStatus(
+        session_id=sid, state="idle", pending_queue_count=0, quiescent=True,
+    )
+    r = sup.run_cycle(now=120.0)
+    assert r.auto_suspended == []
+    assert r.parked_sessions == []
+    assert bridge.park_calls == []
+    cur = store.get_task(task.id)
+    assert cur is not None and cur.status is TaskStatusV2.STARTED

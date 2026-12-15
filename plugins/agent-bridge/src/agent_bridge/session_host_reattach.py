@@ -321,6 +321,9 @@ class _SessionHostReattachMixin:
                             "is not confirmed gone, so the launch is kept", sid)
                 return
             await self._reap_launch(rec, "failed reattach")
+            from .session_activity import record_legacy_host_retired
+
+            record_legacy_host_retired(self._sessions.get(sid), rec)
             return
         fwd, relays = self._forwards.get(sid), tuple(self._relays.get(sid, ()))
 

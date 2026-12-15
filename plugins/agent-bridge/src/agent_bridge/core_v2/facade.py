@@ -943,6 +943,9 @@ class CoreV2SessionFacade(
                     reattached = await actor.try_reattach(passive=True)
                     if reattached is not None:
                         self._adopted_hosts.add(sid)
+                        await self._adopt_if_reattached(
+                            sid, actor, acp_session_id=fresh.acp_session_id,
+                        )
                     elif actor.snapshot().state is not SessionState.STOPPED:
                         from agent_bridge.session_manager import SessionBusyError
                         raise SessionBusyError(sid, [])

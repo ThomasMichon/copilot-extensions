@@ -1085,8 +1085,12 @@ async def test_round7_reattach_unreachable_driver_swap_and_legacy_restore(
     assert sess.client.active_background_shells == ["sh-leg"]
     assert sess.client.active_schedules == ["44"]
 
-    # 4. Legacy confirmed reap + fresh launch boundary clears retired shells/schedules on later reattach.
-    await mgr._fence_launch_off_loop(sid_leg, rec_leg, retire=True, confirmed_stop=True)
+    # 4. Legacy forced reap + fresh launch boundary clears retired shells/schedules on later reattach.
+    async def _fake_reap_launch(_r: Any, _reason: str) -> None:
+        return None
+
+    monkeypatch.setattr(mgr, "_reap_launch", _fake_reap_launch)
+    await mgr.stop_session(sid_leg, force=True, reap_host=True)
     rec_leg2 = HostRecord(
         session_id=sid_leg, port=52031, host_pid=8889, child_pid=9998,
         host_version="0.4.0", protocol_version=1, state_file=str(tmp_path / "leg2.json"),
@@ -1169,4 +1173,104 @@ async def test_round7_reattach_unreachable_driver_swap_and_legacy_restore(
     await f_stop.stop_session(sid_stop, force=False, reap_host=False, cancel_turn=True)
     assert connect_calls == [True]
     assert cancel_calls == [True]
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idle(
+    tmp_path: Path,
+) -> None:
+    """Covers Round 8 findings: cross-turn tool starts, late rawInput, local/remote permissions,
+    stale-stop-seq adoption race, and disconnected end_session_if_idle activity restoration."""
+    import asyncio as _asyncio
+    from agent_bridge.core_v2.adopted_reconcile import complete_reattached_host_adoption
+    from agent_bridge.events import EventLog
+    from agent_bridge.session_activity import evaluate_session_quiescence, restore_client_activity_from_event_log
+    from agent_bridge.session_manager import Session, SessionBusyError
+    from agent_bridge.transport import SpawnTarget
+
+    # 1. Cross-turn tool completion survives client._reset_buffers().
+    ev_log = EventLog()
+
+    def _rec_ev(k: str, d: dict[str, Any]) -> None:
+        ev_log.append(k, d)
+
+    client = AcpClient(on_event=_rec_ev)
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call", tool_call_id="cross-1", title="Build",
+        kind="execute", status="pending", raw_input={"command": "make", "mode": "async"},
+    ))
+    client._reset_buffers()
+    assert client._tool_calls == {}
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update", tool_call_id="cross-1", status="completed",
+        raw_output="Command started in background with shellId: sh-cross",
+    ))
+    assert client.active_background_shells == ["sh-cross"]
+
+    # 2. Late rawInput on ToolCallProgress is applied live AND on EventLog replay.
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call", tool_call_id="late-1", title="manage_schedule",
+        kind="other", status="pending", raw_input=None,
+    ))
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update", tool_call_id="late-1", status="completed",
+        raw_input={"action": "create", "interval": "5m", "prompt": "poll"},
+        raw_output={"id": 77},
+    ))
+    assert client.active_schedules == ["77"]
+    replayed = AcpClient()
+    restore_client_activity_from_event_log(replayed, ev_log)
+    assert replayed.active_schedules == ["77"]
+    assert replayed.active_background_shells == ["sh-cross"]
+
+    # 3. Unresolved local _pending_permission_future and remote _remote_answers permission block quiescence.
+    loop = _asyncio.get_running_loop()
+    sess = Session(session_id="perm-s1", name="perm-s1", target=SpawnTarget(type="local", cwd=str(tmp_path)))
+    sess.status = SessionStatus.IDLE
+    perm_client = AcpClient()
+    perm_client._pending_permission_future = loop.create_future()
+    sess.client = perm_client
+    q_local = evaluate_session_quiescence(sess)
+    assert q_local.quiescent is False and "pending_interaction" in q_local.busy_reasons
+    perm_client._pending_permission_future.set_result(None)  # type: ignore[arg-type]
+    assert evaluate_session_quiescence(sess).quiescent is True
+
+    rem_fut: _asyncio.Future[Any] = loop.create_future()
+    perm_client._remote_answers = {"req-1": {"kind": "permission", "future": rem_fut}}
+    q_remote = evaluate_session_quiescence(sess)
+    assert q_remote.quiescent is False and "pending_interaction" in q_remote.busy_reasons
+    rem_fut.set_result(None)
+    assert evaluate_session_quiescence(sess).quiescent is True
+
+    # 4. Stale expected_stop_seq must NOT re-add _adopted_hosts or _reattach_pending.
+    db = Database(tmp_path / "r9.db")
+    reg = SessionRegistryStore(tmp_path / "reg_r9.db")
+    sid_race = "v2-stop-race"
+    _seed_record(reg, tmp_path, sid_race, state=SessionState.IDLE, bg_recovery=True)
+    host = _InspectableHost(turn_in_flight=False, turn_tracking_reliable=True)
+    t_race = _Transport(live_regs=[HostRegistration(sid_race, _LAUNCH_A, 52040, 4270, 10, _BOOT_ID)])
+    f_race = _make_facade(tmp_path, reg, host, t_race, db=db)
+    actor_race = await f_race._ensure_actor_for_record(reg.get(sid_race))  # type: ignore[arg-type]
+    assert await actor_race.try_reattach(passive=True) is not None
+    f_race._stop_seqs()[sid_race] = 1
+    f_race._adopted_hosts.discard(sid_race)
+    f_race._reattach_pending.discard(sid_race)
+    _acp, ok = await complete_reattached_host_adoption(
+        f_race, sid_race, actor_race, f"acp-{sid_race}", expected_stop_seq=0,
+    )
+    assert ok is False
+    assert sid_race not in f_race._adopted_hosts
+    assert sid_race not in f_race._reattach_pending
+
+    # 5. end_session_if_idle after transport disconnect adopts ACP client & refuses retirement when durable shell is live!
+    sid_idle = "v2-disc-end-idle"
+    _seed_record(reg, tmp_path, sid_idle, state=SessionState.DISCONNECTED, bg_recovery=True)
+    t_idle = _Transport(live_regs=[HostRegistration(sid_idle, _LAUNCH_A, 52041, 4271, 10, _BOOT_ID)])
+    f_idle = _make_facade(tmp_path, reg, host, t_idle, db=db, acp_client=AcpClient())
+    f_idle._event_log_for(sid_idle).append("background_shell_started", {"shell_id": "sh-durable", "tool_call_id": "e1"})
+    db.flush()
+    with pytest.raises(SessionBusyError):
+        await f_idle.end_session_if_idle(sid_idle)
+    assert len(t_idle.live_regs) == 1
     db.close()

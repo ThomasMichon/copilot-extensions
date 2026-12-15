@@ -22,12 +22,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from .acp_subagents import (
-    BG_TASK_AGENT_ID_RE,
-    BG_TASK_INACTIVE_STATUSES,
-    BG_TASK_LAUNCH_RE,
-    BG_TASK_STATUS_RE,
-)
 from .session_status import SessionStatus
 
 log = logging.getLogger("agent-bridge")
@@ -326,14 +320,22 @@ class SessionActivityTracker:
                 elif kind == "tool_call_update":
                     tc_id = data.get("tool_call_id")
                     st = str(data.get("status") or "").lower()
-                    if isinstance(tc_id, str) and tc_id and st in {"completed", "failed", "error", "cancelled", "canceled"}:
-                        title, raw_in = starts.pop(tc_id, ("", None))
-                        raw_content = data.get("content")
-                        content_list = [str(c) for c in raw_content] if isinstance(raw_content, list) else None
-                        self.scan_settled_tool(
-                            tc_id, content_list, data.get("raw_output"),
-                            tool_title=title, raw_input=raw_in, tool_status=st,
-                        )
+                    upd_title = data.get("title")
+                    upd_raw_in = data.get("raw_input")
+                    if isinstance(tc_id, str) and tc_id:
+                        prev_t, prev_in = starts.get(tc_id, ("", None))
+                        eff_t = upd_title if isinstance(upd_title, str) and upd_title else prev_t
+                        eff_in = upd_raw_in if upd_raw_in is not None else prev_in
+                        if st in {"completed", "failed", "error", "cancelled", "canceled"}:
+                            starts.pop(tc_id, None)
+                            raw_content = data.get("content")
+                            content_list = [str(c) for c in raw_content] if isinstance(raw_content, list) else None
+                            self.scan_settled_tool(
+                                tc_id, content_list, data.get("raw_output"),
+                                tool_title=eff_t, raw_input=eff_in, tool_status=st,
+                            )
+                        elif upd_title or upd_raw_in is not None:
+                            starts[tc_id] = (eff_t, eff_in)
                 elif kind == "background_task_started":
                     aid = data.get("agent_id")
                     if isinstance(aid, str) and aid:
@@ -434,6 +436,13 @@ class SessionActivityTracker:
                 return
         if failed or not text:
             return
+        from .acp_subagents import (
+            BG_TASK_AGENT_ID_RE,
+            BG_TASK_INACTIVE_STATUSES,
+            BG_TASK_LAUNCH_RE,
+            BG_TASK_STATUS_RE,
+        )
+
         launched = False
         for match in BG_TASK_LAUNCH_RE.finditer(text):
             agent_id = match.group(1)
@@ -659,6 +668,26 @@ def _pending_interaction_count(client: Any) -> int:
                 total += len(items)
         except Exception:
             pass
+    perm_fut = getattr(client, "_pending_permission_future", None)
+    perm_done = getattr(perm_fut, "done", None)
+    if callable(perm_done):
+        try:
+            if not perm_done():
+                total += 1
+        except Exception:
+            pass
+    remote_answers = getattr(client, "_remote_answers", None)
+    if isinstance(remote_answers, Mapping):
+        for entry in remote_answers.values():
+            if isinstance(entry, Mapping) and entry.get("kind") == "permission":
+                fut = entry.get("future")
+                fut_done = getattr(fut, "done", None)
+                if callable(fut_done):
+                    try:
+                        if not fut_done():
+                            total += 1
+                    except Exception:
+                        pass
     return total
 
 
@@ -707,6 +736,13 @@ def host_record_launch_key(rec: Any) -> str | None:
     if host_pid or child_pid or nonce:
         return f"legacy:{boundary}:{host_pid}:{child_pid}:{nonce}"
     return None
+
+
+def record_legacy_host_retired(session: Any, rec: Any) -> None:
+    """Append a durable ``host_child_retired`` boundary to a legacy session's EventLog."""
+    ev_log = getattr(session, "event_log", None)
+    if ev_log is not None:
+        ev_log.append("host_child_retired", {"launch_id": host_record_launch_key(rec)})
 
 
 def restore_client_activity_from_event_log(

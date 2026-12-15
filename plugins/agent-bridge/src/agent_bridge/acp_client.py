@@ -892,6 +892,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                 raw_input=raw_input,
             )
             self._tool_calls[update.tool_call_id] = tc
+            self._activity.pending_tool_starts[tc.tool_call_id] = (tc.title, raw_input)
             self._emit("tool_call_start", {
                 "tool_call_id": tc.tool_call_id,
                 "title": tc.title,
@@ -902,6 +903,8 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
 
         elif isinstance(update, ToolCallProgress):
             status = getattr(update, "status", None)
+            progress_title = getattr(update, "title", None)
+            progress_raw_input = getattr(update, "raw_input", None)
             existing = self._tool_calls.get(update.tool_call_id)
             if existing is None and update.tool_call_id in self._activity.pending_tool_starts:
                 p_title, p_raw_in = self._activity.pending_tool_starts[update.tool_call_id]
@@ -916,6 +919,10 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             if existing:
                 if status:
                     existing.status = status
+                if isinstance(progress_title, str) and progress_title:
+                    existing.title = progress_title
+                if progress_raw_input is not None:
+                    existing.raw_input = progress_raw_input
                 progress_content = getattr(update, "content", None)
                 if progress_content:
                     for c in progress_content:
@@ -930,23 +937,36 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
             # (json.dumps), and SSE fan-out, and the per-event commit backpressures
             # the ACP read loop -- stalling a remote agent over SSH (dotfiles #99).
             terminal = bool(status) and str(status).lower() in _TERMINAL_TOOL_STATUSES
+            if not terminal and (progress_title or progress_raw_input is not None):
+                prev_t, prev_in = self._activity.pending_tool_starts.get(update.tool_call_id, ("", None))
+                self._activity.pending_tool_starts[update.tool_call_id] = (
+                    progress_title if isinstance(progress_title, str) and progress_title else prev_t,
+                    progress_raw_input if progress_raw_input is not None else prev_in,
+                )
             raw_output = getattr(update, "raw_output", None) if terminal else None
-            self._emit("tool_call_update", {
+            update_payload: dict[str, Any] = {
                 "tool_call_id": update.tool_call_id,
                 "status": status,
                 "content": list(existing.content) if (terminal and existing) else [],
                 "raw_output": raw_output,
                 **self._subagent_attr.tool_call_fields(update, settled=terminal),
-            })
+            }
+            if isinstance(progress_title, str) and progress_title:
+                update_payload["title"] = progress_title
+            if progress_raw_input is not None:
+                update_payload["raw_input"] = progress_raw_input
+            self._emit("tool_call_update", update_payload)
             # A `task` tool's launch/completion is only legible in its terminal
             # text output, so scan it once the call has settled.
             if terminal:
+                eff_title = existing.title if existing else (progress_title if isinstance(progress_title, str) else "")
+                eff_raw_in = existing.raw_input if (existing and existing.raw_input is not None) else progress_raw_input
                 self._scan_background_tasks(
                     update.tool_call_id,
                     existing.content if existing else None,
                     raw_output,
-                    tool_title=existing.title if existing else "",
-                    raw_input=existing.raw_input if existing else None,
+                    tool_title=eff_title,
+                    raw_input=eff_raw_in,
                     tool_status=str(status) if status is not None else None,
                 )
 

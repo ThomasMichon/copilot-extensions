@@ -87,6 +87,9 @@ class _FacadeNativeCompatMixin:
                         raise RuntimeError("native_end_unconfirmed") from exc
                     if reattached is not None:
                         facade._adopted_hosts.add(sid)
+                        await facade._adopt_if_reattached(
+                            sid, actor, acp_session_id=fresh.acp_session_id,
+                        )
                     elif actor.snapshot().state is not SessionState.STOPPED:
                         raise ValueError("native_end_not_idle")
                 facade._reconcile_pending_receipt_turns(sid)
