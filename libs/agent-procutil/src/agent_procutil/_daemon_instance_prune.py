@@ -52,7 +52,9 @@ DEFAULT_ORPHAN_LOCK_GRACE_SECONDS = 300.0
 DEFAULT_PRUNE_BATCH_LIMIT = 256
 DEFAULT_PRUNE_MAX_SECONDS = 2.0
 _PRUNE_CURSOR_HEADER = b"copilot-daemon-prune-v1\n"
+_RETAINED_HEADER = b"copilot-daemon-retained-v1\n"
 _SCAN_DEADLINE_CHECK_STRIDE = 256
+_MAX_RETAINED_STATE_BYTES = 131_072
 
 
 @dataclass(frozen=True)
@@ -154,6 +156,89 @@ def _write_prune_cursor(
             )
     except (OSError, ValueError):
         pass
+
+
+def _retained_state_path(
+    store: _PruneStore, root: Path, runtime_root: str | os.PathLike[str] | None = None,
+) -> Path:
+    if runtime_root is None:
+        return root / ".prune.retained"
+    scope = store._runtime_scope_key(runtime_root)
+    return root / f".prune.retained.{hashlib.sha256(scope).hexdigest()}"
+
+
+def _read_retained_state(
+    store: _PruneStore, root: Path, runtime_root: str | os.PathLike[str] | None = None,
+) -> dict[str, float]:
+    path = _retained_state_path(store, root, runtime_root)
+    try:
+        info = store._plain(path)
+    except OSError:
+        return {}
+    if info.st_size > _MAX_RETAINED_STATE_BYTES:
+        return {}
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return {}
+    if not raw.startswith(_RETAINED_HEADER):
+        return {}
+    retained: dict[str, float] = {}
+    for line in raw[len(_RETAINED_HEADER):].splitlines():
+        parts = line.split(b"\t")
+        if len(parts) != 2:
+            continue
+        try:
+            stem = parts[0].decode("ascii")
+            ts = float(parts[1].decode("ascii"))
+        except (UnicodeError, ValueError):
+            continue
+        if store._ID.fullmatch(stem) and math.isfinite(ts) and ts > 0:
+            retained[stem] = ts
+    return retained
+
+
+def _write_retained_state(
+    store: _PruneStore, root: Path, entries: dict[str, float],
+    runtime_root: str | os.PathLike[str] | None = None, *, deadline: float | None = None,
+) -> None:
+    import uuid
+    from ._daemon_instance_io import _replace_snapshot
+
+    path = _retained_state_path(store, root, runtime_root)
+    if not entries:
+        try:
+            store._plain(path)
+            path.unlink()
+        except OSError:
+            pass
+        return
+    body = _RETAINED_HEADER + b"".join(
+        f"{stem}\t{ts:.6f}\n".encode("ascii") for stem, ts in sorted(entries.items())
+    )
+    if len(body) > _MAX_RETAINED_STATE_BYTES:
+        return
+    pending = path.parent / f".prune.retained.{uuid.uuid4().hex}.pending"
+    try:
+        fd = open_private(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if os.path.lexists(path):
+            store._plain(path)
+        remaining_fn = (
+            None if deadline is None
+            else (lambda: max(0.0, deadline - store._monotonic_clock()))
+        )
+        _replace_snapshot(pending, path, remaining=remaining_fn)
+    except OSError:
+        pass
+    finally:
+        try:
+            pending.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def _select_bounded_stems(
@@ -288,11 +373,16 @@ def prune_orphan_locks_bounded(
     persist_cursor: bool = True,
 ) -> tuple[int, bool, tuple[str, ...]]:
     """Bounded, cursor-resumable removal of aged orphan ``<32hex>.lock`` files."""
-    if deadline - store._monotonic_clock() <= 0:
+    now_mono = store._monotonic_clock()
+    remaining_budget = deadline - now_mono
+    if remaining_budget <= 0:
         return 0, True, ()
+    # Reserve half of the remaining lock budget for processing so scan exhaustion
+    # still settles discovered candidates and advances the lock cursor.
+    scan_deadline = now_mono + remaining_budget * 0.5
     cursor = _read_prune_cursor(store, registry, "locks") if persist_cursor else ""
     stems, _, scan_hit_limit = _select_bounded_stems(
-        store, registry, suffix=".lock", cursor=cursor, limit=limit, deadline=deadline,
+        store, registry, suffix=".lock", cursor=cursor, limit=limit, deadline=scan_deadline,
     )
     if not stems:
         return 0, scan_hit_limit, ()
@@ -444,10 +534,14 @@ def prune_finished_instances(
     deadline = started + float(max_seconds)
 
     def run_pass() -> InstancePruneResult:
+        # Reserve half of the pass budget for processing so scan-budget
+        # exhaustion still settles already-discovered candidates and advances
+        # the cursor across passes.
+        scan_deadline = started + float(max_seconds) * 0.5
         cursor = _read_prune_cursor(store, registry, "instances", runtime_root)
         stems, corrupt_skipped, scan_hit_limit = _select_bounded_stems(
             store, registry, suffix=".instance", cursor=cursor,
-            limit=batch_limit, deadline=deadline, count_noncanonical=True,
+            limit=batch_limit, deadline=scan_deadline, count_noncanonical=True,
         )
         now = store._wall_clock()
         inspected = 0
@@ -458,7 +552,11 @@ def prune_finished_instances(
         visited: str | None = None
 
         expired_targets: list[tuple[str, dict[str, str]]] = []
-        recent_finished: list[tuple[float, str, dict[str, str]]] = []
+        batch_recent_records: dict[str, dict[str, str]] = {}
+        retained_map: dict[str, float] = {}
+        for prev_stem, prev_ts in _read_retained_state(store, registry, runtime_root).items():
+            if (registry / f"{prev_stem}.instance").exists():
+                retained_map[prev_stem] = prev_ts
 
         for stem in stems:
             remaining = deadline - store._monotonic_clock()
@@ -472,9 +570,11 @@ def prune_finished_instances(
                 info = store._plain(path)
                 record = store._read(path)
             except FileNotFoundError:
+                retained_map.pop(stem, None)
                 continue
             except (OSError, ValueError, UnicodeError):
                 corrupt_skipped += 1
+                retained_map.pop(stem, None)
                 continue
 
             if scope_key is not None:
@@ -483,12 +583,14 @@ def prune_finished_instances(
                     record_scope = store._runtime_scope_key(raw_scope)
                 except (KeyError, ValueError, OSError):
                     corrupt_skipped += 1
+                    retained_map.pop(stem, None)
                     continue
                 if record_scope != scope_key:
                     continue
 
             if record.get("protected", "0") != "0" or record.get("spawn_failure"):
                 held_skipped += 1
+                retained_map.pop(stem, None)
                 continue
 
             purpose = record.get("purpose", "")
@@ -503,28 +605,39 @@ def prune_finished_instances(
                     expired_disposable = store._expire(record, now)
                 except (ValueError, KeyError):
                     corrupt_skipped += 1
+                    retained_map.pop(stem, None)
                     continue
 
             if not (finished_resident or finite_production or expired_disposable):
                 live_skipped += 1
+                retained_map.pop(stem, None)
                 continue
 
             updated_ts = _record_updated(record, info.st_mtime_ns)
             age = max(0.0, now - updated_ts)
             if expired_disposable or age >= finished_ttl:
+                retained_map.pop(stem, None)
                 expired_targets.append((stem, record))
             else:
-                recent_finished.append((updated_ts, stem, record))
+                retained_map[stem] = updated_ts
+                batch_recent_records[stem] = record
 
-        # Cap eviction considers ONLY eligible finished records, independent of
-        # traversal order and unaffected by running/protected/corrupt records.
+        # Cap eviction considers ONLY eligible finished records across bounded
+        # passes, independent of traversal order and unaffected by running,
+        # protected, corrupt, or out-of-scope records.
         excess_targets: list[tuple[str, dict[str, str]]] = []
-        if len(recent_finished) > max_retained_finished:
-            recent_finished.sort(key=lambda item: (item[0], item[1]))
-            excess_count = len(recent_finished) - max_retained_finished
-            excess_targets = [
-                (stem, record) for _ts, stem, record in recent_finished[:excess_count]
-            ]
+        if len(retained_map) > max_retained_finished:
+            ordered_retained = sorted(retained_map.items(), key=lambda item: (item[1], item[0]))
+            excess_count = len(ordered_retained) - max_retained_finished
+            for stem, _ts in ordered_retained[:excess_count]:
+                cached_record = batch_recent_records.get(stem)
+                if cached_record is None:
+                    try:
+                        cached_record = store._read(registry / f"{stem}.instance")
+                    except (OSError, ValueError, UnicodeError):
+                        retained_map.pop(stem, None)
+                        continue
+                excess_targets.append((stem, cached_record))
 
         would_settle: list[str] = []
         would_remove_artifacts: list[str] = []
@@ -554,14 +667,30 @@ def prune_finished_instances(
                 )
                 if outcome.status == "settled":
                     settled += 1
+                    retained_map.pop(stem, None)
+                elif outcome.status == "missing":
+                    retained_map.pop(stem, None)
                 elif outcome.status == "live":
                     live_skipped += 1
+                    retained_map.pop(stem, None)
                 elif outcome.status == "held":
                     held_skipped += 1
+                    retained_map.pop(stem, None)
         finally:
-            if not dry_run and visited is not None and visited != cursor:
-                _write_prune_cursor(
-                    store, registry, "instances", visited, runtime_root, deadline=deadline,
+            if not dry_run:
+                if visited is not None and visited != cursor:
+                    _write_prune_cursor(
+                        store, registry, "instances", visited, runtime_root, deadline=deadline,
+                    )
+                if max_retained_finished == 0:
+                    retained_map.clear()
+                elif len(retained_map) > max_retained_finished:
+                    newest = sorted(
+                        retained_map.items(), key=lambda item: (item[1], item[0]),
+                    )[-max_retained_finished:]
+                    retained_map = dict(newest)
+                _write_retained_state(
+                    store, registry, retained_map, runtime_root, deadline=deadline,
                 )
 
         locks_removed, locks_hit_limit, would_remove_locks = prune_orphan_locks_bounded(

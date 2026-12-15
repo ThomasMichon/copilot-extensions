@@ -103,7 +103,7 @@ def reconcile(
                     grace_seconds=DEFAULT_ORPHAN_LOCK_GRACE_SECONDS,
                     limit=limit,
                     deadline=deadline,
-                    persist_cursor=False,
+                    persist_cursor=True,
                 )
         return []
     if any(not store._ID.fullmatch(path.stem) for path in paths):
@@ -168,7 +168,7 @@ def reconcile(
                 grace_seconds=DEFAULT_ORPHAN_LOCK_GRACE_SECONDS,
                 limit=limit,
                 deadline=deadline,
-                persist_cursor=False,
+                persist_cursor=True,
             )
     return results
 

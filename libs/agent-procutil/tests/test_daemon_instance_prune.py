@@ -417,3 +417,94 @@ def test_prune_dry_run_previews_records_locks_and_artifacts_without_mutation(
     assert aged_orphan.exists()
     assert not (root / ".prune.instances.cursor").exists()
     assert not (root / ".prune.locks.cursor").exists()
+
+
+def test_cap_converges_across_multiple_small_batches_independently_of_ttl(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "dead")
+
+    records = [
+        _seed_record(root, runtime, i + 1, state="finished", updated=now - 600 + i * 10)
+        for i in range(6)
+    ]
+
+    for _ in range(4):
+        prune_finished_instances(
+            registry_root=root,
+            max_retained_finished=2,
+            finished_ttl_seconds=3600.0,
+            batch_limit=2,
+            max_seconds=5.0,
+        )
+
+    assert [r.record_path.exists() for r in records] == [False, False, False, False, True, True]
+
+
+def test_scan_budget_exhaustion_still_processes_candidates_and_advances_cursor(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import _daemon_instance_prune as prune_mod
+
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "dead")
+    monkeypatch.setattr(prune_mod, "_SCAN_DEADLINE_CHECK_STRIDE", 2)
+
+    records = [
+        _seed_record(root, runtime, i + 1, state="finished", updated=now - 7200)
+        for i in range(6)
+    ]
+
+    mono = [100.0]
+    scan_calls = [0]
+
+    def advancing_clock() -> float:
+        value = mono[0]
+        scan_calls[0] += 1
+        # Jump straight past the 50% scan budget on the 3rd clock check, then
+        # advance gently during cleanup so processing proves forward progress.
+        mono[0] += 1.5 if scan_calls[0] in (2, 3) else 0.02
+        return value
+
+    monkeypatch.setattr(store, "_monotonic_clock", advancing_clock)
+
+    first = prune_finished_instances(
+        registry_root=root,
+        max_retained_finished=0,
+        finished_ttl_seconds=3600.0,
+        batch_limit=64,
+        max_seconds=4.0,
+    )
+    assert first.hit_limit is True
+    assert first.settled >= 1
+    assert (root / ".prune.instances.cursor").exists()
+    remaining = [r for r in records if r.record_path.exists()]
+    assert len(remaining) < len(records)
+
+
+def test_reconcile_lock_cursor_advances_past_preserved_prefix_to_remove_aged_orphans(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "matching")
+
+    preserved = [
+        _seed_record(root, runtime, i + 1, state="running", updated=now - 1000)
+        for i in range(2)
+    ]
+    aged_orphan = root / f"{9:032x}.lock"
+    aged_orphan.write_bytes(b"")
+    os.utime(aged_orphan, (now - 1000, now - 1000))
+
+    store.reconcile(root, 2, 5)
+    assert aged_orphan.exists()
+    store.reconcile(root, 2, 5)
+    assert not aged_orphan.exists()
+    assert all(r.record_path.with_suffix(".lock").exists() for r in preserved)
