@@ -19,7 +19,11 @@ from agent_logger.usage_sqlite import (
 )
 from agent_logger.usage_transcript import read_transcript_usage
 
-MAX_SESSIONS = 10000
+# Enumeration ceiling for session-state directories. Long-lived workstations
+# can accumulate >10k live sessions before cold compaction runs; per-pass work
+# remains strictly bounded by CAPTURE_BATCH_SIZE, MAX_CAPTURE_BYTES, and
+# capture_order rotation.
+MAX_SESSIONS = 100_000
 CAPTURE_BATCH_SIZE = 32
 MAX_CAPTURE_BYTES = 256 * 1024 * 1024
 if TYPE_CHECKING:
