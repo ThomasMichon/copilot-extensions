@@ -1319,7 +1319,12 @@ def test_jump_and_reconcile_degrade_cleanly_on_open_only_drivers(
     assert apply_res["skipped"] is True
     assert apply_res["list_supported"] is False
     assert apply_res["unsupported_ops"] == ["list"]
-    assert apply_res["plan"] == {"open_background_mux": [], "open_parked_recovery": [], "update_titles": []}
+    assert apply_res["plan"] == {
+        "open_background_mux": [],
+        "open_parked_recovery": [],
+        "update_titles": [],
+        "stale_final_tabs": [],
+    }
     assert apply_res["reason"] == "unsupported-op"
     assert apply_res["applied"] == []
     assert seen_ops == ["list"]
@@ -1331,7 +1336,12 @@ def test_jump_and_reconcile_degrade_cleanly_on_open_only_drivers(
     assert dry_res["skipped"] is True
     assert dry_res["list_supported"] is False
     assert dry_res["unsupported_ops"] == ["list"]
-    assert dry_res["plan"] == {"open_background_mux": [], "open_parked_recovery": [], "update_titles": []}
+    assert dry_res["plan"] == {
+        "open_background_mux": [],
+        "open_parked_recovery": [],
+        "update_titles": [],
+        "stale_final_tabs": [],
+    }
 
 
 def test_reconcile_apply_treats_unsupported_set_title_as_skipped_while_preserving_errors(
@@ -1934,6 +1944,569 @@ def test_missing_default_runtime_home_does_not_repeat_discovery(
     assert resolve_calls == 2
     assert resident_calls == 0
     assert len(sleeps) == 1
+
+
+def test_final_tab_detection_badges_stale_tabs_and_close_final_safety(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """FINAL worktree tabs get FINAL badges, surface in stale_final_tabs, and only close with confirmation."""
+    final_title = terminal_bridge.format_tab_title(
+        machine="dev-box",
+        env="windows",
+        worktree_id="done-otter-11aa",
+        is_final=True,
+    )
+    assert final_title == f"[dev-box/win] done-otter-11aa {terminal_bridge.GLYPH_CLEAN} FINAL"
+
+    entries = [
+        {
+            "origin_env_id": "dev-box:windows",
+            "worktree_id": "done-otter-11aa",
+            "machine": "dev-box",
+            "env": "windows",
+            "is_local": True,
+            "status": "finalized",
+            "state": "completed",
+            "mux_live": False,
+            "tab_title": final_title,
+            "attach_argv": [],
+        },
+        {
+            "origin_env_id": "dev-box:windows",
+            "worktree_id": "live-fox-22bb",
+            "machine": "dev-box",
+            "env": "windows",
+            "is_local": True,
+            "status": "active",
+            "state": "clean",
+            "mux_live": True,
+            "tab_title": f"[dev-box/win] live-fox-22bb {terminal_bridge.GLYPH_CLEAN}",
+            "attach_argv": ["psmux", "attach-session", "-t", "wt-live-fox-22bb"],
+        },
+    ]
+    panes = [
+        {"pane_id": 11, "worktree_id": "done-otter-11aa", "origin_env_id": "dev-box:windows", "tab_title": "[dev-box/win] done-otter-11aa ✓"},
+        {"pane_id": 12, "worktree_id": "live-fox-22bb", "origin_env_id": "dev-box:windows", "tab_title": f"[dev-box/win] live-fox-22bb {terminal_bridge.GLYPH_CLEAN}"},
+        # Pane from another repository must NOT be flagged as FINAL.
+        {"pane_id": 13, "worktree_id": "other-repo-99zz", "origin_env_id": "dev-box:windows", "tab_title": "[dev-box/win] other-repo-99zz"},
+    ]
+    plan = terminal_bridge.plan_tab_reconcile(entries, panes)
+    assert [t["pane_id"] for t in plan.stale_final_tabs] == [11]
+    assert plan.stale_final_tabs[0]["status"] == "finalized"
+    assert [u["pane_id"] for u in plan.update_titles] == [11]
+    assert plan.update_titles[0]["title"] == final_title
+
+    # apply_tab_reconcile never auto-closes stale FINAL tabs.
+    term_ops: list[dict[str, Any]] = []
+
+    def _record_term_op(payload: dict[str, Any]) -> dict[str, Any]:
+        term_ops.append(dict(payload))
+        return {"ok": True}
+
+    applied = terminal_bridge.apply_tab_reconcile(
+        plan,
+        project="demo-proj",
+        dry_run=False,
+        terminal_caller=_record_term_op,
+    )
+    assert applied["ok"] is True
+    assert [op["op"] for op in term_ops] == ["set_title"]
+
+    # CLI stale-tabs + close-final safety checks.
+    current_entries: list[dict[str, Any]] = list(entries)
+    monkeypatch.setattr(
+        terminal_bridge,
+        "read_warm_snapshot",
+        lambda _p, **_kw: {"ok": True, "entries": list(current_entries)},
+    )
+    closed_panes: list[int] = []
+
+    def _fake_ctrl(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": panes}
+        if payload["op"] == "close":
+            closed_panes.append(int(payload["pane_id"]))
+            return {"ok": True}
+        return {"ok": True}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _fake_ctrl)
+
+    rc_stale = terminal_bridge_cli.main(["--json", "stale-tabs", "--project", "demo-proj"])
+    assert rc_stale == 0
+    stale_out = json.loads(capsys.readouterr().out)
+    assert [t["pane_id"] for t in stale_out["stale_final_tabs"]] == [11]
+
+    # close-final --dry-run validates targets and previews closes without prompting or mutating.
+    rc_dry = terminal_bridge_cli.main([
+        "--json", "close-final", "--project", "demo-proj", "--pane-id", "11", "--dry-run",
+    ])
+    assert rc_dry == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["dry_run"] is True
+    assert [t["pane_id"] for t in dry_out["would_close"]] == [11]
+    assert closed_panes == []
+
+    # close-final refuses without --yes in --json mode.
+    rc_need_confirm = terminal_bridge_cli.main(["--json", "close-final", "--project", "demo-proj", "--all"])
+    assert rc_need_confirm == 1
+    need_out = json.loads(capsys.readouterr().out)
+    assert need_out["confirmation_required"] is True
+    assert closed_panes == []
+
+    # close-final refuses non-FINAL active pane, even when zero FINAL tabs exist.
+    rc_non_final = terminal_bridge_cli.main([
+        "--json", "close-final", "--project", "demo-proj", "--pane-id", "12", "--yes",
+    ])
+    assert rc_non_final == 1
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "not-final"
+    assert closed_panes == []
+
+    current_entries[:] = [entries[1]]  # only active worktree, zero FINAL tabs
+    rc_empty_explicit = terminal_bridge_cli.main([
+        "--json", "close-final", "--project", "demo-proj", "--pane-id", "12", "--yes",
+    ])
+    assert rc_empty_explicit == 1
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "not-final"
+    assert closed_panes == []
+    current_entries[:] = list(entries)
+
+    # Interactive confirmation revalidates snapshot + panes after input(); if worktree resumed, refuses close.
+    class _FakeTty:
+        def isatty(self) -> bool:
+            return True
+
+    def _confirm_and_resume(_prompt: str = "") -> str:
+        # Simulate worktree resuming to active while operator was reading the confirmation prompt.
+        current_entries[0] = {**entries[0], "status": "active", "state": "clean", "mux_live": True}
+        return "y"
+
+    import sys as _sys
+
+    # Managed agent session (COPILOT_AGENT_SESSION_ID set) must never block on input() even on a TTY.
+    monkeypatch.setenv("COPILOT_AGENT_SESSION_ID", "agent-session-123")
+    monkeypatch.setattr(_sys, "stdin", _FakeTty())
+    monkeypatch.setattr("builtins.input", lambda _p="": (_ for _ in ()).throw(AssertionError("must not prompt")))
+    rc_managed = terminal_bridge_cli.main(["close-final", "--project", "demo-proj", "--pane-id", "11"])
+    assert rc_managed == 1
+    _ = capsys.readouterr()
+    assert closed_panes == []
+
+    monkeypatch.delenv("COPILOT_AGENT_SESSION_ID", raising=False)
+    monkeypatch.setattr("builtins.input", _confirm_and_resume)
+    rc_reval = terminal_bridge_cli.main(["close-final", "--project", "demo-proj", "--pane-id", "11"])
+    assert rc_reval == 1
+    _ = capsys.readouterr()
+    assert closed_panes == []
+    current_entries[:] = list(entries)
+
+    # close-final closes verified FINAL pane with --yes.
+    rc_close = terminal_bridge_cli.main([
+        "--json", "close-final", "--project", "demo-proj", "--pane-id", "11", "--yes",
+    ])
+    assert rc_close == 0
+    close_out = json.loads(capsys.readouterr().out)
+    assert close_out["ok"] is True
+    assert [c["pane_id"] for c in close_out["closed"]] == [11]
+    assert closed_panes == [11]
+
+    # Disconnected remote peer's cached FINAL tab stays visible in stale-tabs,
+    # but is excluded from close-final eligibility (neither --all nor --pane-id closes it).
+    remote_final_entry = {
+        "origin_env_id": "node-b:linux",
+        "worktree_id": "remote-done-88ff",
+        "machine": "node-b",
+        "env": "linux",
+        "is_local": False,
+        "status": "finalized",
+        "state": "completed",
+        "mux_live": False,
+        "tab_title": f"[node-b/lin] remote-done-88ff {terminal_bridge.GLYPH_CLEAN} FINAL",
+        "attach_argv": [],
+    }
+    remote_pane = {
+        "pane_id": 14,
+        "worktree_id": "remote-done-88ff",
+        "origin_env_id": "node-b:linux",
+        "tab_title": f"[node-b/lin] remote-done-88ff {terminal_bridge.GLYPH_CLEAN} FINAL",
+    }
+    monkeypatch.setattr(
+        terminal_bridge,
+        "read_warm_snapshot",
+        lambda _p, **_kw: {
+            "ok": True,
+            "peers": [{"origin_env_id": "node-b:linux", "conn_state": "disconnected"}],
+            "entries": [remote_final_entry],
+        },
+    )
+    def _disc_ctrl(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": [remote_pane]}
+        if payload["op"] == "close":
+            closed_panes.append(int(payload["pane_id"]))
+            return {"ok": True}
+        return {"ok": True}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _disc_ctrl)
+    closed_panes.clear()
+    rc_stale_disc = terminal_bridge_cli.main([
+        "--json", "stale-tabs", "--project", "demo-proj", "--include-remote",
+    ])
+    assert rc_stale_disc == 0
+    disc_tabs = json.loads(capsys.readouterr().out)["stale_final_tabs"]
+    assert [(t["pane_id"], t["close_eligible"]) for t in disc_tabs] == [(14, False)]
+
+    rc_close_disc = terminal_bridge_cli.main([
+        "--json", "close-final", "--project", "demo-proj", "--include-remote", "--all", "--yes",
+    ])
+    assert rc_close_disc == 0
+    assert json.loads(capsys.readouterr().out)["closed"] == []
+    assert closed_panes == []
+
+    rc_close_disc_id = terminal_bridge_cli.main([
+        "--json", "close-final", "--project", "demo-proj", "--include-remote", "--pane-id", "14", "--yes",
+    ])
+    assert rc_close_disc_id == 1
+    assert json.loads(capsys.readouterr().out)["error"]["code"] == "not-final"
+    assert closed_panes == []
+
+    # compact_title_cache_payload derives is_final from either status or state (matching planner).
+    from worktree_manager import terminal_bridge_cache
+
+    compact = terminal_bridge_cache.compact_title_cache_payload(
+        "demo-proj",
+        {
+            "entries": [
+                {
+                    "origin_env_id": "dev-box:windows",
+                    "worktree_id": "state-only-final-44dd",
+                    "machine": "dev-box",
+                    "env": "windows",
+                    "status": "",
+                    "state": "finalized",
+                    "tab_title": "[dev-box/win] state-only-final-44dd ✓ FINAL",
+                },
+            ],
+        },
+    )
+    assert compact["entries"][0]["is_final"] is True
+
+
+def test_watch_title_cache_auto_open_respects_user_closed_tabs_and_dual_feed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """watch_title_cache --auto-open opens new agents, suppresses user-closed tabs until resume, and wakes on mirror commits."""
+    from worktree_manager import terminal_bridge_cache
+
+    live_entry = {
+        "origin_env_id": "node-b:linux",
+        "worktree_id": "fresh-otter-33cc",
+        "machine": "node-b",
+        "env": "linux",
+        "is_local": False,
+        "status": "active",
+        "state": "clean",
+        "mux_live": True,
+        "tab_title": "[node-b/lin] fresh-otter-33cc ✓",
+        "attach_argv": ["ssh", "-t", "node-b", "bash -lc 'tmux attach-session -t =wt-fresh-otter-33cc'"],
+    }
+    stopped_entry = {**live_entry, "mux_live": False}
+
+    # Tick 1: new live remote agent appears -> auto-opened (pane 50).
+    # Tick 2: user closes pane 50 while mux stays live -> suppressed (NOT reopened).
+    # Tick 3: mux stops -> clears suppression.
+    # Tick 4: agent resumes (mux_live=True again) -> auto-opened (pane 51).
+    snapshots = [
+        {"ok": True, "entries": [live_entry]},
+        {"ok": True, "entries": [live_entry]},
+        {"ok": True, "entries": [stopped_entry]},
+        {"ok": True, "entries": [live_entry]},
+    ]
+    panes_seq: list[list[dict[str, Any]]] = [
+        [],
+        [],
+        [],
+        [],
+    ]
+    tick = 0
+    opened_calls: list[dict[str, Any]] = []
+
+    def _snap_reader(_project: str, **_kw: Any) -> dict[str, Any]:
+        nonlocal tick
+        idx = min(tick, len(snapshots) - 1)
+        tick += 1
+        return snapshots[idx]
+
+    def _term_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": panes_seq[min(tick - 1, len(panes_seq) - 1)]}
+        if payload["op"] == "open":
+            opened_calls.append(dict(payload))
+            return {"ok": True, "pane_id": 49 + len(opened_calls)}
+        return {"ok": True}
+
+    class _NoopFeed:
+        def __init__(self, _project: str, *, runtime_home: Path | None, action: str = "worktrees-feed") -> None:
+            self._sock: object | None = object()
+            self._runtime_home = runtime_home
+            self._action = action
+
+        def connect(self, **_kw: Any) -> bool:
+            self._sock = object()
+            return True
+
+        def wait_for_commit_or_interval(self, **_kw: Any) -> str:
+            return "commit"
+
+        def close(self) -> None:
+            self._sock = None
+
+    monkeypatch.setattr(terminal_bridge_cache, "_PersistentFeedClient", _NoopFeed)
+    monkeypatch.setattr(terminal_bridge_cache, "_wait_any_feed", lambda _feeds, **_kw: "commit")
+
+    res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles.json",
+        interval_s=0.1,
+        max_iterations=4,
+        snapshot_reader=_snap_reader,
+        sleep_fn=lambda _s, _e: None,
+        auto_open=True,
+        include_remote=True,
+        terminal_caller=_term_caller,
+    )
+    assert res["ok"] is True
+    assert res["auto_opened"] == 2
+    assert len(opened_calls) == 2
+
+    # Temporary mirror unavailability must preserve last_open_targets AND manual-close suppression:
+    # if the user closes a remote tab DURING a mirror outage, recovery must suppress it (zero reopen).
+    last_open: dict[tuple[str, str], bool] = {("node-b:linux", "fresh-otter-33cc"): False}
+    user_closed: dict[tuple[str, str], bool] = {}
+    reopened_after_drop: list[dict[str, Any]] = []
+
+    def _drop_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        reopened_after_drop.append(dict(payload))
+        return {"ok": True, "pane_id": 60}
+
+    # Mirror drops temporarily while operator closes the pane -> last_open history survives outage.
+    assert terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj",
+        {"ok": True, "local_available": True, "mirror_available": False, "entries": []},
+        include_remote=True,
+        terminal_caller=_drop_caller,
+        last_open_targets=last_open,
+        user_closed_targets=user_closed,
+    ) == 0
+    assert ("node-b:linux", "fresh-otter-33cc") in last_open
+    # Mirror recovers with mux still live -> missing-pane transition recorded as user-closed (zero reopen).
+    assert terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj",
+        {"ok": True, "local_available": True, "mirror_available": True, "entries": [live_entry]},
+        include_remote=True,
+        terminal_caller=_drop_caller,
+        last_open_targets=last_open,
+        user_closed_targets=user_closed,
+    ) == 0
+    assert ("node-b:linux", "fresh-otter-33cc") in user_closed
+    assert reopened_after_drop == []
+
+    # Shared worktree_id across two origins: if only one open succeeds, the failed origin
+    # must NOT enter last_open_targets (or get suppressed on the next tick).
+    dup_win = {
+        "origin_env_id": "dev:windows", "worktree_id": "shared-wt-55ee",
+        "machine": "dev", "env": "windows", "is_local": True,
+        "status": "active", "state": "clean", "mux_live": True,
+        "tab_title": "[dev/win] shared-wt-55ee ✓",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-shared-wt-55ee"],
+    }
+    dup_wsl = {
+        "origin_env_id": "dev:wsl", "worktree_id": "shared-wt-55ee",
+        "machine": "dev", "env": "wsl", "is_local": False,
+        "status": "active", "state": "clean", "mux_live": True,
+        "tab_title": "[dev/WSL] shared-wt-55ee ✓",
+        "attach_argv": ["ssh", "-t", "dev-wsl", "bash -lc 'tmux attach-session -t =wt-shared-wt-55ee'"],
+    }
+    dup_last: dict[tuple[str, str], bool] = {}
+    dup_closed: dict[tuple[str, str], bool] = {}
+
+    def _partial_open(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        if payload["op"] == "open":
+            if "[dev/win]" in str(payload.get("tab_title") or ""):
+                return {"ok": True, "pane_id": 70}
+            return {"ok": False, "error": {"code": "command-failed", "message": "transient"}}
+        return {"ok": True}
+
+    assert terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj",
+        {"ok": True, "local_available": True, "mirror_available": True, "entries": [dup_win, dup_wsl]},
+        include_remote=True,
+        terminal_caller=_partial_open,
+        last_open_targets=dup_last,
+        user_closed_targets=dup_closed,
+    ) == 1
+    assert dup_last == {("dev:windows", "shared-wt-55ee"): True}
+    assert ("dev:wsl", "shared-wt-55ee") not in dup_last
+
+    # When no terminal is running (list fails), auto-open never spawns a cold terminal.
+    cold_opens: list[dict[str, Any]] = []
+
+    def _cold_list_fail_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": False, "error": {"code": "command-failed", "message": "not running"}}
+        cold_opens.append(dict(payload))
+        return {"ok": True}
+
+    res_cold = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles2.json",
+        once=True,
+        snapshot_reader=lambda _p, **_kw: {"ok": True, "entries": [live_entry]},
+        auto_open=True,
+        include_remote=True,
+        terminal_caller=_cold_list_fail_caller,
+    )
+    assert res_cold["ok"] is True
+    assert res_cold["auto_opened"] == 0
+    assert cold_opens == []
+
+    # Default terminal_caller in watch_title_cache forwards explicit runtime_home to terminal control.
+    custom_home = tmp_path / "isolated-rt-home"
+    seen_term_homes: list[Path | None] = []
+
+    def _capture_term_home(
+        payload: dict[str, Any], *, runtime_home: Path | None = None, **_kw: Any,
+    ) -> dict[str, Any]:
+        seen_term_homes.append(runtime_home)
+        if payload["op"] == "list":
+            return {"ok": True, "panes": []}
+        return {"ok": True, "pane_id": 88}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _capture_term_home)
+    res_home = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles3.json",
+        runtime_home=custom_home,
+        once=True,
+        snapshot_reader=lambda _p, **_kw: {"ok": True, "entries": [live_entry]},
+        auto_open=True,
+        include_remote=True,
+    )
+    assert res_home["ok"] is True
+    assert seen_term_homes and all(h == custom_home for h in seen_term_homes)
+
+
+def test_wait_any_feed_wakes_immediately_on_mirror_snapshot_socketpair() -> None:
+    """Real unpatched _PersistentFeedClient + _wait_any_feed wakes on fleet-mirror-feed snapshot."""
+    import socket as _socket
+    from worktree_manager import terminal_bridge_cache
+
+    s1_a, s1_b = _socket.socketpair()
+    s2_a, s2_b = _socket.socketpair()
+    try:
+        f_local = terminal_bridge_cache._PersistentFeedClient("demo-proj", runtime_home=None, action="worktrees-feed")
+        f_mirror = terminal_bridge_cache._PersistentFeedClient("demo-proj", runtime_home=None, action="fleet-mirror-feed")
+        f_local._sock = s1_a
+        f_mirror._sock = s2_a
+        # Heartbeat alone does not wake early; subsequent snapshot frame wakes immediately as "commit".
+        s2_b.sendall(b'{"type":"heartbeat","mirror_seq":4}\n{"type":"snapshot","mirror_seq":5}\n')
+        assert terminal_bridge_cache._wait_any_feed([f_local, f_mirror], interval_s=1.0, stop_event=None) == "commit"
+        assert f_mirror._buf == b""
+    finally:
+        for sock in (s1_a, s1_b, s2_a, s2_b):
+            sock.close()
+
+
+def test_reconcile_launch_cold_starts_terminal_and_lua_wires_close_final(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """reconcile --apply --launch opens tabs even when no terminal window is running; Lua wires Ctrl+Shift+X."""
+    entries = [
+        {
+            "origin_env_id": "dev-box:windows",
+            "worktree_id": "calm-otter-1a2b",
+            "machine": "dev-box",
+            "env": "windows",
+            "is_local": True,
+            "status": "active",
+            "state": "clean",
+            "mux_live": True,
+            "tab_title": "[dev-box/win] calm-otter-1a2b ✓",
+            "attach_argv": ["psmux", "attach-session", "-t", "wt-calm-otter-1a2b"],
+        },
+    ]
+    monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **_kw: {"ok": True, "entries": entries})
+    seen_ops: list[str] = []
+    seen_open_timeouts: list[float | None] = []
+
+    def _cold_ctrl(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        seen_ops.append(str(payload["op"]))
+        if payload["op"] == "list":
+            return {"ok": False, "error": {"code": "command-failed", "message": "failed to connect"}}
+        if payload["op"] == "capabilities":
+            return {"ok": True, "available": True, "ops": ["capabilities", "list", "open", "focus", "close", "set_title"]}
+        if payload["op"] == "open":
+            raw_t = payload.get("timeout_s")
+            seen_open_timeouts.append(float(raw_t) if isinstance(raw_t, (int, float)) else None)
+            return {"ok": True, "pane_id": 1}
+        return {"ok": True}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _cold_ctrl)
+
+    # Without --launch, reconcile --apply fails closed when terminal list fails.
+    rc_fail = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--apply"])
+    assert rc_fail == 1
+    _ = capsys.readouterr()
+    assert seen_ops == ["list"]
+
+    # Transient/malformed list errors must NEVER cold-launch even with --launch.
+    for bad_list in (
+        {"ok": False, "error": {"code": "timeout", "message": "wezterm cli timed out"}},
+        {"ok": False, "error": {"code": "command-failed", "message": "wezterm cli list returned invalid JSON"}},
+        {"ok": False, "error": {"code": "command-failed", "message": "broken pipe"}},
+    ):
+        seen_ops.clear()
+
+        def _bad_ctrl(payload: dict[str, Any], _resp: dict[str, Any] = bad_list, **_kw: Any) -> dict[str, Any]:
+            seen_ops.append(str(payload["op"]))
+            return _resp
+
+        monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _bad_ctrl)
+        rc_bad = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--apply", "--launch"])
+        assert rc_bad == 1
+        _ = capsys.readouterr()
+        assert seen_ops == ["list"]
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _cold_ctrl)
+
+    # With --launch and definite not-running list error, checks capabilities and passes bounded timeout_s to open.
+    seen_ops.clear()
+    seen_open_timeouts.clear()
+    rc_ok = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--apply", "--launch"])
+    assert rc_ok == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["ok"] is True
+    assert seen_ops[:3] == ["list", "capabilities", "open"]
+    assert seen_open_timeouts == [12.0]
+
+    # Generated Lua includes remote reconcile, Ctrl+Shift+X close-final InputSelector, and cache-only toast.
+    lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj", include_remote=True, close_final_key="X")
+    assert "include_remote = true" in lua
+    assert 'close_final_key = "X"' in lua
+    assert '"stale-tabs"' in lua
+    assert '"close-final"' in lua
+    assert "close_eligible" in lua
+    assert "captured_ids" in lua
+    assert '"--all"' not in lua
+    assert "notify_new_final_tabs" in lua
+    update_block = lua.split('wezterm.on("update-status"', 1)[1].split("end)", 1)[0]
+    assert "run_child_process" not in update_block
 
 
 

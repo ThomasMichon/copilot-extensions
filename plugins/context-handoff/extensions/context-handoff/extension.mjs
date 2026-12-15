@@ -15,6 +15,7 @@ import { registerIntentObservation } from "./intent-observation.mjs";
 import { createPressureMonitor } from "./pressure-monitor.mjs";
 import { registerSeedArrivalObservation } from "./seed-arrival.mjs";
 import { createWarningDeduplicator } from "./warning-dedup.mjs";
+import { acquireGenerationLease } from "./generation-lease.mjs";
 
 const { loadExtensionSdk } = await import(
   existsSync(new URL("./sdk-compat.mjs", import.meta.url))
@@ -116,6 +117,7 @@ const session = await joinSession({
 });
 emergencyDiagnostics.markReady();
 activeSession = session;
+void acquireGenerationLease({ plugin: "context-handoff" });
 
 state.sessionId = session.sessionId ?? state.sessionId ?? null;
 state.cwd = state.cwd || process.cwd();

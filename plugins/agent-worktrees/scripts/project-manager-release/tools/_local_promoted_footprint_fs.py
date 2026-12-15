@@ -1,7 +1,7 @@
 """Filesystem, lock, reader-lease, and atomic-publication helpers for local promotion."""
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 import errno
 import hashlib
@@ -24,6 +24,7 @@ for _entry in (str(_TOOLS_DIR), str(_VERSIONED_RUNTIME_DIR)):
     if _entry not in sys.path:
         sys.path.insert(0, _entry)
 
+import _local_promoted_footprint_liveness as _liveness
 import prepare_runtime_source as preparation
 from source_preparation_process import procutil_module
 import versioned_runtime_publication as runtime_publication
@@ -560,52 +561,157 @@ def _remove_entry(path: Path) -> None:
             pass
 
 
+def _reclaim_entry_atomically(entry: Path) -> bool:
+    """Atomically move ``entry`` out of the live namespace before recursive removal.
+
+    On Windows/NTFS, renaming a directory fails atomically (touching zero files) whenever
+    any process holds an open file handle or CWD beneath it, preventing partial deletion.
+    Returns True when ``entry`` was moved out (removed from ``generations/``).
+    """
+    if entry.is_dir() and not entry.is_symlink():
+        staged = entry.parent / f".{entry.name}.reclaim-{uuid.uuid4().hex[:8]}"
+        try:
+            os.rename(entry, staged)
+        except OSError:
+            return False
+        shutil.rmtree(staged, ignore_errors=True)
+        return True
+    try:
+        entry.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def prune_inactive_entries(
     output: Path, *, active_generation: str | None = None,
     retain_retired_seconds: float = DEFAULT_RETAIN_SECONDS, now: float | None = None,
+    protected_generations: Iterable[str] | None = None,
+    deadline: float | None = None,
 ) -> None:
-    """Retain retired legacy generations while readers hold a lease or within the grace window."""
+    """Retain retired legacy generations while live processes/leases hold them or within the grace window."""
+    try:
+        protected = _liveness.normalize_protected_generations(protected_generations)
+    except ValueError as error:
+        raise LocalPromotionError(str(error)) from error
+    if active_generation is not None:
+        protected = protected | {active_generation}
+    if deadline is not None and time.monotonic() >= deadline:
+        return
     current_time = time.time() if now is None else now
+    darwin_start_cache: dict[int, str | None] = {}
+    foreign_ns_cache: dict[str, tuple[bool, dict[str, dict[int, int]]]] = {}
     generations_root = output / GENERATIONS_DIR
     if generations_root.is_dir() and not generations_root.is_symlink():
         entries = list(generations_root.iterdir())
         live_names = {entry.name for entry in entries if not entry.name.startswith(".")}
+        expired_candidates: list[tuple[Path, Path]] = []
         for entry in entries:
-            if active_generation is not None and entry.name == active_generation:
+            if entry.name in protected:
                 continue
             if entry.name.startswith("."):
-                for suffix in (".retired", ".lease"):
+                if ".reclaim-" in entry.name and entry.is_dir() and not entry.is_symlink():
+                    _remove_entry(entry)
+                    continue
+                for suffix in (".retired", ".lease", _liveness.SESSION_LEASES_SUFFIX, _liveness.RECLAIMING_SUFFIX):
                     if entry.name.endswith(suffix) and entry.name != ".legacy-flat.retired":
                         owner_name = entry.name[1:-len(suffix)]
-                        if owner_name not in live_names and owner_name != active_generation:
+                        if owner_name not in live_names and owner_name not in protected:
                             if suffix == ".lease":
-                                with _try_exclusive_lease(entry) as free:
-                                    if free:
-                                        try:
-                                            entry.unlink(missing_ok=True)
-                                        except OSError:
-                                            pass
+                                free = False
+                                with _try_exclusive_lease(entry) as acquired:
+                                    free = acquired
+                                if free:
+                                    try:
+                                        entry.unlink(missing_ok=True)
+                                    except OSError:
+                                        pass
+                            elif suffix == _liveness.SESSION_LEASES_SUFFIX:
+                                if not _liveness.has_live_session_leases(
+                                    output, owner_name, now=current_time, deadline=deadline,
+                                    start_id_cache=darwin_start_cache,
+                                    foreign_ns_cache=foreign_ns_cache,
+                                ):
+                                    _remove_entry(entry)
                             else:
                                 entry.unlink(missing_ok=True)
                 continue
             marker = generations_root / f".{entry.name}.retired"
             if current_time - _retired_timestamp(marker, now=current_time) < retain_retired_seconds:
                 continue
-            lease_path = _lease_path_for(output, entry.name)
-            removed = False
-            with _try_exclusive_lease(lease_path) as exclusive:
-                if not exclusive:
-                    continue
-                _remove_entry(entry)
-                if not os.path.lexists(entry):
-                    marker.unlink(missing_ok=True)
-                    removed = True
-            if removed:
-                # Unlink lease after closing fd so Windows permits removal.
-                try:
-                    lease_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            expired_candidates.append((entry, marker))
+
+        if expired_candidates and (deadline is None or time.monotonic() < deadline):
+            process_held = _liveness.live_process_generations(
+                output, frozenset(entry.name for entry, _ in expired_candidates), deadline=deadline,
+            )
+            claimed: list[tuple[Path, Path, Path, Path]] = []
+            removal_attempted: set[Path] = set()
+            try:
+                # Publish `.reclaiming` tombstones without holding N lease FDs open simultaneously
+                # (prevents RLIMIT_NOFILE exhaustion before the batched post-tombstone census).
+                for entry, marker in expired_candidates:
+                    if deadline is not None and time.monotonic() >= deadline:
+                        break
+                    if entry.name in process_held:
+                        continue
+                    if _liveness.has_live_session_leases(
+                        output, entry.name, now=current_time, deadline=deadline,
+                        start_id_cache=darwin_start_cache,
+                        foreign_ns_cache=foreign_ns_cache,
+                    ):
+                        continue
+                    lease_path = _lease_path_for(output, entry.name)
+                    with _try_exclusive_lease(lease_path) as exclusive:
+                        if not exclusive:
+                            continue
+                        reclaim_marker = _liveness.create_reclaiming_marker(output, entry.name)
+                    if reclaim_marker is None:
+                        continue
+                    claimed.append((entry, marker, lease_path, reclaim_marker))
+
+                # One batched post-tombstone host census covers all claimed candidates (O(1) censuses, 0 lease FDs held).
+                if claimed and (deadline is None or time.monotonic() < deadline):
+                    recheck_process_held = _liveness.live_process_generations(
+                        output, frozenset(entry.name for entry, _, _, _ in claimed), deadline=deadline,
+                    )
+                    recheck_foreign_ns_cache: dict[str, tuple[bool, dict[str, dict[int, int]]]] = {}
+                    for entry, marker, lease_path, _reclaim_marker in claimed:
+                        if deadline is not None and time.monotonic() >= deadline:
+                            break
+                        if entry.name in recheck_process_held:
+                            continue
+                        removed = False
+                        with _try_exclusive_lease(lease_path) as exclusive:
+                            if not exclusive:
+                                continue
+                            if _liveness.has_live_session_leases(
+                                output, entry.name, now=current_time, deadline=deadline,
+                                start_id_cache=darwin_start_cache,
+                                foreign_ns_cache=recheck_foreign_ns_cache,
+                            ):
+                                continue
+                            if _reclaim_entry_atomically(entry):
+                                removal_attempted.add(entry)
+                                marker.unlink(missing_ok=True)
+                                sessions_dir = _liveness.session_leases_dir(output, entry.name)
+                                if os.path.lexists(sessions_dir):
+                                    try:
+                                        sessions_dir.rmdir()
+                                    except OSError:
+                                        pass
+                                removed = True
+                        if removed:
+                            # Unlink lease after closing fd so Windows permits removal.
+                            try:
+                                lease_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+            finally:
+                # Keep `.reclaiming` in place only if removal partially failed leaving a damaged entry.
+                for entry, _marker, _lease_path, reclaim_marker in claimed:
+                    if entry not in removal_attempted or not os.path.lexists(entry):
+                        reclaim_marker.unlink(missing_ok=True)
         if active_generation is None:
             legacy_marker = generations_root / ".legacy-flat.retired"
             if os.path.lexists(legacy_marker):
