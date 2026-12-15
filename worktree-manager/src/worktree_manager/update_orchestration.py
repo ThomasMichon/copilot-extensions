@@ -153,8 +153,16 @@ def run_update_steps(
     manager_update_check.invalidate()
     run.say("Updating harness plugins + runtimes via agent-worktrees")
     options: PassthroughOptions = {}
-    if environment is not None:
-        options["environment"] = environment
+    passthrough_env = dict(environment) if environment is not None else None
+    if prepared.promoted_footprint is not None:
+        from . import promoted_footprint as _pf
+
+        if passthrough_env is None:
+            passthrough_env = {}
+        if not passthrough_env.get(_pf.OVERRIDE_ENV):
+            passthrough_env[_pf.OVERRIDE_ENV] = str(prepared.promoted_footprint)
+    if passthrough_env is not None:
+        options["environment"] = passthrough_env
     if prepared.engine_command is not None:
         options["engine_command"] = prepared.engine_command
     try:

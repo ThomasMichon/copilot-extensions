@@ -27,7 +27,13 @@ from plugin_resolve import (
 )
 
 
-def _make_footprint(root: Path, *, commit: str = "a" * 40, include_apps_and_wheels: bool = True) -> Path:
+def _make_footprint(
+    root: Path,
+    *,
+    commit: str = "a" * 40,
+    include_apps_and_wheels: bool = True,
+    include_install_source: bool = True,
+) -> Path:
     mp = root / "marketplace"
     (mp / ".github" / "plugin").mkdir(parents=True)
     (mp / "plugins" / "agent-worktrees").mkdir(parents=True)
@@ -54,6 +60,11 @@ def _make_footprint(root: Path, *, commit: str = "a" * 40, include_apps_and_whee
         (root / "apps" / "agent-worktrees").mkdir(parents=True)
         (root / "wheels").mkdir(parents=True)
         manifest["wheels_dir"] = "wheels"
+    if include_install_source:
+        (root / "install-source.json").write_text(
+            json.dumps({"source_commit": commit, "source_tree": "b" * 40, "main_head": commit}),
+            encoding="utf-8",
+        )
     (root / "promoted-footprint.json").write_text(json.dumps(manifest), encoding="utf-8")
     return root
 
@@ -723,4 +734,107 @@ def test_deploy_lease_rejects_release_pipeline_checkout_without_promoted_manifes
     assert rc == 1
     assert "promoted-footprint.json" in res["error"]
     assert read_promoted_footprint_lease(suite_root) is None
+
+
+def test_deploy_lease_rejects_missing_or_mismatched_install_source_on_acquire_and_renew(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_worktrees(tmp_path, monkeypatch)
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+
+    missing_is = _make_footprint(
+        suite_root / "worktree-footprints" / "wt-missing",
+        commit="1" * 40,
+        include_install_source=False,
+    )
+    rc, res = _run_cli(
+        [
+            "acquire", "--worktree", "wt-a",
+            "--staging-dir", str(missing_is),
+            "--suite-root", str(suite_root), "--json",
+        ],
+        capsys,
+    )
+    assert rc == 1 and "install-source.json" in res["error"]
+    assert read_promoted_footprint_lease(suite_root) is None
+
+    valid_fp = _make_footprint(suite_root / "worktree-footprints" / "wt-valid", commit="2" * 40)
+    rc_ok, _ = _run_cli(
+        [
+            "acquire", "--worktree", "wt-a",
+            "--staging-dir", str(valid_fp),
+            "--suite-root", str(suite_root), "--json",
+        ],
+        capsys,
+    )
+    assert rc_ok == 0
+
+    # Corrupt install-source.json commit binding -> renew must reject.
+    (valid_fp / "install-source.json").write_text(
+        json.dumps({"source_commit": "f" * 40, "source_tree": "b" * 40}),
+        encoding="utf-8",
+    )
+    rc_bad, res_bad = _run_cli(
+        ["renew", "--worktree", "wt-a", "--ttl-hours", "2", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc_bad == 1 and "install-source.json" in res_bad["error"]
+
+
+def test_borrowed_update_participant_preserves_live_promoted_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from types import SimpleNamespace
+    import update_driver
+    from agent_worktrees import update_cli, update_driver_cli
+    from plugin_resolve import PROMOTED_OVERRIDE_ENV
+
+    class _DummyCustody:
+        request_id = "req-1"
+        root = tmp_path
+
+        def __enter__(self) -> _DummyCustody:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+        def assert_owned(self) -> None:
+            return None
+
+    observed: list[str | None] = []
+
+    def _record_cmd_update(_args: argparse.Namespace) -> int:
+        observed.append(os.environ.get(PROMOTED_OVERRIDE_ENV))
+        return 0
+
+    def _run_with_spec_context(spec_ctx: tuple[tuple[str, str], ...]) -> str | None:
+        fake_req = SimpleNamespace(
+            state="running",
+            spec=SimpleNamespace(backend="manager", source="", context=spec_ctx, cwd=str(tmp_path)),
+        )
+        monkeypatch.setattr(update_driver, "participant_environment", lambda: {})
+        monkeypatch.setattr(update_driver, "borrowed_custody", lambda: _DummyCustody())
+        monkeypatch.setattr(update_driver, "status", lambda _rid, root=None: fake_req)
+        monkeypatch.setattr(update_driver_cli, "_borrowed_automatic_refusal", lambda _req: None)
+        monkeypatch.setattr(update_driver_cli, "_current_authority", lambda *_a, **_kw: SimpleNamespace(configured=False))
+        monkeypatch.setattr(update_cli, "cmd_update", _record_cmd_update)
+        ns = argparse.Namespace(
+            auth_report=False, recovery_status=False, recover_after_restart=False,
+            recover_for_repair=False, request_status=None, json=False, detach=False,
+        )
+        assert update_driver_cli.cmd_update_request(ns) == 0
+        return observed[-1]
+
+    live_path = str(tmp_path / "leased-fp")
+    explicit_path = str(tmp_path / "explicit-fp")
+    monkeypatch.setenv(PROMOTED_OVERRIDE_ENV, live_path)
+    # Absent from queued request.spec.context -> live execution-time override is preserved.
+    assert _run_with_spec_context(()) == live_path
+    # Present in queued request.spec.context -> explicit submission-time context wins.
+    assert _run_with_spec_context(((PROMOTED_OVERRIDE_ENV, explicit_path),)) == explicit_path
 

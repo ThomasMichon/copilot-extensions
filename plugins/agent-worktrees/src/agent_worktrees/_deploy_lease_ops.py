@@ -59,12 +59,55 @@ def _is_ordinary_dir(path: Path) -> bool:
     )
 
 
+def _validate_install_source_record(
+    content_root: Path,
+    manifest: dict[str, Any],
+    *,
+    staging_dir: Path,
+    error_type: type[RuntimeError],
+) -> None:
+    record_path = content_root / "install-source.json"
+    try:
+        info = record_path.lstat()
+    except FileNotFoundError as exc:
+        raise error_type(
+            f"Staging footprint {staging_dir} is missing required install-source.json in {content_root}"
+        ) from exc
+    except OSError as exc:
+        raise error_type(
+            f"Cannot inspect install-source.json in {staging_dir}: {exc}"
+        ) from exc
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or (getattr(info, "st_file_attributes", 0) & 0x400)
+        or not stat.S_ISREG(info.st_mode)
+        or info.st_size > (4 << 20)
+    ):
+        raise error_type(
+            f"Staging footprint {staging_dir} install-source.json must be a bounded ordinary file"
+        )
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise error_type(
+            f"Invalid install-source.json in {staging_dir}: {exc}"
+        ) from exc
+    if (
+        not isinstance(record, dict)
+        or record.get("source_commit") != manifest.get("source_commit")
+        or record.get("source_tree") != manifest.get("source_tree")
+    ):
+        raise error_type(
+            f"Staging footprint {staging_dir} install-source.json commit/tree does not match promoted-footprint.json"
+        )
+
+
 def validate_complete_promoted_footprint(
     staging_dir: Path,
     *,
     error_type: type[RuntimeError] = RuntimeError,
 ) -> PromotedMarketplaceOverride:
-    """Hold the shared footprint read lock and validate marketplace + apps + wheels completeness."""
+    """Hold the shared footprint read lock and validate marketplace + apps + wheels + install-source completeness."""
     with hold_promoted_footprint_read_lease(staging_dir):
         validated = resolve_promoted_marketplace_override(explicit=staging_dir)
         if validated is None:
@@ -80,6 +123,9 @@ def validate_complete_promoted_footprint(
         except (OSError, ValueError) as exc:
             raise error_type(f"Cannot read promoted-footprint.json in {staging_dir}: {exc}") from exc
         content_root = validated.generation_root
+        _validate_install_source_record(
+            content_root, manifest, staging_dir=staging_dir, error_type=error_type,
+        )
         wheels_rel = manifest.get("wheels_dir")
         if not isinstance(wheels_rel, str) or not wheels_rel.strip():
             raise error_type(

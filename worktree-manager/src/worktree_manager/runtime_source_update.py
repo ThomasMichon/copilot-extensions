@@ -44,6 +44,7 @@ def _preparation_budget_seconds(count: int) -> float:
 class PreparedSuite:
     arguments: list[str]
     engine_command: list[str] | None = None
+    promoted_footprint: Path | None = None
 
 
 def _on_profile_new_footprint() -> bool:
@@ -208,7 +209,10 @@ def prepare_suite(
     if runtime_source is not None and runtime_source.selection != (effective or selection):
         raise ValueError("Runtime source policy changed after engine repair selection")
     if effective is None:
-        return PreparedSuite(arguments)
+        from . import promoted_footprint as _pf
+
+        selected_override = _pf.resolve_promoted_footprint_override_path(env=environment)
+        return PreparedSuite(arguments, promoted_footprint=selected_override)
     command = ec.engine_base_command() if environment is None else ec.installed_engine_command(environment)
     if command is None:
         raise ec.EngineError("the agent-worktrees engine is not installed", install_hint=True)
@@ -240,10 +244,12 @@ def prepare_suite(
         for name, profile in profiles.items()
         if profile is not None
     }
+    selected_footprint: Path | None = None
     if runtime_source is None:
         with resolve_leased_promoted_override(tool, env=environment, deadline=deadline) as leased_override:
             if leased_override is not None:
                 folder, metadata, leased_target = leased_override
+                selected_footprint = folder
                 if metadata.get("kind") == "local-promotion":
                     manifest = metadata["manifest"]
                     expected_commit = manifest["source_commit"]
@@ -266,7 +272,11 @@ def prepare_suite(
                         "source": {"commit": expected_commit, "tree": expected_tree, "main_seed": main_seed},
                         "sources": records,
                     }, sort_keys=True)
-                    return PreparedSuite([*arguments, "--runtime-sources", packet], command)
+                    return PreparedSuite(
+                        [*arguments, "--runtime-sources", packet],
+                        command,
+                        promoted_footprint=selected_footprint,
+                    )
                 effective = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
     with (nullcontext(runtime_source) if runtime_source is not None else acquire(
         effective, environment=environment, deadline=deadline,
@@ -282,4 +292,8 @@ def prepare_suite(
         "source": {"commit": resolved.commit, "tree": resolved.tree, "main_seed": resolved.main_head},
         "sources": records,
     }, sort_keys=True)
-    return PreparedSuite([*arguments, "--runtime-sources", packet], command)
+    return PreparedSuite(
+        [*arguments, "--runtime-sources", packet],
+        command,
+        promoted_footprint=selected_footprint,
+    )

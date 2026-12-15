@@ -33,9 +33,13 @@ def run_engine_passthrough(
     # Translate a live, unexpired worktree deploy lease into the promoted-footprint request
     # context at execution time (never persisted in queued requests) so require_context()
     # negotiates promoted_footprint_request_context v1 with the selected engine.
+    # Skip re-reading the lease when --runtime-sources is already present: prepare_suite()
+    # already pinned the exact source selection (setting OVERRIDE_ENV if leased, or leaving
+    # it unset if standing main/dev was selected) so later lease changes cannot mix sources.
     if (
         args[:1] == ["update"]
         and "--auth-report" not in args
+        and "--runtime-sources" not in args
         and not child_environment.get(promoted_footprint.OVERRIDE_ENV)
     ):
         leased_path = _promoted_footprint_lease.read_active_lease_path(

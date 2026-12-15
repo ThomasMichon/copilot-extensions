@@ -378,12 +378,13 @@ def prepare_local_applications(
     commit: str, deadline: float, environment: dict[str, str] | None = None,
     extras: Mapping[str, tuple[str, ...]] | None = None,
 ) -> dict[str, Path]:
-    """Prepare per-application snapshots from a validated local-promotion folder without GitHub calls."""
+    """Prepare a portfolio of per-application snapshots from one leased local-promotion child."""
     from .engine_environment import _engine_environment
 
+    remaining = deadline - time.monotonic()
     if (
         isinstance(deadline, bool) or not isinstance(deadline, (int, float))
-        or not math.isfinite(deadline) or deadline <= time.monotonic()
+        or not math.isfinite(remaining) or not 0 < remaining <= 7200
     ):
         raise ValueError("Local application preparation requires a live finite deadline")
     if (
@@ -400,50 +401,50 @@ def prepare_local_applications(
         raise ValueError("Manager local footprint preparation assets are unavailable")
     engine = _runtime_installer().engine
     native: Callable[[Path], str] = engine._native_retained_path
-    _ensure_private_parent(output, native=native)
-    snapshots: dict[str, Path] = {}
+    command = [
+        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+        "--local-promoted-footprint", str(local_folder),
+        "--commit", commit,
+        "--output", native(output),
+        "--snapshots",
+        "--deadline", str(deadline),
+    ]
     for name in names:
-        remaining = deadline - time.monotonic()
-        if not math.isfinite(remaining) or not 0 < remaining <= 7200:
-            raise ValueError("Local application preparation exceeded its live deadline")
-        component_out = output / name
-        command = [
-            native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
-            "--local-promoted-footprint", str(local_folder),
-            "--commit", commit,
-            "--output", native(component_out),
-            "--component", name,
-            "--snapshot",
-            "--deadline", str(deadline),
-        ]
-        values = validated_extras.get(name, ())
-        if values:
-            if name == "agent-index" and set(values) == {"server", "store"}:
-                command.append("--index-host")
-            elif name == "chat-service" and set(values) == {"service"}:
-                command.append("--chat-host")
-            else:
-                raise ValueError(f"Local application preparation does not support extras for {name}: {values}")
+        command.extend(["--component", name])
+    if validated_extras:
+        command.extend([
+            "--application-extras",
+            json.dumps({name: list(values) for name, values in validated_extras.items()}, sort_keys=True),
+        ])
+    _ensure_private_parent(output.parent, native=native)
+    try:
         result = engine.run_owned(
             command, cwd=_windows_safe_cwd(provider),
             env=_engine_environment(environment),
             timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
         )
-        if (
-            not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
-            or time.monotonic() >= deadline
-        ):
-            raise ValueError(f"Local application preparation for {name} returned an over-budget receipt")
-        record = json.loads(result.stdout)
-        if (
-            not isinstance(record, dict) or set(record) != {"snapshot"}
-            or not isinstance(record["snapshot"], str)
-            or not Path(record["snapshot"]).is_absolute()
-            or ".." in Path(record["snapshot"]).parts
-        ):
+    except subprocess.CalledProcessError as error:
+        category = _error_category(error.stderr)
+        suffix = f" ({category})" if category else ""
+        raise ValueError(
+            f"Local application preparation failed: preparer exited {error.returncode}{suffix}"
+        ) from error
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        raise ValueError(f"Local application preparation failed: {error}") from error
+    if (
+        not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 4 << 20
+        or time.monotonic() >= deadline
+    ):
+        raise ValueError("Local application preparation returned an over-budget receipt")
+    record = json.loads(result.stdout)
+    if not isinstance(record, dict) or set(record) != set(names):
+        raise ValueError("Local application preparer returned a different portfolio")
+    snapshots: dict[str, Path] = {}
+    for name, value in record.items():
+        if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
             raise ValueError(f"Local application preparer returned an invalid snapshot for {name}")
-        snapshot = Path(native(Path(record["snapshot"])))
-        expected = Path(native(component_out / "profile" / "snapshot"))
+        snapshot = Path(native(Path(value)))
+        expected = Path(native(output / "profiles" / name / "snapshot"))
         if snapshot != expected:
             raise ValueError(f"Local application preparer returned a different snapshot for {name}")
         snapshots[name] = snapshot

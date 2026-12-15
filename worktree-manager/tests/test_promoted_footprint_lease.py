@@ -461,3 +461,173 @@ def test_engine_update_process_forwards_active_lease_to_require_context(
     assert seen_spawn_envs[-1] is None
 
 
+def test_prepare_local_applications_batches_portfolio_forwards_containers_extras_and_translates_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    import time
+    from types import SimpleNamespace
+    from worktree_manager import runtime_source_prepare as rsp
+
+    tools_dir = tmp_path / "tools"
+    tools_dir.mkdir()
+    tool = tools_dir / "prepare_runtime_source.py"
+    tool.write_text("# stub\n", encoding="utf-8")
+    provider = tools_dir / "bootstrap_manager_release.py"
+    provider.write_text("# stub\n", encoding="utf-8")
+
+    local_folder = tmp_path / "leased-gen"
+    local_folder.mkdir()
+    output = tmp_path / "out" / "run1"
+    names = ("agent-worktrees", "agent-containers")
+    extras = {"agent-containers": ("provider-exec",)}
+    calls: list[list[str]] = []
+
+    def _run_ok(cmd: list[str], **_kw: object) -> SimpleNamespace:
+        calls.append(cmd)
+        return SimpleNamespace(
+            stdout=json.dumps({name: str(output / "profiles" / name / "snapshot") for name in names}),
+        )
+
+    monkeypatch.setattr(
+        rsp,
+        "_runtime_installer",
+        lambda: SimpleNamespace(engine=SimpleNamespace(
+            _native_retained_path=lambda p: str(p),
+            run_owned=_run_ok,
+        )),
+    )
+    deadline = time.monotonic() + 60.0
+    snaps = rsp.prepare_local_applications(
+        tool, local_folder, names, output, commit="2" * 40, deadline=deadline, extras=extras,
+    )
+    assert len(calls) == 1
+    assert "--snapshots" in calls[0]
+    assert "--application-extras" in calls[0]
+    extras_idx = calls[0].index("--application-extras") + 1
+    assert json.loads(calls[0][extras_idx]) == {"agent-containers": ["provider-exec"]}
+    assert snaps == {name: output / "profiles" / name / "snapshot" for name in names}
+
+    # CalledProcessError and TimeoutExpired are translated into ValueError for run_update_steps().
+    def _run_cpe(cmd: list[str], **_kw: object) -> SimpleNamespace:
+        raise subprocess.CalledProcessError(2, cmd, stderr="ValueError: boom\n")
+
+    monkeypatch.setattr(
+        rsp,
+        "_runtime_installer",
+        lambda: SimpleNamespace(engine=SimpleNamespace(
+            _native_retained_path=lambda p: str(p),
+            run_owned=_run_cpe,
+        )),
+    )
+    with pytest.raises(ValueError, match=r"Local application preparation failed: preparer exited 2 \(ValueError\)"):
+        rsp.prepare_local_applications(
+            tool, local_folder, names, output, commit="2" * 40, deadline=deadline, extras=extras,
+        )
+
+    def _run_timeout(cmd: list[str], **_kw: object) -> SimpleNamespace:
+        raise subprocess.TimeoutExpired(cmd, 5.0)
+
+    monkeypatch.setattr(
+        rsp,
+        "_runtime_installer",
+        lambda: SimpleNamespace(engine=SimpleNamespace(
+            _native_retained_path=lambda p: str(p),
+            run_owned=_run_timeout,
+        )),
+    )
+    with pytest.raises(ValueError, match="Local application preparation failed:"):
+        rsp.prepare_local_applications(
+            tool, local_folder, names, output, commit="2" * 40, deadline=deadline, extras=extras,
+        )
+
+
+@pytest.mark.parametrize("mid_update_event", ["expire", "takeover"])
+def test_run_update_steps_pins_prepared_lease_through_expiry_and_takeover(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mid_update_event: str,
+) -> None:
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from worktree_manager import (
+        engine_client as ec,
+        manager_update_check,
+        runtime_source_update as rsu,
+        self_install,
+        update_orchestration,
+    )
+
+    cfg_root = tmp_path / ".copilot-extensions"
+    cfg_root.mkdir()
+    monkeypatch.setattr(pf, "default_override_root", lambda: cfg_root)
+    monkeypatch.delenv(pf.OVERRIDE_ENV, raising=False)
+
+    lease_a = _make_local_footprint(tmp_path / "lease-a", commit="a" * 40)
+    lease_b = _make_local_footprint(tmp_path / "lease-b", commit="b" * 40)
+    now = datetime.now(timezone.utc)
+    (cfg_root / LEASE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": LEASE_SCHEMA,
+            "version": LEASE_VERSION,
+            "lease_id": "leaseA",
+            "path": str(lease_a),
+            "owner_ref": "host/repo/wt-a",
+            "worktree_id": "wt-a",
+            "acquired_at": _fmt(now - timedelta(minutes=1)),
+            "expires_at": _fmt(now + timedelta(hours=2)),
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda *_a, **_kw: True)
+    monkeypatch.setattr(
+        rsu,
+        "prepare_suite",
+        lambda *_a, **_kw: rsu.PreparedSuite(
+            ["--runtime-sources", "{}"], ["agent-worktrees"], promoted_footprint=lease_a,
+        ),
+    )
+
+    def _mutate_lease_during_self_update(*_a: object, **_kw: object) -> self_install.SelfUpdateResult:
+        if mid_update_event == "expire":
+            (cfg_root / LEASE_FILE_NAME).unlink()
+        else:
+            (cfg_root / LEASE_FILE_NAME).write_text(
+                json.dumps({
+                    "schema": LEASE_SCHEMA,
+                    "version": LEASE_VERSION,
+                    "lease_id": "leaseB",
+                    "path": str(lease_b),
+                    "owner_ref": "host/repo/wt-b",
+                    "worktree_id": "wt-b",
+                    "acquired_at": _fmt(now),
+                    "expires_at": _fmt(now + timedelta(hours=2)),
+                }),
+                encoding="utf-8",
+            )
+        return self_install.SelfUpdateResult(action="already-current", version="1.0.0")
+
+    monkeypatch.setattr(self_install, "self_update", _mutate_lease_during_self_update)
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+
+    seen_envs: list[str | None] = []
+
+    def _fake_passthrough(_project: str | None, _args: list[str], **kw: object) -> int:
+        env = kw.get("environment")
+        assert isinstance(env, dict)
+        seen_envs.append(env.get(pf.OVERRIDE_ENV))
+        return 0
+
+    monkeypatch.setattr(ec, "run_engine_passthrough", _fake_passthrough)
+
+    fake_run = SimpleNamespace(
+        child_environment=lambda env: dict(env) if env is not None else {},
+        self_update_phase=lambda: nullcontext(),
+        say=lambda *_a, **_kw: None,
+        record_self_update=lambda *_a, **_kw: None,
+        record_engine_error=lambda *_a, **_kw: None,
+    )
+    rc = update_orchestration.run_update_steps([], fake_run, version="1.0.0")  # type: ignore[arg-type]
+    assert rc == 0
+    assert seen_envs == [str(lease_a)]
+
+
