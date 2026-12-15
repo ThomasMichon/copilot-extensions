@@ -842,6 +842,7 @@ def installed_plugin_related_anchors(
     *,
     home: str | Path | None = None,
     report: ActivationReport | None = None,
+    project_root: Path | None = None,
 ) -> list[str]:
     """Discover active plugins that ship a ``.agent-worktrees/related.yaml``.
 
@@ -854,12 +855,14 @@ def installed_plugin_related_anchors(
     marketplace-nested and flat layouts and requires a plugin manifest.
     ``report`` reuses an already-resolved scan to avoid repeating this
     not-cheap resolution (see ``related_briefing.write_related_briefings``).
+    ``project_root`` resolves activation for that checkout only, so its own
+    disable overrides exclude a globally enabled contributor.
 
     These anchors are the lowest-precedence config-graft layer (see the module
     note above); callers prepend them ahead of the base/knowledge anchors.
     """
     installed = cast(Callable[..., list[str]], related_acquisition.installed)
-    return installed(root, home=home, report=report)
+    return installed(root, home=home, report=report, project_root=project_root)
 
 
 def _is_installed_plugin_anchor(anchor: str | Path) -> bool:

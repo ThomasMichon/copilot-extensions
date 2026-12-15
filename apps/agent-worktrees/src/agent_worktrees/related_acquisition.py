@@ -6,7 +6,7 @@ import os
 from collections.abc import Sequence
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from plugin_activation import ActivationReport
@@ -228,6 +228,7 @@ def installed(
     home: str | Path | None = None,
     report: ActivationReport | None = None,
     observations: list[SourceObservation] | None = None,
+    project_root: Path | None = None,
 ) -> list[str]:
     from . import related as r
 
@@ -245,7 +246,12 @@ def installed(
                 if override and os.path.isabs(override)
                 else (Path(home) if home is not None else Path.home()) / ".copilot"
             )
-            report = r.resolve_active_plugins(home=home, copilot_home=copilot)
+            # A project root applies that checkout's own enable/disable overrides
+            # instead of the global-plus-registered-projects union.
+            scope: dict[str, Any] = (
+                {"include_projects": False, "project_root": project_root} if project_root is not None else {}
+            )
+            report = r.resolve_active_plugins(home=home, copilot_home=copilot, **scope)
     except (OSError, ValueError) as exc:
         failed(diagnostics, "plugin-activation", "plugin-activation", "activation-unavailable", type(exc).__name__)
         return []
