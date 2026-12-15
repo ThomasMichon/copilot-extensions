@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import secrets
 import shlex
 import shutil
@@ -20,14 +21,18 @@ from plugin_resolve import (
     PROMOTED_OVERRIDE_ENV,
     PROMOTED_OVERRIDE_FILE_NAME,
     PROMOTED_WORKTREE_FOOTPRINTS_DIR,
+    PromotedFootprintLease,
     PromotedMarketplaceOverride,
     active_promoted_footprint_lease,
     promoted_lease_lock,
+    read_promoted_footprint_lease,
     resolve_promoted_marketplace_override,
 )
 from plugin_resolve.promoted_override import hold_promoted_footprint_read_lease
 
 from . import promoted_footprint_overlay as pfo
+
+_SAFE_STAGING_BASENAME_RE = re.compile(r"[A-Za-z0-9._-]+")
 
 
 def split_command_line(command: str, *, windows: bool | None = None) -> list[str]:
@@ -292,20 +297,27 @@ def run_update_and_overlays(
     update_cmd: str | None,
     suite_root: Path,
     refresh_overlays: bool = True,
-    leased_footprint: Path | None = None,
+    expected_lease: PromotedFootprintLease | None = None,
     clear_override_env: bool = False,
     error_type: type[RuntimeError] = RuntimeError,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
-    sub_env = os.environ.copy()
-    if leased_footprint is not None:
-        # Transport the leased footprint through COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT
-        # so both pre-lease Manager binaries and overlay refresh resolve the leased target.
-        sub_env[PROMOTED_OVERRIDE_ENV] = str(leased_footprint)
-    elif clear_override_env:
-        sub_env.pop(PROMOTED_OVERRIDE_ENV, None)
+    base_env = os.environ.copy()
+    if expected_lease is not None or clear_override_env:
+        base_env.pop(PROMOTED_OVERRIDE_ENV, None)
 
     if update_cmd:
+        sub_env = dict(base_env)
+        if expected_lease is not None:
+            with promoted_lease_lock(suite_root):
+                current = read_promoted_footprint_lease(suite_root)
+            if current != expected_lease or current.is_expired():
+                raise error_type(
+                    f"Deploy lease {expected_lease.lease_id} was superseded or expired before update could start"
+                )
+            # Transport the verified current leased footprint through COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT
+            # so pre-lease Manager binaries converge onto the active leased target.
+            sub_env[PROMOTED_OVERRIDE_ENV] = str(current.path)
         argv = split_command_line(update_cmd)
         if not argv:
             raise error_type("--update-cmd must be non-empty")
@@ -329,7 +341,8 @@ def run_update_and_overlays(
                 f"{(proc.stderr or proc.stdout).strip()[-400:]}"
             )
     if refresh_overlays:
-        report = pfo.refresh_managed_overlays(suite_root=suite_root, env=sub_env)
+        # Resolve overlays against the live suite_root state (without a stale cached env override).
+        report = pfo.refresh_managed_overlays(suite_root=suite_root, env=base_env)
         result["overlays"] = {
             "override_active": report.get("override_active"),
             "marketplace_dir": report.get("marketplace_dir"),
@@ -398,6 +411,12 @@ def safe_prune_staging_dir(
         return {
             "pruned": False,
             "reason": "nested_staging_path_unsupported",
+            "path": str(resolved_target),
+        }
+    if _SAFE_STAGING_BASENAME_RE.fullmatch(resolved_target.name) is None:
+        return {
+            "pruned": False,
+            "reason": "unsafe_staging_basename_for_liveness_scan",
             "path": str(resolved_target),
         }
     modules = (load_footprint_liveness_modules if loader is None else loader)()

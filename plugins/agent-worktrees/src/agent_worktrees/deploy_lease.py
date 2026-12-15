@@ -191,13 +191,24 @@ def _confirm_lease_still_owned_after_journal(
     rec_path: Path,
     published: PromotedFootprintLease,
 ) -> None:
-    """After journaling outside the lock, verify ``published`` is still active; otherwise settle its obsolete claim."""
+    """After journaling outside the lock, verify ``published`` is still the exact live revision.
+
+    Settles this claim only when its ``lease_id`` is no longer active (released or replaced
+    by a different ID). When a newer revision of the *same* ``lease_id`` superseded this
+    attempt, keeps the shared claim intact while failing this stale attempt.
+    """
     with promoted_lease_lock(suite_root):
         current = read_promoted_footprint_lease(suite_root)
     if current is None or current.lease_id != published.lease_id:
         _release_specific_claim_refs(wt_id, rec_path, [claim_ref_for_lease(published.lease_id)], strict=True)
         raise DeployLeaseError(
             f"Deploy lease {published.lease_id} was released or superseded before claim journaling completed"
+        )
+    if current != published or current.is_expired():
+        if current.is_expired():
+            _release_specific_claim_refs(wt_id, rec_path, [claim_ref_for_lease(published.lease_id)], strict=True)
+        raise DeployLeaseError(
+            f"Deploy lease {published.lease_id} was superseded by a newer revision or expired before claim journaling completed"
         )
 
 
@@ -294,14 +305,14 @@ def _run_update_and_overlays(
     update_cmd: str | None,
     suite_root: Path,
     refresh_overlays: bool = True,
-    leased_footprint: Path | None = None,
+    expected_lease: PromotedFootprintLease | None = None,
     clear_override_env: bool = False,
 ) -> dict[str, Any]:
     return _ops.run_update_and_overlays(
         update_cmd=update_cmd,
         suite_root=suite_root,
         refresh_overlays=refresh_overlays,
-        leased_footprint=leased_footprint,
+        expected_lease=expected_lease,
         clear_override_env=clear_override_env,
         error_type=DeployLeaseError,
     )
@@ -408,6 +419,11 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
             "or omit --staging-dir so each promotion publishes to an immutable slot"
         )
     source_commit: str | None = getattr(args, "commit", None)
+    if source_commit is not None and not do_promote:
+        raise DeployLeaseError(
+            "--commit is only valid with --promote or --source-checkout; "
+            "without promotion, the lease records the validated staging manifest's source_commit"
+        )
     promotion_result: dict[str, Any] | None = None
 
     # Pre-check exclusivity before an expensive promotion build.
@@ -580,7 +596,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
             update_cmd=update_cmd,
             suite_root=suite_root,
             refresh_overlays=True,
-            leased_footprint=lease.path,
+            expected_lease=lease,
         )
 
     payload: dict[str, Any] = {

@@ -655,9 +655,8 @@ def test_safe_replace_rollback_directory_and_mixed_version_update_env(
     after_rb = read_promoted_footprint_lease(suite_root)
     assert after_rb is not None and after_rb.lease_id == lease_a_id and after_rb.path.resolve() == staging.resolve()
 
-    # 3. Mixed-version Manager + consistent overlay env:
-    #    --update passes COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT=<leased_path> to both update and overlays,
-    #    and clear_override_env=True strips inherited env for BOTH update and overlay refresh.
+    # 3. Mixed-version Manager + live overlay env + stale-lease rejection + spaced basename + --commit guard:
+    monkeypatch.setattr(claims_cli, "_dispatch_claim", real_dispatch)
     env_dump = tmp_path / "seen-env.txt"
     seen_overlay_envs: list[str | None] = []
 
@@ -667,13 +666,36 @@ def test_safe_replace_rollback_directory_and_mixed_version_update_env(
 
     monkeypatch.setattr(pfo, "refresh_managed_overlays", _record_overlay)
     cmd_str = f'"{sys.executable}" -c "import os; open({str(env_dump)!r}, \'w\').write(os.environ.get({PROMOTED_OVERRIDE_ENV!r}, \'\'))"'
+    active_lease = read_promoted_footprint_lease(suite_root)
+    assert active_lease is not None
     res_upd = ops.run_update_and_overlays(
-        update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=True, leased_footprint=staging,
+        update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=True, expected_lease=active_lease,
     )
     assert res_upd["update"]["returncode"] == 0
     assert Path(env_dump.read_text(encoding="utf-8")).resolve() == staging.resolve()
-    assert seen_overlay_envs[-1] == str(staging)
+    # Overlay refresh uses live suite_root state without pinning a cached env override.
+    assert seen_overlay_envs[-1] is None
 
+    # Stale lease revision before update MUST fail instead of forcing the superseded path.
+    from plugin_resolve import write_promoted_footprint_lease
+    other_slot = _make_footprint(suite_root / "worktree-footprints" / "wt-a-v2", commit="3" * 40)
+    write_promoted_footprint_lease(
+        path=other_slot, owner_ref="host-a/demo-repo/wt-a", worktree_id="wt-a",
+        ttl_seconds=600.0, root=suite_root, lease_id=active_lease.lease_id, acquired_at=active_lease.acquired_at,
+    )
+    with pytest.raises(RuntimeError, match="superseded or expired"):
+        ops.run_update_and_overlays(
+            update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=False, expected_lease=active_lease,
+        )
+
+    # Same-ID newer revision during post-journal recheck MUST keep the shared claim active while failing the stale caller.
+    with pytest.raises(deploy_lease.DeployLeaseError, match="newer revision"):
+        deploy_lease._confirm_lease_still_owned_after_journal(
+            suite_root, wt_id="wt-a", rec_path=tmp_path / "tracking" / "wt-a.yaml", published=active_lease,
+        )
+    assert any(c.ref == f"deploy-lease:{active_lease.lease_id}" and c.is_unsettled for c in tracking.load_record(tmp_path / "tracking" / "wt-a.yaml").resources)
+
+    # clear_override_env strips inherited env for BOTH update and overlay refresh.
     monkeypatch.setenv(PROMOTED_OVERRIDE_ENV, str(staging))
     res_clr = ops.run_update_and_overlays(
         update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=True, clear_override_env=True,
@@ -681,4 +703,18 @@ def test_safe_replace_rollback_directory_and_mixed_version_update_env(
     assert res_clr["update"]["returncode"] == 0
     assert env_dump.read_text(encoding="utf-8") == ""
     assert seen_overlay_envs[-1] is None
+
+    # Spaced staging basename is refused by safe_prune_staging_dir.
+    spaced = _make_footprint(suite_root / "worktree-footprints" / "fix preview", commit="4" * 40)
+    prune_spaced = deploy_lease._safe_prune_staging_dir(spaced, suite_root)
+    assert prune_spaced["pruned"] is False and prune_spaced["reason"] == "unsafe_staging_basename_for_liveness_scan"
+    assert spaced.is_dir()
+
+    # Non-promotion --commit is rejected (both normal and --dry-run).
+    for extra in ([], ["--dry-run"]):
+        rc_c, res_c = _run_cli(
+            ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--commit", "9" * 40, *extra, "--suite-root", str(suite_root), "--json"],
+            capsys,
+        )
+        assert rc_c == 1 and "--commit" in res_c["error"]
 
