@@ -596,36 +596,39 @@ def plan_portfolio(
     isolated_engine: bool = False,
 ) -> tuple[RuntimeUpdateStep | None, tuple[RuntimeUpdateStep, ...], tuple[RuntimeUpdateStep, ...]]:
     """Collect the engine, module and remaining active registered runtime owners."""
-    engine = plan_engine(
-        plugin_dir, platform_name, force=force or "agent-worktrees" in force_runtimes,
-        source=sources.get("agent-worktrees") if sources is not None else None,
-    ) if not selected_plugins or "agent-worktrees" in selected_plugins else None
-    if isolated_engine and engine is not None and not engine.blocked:
-        from .installation_updates import isolated_engine_step
+    from ._promoted_payload import promoted_marketplace_scope
 
-        isolate: Callable[[RuntimeUpdateStep], RuntimeUpdateStep] = isolated_engine_step
-        try:
-            engine = isolate(engine)
-        except (OSError, ValueError) as error:
-            engine = dataclasses.replace(engine, status=f"isolated engine update blocked: {error}")
-    modules = () if set(selected_plugins) == {"agent-worktrees"} else plan_modules(
-        plugin_dir, platform_name, skip_modules, force=force,
-        targets=targets, force_runtimes=force_runtimes,
-        sources=sources, selected_plugins=selected_plugins,
-    )
-    excluded = {step.name for step in modules} | {"agent-worktrees"} | set(skip_modules or ())
-    registered = tuple(
-        plan_registered(
-            name, platform_name, force=force or name in force_runtimes,
-            gate_context=target.context,
-            repository_contexts=target.planning_contexts(name),
-            source=sources.get(name) if sources is not None else None,
+    with promoted_marketplace_scope(home=reconcile._home(), copilot_home=reconcile._copilot_home()):
+        engine = plan_engine(
+            plugin_dir, platform_name, force=force or "agent-worktrees" in force_runtimes,
+            source=sources.get("agent-worktrees") if sources is not None else None,
+        ) if not selected_plugins or "agent-worktrees" in selected_plugins else None
+        if isolated_engine and engine is not None and not engine.blocked:
+            from .installation_updates import isolated_engine_step
+
+            isolate: Callable[[RuntimeUpdateStep], RuntimeUpdateStep] = isolated_engine_step
+            try:
+                engine = isolate(engine)
+            except (OSError, ValueError) as error:
+                engine = dataclasses.replace(engine, status=f"isolated engine update blocked: {error}")
+        modules = () if set(selected_plugins) == {"agent-worktrees"} else plan_modules(
+            plugin_dir, platform_name, skip_modules, force=force,
+            targets=targets, force_runtimes=force_runtimes,
+            sources=sources, selected_plugins=selected_plugins,
         )
-        for name, target in sorted(targets.items())
-        if target.required and name not in excluded
-        and not (skip_modules is not None and not skip_modules)
-    )
-    return engine, modules, registered
+        excluded = {step.name for step in modules} | {"agent-worktrees"} | set(skip_modules or ())
+        registered = tuple(
+            plan_registered(
+                name, platform_name, force=force or name in force_runtimes,
+                gate_context=target.context,
+                repository_contexts=target.planning_contexts(name),
+                source=sources.get(name) if sources is not None else None,
+            )
+            for name, target in sorted(targets.items())
+            if target.required and name not in excluded
+            and not (skip_modules is not None and not skip_modules)
+        )
+        return engine, modules, registered
 
 
 def plan_engine(

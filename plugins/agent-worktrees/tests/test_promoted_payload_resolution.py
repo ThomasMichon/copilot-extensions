@@ -218,3 +218,188 @@ def test_disable_env_restores_installed_plugins_lookup(
     assert update_runtime._find_installed_plugin_dir() == (
         copilot_home / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
     )
+
+
+def test_promoted_scope_holds_read_lease_blocking_concurrent_promotion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent exclusive promotion lock is blocked until dispatch_update finishes consuming files."""
+    import argparse
+    import errno
+    import sys
+
+    from agent_worktrees import project_update_controller
+
+    if sys.platform == "win32":
+        pytest.skip("fcntl flock check is POSIX-specific")
+    import fcntl
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted",
+        plugins={
+            "agent-worktrees": {"version": "1.47.2-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.8-dev1", "runtimeScope": "universal"},
+        },
+    )
+    _write_override_file(home, footprint)
+    lock_path = footprint.parent / f".{footprint.name}.rw.lock"
+
+    def _can_acquire_exclusive_write_lock() -> bool:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        with lock_path.open("a+b") as stream:
+            try:
+                fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in {errno.EACCES, errno.EAGAIN}:
+                    return False
+                raise
+            fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+            return True
+
+    observed_inside: list[bool] = []
+
+    def _standalone() -> int:
+        assert reconcile.core_installed_payload_dir("agent-bridge") == (
+            footprint / "marketplace" / "plugins" / "agent-bridge"
+        ).resolve()
+        observed_inside.append(_can_acquire_exclusive_write_lock())
+        return 0
+
+    rc = project_update_controller.dispatch_update(
+        argparse.Namespace(),
+        lambda _a: 0,
+        lambda _a: None,
+        _standalone,
+    )
+    assert rc == 0
+    assert observed_inside == [False]
+    # Once consumption finishes, the read lease is released and promotion can proceed.
+    assert _can_acquire_exclusive_write_lock() is True
+
+
+def test_installation_cell_eligibility_and_runtime_env_preserve_promoted_core_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Validated promoted core payloads are eligible and preserve explicit COPILOT_EXTENSIONS_CONTEXT."""
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted",
+        plugins={
+            "agent-bridge": {"version": "0.22.8-dev1", "runtimeScope": "universal"},
+        },
+    )
+    _write_override_file(home, footprint)
+    promoted_bridge = (footprint / "marketplace" / "plugins" / "agent-bridge").resolve()
+    foreign_bridge = tmp_path / "foreign" / "agent-bridge"
+    _write_json(
+        foreign_bridge / "plugin.json",
+        {"name": "agent-bridge", "version": "0.22.8-dev1", "runtimeScope": "universal"},
+    )
+
+    assert reconcile.installation_cell_eligibility("agent-bridge", promoted_bridge) is True
+    assert reconcile.installation_cell_eligibility("agent-bridge", foreign_bridge) is False
+
+    # Preserve explicit COPILOT_EXTENSIONS_CONTEXT and cell runtime root through runtime_installer_environment.
+    cell_root = (
+        home / ".copilot-extensions" / "marketplaces" / reconcile.CORE_MARKETPLACE_ID
+        / "plugins" / "agent-bridge"
+    )
+    cell_context = cell_root / "install.json"
+    cell_context.parent.mkdir(parents=True, exist_ok=True)
+    cell_context.write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(
+        reconcile, "_explicit_context_target", lambda: (cell_context, "agent-bridge")
+    )
+    monkeypatch.setattr(
+        reconcile, "_installation_context_helper", lambda _n, _d: promoted_bridge / "helper.py"
+    )
+    monkeypatch.setattr(
+        reconcile,
+        "_run_installation_mode_helper",
+        lambda *_a, **_k: {
+            "schema": reconcile._INSTALLATION_RESOLUTION_SCHEMA,
+            "version": 1,
+            "pluginId": "agent-bridge",
+            "marketplaceId": reconcile.CORE_MARKETPLACE_ID,
+            "status": "ready",
+            "reason": "explicit-context",
+            "actualMode": "namespaced",
+            "desiredMode": "namespaced",
+            "allowMutation": True,
+            "runtimeRoot": str(cell_root),
+            "context": str(cell_context),
+        },
+    )
+
+    env, root = reconcile.runtime_installer_environment("agent-bridge", promoted_bridge, home=home)
+    assert root == cell_root
+    assert env["COPILOT_EXTENSIONS_CONTEXT"] == str(cell_context)
+
+
+def test_build_plan_and_running_version_lag_validate_promoted_marketplace_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Multi-plugin reconcile operations validate the promoted marketplace once, not per plugin."""
+    from agent_worktrees import _promoted_payload
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted",
+        plugins={
+            "agent-worktrees": {"version": "1.47.2-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.8-dev1", "runtimeScope": "universal"},
+            "agent-dispatch": {"version": "0.28.7-dev1", "runtimeScope": "universal"},
+            "agent-logger": {"version": "0.9.1-dev1", "runtimeScope": "universal"},
+        },
+    )
+    _write_override_file(home, footprint)
+
+    repo = tmp_path / "repo"
+    _write_json(
+        repo / ".github" / "copilot" / "settings.json",
+        {
+            "enabledPlugins": {
+                "agent-worktrees@copilot-extensions": True,
+                "agent-bridge@copilot-extensions": True,
+                "agent-dispatch@copilot-extensions": True,
+                "agent-logger@copilot-extensions": True,
+            }
+        },
+    )
+
+    from plugin_resolve import resolve_promoted_marketplace_override
+
+    calls = 0
+
+    def _counting_resolve(*args: object, **kwargs: object) -> object:
+        nonlocal calls
+        calls += 1
+        return resolve_promoted_marketplace_override(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(_promoted_payload, "resolve_promoted_marketplace_override", _counting_resolve)
+
+    reconcile.build_plan(repo, machine="test-host", save=False)
+    assert calls == 1
+
+    calls = 0
+    reconcile.running_version_lag(repo)
+    assert calls == 1

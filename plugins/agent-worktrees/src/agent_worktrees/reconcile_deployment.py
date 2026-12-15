@@ -24,6 +24,17 @@ def run_plan_step(
 ) -> int:
     """Run one plan step under its installer deadline, killing its tree on expiry."""
     from . import reconcile
+    from ._promoted_payload import promoted_marketplace_scope
+
+    with promoted_marketplace_scope(home=reconcile._home(), copilot_home=reconcile._copilot_home()):
+        return _run_plan_step_leased(argv, update, log, output_fd=output_fd)
+
+
+def _run_plan_step_leased(
+    argv: Sequence[str], update: dict[str, Any], log: Callable[[str], None],
+    *, output_fd: int | None = None,
+) -> int:
+    from . import reconcile
     from .installer_run import run_installer
     from . import update_runtime
 
