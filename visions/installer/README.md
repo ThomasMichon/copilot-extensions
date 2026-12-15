@@ -76,7 +76,14 @@ via `~/.copilot-extensions/maintenance.json` without killing Sacred Processes
 
 Retiring drained runtime slots and superseded legacy `~/.agent-*` footprints is
 an explicit, dry-runnable maintenance action (`footprint` / `cleanup`), never a
-blind recursive delete of unattributed user files.
+blind recursive delete of unattributed user files. Bounded, fail-closed
+reclamation of strictly disposable runtime/installer debris (abandoned
+staging/deletion residue, superseded source-preparation caches, orphaned retired
+payload snapshots, moved-aside legacy venvs, unreferenced legacy runtime cells
+and retired non-rollback slots, and unreferenced vendored tool copies) may run
+automatically during normal retention and update cycles, provided active,
+leased, launcher-referenced, and rollback-required generations and all durable
+user state remain untouched.
 
 ### Legacy force-fresh installation
 

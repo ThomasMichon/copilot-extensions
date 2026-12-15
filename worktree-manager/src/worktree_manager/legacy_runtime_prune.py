@@ -30,6 +30,7 @@ from .footprint_migration_state import (
     suite_root,
 )
 from .legacy_runtime_prune_io import (
+    VENDORED_TOOL_FILES,
     PruneSummary,
     _any_lock_held,
     _default_group_exists,
@@ -39,6 +40,7 @@ from .legacy_runtime_prune_io import (
     _is_contained_ordinary,
     _iter_scandir_bounded,
     _latest_mtime,
+    _prune_unused_tool_dir,
     _read_selector_text,
     _remove_if_empty_dir,
     _RunState,
@@ -66,7 +68,6 @@ __all__ = [
 ]
 
 LEGACY_VENV_PREFIXES = (".venv.legacy-", "venv.legacy-", "current.legacy-")
-VENDORED_TOOL_FILES = frozenset({"uv", "uvx", "uv.exe", "uvx.exe"})
 DEFAULT_MAX_ENTRIES = 32
 DEFAULT_BUDGET_SECONDS = 15.0
 DEFAULT_MIN_AGE_SECONDS = 3600.0
@@ -283,65 +284,6 @@ def _prune_legacy_venvs(
         _safe_remove_tree(app_root, candidate, state, allow_posix_venv_links=True)
 
 
-def _has_external_uv(tool_dir: Path, state: _RunState) -> bool:
-    raw = state.uv_on_path()
-    if not raw:
-        return False
-    try:
-        uv_path = Path(raw).resolve()
-        tool_resolved = tool_dir.resolve()
-    except OSError:
-        return False
-    if not uv_path.is_file():
-        return False
-    try:
-        uv_path.relative_to(tool_resolved)
-    except ValueError:
-        return True
-    return False
-
-
-def _prune_unused_tool_dir(app_root: Path, state: _RunState) -> None:
-    if state.exhausted():
-        return
-    tool_dir = app_root / "tool"
-    if not os.path.lexists(tool_dir):
-        return
-    if not _is_contained_ordinary(state.home, tool_dir):
-        state.skip(tool_dir, "indirect-path")
-        return
-    if classify(tool_dir) != "directory":
-        return
-    if not _has_external_uv(tool_dir, state):
-        state.skip(tool_dir, "no-external-uv")
-        return
-    with _try_hold_file_lock(app_root / ".install.lock", create=False) as install_ok:
-        if not install_ok:
-            state.skip(tool_dir, "active-install-lock")
-            return
-        latest = _latest_mtime(tool_dir, state)
-        if latest is None or state.now - latest < state.min_age_seconds:
-            return
-        try:
-            for entry in _iter_scandir_bounded(tool_dir, state):
-                child = Path(entry.path)
-                if indirect(child):
-                    state.skip(tool_dir, "indirect-path")
-                    return
-                if not entry.is_file(follow_symlinks=False):
-                    state.skip(tool_dir, "unexpected-tool-content")
-                    return
-                if entry.name.casefold() not in VENDORED_TOOL_FILES:
-                    state.skip(tool_dir, "unexpected-tool-content")
-                    return
-            if state.budget_exhausted:
-                return
-        except OSError as exc:
-            state.error(tool_dir, exc)
-            return
-        _safe_remove_tree(app_root, tool_dir, state)
-
-
 
 def _prune_aged_children(
     base: Path,
@@ -357,14 +299,19 @@ def _prune_aged_children(
 ) -> None:
     if state.exhausted() or not os.path.lexists(directory):
         return
-    if not _is_contained_ordinary(base, directory) or classify(directory) != "directory":
+    # Validate the scan directory relative to state.home so root-level sweeps
+    # (where base == directory) still work, while every deletion target remains
+    # strictly contained below ``directory``.
+    if not _is_contained_ordinary(state.home, directory) or classify(directory) != "directory":
         state.skip(directory, "indirect-path")
         return
     effective_min_age = state.min_age_seconds if min_age_seconds is None else min_age_seconds
     dated: list[tuple[float, Path]] = []
     try:
         for entry in _iter_scandir_bounded(directory, state):
-            if _is_lease_infrastructure(entry.name):
+            if entry.name in (_PRUNING_DIR, _PRUNE_LOCK_NAME) or _is_lease_infrastructure(
+                entry.name
+            ):
                 continue
             if only_prefixes is not None and not entry.name.startswith(only_prefixes):
                 continue
@@ -397,9 +344,9 @@ def _prune_aged_children(
                 _safe_remove_tree(base, detached, state, record_as=child)
             continue
         if classify(child) == "directory":
-            _safe_remove_tree(base, child, state)
+            _safe_remove_tree(directory, child, state)
         else:
-            _safe_remove_file(base, child, state)
+            _safe_remove_file(directory, child, state)
 
 
 def _detach_under_construction_leases(

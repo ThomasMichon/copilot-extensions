@@ -228,6 +228,15 @@ def test_preserves_tool_dir_without_external_uv_or_with_unexpected_files(tmp_pat
     (app_b / "tool" / "custom-note.txt").write_text("keep", encoding="utf-8")
     _backdate(app_b / "tool", old)
 
+    # Launcher referencing <app>/tool/uv must protect tool/ even when external uv is on PATH.
+    app_c = home / ".agent-index"
+    (app_c / "tool").mkdir(parents=True)
+    (app_c / "tool" / "uv").write_bytes(b"uv")
+    (app_c / "service.sh").write_text(
+        f'#!/usr/bin/env bash\nexec "{app_c / "tool" / "uv"}" run service\n', encoding="utf-8"
+    )
+    _backdate(app_c / "tool", old)
+
     summary_no_uv = prune_disposable_legacy_runtimes(
         home, selector="legacy", clock=lambda: now, uv_on_path=lambda: None
     )
@@ -242,6 +251,8 @@ def test_preserves_tool_dir_without_external_uv_or_with_unexpected_files(tmp_pat
     assert summary.removed == (app_a / "tool",)
     assert not (app_a / "tool").exists()
     assert (app_b / "tool" / "custom-note.txt").read_text(encoding="utf-8") == "keep"
+    assert (app_c / "tool" / "uv").exists()
+    assert any(item["reason"] == "referenced-by-launcher" for item in summary.skipped)
 
 
 def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
@@ -263,6 +274,7 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
     released_old = new_mgr / "manager-source" / "runtime-sources" / "released" / ("3" * 32)
     checkout = new_mgr / "runtime-sources" / ("a" * 64) / "checkout"
     abandoned_acquire = new_mgr / "runtime-sources" / ("a" * 64) / ".acquire-stale"
+    compact_abandoned = new_mgr / "manager-source" / "s" / ".a-abandoned"
     for directory, ts in (
         (app_old, old_1),
         (app_in_window, in_prep_window),
@@ -270,6 +282,7 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
         (released_old, old_1),
         (checkout, old_1),
         (abandoned_acquire, old_1),
+        (compact_abandoned, old_1),
     ):
         directory.mkdir(parents=True)
         (directory / "marker.txt").write_text("data", encoding="utf-8")
@@ -338,6 +351,7 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
     assert app_in_window.exists()  # within 7200s preparation window
     assert not released_old.exists()
     assert not abandoned_acquire.exists()
+    assert not compact_abandoned.exists()
     assert app_newest.exists()
     assert checkout.exists()
     assert not legacy_rs_app.exists()
@@ -897,3 +911,25 @@ def test_update_orchestration_runs_non_fatal_post_update_prune(
     assert rc == 0
     assert calls == [(home, "new")]
     assert any("Legacy runtime pruning skipped" in msg for msg in messages)
+
+    # Returned PruneSummary.errors must also be surfaced without failing the update.
+    messages.clear()
+
+    def prune_with_errors(
+        target_home: Path, *, selector: str | None = None, **_kw: object
+    ) -> legacy_runtime_prune.PruneSummary:
+        return legacy_runtime_prune.PruneSummary(
+            removed=(),
+            skipped=(),
+            errors=({"path": str(target_home / "locked-slot"), "error": "PermissionError: busy"},),
+            budget_exhausted=False,
+        )
+
+    monkeypatch.setattr(
+        legacy_runtime_prune, "prune_disposable_legacy_runtimes", prune_with_errors
+    )
+    rc2 = update_orchestration.run_update_steps(
+        [], run_obj, version="1.0.0", fresh_manager=True  # type: ignore[arg-type]
+    )
+    assert rc2 == 0
+    assert any("deferred 1 path(s)" in msg and "PermissionError: busy" in msg for msg in messages)

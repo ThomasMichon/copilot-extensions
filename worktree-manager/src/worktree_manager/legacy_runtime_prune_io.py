@@ -15,8 +15,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .footprint_migration_copy import classify, first_indirect, indirect
+from .footprint_migration_state import suite_root
 
 _SCAN_CHECK_INTERVAL = 64
+VENDORED_TOOL_FILES = frozenset({"uv", "uvx", "uv.exe", "uvx.exe"})
+_LAUNCHER_SUFFIXES = (".ps1", ".sh", ".cmd", ".bat", ".env", ".service", ".plist")
+_MAX_LAUNCHER_BYTES = 256 * 1024
 
 
 class _IndirectPathError(RuntimeError):
@@ -490,3 +494,113 @@ def _read_selector_text(path: Path) -> str | None:
         raise ValueError(f"invalid selector file: {path}")
     value = path.read_text(encoding="utf-8").strip()
     return value or None
+
+
+def _has_external_uv(tool_dir: Path, state: _RunState) -> bool:
+    raw = state.uv_on_path()
+    if not raw:
+        return False
+    try:
+        uv_path = Path(raw).resolve()
+        tool_resolved = tool_dir.resolve()
+    except OSError:
+        return False
+    if not uv_path.is_file():
+        return False
+    try:
+        uv_path.relative_to(tool_resolved)
+    except ValueError:
+        return True
+    return False
+
+
+def _tool_dir_referenced_by_launchers(
+    app_root: Path, tool_dir: Path, state: _RunState
+) -> bool:
+    """Fail-closed check for launchers/scripts embedding ``<app_root>/tool/uv`` paths."""
+    needles = (
+        str(tool_dir).casefold(),
+        str(tool_dir).replace("\\", "/").casefold(),
+        "tool/uv",
+        "tool\\uv",
+    )
+    scan_dirs = [
+        app_root,
+        app_root / "bin",
+        app_root / "scripts",
+        suite_root(state.home) / "footprint-migration" / "legacy-shims-backups",
+    ]
+    for directory in scan_dirs:
+        if state.expired():
+            return True
+        if not os.path.lexists(directory):
+            continue
+        if not _is_contained_ordinary(state.home, directory) or classify(directory) != "directory":
+            return True
+        try:
+            for entry in _iter_scandir_bounded(directory, state):
+                path = Path(entry.path)
+                if indirect(path) or not entry.is_file(follow_symlinks=False):
+                    continue
+                folded = entry.name.casefold()
+                if directory == app_root and not folded.endswith(_LAUNCHER_SUFFIXES):
+                    continue
+                try:
+                    info = path.lstat()
+                    if info.st_size > _MAX_LAUNCHER_BYTES:
+                        continue
+                    text = path.read_text(encoding="utf-8", errors="ignore").casefold()
+                except OSError:
+                    return True
+                if any(needle in text for needle in needles):
+                    return True
+            if state.budget_exhausted:
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _prune_unused_tool_dir(app_root: Path, state: _RunState) -> None:
+    if state.exhausted():
+        return
+    tool_dir = app_root / "tool"
+    if not os.path.lexists(tool_dir):
+        return
+    if not _is_contained_ordinary(state.home, tool_dir):
+        state.skip(tool_dir, "indirect-path")
+        return
+    if classify(tool_dir) != "directory":
+        return
+    if not _has_external_uv(tool_dir, state):
+        state.skip(tool_dir, "no-external-uv")
+        return
+    if _tool_dir_referenced_by_launchers(app_root, tool_dir, state):
+        if not state.budget_exhausted:
+            state.skip(tool_dir, "referenced-by-launcher")
+        return
+    with _try_hold_file_lock(app_root / ".install.lock", create=False) as install_ok:
+        if not install_ok:
+            state.skip(tool_dir, "active-install-lock")
+            return
+        latest = _latest_mtime(tool_dir, state)
+        if latest is None or state.now - latest < state.min_age_seconds:
+            return
+        try:
+            for entry in _iter_scandir_bounded(tool_dir, state):
+                child = Path(entry.path)
+                if indirect(child):
+                    state.skip(tool_dir, "indirect-path")
+                    return
+                if not entry.is_file(follow_symlinks=False):
+                    state.skip(tool_dir, "unexpected-tool-content")
+                    return
+                if entry.name.casefold() not in VENDORED_TOOL_FILES:
+                    state.skip(tool_dir, "unexpected-tool-content")
+                    return
+            if state.budget_exhausted:
+                return
+        except OSError as exc:
+            state.error(tool_dir, exc)
+            return
+        _safe_remove_tree(app_root, tool_dir, state)

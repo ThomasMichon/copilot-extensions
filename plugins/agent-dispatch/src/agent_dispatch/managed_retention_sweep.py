@@ -70,38 +70,42 @@ def _rmdir_dir(path: Path) -> None:
         os.rmdir(path)
 
 
-def _any_materialize_lock_held(
-    root: Path,
-    *,
-    include_root_lock: bool,
-    monotonic: Callable[[], float],
-    deadline: float,
-) -> bool:
-    """Bounded probe of materialize locks; returns True conservatively on expiry or error."""
+def _discover_scoped_locks(
+    root: Path, *, monotonic: Callable[[], float], deadline: float
+) -> tuple[Path, ...] | None:
+    """Discover existing ``.materialize-<scope>.lock`` files outside ``_RootLock(root)``.
+
+    Returns ``None`` on deadline expiry or filesystem error so callers fail closed.
+    """
+    locks: list[Path] = []
     try:
         with os.scandir(root) as listing:
             checked = 0
             for entry in listing:
                 if checked % _SCAN_CHECK_INTERVAL == 0 and monotonic() >= deadline:
-                    return True
+                    return None
                 checked += 1
-                name = entry.name
-                if name == ".materialize.lock":
-                    if not include_root_lock:
-                        continue
-                elif not _SCOPED_LOCK_RE.fullmatch(name):
+                if not _SCOPED_LOCK_RE.fullmatch(entry.name):
                     continue
                 lock_path = Path(entry.path)
                 _reject_link(lock_path, description="managed runtime lock")
-                try:
-                    if is_locked(lock_path):
-                        return True
-                except OSError:
-                    return True
+                locks.append(lock_path)
     except FileNotFoundError:
-        return False
+        return ()
     except OSError:
-        return True
+        return None
+    return tuple(sorted(locks))
+
+
+def _any_lock_path_held(locks: tuple[Path, ...]) -> bool:
+    """O(k) lock probe over pre-discovered lock paths; performs no directory walks."""
+    for lock_path in locks:
+        _reject_link(lock_path, description="managed runtime lock")
+        try:
+            if is_locked(lock_path):
+                return True
+        except OSError:
+            return True
     return False
 
 
@@ -295,10 +299,6 @@ def _sweep_bucket(
         return
     if not stat.S_ISDIR(info.st_mode):
         return
-    if require_no_scoped_locks and _any_materialize_lock_held(
-        root, include_root_lock=True, monotonic=monotonic, deadline=deadline
-    ):
-        return
 
     candidates: list[Path] = []
     seen_keys: set[str] = set()
@@ -337,8 +337,21 @@ def _sweep_bucket(
             del observed[stale_key]
             observed_dirty[0] = True
 
-    if monotonic() >= deadline:
+    if not candidates or monotonic() >= deadline:
         return
+
+    # Discover scoped locks AFTER scanning .staging/ and OUTSIDE _RootLock(root).
+    # materialize() always acquires its persistent .materialize-<scope>.lock BEFORE
+    # creating a .staging/<uuid> directory, and scoped locks are never unlinked, so
+    # every candidate's owner lock is already present in ``scoped_locks``.
+    scoped_locks: tuple[Path, ...] = ()
+    if require_no_scoped_locks:
+        discovered = _discover_scoped_locks(root, monotonic=monotonic, deadline=deadline)
+        if discovered is None:
+            return
+        scoped_locks = discovered
+        if is_locked(root / ".materialize.lock") or _any_lock_path_held(scoped_locks):
+            return
 
     for candidate in sorted(candidates):
         if len(swept) >= max_entries or monotonic() >= deadline:
@@ -349,9 +362,7 @@ def _sweep_bucket(
             with _bounded_root_lock(root, monotonic=monotonic, deadline=deadline):
                 if monotonic() >= deadline:
                     return
-                if require_no_scoped_locks and _any_materialize_lock_held(
-                    root, include_root_lock=False, monotonic=monotonic, deadline=deadline
-                ):
+                if require_no_scoped_locks and _any_lock_path_held(scoped_locks):
                     return
                 _assert_safe_descendant(
                     root, candidate, description=f"managed {bucket_name} debris"

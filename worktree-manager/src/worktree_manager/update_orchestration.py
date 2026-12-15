@@ -197,6 +197,20 @@ def run_update_steps(
                         f"Pruned {len(pruned.removed)} disposable legacy runtime "
                         f"artifact(s){suffix}"
                     )
+                if pruned.errors:
+                    sample = "; ".join(
+                        f"{Path(item['path']).name}: {item['error']}"
+                        for item in pruned.errors[:3]
+                    )
+                    more = (
+                        f" (+{len(pruned.errors) - 3} more)"
+                        if len(pruned.errors) > 3
+                        else ""
+                    )
+                    run.say(
+                        f"Legacy runtime pruning deferred {len(pruned.errors)} "
+                        f"path(s) due to filesystem error(s): {sample}{more}"
+                    )
             except Exception as error:  # noqa: BLE001 - post-update pruning never fails an update
                 run.say(f"Legacy runtime pruning skipped: {error}")
     if su.action == "auth_required" and rc in (0, 3, 5):
