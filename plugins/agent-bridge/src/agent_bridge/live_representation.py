@@ -58,6 +58,12 @@ from .live_turn_state import (
     subagent_id as subagent_id,
 )
 
+from .live_memory_bounds import (
+    MAX_REPRESENTED_EVENTS as _MAX_REPRESENTED_EVENTS,
+    bound_raw_input as _bound_raw_input,
+    bound_text as _text,
+)
+
 # Bound on the per-session set of ingested event ids used to dedup redelivery.
 # A session's live tail rarely revisits an id older than a few thousand events,
 # so a bounded FIFO caps memory without weakening the dedup in practice.
@@ -65,13 +71,6 @@ _SEEN_ID_CAP = 4096
 #: How long an ingest that raced an alias waits for that merge to finish copying
 #: before it decides whether its event was copied (``LiveEventStore._land``).
 LATE_APPEND_MERGE_WAIT = 5.0
-
-
-def _text(value: Any) -> str | None:
-    """Coerce a possibly-missing SDK text field to a non-empty str, or None."""
-    if isinstance(value, str) and value:
-        return value
-    return None
 
 
 # The body is literal (only attribute values are escaped), so it can itself
@@ -218,7 +217,7 @@ def translate_sdk_event(
                 "tool_call_id": tool_call_id,
                 "title": name,
                 "kind": name,
-                "raw_input": d.get("arguments"),
+                "raw_input": _bound_raw_input(d.get("arguments")),
             }),
         )]
 
@@ -547,7 +546,8 @@ class LiveEventStore:
                     session_id=session_id,
                     worktree_id=worktree_id,
                     telemetry_source="represented",
-                )  # db=None -> in-memory only
+                    max_events=_MAX_REPRESENTED_EVENTS,
+                )  # db=None -> bounded in-memory tail only
                 log.bind_consumer_telemetry(LEGACY if self._telemetry_legacy else None)
                 self._logs[session_id] = log
             elif worktree_id is not None:
@@ -675,6 +675,15 @@ class LiveEventStore:
                     gone |= extra
                 for key in [k for k, (c, _) in self._merged_history.items() if k in gone or c in gone]:
                     del self._merged_history[key]
+
+    @_store_operation
+    def prune_orphans(self, active_session_ids: set[str]) -> int:
+        """Drop in-memory logs whose session registrations were purged."""
+        with self._lock:
+            stale = [sid for sid in self._logs if sid not in active_session_ids]
+        for sid in stale:
+            self.drop(sid)
+        return len(stale)
 
     def _mark_seen(self, session_id: str, event_id: str) -> bool:
         """Record ``event_id`` for ``session_id``; return True if it is new.

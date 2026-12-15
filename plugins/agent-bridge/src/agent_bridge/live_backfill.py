@@ -119,6 +119,18 @@ class HistoryBackfill:
             count += store.ingest(session_id, batch, worktree_id=worktree_id)
         return count, True
 
+    def prune_orphans(self, active_session_ids: set[str]) -> int:
+        """Forget backfill bookkeeping for sessions purged from ``live_sessions``."""
+        with self._lock:
+            removed = 0
+            for sid in [k for k in self._pending if k not in active_session_ids]:
+                self._pending.pop(sid, None)
+                removed += 1
+            for sid in [k for k in self._done if k not in active_session_ids]:
+                self._done.discard(sid)
+                removed += 1
+            return removed
+
 
 def backfill(app_state: Any) -> HistoryBackfill:
     """The app's backfill registry (created on first use)."""

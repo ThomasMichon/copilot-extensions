@@ -55,6 +55,9 @@ class SseEvent:
     timestamp: float = field(default_factory=time.time)
 
 
+_MAX_OPEN_TOOL_CALLS = 1024
+
+
 class EventLog:
     """Thread-safe append-only event log for a single session.
 
@@ -71,7 +74,11 @@ class EventLog:
         acp_session_id: str | None = None,
         worktree_id: str | None = None,
         telemetry_source: str = "owned",
+        max_events: int | None = None,
     ) -> None:
+        if max_events is not None and max_events <= 0:
+            raise ValueError("max_events must be positive")
+        self._max_events = max_events
         self._events: list[SseEvent] = []
         self._open_tool_calls: dict[str, SseEvent] = {}
         self._lock = Lock()
@@ -245,6 +252,8 @@ class EventLog:
             self._next_id += 1
             evt = SseEvent(id=event_id, event=event_type, data=data, timestamp=ts)
             self._events.append(evt)
+            if self._max_events is not None and len(self._events) > self._max_events:
+                del self._events[: len(self._events) - self._max_events]
             self._observe_tool_start(evt)
             self._track_tool_event(evt)
             waiters = list(self._waiters)
@@ -454,7 +463,9 @@ class EventLog:
             head_limit = (
                 durable_head if durable_head is not None else self._events[-1].id
             )
-            visible_count = min(len(self._events), max(0, head_limit))
+            visible_count = bisect_right(
+                self._events, head_limit, key=lambda event: event.id
+            )
             if visible_count <= 0:
                 return (None, 0, [])
             continuity = self._telemetry.log_epoch or None
@@ -465,7 +476,9 @@ class EventLog:
                 start = max(0, visible_count - limit)
                 rows = list(self._events[start:visible_count])
             else:
-                start = max(0, after)
+                start = bisect_right(
+                    self._events, after, 0, visible_count, key=lambda event: event.id
+                )
                 end = min(visible_count, start + limit)
                 rows = list(self._events[start:end])
             return (continuity, head, rows)
@@ -484,9 +497,7 @@ class EventLog:
             continuity = (
                 (self._telemetry.log_epoch or None) if self._events else None
             )
-            end = min(len(self._events), max(0, before - 1))
-            while end > 0 and self._events[end - 1].id >= before:
-                end -= 1
+            end = bisect_left(self._events, before, key=lambda event: event.id)
             start = max(0, end - max(0, limit))
             return (continuity, list(self._events[start:end]), start > 0)
 
@@ -572,17 +583,21 @@ class EventLog:
                 if durable_head is not None
                 else (self._events[-1].id if self._events else 0)
             )
-            visible_count = min(len(self._events), max(0, head_limit))
+            visible_count = bisect_right(
+                self._events, head_limit, key=lambda event: event.id
+            )
             continuity = (
                 (self._telemetry.log_epoch or None)
                 if visible_count > 0
                 else None
             )
             event = None
-            if 1 <= event_id <= visible_count:
-                candidate = self._events[event_id - 1]
-                if candidate.id == event_id:
-                    event = candidate
+            if event_id >= 1 and visible_count > 0:
+                idx = bisect_left(
+                    self._events, event_id, 0, visible_count, key=lambda ev: ev.id
+                )
+                if idx < visible_count and self._events[idx].id == event_id:
+                    event = self._events[idx]
             return (continuity, event)
 
     def active_tool_call(
@@ -631,7 +646,10 @@ class EventLog:
             return
         tool_call_id = event.data.get("tool_call_id") or ""
         if event.event == "tool_call_start":
+            self._open_tool_calls.pop(tool_call_id, None)
             self._open_tool_calls[tool_call_id] = event
+            while len(self._open_tool_calls) > _MAX_OPEN_TOOL_CALLS:
+                self._open_tool_calls.pop(next(iter(self._open_tool_calls)))
         elif event.event == "tool_call_update":
             status = event.data.get("status")
             if status and str(status).lower() in _TERMINAL_TOOL_STATUSES:
