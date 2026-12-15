@@ -11,7 +11,7 @@ agent-codespaces).
 
 agent-worktrees is not importable from the bridge daemon venv. The legacy
 lane is a minimal, guarded YAML read of the committed files. The layered lane
-(:func:`declared_related_plugins`, used by container and local Dev Box
+(:func:`declared_related_plugins`, used by container, SSH and local Dev Box
 preparation) first asks the agent-worktrees CLI for its grafted
 ``related list --json`` view, so plugin-contributed, canonical and
 machine/knowledge layers are honored with agent-worktrees' own precedence.
@@ -403,11 +403,11 @@ def _read_layered_related(anchor: Path) -> list[dict[str, Any]] | None:
     return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else None
 
 
-def _layered_entry(rows: list[dict[str, Any]], target: str) -> dict[str, Any] | None:
-    """The entry named ``target``, else the first whose venue repo is ``target``."""
+def _layered_entry(rows: list[dict[str, Any]], targets: set[str], target: str) -> dict[str, Any] | None:
+    """The entry matching ``targets`` by name, else the first whose venue repo is ``target``."""
     for row in rows:
         name = row.get("name")
-        if isinstance(name, str) and name.lower() == target:
+        if isinstance(name, str) and name.lower() in targets:
             return row
     return next((row for row in rows if any(r.lower() == target for r in _entry_repos(row))), None)
 
@@ -417,7 +417,10 @@ def _supported_view(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]] |
     return rows if rows and all("plugins" in row for row in rows) else None
 
 
-def declared_related_plugins(repo: str | None, anchors: Iterable[Path] | None = None) -> list[PluginRef]:
+def declared_related_plugins(
+    repo: str | None, anchors: Iterable[Path] | None = None,
+    *, match_registered_remote: bool = False,
+) -> list[PluginRef]:
     """Related-repo plugins for ``repo`` from each anchor's layered view, in order.
 
     A view that publishes ``plugins`` is authoritative for its anchor: the
@@ -430,12 +433,19 @@ def declared_related_plugins(repo: str | None, anchors: Iterable[Path] | None = 
     :func:`related_plugins_for_repo`. ``[]`` when nothing matches.
     """
     anchors = None if anchors is None else list(anchors)
-    selection = layered_related_selection(repo, anchors)
-    return selection if selection is not None else related_plugins_for_repo(repo, anchors=anchors)
+    selection = layered_related_selection(
+        repo, anchors, match_registered_remote=match_registered_remote,
+    )
+    if selection is not None:
+        return selection
+    if match_registered_remote:
+        return related_plugins_for_repo(repo, anchors=anchors, match_registered_remote=True)
+    return related_plugins_for_repo(repo, anchors=anchors)
 
 
 def layered_related_selection(
     repo: str | None, anchors: Iterable[Path] | None = None,
+    *, match_registered_remote: bool = False,
 ) -> list[PluginRef] | None:
     """The selection a layered view decides for ``repo``; ``None`` leaves it to the committed lane.
 
@@ -445,17 +455,19 @@ def layered_related_selection(
     if not repo:
         return None
     target = repo.strip().lower()
+    project = _registered_project(repo.strip()) if match_registered_remote else None
+    targets = {target, *([project.lower()] if project else [])}
     layered = False
     roots = _planning(anchors)[0]
     for anchor in roots:
         rows = _supported_view(_read_layered_related(anchor))
         if rows is None:
-            refs = _document_plugins(_load_yaml(anchor / _RELATED_REL), {target}, target)
+            refs = _document_plugins(_load_yaml(anchor / _RELATED_REL), targets, target)
             if refs is not None:
                 return refs if layered else None
             continue
         layered = True
-        entry = _layered_entry(rows, target)
+        entry = _layered_entry(rows, targets, target)
         if entry is not None:
             return _parse_plugin_items(entry["plugins"])
     if not layered:
@@ -464,7 +476,7 @@ def layered_related_selection(
     # consults only external topology documents, never the anchors' files.
     external = {_path_key(anchor): docs for anchor, docs in _topologies()}
     for document in _unique(doc for root in roots for doc in external.get(_path_key(root), ())):
-        refs = _document_plugins(_load_yaml(document / _RELATED_REL), {target}, target)
+        refs = _document_plugins(_load_yaml(document / _RELATED_REL), targets, target)
         if refs is not None:
             return refs
     return []

@@ -1,4 +1,4 @@
-"""Layered related-repo plugin selection for container and local Dev Box workers."""
+"""Layered related-repo plugin selection for container, SSH and local Dev Box workers."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
@@ -278,31 +278,147 @@ async def test_local_devbox_stages_layered_plugins(tmp_path: Path, monkeypatch: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("venue", ["codespace", "ssh"])
-async def test_codespace_and_ssh_plans_keep_committed_lane(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, venue: str,
+async def test_ssh_stages_layered_plugins(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agent_bridge import ssh_plugin_preparation
+    from agent_bridge.spawn_target import SpawnTarget
+
+    root = _controller(tmp_path, monkeypatch, "related: {}\n")
+    observed = _capture_plan(monkeypatch)
+    checkout = tmp_path / "checkout"
+    (checkout / ".git").mkdir(parents=True)
+
+    async def fake_run_python(_manager: Any, _target: Any, program: str, **_kw: Any) -> str:
+        import json
+
+        resolved = str(checkout.resolve())
+        if "__VENUE_CHECKOUT__" in program:
+            return "__VENUE_CHECKOUT__" + json.dumps({
+                "requested_cwd": str(checkout),
+                "cwd": resolved,
+                "applicable": True,
+                "repository_root": resolved,
+            }) + "\n"
+        return (
+            "__VENUE_PLUGINS__{}\n"
+            + "__VENUE_PLUGIN_CONTEXT__"
+            + json.dumps({
+                "version": 1,
+                "cwd": resolved,
+                "repository_root": resolved,
+                "plugins": [],
+                "logical_payloads": {},
+            })
+            + "\n"
+        )
+
+    monkeypatch.setattr(ssh_plugin_preparation, "_run_python", fake_run_python)
+    monkeypatch.setattr(ssh_plugin_preparation, "build_prepare_python", lambda *_a, **_kw: "PREPARE")
+    monkeypatch.setattr(
+        "agent_bridge.venue_plugins.resolve_controller_cwd",
+        AsyncMock(return_value=str(root)),
+    )
+    target = SpawnTarget(type="ssh", host="synthetic-host", cwd=str(checkout), project="product")
+    assert await ssh_plugin_preparation.prepare_ssh_plugins(target, cast("Any", SimpleNamespace()), environment={}) == []
+    assert observed == [[_SELECTED]]
+
+
+def test_layered_selection_matches_registered_remote_and_refuses_ambiguous(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_bridge.venue_plugins import prepare_venue_plugins, venue_plugin_plan
+    registry = tmp_path / "repos.yaml"
+    registry.write_text(
+        "repos:\n  product:\n    remote: https://github.com/example/project.git\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(rp, "_REPOS_YAML", registry)
+    _write_related(tmp_path, "related: {}\n")
+    seen = _serve(monkeypatch, {tmp_path: _LAYERED_ROWS})
+
+    assert rp.declared_related_plugins(
+        "example/project", [tmp_path], match_registered_remote=True,
+    ) == [PluginRef("dev-locally@synthetic")]
+    assert seen == [tmp_path]
+
+    registry.write_text(
+        "repos:\n  first:\n    remote: https://github.com/example/project.git\n"
+        "  second:\n    remote: git@github.com:example/project.git\n",
+        encoding="utf-8",
+    )
+    seen.clear()
+    with pytest.raises(RuntimeError, match="multiple registered projects"):
+        rp.declared_related_plugins("example/project", [tmp_path], match_registered_remote=True)
+    assert seen == []
+
+
+@pytest.mark.parametrize(("prefix", "expected_layered"), [
+    ("container", True),
+    ("ssh", True),
+    ("codespace", False),
+])
+def test_cli_mode_uses_layered_plugins_for_container_and_ssh_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, prefix: str, expected_layered: bool,
+) -> None:
+    from agent_bridge import cli_mode_provider
+
+    root = tmp_path / "controller"
+    (root / ".git").mkdir(parents=True)
+    _write_related(root, _LEGACY)
+    monkeypatch.chdir(root)
+    monkeypatch.setattr("agent_bridge.local_cache_refresh._checkout_root", lambda _p: root)
+    monkeypatch.setattr(rp, "control_plane_anchors", lambda: [])
+    queried = _serve(monkeypatch, {root: _LAYERED_ROWS})
+    registry = tmp_path / "repos.yaml"
+    registry.write_text(
+        "repos:\n  product:\n    remote: https://github.com/example/project.git\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(rp, "_REPOS_YAML", registry)
+    monkeypatch.setattr("agent_bridge.cli_mode_provider.shutil.which", lambda name: f"/bin/{name}")
+
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **_kw: Any) -> SimpleNamespace:
+        calls.append(argv)
+        if argv[1] == "namespace-target-repo":
+            repo = "example/project" if prefix == "ssh" else "product"
+            return SimpleNamespace(returncode=0, stdout=repo)
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr("agent_bridge.cli_mode_provider.subprocess.run", run)
+    with pytest.raises(SystemExit) as result:
+        cli_mode_provider._cmd_create_cli(f"{prefix}:example", None, None)
+    assert result.value.code == 0
+    launch = calls[1]
+    if expected_layered:
+        assert queried == [root]
+        assert "--stage-plugin" in launch and "dev-locally@synthetic" in launch
+        assert "legacy@synthetic" not in launch
+    else:
+        assert queried == []
+        assert "--stage-plugin" in launch and "legacy@synthetic" in launch
+        assert "dev-locally@synthetic" not in launch
+
+
+@pytest.mark.asyncio
+async def test_codespace_plan_keeps_committed_lane(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.venue_plugins import prepare_venue_plugins
 
     root = _controller(tmp_path, monkeypatch, _LEGACY)
     observed = _capture_plan(monkeypatch)
     queried = _serve(monkeypatch, {root: _LAYERED_ROWS})
     legacy = {"source": "legacy@synthetic", "enable": True}
-    if venue == "ssh":
-        plan = await venue_plugin_plan({"repo": "product"}, controller_cwd=str(root))
-    else:
-        provider = AsyncMock(return_value=(0, '{"plugins": []}', ""))
-        monkeypatch.setattr("agent_bridge.session_host.container_transport._run_provider", provider)
-        monkeypatch.setattr("agent_bridge.transport._reresolve_stale_interpreter", lambda argv: argv)
-        monkeypatch.setattr("agent_bridge.venue_plugins.build_prepare_script", lambda *_a: "PREPARE")
-        transport = SimpleNamespace(
-            boundary="codespace", run=AsyncMock(return_value=(0, "__VENUE_PLUGINS__{}", "")),
-        )
-        await prepare_venue_plugins(
-            {"name": "example", "repo": "product", "provider_command": ["provider"]},
-            transport, "/selected", controller_cwd=str(root),
-        )
-        plan = {"plugins": observed[0]}
+    provider = AsyncMock(return_value=(0, '{"plugins": []}', ""))
+    monkeypatch.setattr("agent_bridge.session_host.container_transport._run_provider", provider)
+    monkeypatch.setattr("agent_bridge.transport._reresolve_stale_interpreter", lambda argv: argv)
+    monkeypatch.setattr("agent_bridge.venue_plugins.build_prepare_script", lambda *_a: "PREPARE")
+    transport = SimpleNamespace(
+        boundary="codespace", run=AsyncMock(return_value=(0, "__VENUE_PLUGINS__{}", "")),
+    )
+    await prepare_venue_plugins(
+        {"name": "example", "repo": "product", "provider_command": ["provider"]},
+        transport, "/selected", controller_cwd=str(root),
+    )
     assert queried == []
     assert observed == [[legacy]]
-    assert plan["plugins"] == [legacy]
