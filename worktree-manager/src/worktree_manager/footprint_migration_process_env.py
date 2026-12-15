@@ -94,22 +94,22 @@ def _read_windows_process_context(
             _ctypes.byref(env_size), _ctypes.sizeof(env_size), _ctypes.byref(read),
         ):
             return None
-        byte_count = min(int(env_size.value), _MAX_ENVIRONMENT_BYTES)
-        if byte_count <= 0 or byte_count % 2:
+        byte_count = int(env_size.value)
+        if byte_count <= 0 or byte_count > _MAX_ENVIRONMENT_BYTES or byte_count % 2:
             return None
         buffer = _ctypes.create_string_buffer(byte_count)
         if not kernel.ReadProcessMemory(
             handle, env_ptr.value, buffer, byte_count, _ctypes.byref(read),
-        ):
+        ) or int(read.value) != byte_count:
             return None
-        usable = int(read.value) - (int(read.value) % 2)
         try:
-            text = buffer.raw[:usable].decode("utf-16-le")
+            text = buffer.raw[:byte_count].decode("utf-16-le")
         except UnicodeError:
             return None
         end = text.find("\x00\x00")
-        if end != -1:
-            text = text[:end]
+        if end == -1:
+            return None
+        text = text[:end]
         result: dict[str, str] = {}
         for item in text.split("\x00"):
             if "=" in item and not item.startswith("="):

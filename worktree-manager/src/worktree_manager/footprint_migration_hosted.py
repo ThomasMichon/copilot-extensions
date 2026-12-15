@@ -487,19 +487,41 @@ def _decorators_are_stateless(
 
 
 def _catalog_cache_is_stateless(
-    server: Any, source_path: Path, home: Path, migrated_roots: Sequence[Path],
+    server: Any,
+    source_path: Path,
+    profile_home: Path,
+    mcp_homes: Sequence[Path],
+    migrated_roots: Sequence[Path],
 ) -> bool:
     if not isinstance(server, dict):
         return True
     cache = server.get("catalog_cache")
-    if not isinstance(cache, dict):
+    if cache is None or cache is False:
         return True
-    raw_path = cache.get("path")
+    if cache is True:
+        enabled, raw_path = True, None
+    elif isinstance(cache, dict):
+        enabled = bool(cache.get("enabled", False))
+        raw_path = cache.get("path")
+    else:
+        return False
     if raw_path is None or raw_path == "":
+        if not enabled:
+            return True
+        # Validate default <AGENT_MCP_HOME>/catalog-cache against symlink/junction redirection.
+        for mcp_home in mcp_homes:
+            default_dir = mcp_home / "catalog-cache"
+            real = _resolve_real_path(default_dir)
+            if real is None:
+                return False
+            if _path_outside_migrated_roots(default_dir, migrated_roots):
+                continue
+            if "catalog-cache" not in {part.casefold() for part in real.parts}:
+                return False
         return True
     if not isinstance(raw_path, str):
         return False
-    expanded = _expand_path(raw_path.strip(), home)
+    expanded = _expand_path(raw_path.strip(), profile_home)
     if not expanded.is_absolute():
         expanded = source_path.parent / expanded
     real = _resolve_real_path(expanded)
@@ -514,21 +536,29 @@ def _catalog_cache_is_stateless(
 
 
 def _mapping_is_stateless(
-    data: Mapping[str, Any], source_path: Path, home: Path, migrated_roots: Sequence[Path],
+    data: Mapping[str, Any],
+    source_path: Path,
+    profile_home: Path,
+    mcp_homes: Sequence[Path],
+    migrated_roots: Sequence[Path],
 ) -> bool:
-    if not _decorators_are_stateless(data.get("decorators"), home, migrated_roots):
+    if not _decorators_are_stateless(data.get("decorators"), profile_home, migrated_roots):
         return False
-    if not _catalog_cache_is_stateless(data.get("server"), source_path, home, migrated_roots):
+    if not _catalog_cache_is_stateless(
+        data.get("server"), source_path, profile_home, mcp_homes, migrated_roots,
+    ):
         return False
     routing = data.get("routing")
     if isinstance(routing, dict) and isinstance(routing.get("targets"), dict):
         for target_cfg in routing["targets"].values():
             if not isinstance(target_cfg, dict):
                 return False
-            if not _decorators_are_stateless(target_cfg.get("decorators"), home, migrated_roots):
+            if not _decorators_are_stateless(
+                target_cfg.get("decorators"), profile_home, migrated_roots,
+            ):
                 return False
             if not _catalog_cache_is_stateless(
-                target_cfg.get("server"), source_path, home, migrated_roots,
+                target_cfg.get("server"), source_path, profile_home, mcp_homes, migrated_roots,
             ):
                 return False
     return True
@@ -545,22 +575,41 @@ def _env_get(env: Mapping[str, str], name: str) -> str | None:
     return None
 
 
+def _process_profile_home(env: Mapping[str, str]) -> Path | None:
+    """Resolve the running process's own profile home from its environment, or ``None``."""
+    raw: str | None = None
+    if os.name == "nt":
+        raw = _env_get(env, "USERPROFILE") or _env_get(env, "HOME")
+        if not raw:
+            drive = _env_get(env, "HOMEDRIVE")
+            hpath = _env_get(env, "HOMEPATH")
+            if drive and hpath:
+                raw = drive + hpath
+    else:
+        raw = _env_get(env, "HOME")
+    if not raw:
+        return None
+    candidate = Path(raw)
+    if not candidate.is_absolute():
+        return None
+    return Path(os.path.abspath(raw))
+
+
 def _effective_mcp_homes(
-    env: Mapping[str, str], home: Path, *, is_wrapper: bool,
+    env: Mapping[str, str], profile_home: Path, *, is_wrapper: bool,
 ) -> tuple[Path, ...] | None:
     """Return the effective ``AGENT_MCP_HOME`` root(s) for a process, or ``None`` if ambiguous."""
     raw = _env_get(env, "AGENT_MCP_HOME")
     if raw:
-        # Match agent_mcp.home.default_home_dir(): AGENT_MCP_HOME is literal path text
-        # (never '~'-expanded), so relative values like '~/tenant' depend on unknown cwd.
-        candidate = Path(raw)
-        if not candidate.is_absolute():
+        # Match agent_mcp.home.default_home_dir(): literal path text (no '~' expansion),
+        # lexically normalized via os.path.abspath so '/x/link/../state' collapses identically.
+        if not Path(raw).is_absolute():
             return None
-        return (candidate,)
-    legacy = home / ".agent-mcp"
+        return (Path(os.path.abspath(raw)),)
+    legacy = profile_home / ".agent-mcp"
     if is_wrapper:
         # A launcher wrapper may run runtime-gate into either footprint.
-        return (legacy, suite_root(home) / "apps" / "agent-mcp")
+        return (legacy, suite_root(profile_home) / "apps" / "agent-mcp")
     return (legacy,)
 
 
@@ -736,13 +785,17 @@ class HostedSessionCache:
             self._record_backoff(backoff_key, now)
             return False
         env, started_epoch_ns = ctx
-        mcp_homes = _effective_mcp_homes(env, home, is_wrapper=is_wrapper)
+        profile_home = _process_profile_home(env)
+        if profile_home is None:
+            self._record_backoff(backoff_key, now)
+            return False
+        mcp_homes = _effective_mcp_homes(env, profile_home, is_wrapper=is_wrapper)
         if mcp_homes is None:
             self._record_backoff(backoff_key, now)
             return False
         roots = self._roots_for(home, migrated_roots)
         verdict_key = (
-            _norm_path(home), target, tuple(_norm_path(h) for h in mcp_homes),
+            _norm_path(profile_home), target, tuple(_norm_path(h) for h in mcp_homes),
             tuple(_norm_path(r) for r in roots),
         )
         entry = self._verdicts.get(verdict_key)
@@ -750,7 +803,7 @@ class HostedSessionCache:
             if _stat_fingerprint(entry.watched_paths) == entry.fingerprint:
                 return entry.verdict and entry.max_mtime_ns < started_epoch_ns
         verdict, watched, resolved, max_mtime_ns = _evaluate_mcp_bridge(
-            target, home, mcp_homes, roots,
+            target, profile_home, mcp_homes, roots,
         )
         if not resolved:
             self._record_backoff(backoff_key, now)
@@ -784,35 +837,53 @@ class HostedSessionCache:
         )
 
 
-def _mtime_ns_if_exists(path: Path) -> int:
-    try:
-        return path.stat().st_mtime_ns
-    except FileNotFoundError:
-        return -1
-    except OSError:
-        return sys.maxsize
+def _declaration_mtime_and_ancestor(path: Path) -> tuple[int, Path]:
+    """Return ``(mtime_ns, existing_path)`` using nearest existing ancestor when absent.
+
+    Preserves removal/rename evidence when ``overrides/`` or a canonical bridge
+    directory is deleted after process startup.
+    """
+    current = path
+    while True:
+        try:
+            return current.stat().st_mtime_ns, current
+        except FileNotFoundError:
+            parent = current.parent
+            if parent == current:
+                return sys.maxsize, current
+            current = parent
+        except OSError:
+            return sys.maxsize, current
 
 
 def _evaluate_mcp_bridge(
-    target: str, home: Path, mcp_homes: Sequence[Path], migrated_roots: Sequence[Path],
+    target: str,
+    profile_home: Path,
+    mcp_homes: Sequence[Path],
+    migrated_roots: Sequence[Path],
 ) -> tuple[bool, list[Path], bool, int]:
     """Return ``(is_stateless, watched_paths, target_resolved, max_declaration_mtime_ns)``."""
     candidates, watched_dirs, startup_dirs = _resolve_mcp_config_candidates(
-        target, home, mcp_homes,
+        target, profile_home, mcp_homes,
     )
     if not candidates:
         return False, watched_dirs, False, sys.maxsize
     override_dirs = [mcp_home / "overrides" for mcp_home in mcp_homes]
     watched: list[Path] = [*watched_dirs, *override_dirs]
-    max_mtime = max(
-        (_mtime_ns_if_exists(path) for path in (*startup_dirs, *override_dirs)),
-        default=-1,
-    )
+    max_mtime = -1
+    for dir_path in (*startup_dirs, *override_dirs):
+        mtime, existing = _declaration_mtime_and_ancestor(dir_path)
+        max_mtime = max(max_mtime, mtime)
+        if existing != dir_path:
+            watched.append(existing)
     for path in candidates:
         watched.append(path)
-        max_mtime = max(max_mtime, _mtime_ns_if_exists(path))
+        mtime, _existing = _declaration_mtime_and_ancestor(path)
+        max_mtime = max(max_mtime, mtime)
         data = _read_mapping(path)
-        if data is None or not _mapping_is_stateless(data, path, home, migrated_roots):
+        if data is None or not _mapping_is_stateless(
+            data, path, profile_home, mcp_homes, migrated_roots,
+        ):
             return False, watched, True, max_mtime
         oid = _overlay_id(data, path)
         if not oid:
@@ -823,11 +894,12 @@ def _evaluate_mcp_bridge(
                 watched.append(opath)
                 if not opath.exists():
                     continue
-                max_mtime = max(max_mtime, _mtime_ns_if_exists(opath))
+                omtime, _oexisting = _declaration_mtime_and_ancestor(opath)
+                max_mtime = max(max_mtime, omtime)
                 overlay = _read_mapping(opath)
                 # CatalogSnapshotStore resolves relative override paths against the original config.
                 if overlay is None or not _mapping_is_stateless(
-                    overlay, path, home, migrated_roots,
+                    overlay, path, profile_home, mcp_homes, migrated_roots,
                 ):
                     return False, watched, True, max_mtime
     return True, watched, True, max_mtime

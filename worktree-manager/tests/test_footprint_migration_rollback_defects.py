@@ -1739,11 +1739,30 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         mcp_root / "overrides" / "nested-demo.yaml",
         "server:\n  catalog_cache:\n    enabled: true\n    path: ../../snapshot.json\n",
     )
-    # Custom AGENT_MCP_HOME tenant override enabling storage.
+    # Custom AGENT_MCP_HOME tenant override enabling storage (also exercised via '/link/../tenant'
+    # lexical abspath normalization where 'link' points outside mcp_root).
     tenant_home = mcp_root / "tenant"
     write(
         tenant_home / "overrides" / "example.yaml",
         "decorators:\n  - type: storage\n",
+    )
+    elsewhere = home / "elsewhere"
+    elsewhere.mkdir(parents=True, exist_ok=True)
+    link_directory(mcp_root / "link", elsewhere)
+    # Alternate process profile whose own ~/.agent-mcp/overrides/example.yaml enables storage.
+    other_profile = home / "other-profile"
+    write(
+        other_profile / ".agent-mcp" / "overrides" / "example.yaml",
+        "decorators:\n  - type: storage\n",
+    )
+    # Default catalog_cache: true redirected via symlink/junction into ~/.agent-mcp/bridges.
+    redirected_cache_home = home / "redirected-cache-home"
+    redirected_cache_home.mkdir(parents=True, exist_ok=True)
+    link_directory(redirected_cache_home / "catalog-cache", mcp_root / "bridges")
+    default_cache_cfg = home / "configs" / "default-cache.mcp.yaml"
+    write(
+        default_cache_cfg,
+        "name: default-cache\nserver:\n  type: stdio\n  command: [echo]\n  catalog_cache: true\n",
     )
     bad_cache_cfg = home / "configs" / "custom-cache.mcp.yaml"
     write(
@@ -1754,22 +1773,31 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
     named_cfg = mcp_root / "bridges" / "named.yaml"
     write(named_cfg, "name: named\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
 
-    # Synthetic PIDs have no real OS process: default synthetic start time is after config setup
-    # (steady state), while specific PIDs exercise custom AGENT_MCP_HOME, '~/tenant' literal
-    # relative refusal, post-startup config mutation, and unreadable-env fail-closed behavior.
+    # Synthetic PIDs have no real OS process: default synthetic env carries the owner's profile
+    # with a start time after config setup (steady state), while specific PIDs exercise custom
+    # AGENT_MCP_HOME, '~/tenant' literal refusal, '/link/../tenant' abspath normalization,
+    # alternate process profile, redirected default catalog-cache, post-startup edits, and
+    # unreadable/profileless env fail-closed behavior.
+    base_env = {"HOME": str(home), "USERPROFILE": str(home)}
     steady_start_ns = time.time_ns() + 10_000_000_000
     pre_edit_start_ns = stateless_cfg.stat().st_mtime_ns - 10_000_000_000
     custom_contexts: dict[int, tuple[dict[str, str], int] | None] = {
-        32028: ({"AGENT_MCP_HOME": str(tenant_home)}, steady_start_ns),
+        32028: ({**base_env, "AGENT_MCP_HOME": str(tenant_home)}, steady_start_ns),
         32029: None,  # unreadable process environment -> fail closed
-        32030: ({"AGENT_MCP_HOME": "relative-home"}, steady_start_ns),  # relative -> fail closed
-        32037: ({"AGENT_MCP_HOME": "~/tenant"}, steady_start_ns),  # literal '~' -> fail closed
-        32038: ({}, pre_edit_start_ns),  # config edited after process started -> fail closed
+        32030: ({**base_env, "AGENT_MCP_HOME": "relative-home"}, steady_start_ns),
+        32037: ({**base_env, "AGENT_MCP_HOME": "~/tenant"}, steady_start_ns),
+        32038: (base_env, pre_edit_start_ns),  # config edited after process started -> fail closed
+        32040: ({**base_env, "AGENT_MCP_HOME": str(mcp_root / "link" / ".." / "tenant")}, steady_start_ns),
+        32041: ({"HOME": str(other_profile), "USERPROFILE": str(other_profile)}, steady_start_ns),
+        32042: ({}, steady_start_ns),  # missing HOME/USERPROFILE -> fail closed
+        32043: ({**base_env, "AGENT_MCP_HOME": str(redirected_cache_home)}, steady_start_ns),
     }
     monkeypatch.setattr(
         hosted_mod,
         "read_process_context",
-        lambda proc: custom_contexts[proc.pid] if proc.pid in custom_contexts else ({}, steady_start_ns),
+        lambda proc: (
+            custom_contexts[proc.pid] if proc.pid in custom_contexts else (base_env, steady_start_ns)
+        ),
     )
 
     mcp_win_py = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "python.exe")
@@ -2099,6 +2127,26 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
                 "agent_mcp -- setup"
             ),
         ),
+        # Lexical abspath normalization of AGENT_MCP_HOME='/.../link/../tenant' finds tenant override.
+        ProcessInfo(
+            pid=32040, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Alternate process profile's own overrides enable storage -> fail closed.
+        ProcessInfo(
+            pid=32041, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Process env missing HOME/USERPROFILE -> fail closed.
+        ProcessInfo(
+            pid=32042, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Enabled default catalog_cache: true redirected via symlink/junction into ~/.agent-mcp/bridges.
+        ProcessInfo(
+            pid=32043, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{default_cache_cfg}"',
+        ),
     ]
     for proc in non_hosted_cases:
         assert services.hosted_session(proc, home=home) is False, proc.cmdline
@@ -2183,10 +2231,11 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     )
 
     clock = [100.0]
+    base_env = {"HOME": str(home), "USERPROFILE": str(home)}
     steady_start_ns = cfg.stat().st_mtime_ns + 10_000_000_000
     cache = hosted_mod.HostedSessionCache(
         ttl_seconds=5.0, backoff_base=1.0, backoff_max=4.0,
-        monotonic=lambda: clock[0], context_reader=lambda _p: ({}, steady_start_ns),
+        monotonic=lambda: clock[0], context_reader=lambda _p: (base_env, steady_start_ns),
     )
     read_calls = 0
     original_read = hosted_mod._read_mapping
@@ -2214,13 +2263,43 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     assert services.hosted_session(proc, home=home, cache=cache) is False
     assert read_calls == 2
 
+    # Deleting overrides/ after process startup leaves removal evidence on the parent root mtime,
+    # keeping the process non-hosted even when overrides/ no longer exists on disk.
+    removal_home = home / "removal-case"
+    removal_cfg = removal_home / ".agent-mcp" / "bridges" / "rm.mcp.yaml"
+    write(removal_cfg, "name: rm\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    ov_dir = removal_home / ".agent-mcp" / "overrides"
+    ov_dir.mkdir(parents=True, exist_ok=True)
+    # Process started after overrides/ existed, then overrides/ was removed afterwards.
+    parent_before_ns = (removal_home / ".agent-mcp").stat().st_mtime_ns
+    os.utime(removal_cfg, ns=(parent_before_ns - 5_000_000_000, parent_before_ns - 5_000_000_000))
+    os.utime(ov_dir, ns=(parent_before_ns - 5_000_000_000, parent_before_ns - 5_000_000_000))
+    os.utime(
+        removal_home / ".agent-mcp",
+        ns=(parent_before_ns - 5_000_000_000, parent_before_ns - 5_000_000_000),
+    )
+    started_before_delete_ns = parent_before_ns - 2_000_000_000
+    removal_env = {"HOME": str(removal_home), "USERPROFILE": str(removal_home)}
+    removal_proc = ProcessInfo(
+        pid=35003, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{removal_cfg}"',
+    )
+    removal_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (removal_env, started_before_delete_ns),
+    )
+    assert services.hosted_session(removal_proc, home=removal_home, cache=removal_cache) is True
+    ov_dir.rmdir()
+    # Removing overrides/ updates ~/.agent-mcp mtime >= started_before_delete_ns -> fail closed.
+    assert services.hosted_session(removal_proc, home=removal_home, cache=removal_cache) is False
+
     # Unresolved target backs off instead of hitting context_reader on every 0.5s poll.
     env_calls = 0
 
     def counting_context(_p: ProcessInfo) -> tuple[dict[str, str], int]:
         nonlocal env_calls
         env_calls += 1
-        return {}, steady_start_ns
+        return base_env, steady_start_ns
 
     backoff_cache = hosted_mod.HostedSessionCache(
         ttl_seconds=5.0, backoff_base=1.0, backoff_max=4.0,
