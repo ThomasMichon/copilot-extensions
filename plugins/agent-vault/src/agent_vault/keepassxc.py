@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import subprocess
 import time
 import uuid
+from collections.abc import Iterator
 
 from agent_procutil import no_window_kwargs
 from .credential_fields import attribute_name
@@ -45,6 +47,18 @@ def _parse_attachment_names(output: str) -> list[str] | None:
 
 class PasswordMutationAmbiguous(RuntimeError):
     """The password subprocess failed after its commit state became unknown."""
+
+
+@contextlib.contextmanager
+def _database_write_lock(kpdb: str, timeout: float = 10.0) -> Iterator[None]:
+    """Share the per-database writer lease with KDBX merge/backup/identity writes."""
+    if not kpdb or not os.path.isfile(kpdb):
+        yield
+        return
+    from .identity_key_lock import database_creation_lock
+
+    with database_creation_lock(kpdb, time.monotonic() + timeout):
+        yield
 
 
 def canonical_kpdb(kpdb: str) -> str:
@@ -334,30 +348,31 @@ class KeePassXCBackend:
         master = self.get_password(kpdb)
         if not self._cli_path or master is None:
             return False, "CLI not available or vault locked"
-        self._ensure_parent_groups(kpdb, entry_path)
-        args = ["add", "-q", kpdb, entry_path]
-        if username:
-            args.extend(["-u", username])
-        if url:
-            args.extend(["--url", url])
-        if generate:
-            args.append("-g")
-        stdin = master + "\n"
-        if password and not generate:
-            args.append("-p")
-            stdin += password + "\n"
         try:
-            r = subprocess.run(
-                [self._cli_path, *args],
-                input=stdin,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                **no_window_kwargs(),
-            )
-            if r.returncode == 0:
-                return True, "Entry created"
-            return False, r.stderr.strip() or "keepassxc-cli add failed"
+            with _database_write_lock(kpdb):
+                self._ensure_parent_groups(kpdb, entry_path)
+                args = ["add", "-q", kpdb, entry_path]
+                if username:
+                    args.extend(["-u", username])
+                if url:
+                    args.extend(["--url", url])
+                if generate:
+                    args.append("-g")
+                stdin = master + "\n"
+                if password and not generate:
+                    args.append("-p")
+                    stdin += password + "\n"
+                r = subprocess.run(
+                    [self._cli_path, *args],
+                    input=stdin,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    **no_window_kwargs(),
+                )
+                if r.returncode == 0:
+                    return True, "Entry created"
+                return False, r.stderr.strip() or "keepassxc-cli add failed"
         except Exception as e:
             # str() of e.g. TimeoutExpired embeds the full argv.
             return False, f"keepassxc-cli add failed: {type(e).__name__}"
@@ -378,17 +393,18 @@ class KeePassXCBackend:
             return False, "CLI not available or vault locked"
         stdin = master + "\n" + password + "\n"
         try:
-            r = subprocess.run(
-                [self._cli_path, "edit", "-q", kpdb, entry_path, "-p"],
-                input=stdin,
-                capture_output=True,
-                text=True,
-                timeout=10,
-                **no_window_kwargs(),
-            )
-            if r.returncode == 0:
-                return True, "Password updated"
-            return False, r.stderr.strip() or "keepassxc-cli edit failed"
+            with _database_write_lock(kpdb):
+                r = subprocess.run(
+                    [self._cli_path, "edit", "-q", kpdb, entry_path, "-p"],
+                    input=stdin,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    **no_window_kwargs(),
+                )
+                if r.returncode == 0:
+                    return True, "Password updated"
+                return False, r.stderr.strip() or "keepassxc-cli edit failed"
         except Exception as e:
             raise PasswordMutationAmbiguous(str(e)) from e
 
@@ -570,7 +586,11 @@ class KeePassXCBackend:
         Unlike a password change, the new username is passed as the ``-u``
         argument value, so only the master password is fed on stdin.
         """
-        r = self._run(kpdb, ["edit", "-q", kpdb, entry_path, "-u", username])
+        try:
+            with _database_write_lock(kpdb):
+                r = self._run(kpdb, ["edit", "-q", kpdb, entry_path, "-u", username])
+        except Exception as exc:
+            return False, f"keepassxc-cli edit failed: {type(exc).__name__}"
         if r is None:
             return False, "CLI not available or vault locked"
         if r.returncode == 0:
@@ -579,7 +599,11 @@ class KeePassXCBackend:
 
     def remove_entry(self, kpdb: str, entry_path: str) -> tuple[bool, str]:
         """Remove an entry from the database. Returns (success, message)."""
-        r = self._run(kpdb, ["rm", "-q", kpdb, entry_path])
+        try:
+            with _database_write_lock(kpdb):
+                r = self._run(kpdb, ["rm", "-q", kpdb, entry_path])
+        except Exception as exc:
+            return False, f"keepassxc-cli rm failed: {type(exc).__name__}"
         if r is None:
             return False, "CLI not available or vault locked"
         if r.returncode == 0:

@@ -7,7 +7,7 @@ import sys
 from collections.abc import Callable
 from typing import Any
 
-from . import config
+from . import config, vault_merge_cli
 
 
 def _update_registry(update: Callable[[], object], message: str) -> int:
@@ -60,3 +60,5 @@ def register(vault_sub: Any) -> None:
     vp = vault_sub.add_parser("remove", help="Remove a named vault")
     vp.add_argument("name", help="Vault name")
     vp.set_defaults(func=cmd_vault_remove)
+
+    vault_merge_cli.register(vault_sub)
