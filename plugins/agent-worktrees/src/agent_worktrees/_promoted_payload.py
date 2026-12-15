@@ -133,9 +133,13 @@ def _external_repo_marketplace(
         return None
     from . import promoted_footprint_overlay as pfo
 
-    entry = {"source": {"source": "directory", "path": os.fspath(local_mp)}}
-    if pfo._is_healable_footprint_marketplace_entry(entry, active):
-        return None
+    if isinstance(current_entry, dict) and isinstance(current_entry.get("source"), dict):
+        normalized_entry = {
+            **current_entry,
+            "source": {**current_entry["source"], "path": os.fspath(local_mp)},
+        }
+        if pfo._is_healable_footprint_marketplace_entry(normalized_entry, active):
+            return None
     return local_mp
 
 
@@ -462,6 +466,27 @@ def lease_acquisition_targets(
     return target_overrides
 
 
+def _write_isolated_marketplace(
+    iso_path: Path, target_override: PromotedMarketplaceOverride
+) -> Path:
+    settings_file = iso_path / ".github" / "copilot" / "settings.local.json"
+    settings_file.parent.mkdir(parents=True, exist_ok=True)
+    settings_file.write_text(
+        json.dumps(
+            {
+                "extraKnownMarketplaces": {
+                    PROMOTED_MARKETPLACE_NAME: target_override.marketplace_definition()
+                }
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return iso_path
+
+
 def materialize_leased_context(
     raw_ctx: Path | None,
     *,
@@ -502,27 +527,20 @@ def materialize_leased_context(
                 return effective_target
         except (OSError, ValueError):
             pass
-        # Checkout no longer matches its leased selection (or settings were unreadable):
-        # materialize an isolated directory pinned to target_override without mutating checkout.
-        settings_file = iso_path / ".github" / "copilot" / "settings.local.json"
-        settings_file.parent.mkdir(parents=True, exist_ok=True)
-        settings_file.write_text(
-            json.dumps(
-                {
-                    "extraKnownMarketplaces": {
-                        PROMOTED_MARKETPLACE_NAME: target_override.marketplace_definition()
-                    }
-                },
-                indent=2,
-                sort_keys=True,
-            )
-            + "\n",
-            encoding="utf-8",
-        )
-        return iso_path
-    return materialize_fn(
+        return _write_isolated_marketplace(iso_path, target_override)
+    result = materialize_fn(
         raw_ctx, override=target_override, fallback=fallback, isolated_dir=iso_path,
     )
+    if result is not None and effective_target is not None and _same_path(result, effective_target):
+        try:
+            post_mp = local_marketplace_path(
+                PROMOTED_MARKETPLACE_NAME, read_repo_settings(result), repo_dir=result
+            )
+        except (OSError, ValueError):
+            post_mp = None
+        if post_mp is None or not _same_path(post_mp, target_override.marketplace_dir):
+            return _write_isolated_marketplace(iso_path, target_override)
+    return result
 
 
 def record_acquisition_overrides(

@@ -1632,3 +1632,88 @@ def test_source_kind_edit_mid_run_checkout_switch_and_distinct_retained_generati
         ).resolve()
         assert p1 == (gen_root / "generations" / "gen-1" / "marketplace").resolve()
         assert p2 == (gen_root / "generations" / "gen-2" / "marketplace").resolve()
+    monkeypatch.setattr(_promoted_payload, "read_repo_settings", orig_read)
+
+    # 4. Flat active <root>/marketplace with a same-root operator "local" pin to retained generations/gen-1/marketplace:
+    #    must NOT classify the "local" pin as healable; planning preserves gen-1!
+    flat_root = tmp_path / "flat-root"
+    _make_promoted_footprint(
+        flat_root,
+        plugins={"agent-dispatch": {"version": "0.28.1-dev1", "runtimeScope": "universal"}},
+        marketplace_rel="generations/gen-1/marketplace",
+    )
+    _make_promoted_footprint(
+        flat_root,
+        plugins={"agent-dispatch": {"version": "0.28.9-dev1", "runtimeScope": "universal"}},
+        marketplace_rel="marketplace",
+    )
+    _write_override_file(home, flat_root)
+    local_gen1_repo = tmp_path / "local-gen1-repo"
+    (local_gen1_repo / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        local_gen1_repo / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "local",
+                        "path": (flat_root / "generations" / "gen-1" / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    step_local_gen1 = update_runtime_plan.plan_registered(
+        "agent-dispatch", "linux", force=False, gate_context=local_gen1_repo
+    )
+    assert step_local_gen1.payload == (
+        flat_root / "generations" / "gen-1" / "marketplace" / "plugins" / "agent-dispatch"
+    ).resolve()
+    assert step_local_gen1.target_version == "0.28.1-dev1"
+
+    # 5. Mid-run A -> B divergence on a machine-selected checkout:
+    #    scope opens on machine footprint A, checkout is edited to operator-owned B pin before acquisition ->
+    #    acquisition isolates onto A (preserving operator edit on checkout) and planning stays on A!
+    _write_override_file(home, footprint_a)
+    diverge_repo = tmp_path / "diverge-a-to-b"
+    (diverge_repo / ".git" / "info").mkdir(parents=True)
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: diverge_repo)
+
+    def _standalone_a_to_b() -> int:
+        _write_json(
+            diverge_repo / ".github" / "copilot" / "settings.local.json",
+            {
+                "extraKnownMarketplaces": {
+                    "copilot-extensions": {
+                        "source": {"source": "directory", "path": (footprint_b / "marketplace").as_posix()}
+                    }
+                }
+            },
+        )
+        with pfo.promoted_acquisition_contexts([diverge_repo], fallback_resolver=lambda: None) as ctx_map:
+            acq_dir = ctx_map[diverge_repo]
+            assert acq_dir is not None and acq_dir != diverge_repo
+            acq_cfg = json.loads(
+                (acq_dir / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8")
+            )
+            assert Path(
+                acq_cfg["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"]
+            ).resolve() == (footprint_a / "marketplace").resolve()
+        # Operator's B edit on diverge_repo remains untouched, while planning also stays on leased A!
+        repo_cfg = json.loads(
+            (diverge_repo / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8")
+        )
+        assert Path(
+            repo_cfg["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"]
+        ).resolve() == (footprint_b / "marketplace").resolve()
+        step_a = update_runtime_plan.plan_registered(
+            "agent-dispatch", "linux", force=False, gate_context=diverge_repo
+        )
+        assert step_a.payload == (footprint_a / "marketplace" / "plugins" / "agent-dispatch").resolve()
+        assert step_a.target_version == "0.28.1-dev1"
+        return 0
+
+    rc_ab_div = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_a_to_b
+    )
+    assert rc_ab_div == 0
