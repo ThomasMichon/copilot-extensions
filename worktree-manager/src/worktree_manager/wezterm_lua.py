@@ -331,6 +331,17 @@ local function extract_worktree_id(text)
   return first_codename
 end
 
+local function format_fallback_title(wt_id, tag, disp, pulse)
+  if classify_canonical_worktree_id(string.lower(wt_id)) == "timestamped" then
+    local base = (string.lower(string.sub(wt_id, -2)) == "-k") and string.sub(wt_id, 1, -3) or wt_id
+    local id4 = string.lower(string.sub(base, -4))
+    if #id4 > 0 then
+      return id4 .. tag .. disp .. pulse .. " " .. wt_id
+    end
+  end
+  return wt_id .. tag .. disp .. pulse
+end
+
 local function build_tab_title(tab)
   local pane = tab.active_pane
   local uv = (pane and pane.user_vars) or nil
@@ -363,7 +374,7 @@ local function build_tab_title(tab)
       local tag = (uv.WT_MACHINE and #uv.WT_MACHINE > 0) and (" [" .. uv.WT_MACHINE .. "]") or ""
       local disp = (uv.WT_DISP and #uv.WT_DISP > 0) and (" " .. uv.WT_DISP) or ""
       local pulse = (uv.WT_PULSE == "1") and " \\u{{27F3}}" or ""
-      return uv.WT_ID .. tag .. disp .. pulse
+      return format_fallback_title(uv.WT_ID, tag, disp, pulse)
     end
   end
   if pane and pane.title and #pane.title > 0 then

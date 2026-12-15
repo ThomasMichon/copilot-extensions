@@ -1030,6 +1030,9 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     assert "elseif wt_id and LIVE_TITLES[wt_id] then" in lua
     assert 'string.gsub(text, "%[[^%]]+%]", " ")' in lua
     assert 'classify_canonical_worktree_id' in lua
+    assert 'local function format_fallback_title(wt_id, tag, disp, pulse)' in lua
+    assert 'return id4 .. tag .. disp .. pulse .. " " .. wt_id' in lua
+    assert 'return format_fallback_title(uv.WT_ID, tag, disp, pulse)' in lua
 
     # 9. Shortened hostnames (development-a vs development-b) never collide in badges or provider-shaped pane matching
     tag_a = terminal_bridge.format_machine_tag("development-a", "linux")
