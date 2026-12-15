@@ -19,6 +19,7 @@ from worktree_manager import (
     footprint_migration_shims,
     legacy_runtime_prune,
     legacy_runtime_prune_io,
+    legacy_runtime_prune_managed,
     manager_update_check,
     runtime_source_update,
     update_orchestration,
@@ -26,6 +27,7 @@ from worktree_manager import (
 from worktree_manager.legacy_runtime_prune import (
     DEFAULT_MIN_AGE_SECONDS,
     FAILED_MIN_AGE_SECONDS,
+    PREPARATION_MIN_AGE_SECONDS,
     prune_disposable_legacy_runtimes,
 )
 
@@ -248,19 +250,23 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
     home = tmp_path / "home"
     home.mkdir()
     now = time.time()
-    old_1 = now - (DEFAULT_MIN_AGE_SECONDS + 1200)
-    old_2 = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+    old_1 = now - (PREPARATION_MIN_AGE_SECONDS + 1200)
+    in_prep_window = now - 4500  # > 3600s default, < 5400s/7200s preparation window
+    newest_ts = now - 120
 
-    # Active app-footprint manager root: keeps newest 1 in applications/ & prepared/, preserves checkout.
+    # Active app-footprint manager root: keeps newest 1 in applications/ & prepared/,
+    # respects preparation window, preserves checkout, and honors held construction leases.
     new_mgr = home / ".copilot-extensions" / "apps" / "worktree-manager"
     app_old = new_mgr / "runtime-sources" / "applications" / ("1" * 32)
+    app_in_window = new_mgr / "runtime-sources" / "applications" / ("9" * 32)
     app_newest = new_mgr / "runtime-sources" / "applications" / ("2" * 32)
     released_old = new_mgr / "manager-source" / "runtime-sources" / "released" / ("3" * 32)
     checkout = new_mgr / "runtime-sources" / ("a" * 64) / "checkout"
     abandoned_acquire = new_mgr / "runtime-sources" / ("a" * 64) / ".acquire-stale"
     for directory, ts in (
         (app_old, old_1),
-        (app_newest, old_2),
+        (app_in_window, in_prep_window),
+        (app_newest, newest_ts),
         (released_old, old_1),
         (checkout, old_1),
         (abandoned_acquire, old_1),
@@ -268,6 +274,20 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
         directory.mkdir(parents=True)
         (directory / "marker.txt").write_text("data", encoding="utf-8")
         _backdate(directory, ts)
+
+    # Holding a construction lease on active runtime-sources protects older preparation outputs!
+    active_lease = new_mgr / "runtime-sources" / ".construction-leases" / ("a" * 64 + ".lock")
+    fd = _hold_exclusive_lock(active_lease)
+    try:
+        held_summary = prune_disposable_legacy_runtimes(
+            home, selector="new", clock=lambda: now, uv_on_path=lambda: None
+        )
+        assert app_old.exists()
+        assert app_in_window.exists()
+        assert abandoned_acquire.exists()
+        assert any(item["reason"] == "active-construction-lease" for item in held_summary.skipped)
+    finally:
+        _release_exclusive_lock(fd)
 
     # Legacy ~/.worktree-manager caches are reclaimed on selector == "new", EXCEPT persistent
     # .construction-leases directories and their lock files must stay in place.
@@ -305,6 +325,7 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
     )
 
     assert not app_old.exists()
+    assert app_in_window.exists()  # within 7200s preparation window
     assert not released_old.exists()
     assert not abandoned_acquire.exists()
     assert app_newest.exists()
@@ -312,7 +333,6 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
     assert not legacy_rs_app.exists()
     assert not legacy_ms_checkout.exists()
     assert not legacy_ms_compact.exists()
-    # Persistent construction lease files and enclosing dirs survive!
     assert legacy_rs_lease.exists()
     assert legacy_ms_lease.exists()
     assert legacy_ms_s_lease.exists()
@@ -320,7 +340,7 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
     assert summary.errors == ()
 
 
-def test_legacy_managed_runtimes_respects_bucket_entry_age_process_groups_and_locks(
+def test_legacy_managed_runtimes_respects_selections_launches_groups_locks_and_ledger_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
@@ -331,60 +351,112 @@ def test_legacy_managed_runtimes_respects_bucket_entry_age_process_groups_and_lo
 
     mr = home / ".agent-dispatch" / "managed-runtimes"
     owner_id = "a" * 16
-    cell = mr / "c" / owner_id / ("b" * 40)
-    cell.mkdir(parents=True)
-    (cell / "receipt.json").write_text("{}", encoding="utf-8")
-    _backdate(cell, ancient)
 
-    staging = mr / ".staging" / ("c" * 32)
-    staging.mkdir(parents=True)
-    (staging / "tmp.bin").write_bytes(b"x")
-    _backdate(staging, ancient)
+    def make_cell(name_hex: str, *, schema_version: int = 2) -> Path:
+        cell_path = mr / "c" / owner_id / name_hex
+        cell_path.mkdir(parents=True)
+        (cell_path / ".agent-dispatch-managed-runtime.json").write_text(
+            json.dumps({"schema_version": schema_version}), encoding="utf-8"
+        )
+        _backdate(cell_path, ancient)
+        return cell_path
 
-    deleting = mr / ".deleting" / ("e" * 32)
-    deleting.mkdir(parents=True)
-    (deleting / "tmp.bin").write_bytes(b"y")
-    _backdate(deleting, ancient)
+    cell_unreferenced = make_cell("1" * 40)
+    cell_selected = make_cell("2" * 40)
+    cell_rollback = make_cell("3" * 40)
+    cell_pgid_live = make_cell("4" * 40)
+    cell_launch_pinned = make_cell("5" * 40)
+    cell_tg_pinned = make_cell("6" * 40)
+    cell_v1 = make_cell("7" * 40, schema_version=1)
+
+    receipt_dir = home / ".agent-dispatch" / "run" / "receipts"
+    receipt_dir.mkdir(parents=True)
+    (receipt_dir / "comp.managed-launch.json").write_text(
+        json.dumps({"managed_snapshot": {"runtimes": [{"cell": str(cell_launch_pinned)}]}}),
+        encoding="utf-8",
+    )
+    (receipt_dir / "grp.managed-transition-group.json").write_text(
+        json.dumps(
+            {
+                "selected": {"reg1": {"runtimes": [{"cell": str(cell_tg_pinned)}]}},
+                "rollback": None,
+                "pending": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Durable selection pins both selected and rollback cells even with NO live lease.
+    sel_file = mr / ".retention" / "selections" / ("a" * 64 + ".json")
+    sel_file.parent.mkdir(parents=True)
+    sel_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "root": str(mr),
+                "scope": {
+                    "domain": local_domain,
+                    "receipt_dir": str(receipt_dir),
+                    "registration_id": "reg1",
+                },
+                "selected": {"cells": [{"cell": str(cell_selected)}]},
+                "rollback": {"cells": [{"cell": str(cell_rollback)}]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Lease with dead leader PID 4242 whose POSIX process group still has children.
+    lease_file = mr / ".retention" / "leases" / ("1" * 64 + ".json")
+    lease_file.parent.mkdir(parents=True)
+    lease_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "root": str(mr),
+                "scope": {
+                    "domain": local_domain,
+                    "receipt_dir": str(receipt_dir),
+                    "registration_id": "reg2",
+                },
+                "holder": {"pid": 4242, "domain": local_domain, "start_token": "tok"},
+                "reference": {"cells": [{"cell": str(cell_pgid_live)}]},
+                "role": "process",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Bound ledger admission to verify oversized backlogs preserve existing timestamps.
+    monkeypatch.setattr(legacy_runtime_prune_managed, "_MAX_OBSERVED_ENTRIES", 2)
+    debris_dirs = []
+    for idx in range(4):
+        d = mr / ".deleting" / f"{idx:032x}"
+        d.mkdir(parents=True)
+        (d / "tmp.bin").write_bytes(b"y")
+        _backdate(d, ancient)
+        debris_dirs.append(d)
 
     scoped_lock = mr / f".materialize-{owner_id}.lock"
     scoped_lock.write_text("", encoding="ascii")
     os.utime(scoped_lock, (ancient, ancient))
 
-    lease_file = mr / ".retention" / "leases" / ("1" * 64 + ".json")
-    lease_file.parent.mkdir(parents=True)
-    lease_file.write_text(
-        json.dumps({"holder": {"pid": 4242, "domain": local_domain}}), encoding="utf-8"
-    )
-
-    # Pass 1 at t0: dead leader PID, but surviving POSIX process-group children (group_exists=True)
-    # MUST preserve cells; unseen .staging/.deleting entries are recorded and retained!
-    summary_pgid = prune_disposable_legacy_runtimes(
-        home,
-        selector="new",
-        clock=lambda: t0,
-        process_alive=lambda _pid: False,
-        group_exists=lambda pid: pid == 4242,
-        domain_source=lambda: local_domain,
-    )
-    assert cell.exists()
-    assert staging.exists() and deleting.exists()
-    assert any(item["reason"] == "live-managed-lease" for item in summary_pgid.skipped)
-
-    # Unknown/error group_exists outcome also fails closed and preserves cells.
+    # Unknown/error group_exists outcome fails closed and preserves ALL cells.
     def failing_group(_pid: int) -> bool:
         raise OSError("unexpected process-group probe failure")
 
     prune_disposable_legacy_runtimes(
         home,
         selector="new",
-        clock=lambda: t0 + 30.0,
+        clock=lambda: t0,
         process_alive=lambda _pid: False,
         group_exists=failing_group,
         domain_source=lambda: local_domain,
     )
-    assert cell.exists()
+    assert cell_unreferenced.exists() and cell_pgid_live.exists()
+    assert len(legacy_runtime_prune_managed._read_observed_ledger(mr)) == 2
 
-    # Holding .materialize-<owner>.lock prevents legacy cell pruning.
+    # Holding .materialize-<owner>.lock prevents cell detachment.
     t1 = t0 + DEFAULT_MIN_AGE_SECONDS + 60.0
     fd = _hold_exclusive_lock(scoped_lock)
     try:
@@ -393,28 +465,52 @@ def test_legacy_managed_runtimes_respects_bucket_entry_age_process_groups_and_lo
             selector="new",
             clock=lambda: t1,
             process_alive=lambda _pid: False,
-            group_exists=lambda _pid: False,
+            group_exists=lambda pid: pid == 4242,
             domain_source=lambda: local_domain,
         )
-        assert cell.exists()
-        assert staging.exists()  # scoped lock held -> staging skipped
-        assert not deleting.exists()  # observed at t0, aged by t1 -> reclaimed
+        assert cell_unreferenced.exists()
+        # The 2 debris entries admitted at t0 aged out and were reclaimed!
+        assert sum(1 for d in debris_dirs if d.exists()) == 2
     finally:
         _release_exclusive_lock(fd)
 
-    # Once locks are free and group_exists is False, cell and staging are detached under lock
-    # and deleted OUTSIDE .materialize.lock; persistent scoped lock file stays intact!
+    # With locks free and PID 4242's process group still alive:
+    # - cell_unreferenced is detached under lock and deleted OUTSIDE .materialize.lock
+    # - cell_selected, cell_rollback, cell_pgid_live, cell_launch_pinned, cell_tg_pinned, cell_v1
+    #   are ALL preserved!
     real_unlink = legacy_runtime_prune_io._unlink_ordinary_file
     root_lock_free_during_cell_unlink: list[bool] = []
 
     def check_unlink(path: Path) -> None:
-        if path.name == "receipt.json":
+        if path.name == ".agent-dispatch-managed-runtime.json":
             assert not legacy_runtime_prune_io._is_file_locked(mr / ".materialize.lock")
             root_lock_free_during_cell_unlink.append(True)
         real_unlink(path)
 
     monkeypatch.setattr(legacy_runtime_prune_io, "_unlink_ordinary_file", check_unlink)
-    summary_reclaimed = prune_disposable_legacy_runtimes(
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: t1,
+        process_alive=lambda _pid: False,
+        group_exists=lambda pid: pid == 4242,
+        domain_source=lambda: local_domain,
+    )
+    assert cell_unreferenced in summary.removed
+    assert not cell_unreferenced.exists()
+    assert cell_selected.exists()
+    assert cell_rollback.exists()
+    assert cell_pgid_live.exists()
+    assert cell_launch_pinned.exists()
+    assert cell_tg_pinned.exists()
+    assert cell_v1.exists()
+    assert root_lock_free_during_cell_unlink == [True]
+    assert scoped_lock.exists()  # persistent lock file never unlinked
+
+    # Malformed selection metadata fails closed and preserves even unreferenced cells.
+    cell_extra = make_cell("8" * 40)
+    sel_file.write_text("{corrupt", encoding="utf-8")
+    prune_disposable_legacy_runtimes(
         home,
         selector="new",
         clock=lambda: t1,
@@ -422,12 +518,7 @@ def test_legacy_managed_runtimes_respects_bucket_entry_age_process_groups_and_lo
         group_exists=lambda _pid: False,
         domain_source=lambda: local_domain,
     )
-    assert cell in summary_reclaimed.removed
-    assert staging in summary_reclaimed.removed
-    assert not cell.exists()
-    assert not staging.exists()
-    assert root_lock_free_during_cell_unlink == [True]
-    assert scoped_lock.exists()  # persistent lock file never unlinked
+    assert cell_extra.exists()
 
 
 def test_legacy_index_engine_preserves_rollback_generations_even_when_sibling_is_complete(

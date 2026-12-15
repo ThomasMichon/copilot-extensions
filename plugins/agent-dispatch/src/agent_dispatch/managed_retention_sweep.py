@@ -26,7 +26,6 @@ from .managed_runtime import (
     _safe_directory,
 )
 from .single_instance import SingleInstance, is_locked
-from .windows_replace_retry import replace_with_retry
 
 DELETING_MIN_AGE_SECONDS = 3600.0
 STAGING_MIN_AGE_SECONDS = 3600.0
@@ -35,6 +34,7 @@ MAX_SWEEP_ENTRIES = 16
 SWEEP_BUDGET_SECONDS = 10.0
 _ROOT_LOCK_MAX_WAIT_SECONDS = 0.25
 _SCAN_CHECK_INTERVAL = 64
+_MAX_OBSERVED_ENTRIES = 4096
 
 _OBSERVED_LEDGER = ".sweep-observed.json"
 _SWEEP_LOCK_NAME = ".sweep.lock"
@@ -319,9 +319,10 @@ def _sweep_bucket(
                 seen_keys.add(key)
                 entered_at = observed.get(key)
                 if entered_at is None:
-                    # Unknown residence age: record bucket-entry observation and retain.
-                    observed[key] = now
-                    observed_dirty[0] = True
+                    # Unknown residence age: admit up to the bounded ledger capacity and retain.
+                    if len(observed) < _MAX_OBSERVED_ENTRIES:
+                        observed[key] = now
+                        observed_dirty[0] = True
                     continue
                 if now - entered_at < min_age_seconds:
                     continue
@@ -370,7 +371,7 @@ def _sweep_bucket(
                 target = sweeping_parent / uuid.uuid4().hex
                 _assert_safe_descendant(root, target, description="managed sweeping target")
                 try:
-                    replace_with_retry(candidate, target)
+                    os.replace(candidate, target)
                 except FileNotFoundError:
                     observed.pop(key, None)
                     observed_dirty[0] = True

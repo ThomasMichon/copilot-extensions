@@ -307,3 +307,39 @@ def test_sweep_enforces_max_entries_and_deadline_during_scanning(tmp_path: Path)
     )
     assert swept_expired == ()
     assert sum(1 for entry in dirs if entry.exists()) == 3
+
+
+def test_sweep_bounds_observed_ledger_admission_and_preserves_existing_timestamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Oversized backlogs cap new ledger admissions so existing entries still age out."""
+    monkeypatch.setattr(managed_retention_sweep, "_MAX_OBSERVED_ENTRIES", 2)
+    root = tmp_path / "mr"
+    root.mkdir()
+    t0 = 1_700_800_000.0
+
+    dirs = []
+    for index in range(5):
+        entry = root / ".deleting" / f"{index:032x}"
+        entry.mkdir(parents=True)
+        (entry / "f.bin").write_bytes(b"x")
+        dirs.append(entry)
+
+    # Pass 1 admits at most 2 entries into .sweep-observed.json.
+    assert sweep_managed_debris(root, clock=lambda: t0) == ()
+    ledger = managed_retention_sweep._read_observed_ledger(root)
+    assert len(ledger) == 2
+    first_two_keys = set(ledger)
+
+    # Intermediate pass preserves existing timestamps without resetting or exceeding cap.
+    assert sweep_managed_debris(root, clock=lambda: t0 + 60.0) == ()
+    ledger_mid = managed_retention_sweep._read_observed_ledger(root)
+    assert set(ledger_mid) == first_two_keys
+    assert all(ledger_mid[k] == t0 for k in first_two_keys)
+
+    # Once aged, the first 2 are swept, freeing slots for the remaining backlog on later passes.
+    t1 = t0 + DELETING_MIN_AGE_SECONDS + 10.0
+    swept = sweep_managed_debris(root, clock=lambda: t1)
+    assert len(swept) == 2
+    assert sum(1 for entry in dirs if entry.exists()) == 3
+

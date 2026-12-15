@@ -9,6 +9,7 @@ import re
 import stat
 import uuid
 from pathlib import Path
+from typing import Any
 
 from .footprint_migration_copy import classify, indirect, write_json_private
 from .legacy_runtime_prune_io import (
@@ -23,7 +24,10 @@ from .legacy_runtime_prune_io import (
 )
 
 FAILED_MIN_AGE_SECONDS = 86400.0
+_MAX_OBSERVED_ENTRIES = 4096
+_MAX_METADATA_BYTES = 4 * 1024 * 1024
 
+_RECEIPT_NAME = ".agent-dispatch-managed-runtime.json"
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -32,6 +36,248 @@ _OBSERVED_LEDGER = ".sweep-observed.json"
 _OBSERVED_KEY_RE = re.compile(r"^\.(?:deleting|staging|failed)/[0-9a-f]{32}$")
 _SWEEP_LOCK_NAME = ".sweep.lock"
 _SWEEPING_DIR = ".sweeping"
+
+
+def _cell_key(path: Path | str) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def _read_bounded_json_dict(path: Path) -> dict[str, Any] | None:
+    if indirect(path):
+        return None
+    try:
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_size > _MAX_METADATA_BYTES
+        ):
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _extract_reference_cells(reference: object) -> set[str] | None:
+    if not isinstance(reference, dict):
+        return None
+    items = reference.get("cells")
+    if not isinstance(items, list) or not items:
+        return None
+    cells: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            return None
+        cell = item.get("cell")
+        if not isinstance(cell, str) or not cell:
+            return None
+        cells.add(_cell_key(cell))
+    return cells
+
+
+def _extract_snapshot_cells(snapshot: object) -> set[str] | None:
+    if not isinstance(snapshot, dict):
+        return None
+    runtimes = snapshot.get("runtimes")
+    if not isinstance(runtimes, list) or not runtimes:
+        return None
+    cells: set[str] = set()
+    for runtime in runtimes:
+        if not isinstance(runtime, dict):
+            return None
+        cell = runtime.get("cell")
+        if not isinstance(cell, str) or not cell:
+            return None
+        cells.add(_cell_key(cell))
+    return cells
+
+
+def _collect_receipt_dir_cells(receipt_dir: Path, state: _RunState) -> set[str] | None:
+    """Protect cells pinned by launch, process, or transition-group receipts; fail closed."""
+    if not receipt_dir.is_absolute():
+        return None
+    kind = classify(receipt_dir)
+    if kind == "missing":
+        return set()
+    if kind != "directory":
+        return None
+    protected: set[str] = set()
+    try:
+        for entry in _iter_scandir_bounded(receipt_dir, state):
+            name = entry.name
+            if not name.endswith(".json"):
+                continue
+            path = Path(entry.path)
+            if indirect(path) or not entry.is_file(follow_symlinks=False):
+                return None
+            if name.endswith(".managed-transition-group.json"):
+                record = _read_bounded_json_dict(path)
+                if record is None:
+                    return None
+                for field in ("selected", "rollback", "pending"):
+                    value = record.get(field)
+                    if value is None and field != "selected":
+                        continue
+                    if not isinstance(value, dict):
+                        return None
+                    for raw_snapshot in value.values():
+                        cells = _extract_snapshot_cells(raw_snapshot)
+                        if cells is None:
+                            return None
+                        protected.update(cells)
+                continue
+            if name.endswith(".managed-launch.json"):
+                record = _read_bounded_json_dict(path)
+                if record is None:
+                    return None
+                cells = _extract_snapshot_cells(record.get("managed_snapshot"))
+                if cells is None:
+                    return None
+                protected.update(cells)
+                continue
+            # Ordinary companion process receipts may also carry a managed_snapshot.
+            record = _read_bounded_json_dict(path)
+            if record is None:
+                return None
+            if "managed_snapshot" in record:
+                cells = _extract_snapshot_cells(record.get("managed_snapshot"))
+                if cells is None:
+                    return None
+                protected.update(cells)
+        if state.budget_exhausted:
+            return None
+    except OSError:
+        return None
+    return protected
+
+
+def _legacy_managed_runtime_protected_cells(
+    mr_root: Path, state: _RunState
+) -> set[str] | None:
+    """Resolve all cells protected by selections, live/foreign leases, and launch receipts.
+
+    Matches Dispatch's ``ManagedRuntimeRetention._still_unreferenced()`` fail-closed
+    semantics: returns ``None`` whenever any metadata is unreadable, malformed,
+    indirect, or ambiguous so no cell can be reclaimed on incomplete evidence.
+    """
+    retention_dir = mr_root / ".retention"
+    kind = classify(retention_dir)
+    if kind == "missing":
+        return set()
+    if kind != "directory":
+        return None
+    try:
+        for entry in _iter_scandir_bounded(retention_dir, state):
+            if entry.name not in ("leases", "selections") or classify(Path(entry.path)) != "directory":
+                return None
+        if state.budget_exhausted:
+            return None
+    except OSError:
+        return None
+
+    protected: set[str] = set()
+    receipt_dirs: set[Path] = set()
+    local_domain: str | None = None
+    domain_resolved = False
+
+    def get_local_domain() -> str | None:
+        nonlocal local_domain, domain_resolved
+        if not domain_resolved:
+            local_domain = state.domain_source()
+            domain_resolved = True
+        return local_domain
+
+    # 1. Durable selections (selected + rollback pins).
+    selections_dir = retention_dir / "selections"
+    if classify(selections_dir) == "directory":
+        try:
+            for entry in _iter_scandir_bounded(selections_dir, state):
+                record = _read_bounded_json_dict(Path(entry.path))
+                if record is None:
+                    return None
+                scope = record.get("scope")
+                if not isinstance(scope, dict):
+                    return None
+                selected_cells = _extract_reference_cells(record.get("selected"))
+                if selected_cells is None:
+                    return None
+                protected.update(selected_cells)
+                rollback = record.get("rollback")
+                if rollback is not None:
+                    rollback_cells = _extract_reference_cells(rollback)
+                    if rollback_cells is None:
+                        return None
+                    protected.update(rollback_cells)
+                receipt_dir = scope.get("receipt_dir")
+                if isinstance(receipt_dir, str) and receipt_dir:
+                    if scope.get("domain") == get_local_domain():
+                        receipt_dirs.add(Path(receipt_dir))
+            if state.budget_exhausted:
+                return None
+        except OSError:
+            return None
+
+    # 2. Active, foreign-domain, or surviving-process-group leases.
+    leases_dir = retention_dir / "leases"
+    if classify(leases_dir) == "directory":
+        try:
+            for entry in _iter_scandir_bounded(leases_dir, state):
+                record = _read_bounded_json_dict(Path(entry.path))
+                if record is None:
+                    return None
+                scope = record.get("scope")
+                holder = record.get("holder")
+                if not isinstance(scope, dict) or not isinstance(holder, dict):
+                    return None
+                domain = holder.get("domain")
+                pid = holder.get("pid")
+                if not isinstance(domain, str) or not domain or type(pid) is not int or pid <= 0:
+                    return None
+                current_domain = get_local_domain()
+                foreign = not current_domain or domain != current_domain
+                if foreign:
+                    lease_cells = _extract_reference_cells(record.get("reference"))
+                    if lease_cells is None:
+                        return None
+                    protected.update(lease_cells)
+                else:
+                    try:
+                        live = state.process_alive(pid) or state.group_exists(pid)
+                    except OSError:
+                        return None
+                    if live:
+                        lease_cells = _extract_reference_cells(record.get("reference"))
+                        if lease_cells is None:
+                            return None
+                        protected.update(lease_cells)
+                    receipt_dir = scope.get("receipt_dir")
+                    if isinstance(receipt_dir, str) and receipt_dir:
+                        receipt_dirs.add(Path(receipt_dir))
+            if state.budget_exhausted:
+                return None
+        except OSError:
+            return None
+
+    # 3. Interrupted-launch, process, and transition-group receipts in referenced scopes.
+    for receipt_dir in sorted(receipt_dirs):
+        if state.expired():
+            return None
+        dir_cells = _collect_receipt_dir_cells(receipt_dir, state)
+        if dir_cells is None:
+            return None
+        protected.update(dir_cells)
+
+    return protected
+
+
+def _cell_is_reclaimable_schema(cell_dir: Path) -> bool:
+    """Preserve schema_version == 1 legacy cells and unreadable/missing receipts."""
+    receipt = _read_bounded_json_dict(cell_dir / _RECEIPT_NAME)
+    if receipt is None:
+        return False
+    schema = receipt.get("schema_version")
+    return type(schema) is int and schema == 2
 
 
 def _drain_detached_dir(
@@ -66,51 +312,6 @@ def _any_scoped_materialize_lock_held(mr_root: Path, state: _RunState) -> bool:
     try:
         for entry in _iter_scandir_bounded(mr_root, state):
             if _SCOPED_LOCK_RE.fullmatch(entry.name) and _is_file_locked(Path(entry.path)):
-                return True
-        if state.budget_exhausted:
-            return True
-    except OSError:
-        return True
-    return False
-
-
-def _legacy_managed_runtime_has_live_leases(mr_root: Path, state: _RunState) -> bool:
-    """Fail-closed lease check matching ``ManagedRuntimeRetention._stale()`` semantics."""
-    leases_dir = mr_root / ".retention" / "leases"
-    kind = classify(leases_dir)
-    if kind == "missing":
-        return False
-    if kind != "directory":
-        return True
-    local_domain: str | None = None
-    domain_resolved = False
-    try:
-        for entry in _iter_scandir_bounded(leases_dir, state):
-            path = Path(entry.path)
-            if indirect(path) or not entry.is_file(follow_symlinks=False):
-                return True
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return True
-            if not isinstance(data, dict):
-                return True
-            holder = data.get("holder")
-            if not isinstance(holder, dict):
-                return True
-            if not domain_resolved:
-                local_domain = state.domain_source()
-                domain_resolved = True
-            domain = holder.get("domain")
-            if not local_domain or not isinstance(domain, str) or domain != local_domain:
-                return True
-            pid = holder.get("pid")
-            if type(pid) is not int or pid <= 0:
-                return True
-            try:
-                if state.process_alive(pid) or state.group_exists(pid):
-                    return True
-            except OSError:
                 return True
         if state.budget_exhausted:
             return True
@@ -160,7 +361,7 @@ def _write_observed_ledger(mr_root: Path, entries: dict[str, float]) -> None:
 
 
 def _prune_legacy_managed_cells(mr_root: Path, state: _RunState) -> None:
-    """Detach and remove legacy unreferenced cells under Dispatch's real lock ordering."""
+    """Detach and remove unreferenced legacy cells under Dispatch's real lock ordering."""
     for layout in ("c", "cells"):
         if state.exhausted():
             return
@@ -204,19 +405,27 @@ def _prune_legacy_managed_cells(mr_root: Path, state: _RunState) -> None:
                 if indirect(cell_dir):
                     state.skip(cell_dir, "indirect-path")
                     continue
+                if not _cell_is_reclaimable_schema(cell_dir):
+                    state.skip(cell_dir, "unreclaimable-cell-receipt")
+                    continue
                 latest = _latest_mtime(cell_dir, state)
                 if latest is None or state.now - latest < state.min_age_seconds:
                     continue
+                cell_id = _cell_key(cell_dir)
                 # Match ManagedRuntimeRetention.cleanup(): never nest per-owner and root locks.
                 scope_lock = mr_root / f".materialize-{owner_name}.lock"
                 with _try_hold_file_lock(scope_lock, create=True) as scope_ok:
                     if not scope_ok:
                         state.skip(cell_dir, "active-materialize-lock")
                         break
-                    if _legacy_managed_runtime_has_live_leases(mr_root, state):
+                    protected = _legacy_managed_runtime_protected_cells(mr_root, state)
+                    if protected is None:
                         if not state.budget_exhausted:
-                            state.skip(mr_root, "live-managed-lease")
+                            state.skip(mr_root, "unverifiable-retention-metadata")
                         return
+                    if cell_id in protected:
+                        state.skip(cell_dir, "protected-managed-cell")
+                        continue
                 detached: Path | None = None
                 with _try_hold_file_lock(mr_root / ".materialize.lock", create=True) as root_ok:
                     if not root_ok:
@@ -228,11 +437,18 @@ def _prune_legacy_managed_cells(mr_root: Path, state: _RunState) -> None:
                         if not state.budget_exhausted:
                             state.skip(cell_dir, "active-materialize-lock")
                         return
-                    if _legacy_managed_runtime_has_live_leases(mr_root, state):
+                    rechecked = _legacy_managed_runtime_protected_cells(mr_root, state)
+                    if rechecked is None:
                         if not state.budget_exhausted:
-                            state.skip(mr_root, "live-managed-lease")
+                            state.skip(mr_root, "unverifiable-retention-metadata")
                         return
+                    if cell_id in rechecked:
+                        state.skip(cell_dir, "protected-managed-cell")
+                        continue
                     if not _is_contained_ordinary(mr_root, cell_dir) or classify(cell_dir) != "directory":
+                        continue
+                    if not _cell_is_reclaimable_schema(cell_dir):
+                        state.skip(cell_dir, "unreclaimable-cell-receipt")
                         continue
                     latest_locked = _latest_mtime(cell_dir, state)
                     if latest_locked is None or state.now - latest_locked < state.min_age_seconds:
@@ -263,7 +479,7 @@ def _prune_managed_runtime_root(
     *,
     prune_unreferenced_legacy_cells: bool,
 ) -> None:
-    """Sweep aged managed-runtime debris and (on new footprint) detached legacy cells.
+    """Sweep aged managed-runtime debris and (on new footprint) detached unreferenced cells.
 
     Persistent ``.materialize-*.lock`` files are never unlinked. Every claim
     revalidates eligibility under Dispatch's locks and detaches into ``.sweeping/``
@@ -317,8 +533,9 @@ def _prune_managed_runtime_root(
                         seen_keys.add(key)
                         entered_at = observed.get(key)
                         if entered_at is None:
-                            observed[key] = state.now
-                            observed_dirty = True
+                            if len(observed) < _MAX_OBSERVED_ENTRIES:
+                                observed[key] = state.now
+                                observed_dirty = True
                             continue
                         if state.now - entered_at >= min_age:
                             eligible.append(candidate)

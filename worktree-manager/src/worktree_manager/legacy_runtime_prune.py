@@ -71,6 +71,8 @@ DEFAULT_MAX_ENTRIES = 32
 DEFAULT_BUDGET_SECONDS = 15.0
 DEFAULT_MIN_AGE_SECONDS = 3600.0
 
+PREPARATION_MIN_AGE_SECONDS = 7200.0  # exceeds runtime_source_update.SUITE_PREPARATION_MAX_S (5400s)
+
 _VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ACQUIRE_PREFIXES = (".acquire-", ".a-")
 _PRUNE_LOCK_NAME = ".prune.lock"
@@ -349,12 +351,16 @@ def _prune_aged_children(
     keep_newest: int = 0,
     only_prefixes: tuple[str, ...] | None = None,
     mtime_depth: int = 1,
+    min_age_seconds: float | None = None,
+    lease_dir: Path | None = None,
+    pruning_dir: Path | None = None,
 ) -> None:
     if state.exhausted() or not os.path.lexists(directory):
         return
     if not _is_contained_ordinary(base, directory) or classify(directory) != "directory":
         state.skip(directory, "indirect-path")
         return
+    effective_min_age = state.min_age_seconds if min_age_seconds is None else min_age_seconds
     dated: list[tuple[float, Path]] = []
     try:
         for entry in _iter_scandir_bounded(directory, state):
@@ -381,12 +387,73 @@ def _prune_aged_children(
     for index, (latest, child) in enumerate(dated):
         if state.exhausted():
             return
-        if index < keep_newest or state.now - latest < state.min_age_seconds:
+        if index < keep_newest or state.now - latest < effective_min_age:
+            continue
+        if lease_dir is not None and pruning_dir is not None and classify(child) == "directory":
+            detached = _detach_under_construction_leases(
+                base, child, lease_dir, pruning_dir, state, effective_min_age, mtime_depth
+            )
+            if detached is not None:
+                _safe_remove_tree(base, detached, state, record_as=child)
             continue
         if classify(child) == "directory":
             _safe_remove_tree(base, child, state)
         else:
             _safe_remove_file(base, child, state)
+
+
+def _detach_under_construction_leases(
+    base: Path,
+    candidate: Path,
+    lease_dir: Path,
+    pruning_dir: Path,
+    state: _RunState,
+    min_age_seconds: float,
+    mtime_depth: int,
+) -> Path | None:
+    """Hold all existing persistent construction locks while revalidating and detaching."""
+    lock_paths: list[Path] = []
+    kind = classify(lease_dir)
+    if kind == "directory":
+        try:
+            for entry in _iter_scandir_bounded(lease_dir, state):
+                if entry.name.endswith(".lock"):
+                    lock_paths.append(Path(entry.path))
+        except OSError:
+            state.skip(candidate, "active-construction-lease")
+            return None
+        if state.budget_exhausted:
+            return None
+    elif kind != "missing":
+        state.skip(candidate, "active-construction-lease")
+        return None
+    with ExitStack() as held:
+        for lock_path in sorted(lock_paths):
+            ok = held.enter_context(_try_hold_file_lock(lock_path, create=False))
+            if not ok:
+                state.skip(candidate, "active-construction-lease")
+                return None
+        if state.expired():
+            return None
+        if not _is_contained_ordinary(base, candidate) or classify(candidate) != "directory":
+            return None
+        latest = _latest_mtime(candidate, state, depth=mtime_depth)
+        if latest is None or state.now - latest < min_age_seconds:
+            return None
+        if not os.path.lexists(pruning_dir):
+            pruning_dir.mkdir(exist_ok=True)
+        if not _is_contained_ordinary(base, pruning_dir):
+            state.skip(pruning_dir, "indirect-path")
+            return None
+        target = pruning_dir / uuid.uuid4().hex
+        try:
+            os.replace(candidate, target)
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            state.error(candidate, exc)
+            return None
+        return target
 
 
 def _prune_active_runtime_sources(source_root: Path, state: _RunState) -> None:
@@ -397,37 +464,79 @@ def _prune_active_runtime_sources(source_root: Path, state: _RunState) -> None:
         return
     if classify(source_root) != "directory":
         return
-    _prune_aged_children(source_root, source_root / "applications", state, keep_newest=1)
-    _prune_aged_children(source_root, source_root / "prepared", state, keep_newest=1)
-    _prune_aged_children(source_root, source_root / "released", state, keep_newest=0)
-    if state.exhausted():
-        return
-    if _any_lock_held(source_root / ".construction-leases", state):
+    lease_dir = source_root / ".construction-leases"
+    if _any_lock_held(lease_dir, state):
         if not state.budget_exhausted:
             state.skip(source_root, "active-construction-lease")
         return
-    _prune_aged_children(
-        source_root, source_root, state, keep_newest=0, only_prefixes=_ACQUIRE_PREFIXES
-    )
-    digests: list[str] = []
-    try:
-        for entry in _iter_scandir_bounded(source_root, state):
-            if re.fullmatch(r"[0-9a-f]{8}|[0-9a-f]{64}", entry.name):
-                digests.append(entry.name)
-    except OSError:
-        return
-    if state.budget_exhausted:
-        return
-    for name in sorted(digests):
+    with _try_hold_file_lock(source_root / _PRUNE_LOCK_NAME, create=True) as owns_prune:
+        if not owns_prune:
+            state.skip(source_root, "active-prune-lock")
+            return
+        pruning_dir = source_root / _PRUNING_DIR
+        _drain_detached_dir(source_root, pruning_dir, state)
+        if state.exhausted():
+            return
+        prep_min_age = max(state.min_age_seconds, PREPARATION_MIN_AGE_SECONDS)
+        _prune_aged_children(
+            source_root,
+            source_root / "applications",
+            state,
+            keep_newest=1,
+            min_age_seconds=prep_min_age,
+            lease_dir=lease_dir,
+            pruning_dir=pruning_dir,
+        )
+        _prune_aged_children(
+            source_root,
+            source_root / "prepared",
+            state,
+            keep_newest=1,
+            min_age_seconds=prep_min_age,
+            lease_dir=lease_dir,
+            pruning_dir=pruning_dir,
+        )
+        _prune_aged_children(
+            source_root,
+            source_root / "released",
+            state,
+            keep_newest=0,
+            min_age_seconds=prep_min_age,
+            lease_dir=lease_dir,
+            pruning_dir=pruning_dir,
+        )
         if state.exhausted():
             return
         _prune_aged_children(
             source_root,
-            source_root / name,
+            source_root,
             state,
             keep_newest=0,
             only_prefixes=_ACQUIRE_PREFIXES,
+            lease_dir=lease_dir,
+            pruning_dir=pruning_dir,
         )
+        digests: list[str] = []
+        try:
+            for entry in _iter_scandir_bounded(source_root, state):
+                if re.fullmatch(r"[0-9a-f]{8}|[0-9a-f]{64}", entry.name):
+                    digests.append(entry.name)
+        except OSError:
+            return
+        if state.budget_exhausted:
+            return
+        for name in sorted(digests):
+            if state.exhausted():
+                return
+            _prune_aged_children(
+                source_root,
+                source_root / name,
+                state,
+                keep_newest=0,
+                only_prefixes=_ACQUIRE_PREFIXES,
+                lease_dir=lease_dir,
+                pruning_dir=pruning_dir,
+            )
 
 
 def _prune_legacy_cache_tree_preserving_leases(
