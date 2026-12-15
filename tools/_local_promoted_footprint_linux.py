@@ -199,63 +199,82 @@ def _linux_proc_comm(
         return None
 
 
+def _linux_self_container_context(proc_root: Path) -> tuple[bool, str | None]:
+    """Return ``(self_pid_isolated, self_mnt_ns)`` describing ``/proc/self``'s container boundary.
+
+    ``self_pid_isolated`` is True only when ``/proc/self`` has concrete evidence of running
+    inside an isolated container PID namespace (not ``--pid=host`` and not a host updater
+    under a container-named ``.service`` unit like ``update-docker.service``).
+    When ``/proc/self`` is containerized with ``--pid=host`` (or host-mounted ``/proc``),
+    ``self_pid_isolated`` stays False and ``self_mnt_ns`` (from ``self/ns/mnt``) is returned
+    so only processes proven to share the caller's own mount namespace are exempted.
+    """
+    try:
+        self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        self_cgroup = ""
+    try:
+        pid1_cgroup = (proc_root / "1" / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        pid1_cgroup = ""
+
+    if self_cgroup and _cgroup_indicates_container(self_cgroup):
+        if not pid1_cgroup or _cgroup_indicates_container(pid1_cgroup):
+            return (True, None)
+        # Caller has a container cgroup but host PID 1 (--pid=host): scope exemption to own mnt ns.
+        try:
+            return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")))
+        except OSError:
+            return (False, None)
+
+    if self_cgroup and _cgroup_has_container_service_unit(self_cgroup):
+        meta = _linux_proc_status_meta(proc_root / "self")
+        comm = _linux_proc_comm(proc_root / "self", meta)
+        if comm not in _HOST_CONTAINER_RUNTIME_COMMS and pid1_cgroup and pid1_cgroup == self_cgroup:
+            return (True, None)
+
+    self_root = proc_root / "self" / "root"
+    for sentinel in (".dockerenv", "run/.containerenv"):
+        try:
+            if (self_root / sentinel).exists():
+                try:
+                    return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")))
+                except OSError:
+                    return (False, None)
+        except OSError:
+            pass
+    return (False, None)
+
+
 def _linux_in_foreign_container(
     proc_dir: Path,
-    self_in_container: bool,
+    self_context: tuple[bool, str | None],
     *,
     status_meta: tuple[set[int], bool, str, tuple[int, ...]] | None = None,
 ) -> bool:
-    if self_in_container:
+    self_pid_isolated, self_mnt_ns = self_context
+    meta = _linux_proc_status_meta(proc_dir) if status_meta is None else status_meta
+    # A process with multiple NSpid entries lives in a nested child PID namespace
+    # (e.g. `podman run --cgroups=disabled` launched under an arbitrary `.service` unit).
+    if meta is not None and len(meta[3]) > 1:
+        return True
+    if self_pid_isolated:
         return False
+    if self_mnt_ns is not None:
+        try:
+            if os.readlink(str(proc_dir / "ns" / "mnt")) == self_mnt_ns:
+                return False
+        except OSError:
+            pass
     try:
         cgroup = (proc_dir / "cgroup").read_text(encoding="utf-8", errors="replace")
     except OSError:
         cgroup = ""
     if cgroup and _cgroup_indicates_container(cgroup):
         return True
-    meta = _linux_proc_status_meta(proc_dir) if status_meta is None else status_meta
-    # A process with multiple NSpid entries lives in a nested child PID namespace
-    # (e.g. `podman run --cgroups=disabled` launched under an arbitrary `.service` unit).
-    if meta is not None and len(meta[3]) > 1:
-        return True
     if cgroup and _cgroup_has_container_service_unit(cgroup):
         comm = _linux_proc_comm(proc_dir, meta)
         return comm not in _HOST_CONTAINER_RUNTIME_COMMS
-    return False
-
-
-def _linux_self_in_container(proc_root: Path) -> bool:
-    """Return True only when ``/proc/self`` has concrete container evidence.
-
-    A service-unit cgroup name alone (e.g. a host updater running under
-    ``update-docker.service``) is not sufficient to disable foreign-container
-    checks; require either a container cgroup scope/subtree, a container rootfs
-    sentinel under ``self/root``, or PID 1 sharing the caller's container-named
-    ``.service`` cgroup.
-    """
-    try:
-        self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        self_cgroup = ""
-    if self_cgroup and _cgroup_indicates_container(self_cgroup):
-        return True
-    self_root = proc_root / "self" / "root"
-    for sentinel in (".dockerenv", "run/.containerenv"):
-        try:
-            if (self_root / sentinel).exists():
-                return True
-        except OSError:
-            pass
-    if self_cgroup and _cgroup_has_container_service_unit(self_cgroup):
-        meta = _linux_proc_status_meta(proc_root / "self")
-        comm = _linux_proc_comm(proc_root / "self", meta)
-        if comm not in _HOST_CONTAINER_RUNTIME_COMMS:
-            try:
-                pid1_cgroup = (proc_root / "1" / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
-            except OSError:
-                pid1_cgroup = ""
-            if pid1_cgroup and pid1_cgroup == self_cgroup:
-                return True
     return False
 
 
@@ -424,7 +443,7 @@ def build_foreign_pid_namespace_index(
     except OSError:
         return (True, {})
 
-    self_in_container = _linux_self_in_container(proc_root)
+    self_context = _linux_self_container_context(proc_root)
 
     inconclusive = False
     ns_index: dict[str, dict[int, int]] = {}
@@ -441,12 +460,12 @@ def build_foreign_pid_namespace_index(
         try:
             proc_ns = os.readlink(str(proc_dir / "ns" / "pid"))
         except OSError as error:
-            if not is_exited_error(error) and _linux_in_foreign_container(proc_dir, self_in_container):
+            if not is_exited_error(error) and _linux_in_foreign_container(proc_dir, self_context):
                 inconclusive = True
             continue
         meta = _linux_proc_status_meta(proc_dir)
         if meta is None or not meta[3]:
-            if _linux_in_foreign_container(proc_dir, self_in_container, status_meta=meta):
+            if _linux_in_foreign_container(proc_dir, self_context, status_meta=meta):
                 inconclusive = True
             continue
         inner_pid = meta[3][-1]
@@ -509,7 +528,7 @@ def linux_process_generations(
     incomplete = False
     del self_pid
     my_uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
-    self_in_container = _linux_self_in_container(proc_root)
+    self_context = _linux_self_container_context(proc_root)
     footprint_mount: tuple[str, str] | None = None
     footprint_mount_loaded = False
 
@@ -529,7 +548,7 @@ def linux_process_generations(
         if proc_stat is not None and proc_stat[0] in {"Z", "X", "x"}:
             continue
 
-        in_foreign_ctr = _linux_in_foreign_container(proc_dir, self_in_container)
+        in_foreign_ctr = _linux_in_foreign_container(proc_dir, self_context)
         proc_prefixes = prefixes
         ctr_lacks_mount = False
         ctr_has_mount = False

@@ -2252,15 +2252,60 @@ def test_host_containerd_and_podman_services_do_not_fail_closed(
     inconclusive_self, _ns_index_self = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
     assert inconclusive_self is False
 
-    # 6b. Even with `--pid=host` (PID 1 in `/init.scope`), `/run/.containerenv` identifies the caller container.
+    # 6b. With `--pid=host` (PID 1 in `/init.scope`) and `/run/.containerenv` sentinel:
+    #     only processes sharing `/proc/self/ns/mnt` are exempted; a distinct sibling container
+    #     (unreadable or different `ns/mnt`) MUST still be detected in both scans.
     (fake_proc / "1" / "cgroup").write_text("0::/init.scope\n", encoding="utf-8")
     (fake_proc / "self" / "root" / "run").mkdir(parents=True)
     (fake_proc / "self" / "root" / "run" / ".containerenv").write_text("", encoding="utf-8")
+    (fake_proc / "self" / "ns").mkdir(exist_ok=True)
+
+    # Distinct root-owned sibling container (`docker-other.scope`) with different/unreadable ns/mnt & ns/pid.
+    p_other_ctr = fake_proc / "8802"
+    p_other_ctr.mkdir()
+    (p_other_ctr / "cgroup").write_text("0::/system.slice/docker-other9999.scope\n", encoding="utf-8")
+    (p_other_ctr / "stat").write_text("8802 (copilot) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 301 0 0\n", encoding="utf-8")
+    (p_other_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8802\t1\n", encoding="utf-8")
+    (p_other_ctr / "mountinfo").write_text(
+        f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    (p_other_ctr / "environ").write_bytes(b"")
+    (p_other_ctr / "cmdline").write_bytes(b"copilot\0")
+    (p_other_ctr / "ns").mkdir()
+
+    def fake_open_pid_host(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == p_other_ctr / "environ":
+            raise PermissionError(errno.EACCES, "distinct sibling container")
+        return fake_open_with_svc_ctr(self, *args, **kwargs)
+
+    def fake_readlink_pid_host(path: Any, *args: Any, **kwargs: Any) -> Any:
+        text = os.fsdecode(path)
+        if "/self/ns/mnt" in text or "/8801/ns/mnt" in text:
+            return "mnt:[4026539991]"
+        if "/8802/ns/mnt" in text:
+            return "mnt:[4026539992]"
+        if "/8802/ns/pid" in text:
+            raise PermissionError(errno.EACCES, "distinct sibling container ns/pid")
+        return fake_readlink_with_svc_ctr(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open_pid_host)
+    monkeypatch.setattr(os, "readlink", fake_readlink_pid_host)
+
+    # Distinct sibling container 8802 MUST retain candidates and mark PID-namespace index inconclusive!
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+    inconclusive_other, _ns_index_other = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_other is True
+
+    # Once sibling container 8802 exits, same-container process 8801 (matching ns/mnt) is exempted in both scans.
+    shutil.rmtree(p_other_ctr)
     assert producer_liveness._linux_process_generations(
         output, candidates, proc_root=fake_proc, uid=1001,
     ) == frozenset()
-    inconclusive_sentinel, _ns_index_sentinel = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
-    assert inconclusive_sentinel is False
+    inconclusive_same, _ns_index_same = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_same is False
 
 
 
