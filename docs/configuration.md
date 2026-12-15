@@ -20,10 +20,11 @@ the right one is the whole game:
   conventions; its bound private knowledge repo can carry adopter preferences
   and topology without making them part of the shared harness.
 - **Machine-local / user-global** — under `~/.copilot-extensions/` (primary
-  new application footprint: `install-footprint`, `apps/<app>/`,
-  `promoted-footprint-override.json`, `control-plane-providers.d/`,
-  `maintenance.json`, `killswitches.yaml`), `~/.copilot/` (strictly Copilot
-  CLI settings/state only — zero non-Copilot files), and legacy `~/.agent-*` /
+  new application footprint: `install-footprint`, `registry/`, `apps/<app>/`,
+  `promoted-footprint-override.json`, `maintenance.json`, `killswitches.yaml`),
+  `~/.copilot/` (strictly Copilot CLI settings/state only — zero non-Copilot
+  files), shared Worktrees provider registrations
+  (`~/.agent-worktrees/control-plane-providers.d/`), and legacy `~/.agent-*` /
   `~/.{project}` roots on unmigrated machines. **Per-user and per-machine**,
   and **never committed**. Holds secrets, absolute paths, machine identity, and
   personal preferences.
@@ -138,22 +139,23 @@ directories). On unmigrated **legacy-footprint** machines, the legacy
 | `~/.copilot/settings.json` | Per-user Copilot CLI settings and user-global plugin activation, including session extensions (no non-Copilot files belong under `~/.copilot/`) | you |
 | `<checkout>/.github/copilot/settings.local.json` | Pure-schema, untracked, git-excluded (`.git/info/exclude`) marketplace directory overlay when a local promoted-footprint override is active | `agent-worktrees refresh-promoted-overlays` / session preparation |
 | `~/.copilot-extensions/install-footprint` | User-wide application footprint selector: `new` selects `~/.copilot-extensions/apps/<app>/` ([new bootstrap](new-footprint-bootstrap.md)); missing or `legacy` keeps the legacy `~/.<app>/` footprint | you, `bootstrap.{sh,ps1} --force-new-footprint`, or `worktree-manager footprint migrate` |
-| `~/.copilot-extensions/promoted-footprint-override.json` | Optional persistent machine-local promoted-footprint override (`schema: "copilot-extensions.promoted-footprint-override"`, `version: 1`, `path: "<abs-root>"`); lower precedence than `--promoted-footprint` and `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT` | you / local promotion workflow |
+| `~/.copilot-extensions/promoted-footprint-override.json` | Optional persistent machine-local promoted-footprint override (`schema: "copilot-extensions.promoted-footprint-override"`, `version: 1`, `path: "<abs-root>"`); lower precedence than bootstrap `--promoted-footprint` / `-PromotedFootprint` and `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT` | you / local promotion workflow |
 | `~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json` | External ownership ledger for pure-schema `settings.local.json` overlays across managed checkouts | `agent-worktrees` |
+| `~/.copilot-extensions/registry/` | New-footprint suite registry (`config.yaml`, `repos.yaml`, `projects.yaml`, `footprint.json`) | `install/new-footprint/bootstrap.{sh,ps1}`, `repos` / `register`, `worktree-manager footprint migrate` |
 | `~/.copilot-extensions/apps/<app>/` | New-footprint application home (`versions/<slot>/.venv`, `current-version`, durable `state/` and config outside slots) | `install/new-footprint/bootstrap.{sh,ps1}`, `<repo> update`, `worktree-manager footprint migrate` |
-| `~/.copilot-extensions/control-plane-providers.d/` | Machine-global provider discovery manifests on the new footprint | Manager / application setup |
+| `~/.agent-worktrees/control-plane-providers.d/` | Machine-global provider discovery manifests (remains in place across both new and legacy footprints, alongside `accounts.yaml`) | Manager / application setup |
 | `~/.copilot-extensions/maintenance` + `maintenance.json` | Existence gate plus strict ownership sidecar that quiesces new plugin activity during user-wide maintenance or footprint migration | maintenance / migration command or you |
 | `~/.copilot-extensions/killswitches.yaml` | `<1s` subsystem and GUID revertibility table (alongside `CE_KILLSWITCH` / `CE_BREAKGLASS=1`) | you |
 | `~/.copilot-extensions/footprint-migration/` | Legacy-to-new migration journals and rollback evidence | `worktree-manager footprint migrate` |
 | `<manager-configuration-root>/config.toml` | Manager-owned configuration (`~/.copilot-extensions/apps/worktree-manager/config.toml` on new footprint; `~/.worktree-manager/config.toml` on legacy); includes `[[model_slots]]` and optional `[repository_suite]` association ([fresh-source-recovery](fresh-source-recovery.md#association-adapter-receiving-contract)) | Existing Manager configuration owner; explicit association apply only |
-| `~/.agent-worktrees/config.yaml` (legacy root; `apps/agent-worktrees/` on new footprint) | Machine-wide defaults: `srcroot`, `machine`, `platform`, `copilot_profiles` | `install` / `register` |
-| `~/.agent-worktrees/repos.yaml` · `projects.yaml` (legacy root; `apps/agent-worktrees/` on new footprint) | The repos registry + adopted-projects registry (checkout paths, class) | `repos` / `register` |
+| `~/.copilot-extensions/registry/config.yaml` (legacy: `~/.agent-worktrees/config.yaml`) | Machine-wide defaults: `srcroot`, `machine`, `platform`, `copilot_profiles` | `install` / `register` |
+| `~/.copilot-extensions/registry/repos.yaml` · `projects.yaml` (legacy: `~/.agent-worktrees/`) | The repos registry + adopted-projects registry (checkout paths, class) | `repos` / `register` |
 | `~/.{project}/config.yaml` | Per-machine overrides + the adapter that makes a *foreign* repo compatible | `register` (machine wiring) |
 | `~/.agent-bridge/config.yaml` · `auth.yaml` (legacy root; `apps/agent-bridge/` on new footprint) | Bridge service config + bearer token (**secret**) | `install`, `agent-bridge config adopt`, and the service |
 | `~/.agent-logger/config.yaml` (legacy root; `apps/agent-logger/` on new footprint) | Session-logging config (store dir, sync target) | `install` / you |
 | `~/.context-handoff/config.yaml` | User-global default context-handoff policy for payload-only sessions (lower priority than a repo's `.context-handoff/config.yaml`) | you |
 | `~/.agent-mcp/bridges/<name>` (legacy root; `apps/agent-mcp/` on new footprint) | A **personal / cross-repo** agent-mcp bridge config | you (per the `agent-mcp:agent-mcp` skill) |
-| `~/.budget-guidance/config.json` (legacy root; `apps/budget-guidance/` on new footprint) | Inert, per-user current budget readings and source authority | you / `budget-guidance-setup` |
+| `~/.budget-guidance/config.json` (or `$BUDGET_GUIDANCE_CONFIG`) | Inert, per-user current budget readings and source authority (independent of runtime footprint) | you / `budget-guidance-setup` |
 | `~/.copilot-extensions/installation-mode.json` (retired) | Historical marketplace-cell opt-in flag; marketplace installation cells are a [retired paradigm](COMPATIBILITY.md#2-explicitly-retired-paradigms-do-not-extend-or-re-introduce) (do not enable for new setups) | historical / migration only |
 
 The table is an ownership map, not a requirement to create every file.

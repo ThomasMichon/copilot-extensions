@@ -11,6 +11,10 @@ application footprint (`~/.copilot-extensions/apps/<app>/`).
   remains intact and functional whenever `~/.copilot-extensions/install-footprint`
   is unset or `legacy`.
 
+**Prerequisites:** **Git** and **`uv`** must already be installed and available
+on `PATH` before invoking the streamed bootstrap (unlike the legacy bootstrap,
+`install/new-footprint/bootstrap.{sh,ps1}` does not install Git or `uv`).
+
 ```bash
 url=https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh
 curl -fsSL "$url" | bash -s -- --force-new-footprint --srcroot "$HOME/src" --repo example/harness
@@ -30,11 +34,11 @@ $url = 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/i
 ```text
 ~/.copilot-extensions/
   install-footprint                       # "new" (or "legacy")
+  registry/                               # suite registry (config.yaml, repos.yaml, projects.yaml, footprint.json)
   apps/<app>/
     versions/<slot>/.venv/                # immutable uv-managed application slot
     current-version                       # active slot pointer
     state/                                # durable application state (outside slots)
-  control-plane-providers.d/              # machine-global provider manifests
   promoted-footprint-override.json        # optional local promoted-footprint override
   agent-worktrees/
     promoted-footprint-overlays.json      # external ownership ledger for settings.local.json
@@ -43,6 +47,8 @@ $url = 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/i
   killswitches.yaml                       # <1s subsystem / GUID revert table
 ```
 
+Shared Worktrees discovery files (`~/.agent-worktrees/control-plane-providers.d/`
+and `~/.agent-worktrees/accounts.yaml`) stay in place across both footprints.
 Public CLI commands (`worktree-manager`, `agent-*`, and per-project `<repo>`
 binstubs) live on `PATH` under `~/.local/bin/`. **Zero** non-Copilot files
 are written under `~/.copilot/`.
@@ -149,12 +155,14 @@ Legacy `generations/<id>` layouts remain readable during transition.
 ### Selecting a local promoted footprint
 
 Precedence (highest first):
-1. CLI flag: `--promoted-footprint <absolute-root>` (on `bootstrap.sh`,
-   `bootstrap.ps1`, or update commands)
-2. Environment variable: `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT=<absolute-root>`
-3. Persistent machine-local file:
-   `~/.copilot-extensions/promoted-footprint-override.json` (never under
-   `~/.copilot/`):
+1. Bootstrap CLI flag (bootstrap scripts only — update commands do not accept
+   this flag): `--promoted-footprint <absolute-root>` on `bootstrap.sh`, or
+   `-PromotedFootprint <absolute-root>` on `bootstrap.ps1`
+2. Environment variable (applies to bootstrap and update commands):
+   `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT=<absolute-root>`
+3. Persistent machine-local file (applies to bootstrap and update commands;
+   never under `~/.copilot/`):
+   `~/.copilot-extensions/promoted-footprint-override.json`:
 
 ```json
 {
@@ -207,12 +215,16 @@ Use `--protect-backup <path>` to pin a last-known-good rollback slot,
 
 ## Verify the onboarded machine
 
-Run the standalone, zero-install smoke test (`<=5 min`, stdlib-only Python
+From a local `copilot-extensions` checkout root (the streamed bootstrap removes
+its temporary toolkit checkout, and `runtime_smoke_test.py` imports sibling
+modules under `tools/` so downloading only the single file is insufficient),
+run the standalone, zero-install smoke test (`<=5 min`, stdlib-only Python
 3.9+; requires no installed `worktree-manager`):
 
 ```bash
 python3 tools/runtime_smoke_test.py --project <project-name> --json
 ```
 
-Pass `--ssh <alias>` to stream and verify a remote host over SSH without
-needing a remote source checkout.
+Pass `--ssh <alias>` to stream the script and its sibling probes module over
+stdin to verify a remote host over SSH without needing a remote source
+checkout.

@@ -21,9 +21,11 @@ footprint** — either an official promoted `main` release or an opted-in
 machine-local promoted footprint. Raw source checkouts (`dev`, PR branches) are
 never valid install-sources.
 
-For a **fresh machine**, run the new-footprint bootstrap (see
+For a **fresh machine** (requires **Git** and **`uv`** on `PATH`; the
+streamed bootstrap does not install them — see
 [New-footprint machine onboarding](docs/new-footprint-bootstrap.md) for
-authentication, SSH automation, and `--promoted-footprint` options):
+prerequisites, authentication, SSH automation, and `--promoted-footprint` /
+`-PromotedFootprint` options):
 
 ```bash
 # Linux / macOS / WSL
@@ -37,8 +39,10 @@ $url = 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/i
 & ([scriptblock]::Create((Invoke-RestMethod $url))) -ForceNewFootprint -SrcRoot "$HOME\src" -Repo 'example/harness'
 ```
 
-Verify the installed runtime footprint with the standalone, zero-install smoke
-test (`<=5 min`, stdlib-only Python 3.9+):
+Verify the installed runtime footprint from a local `copilot-extensions`
+checkout (the streamed bootstrap cleans up its temporary toolkit checkout, and
+the script imports sibling modules in `tools/`, so run from a cloned checkout
+root; stdlib-only Python 3.9+, `<=5 min`, zero installs):
 
 ```bash
 python3 tools/runtime_smoke_test.py

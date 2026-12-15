@@ -15,9 +15,10 @@ from a **promoted footprint**:
   pipeline with pre-built wheels and `.github/release-pipeline-state.json`), or
 - **Machine-local promoted footprints** built atomically to a constant target
   directory via `tools/local_promoted_footprint.py` and selected by
-  `--promoted-footprint` > `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT` >
+  bootstrap `--promoted-footprint` / `-PromotedFootprint` >
+  `COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT` >
   `~/.copilot-extensions/promoted-footprint-override.json` (never under
-  `~/.copilot/`).
+  `~/.copilot/`; update commands use the env var or persistent file).
 
 Raw source checkouts (`dev`, PR branches, or trees with unconsumed
 `.changefiles/`) are **never** valid install-sources.
@@ -140,13 +141,15 @@ Follow each selected component's documented platform path and prerequisites.
 
 ## Verify the capability you actually selected
 
-- **Managed runtime footprint (zero-install smoke test):** run
+- **Managed runtime footprint (zero-install smoke test):** from a local
+  `copilot-extensions` checkout root, run
   `python3 tools/runtime_smoke_test.py [--project <name>] [--json]` (or add
-  `--ssh <alias>` to stream and run against a remote host without a remote
-  checkout). It verifies CLI aliases across contexts, service readiness and
-  version convergence, read-only vault continuity, dispatch/handoff health,
-  bridge-vs-mux session parity, disposable-Mux Picker TUI rendering, and
-  launch-plan resolution in `<=5 min` with zero installs.
+  `--ssh <alias>` to stream the script and its sibling probes module over stdin
+  to a remote host without a remote checkout). It verifies CLI aliases across
+  contexts, service readiness and version convergence, read-only vault
+  continuity, dispatch/handoff health, bridge-vs-mux session parity,
+  disposable-Mux Picker TUI rendering, and launch-plan resolution in `<=5 min`
+  with zero installs.
 - Verify the plugin loaded in a fresh session.
 - For a standalone runtime, run the owner's version/status or readiness check
   on `PATH`; verify the service only if that capability has one.
