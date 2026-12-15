@@ -18,21 +18,30 @@ from installer_engine_health import (
 
 
 def test_clamp_overrides_cross_drive_uv_cache_to_slot_root_cache() -> None:
-    target = Path(r"C:\Users\alice\.copilot-extensions\apps\agent-dispatch\versions\0.26.2\.venv\Scripts\python.exe")
+    target = r"C:\Users\alice\.copilot-extensions\apps\agent-dispatch\versions\0.26.2\.venv\Scripts\python.exe"
     result = clamp_same_volume_uv_cache(
         {"UV_CACHE_DIR": r"Q:\.tools\uv-cache", "OTHER": "1"},
         target,
         is_windows=True,
         cwd=r"C:\Users\alice",
     )
-    assert result["UV_CACHE_DIR"] == str(
-        Path(r"C:\Users\alice\.copilot-extensions\apps\agent-dispatch\cache\uv")
-    )
+    assert result["UV_CACHE_DIR"] == r"C:\Users\alice\.copilot-extensions\apps\agent-dispatch\cache\uv"
     assert result["OTHER"] == "1"
 
 
+def test_clamp_handles_extended_unc_slot_target() -> None:
+    slot = r"\\?\UNC\filesrv\team\apps\agent-dispatch\versions\0.26.2"
+    result = clamp_same_volume_uv_cache(
+        {"UV_CACHE_DIR": r"C:\Users\alice\AppData\Local\uv\cache"},
+        slot,
+        is_windows=True,
+        cwd=r"C:\Users\alice",
+    )
+    assert result["UV_CACHE_DIR"] == r"\\filesrv\team\apps\agent-dispatch\cache\uv"
+
+
 def test_clamp_preserves_same_drive_uv_cache() -> None:
-    target = Path(r"Q:\.copilot-extensions\apps\agent-dispatch\versions\0.26.2\.venv\Scripts\python.exe")
+    target = r"Q:\.copilot-extensions\apps\agent-dispatch\versions\0.26.2\.venv\Scripts\python.exe"
     env = {"UV_CACHE_DIR": r"Q:\.tools\uv-cache"}
     result = clamp_same_volume_uv_cache(env, target, is_windows=True, cwd=r"C:\Users\alice")
     assert result["UV_CACHE_DIR"] == r"Q:\.tools\uv-cache"
@@ -51,20 +60,18 @@ def test_clamp_preserves_same_drive_uv_cache() -> None:
     ],
 )
 def test_clamp_rejects_empty_unc_and_cross_drive_relative_caches(bad_cache: str, cwd: str) -> None:
-    slot = Path(r"\\?\C:\Users\alice\.copilot-extensions\apps\agent-worktrees\versions\1.46.2")
+    slot = r"\\?\C:\Users\alice\.copilot-extensions\apps\agent-worktrees\versions\1.46.2"
     result = clamp_same_volume_uv_cache(
         {"UV_CACHE_DIR": bad_cache},
         slot,
         is_windows=True,
         cwd=cwd,
     )
-    assert result["UV_CACHE_DIR"] == str(
-        Path(r"C:\Users\alice\.copilot-extensions\apps\agent-worktrees\cache\uv")
-    )
+    assert result["UV_CACHE_DIR"] == r"C:\Users\alice\.copilot-extensions\apps\agent-worktrees\cache\uv"
 
 
 def test_clamp_pops_cross_drive_cache_when_target_not_in_versions_layout() -> None:
-    target = Path(r"C:\Temp\standalone-venv\Scripts\python.exe")
+    target = r"C:\Temp\standalone-venv\Scripts\python.exe"
     result = clamp_same_volume_uv_cache(
         {"UV_CACHE_DIR": r"Q:\.tools\uv-cache", "KEEP": "yes"},
         target,
@@ -76,7 +83,7 @@ def test_clamp_pops_cross_drive_cache_when_target_not_in_versions_layout() -> No
 
 
 def test_clamp_is_noop_when_unset_or_posix() -> None:
-    target = Path(r"C:\Users\alice\.copilot-extensions\apps\agent-bridge\versions\0.21.2")
+    target = r"C:\Users\alice\.copilot-extensions\apps\agent-bridge\versions\0.21.2"
     assert clamp_same_volume_uv_cache({"A": "1"}, target, is_windows=True) == {"A": "1"}
     posix_env = {"UV_CACHE_DIR": "/mnt/other/uv-cache"}
     assert clamp_same_volume_uv_cache(posix_env, Path("/home/alice/.copilot-extensions"), is_windows=False) == posix_env
@@ -94,6 +101,4 @@ def test_application_staging_environment_clamps_cross_drive_slot(
     if sys.platform != "win32":
         pytest.skip("Windows-specific volume check inside application_staging_environment")
     env = application_staging_environment(app, uv, py, slot=slot)
-    assert env["UV_CACHE_DIR"] == str(
-        Path(r"C:\Users\alice\.copilot-extensions\apps\agent-dispatch\cache\uv")
-    )
+    assert env["UV_CACHE_DIR"] == r"C:\Users\alice\.copilot-extensions\apps\agent-dispatch\cache\uv"

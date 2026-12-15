@@ -5,7 +5,7 @@ from collections.abc import Callable
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 
 from installer_dependency_policy import DependencyPolicyError, _native_retained_path
@@ -99,13 +99,18 @@ def application_uv_selection(application: Path) -> bool:
         return stream.read(len(prefix)) == prefix
 
 
-def _windows_volume_root(raw: str, *, cwd: str) -> str:
+def _strip_windows_extended_prefix(raw: str) -> str:
     cleaned = raw.strip()
     lower = cleaned.lower()
     if lower.startswith("\\\\?\\unc\\") or lower.startswith("//?/unc/"):
-        cleaned = "\\\\" + cleaned[8:]
-    elif lower.startswith("\\\\?\\") or lower.startswith("//?/"):
-        cleaned = cleaned[4:]
+        return "\\\\" + cleaned[8:]
+    if lower.startswith("\\\\?\\") or lower.startswith("//?/"):
+        return cleaned[4:]
+    return cleaned
+
+
+def _windows_volume_root(raw: str, *, cwd: str) -> str:
+    cleaned = _strip_windows_extended_prefix(raw)
     if not cleaned:
         return ""
     if cleaned.startswith(("\\\\", "//")):
@@ -116,19 +121,19 @@ def _windows_volume_root(raw: str, *, cwd: str) -> str:
     return _windows_volume_root(cwd, cwd="") if cwd else ""
 
 
-def _slot_fallback_uv_cache(target: Path) -> Path | None:
-    resolved = Path(str(target).removeprefix("\\\\?\\"))
+def _slot_fallback_uv_cache(target: Path | PureWindowsPath | str) -> str | None:
+    resolved = PureWindowsPath(_strip_windows_extended_prefix(str(target)))
     for ancestor in (resolved, *resolved.parents):
         if ancestor.name == "versions" and ancestor.parent != ancestor:
-            return ancestor.parent / "cache" / "uv"
+            return str(ancestor.parent / "cache" / "uv")
     return None
 
 
 def clamp_same_volume_uv_cache(
     env: dict[str, str],
-    target: Path,
+    target: Path | PureWindowsPath | str,
     *,
-    fallback_cache: Path | None = None,
+    fallback_cache: Path | PureWindowsPath | str | None = None,
     is_windows: bool | None = None,
     cwd: str | None = None,
 ) -> dict[str, str]:
@@ -145,9 +150,9 @@ def clamp_same_volume_uv_cache(
     if cache_root and cache_root == target_root:
         return env
     updated = dict(env)
-    chosen = fallback_cache if fallback_cache is not None else _slot_fallback_uv_cache(target)
-    if chosen is not None and _windows_volume_root(str(chosen), cwd=base_cwd) == target_root:
-        updated["UV_CACHE_DIR"] = str(chosen)
+    chosen = str(fallback_cache) if fallback_cache is not None else _slot_fallback_uv_cache(target)
+    if chosen is not None and _windows_volume_root(chosen, cwd=base_cwd) == target_root:
+        updated["UV_CACHE_DIR"] = chosen
     else:
         updated.pop("UV_CACHE_DIR", None)
     return updated
