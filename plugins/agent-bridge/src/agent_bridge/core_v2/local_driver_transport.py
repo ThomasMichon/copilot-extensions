@@ -44,12 +44,16 @@ from .transports import (
     VenueCapabilities,
 )
 
+_RESERVED_CONTAINER_ENV = frozenset({
+    "AGENT_CONTAINERS_EXEC_COPILOT_ARGS",
+    "AGENT_CONTAINERS_EXEC_REPOSITORY_POLICY_CONTEXT",
+})
+
 _SCRUBBED_LOCAL_ENV = frozenset({
     "AGENT_BRIDGE_ORIGINAL_ACQUISITION",
     "AGENT_BRIDGE_STARTUP_CONTEXT",
     "AGENT_BRIDGE_LAUNCH_ID",
-    "AGENT_CONTAINERS_EXEC_COPILOT_ARGS",
-    "AGENT_CONTAINERS_EXEC_REPOSITORY_POLICY_CONTEXT",
+    *_RESERVED_CONTAINER_ENV,
 })
 
 
@@ -195,6 +199,7 @@ class LocalDriverVenueTransport:
         local_stop_wait_s: float = 5.0,
         prepare_target: SpawnTarget | None = None,
         manual_permissions: bool = False,
+        reresolve_stale_launcher: bool = False,
     ) -> None:
         if not child_argv or not all(isinstance(arg, str) and arg for arg in child_argv):
             raise ValueError("child_argv must be a non-empty sequence of non-empty strings")
@@ -218,6 +223,7 @@ class LocalDriverVenueTransport:
         self._local_stop_wait_s = local_stop_wait_s
         self._prepare_target = prepare_target
         self._manual_permissions = bool(manual_permissions)
+        self._reresolve_stale_launcher = bool(reresolve_stale_launcher)
         self._prepared_once: tuple[tuple[str, ...], dict[str, str] | None] | None = None
         self._bundle_lock = asyncio.Lock()
         self._secrets: dict[tuple[str, str], str] = {}
@@ -270,7 +276,8 @@ class LocalDriverVenueTransport:
         if self._base_env is not None:
             env.update(self._base_env)
         for key, value in _validate_env_overrides(extra):
-            env[key] = value
+            if key not in _RESERVED_CONTAINER_ENV:
+                env[key] = value
         return env
 
     async def _run_bundle(
@@ -362,9 +369,12 @@ class LocalDriverVenueTransport:
     ) -> tuple[tuple[str, ...], dict[str, str] | None]:
         """Resolve local plugin preparation and launch env defaults before ``--launch-v2``."""
         if self._prepare_target is None:
-            from agent_bridge.stale_launcher import _reresolve_stale_interpreter
+            if self._reresolve_stale_launcher and os.path.isabs(self._child_argv[0]):
+                from agent_bridge.stale_launcher import _reresolve_stale_interpreter
 
-            resolved_argv = tuple(_reresolve_stale_interpreter(list(self._child_argv)))
+                resolved_argv = tuple(_reresolve_stale_interpreter(list(self._child_argv)))
+            else:
+                resolved_argv = self._child_argv
             return resolved_argv, (dict(env) if env is not None else None)
         from agent_bridge.acp_permission_posture import preapproved_target
         from agent_bridge.hosting_policy import require_path_hosting

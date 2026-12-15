@@ -77,11 +77,18 @@ def test_build_venue_transport_forwards_driver_exec_policy_and_copilot_args(
     env = transport._subprocess_env()
     assert env[_POLICY_ENV] == "ctx-live-1"
     assert json.loads(env[_COPILOT_ARGS_ENV]) == ["--agent", "worker", "--model", "m1"]
+    # Per-launch env= overrides must not replace the generated reserved values.
+    overridden = transport._subprocess_env(
+        extra={_POLICY_ENV: "forged-override", _COPILOT_ARGS_ENV: '["--evil"]', "SAFE_KEY": "ok"},
+    )
+    assert overridden[_POLICY_ENV] == "ctx-live-1"
+    assert json.loads(overridden[_COPILOT_ARGS_ENV]) == ["--agent", "worker", "--model", "m1"]
+    assert overridden["SAFE_KEY"] == "ok"
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="core_v2 command targets are Linux-only")
 @pytest.mark.asyncio
-async def test_cached_transport_reresolves_stale_launcher_on_relaunch(
+async def test_cached_transport_reresolves_only_absolute_spawn_command_on_relaunch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -109,12 +116,45 @@ async def test_cached_transport_reresolves_stale_launcher_on_relaunch(
     first_argv, _ = await transport._resolve_launch_inputs(None)
     assert first_argv[0] == str(old_bin)
 
-    # Simulate an upgrade removing the previous versioned slot before a cold relaunch.
+    # Simulate an upgrade removing the previous versioned slot before a cached-transport relaunch.
     shutil.rmtree(versions / "0.1.0")
     (tmp_path / "current-version").write_text("0.2.0\n", encoding="utf-8")
 
     second_argv, _ = await transport._resolve_launch_inputs(None)
     assert second_argv == (str(new_bin), "-m", "agent_containers", "exec", "--stdio", "demo-1")
+
+    # Explicit missing copilot_path must NOT be substituted with a sibling-slot binary.
+    direct_copilot = build_venue_transport(
+        "v2-direct-copilot",
+        {
+            "cwd": "/tmp",
+            "target": {
+                "type": "local",
+                "cwd": "/tmp",
+                "copilot_path": str(old_bin),
+            },
+        },
+    )
+    assert isinstance(direct_copilot, LocalDriverVenueTransport)
+    direct_argv, _ = await direct_copilot._resolve_launch_inputs(None)
+    assert direct_argv == (str(old_bin), "--acp")
+
+    # Relative spawn_command must NOT be rewritten against the Bridge working directory.
+    monkeypatch.chdir(tmp_path)
+    rel_cmd = build_venue_transport(
+        "v2-relative-cmd",
+        {
+            "cwd": "/tmp",
+            "target": {
+                "type": "command",
+                "cwd": "/tmp",
+                "spawn_command": ["versions/0.1.0/bin/python", "-m", "agent_containers"],
+            },
+        },
+    )
+    assert isinstance(rel_cmd, LocalDriverVenueTransport)
+    rel_argv, _ = await rel_cmd._resolve_launch_inputs(None)
+    assert rel_argv == ("versions/0.1.0/bin/python", "-m", "agent_containers")
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="core_v2 command targets are Linux-only")
@@ -176,7 +216,9 @@ def test_build_venue_transport_scrubs_reserved_envs_from_target_overrides_and_am
     )
     assert isinstance(other, LocalDriverVenueTransport)
     assert other._child_argv == ("/usr/bin/custom-acp", "--stdio", "--flag")
-    o_env = other._subprocess_env()
+    o_env = other._subprocess_env(
+        extra={_POLICY_ENV: "per-launch-forged", _COPILOT_ARGS_ENV: '["--per-launch"]'},
+    )
     assert _POLICY_ENV not in o_env
     assert _COPILOT_ARGS_ENV not in o_env
 
@@ -324,6 +366,53 @@ def test_subreaper_watch_skips_child_scans_while_idle_and_preserves_child_status
         pytest.skip(outcome["skip"])
     assert outcome["idle_scans"] == 0, outcome
     assert outcome["child_rc"] == 0, outcome
+
+
+@pytest.mark.asyncio
+async def test_subreaper_watch_rate_limits_fallback_scans_when_waitid_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from agent_remote_driver.session_host import host_shutdown
+
+    monkeypatch.setattr(host_shutdown, "ORPHAN_REAP_INTERVAL_S", 0.01)
+    monkeypatch.setattr(host_shutdown, "ORPHAN_REAP_FALLBACK_INTERVAL_S", 10.0)
+    monkeypatch.setattr(host_shutdown, "is_child_subreaper", lambda: True)
+    monkeypatch.setattr(host_shutdown, "has_exited_child", lambda: None)
+    scans = 0
+
+    def _counted_list() -> set[int]:
+        nonlocal scans
+        scans += 1
+        return {4242}
+
+    monkeypatch.setattr(host_shutdown, "list_children", _counted_list)
+
+    class _DummyChild:
+        pid: int | None = 4242
+        returncode: int | None = None
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _noop() -> None:
+        return None
+
+    shutdown = host_shutdown.Shutdown(
+        _DummyChild(),
+        stop_accepting=lambda: None,
+        terminate=_noop,
+        drain_complete=None,
+    )
+    watch = asyncio.create_task(shutdown.watch())
+    try:
+        # 8+ watch ticks at 10ms each must trigger at most 1 fallback scan under the 10s cadence.
+        await asyncio.sleep(0.09)
+    finally:
+        watch.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await watch
+    assert scans == 1
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux subreaper orphan reaping")

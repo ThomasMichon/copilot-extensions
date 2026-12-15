@@ -43,10 +43,12 @@ SHUTDOWN_DEADLINE_S = 20.0
 # The terminal ack's own write bound, after the shutdown deadline.
 X_WRITE_BOUND_S = 2.0
 DRAIN_POLL_S = 0.05
-# How often a subreaper Host reaps orphans that exited during its lifetime.
+# How often a subreaper Host checks for exited orphans via waitid(WNOWAIT).
 # Keep well below native_capture.sh's 5s process-group settlement deadline:
 # an unreaped zombie keeps ``kill -0 -- -$pgid`` succeeding until reaped.
 ORPHAN_REAP_INTERVAL_S = 0.2
+# Fallback /proc scan cadence when waitid(WNOWAIT) is unavailable or errors.
+ORPHAN_REAP_FALLBACK_INTERVAL_S = 5.0
 
 _PR_SET_CHILD_SUBREAPER = 36
 _PR_GET_CHILD_SUBREAPER = 37
@@ -242,13 +244,15 @@ def reap_child(pid: int) -> None:
         os.waitpid(pid, os.WNOHANG)
 
 
-def has_exited_child() -> bool:
-    """Return whether any direct child has exited without consuming its status.
+def has_exited_child() -> bool | None:
+    """Probe whether any direct child has exited without consuming its status.
 
     Uses ``waitid(P_ALL, 0, WEXITED | WNOHANG | WNOWAIT)`` so an idle
     subreaper Host skips ``/proc`` scans while leaving every child's exit
-    status intact for asyncio's watcher or PID-specific reaping. Falls back
-    to True where ``waitid`` or ``WNOWAIT`` is unavailable.
+    status intact for asyncio's watcher or PID-specific reaping. Returns
+    ``True`` if an exited child is present, ``False`` if none is exited, or
+    ``None`` when ``waitid`` / ``WNOWAIT`` is unavailable or errors (so the
+    caller can rate-limit fallback scans).
     """
     if sys.platform == "win32":
         return False
@@ -264,19 +268,21 @@ def has_exited_child() -> bool:
         or wnohang is None
         or wnowait is None
     ):
-        return True
+        return None
     try:
         info = waitid(p_all, 0, wexited | wnohang | wnowait)
     except ChildProcessError:
         return False
     except OSError:
-        return True
+        return None
     return info is not None and bool(getattr(info, "si_pid", 0))
 
 
-def reap_orphans(exclude: int | None) -> None:
+def reap_orphans(exclude: int | None, *, _probed: bool = False) -> None:
     """Reap exited orphans by PID, leaving the asyncio-owned child alone."""
-    if not is_child_subreaper() or not has_exited_child():
+    if not is_child_subreaper():
+        return
+    if not _probed and has_exited_child() is False:
         return
     for pid in list_children() or ():
         if pid != exclude:
@@ -547,9 +553,18 @@ class Shutdown:
 
     async def watch(self) -> None:
         """Reap exited orphans, and notice a copilot exit its stdout hid."""
+        loop = asyncio.get_running_loop()
+        next_fallback_scan = 0.0
         while self._task is None:
             await asyncio.sleep(ORPHAN_REAP_INTERVAL_S)
-            reap_orphans(self._child.pid)
+            exited = has_exited_child()
+            if exited is True:
+                reap_orphans(self._child.pid, _probed=True)
+            elif exited is None:
+                now = loop.time()
+                if now >= next_fallback_scan:
+                    next_fallback_scan = now + ORPHAN_REAP_FALLBACK_INTERVAL_S
+                    reap_orphans(self._child.pid, _probed=True)
             if self._child.returncode is not None:
                 self.start()
 

@@ -290,4 +290,7 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         base_env=merged_env or None,
         prepare_target=prepare_target,
         manual_permissions=bool(metadata.get("requires_manual_permission")),
+        reresolve_stale_launcher=bool(
+            target.spawn_command and os.path.isabs(str(target.spawn_command[0]))
+        ),
     )
