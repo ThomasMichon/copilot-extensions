@@ -2598,13 +2598,73 @@ def test_watch_title_cache_skips_idle_terminal_list_polling_and_lua_throttles_fi
     assert list_calls == 2
     assert open_calls == ["bright-gear-22bb"]
 
-    # Lua skips JSON re-parse on unchanged raw cache and gates FINAL-tab scanning on cache changes.
+    # Transient open failure on an unchanged snapshot must retry after backoff and succeed.
+    transient_attempts = 0
+    transient_list_calls = 0
+    fake_clock = [100.0]
+
+    def _monotonic() -> float:
+        return fake_clock[0]
+
+    def _advance_sleep(_s: float, _e: Any) -> None:
+        fake_clock[0] += 5.0
+
+    def _transient_term_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        nonlocal transient_attempts, transient_list_calls
+        if payload["op"] == "list":
+            transient_list_calls += 1
+            panes = (
+                [{"pane_id": 9, "tab_id": 9, "window_id": 0, "worktree_id": "steady-rivet-11aa", "tab_title": entry_a["tab_title"]}]
+                if transient_attempts >= 2
+                else []
+            )
+            return {"ok": True, "panes": panes}
+        if payload["op"] == "open":
+            transient_attempts += 1
+            if transient_attempts == 1:
+                return {"ok": False, "error": {"code": "timeout", "message": "transient open failure"}}
+            return {"ok": True, "pane_id": 9}
+        return {"ok": True}
+
+    class _SteppingFeed(_NoopFeed):
+        def wait_for_commit_or_interval(self, **_kw: Any) -> str:
+            fake_clock[0] += 5.0
+            return "interval"
+
+    monkeypatch.setattr(terminal_bridge_cache, "_PersistentFeedClient", _SteppingFeed)
+    monkeypatch.setattr(terminal_bridge_cache, "_wait_any_feed", lambda _feeds, **_kw: (_advance_sleep(0.0, None) or "interval"))
+    monkeypatch.setattr(terminal_bridge_cache.time, "monotonic", _monotonic)
+
+    res_retry = terminal_bridge_cache.watch_title_cache(
+        "demo-proj",
+        out_path=tmp_path / "titles_retry.json",
+        interval_s=0.1,
+        max_iterations=4,
+        snapshot_reader=lambda _p, **_kw: {"ok": True, "entries": [entry_a]},
+        sleep_fn=_advance_sleep,
+        auto_open=True,
+        include_remote=False,
+        terminal_caller=_transient_term_caller,
+    )
+    assert res_retry["ok"] is True
+    assert transient_attempts == 2
+    assert res_retry["auto_opened"] == 1
+    # Tick 1 failed, tick 2 retried & succeeded, ticks 3 & 4 stayed idle (zero extra list polls).
+    assert transient_list_calls == 2
+
+    # Lua skips JSON re-parse on unchanged raw cache and throttles FINAL-tab scans per window
+    # (covering newly opened FINAL tabs and multiple windows without unthrottled tab-switch scans).
     lua = wezterm_lua.render_wezterm_bridge_lua("demo-proj", include_remote=True)
     assert "LAST_CACHE_RAW" in lua
     assert "if raw == LAST_CACHE_RAW then" in lua
     assert "next(LIVE_FINAL_KEYS) == nil" in lua
+    assert "LAST_FINAL_SCAN_AT" in lua
+    assert "window:window_id()" in lua
+    assert "if not force and (now - (LAST_FINAL_SCAN_AT[win_key] or 0)) < interval then" in lua
     update_block = lua.split('wezterm.on("update-status"', 1)[1].split("end)", 1)[0]
-    assert "if refresh_live_titles_from_cache(cfg) then" in update_block
+    assert "local refreshed = refresh_live_titles_from_cache(cfg)" in update_block
+    assert "pcall(notify_new_final_tabs, window, cfg, refreshed)" in update_block
+
 
 
 

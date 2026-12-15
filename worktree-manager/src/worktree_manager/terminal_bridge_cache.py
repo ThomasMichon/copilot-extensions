@@ -604,9 +604,11 @@ def _sync_auto_open_tabs(
         # or when the active driver is open-only (unsupported-op).
         if terminal_state is not None:
             terminal_state["available"] = False
+            terminal_state["had_errors"] = False
         return 0
     if terminal_state is not None:
         terminal_state["available"] = True
+        terminal_state["had_errors"] = False
     panes: list[Mapping[str, Any]] = [p for p in panes_resp["panes"] if isinstance(p, Mapping)]
 
     dup_wt_ids, dup_tags = terminal_bridge._origin_collision_sets(entries)
@@ -670,6 +672,12 @@ def _sync_auto_open_tabs(
         outcome = terminal_bridge.apply_tab_reconcile(
             filtered_plan, project=project, dry_run=False, terminal_caller=terminal_caller,
         )
+        if terminal_state is not None:
+            raw_errors = outcome.get("errors")
+            terminal_state["had_errors"] = bool(
+                outcome.get("ok") is not True
+                or (isinstance(raw_errors, list) and len(raw_errors) > 0)
+            )
         planned_locality = {
             (str(item.get("origin_env_id") or "").strip().lower(), str(item.get("worktree_id") or "").strip()): bool(item.get("is_local", True))
             for item in filtered_open
@@ -742,7 +750,9 @@ def watch_title_cache(
     last_auto_open_mux_sig: str | None = None
     last_auto_open_title_sig: str | None = None
     last_auto_open_checked_at = 0.0
-    terminal_state: dict[str, bool] = {"available": True}
+    terminal_state: dict[str, bool] = {"available": True, "had_errors": False}
+    sync_retry_backoff = min(periodic_interval, 1.0)
+    sync_next_retry_at = 0.0
     title_sync_interval = max(30.0, periodic_interval)
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
     mirror_feed: _PersistentFeedClient | None = None
@@ -797,7 +807,11 @@ def watch_title_cache(
                         not terminal_state["available"]
                         and (now_mono - last_auto_open_checked_at) >= title_sync_interval
                     )
-                    if mux_changed or title_sync_due or reprobe_due:
+                    retry_due = (
+                        terminal_state["had_errors"]
+                        and now_mono >= sync_next_retry_at
+                    )
+                    if mux_changed or title_sync_due or reprobe_due or retry_due:
                         bound_home = effective_home
 
                         def _default_term_caller(payload: dict[str, Any]) -> dict[str, Any]:
@@ -818,6 +832,12 @@ def watch_title_cache(
                         last_auto_open_checked_at = now_mono
                         last_auto_open_mux_sig = mux_sig
                         last_auto_open_title_sig = sig
+                        if terminal_state["had_errors"]:
+                            sync_next_retry_at = now_mono + sync_retry_backoff
+                            sync_retry_backoff = min(300.0, sync_retry_backoff * 2.0)
+                        else:
+                            sync_retry_backoff = min(periodic_interval, 1.0)
+                            sync_next_retry_at = 0.0
             last_ok = read_ok and not write_failed
 
             if once or (max_iterations is not None and iterations >= max_iterations):

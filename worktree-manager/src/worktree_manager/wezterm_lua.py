@@ -136,6 +136,7 @@ local TERMINAL_STATUSES = {{
 }}
 local LAST_CACHE_CHECK_AT = 0
 local LAST_CACHE_RAW = nil
+local LAST_FINAL_SCAN_AT = {{}}
 local CACHE_FAIL_COUNT = 0
 local CACHE_NEXT_RETRY_AT = 0
 
@@ -386,10 +387,17 @@ local function is_tab_final(tab)
   return LIVE_FINAL_KEYS[wt_id] and wt_id or nil
 end
 
-local function notify_new_final_tabs(window, cfg)
+local function notify_new_final_tabs(window, cfg, force)
   if not cfg.notify_final_tabs or next(LIVE_FINAL_KEYS) == nil then
     return
   end
+  local win_key = tostring(window:window_id())
+  local now = os.time()
+  local interval = cfg.refresh_interval_s or 5
+  if not force and (now - (LAST_FINAL_SCAN_AT[win_key] or 0)) < interval then
+    return
+  end
+  LAST_FINAL_SCAN_AT[win_key] = now
   local mux_win = window:mux_window()
   if not mux_win then
     return
@@ -421,9 +429,8 @@ function M.apply_to_config(config, opts)
   local cfg = merge_opts(opts)
 
   wezterm.on("update-status", function(window, _pane)
-    if refresh_live_titles_from_cache(cfg) then
-      pcall(notify_new_final_tabs, window, cfg)
-    end
+    local refreshed = refresh_live_titles_from_cache(cfg)
+    pcall(notify_new_final_tabs, window, cfg, refreshed)
   end)
 
   wezterm.on("format-tab-title", function(tab, _tabs, _panes, _config, _hover, max_width)

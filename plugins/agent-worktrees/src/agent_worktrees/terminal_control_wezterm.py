@@ -625,6 +625,10 @@ class WezTermCliBackend:
         panes, _ = self._list_panes_raw(timeout_s=timeout_s)
         return panes
 
+    @staticmethod
+    def _is_gui_socket(sock_path: Path | None) -> bool:
+        return sock_path is not None and sock_path.name.startswith("gui-sock-")
+
     def _discover_gui_binary(self) -> str | None:
         gui_name = "wezterm-gui.exe" if os.name == "nt" else "wezterm-gui"
         binary = self.executable_path()
@@ -790,7 +794,7 @@ class WezTermCliBackend:
             and not os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
         )
         raw_out: str | None = None
-        if sock_path is None and can_cold_launch_gui:
+        if not self._is_gui_socket(sock_path) and can_cold_launch_gui:
             cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
             if cold_result is not None:
                 raw_out, creating_inc, pinned_env = cold_result
@@ -824,7 +828,7 @@ class WezTermCliBackend:
                     self._dead_sockets.discard(failed_inc)
                     raise
                 retry_sock, retry_inc, _ = self._select_socket()
-                if retry_sock is None and can_cold_launch_gui:
+                if not self._is_gui_socket(retry_sock) and can_cold_launch_gui:
                     try:
                         cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
                     except TerminalControlError:

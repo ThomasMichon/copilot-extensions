@@ -1,5 +1,0 @@
-{
-  "plugin": "worktree-manager",
-  "type": "patch",
-  "summary": "Eliminate idle WezTerm CLI polling in watch-cache --auto-open and throttle Lua update-status JSON parsing and FINAL-tab scans"
-}

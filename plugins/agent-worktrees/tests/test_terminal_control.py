@@ -1193,6 +1193,24 @@ def test_wezterm_cold_launch_spawns_visible_gui_and_recovers_past_dead_socket(
     assert "WEZTERM_UNIX_SOCKET" not in gui_env
     assert live_connect_attempts == 2
 
+    # Headless-only wezterm-mux-* socket must NOT bypass visible GUI cold launch on new_window=True.
+    live_sock.unlink()
+    dead_sock.unlink()
+    headless_sock = wez_dir / "wezterm-mux-headless"
+    _make_mock_sock(headless_sock)
+    gui_launches.clear()
+    live_connect_attempts = 0
+    res_headless = backend.open_pane(
+        argv=["psmux", "attach-session", "-t", "wt-demo-5678"],
+        new_window=True,
+        tab_title="[dev/win] demo-5678",
+        timeout_s=5.0,
+    )
+    assert res_headless["pane_id"] == 12
+    assert len(gui_launches) == 1
+    assert gui_launches[0][0] == [str(gui_bin)]
+
+
 
 
 
