@@ -78,7 +78,7 @@ _CREDENTIAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
             r"(?i)(?<![a-zA-Z0-9_.-])([a-z0-9_.-]{0,64}(?:token|secret|password|passwd|api[_-]?key|credential|auth))"
-            r"(\s*[:=]\s*[\"']?)([^\s\"'&,;\]})]+)"
+            r"([\"']?\s*[:=]\s*[\"']?)([^\s\"'&,;\]})]+)"
         ),
         r"\1\2[redacted]",
     ),

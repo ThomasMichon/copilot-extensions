@@ -245,7 +245,8 @@ def test_e33a_prepare_footprint_surfaces_stderr_and_bounds_long_output(
     secret_payload = (
         "Authorization: Bearer raw-bearer-secret\n"
         "ProfileError: https://user:supersecret@feed.example/simple "
-        "token=topsecret gh=ghp_0123456789abcdef env=injected-env-secret"
+        'token=topsecret {"token": "json-secret-val"} {\'password\': \'dict-secret-val\'} '
+        "gh=ghp_0123456789abcdef env=injected-env-secret"
     )
     env_with_secret = {"CUSTOM_FEED_TOKEN": "injected-env-secret"}
     for stream_kwargs in (
@@ -267,6 +268,8 @@ def test_e33a_prepare_footprint_surfaces_stderr_and_bounds_long_output(
             "raw-bearer-secret",
             "supersecret",
             "topsecret",
+            "json-secret-val",
+            "dict-secret-val",
             "ghp_0123456789abcdef",
             "injected-env-secret",
         ):
@@ -296,13 +299,15 @@ def test_e33a_prepare_local_footprint_surfaces_stderr_on_failure(
             "output": "",
             "stderr": (
                 b"Authorization: Bearer local-bearer-secret\n"
-                b"RuntimeError: missing local wheel from https://acct:localpass@feed.example/idx token=localtok\n"
+                b'RuntimeError: missing local wheel from https://acct:localpass@feed.example/idx '
+                b'token=localtok {"token": "local-json-secret"} {\'password\': \'local-dict-secret\'}\n'
             ),
         },
         {
             "output": (
                 "Authorization: Bearer local-bearer-secret\n"
-                "RuntimeError: missing local wheel from https://acct:localpass@feed.example/idx token=localtok\n"
+                'RuntimeError: missing local wheel from https://acct:localpass@feed.example/idx '
+                'token=localtok {"token": "local-json-secret"} {\'password\': \'local-dict-secret\'}\n'
             ),
             "stderr": "",
         },
@@ -334,6 +339,9 @@ def test_e33a_prepare_local_footprint_surfaces_stderr_on_failure(
         assert "Local application footprint preparation failed (exit 1)" in message
         assert "RuntimeError: missing local wheel" in message
         assert "feed.example/idx" in message
-        for leaked in ("local-bearer-secret", "localpass", "localtok"):
+        for leaked in (
+            "local-bearer-secret", "localpass", "localtok",
+            "local-json-secret", "local-dict-secret",
+        ):
             assert leaked not in message, (leaked, message)
         assert raised.value.__cause__ is cause
