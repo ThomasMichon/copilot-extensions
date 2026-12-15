@@ -176,6 +176,10 @@ class ResilientStdioCore:
             self._server_request_map[wrapped_id] = (self._epoch, msg["id"])
             self._cancel_idle_timer()
             out = {**msg, "id": wrapped_id}
+        elif method == "notifications/tools/list_changed":
+            # Invalidate cached readOnlyHint retry trust until tools/list is
+            # freshly fetched on this generation.
+            self._annotations_epoch = -1
         elif method == "notifications/cancelled":
             params = msg.get("params")
             if isinstance(params, dict) and "requestId" in params:
@@ -670,7 +674,9 @@ class ResilientStdioCore:
         if not cursor and not self._is_connected() and self._cached_tools_result is not None:
             return result_response(msg, copy.deepcopy(self._cached_tools_result))
 
-        resp = await self._dispatch_upstream(msg, allow_midflight_retry=True)
+        resp, transport_failed = await self._dispatch_upstream_ex(
+            msg, allow_midflight_retry=True
+        )
         if isinstance(resp, dict) and isinstance(resp.get("result"), dict):
             res = resp["result"]
             if not cursor:
@@ -691,13 +697,22 @@ class ResilientStdioCore:
                         await self._update_tools_cache(merged, emit_if_changed=False)
                         return result_response(msg, copy.deepcopy(merged))
             return resp
-        if not cursor and not self._is_connected() and self._cached_tools_result is not None:
+        if not cursor and transport_failed and self._cached_tools_result is not None:
             return result_response(msg, copy.deepcopy(self._cached_tools_result))
         return resp
 
     async def _dispatch_upstream(
         self, msg: dict[str, Any], *, allow_midflight_retry: bool | None = None
     ) -> dict[str, Any]:
+        resp, _ = await self._dispatch_upstream_ex(
+            msg, allow_midflight_retry=allow_midflight_retry
+        )
+        return resp
+
+    async def _dispatch_upstream_ex(
+        self, msg: dict[str, Any], *, allow_midflight_retry: bool | None = None
+    ) -> tuple[dict[str, Any], bool]:
+        """Dispatch ``msg`` upstream; returns ``(response, transport_failed)``."""
         meta = _extract_protocol_meta(msg)
         needs_connect = not self._is_connected() or (
             self._client_init_params is not None and self._handshake_epoch != self._epoch
@@ -706,7 +721,7 @@ class ResilientStdioCore:
             try:
                 await self._ensure_connected(protocol_meta=meta)
             except Exception as exc:
-                return error_response(msg, f"upstream reconnect failed: {exc}")
+                return error_response(msg, f"upstream reconnect failed: {exc}"), True
 
         for attempt in (0, 1):
             gen = self._epoch
@@ -724,8 +739,8 @@ class ResilientStdioCore:
                 resp = await self._send_bounded(msg)
                 self._touch_activity()
                 if isinstance(resp, dict):
-                    return resp
-                return error_response(msg, "empty upstream reply")
+                    return resp, False
+                return error_response(msg, "empty upstream reply"), True
             except UpstreamDisconnectedError as exc:
                 can_retry = retryable_before_send and (
                     allow_midflight_retry
@@ -740,44 +755,60 @@ class ResilientStdioCore:
                     try:
                         await self._ensure_connected(failed_epoch=gen, protocol_meta=meta)
                     except Exception as rexc:
-                        return error_response(
-                            msg,
-                            f"upstream reconnect failed after mid-flight disconnect: {rexc}",
+                        return (
+                            error_response(
+                                msg,
+                                f"upstream reconnect failed after mid-flight disconnect: {rexc}",
+                            ),
+                            True,
                         )
                     # Re-check retry permission against the newly refreshed
                     # catalog before replaying (explicit allowlists still win).
                     if allow_midflight_retry is None and not self._is_retryable_request(msg):
                         tool = _tool_call_name(msg)
-                        return error_response(
-                            msg,
-                            f"upstream disconnected mid-flight while executing '{tool or ''}'; "
-                            "request was not replayed because it is no longer marked read-only "
-                            f"after reconnect ({exc})",
+                        return (
+                            error_response(
+                                msg,
+                                "upstream disconnected mid-flight while executing "
+                                f"'{tool or ''}'; request was not replayed because it is "
+                                f"no longer read-only after reconnect ({exc})",
+                            ),
+                            True,
                         )
                     continue
                 if not can_retry:
                     tool = _tool_call_name(msg)
                     if tool:
-                        return error_response(
-                            msg,
-                            f"upstream disconnected mid-flight while executing '{tool}'; "
-                            f"request was not replayed because it is not marked read-only ({exc})",
+                        return (
+                            error_response(
+                                msg,
+                                f"upstream disconnected mid-flight while executing '{tool}'; "
+                                "request was not replayed because it is not marked read-only "
+                                f"({exc})",
+                            ),
+                            True,
                         )
-                    return error_response(
-                        msg,
-                        f"upstream disconnected mid-flight; request was not replayed ({exc})",
+                    return (
+                        error_response(
+                            msg,
+                            f"upstream disconnected mid-flight; request was not replayed ({exc})",
+                        ),
+                        True,
                     )
-                return error_response(msg, f"upstream disconnected: {exc}")
+                return error_response(msg, f"upstream disconnected: {exc}"), True
             except (TimeoutError, asyncio.TimeoutError):
-                return error_response(
-                    msg, f"upstream request timed out after {self.cfg.timeout}s"
+                return (
+                    error_response(
+                        msg, f"upstream request timed out after {self.cfg.timeout}s"
+                    ),
+                    True,
                 )
             finally:
                 self._in_flight -= 1
                 if self._in_flight == 0:
                     self._arm_idle_timer()
 
-        return error_response(msg, "upstream request failed after reconnect retry")
+        return error_response(msg, "upstream request failed after reconnect retry"), True
 
     async def handle(self, msg: dict[str, Any]) -> dict[str, Any] | None:
         """Pipeline ``core`` entry point for every client->upstream message."""
