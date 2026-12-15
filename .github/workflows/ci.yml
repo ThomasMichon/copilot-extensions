@@ -68,6 +68,7 @@ jobs:
     - name: Install tooling
       run: python tools/seasoned_uv.py --uv uv -- --system pyyaml ruff packaging "setuptools>=83.0.0" wheel
     - name: Pre-uv tier (listed files compile with Python 3.9)
+      if: steps.code-impact.outputs.run == 'true'
       timeout-minutes: 3
       run: tools/check-pre-uv-tier
     - id: dependency-age
