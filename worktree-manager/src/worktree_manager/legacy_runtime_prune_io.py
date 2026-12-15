@@ -522,6 +522,21 @@ def _read_selector_text(path: Path) -> str | None:
     return value or None
 
 
+def _stat_fingerprint(paths: tuple[Path, ...]) -> tuple[tuple[int, int, int, int] | None, ...] | None:
+    """Capture O(1) lstat metadata for ``paths``; returns ``None`` on unexpected OSError."""
+    result: list[tuple[int, int, int, int] | None] = []
+    for path in paths:
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            result.append(None)
+        except OSError:
+            return None
+        else:
+            result.append((st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns))
+    return tuple(result)
+
+
 def _has_external_uv(tool_dir: Path, state: _RunState) -> bool:
     raw = state.uv_on_path()
     if not raw:

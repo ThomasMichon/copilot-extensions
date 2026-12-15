@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import os
+import shlex
+import stat
 import subprocess
 import sys
 from pathlib import Path
@@ -297,6 +299,40 @@ def _text_matches_target(
     )
 
 
+def _relative_script_args(proc: ProcessInfo) -> tuple[str, ...]:
+    """Return a relative Python script path argument from ``proc``, if one is executed."""
+    if proc.argv:
+        args = proc.argv[1:]
+    elif proc.cmdline:
+        try:
+            parts = shlex.split(proc.cmdline)
+        except ValueError:
+            parts = proc.cmdline.split()
+        args = tuple(parts[1:])
+    else:
+        return ()
+    skip_next = False
+    for token in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in ("-c", "-m", "-"):
+            return ()
+        if token in ("-W", "-X", "--check-hash-based-pycs"):
+            skip_next = True
+            continue
+        if token.startswith("-"):
+            continue
+        if (
+            token.startswith("/")
+            or token.startswith("\\")
+            or (len(token) >= 2 and token[1] == ":")
+        ):
+            return ()
+        return (token,)
+    return ()
+
+
 def _resolve_posix_path_lookup(
     name: str, path_env: str, cwd: str | None
 ) -> tuple[str | None, bool]:
@@ -309,8 +345,15 @@ def _resolve_posix_path_lookup(
         else:
             base_dir = segment
         candidate = os.path.normpath(os.path.join(base_dir, name))
-        if os.path.lexists(candidate):
-            return candidate, True
+        try:
+            st = os.stat(candidate)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        if sys.platform != "win32" and not os.access(candidate, os.X_OK):
+            continue
+        return candidate, True
     return None, False
 
 
@@ -414,6 +457,8 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
         )
         resolved_argv0: str | None = None
         argv0_attributed = False
+        script_unattributed = False
+        is_python_proc = _is_python_token(argv0) or _is_python_token(proc.exe)
         if argv0 and is_posix_proc:
             if argv0.startswith("/"):
                 resolved_argv0 = os.path.normpath(argv0)
@@ -432,6 +477,17 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
                 if os.path.lexists(resolved_path) and indirect(resolved_path):
                     if _link_target_references_path(resolved_path, target, ()):
                         return True
+        if is_python_proc:
+            for rel_script in _relative_script_args(proc):
+                if cwd is not None:
+                    resolved_script = os.path.normpath(os.path.join(cwd, rel_script))
+                    candidates.append(resolved_script)
+                    script_path = Path(resolved_script)
+                    if os.path.lexists(script_path) and indirect(script_path):
+                        if _link_target_references_path(script_path, target, ()):
+                            return True
+                elif is_posix_proc:
+                    script_unattributed = True
         if not candidates:
             # Unreadable process attribution: harmless only if the PID already exited.
             if proc.pid in (0, 4) and sys.platform == "win32":
@@ -449,16 +505,75 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
             return True
         # On POSIX, /proc/<pid>/exe resolves venv symlinks to the shared base interpreter.
         # Retain candidates whenever a live Python process cannot be attributed to a
-        # concrete non-matching invocation path (relative argv0 without CWD, PATH launch
-        # without resolvable environ PATH, or unreadable /proc/<pid>/exe).
-        if is_posix_proc and (_is_python_token(argv0) or _is_python_token(proc.exe)):
-            if not argv0_attributed or (sys.platform.startswith("linux") and proc.exe is None):
+        # concrete non-matching invocation/script path (relative argv0 or script arg
+        # without CWD, PATH launch without resolvable environ PATH, or unreadable exe).
+        if is_posix_proc and is_python_proc:
+            if (
+                not argv0_attributed
+                or script_unattributed
+                or (sys.platform.startswith("linux") and proc.exe is None)
+            ):
                 try:
                     if state.process_alive(proc.pid):
                         return True
                 except OSError:
                     return True
     return False
+
+
+def _launcher_scan_dirs(app_root: Path, home: Path) -> tuple[Path, ...]:
+    return (
+        app_root,
+        app_root / "bin",
+        app_root / "scripts",
+        app_root / "engine",
+        app_root / "engine" / "bin",
+        app_root / "engine" / "scripts",
+        suite_root(home) / "footprint-migration" / "legacy-shims-backups",
+        home / ".local" / "bin",
+    )
+
+
+def _launcher_fingerprint(app_root: Path, home: Path) -> tuple[object, ...] | None:
+    """Bounded metadata fingerprint of launcher locations, ignoring dot-prefixed lease dirs."""
+    parts: list[object] = []
+    top_level = (app_root, app_root / "engine")
+    for directory in top_level:
+        if not os.path.lexists(directory):
+            parts.append(None)
+            continue
+        try:
+            entries: list[tuple[str, int, int, int]] = []
+            with os.scandir(directory) as listing:
+                for count, entry in enumerate(listing):
+                    if count >= 256:
+                        return None
+                    if entry.name.startswith("."):
+                        continue
+                    folded = entry.name.casefold()
+                    if not (
+                        folded.endswith(_LAUNCHER_SUFFIXES)
+                        or indirect(Path(entry.path))
+                    ):
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                    entries.append((entry.name, st.st_mode, st.st_size, st.st_mtime_ns))
+            entries.sort()
+            parts.append(tuple(entries))
+        except OSError:
+            return None
+    for directory in _launcher_scan_dirs(app_root, home):
+        if directory in top_level:
+            continue
+        try:
+            st = directory.lstat()
+        except FileNotFoundError:
+            parts.append(None)
+        except OSError:
+            return None
+        else:
+            parts.append((st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns))
+    return tuple(parts)
 
 
 def _path_referenced_by_launchers(
@@ -473,16 +588,7 @@ def _path_referenced_by_launchers(
         str(target).replace("\\", "/").casefold(),
         *(needle.casefold() for needle in extra_needles),
     )
-    scan_dirs = [
-        app_root,
-        app_root / "bin",
-        app_root / "scripts",
-        app_root / "engine",
-        app_root / "engine" / "bin",
-        app_root / "engine" / "scripts",
-        suite_root(state.home) / "footprint-migration" / "legacy-shims-backups",
-        state.home / ".local" / "bin",
-    ]
+    scan_dirs = _launcher_scan_dirs(app_root, state.home)
     top_level_filtered = {app_root, app_root / "engine"}
     for directory in scan_dirs:
         if state.expired():

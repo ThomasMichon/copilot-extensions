@@ -1432,3 +1432,218 @@ def test_symlinked_launcher_protects_target_and_fails_closed_on_unreadable_repar
         entry["path"] == str(legacy_venv) and entry["reason"] == "referenced-by-launcher"
         for entry in summary2.skipped
     )
+
+
+def test_prepared_plugin_caches_keep_newest_per_plugin_and_preserve_leases(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    older = now - PREPARATION_MIN_AGE_SECONDS - 600.0
+    newer = now - PREPARATION_MIN_AGE_SECONDS - 100.0
+
+    # Active runtime-sources/prepared/<plugin>/<runtime-version> must keep newest per plugin.
+    wm_new = home / ".copilot-extensions" / "apps" / "worktree-manager"
+    plugin_prep = wm_new / "runtime-sources" / "prepared" / "worktree-manager"
+    gen_old = plugin_prep / "1.0.0"
+    gen_new = plugin_prep / "1.1.0"
+    for gen, ts in ((gen_old, older), (gen_new, newer)):
+        gen.mkdir(parents=True)
+        (gen / "wheel.whl").write_text("whl", encoding="utf-8")
+        _backdate(gen, ts)
+    plugin_leases = plugin_prep / ".construction-leases"
+    plugin_leases.mkdir(parents=True)
+    lease_file = plugin_leases / "1.0.0.lock"
+    lease_file.write_text("", encoding="utf-8")
+
+    # Held plugin lease blocks active pruning of that plugin's prepared cache.
+    with legacy_runtime_prune_io._try_hold_file_lock(lease_file, create=False) as locked:
+        assert locked
+        s_locked = prune_disposable_legacy_runtimes(
+            home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+        )
+        assert gen_old.exists()
+        assert gen_new.exists()
+        assert any(
+            entry["path"] == str(plugin_prep) and entry["reason"] == "active-construction-lease"
+            for entry in s_locked.skipped
+        )
+
+    # Once released, older generation is pruned while newest generation and lease dir remain.
+    prune_disposable_legacy_runtimes(
+        home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+    )
+    assert not gen_old.exists()
+    assert gen_new.exists()
+    assert plugin_leases.exists()
+
+    # Legacy cache reclamation under selector="new" must also respect prepared/<plugin>/.construction-leases.
+    legacy_prep = home / ".worktree-manager" / "runtime-sources" / "prepared" / "agent-worktrees"
+    legacy_payload = legacy_prep / "0.9.0"
+    legacy_payload.mkdir(parents=True)
+    (legacy_payload / "wheel.whl").write_text("whl", encoding="utf-8")
+    _backdate(legacy_payload, older)
+    legacy_leases = legacy_prep / ".construction-leases"
+    legacy_leases.mkdir(parents=True)
+    legacy_lock = legacy_leases / "0.9.0.lock"
+    legacy_lock.write_text("", encoding="utf-8")
+    with legacy_runtime_prune_io._try_hold_file_lock(legacy_lock, create=False) as locked2:
+        assert locked2
+        prune_disposable_legacy_runtimes(
+            home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+        )
+        assert legacy_payload.exists()
+        assert legacy_lock.exists()
+
+
+def test_posix_path_lookup_skips_non_executable_and_resolves_relative_scripts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from worktree_manager import legacy_runtime_prune_refs
+
+    proc_info = footprint_migration_processes.ProcessInfo
+    home = tmp_path / "home"
+    app_root = home / ".agent-worktrees"
+    snap = app_root / "snapshots" / "0.1.0"
+    snap.mkdir(parents=True)
+    (snap / "payload.py").write_text("# payload\n", encoding="utf-8")
+
+    # 1. PATH lookup must skip directories and non-executable files before venv's bin/python.
+    bad_dir = tmp_path / "badbin"
+    (bad_dir / "python").mkdir(parents=True)  # directory named python!
+    nonexec_dir = tmp_path / "nonexec"
+    nonexec_dir.mkdir(parents=True)
+    nonexec_py = nonexec_dir / "python"
+    nonexec_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    venv_dir = home / ".agent-index" / ".venv.legacy-200"
+    (venv_dir / "bin").mkdir(parents=True)
+    venv_py = venv_dir / "bin" / "python"
+    venv_py.write_text("#!/bin/sh\n", encoding="utf-8")
+    if sys.platform != "win32":
+        nonexec_py.chmod(0o644)
+        venv_py.chmod(0o755)
+    else:
+        monkeypatch.setattr(sys, "platform", "linux")
+        monkeypatch.setattr(
+            os,
+            "access",
+            lambda p, _mode: Path(str(p)).resolve() == venv_py.resolve(),
+        )
+    path_env = (
+        f"{bad_dir}:{nonexec_dir}:{venv_dir / 'bin'}"
+        if os.sep == "/"
+        else "badbin:nonexec:home/.agent-index/.venv.legacy-200/bin"
+    )
+    resolved, ok = legacy_runtime_prune_refs._resolve_posix_path_lookup(
+        "python", path_env, str(tmp_path)
+    )
+    assert ok and resolved is not None and Path(resolved).resolve() == venv_py.resolve()
+
+    # 2. Relative script argument resolved against CWD protects snapshot; missing CWD fails closed.
+    def make_state(
+        procs: list[footprint_migration_processes.ProcessInfo],
+        meta: dict[int, tuple[str | None, dict[str, str] | None]] | None = None,
+    ) -> legacy_runtime_prune_io._RunState:
+        st = legacy_runtime_prune_io._RunState(
+            home=home,
+            now=1_800_000_000.0,
+            monotonic=lambda: 0.0,
+            deadline=60.0,
+            max_entries=100,
+            min_age_seconds=1800.0,
+            uv_on_path=lambda: None,
+            process_alive=lambda _pid: True,
+            group_exists=lambda _pid: False,
+            domain_source=lambda: "test",
+            process_enumerator=lambda: procs,
+            removed=[],
+            skipped=[],
+            errors=[],
+        )
+        if meta:
+            st._linux_proc_meta.update(meta)
+        return st
+
+    proc = proc_info(
+        301, 1, "/usr/bin/python3", "/usr/bin/python3 snapshots/0.1.0/payload.py",
+        0, ("/usr/bin/python3", "snapshots/0.1.0/payload.py"),
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([proc], meta={301: (str(app_root), None)})
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([proc])  # macOS ps-style census with no CWD -> fails closed
+    )
+    assert not legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([proc], meta={301: (str(tmp_path / "elsewhere"), None)})
+    )
+
+
+def test_engine_preversioned_venv_not_blocked_by_generic_dotvenv_in_resolver(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    old = now - 3600.0
+    app_root = home / ".agent-index"
+    engine_root = app_root / "engine"
+    active_slot = engine_root / "versions" / "1.0.0"
+    (active_slot / ".venv" / "bin").mkdir(parents=True)
+    (active_slot / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+    (active_slot / ".install-complete.json").write_text(
+        json.dumps({"version": "1.0.0", "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
+        encoding="utf-8",
+    )
+    (engine_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    pre_venv = engine_root / ".venv"
+    (pre_venv / "bin").mkdir(parents=True)
+    (pre_venv / "bin" / "python").write_text("", encoding="utf-8")
+    _backdate(pre_venv, old)
+
+    # Standard resolve-runtime.sh mentions `.venv` in comments and `versions/$1/.venv`
+    # but does NOT reference `engine/.venv` -> must NOT block pruning pre-versioned `.venv`.
+    (app_root / "scripts").mkdir(parents=True)
+    (app_root / "scripts" / "resolve-runtime.sh").write_text(
+        '# Never resolves through a `venv`/`.venv` link\n'
+        'for e in "$_rt_root/versions/$1/.venv"; do :; done\n',
+        encoding="utf-8",
+    )
+    prune_disposable_legacy_runtimes(
+        home, selector="legacy", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+    )
+    assert not pre_venv.exists()
+
+
+def test_snapshot_defers_when_state_changes_before_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    old = now - 3600.0
+    app_root = home / ".agent-worktrees"
+    (app_root / "versions" / "1.0.0").mkdir(parents=True)
+    (app_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    snap = app_root / "snapshots" / "0.1.0"
+    snap.mkdir(parents=True)
+    (snap / "payload.py").write_text("# payload\n", encoding="utf-8")
+    _backdate(snap, old)
+
+    calls = {"count": 0}
+    real_fp = legacy_runtime_prune_io._stat_fingerprint
+
+    def mutating_fp(paths: tuple[Path, ...]) -> tuple[tuple[int, int, int, int] | None, ...] | None:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            # Simulate a concurrent redirect publication right before lock acquisition.
+            (app_root / "payload-dir").write_text(str(snap) + "\n", encoding="utf-8")
+        return real_fp(paths)
+
+    monkeypatch.setattr(legacy_runtime_prune, "_stat_fingerprint", mutating_fp)
+    summary = prune_disposable_legacy_runtimes(
+        home, selector="legacy", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+    )
+    assert snap.exists()
+    assert any(
+        entry["path"] == str(snap) and entry["reason"] == "state-changed-before-lock"
+        for entry in summary.skipped
+    )
