@@ -1578,7 +1578,7 @@ _raw_path_unlinked_to_root() {
     cursor="${raw_path%/}"
     [[ -n "$cursor" ]] || cursor="/"
     while true; do
-        [[ ! -L "$cursor" ]] || return 1
+        [[ ! -L "$cursor" && ! -e "$cursor/.changefiles" && ! -L "$cursor/.changefiles" ]] || return 1
         if paths_equal "$cursor" "$footprint_root"; then
             return 0
         fi
@@ -1654,7 +1654,7 @@ is_verified_promoted_overlay_dir() {
                 fi
             fi
             exit 1
-        elif [[ -e "$pipeline_path" && ! -L "$pipeline_path" ]]; then
+        elif [[ ! -L "$footprint_root/.github" && -e "$pipeline_path" && ! -L "$pipeline_path" ]]; then
             json_optional_string_into schema "$pipeline_path" schema
             version="$(json_optional_path "$pipeline_path" version)"
             json_optional_string_into dev_head "$pipeline_path" "$(path_join last_promotion dev_head)"

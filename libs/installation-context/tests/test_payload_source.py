@@ -654,3 +654,90 @@ def test_symlink_alias_to_valid_promoted_marketplace_fails_closed(
             project_root=project,
             environment=env,
         )
+
+
+def test_changefiles_in_marketplace_or_linked_github_parent_fail_closed(
+    tmp_path: Path, context_module: _PayloadModule,
+) -> None:
+    # .changefiles inside the declared marketplace or generation ancestor must fail closed.
+    copilot, payload, project, _durable, footprint, env = _setup_promoted_overlay_case(
+        tmp_path / "mp-changefiles",
+    )
+    (footprint / "marketplace" / ".changefiles").mkdir(parents=True)
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot,
+            project_root=project,
+            environment=env,
+        )
+
+    # Linked <footprint>/.github parent for release-pipeline-state.json must fail closed.
+    p_root = tmp_path / "linked-gh"
+    p_home = p_root / "home"
+    p_copilot = p_home / ".copilot"
+    p_durable = p_home / ".copilot-extensions"
+    p_payload = p_copilot / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    p_payload.mkdir(parents=True)
+    auth = {"source": "github", "repo": "Example/copilot-extensions"}
+    _write_json(
+        p_copilot / "settings.json",
+        {"extraKnownMarketplaces": {"copilot-extensions": {"source": auth}}},
+    )
+    p_project = p_root / "project"
+    p_checkout = p_durable / "promoted-checkout"
+    p_checkout.mkdir(parents=True)
+    external_gh = p_root / "external-github"
+    _write_json(
+        external_gh / "release-pipeline-state.json",
+        {
+            "schema": "copilot-extensions.release-pipeline-state",
+            "version": 1,
+            "last_promotion": {"dev_head": "d" * 40},
+        },
+    )
+    gh_link = p_checkout / ".github"
+    linked = False
+    try:
+        gh_link.symlink_to(external_gh, target_is_directory=True)
+        linked = True
+    except OSError:
+        if os.name == "nt":
+            import subprocess
+
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(gh_link), str(external_gh)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            linked = proc.returncode == 0
+    if not linked:
+        pytest.skip("symlinks and junctions unavailable in test environment")
+    _write_json(
+        p_durable / "promoted-footprint-override.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint-override",
+            "version": 1,
+            "path": str(p_checkout),
+        },
+    )
+    _write_json(
+        p_project / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": p_checkout.as_posix()},
+                }
+            }
+        },
+    )
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=p_payload,
+            plugin_id="agent-worktrees",
+            copilot_home=p_copilot,
+            project_root=p_project,
+            environment={"HOME": str(p_home), "USERPROFILE": str(p_home)},
+        )

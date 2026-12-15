@@ -386,7 +386,11 @@ def _promoted_overlay_context(
                         constant_mp = _safe_promoted_rel_dir(footprint_root, "marketplace")
                         if constant_mp is not None:
                             allowed.append(constant_mp)
-        elif os.path.lexists(pipeline_path) and not _is_link_or_junction(pipeline_path):
+        elif (
+            not _is_link_or_junction(pipeline_path.parent)
+            and os.path.lexists(pipeline_path)
+            and not _is_link_or_junction(pipeline_path)
+        ):
             state = read_json(pipeline_path)
             last = _property(state, "last_promotion") if isinstance(state, Mapping) else None
             dev_head = _string_property(last, "dev_head") if isinstance(last, Mapping) else ""
@@ -411,7 +415,7 @@ def _raw_path_unlinked_to_root(raw_path: Path, footprint_root: Path) -> bool:
         return False
     cursor = Path(os.path.abspath(str(raw_path)))
     while True:
-        if _is_link_or_junction(cursor):
+        if _is_link_or_junction(cursor) or os.path.lexists(cursor / ".changefiles"):
             return False
         if paths_equal(cursor, footprint_root):
             return True
