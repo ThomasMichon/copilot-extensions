@@ -196,20 +196,27 @@ def test_snapshot_pruning_respects_real_construction_and_retention_leases(tmp_pa
     (snap_retained / "p.py").write_text("y", encoding="utf-8")
     _backdate(snap_retained, old)
 
+    snap_redirected = app / "snapshots" / "0.7.0"
+    snap_redirected.mkdir(parents=True)
+    (snap_redirected / "p.py").write_text("z", encoding="utf-8")
+    _backdate(snap_redirected, old)
+
     with (
         runtime.construction_lease(app / "snapshots", "0.9.0", timeout=5),
         runtime.retention_lease(app, "0.8.0", require_installed=False, timeout=5),
+        runtime._kernel_lease(app, "redirects", kind="publication", shared=False, timeout=5),
     ):
         summary = prune_disposable_legacy_runtimes(home, selector="legacy", clock=lambda: now)
 
     assert snap_constructing.exists()
     assert snap_retained.exists()
+    assert snap_redirected.exists()
     assert summary.removed == ()
     assert any(item["reason"] == "active-runtime-lease" for item in summary.skipped)
 
-    # Once leases are released, both orphaned snapshots are pruned.
+    # Once leases are released, all orphaned snapshots are pruned.
     summary_after = prune_disposable_legacy_runtimes(home, selector="legacy", clock=lambda: now)
-    assert set(summary_after.removed) == {snap_constructing, snap_retained}
+    assert set(summary_after.removed) == {snap_constructing, snap_retained, snap_redirected}
 
 
 def test_preserves_tool_dir_without_external_uv_or_with_unexpected_files(tmp_path: Path) -> None:
@@ -868,6 +875,59 @@ def test_legacy_index_engine_protects_dot_venv_link_selection_and_foreground_eng
     )
     assert fg_venv.exists()
     assert any(item["reason"] == "active-process-consumer" for item in summary_fg.skipped)
+
+    # 3. Version-slot candidates referenced by engine.sh or a foreground process (no PID marker)
+    # are preserved, AND versions/ never contains .pruning so runtime.gc()/toss_incomplete() work.
+    home3 = tmp_path / "home3"
+    home3.mkdir()
+    engine3 = home3 / ".agent-index" / "engine"
+    v_launcher = engine3 / "versions" / "0.1.0"
+    v_fg_slot = engine3 / "versions" / "0.1.5"
+    v_reclaim = engine3 / "versions" / "0.1.2"
+    v_newest = engine3 / "versions" / "0.2.0"
+    for version, directory in (
+        ("0.1.0", v_launcher),
+        ("0.1.5", v_fg_slot),
+        ("0.1.2", v_reclaim),
+        ("0.2.0", v_newest),
+    ):
+        directory.mkdir(parents=True)
+        (directory / ".install-complete.json").write_text(
+            json.dumps({"version": version, "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
+            encoding="utf-8",
+        )
+        py_path = directory / py_rel
+        py_path.parent.mkdir(parents=True, exist_ok=True)
+        py_path.write_bytes(b"py")
+        _backdate(directory, old)
+    (engine3 / "engine.sh").write_text(
+        f'#!/usr/bin/env bash\nexec "{v_launcher / py_rel}" -m agent_index_engine\n',
+        encoding="utf-8",
+    )
+    fg_slot_proc = footprint_migration_processes.ProcessInfo(
+        pid=6161,
+        parent=1,
+        exe=str(v_fg_slot / py_rel),
+        cmdline=f'"{v_fg_slot / py_rel}" -m agent_index_engine',
+    )
+    summary3 = prune_disposable_legacy_runtimes(
+        home3,
+        selector="legacy",
+        clock=lambda: now,
+        process_alive=lambda pid: pid == 6161,
+        group_exists=lambda _pid: False,
+        process_enumerator=lambda: [fg_slot_proc],
+    )
+    assert v_launcher.exists()  # referenced by engine.sh
+    assert v_fg_slot.exists()  # used by live foreground process without PID markers
+    assert v_newest.exists()  # newest usable fallback
+    assert not v_reclaim.exists() and v_reclaim in summary3.removed
+    assert not (engine3 / "versions" / ".pruning").exists()
+    runtime = legacy_runtime_prune._load_versioned_runtime()
+    assert runtime is not None
+    # Verify versioned_runtime.gc() and toss_incomplete() never trip on a .pruning dir in versions/.
+    assert runtime.toss_incomplete(engine3) == []
+    assert isinstance(runtime.gc(engine3, keep=["0.1.0", "0.1.5", "0.2.0"]), list)
 
 
 def test_legacy_index_engine_preserves_rollback_generations_even_when_sibling_is_complete(

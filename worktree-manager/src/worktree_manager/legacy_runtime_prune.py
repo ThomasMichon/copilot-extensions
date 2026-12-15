@@ -81,6 +81,8 @@ _VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ACQUIRE_PREFIXES = (".acquire-", ".a-")
 _PRUNE_LOCK_NAME = ".prune.lock"
 _PRUNING_DIR = ".pruning"
+_SNAPSHOT_PRUNE_LOCK_NAME = ".snapshot-prune.lock"
+_SNAPSHOT_PRUNING_DIR = ".snapshot-pruning"
 
 
 def _load_versioned_runtime() -> Any | None:
@@ -159,11 +161,12 @@ def _prune_orphaned_snapshots(app_root: Path, state: _RunState) -> None:
     if runtime is None:
         state.skip(snapshots_dir, "runtime-custody-unavailable")
         return
-    with _try_hold_file_lock(snapshots_dir / _PRUNE_LOCK_NAME, create=True) as owns_prune:
+    pruning_dir = app_root / _SNAPSHOT_PRUNING_DIR
+    with _try_hold_file_lock(app_root / _SNAPSHOT_PRUNE_LOCK_NAME, create=True) as owns_prune:
         if not owns_prune:
             state.skip(snapshots_dir, "active-prune-lock")
             return
-        _drain_detached_dir(snapshots_dir, snapshots_dir / _PRUNING_DIR, state)
+        _drain_detached_dir(app_root, pruning_dir, state)
         if state.exhausted():
             return
         protected = _protected_snapshot_names(app_root, state)
@@ -199,7 +202,8 @@ def _prune_orphaned_snapshots(app_root: Path, state: _RunState) -> None:
                 return
             candidate = snapshots_dir / name
             detached: Path | None = None
-            # Acquire real construction/retention/publication ownership before revalidating and detaching.
+            # Acquire construction, retention, selector-publication, and redirect-publication
+            # ownership before revalidating protection and detaching outside the locks.
             with ExitStack() as held:
                 try:
                     install_ok = held.enter_context(
@@ -213,6 +217,11 @@ def _prune_orphaned_snapshots(app_root: Path, state: _RunState) -> None:
                     if not admitted:
                         state.skip(candidate, "active-runtime-lease")
                         continue
+                    held.enter_context(
+                        runtime._kernel_lease(
+                            app_root, "redirects", kind="publication", shared=False, timeout=0
+                        )
+                    )
                 except (runtime.ConstructionTimeout, runtime.RetentionTimeout):
                     state.skip(candidate, "active-runtime-lease")
                     continue
@@ -229,10 +238,9 @@ def _prune_orphaned_snapshots(app_root: Path, state: _RunState) -> None:
                 latest_locked = _latest_mtime(candidate, state)
                 if latest_locked is None or state.now - latest_locked < state.min_age_seconds:
                     continue
-                pruning_dir = snapshots_dir / _PRUNING_DIR
                 if not os.path.lexists(pruning_dir):
                     pruning_dir.mkdir(exist_ok=True)
-                if not _is_contained_ordinary(snapshots_dir, pruning_dir):
+                if not _is_contained_ordinary(app_root, pruning_dir):
                     state.skip(pruning_dir, "indirect-path")
                     return
                 target = pruning_dir / uuid.uuid4().hex
@@ -245,7 +253,8 @@ def _prune_orphaned_snapshots(app_root: Path, state: _RunState) -> None:
                     continue
                 detached = target
             if detached is not None:
-                _safe_remove_tree(snapshots_dir, detached, state, record_as=candidate)
+                _safe_remove_tree(app_root, detached, state, record_as=candidate)
+        _remove_if_empty_dir(app_root, pruning_dir)
 
 
 def _prune_legacy_venvs(
@@ -753,13 +762,14 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
                 _safe_remove_tree(engine_root, legacy_venv, state, allow_posix_venv_links=True)
     if state.exhausted() or classify(versions_dir) != "directory":
         return
-    with _try_hold_file_lock(versions_dir / _PRUNE_LOCK_NAME, create=True) as owns_prune:
+    # Keep the pruning lock and detach queue OUTSIDE ``versions/`` so
+    # versioned_runtime.list_versions() / gc() / toss_incomplete() never see them as slots.
+    pruning_dir = engine_root / _PRUNING_DIR
+    with _try_hold_file_lock(engine_root / _PRUNE_LOCK_NAME, create=True) as owns_prune:
         if not owns_prune:
             state.skip(versions_dir, "active-prune-lock")
             return
-        _drain_detached_dir(
-            versions_dir, versions_dir / _PRUNING_DIR, state, allow_posix_venv_links=True
-        )
+        _drain_detached_dir(engine_root, pruning_dir, state, allow_posix_venv_links=True)
         if state.exhausted():
             return
         candidates: list[str] = []
@@ -789,6 +799,20 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
             if state.exhausted():
                 return
             candidate = versions_dir / name
+            # Protect foreground engines (including on macOS without /proc) and
+            # launcher-embedded slot interpreter paths before detaching.
+            if _has_live_process_referencing_path(candidate, state):
+                state.skip(candidate, "active-process-consumer")
+                continue
+            if _path_referenced_by_launchers(
+                engine_root,
+                candidate,
+                (f"versions/{name}", f"versions\\{name}"),
+                state,
+            ):
+                if not state.budget_exhausted:
+                    state.skip(candidate, "referenced-by-launcher")
+                continue
             detached: Path | None = None
             with ExitStack() as held:
                 try:
@@ -818,10 +842,9 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
                     continue
                 if not _is_contained_ordinary(engine_root, candidate) or classify(candidate) != "directory":
                     continue
-                pruning_dir = versions_dir / _PRUNING_DIR
                 if not os.path.lexists(pruning_dir):
                     pruning_dir.mkdir(exist_ok=True)
-                if not _is_contained_ordinary(versions_dir, pruning_dir):
+                if not _is_contained_ordinary(engine_root, pruning_dir):
                     state.skip(pruning_dir, "indirect-path")
                     return
                 target = pruning_dir / uuid.uuid4().hex
@@ -835,12 +858,13 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
                 detached = target
             if detached is not None:
                 _safe_remove_tree(
-                    versions_dir,
+                    engine_root,
                     detached,
                     state,
                     allow_posix_venv_links=True,
                     record_as=candidate,
                 )
+        _remove_if_empty_dir(engine_root, pruning_dir)
 
 
 def _application_roots(home: Path) -> list[tuple[Path, bool]]:
