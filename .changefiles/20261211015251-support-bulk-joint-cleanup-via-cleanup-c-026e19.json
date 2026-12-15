@@ -1,0 +1,9 @@
+{
+  "comment": "Support bulk joint cleanup via cleanup --clean --paired and repeatable --worktree-id --paired (#16130)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

@@ -22,7 +22,7 @@ import test_creation_tail_repair as fixture_source
 
 from agent_worktrees import cleanup_gc_cli, cleanup_reap, context_cli, gc, git_ops
 from agent_worktrees import config as cfg
-from agent_worktrees import launch_admission, launch_seed_state, paired_cleanup, procs
+from agent_worktrees import launch_admission, launch_seed_state, paired_cleanup, paired_cleanup_state, procs
 from agent_worktrees import sessions, tracking, worktree_creation, worktree_lifecycle
 from agent_worktrees import reap_cli
 
@@ -707,6 +707,9 @@ def test_interrupted_joint_cleanup_preserves_records_and_can_retry(
     monkeypatch.setattr(git_ops, "remove_worktree", fail_second)
     code, report = _joint_cli(parent, capsys)
     assert code == 1 and not report["removed"]
+    assert report.get("partial_removal") is True
+    assert paired_cleanup._admitted.get() == frozenset()
+    assert paired_cleanup_state.retained.get() is None
     assert parent.yaml_path.exists() and child.yaml_path.exists()
     assert paired_cleanup.journal_path(parent).exists(), json.dumps(report)
     assert not Path(parent.worktree_path).exists(), json.dumps(report)
@@ -715,6 +718,34 @@ def test_interrupted_joint_cleanup_preserves_records_and_can_retry(
     monkeypatch.setattr(git_ops, "remove_worktree", remove)
     code, report = _joint_cli(parent, capsys)
     assert code == 0, json.dumps(report)
+
+
+def test_joint_cleanup_resets_context_vars_when_absent_probe_raises_oserror(
+    existing: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    parent, child = _finalized_pair(existing)
+    remove = git_ops.remove_worktree
+    real_absent = paired_cleanup_state.absent
+    failed_once = {"hit": False}
+
+    def fail_second(anchor: str | Path, path: str) -> bool:
+        if path == child.worktree_path:
+            failed_once["hit"] = True
+            raise OSError("fixture companion failure")
+        return bool(remove(anchor, path))
+
+    def flaky_absent(path: str) -> bool:
+        if failed_once["hit"] and path == parent.worktree_path:
+            raise PermissionError("fixture lstat denial")
+        return bool(real_absent(path))
+
+    monkeypatch.setattr(git_ops, "remove_worktree", fail_second)
+    monkeypatch.setattr(paired_cleanup, "_absent", flaky_absent)
+    code, report = _joint_cli(parent, capsys)
+    assert code == 1 and not report["removed"]
+    assert report.get("partial_removal") is True
+    assert paired_cleanup._admitted.get() == frozenset()
+    assert paired_cleanup_state.retained.get() is None
 
 
 @pytest.mark.parametrize("moved", ["harness", "knowledge"])
