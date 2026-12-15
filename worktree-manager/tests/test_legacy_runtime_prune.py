@@ -320,6 +320,16 @@ def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
     _backdate(legacy_mgr / "manager-source", old_1)
     _backdate(legacy_mgr / "runtime-sources", old_1)
 
+    # Holding a construction lease on legacy runtime-sources protects legacy cache entries!
+    fd_legacy = _hold_exclusive_lock(legacy_rs_lease)
+    try:
+        prune_disposable_legacy_runtimes(
+            home, selector="new", clock=lambda: now, uv_on_path=lambda: None
+        )
+        assert legacy_rs_app.exists()
+    finally:
+        _release_exclusive_lock(fd_legacy)
+
     summary = prune_disposable_legacy_runtimes(
         home, selector="new", clock=lambda: now, uv_on_path=lambda: None
     )
@@ -519,6 +529,149 @@ def test_legacy_managed_runtimes_respects_selections_launches_groups_locks_and_l
         domain_source=lambda: local_domain,
     )
     assert cell_extra.exists()
+
+
+def test_cross_domain_transition_group_receipt_protects_cells_after_reboot(
+    tmp_path: Path,
+) -> None:
+    """Foreign-domain selection/lease receipt dirs still protect transition-group snapshots."""
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    ancient = now - (FAILED_MIN_AGE_SECONDS + 300)
+    local_domain = "a" * 64
+    prior_boot_domain = "f" * 64
+
+    mr = home / ".agent-dispatch" / "managed-runtimes"
+    owner_id = "c" * 16
+    cell_pending = mr / "c" / owner_id / ("1" * 40)
+    cell_selected = mr / "c" / owner_id / ("2" * 40)
+    cell_orphan = mr / "c" / owner_id / ("3" * 40)
+    for cell_path in (cell_pending, cell_selected, cell_orphan):
+        cell_path.mkdir(parents=True)
+        (cell_path / ".agent-dispatch-managed-runtime.json").write_text(
+            json.dumps({"schema_version": 2}), encoding="utf-8"
+        )
+        _backdate(cell_path, ancient)
+
+    foreign_receipt_dir = home / ".agent-dispatch" / "run" / "prior-boot"
+    foreign_receipt_dir.mkdir(parents=True)
+    (foreign_receipt_dir / "grp.managed-transition-group.json").write_text(
+        json.dumps(
+            {
+                "selected": {"reg": {"runtimes": [{"cell": str(cell_selected)}]}},
+                "rollback": None,
+                "pending": {"reg": {"runtimes": [{"cell": str(cell_pending)}]}},
+            }
+        ),
+        encoding="utf-8",
+    )
+    sel_file = mr / ".retention" / "selections" / ("b" * 64 + ".json")
+    sel_file.parent.mkdir(parents=True)
+    sel_file.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "root": str(mr),
+                "scope": {
+                    "domain": prior_boot_domain,
+                    "receipt_dir": str(foreign_receipt_dir),
+                    "registration_id": "reg",
+                },
+                "selected": {"cells": [{"cell": str(cell_selected)}]},
+                "rollback": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        process_alive=lambda _pid: False,
+        group_exists=lambda _pid: False,
+        domain_source=lambda: local_domain,
+    )
+    assert cell_pending.exists()
+    assert cell_selected.exists()
+    assert not cell_orphan.exists()
+    assert cell_orphan in summary.removed
+
+
+def test_legacy_index_engine_honors_runtime_references_and_newest_complete_fallback(
+    tmp_path: Path,
+) -> None:
+    """Preserve runtime-references.json pins, pending transactions, and newest complete fallback."""
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+
+    engine = home / ".agent-index" / "engine"
+    v_old = engine / "versions" / "0.1.0"
+    v_ref = engine / "versions" / "0.2.0"
+    v_fallback = engine / "versions" / "0.3.0"
+    for version, directory in (("0.1.0", v_old), ("0.2.0", v_ref), ("0.3.0", v_fallback)):
+        directory.mkdir(parents=True)
+        (directory / ".install-complete.json").write_text(
+            json.dumps({"version": version, "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
+            encoding="utf-8",
+        )
+        _backdate(directory, old)
+
+    # Point current-version and last-known-good at missing slots so resolver falls back to 0.3.0.
+    (engine / "current-version").write_text("0.9.9\n", encoding="utf-8")
+    (engine / "last-known-good").write_text("0.9.8\n", encoding="utf-8")
+
+    # Durable external-owner reference pins 0.2.0.
+    refs_file = engine / "runtime-references.json"
+    refs_file.write_text(
+        json.dumps(
+            {
+                "schema": "copilot-extensions.runtime-references",
+                "version": 1,
+                "owners": {"external-owner": ["0.2.0"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        process_alive=lambda _pid: False,
+        group_exists=lambda _pid: False,
+    )
+    assert not v_old.exists()
+    assert v_old in summary.removed
+    assert v_ref.exists()  # pinned by runtime-references.json
+    assert v_fallback.exists()  # newest complete fallback slot preserved!
+
+    # Pending reference transaction fails closed and preserves even an older unreferenced slot.
+    v_tx = engine / "versions" / "0.1.5"
+    v_tx.mkdir(parents=True)
+    _backdate(v_tx, old)
+    refs_file.write_text(
+        json.dumps(
+            {
+                "schema": "copilot-extensions.runtime-references",
+                "version": 2,
+                "owners": {"external-owner": ["0.2.0"]},
+                "transaction": {"owner": "external-owner", "token": "abc"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        process_alive=lambda _pid: False,
+        group_exists=lambda _pid: False,
+    )
+    assert v_tx.exists()
 
 
 def test_legacy_index_engine_preserves_rollback_generations_even_when_sibling_is_complete(
