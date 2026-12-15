@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -61,7 +62,7 @@ def test_apply_tmux_session_options_batches_session_scoped_options(
     assert "set-option -w -t wt-demo-1234 window-status-format  " in joined
     assert "set-option -w -t wt-demo-1234 window-status-current-format  " in joined
     assert "set-option -t wt-demo-1234 mouse on" in joined
-    assert "set-option -t wt-demo-1234 focus-events on" in joined
+    assert "focus-events" not in joined
 
     remain_argv, _ = calls[1]
     assert remain_argv == [
@@ -96,19 +97,28 @@ def test_apply_tmux_returns_false_on_subprocess_error_without_raising(
     assert mux_session_options.apply_mux_session_options("wt-missing", mux="tmux") is False
 
 
-def test_apply_psmux_resolves_fragment_from_manager_launcher_dir_with_distinct_roots(
+def test_apply_psmux_resolves_fragment_from_manager_slot_without_spawning_probe(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     worktrees_root = tmp_path / "agent-worktrees"
     (worktrees_root / "bin").mkdir(parents=True)
-    manager_bin = tmp_path / "worktree-manager" / "bin"
-    manager_bin.mkdir(parents=True)
-    manager_fragment = manager_bin / "psmux-passthrough.conf"
+    manager_root = tmp_path / "worktree-manager"
+    slot_bin = manager_root / "versions" / "0.17.2-dev1" / "payload" / "bin"
+    slot_bin.mkdir(parents=True)
+    manager_fragment = slot_bin / "psmux-passthrough.conf"
     manager_fragment.write_text("set -g prefix C-b\n", encoding="utf-8")
 
     monkeypatch.setattr(config, "install_dir", lambda: worktrees_root)
+    monkeypatch.setattr(manager_launch_cli, "_worktree_manager_root", lambda: manager_root)
     monkeypatch.setattr(
-        manager_launch_cli, "_usable_worktree_manager_launcher_dir", lambda: manager_bin,
+        manager_launch_cli,
+        "_current_version_slot",
+        lambda _root: manager_root / "versions" / "0.17.2-dev1",
+    )
+    monkeypatch.setattr(
+        manager_launch_cli,
+        "_usable_worktree_manager_launcher_dir",
+        lambda: pytest.fail("must not launch Manager probe subprocess"),
     )
     monkeypatch.setattr(sessions, "_mux_bin", lambda mux=None: mux or "psmux.exe")
 
@@ -131,7 +141,7 @@ def test_apply_psmux_resolves_fragment_from_manager_launcher_dir_with_distinct_r
     assert ["psmux.exe", "source-file", "-t", "wt-win-1234", str(manager_fragment)] in calls
 
 
-def test_apply_psmux_falls_back_to_legacy_worktrees_bin_when_manager_dir_unavailable(
+def test_apply_psmux_falls_back_to_legacy_worktrees_bin_when_manager_slot_absent(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
     worktrees_root = tmp_path / "agent-worktrees"
@@ -141,9 +151,8 @@ def test_apply_psmux_falls_back_to_legacy_worktrees_bin_when_manager_dir_unavail
     legacy_fragment.write_text("set -g prefix C-b\n", encoding="utf-8")
 
     monkeypatch.setattr(config, "install_dir", lambda: worktrees_root)
-    monkeypatch.setattr(
-        manager_launch_cli, "_usable_worktree_manager_launcher_dir", lambda: None,
-    )
+    monkeypatch.setattr(manager_launch_cli, "_worktree_manager_root", lambda: tmp_path / "absent-wm")
+    monkeypatch.setattr(manager_launch_cli, "_current_version_slot", lambda _root: None)
     monkeypatch.setattr(sessions, "_mux_bin", lambda mux=None: mux or "psmux.exe")
 
     calls: list[list[str]] = []
@@ -156,6 +165,33 @@ def test_apply_psmux_falls_back_to_legacy_worktrees_bin_when_manager_dir_unavail
 
     assert mux_session_options.apply_mux_session_options("wt-win-legacy", mux="psmux.exe") is True
     assert ["psmux.exe", "source-file", "-t", "wt-win-legacy", str(legacy_fragment)] in calls
+
+
+def test_apply_psmux_stops_immediately_on_timeout_or_shared_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(sessions, "_mux_bin", lambda mux=None: mux or "psmux.exe")
+    calls: list[list[str]] = []
+
+    def slow_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        raise subprocess.TimeoutExpired(argv, 1.0)
+
+    monkeypatch.setattr(subprocess, "run", slow_run)
+    assert mux_session_options.apply_mux_session_options("wt-hung", mux="psmux.exe", timeout=5.0) is False
+    assert len(calls) == 1
+
+    calls.clear()
+    ticks = iter([100.0, 100.1, 105.5])
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+
+    def record_ok(argv: list[str], **_kw: object) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", record_ok)
+    assert mux_session_options.apply_mux_session_options("wt-expired", mux="psmux.exe", timeout=5.0) is False
+    assert len(calls) == 1
 
 
 def test_mux_new_session_applies_session_options_on_posix_and_windows(

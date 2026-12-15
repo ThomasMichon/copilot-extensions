@@ -10,6 +10,7 @@ directly from a terminal emulator (e.g. WezTerm) without going through
 from __future__ import annotations
 
 import subprocess
+import time
 from pathlib import Path
 
 from agent_procutil import no_window_kwargs
@@ -26,7 +27,6 @@ _TMUX_SESSION_OPTIONS: tuple[tuple[str, str, bool], ...] = (
     ("window-status-format", " ", True),
     ("window-status-current-format", " ", True),
     ("mouse", "on", False),
-    ("focus-events", "on", False),
 )
 
 _TMUX_REMAIN_ON_EXIT: tuple[str, str, bool] = ("remain-on-exit", "failed", True)
@@ -68,15 +68,22 @@ def _build_tmux_batch_argv(
 
 
 def _psmux_passthrough_fragment() -> Path | None:
-    """Resolve ``psmux-passthrough.conf`` from Manager's launcher dir, with legacy fallback."""
+    """Resolve ``psmux-passthrough.conf`` via filesystem only (never spawns Manager)."""
     try:
-        from .manager_launch_cli import _usable_worktree_manager_launcher_dir
+        from . import manager_launch_cli
 
-        launch_dir = _usable_worktree_manager_launcher_dir()
-        if launch_dir is not None:
-            managed = launch_dir / "psmux-passthrough.conf"
-            if managed.is_file():
-                return managed
+        manager_root = manager_launch_cli._worktree_manager_root()
+        slot = manager_launch_cli._current_version_slot(manager_root)
+        candidates: list[Path] = []
+        if slot is not None:
+            candidates.extend((
+                slot / "payload" / "bin" / "psmux-passthrough.conf",
+                slot / "bin" / "psmux-passthrough.conf",
+            ))
+        candidates.append(manager_root / "bin" / "psmux-passthrough.conf")
+        for candidate in candidates:
+            if candidate.is_file():
+                return candidate
     except Exception:
         pass
     try:
@@ -84,6 +91,10 @@ def _psmux_passthrough_fragment() -> Path | None:
     except Exception:
         return None
     return legacy if legacy.is_file() else None
+
+
+def _remaining_timeout(deadline: float) -> float:
+    return deadline - time.monotonic()
 
 
 def apply_mux_session_options(
@@ -94,15 +105,21 @@ def apply_mux_session_options(
 ) -> bool:
     """Apply canonical per-session status bar and input options (best-effort).
 
-    Strictly scoped to ``-t <session>`` (never ``-g``) so personal tmux/psmux
-    configs and unrelated sessions are untouched. Failures never raise.
+    Strictly scoped to ``-t <session>`` (never ``-g`` and never server-wide
+    options such as ``focus-events``) so personal tmux/psmux configs and
+    unrelated sessions are untouched. Enforces one monotonic deadline across
+    the whole helper and never raises.
     """
-    if not session or not session.strip():
+    if not session or not session.strip() or timeout <= 0:
         return False
     from . import sessions
 
+    deadline = time.monotonic() + float(timeout)
     mux_bin = sessions._mux_bin(mux)
     if not _is_psmux_binary(mux_bin):
+        remaining = _remaining_timeout(deadline)
+        if remaining <= 0:
+            return False
         argv = _build_tmux_batch_argv(mux_bin, session, _TMUX_SESSION_OPTIONS)
         try:
             primary = subprocess.run(
@@ -110,7 +127,7 @@ def apply_mux_session_options(
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=timeout,
+                timeout=remaining,
                 check=False,
                 **no_window_kwargs(),
             )
@@ -118,48 +135,60 @@ def apply_mux_session_options(
             return False
         # Applied separately so older tmux (<3.2) without `remain-on-exit failed`
         # never aborts the status-bar batch above.
-        try:
-            subprocess.run(
-                _build_tmux_batch_argv(mux_bin, session, (_TMUX_REMAIN_ON_EXIT,)),
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-                **no_window_kwargs(),
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+        remaining = _remaining_timeout(deadline)
+        if remaining > 0:
+            try:
+                subprocess.run(
+                    _build_tmux_batch_argv(mux_bin, session, (_TMUX_REMAIN_ON_EXIT,)),
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                    check=False,
+                    **no_window_kwargs(),
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
         return primary.returncode == 0
 
     all_ok = True
     for option, value in _PSMUX_SESSION_OPTIONS:
+        remaining = _remaining_timeout(deadline)
+        if remaining <= 0:
+            return False
         try:
             result = subprocess.run(
                 [mux_bin, "set-option", "-t", session, option, value],
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
-                timeout=timeout,
+                timeout=remaining,
                 check=False,
                 **no_window_kwargs(),
             )
             if result.returncode != 0:
                 all_ok = False
+        except subprocess.TimeoutExpired:
+            return False
         except (OSError, subprocess.SubprocessError):
             all_ok = False
+    remaining = _remaining_timeout(deadline)
+    if remaining <= 0:
+        return all_ok
     fragment = _psmux_passthrough_fragment()
     if fragment is not None:
-        try:
-            subprocess.run(
-                [mux_bin, "source-file", "-t", session, str(fragment)],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                timeout=timeout,
-                check=False,
-                **no_window_kwargs(),
-            )
-        except (OSError, subprocess.SubprocessError):
-            pass
+        remaining = _remaining_timeout(deadline)
+        if remaining > 0:
+            try:
+                subprocess.run(
+                    [mux_bin, "source-file", "-t", session, str(fragment)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=remaining,
+                    check=False,
+                    **no_window_kwargs(),
+                )
+            except (OSError, subprocess.SubprocessError):
+                pass
     return all_ok
