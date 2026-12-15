@@ -517,7 +517,7 @@ def test_segment_cache_binds_advisory_to_the_record_actually_rendered(
 ) -> None:
     from dataclasses import replace
     from agent_worktrees import closure_descriptor, finalized_checkout, prune, sessions
-    from agent_worktrees import status_segment_cache, tracking_session_registry
+    from agent_worktrees import status_segment_cache, tracking_session_registry, worktree_git_facts
 
     path = str(tmp_path)
     first = UnloadedRecord(
@@ -548,7 +548,7 @@ def test_segment_cache_binds_advisory_to_the_record_actually_rendered(
     monkeypatch.setattr(git_ops, "classify_worktree", lambda *a, **k:
         git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.DIRTY),
     )
-    monkeypatch.setattr(status_bar_cli, "_apply_tracking_override", lambda record, info: info)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda record, info: info)
     monkeypatch.setattr(sessions, "scan_sessions_fast", lambda *a:
         SimpleNamespace(turn_count={}),
     )

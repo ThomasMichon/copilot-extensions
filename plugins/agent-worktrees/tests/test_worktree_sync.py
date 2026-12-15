@@ -20,12 +20,16 @@ from types import SimpleNamespace
 import pytest
 
 from agent_worktrees import config as cfg, git_ops, knowledge_plugins, local_cache_refresh
-from agent_worktrees import sessions, state_root, tracking, worktree_ops_cli, worktree_sync
+from agent_worktrees import sessions, state_root, tracking, worktree_git_facts, worktree_ops_cli, worktree_sync
 from test_squash_abort import _git as _legacy_git, _make_repo as _legacy_make_repo
 
 _git = cast(Callable[..., str], _legacy_git)
 _make_repo = cast(Callable[[Path], Path], _legacy_make_repo)
 
+# Captured before any test monkeypatches worktree_git_facts.apply_tracking_override,
+# so tests that need the real behavior restored (after _pair's own no-op stub)
+# can reference it without re-reading an already-patched module attribute.
+_REAL_APPLY_TRACKING_OVERRIDE = worktree_git_facts.apply_tracking_override
 
 
 class _Progress(Protocol):
@@ -110,7 +114,7 @@ def _pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[dict[str, tr
     monkeypatch.setattr(state_root, "resolve_pair", lambda *args, **kwargs: pair)
     monkeypatch.setattr("agent_worktrees.execution_spaces.require_record_mutation", lambda *args: None)
     monkeypatch.setattr(worktree_ops_cli, "_build_active_paths", lambda *args, **kwargs: set())
-    monkeypatch.setattr(worktree_ops_cli, "_apply_tracking_override", lambda record, info: info)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda record, info: info)
     monkeypatch.setattr(sessions, "scan_sessions_fast", lambda *args: None)
     overlay = paths["harness"] / "settings.local.json"
     (paths["harness"] / ".git" / "info" / "exclude").write_text("settings.local.json\n")
@@ -265,14 +269,12 @@ def test_blocked_member_preserves_both_heads_and_plugin_setup(tmp_path: Path, mo
 
 @pytest.mark.parametrize("state", [git_ops.WorktreeState.UNKNOWN, git_ops.WorktreeState.ORPHAN])
 def test_tracking_completion_cannot_mask_raw_git_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state: git_ops.WorktreeState) -> None:
-    from agent_worktrees import worktree_git_facts
-
     records, paths, _targets, overlay, calls = _pair(tmp_path, monkeypatch)
     records["knowledge"].status = "finalized"
     tracking.save_record(records["knowledge"], records["knowledge"].yaml_path)
     monkeypatch.setattr(git_ops, "_windows_observation", lambda: False)
-    monkeypatch.setattr(worktree_ops_cli, "_apply_tracking_override",
-                        worktree_git_facts.apply_tracking_override)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override",
+                        _REAL_APPLY_TRACKING_OVERRIDE)
     original = git_ops.classify_worktree
 
     def classify(path: str | Path, *args: Any, **kwargs: Any) -> git_ops.WorktreeStateInfo:
