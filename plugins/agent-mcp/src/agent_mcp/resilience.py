@@ -355,7 +355,11 @@ class ResilientStdioCore:
         self._arm_idle_timer()
 
     async def _send_bounded(
-        self, msg: dict[str, Any], *, timeout: float | None = None
+        self,
+        msg: dict[str, Any],
+        *,
+        timeout: float | None = None,
+        track_client_cancel: bool = True,
     ) -> dict[str, Any] | None:
         limit = self.cfg.timeout if timeout is None else timeout
         orig_id = msg.get("id")
@@ -363,14 +367,15 @@ class ResilientStdioCore:
             return await asyncio.wait_for(self.client.request(msg), timeout=limit)
         wire_id = self.client.new_id()
         wire_msg = {**msg, "id": wire_id}
-        self._client_wire_ids[orig_id] = wire_id
+        if track_client_cancel:
+            self._client_wire_ids[orig_id] = wire_id
         try:
             resp = await asyncio.wait_for(self.client.request(wire_msg), timeout=limit)
         except (TimeoutError, asyncio.TimeoutError):
             self.client.cancel_pending(wire_id)
             raise
         finally:
-            if self._client_wire_ids.get(orig_id) == wire_id:
+            if track_client_cancel and self._client_wire_ids.get(orig_id) == wire_id:
                 self._client_wire_ids.pop(orig_id, None)
         if isinstance(resp, dict):
             return {**resp, "id": orig_id}
@@ -385,7 +390,7 @@ class ResilientStdioCore:
             "method": "initialize",
             "params": copy.deepcopy(self._client_init_params),
         }
-        resp = await self._send_bounded(init_req)
+        resp = await self._send_bounded(init_req, track_client_cancel=False)
         if not isinstance(resp, dict) or not isinstance(resp.get("result"), dict):
             err = resp.get("error") if isinstance(resp, dict) else resp
             raise RuntimeError(f"upstream initialize replay failed: {err}")
@@ -457,7 +462,9 @@ class ResilientStdioCore:
                 "params": params,
             }
             try:
-                resp = await self._send_bounded(req, timeout=remaining)
+                resp = await self._send_bounded(
+                    req, timeout=remaining, track_client_cancel=False
+                )
             except Exception as exc:
                 log.debug("catalog refresh page failed; retaining previous snapshot: %s", exc)
                 return None
