@@ -908,7 +908,7 @@ def test_legacy_index_engine_protects_dot_venv_link_selection_and_foreground_eng
         pid=6161,
         parent=1,
         exe=str(v_fg_slot / py_rel),
-        cmdline=f'"{v_fg_slot / py_rel}" -m agent_index_engine',
+        cmdline=f'"{v_fg_slot / py_rel}" "{v_fg_slot / "engine.py"}"',
     )
     summary3 = prune_disposable_legacy_runtimes(
         home3,
@@ -1871,3 +1871,126 @@ def test_unattributed_module_python_and_oversized_text_launcher_fail_closed(
         process_enumerator=lambda: [],
     )
     assert not snap.exists()
+
+
+def test_windows_python_relative_script_without_cwd_fails_closed(tmp_path: Path) -> None:
+    from worktree_manager import legacy_runtime_prune_refs
+
+    proc_info = footprint_migration_processes.ProcessInfo
+    home = tmp_path / "home"
+    snap = home / ".agent-worktrees" / "snapshots" / "0.1.0"
+    snap.mkdir(parents=True)
+    (snap / "worker.py").write_text("# worker\n", encoding="utf-8")
+
+    def make_state(
+        procs: list[footprint_migration_processes.ProcessInfo],
+        meta: dict[int, tuple[str | None, dict[str, str] | None]] | None = None,
+    ) -> legacy_runtime_prune_io._RunState:
+        st = legacy_runtime_prune_io._RunState(
+            home=home,
+            now=1_800_000_000.0,
+            monotonic=lambda: 0.0,
+            deadline=60.0,
+            max_entries=100,
+            min_age_seconds=1800.0,
+            uv_on_path=lambda: None,
+            process_alive=lambda _pid: True,
+            group_exists=lambda _pid: False,
+            domain_source=lambda: "test",
+            process_enumerator=lambda: procs,
+            removed=[],
+            skipped=[],
+            errors=[],
+        )
+        if meta:
+            st._linux_proc_meta.update(meta)
+        return st
+
+    win_rel = proc_info(801, 1, r"C:\Python311\python.exe", r"C:\Python311\python.exe worker.py")
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([win_rel])  # no CWD attribution -> fails closed on Windows too
+    )
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([win_rel], meta={801: (str(snap), {})})
+    )
+    assert not legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([win_rel], meta={801: (str(tmp_path / "other"), {})})
+    )
+
+
+def test_in_place_launcher_rewrite_before_lock_defers_snapshot_prune(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from worktree_manager import legacy_runtime_prune_refs
+
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    old = now - 3600.0
+    app_root = home / ".agent-worktrees"
+    (app_root / "versions" / "1.0.0").mkdir(parents=True)
+    (app_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    snap = app_root / "snapshots" / "0.1.0"
+    snap.mkdir(parents=True)
+    (snap / "payload.py").write_text("# payload\n", encoding="utf-8")
+    _backdate(snap, old)
+
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    wrapper = local_bin / "tool.sh"
+    wrapper.write_text("#!/bin/sh\necho unrelated\n", encoding="utf-8")
+
+    calls = {"count": 0}
+    real_lfp = legacy_runtime_prune_refs._launcher_fingerprint
+
+    def mutating_lfp(root: Path, h: Path) -> tuple[object, ...] | None:
+        calls["count"] += 1
+        if calls["count"] == 2:
+            # In-place rewrite (parent directory mtime stays unchanged).
+            wrapper.write_text(f"#!/bin/sh\nexec python '{snap}/payload.py'\n", encoding="utf-8")
+        return real_lfp(root, h)
+
+    monkeypatch.setattr(legacy_runtime_prune, "_launcher_fingerprint", mutating_lfp)
+    summary = prune_disposable_legacy_runtimes(
+        home, selector="legacy", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+    )
+    assert snap.exists()
+    assert any(
+        entry["path"] == str(snap) and entry["reason"] == "state-changed-before-lock"
+        for entry in summary.skipped
+    )
+
+
+def test_legacy_cell_detach_holds_owner_and_root_locks_during_os_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    old = now - 7200.0
+    mr = home / ".agent-dispatch" / "managed-runtimes"
+    owner = "a" * 16
+    cell = mr / "c" / owner / ("1" * 40)
+    cell.mkdir(parents=True)
+    (cell / ".agent-dispatch-managed-runtime.json").write_text(
+        json.dumps({"schema_version": 2, "runtime_id": "1" * 40}), encoding="utf-8"
+    )
+    _backdate(cell, old)
+
+    observed_locks: list[tuple[bool, bool]] = []
+    real_replace = os.replace
+
+    def check_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if Path(src) == cell:
+            observed_locks.append(
+                (
+                    legacy_runtime_prune_io._is_file_locked(mr / f".materialize-{owner}.lock"),
+                    legacy_runtime_prune_io._is_file_locked(mr / ".materialize.lock"),
+                )
+            )
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", check_replace)
+    prune_disposable_legacy_runtimes(
+        home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+    )
+    assert not cell.exists()
+    assert observed_locks == [(True, True)]

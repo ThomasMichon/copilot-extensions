@@ -545,51 +545,50 @@ def _prune_legacy_managed_cells(mr_root: Path, state: _RunState) -> None:
                     continue
                 if cell_sig is None or receipt_sig is None:
                     continue
-                # Match ManagedRuntimeRetention.cleanup(): never nest per-owner and root locks,
-                # and never perform directory walks while holding .materialize.lock.
+                # Hold both per-owner and root locks nonblockingly through detach so no
+                # Dispatch caller that passed _legacy_lock_handshake() can acquire the
+                # owner lock and start reading ``cell_dir`` concurrently with os.replace().
+                # Because both acquisitions are strictly nonblocking, no lock-order
+                # deadlock is possible; tree deletion still runs outside both locks.
                 scope_lock = mr_root / f".materialize-{owner_name}.lock"
-                with _try_hold_file_lock(scope_lock, create=True) as scope_ok:
-                    if not scope_ok:
-                        state.skip(cell_dir, "active-materialize-lock")
-                        break
-                    if not _fingerprints_unchanged(snapshot, exclude_lock=scope_lock):
-                        state.skip(mr_root, "retention-metadata-changed")
-                        return
                 detached: Path | None = None
                 if not os.path.lexists(sweeping):
                     sweeping.mkdir(exist_ok=True)
                 if not _is_contained_ordinary(mr_root, sweeping):
                     state.skip(sweeping, "indirect-path")
                     return
-                with _try_hold_file_lock(mr_root / ".materialize.lock", create=True) as root_ok:
-                    if not root_ok:
+                with _try_hold_file_lock(scope_lock, create=True) as scope_ok:
+                    if not scope_ok:
                         state.skip(cell_dir, "active-materialize-lock")
-                        return
-                    if state.expired():
-                        return
-                    if _is_file_locked(scope_lock):
-                        state.skip(cell_dir, "active-materialize-lock")
-                        return
-                    if not _fingerprints_unchanged(snapshot):
-                        state.skip(mr_root, "retention-metadata-changed")
-                        return
-                    try:
-                        if (
-                            _stat_signature(cell_dir) != cell_sig
-                            or _stat_signature(cell_dir / _RECEIPT_NAME) != receipt_sig
-                        ):
+                        break
+                    with _try_hold_file_lock(
+                        mr_root / ".materialize.lock", create=True
+                    ) as root_ok:
+                        if not root_ok:
+                            state.skip(cell_dir, "active-materialize-lock")
+                            return
+                        if state.expired():
+                            return
+                        if not _fingerprints_unchanged(snapshot, exclude_lock=scope_lock):
+                            state.skip(mr_root, "retention-metadata-changed")
+                            return
+                        try:
+                            if (
+                                _stat_signature(cell_dir) != cell_sig
+                                or _stat_signature(cell_dir / _RECEIPT_NAME) != receipt_sig
+                            ):
+                                continue
+                        except OSError:
                             continue
-                    except OSError:
-                        continue
-                    target = sweeping / uuid.uuid4().hex
-                    try:
-                        os.replace(cell_dir, target)
-                    except FileNotFoundError:
-                        continue
-                    except OSError as exc:
-                        state.error(cell_dir, exc)
-                        continue
-                    detached = target
+                        target = sweeping / uuid.uuid4().hex
+                        try:
+                            os.replace(cell_dir, target)
+                        except FileNotFoundError:
+                            continue
+                        except OSError as exc:
+                            state.error(cell_dir, exc)
+                            continue
+                        detached = target
                 if detached is not None:
                     _safe_remove_tree(mr_root, detached, state, record_as=cell_dir)
             _remove_if_empty_dir(mr_root, owner_dir)

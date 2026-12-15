@@ -139,6 +139,98 @@ def _enumerate_linux_proc(
     return linux_result
 
 
+def _windows_python_cwd_and_env(pid: int) -> tuple[str | None, dict[str, str] | None]:
+    """Read CWD and venv-relevant environment vars from a 64-bit Windows process PEB."""
+    if sys.platform != "win32" or sys.maxsize <= 2**32:
+        return None, None
+    import ctypes as c
+    from ctypes import wintypes as w
+
+    class _PBI(c.Structure):
+        _fields_ = [("r1", c.c_void_p), ("peb", c.c_void_p), ("r2", c.c_void_p * 4)]
+
+    class _UStr(c.Structure):
+        _fields_ = [("length", c.c_uint16), ("maximum", c.c_uint16), ("buffer", c.c_void_p)]
+
+    kernel = c.WinDLL("kernel32", use_last_error=True)
+    ntdll = c.WinDLL("ntdll")
+    kernel.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    kernel.OpenProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.CloseHandle.restype = w.BOOL
+    kernel.IsWow64Process.argtypes = [w.HANDLE, c.POINTER(w.BOOL)]
+    kernel.IsWow64Process.restype = w.BOOL
+    kernel.ReadProcessMemory.argtypes = [
+        w.HANDLE, c.c_void_p, c.c_void_p, c.c_size_t, c.POINTER(c.c_size_t),
+    ]
+    kernel.ReadProcessMemory.restype = w.BOOL
+    ntdll.NtQueryInformationProcess.argtypes = [
+        w.HANDLE, c.c_uint32, c.c_void_p, c.c_uint32, c.POINTER(c.c_uint32),
+    ]
+    ntdll.NtQueryInformationProcess.restype = c.c_int32
+
+    handle = kernel.OpenProcess(0x1010, False, pid)  # QUERY_LIMITED_INFO | VM_READ
+    if not handle:
+        return None, None
+    try:
+        is_wow64 = w.BOOL(0)
+        if not kernel.IsWow64Process(handle, c.byref(is_wow64)) or is_wow64.value:
+            return None, None
+        pbi = _PBI()
+        if ntdll.NtQueryInformationProcess(handle, 0, c.byref(pbi), c.sizeof(pbi), None) != 0:
+            return None, None
+        if not pbi.peb:
+            return None, None
+        params = c.c_void_p()
+        if not kernel.ReadProcessMemory(
+            handle, c.c_void_p(pbi.peb + 0x20), c.byref(params), c.sizeof(params), None
+        ) or not params.value:
+            return None, None
+        cwd: str | None = None
+        dos = _UStr()
+        if (
+            kernel.ReadProcessMemory(
+                handle, c.c_void_p(params.value + 0x38), c.byref(dos), c.sizeof(dos), None
+            )
+            and 0 < dos.length <= 65536
+            and dos.length % 2 == 0
+            and dos.buffer
+        ):
+            buf = c.create_string_buffer(dos.length)
+            if kernel.ReadProcessMemory(handle, c.c_void_p(dos.buffer), buf, dos.length, None):
+                cwd = buf.raw.decode("utf-16-le", errors="ignore").rstrip("\\") or None
+        env_vars: dict[str, str] | None = None
+        env_ptr = c.c_void_p()
+        env_size = c.c_size_t()
+        if (
+            kernel.ReadProcessMemory(
+                handle, c.c_void_p(params.value + 0x80), c.byref(env_ptr), c.sizeof(env_ptr), None
+            )
+            and kernel.ReadProcessMemory(
+                handle, c.c_void_p(params.value + 0x3F0), c.byref(env_size), c.sizeof(env_size), None
+            )
+            and env_ptr.value
+            and 0 < env_size.value <= 1048576
+        ):
+            read_sz = min(env_size.value, 262144)
+            ebuf = c.create_string_buffer(read_sz)
+            if kernel.ReadProcessMemory(handle, env_ptr, ebuf, read_sz, None):
+                found: dict[str, str] = {}
+                for entry_str in ebuf.raw.decode("utf-16-le", errors="ignore").split("\x00"):
+                    if "=" not in entry_str:
+                        continue
+                    k_str, v_str = entry_str.split("=", 1)
+                    k_up = k_str.upper()
+                    if k_up in _VENV_ENV_KEYS:
+                        found[k_up] = v_str
+                env_vars = found
+        return cwd, env_vars
+    except OSError:
+        return None, None
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _bounded_enumerate_processes(state: _RunState) -> list[ProcessInfo] | None:
     """Deadline-aware cross-platform process census; returns ``None`` on expiry or failure."""
     if state.expired():
@@ -225,6 +317,9 @@ def _bounded_enumerate_processes(state: _RunState) -> list[ProcessInfo] | None:
                 command: str | None = process_command_line(pid)
             except OSError:
                 command = None
+            if _is_python_token(exe):
+                win_cwd, win_env = _windows_python_cwd_and_env(pid)
+                state._linux_proc_meta[pid] = (win_cwd, win_env)
             result.append(ProcessInfo(pid, parent, exe, command))
         return result
 
@@ -507,9 +602,9 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
                     if os.path.lexists(script_path) and indirect(script_path):
                         if _link_target_references_path(script_path, target, ()):
                             return True
-                elif is_posix_proc:
+                else:
                     script_unattributed = True
-            if is_module_or_inline and is_posix_proc and (cwd is None or env_vars is None):
+            if is_module_or_inline and (cwd is None or env_vars is None):
                 script_unattributed = True
         if not candidates:
             # Unreadable process attribution: harmless only if the PID already exited.
@@ -548,21 +643,25 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
                     return True
             except OSError:
                 return True
-        # On POSIX, /proc/<pid>/exe resolves venv symlinks to the shared base interpreter.
         # Retain candidates whenever a live Python process cannot be attributed to a
-        # concrete non-matching invocation/script path (relative argv0 or script arg
-        # without CWD, PATH launch without resolvable environ PATH, or unreadable exe).
-        if is_posix_proc and is_python_proc:
-            if (
-                not argv0_attributed
-                or script_unattributed
-                or (sys.platform.startswith("linux") and proc.exe is None)
-            ):
-                try:
-                    if state.process_alive(proc.pid):
-                        return True
-                except OSError:
+        # concrete non-matching invocation/script path (relative script or module/inline
+        # invocation without CWD/env on any platform, or POSIX relative argv0 / PATH
+        # launch without resolvable CWD/PATH / unreadable /proc/<pid>/exe).
+        if is_python_proc and (
+            script_unattributed
+            or (
+                is_posix_proc
+                and (
+                    not argv0_attributed
+                    or (sys.platform.startswith("linux") and proc.exe is None)
+                )
+            )
+        ):
+            try:
+                if state.process_alive(proc.pid):
                     return True
+            except OSError:
+                return True
     return False
 
 
@@ -580,44 +679,42 @@ def _launcher_scan_dirs(app_root: Path, home: Path) -> tuple[Path, ...]:
 
 
 def _launcher_fingerprint(app_root: Path, home: Path) -> tuple[object, ...] | None:
-    """Bounded metadata fingerprint of launcher locations, ignoring dot-prefixed lease dirs."""
+    """Bounded metadata fingerprint of launcher directories and every inspected file/link.
+
+    Captures directory stats plus per-file metadata so in-place launcher rewrites
+    (which leave parent directory mtime unchanged) are caught on lock revalidation.
+    """
     parts: list[object] = []
-    top_level = (app_root, app_root / "engine")
-    for directory in top_level:
+    top_level = {app_root, app_root / "engine"}
+    for directory in _launcher_scan_dirs(app_root, home):
         if not os.path.lexists(directory):
             parts.append(None)
             continue
+        is_top = directory in top_level
         try:
-            entries: list[tuple[str, int, int, int]] = []
+            dir_sig: tuple[int, int, int, int] | None = None
+            if not is_top:
+                dst = directory.lstat()
+                dir_sig = (dst.st_mode, dst.st_ino, dst.st_size, dst.st_mtime_ns)
+            entries: list[tuple[str, int, int, int, int]] = []
             with os.scandir(directory) as listing:
                 for count, entry in enumerate(listing):
-                    if count >= 256:
+                    if count >= 512:
                         return None
-                    if entry.name.startswith("."):
+                    if is_top and entry.name.startswith("."):
                         continue
-                    folded = entry.name.casefold()
-                    if not (
-                        folded.endswith(_LAUNCHER_SUFFIXES)
-                        or indirect(Path(entry.path))
-                    ):
+                    path = Path(entry.path)
+                    is_link = indirect(path)
+                    if not is_link and not entry.is_file(follow_symlinks=False):
+                        continue
+                    if is_top and not is_link and not entry.name.casefold().endswith(_LAUNCHER_SUFFIXES):
                         continue
                     st = entry.stat(follow_symlinks=False)
-                    entries.append((entry.name, st.st_mode, st.st_size, st.st_mtime_ns))
+                    entries.append((entry.name, st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns))
             entries.sort()
-            parts.append(tuple(entries))
+            parts.append((dir_sig, tuple(entries)))
         except OSError:
             return None
-    for directory in _launcher_scan_dirs(app_root, home):
-        if directory in top_level:
-            continue
-        try:
-            st = directory.lstat()
-        except FileNotFoundError:
-            parts.append(None)
-        except OSError:
-            return None
-        else:
-            parts.append((st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns))
     return tuple(parts)
 
 
