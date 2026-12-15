@@ -470,6 +470,57 @@ Any change that makes these files slightly smaller is a win."
       runners, unaffected by this local path-length ceiling) as the
       Validation Plan's designated authoritative confirmation, same
       precedent as the `_find_repo_dir` slice's local-contention deferral.
+
+      **Follow-up (same PR #16415, after the local venv-build bug above
+      blocked local pytest and the slice was pushed on the strength of
+      "zero remaining sites" + CI deferral alone):** CI's `guards + lint`
+      job failed on a gate this effort hadn't hit before --
+      **whole-file-strict MyPy new-code ratchet** (every file a PR
+      *touches*, not just the lines changed, must be 100% `mypy --strict`
+      clean; no grandfathering -- `docs/python-typechecking.md`). All 7
+      files this slice touched were legacy, never-annotated files
+      carrying ~462 combined pre-existing errors unrelated to this
+      slice's own diff. Operator chose "annotate now" after being shown
+      the tradeoff; annotated all 7 (parallel sub-agents for the 4 large
+      test files, direct work for the rest) -- purely additive type
+      annotations, zero logic changes, confirmed via a scoped single-file
+      `mypy --strict` invocation that exactly reproduces the CI job
+      without the official harness's project-wide noise. **Budget for
+      this on every future slice of this effort**: a file this effort
+      merely *touches* (even a one-line redirect) must already be (or
+      must become) strict-clean, regardless of the project's own overall
+      admission tier.
+
+      Then the PR's own Copilot review caught something the "zero
+      remaining sites" `compat-root-migration.py` self-check and the
+      original commit's own grep-based verification both missed: **the
+      migration had NOT actually redirected every real caller**, despite
+      its commit message claiming completeness. Two production call
+      sites still referenced the deleted `__main__`/`worktree_ops_cli`
+      bindings and raised `AttributeError`/`ImportError` at runtime
+      (`status_cli.py`'s read-mode `status`/`status --json`, and
+      `worktree_sync.py`'s paired sync) -- genuinely broken, not a test
+      artifact. Six more test files (5 under `plugins/agent-worktrees/
+      tests/`, 1 in a completely different top-level project,
+      `worktree-manager/tests/production_picker/
+      test_closure_cross_surface_parity.py`) still called or monkeypatched
+      the retired name. All nine were redirected to
+      `worktree_git_facts.apply_tracking_override`, verified by running
+      the actual test suite (113 passed covering every one of these
+      sites) -- not just re-running the structural zero-sites probe,
+      which cannot see a caller that imports a *different*, also-deleted
+      name, or a test file a prior grep simply never widened its search
+      to cover. **Lesson for every future slice**: `compat-root-
+      migration.py --name <x>` proves zero *direct* references to the
+      literal old name; it does NOT prove every *caller* still resolves.
+      Always (1) grep the **whole repo**, not just the owning plugin's own
+      tree -- a sibling top-level project's test suite can import and
+      patch `agent_worktrees` internals too -- and (2) run the real test
+      suite (not just the structural probe) before declaring a migration
+      slice complete. Also needed a new `worktree-manager` changefile once
+      that project's own test file was touched (`check-changefile-
+      presence.py` enforces this per-plugin, independent of which plugin
+      "owns" the effort).
 - [ ] `_status_monitor_recheck`, `_worktree_to_dict`, `_build_active_paths`
       (next-highest traffic as of this slice's own re-measurement; several
       newly-appeared names -- `_exec_worktree_manager`,
