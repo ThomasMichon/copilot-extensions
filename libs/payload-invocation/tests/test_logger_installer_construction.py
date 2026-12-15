@@ -121,7 +121,7 @@ def test_logger_application_construction(
         if scenario == "install":
             assert result.returncode == 0, result.stdout + result.stderr
             observed = json.loads(proof.read_text())
-            assert observed["version"] == [3, 11, 18]
+            assert observed["version"] == [3, 12, 16]
             assert Path(observed["prefix"]).is_relative_to(seed.root / "versions")
             expected_base = seed.python.parent if os.name == "nt" else seed.python.parent.parent
             assert Path(observed["base"]).resolve() == expected_base
@@ -137,7 +137,7 @@ def test_logger_application_construction(
         assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     record_property("logger_application_construction", json.dumps({
         "shell": shell, "materialized": materialized, "scenario": scenario,
-        "bootstrap_python": "3.10.20", "application_python": "3.11.18",
+        "bootstrap_python": "3.10.20", "application_python": "3.12.16",
         "network": "disabled", "samples_seconds": samples, "ambient_calls": 0,
     }, sort_keys=True))
 

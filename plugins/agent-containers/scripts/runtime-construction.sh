@@ -7,4 +7,4 @@ support="$(_containers_installer_support)"
 unset UV_CONFIG_FILE
 export UV_NO_CONFIG=1
 invoke_uv_bootstrap_environment "${1:?UV executable required}" venv \
-    --python 3.11 --managed-python "${2:?candidate slot required}"
+    --python 3.12 --managed-python "${2:?candidate slot required}"

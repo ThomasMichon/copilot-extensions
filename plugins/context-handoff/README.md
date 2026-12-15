@@ -294,12 +294,13 @@ plugin is the plugin setup; the extension activates on the **next** Copilot CLI
 session.
 
 The `sessionStart` guidance writer has one host prerequisite. It runs through
-the vendored `scripts/hook-uv-python.*` helper on uv-managed CPython 3.11 (the
+the vendored `scripts/hook-uv-python.*` helper on uv-managed CPython 3.12 (the
 repository pin), and it never downloads Python or uses a system Python.
 Prepare the host once: install [uv](https://docs.astral.sh/uv/), then run
-`uv python install 3.11`. Without them, the hook still emits `{}` and writes no
-guidance file; its stderr names the missing piece. The extension itself does
-not need Python.
+`uv python install 3.12` (hosts that previously prepared only 3.11 must run
+this command after upgrading). Without them, the hook still emits `{}` and
+writes no guidance file; its stderr names the missing piece. The extension
+itself does not need Python.
 
 ## Verify
 

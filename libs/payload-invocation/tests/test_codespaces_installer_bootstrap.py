@@ -309,7 +309,7 @@ def test_codespaces_installer_seed(
         if mode in ("Prepare", "Inspect", "cold-uv") and not bridge_cold:
             observed = json.loads(result.stdout)
             assert Path(observed["python"]).resolve() == seed.python
-            assert observed["version"] == [3, 11, 18]
+            assert observed["version"] == [3, 12, 16]
             assert observed["stdin"] == "caller input\n"
             assert observed["isolated"] == 1 and observed["bytecode"]
         elif mode.startswith("source-") or bridge_cold:
@@ -337,7 +337,7 @@ def test_codespaces_installer_seed(
         "source-start", "source-stop",
     ):
         assert any(
-            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18"
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16"
             in call for call in calls
         )
     if seed.scripts.parent.name in ("agent-ssh", "agent-bridge") and (mode.startswith("source-") or bridge_cold):
@@ -345,7 +345,7 @@ def test_codespaces_installer_seed(
     record_property("codespaces_installer_seed", json.dumps({
         "plugin": seed.scripts.parent.name,
         "shell": shell, "materialized": materialized, "mode": mode,
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": samples,
     }, sort_keys=True))
 
@@ -546,7 +546,7 @@ def test_bridge_stamp_retains_bootstrap_after_checkout_removal(
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     record_property("codespaces_installer_seed", json.dumps({
         "plugin": "agent-bridge", "shell": shell, "materialized": materialized, "mode": "snapshot",
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "samples_seconds": [time.monotonic() - started],
     }))
 
@@ -668,7 +668,7 @@ def test_ssh_stamp_retains_bootstrap_after_checkout_removal(
     assert not Path(seed.env["AMBIENT_MARKER"]).exists()
     record_property("codespaces_installer_seed", json.dumps({
         "plugin": "agent-ssh", "shell": shell, "materialized": materialized, "mode": "snapshot",
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "samples_seconds": [time.monotonic() - started],
     }, sort_keys=True))
 
@@ -726,6 +726,6 @@ def test_codespaces_native_installer_prepares_before_driver(
     record_property("codespaces_installer_seed", json.dumps({
         "plugin": seed.scripts.parent.name,
         "shell": shell, "materialized": materialized, "mode": "native-entry",
-        "network": "disabled", "bootstrap_python": "3.11.18", "ambient_calls": 0,
+        "network": "disabled", "bootstrap_python": "3.12.16", "ambient_calls": 0,
         "uv_calls": calls, "samples_seconds": [time.monotonic() - started],
     }, sort_keys=True))

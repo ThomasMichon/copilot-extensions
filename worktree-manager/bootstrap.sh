@@ -551,9 +551,9 @@ if [ -n "$toolchain_config" ] || [ "$toolchain_only" -eq 1 ]; then
         exit 2
     fi
 fi
-if ! PYTHON="$(_bootstrap_uv_python find --no-project --system --managed-python --no-python-downloads 3.11 2>/dev/null)"; then
-    _bootstrap_uv_python install --no-bin --no-registry 3.11
-    PYTHON="$(_bootstrap_uv_python find --no-project --system --managed-python --no-python-downloads 3.11)"
+if ! PYTHON="$(_bootstrap_uv_python find --no-project --system --managed-python --no-python-downloads 3.12 2>/dev/null)"; then
+    _bootstrap_uv_python install --no-bin --no-registry 3.12
+    PYTHON="$(_bootstrap_uv_python find --no-project --system --managed-python --no-python-downloads 3.12)"
 fi
 export COPILOT_EXTENSIONS_BOOTSTRAP_PYTHON="$PYTHON"
 

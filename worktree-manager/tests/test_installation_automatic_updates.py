@@ -36,7 +36,7 @@ def switch_home(
             f"#!{bash}\n"
             'case "$*" in\n'
             '  --version) printf "uv 0.8.0\\n" ;;\n'
-            '  "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18")\n'
+            '  "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16")\n'
             f"    printf '%s\\n' {shlex.quote(sys.executable)} ;;\n"
             '  *) exit 97 ;;\n'
             'esac\n',

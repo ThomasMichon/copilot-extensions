@@ -48,7 +48,7 @@ def prepare_adapter_assets(helpers: Path, area: Path) -> dict[str, str]:
         '${UV_PROJECT+x}${UV_FROZEN+x}${UV_LOCKED+x}${UV_NO_SYNC+x}" ]] || exit 96\n'
         'case "$*" in\n'
         '  --version) printf "uv 0.8.0\\n" ;;\n'
-        '  "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18")\n'
+        '  "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16")\n'
         '    [[ "${MANAGED_READY:-1}" == 1 ]] || exit 79\n'
         '    if [[ "${STALL_UV:-0}" != 0 ]]; then\n'
         '      if [[ "$STALL_UV" == term-resistant ]]; then\n'
@@ -141,7 +141,7 @@ def test_native_adapter_uses_prepared_binding_not_ambient_python(tmp_path: Path,
     assert Path(environment["MANAGED_TRACE"]).read_text().startswith("-I -S -B ")
     assert Path(environment["UV_TRACE"]).read_text().splitlines() == [
         "--version",
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
     ]
     assert not Path(environment["POISON_TRACE"]).exists()
     assert not result.stderr

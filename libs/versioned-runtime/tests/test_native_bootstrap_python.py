@@ -67,10 +67,10 @@ function Invoke-Hidden {{
         if ($ArgList[0] -ne 'python' -or $ArgList[1] -ne 'find' -or
             $ArgList -notcontains '--managed-python' -or
             $ArgList -notcontains '--no-python-downloads' -or
-            $ArgList[-1] -ne 'cpython@3.11.18') {{ throw 'unexpected uv operation' }}
+            $ArgList[-1] -ne 'cpython@3.12.16') {{ throw 'unexpected uv operation' }}
         if ({_quote(scenario)} -eq 'missing-python') {{
             $global:LASTEXITCODE=2
-            $ErrorOutput.Value='error: No interpreter found for cpython@3.11.18'
+            $ErrorOutput.Value='error: No interpreter found for cpython@3.12.16'
             return ''
         }}
         if ({_quote(scenario)} -eq 'failed-lookup') {{
@@ -85,7 +85,7 @@ function Invoke-Hidden {{
         throw 'probe did not suppress automatic installation'
     }}
     $code=$ArgList[[array]::IndexOf($ArgList,'-c')+1]
-    $version=if ({_quote(scenario)} -eq 'below-minimum') {{ '(3,9)' }} else {{ '(3,11,18)' }}
+    $version=if ({_quote(scenario)} -eq 'below-minimum') {{ '(3,9)' }} else {{ '(3,12,16)' }}
     $prefix='import sys; sys.version_info=' + $version + '; sys._base_executable=' +
         (ConvertTo-Json -Compress ([string]{_quote(base)})) + '; '
     $captured=''
@@ -126,7 +126,7 @@ try {{
     else:
         expected_calls = [
             "--version",
-            "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+            "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
         ]
         if scenario not in {"missing-python", "failed-lookup"}:
             expected_calls.append("probe")
@@ -204,12 +204,12 @@ def test_native_ingress_runs_driver_with_prepared_managed_interpreter(
         pytest.skip("prepared uv unavailable")
     found = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         capture_output=True, text=True, timeout=10,
         creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
     if found.returncode != 0:
-        pytest.skip("managed CPython 3.11.18 not prepared")
+        pytest.skip("managed CPython 3.12.16 not prepared")
     expected = Path(found.stdout.strip()).resolve()
     payload = tmp_path / "payload"
     payload.mkdir()

@@ -16,7 +16,9 @@ from agent_logger.sync.events_chunk import (
     DEFAULT_THRESHOLD_BYTES,
     BackupError,
     ChunkSummary,
+    RepairSummary,
     chunk_inactive_sessions,
+    repair_chunked_sessions,
     resolve_backup_root,
     restore_events_backup,
     validate_session_id,
@@ -90,14 +92,34 @@ def register_chunk_subparser(sub: argparse._SubParsersAction[argparse.ArgumentPa
         help="restore a single --session's events.jsonl from a verified backup ZIP (requires --apply)",
     )
     p.add_argument(
+        "--repair",
+        action="store_true",
+        help="repair already-chunked idle sessions missing prior durable root "
+        "session.context_cleared / session.compaction_complete markers or post-clear "
+        "witnesses (dry run unless --apply)",
+    )
+    p.add_argument(
+        "--session-state-dir",
+        type=Path,
+        default=None,
+        help="override session-state directory (default: <sync.source>/session-state)",
+    )
+    p.add_argument(
         "--session",
         action="append",
         default=None,
         help="limit to this session ID (repeatable)",
     )
-    p.add_argument("--limit", type=_positive_int, default=None, help="chunk at most N sessions")
+    p.add_argument("--limit", type=_positive_int, default=None, help="process at most N sessions")
     p.add_argument("--json", action="store_true", help="emit JSON summary")
     p.add_argument("--verbose", action="store_true", help="per-session progress on stderr")
+
+
+def _resolve_session_state_dir(cfg: Config, args: argparse.Namespace) -> Path:
+    override = args.session_state_dir
+    if isinstance(override, Path):
+        return override.expanduser().resolve()
+    return cfg.sync_source / sessions.SESSION_STATE_SUBDIR
 
 
 def _run_restore(cfg: Config, args: argparse.Namespace) -> int:
@@ -113,7 +135,7 @@ def _run_restore(cfg: Config, args: argparse.Namespace) -> int:
     except BackupError as exc:
         print(f"session-sync chunk-events: {exc}", file=sys.stderr)
         return 2
-    session_dir = cfg.sync_source / sessions.SESSION_STATE_SUBDIR / session_id
+    session_dir = _resolve_session_state_dir(cfg, args) / session_id
     if not args.apply:
         payload = {
             "session_id": session_id,
@@ -163,10 +185,103 @@ def _run_restore(cfg: Config, args: argparse.Namespace) -> int:
     return 0 if res.status == "restored" else 1
 
 
+def _run_repair(cfg: Config, args: argparse.Namespace) -> int:
+    if args.session:
+        for sid in args.session:
+            try:
+                validate_session_id(sid)
+            except BackupError as exc:
+                print(f"session-sync chunk-events: {exc}", file=sys.stderr)
+                return 2
+
+    session_state = _resolve_session_state_dir(cfg, args)
+    backup_root = None if args.no_backup else resolve_backup_root(cfg.home, args.backup_dir)
+    excluded_backup_roots = (session_state, cfg.compact_archive_root)
+    dry_run = not args.apply
+
+    def _run() -> RepairSummary:
+        return repair_chunked_sessions(
+            session_state,
+            min_idle_seconds=args.min_idle_seconds,
+            backup_root=backup_root,
+            excluded_backup_roots=excluded_backup_roots,
+            session_ids=args.session,
+            limit=args.limit,
+            dry_run=dry_run,
+            verbose=args.verbose,
+        )
+
+    if dry_run:
+        summary = _run()
+    else:
+        lock_file = cfg.home / cfg.sync_lock_name
+        with sync_lock(lock_file, timeout=cfg.sync_lock_timeout) as acquired:
+            if not acquired:
+                print(
+                    "session-sync chunk-events: another sync holds the lock; skipping",
+                    file=sys.stderr,
+                )
+                return 1
+            summary = _run()
+
+    if args.json:
+        print(json.dumps(summary.to_dict(), indent=2))
+    else:
+        mib = 1024 * 1024
+        for res in summary.results:
+            detail = f" ({res.reason})" if res.reason else ""
+            if res.status == "repaired":
+                bkp = (
+                    f", backup {res.backup.compressed_bytes / mib:.1f} MiB"
+                    if res.backup is not None
+                    else ""
+                )
+                detail = (
+                    f" clears {res.head_clears_before} -> {res.head_clears_after}"
+                    f" (+{res.missing_clears} clear, +{res.missing_compactions} compaction,"
+                    f" +{res.missing_witnesses} witness{bkp})"
+                )
+            print(f"  {res.status:<12} {res.session_id}{detail}")
+        if dry_run:
+            backup_note = "no backup" if backup_root is None else f"backup dir: {backup_root}"
+            print(
+                f"session-sync chunk-events --repair: {summary.candidates} session(s) would be "
+                f"repaired, {summary.skipped_compatible} already compatible, "
+                f"{summary.skipped_active} skipped as active ({backup_note}; "
+                f"dry run; pass --apply to repair)"
+            )
+        else:
+            bkp_total = (
+                f", {summary.backup_bytes / mib:.1f} MiB ZIP backup(s)"
+                if summary.backup_bytes > 0
+                else ""
+            )
+            print(
+                f"session-sync chunk-events --repair: repaired {summary.repaired}/"
+                f"{summary.candidates}, {summary.skipped_compatible} already compatible, "
+                f"{summary.skipped_active} skipped as active{bkp_total}"
+            )
+        if summary.failed:
+            print(
+                f"session-sync chunk-events --repair: {len(summary.failed)} failed: "
+                f"{'; '.join(summary.failed)}",
+                file=sys.stderr,
+            )
+    return 1 if summary.failed else 0
+
+
 def run_chunk_command(cfg: Config, args: argparse.Namespace) -> int:
     """Dispatch ``session-sync chunk-events``."""
+    if args.restore is not None and args.repair:
+        print(
+            "session-sync chunk-events: --restore and --repair cannot be combined",
+            file=sys.stderr,
+        )
+        return 2
     if args.restore is not None:
         return _run_restore(cfg, args)
+    if args.repair:
+        return _run_repair(cfg, args)
 
     if cfg.sync_protection.essential_only:
         msg = (
@@ -179,7 +294,7 @@ def run_chunk_command(cfg: Config, args: argparse.Namespace) -> int:
             print(msg, file=sys.stderr)
         return 1
 
-    session_state = cfg.sync_source / sessions.SESSION_STATE_SUBDIR
+    session_state = _resolve_session_state_dir(cfg, args)
     threshold = int(args.threshold_mb * 1024 * 1024)
     max_chunk = int(args.max_chunk_mb * 1024 * 1024)
     fallback_tail = int(args.fallback_tail_mb * 1024 * 1024)

@@ -266,7 +266,7 @@ def index_consumer(boundary: Boundary, area: Path) -> IndexConsumer:
         managed_environment = dict(os.environ, UV_PYTHON_INSTALL_DIR=storage.stdout.strip())
         prepared = subprocess.run(
             [uv, "python", "find", "--no-project", "--system", "--managed-python",
-             "--no-python-downloads", "cpython@3.11.18"],
+             "--no-python-downloads", "cpython@3.12.16"],
             env=managed_environment, capture_output=True, text=True, timeout=10,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )

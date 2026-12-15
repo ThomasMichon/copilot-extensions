@@ -313,17 +313,23 @@ verified through `journal_chain`):
 session-sync chunk-events --session <id> --json
 session-sync chunk-events --session <id> --apply --json
 session-sync chunk-events --restore <backup.zip> --session <id> --apply
+session-sync chunk-events --repair --session <id> --json
+session-sync chunk-events --repair --session <id> --apply --json
 ```
 
 Omit `--session <id>` only for an explicitly authorized source-wide sweep of
-all eligible idle sessions (add `--limit <N>` to bound a sweep).
+all eligible idle sessions (add `--limit <N>` to bound a sweep, or
+`--session-state-dir <path>` to target a specific session-state directory).
 
 - **Safe by default:** automatically skips live/locked sessions (`inuse.*`) and
   logs modified within `--min-idle-seconds` (default `1800`), refuses
-  `sync.session_files: essential`, and writes a SHA-256-verified lossless pre-chunk
-  ZIP backup under `<agent-logger-home>/events-backups/<session-id>/` before
-  mutating any session (keep backups enabled unless explicitly opting out with
-  `--no-backup`).
+  `sync.session_files: essential` when creating new segments, verifies
+  standalone head window-ordinal parity against `recovery/agents/*/checkpoint.json`
+  fail-closed before mutating, and writes a SHA-256-verified lossless pre-chunk
+  (or pre-repair) ZIP backup under `<agent-logger-home>/events-backups/<session-id>/`
+  before mutating any session (keep backups enabled unless explicitly opting
+  out with `--no-backup`). `--repair` is strictly idempotent and preserves
+  post-chunk appended events byte-for-byte.
 - **Performance, not disk space (today):** chunking shrinks only the active
   head `events.jsonl` that Copilot CLI parses on startup/resume. Total disk
   usage does **not** decrease today because archived `events.<n>.jsonl` segments
