@@ -424,9 +424,10 @@ def declared_related_plugins(repo: str | None, anchors: Iterable[Path] | None = 
     matching entry's selection is returned even when empty, and a view with no
     matching entry moves on to the next anchor. An anchor whose owner is
     unavailable or predates the ``plugins`` field uses its committed
-    ``related.yaml``. When no layered view decides the selection this is exactly
-    :func:`related_plugins_for_repo`, so documents outside the views (an
-    external ``machines_yaml`` directory) still count. ``[]`` when nothing matches.
+    ``related.yaml``. Views that all miss the repo leave only documents they do
+    not cover (a topology's external ``machines_yaml`` directory) to decide.
+    When no layered view is available this is exactly
+    :func:`related_plugins_for_repo`. ``[]`` when nothing matches.
     """
     anchors = None if anchors is None else list(anchors)
     selection = layered_related_selection(repo, anchors)
@@ -445,7 +446,8 @@ def layered_related_selection(
         return None
     target = repo.strip().lower()
     layered = False
-    for anchor in _planning(anchors)[0]:
+    roots = _planning(anchors)[0]
+    for anchor in roots:
         rows = _supported_view(_read_layered_related(anchor))
         if rows is None:
             refs = _document_plugins(_load_yaml(anchor / _RELATED_REL), {target}, target)
@@ -456,4 +458,13 @@ def layered_related_selection(
         entry = _layered_entry(rows, target)
         if entry is not None:
             return _parse_plugin_items(entry["plugins"])
-    return None
+    if not layered:
+        return None
+    # The views are authoritative for their anchors' own layers, so a miss
+    # consults only external topology documents, never the anchors' files.
+    external = {_path_key(anchor): docs for anchor, docs in _topologies()}
+    for document in _unique(doc for root in roots for doc in external.get(_path_key(root), ())):
+        refs = _document_plugins(_load_yaml(document / _RELATED_REL), {target}, target)
+        if refs is not None:
+            return refs
+    return []

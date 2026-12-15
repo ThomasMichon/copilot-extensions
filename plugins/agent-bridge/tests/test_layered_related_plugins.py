@@ -87,8 +87,18 @@ def test_unmatched_layered_views_defer_to_external_topology_documents(
     _serve(monkeypatch, {anchor: [{"name": "unrelated", "plugins": []}]})
     monkeypatch.setattr(rp, "_topologies", lambda: [(anchor, [external])])
     monkeypatch.setattr(rp, "_plugin_roots", lambda scope: [])
-    assert rp.layered_related_selection("product", [anchor]) is None
     assert rp.declared_related_plugins("product", [anchor]) == [PluginRef("legacy@synthetic")]
+
+
+def test_unmatched_layered_view_keeps_anchor_omission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A view that supersedes the anchor's legacy file and omits the repo is not revived."""
+    _write_related(tmp_path, _LEGACY)
+    _serve(monkeypatch, {tmp_path: [{"name": "unrelated", "plugins": []}]})
+    monkeypatch.setattr(rp, "_topologies", lambda: [(tmp_path, [])])
+    monkeypatch.setattr(rp, "_plugin_roots", lambda scope: [])
+    assert rp.declared_related_plugins("product", [tmp_path]) == []
 
 
 @pytest.mark.parametrize("rows", [None, [], [{"name": "product", "locus": {}}]])
