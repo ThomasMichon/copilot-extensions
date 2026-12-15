@@ -1013,3 +1013,62 @@ def test_linked_plugin_dir_and_missing_active_marketplace_with_ledger_fail_close
             project_root=project2,
             environment=env2,
         )
+
+
+@pytest.mark.parametrize(
+    "bad_field",
+    ["missing-marketplace-dir", "bad-generation-dir", "newline-source"],
+)
+def test_invalid_manifest_fields_and_newline_source_fail_closed(
+    tmp_path: Path, context_module: _PayloadModule, bad_field: str,
+) -> None:
+    copilot, payload, project, _durable, footprint, env = _setup_promoted_overlay_case(
+        tmp_path / bad_field,
+    )
+    if bad_field == "missing-marketplace-dir":
+        _write_json(
+            footprint / "promoted-footprint.json",
+            {
+                "schema": "copilot-extensions.promoted-footprint",
+                "version": 1,
+                "kind": "local-promotion",
+                "source_commit": "a" * 40,
+                "source_tree": "b" * 40,
+                "persistent_marketplace_dir": "marketplace",
+            },
+        )
+    elif bad_field == "bad-generation-dir":
+        _write_json(
+            footprint / "promoted-footprint.json",
+            {
+                "schema": "copilot-extensions.promoted-footprint",
+                "version": 1,
+                "kind": "local-promotion",
+                "source_commit": "a" * 40,
+                "source_tree": "b" * 40,
+                "generation_dir": "generations/does-not-exist",
+                "marketplace_dir": "generations/gen-active/marketplace",
+                "persistent_marketplace_dir": "marketplace",
+            },
+        )
+    else:
+        _write_json(
+            footprint / "marketplace" / ".github" / "plugin" / "marketplace.json",
+            {
+                "name": "copilot-extensions",
+                "plugins": [
+                    {
+                        "name": "agent-worktrees",
+                        "source": "plugins/agent-worktrees\n/../../outside",
+                    }
+                ],
+            },
+        )
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot,
+            project_root=project,
+            environment=env,
+        )

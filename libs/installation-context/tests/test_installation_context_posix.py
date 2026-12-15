@@ -1735,6 +1735,35 @@ def test_verified_promoted_overlay_reconciles_across_python_and_posix(
     assert bad_later_failed.returncode != 0
     assert "Conflicting declarations" in bad_later_failed.stderr
 
+    # Embedded newline in a plugin source fails closed across both runners.
+    _write_json(
+        persistent_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": key,
+            "plugins": [
+                {
+                    "name": "agent-worktrees",
+                    "source": "plugins/agent-worktrees\n/../../outside",
+                }
+            ],
+        },
+    )
+    newline_failed = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert newline_failed.returncode != 0
+    assert "Conflicting declarations" in newline_failed.stderr
+
     # Removing the override causes the exact same settings.local.json to fail closed.
     _write_json(
         persistent_mp / ".github" / "plugin" / "marketplace.json",

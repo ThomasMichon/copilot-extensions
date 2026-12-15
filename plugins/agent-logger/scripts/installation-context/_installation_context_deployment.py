@@ -359,6 +359,7 @@ def _has_valid_marketplace_manifest(mp_dir: Path) -> bool:
                 or name in seen_names
                 or not src
                 or src != src.strip()
+                or any(ord(ch) < 32 or ord(ch) == 127 for ch in src)
                 or src.startswith(("/", "\\"))
                 or "\\" in src
                 or ":" in src
@@ -383,10 +384,17 @@ def _has_valid_marketplace_manifest(mp_dir: Path) -> bool:
     return False
 
 
-def _safe_promoted_rel_dir(root: Path, value: Any) -> Path | None:
+def _safe_promoted_rel_dir(
+    root: Path, value: Any, *, require_marketplace: bool = True,
+) -> Path | None:
     if (
-        not isinstance(value, str) or not value or value != value.strip()
-        or value.startswith(("/", "\\")) or "\\" in value or ":" in value
+        not isinstance(value, str)
+        or not value
+        or value != value.strip()
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+        or value.startswith(("/", "\\"))
+        or "\\" in value
+        or ":" in value
     ):
         return None
     parts = PurePosixPath(value).parts
@@ -397,7 +405,9 @@ def _safe_promoted_rel_dir(root: Path, value: Any) -> Path | None:
         cursor = cursor / part
         if _is_link_or_junction(cursor) or os.path.lexists(cursor / ".changefiles"):
             return None
-    if not cursor.is_dir() or not _has_valid_marketplace_manifest(cursor):
+    if not cursor.is_dir():
+        return None
+    if require_marketplace and not _has_valid_marketplace_manifest(cursor):
         return None
     resolved = canonical_path(cursor, must_exist=True)
     return resolved if path_is_within(resolved, root) else None
@@ -472,10 +482,27 @@ def _promoted_overlay_context(
                 and _PROMOTED_SHA40.fullmatch(commit) is not None
                 and _PROMOTED_SHA40.fullmatch(tree) is not None
             ):
-                for field in ("persistent_marketplace_dir", "marketplace_dir"):
-                    mp = _safe_promoted_rel_dir(footprint_root, _property(manifest, field))
-                    if mp is not None:
-                        allowed.append(mp)
+                generation_rel = _property(manifest, "generation_dir")
+                if generation_rel is not None:
+                    gen_path = _safe_promoted_rel_dir(
+                        footprint_root, generation_rel, require_marketplace=False,
+                    )
+                    if gen_path is None or paths_equal(gen_path, footprint_root):
+                        return None, None, (), resolved_durable
+                mp_path = _safe_promoted_rel_dir(
+                    footprint_root, _property(manifest, "marketplace_dir"),
+                )
+                if mp_path is None or (
+                    generation_rel is not None and paths_equal(mp_path, footprint_root)
+                ):
+                    return None, None, (), resolved_durable
+                allowed.append(mp_path)
+                persistent_rel = _property(manifest, "persistent_marketplace_dir")
+                if persistent_rel is not None:
+                    persistent_path = _safe_promoted_rel_dir(footprint_root, persistent_rel)
+                    if persistent_path is None or paths_equal(persistent_path, footprint_root):
+                        return None, None, (), resolved_durable
+                    allowed.append(persistent_path)
                 receipt_path = footprint_root / "marketplace-manifest.json"
                 if os.path.lexists(receipt_path) and not _is_link_or_junction(receipt_path):
                     receipt = read_json(receipt_path)

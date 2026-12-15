@@ -1594,7 +1594,8 @@ _has_ordinary_plugin_json() {
 }
 
 _has_valid_marketplace_manifest() {
-    local mp_dir="$1" manifest plugins_type p_name p_src entry_prefix entry_type idx seg has_part pdir seen_names="|"
+    local mp_dir="$1" manifest plugins_type records rec_kind enc_name enc_src
+    local p_name p_src seg has_part pdir seen_names="|" plugin_count=0
     local -a src_parts=()
     [[ -d "$mp_dir" && ! -e "$mp_dir/.changefiles" && ! -L "$mp_dir/.changefiles" ]] || return 1
     for rel in ".github/plugin/marketplace.json" ".claude-plugin/marketplace.json"; do
@@ -1612,21 +1613,21 @@ _has_valid_marketplace_manifest() {
         [[ -f "$manifest" ]] || return 1
         plugins_type="$(json_optional_type_path "$manifest" plugins)"
         [[ "$plugins_type" == array ]] || return 1
-        idx=0
-        while true; do
-            entry_prefix="$(path_join plugins "$idx")"
-            entry_type="$(json_optional_type_path "$manifest" "$entry_prefix")"
-            if [[ -z "$entry_type" ]]; then
-                break
-            fi
-            [[ "$entry_type" == object ]] || return 1
-            json_optional_string_into p_name "$manifest" "$(path_join "$entry_prefix" name)"
-            json_optional_string_into p_src "$manifest" "$(path_join "$entry_prefix" source)"
+        records="$(
+            INSTALLATION_CONTEXT_QUERY_PLUGIN="" LC_ALL=C \
+                awk -f "$JSON_QUERY" -v mode=directory "$manifest"
+        )" || return 1
+        plugin_count=0
+        seen_names="|"
+        while IFS=: read -r rec_kind enc_name enc_src; do
+            [[ "$rec_kind" == plugin ]] || continue
+            decode_hex_into p_name "$enc_name"
+            decode_hex_into p_src "$enc_src"
             [[ -n "${p_name//[[:space:]]/}" ]] || return 1
             [[ "$seen_names" != *"|$p_name|"* ]] || return 1
             seen_names+="$p_name|"
             [[ -n "$p_src" && "$p_src" != [[:space:]]* && "$p_src" != *[[:space:]] ]] || return 1
-            [[ "$p_src" != /* && "$p_src" != *\\* && "$p_src" != *:* ]] || return 1
+            [[ "$p_src" != *$'\n'* && "$p_src" != *$'\r'* && "$p_src" != /* && "$p_src" != *\\* && "$p_src" != *:* ]] || return 1
             src_parts=()
             IFS='/' read -r -a src_parts <<<"$p_src"
             has_part=false
@@ -1642,18 +1643,19 @@ _has_valid_marketplace_manifest() {
             [[ "$has_part" == true && -d "$pdir" ]] || return 1
             path_is_within "$pdir" "$mp_dir" || return 1
             _has_ordinary_plugin_json "$pdir" || return 1
-            idx=$((idx + 1))
-        done
-        ((idx > 0)) || return 1
+            plugin_count=$((plugin_count + 1))
+        done <<<"$records"
+        ((plugin_count > 0)) || return 1
         return 0
     done
     return 1
 }
 
 _resolve_safe_promoted_rel_dir() {
-    local target_var="$1" root="$2" rel="$3" cursor segment
+    local target_var="$1" root="$2" rel="$3" require_mp="${4:-true}" cursor segment
     cursor="$root"
-    [[ -n "$rel" && "$rel" != /* && "$rel" != *\\* && "$rel" != *:* ]] || return 1
+    [[ -n "$rel" && "$rel" != [[:space:]]* && "$rel" != *[[:space:]] ]] || return 1
+    [[ "$rel" != *$'\n'* && "$rel" != *$'\r'* && "$rel" != /* && "$rel" != *\\* && "$rel" != *:* ]] || return 1
     local IFS='/'
     local -a parts=()
     read -r -a parts <<<"$rel"
@@ -1664,7 +1666,9 @@ _resolve_safe_promoted_rel_dir() {
         [[ ! -L "$cursor" && ! -e "$cursor/.changefiles" && ! -L "$cursor/.changefiles" ]] || return 1
     done
     [[ -d "$cursor" ]] || return 1
-    _has_valid_marketplace_manifest "$cursor" || return 1
+    if [[ "$require_mp" == true ]]; then
+        _has_valid_marketplace_manifest "$cursor" || return 1
+    fi
     path_is_within "$cursor" "$root" || return 1
     printf -v "$target_var" '%s' "$cursor"
 }
@@ -1722,29 +1726,47 @@ is_verified_promoted_overlay_dir() {
             json_optional_string_into tree "$manifest_path" source_tree
             [[ "$schema" == "copilot-extensions.promoted-footprint" && "$version" == 1 && "$kind" == "local-promotion" ]] || exit 1
             [[ "$commit" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ ]] || exit 1
-            local has_active_mp=false resolved_mp=""
-            for field in persistent_marketplace_dir marketplace_dir; do
-                json_optional_string_into rel "$manifest_path" "$field"
-                if [[ -n "$rel" ]] && _resolve_safe_promoted_rel_dir resolved_mp "$footprint_root" "$rel"; then
-                    has_active_mp=true
-                    if paths_equal "$declared" "$resolved_mp"; then
-                        exit 0
-                    fi
-                fi
-            done
+            local gen_type gen_rel gen_mp mp_type mp_rel mp_dir_resolved
+            local pers_type pers_rel pers_resolved resolved_mp=""
+            gen_type="$(json_optional_type_path "$manifest_path" generation_dir)"
+            if [[ -n "$gen_type" && "$gen_type" != null ]]; then
+                [[ "$gen_type" == string ]] || exit 1
+                json_optional_string_into gen_rel "$manifest_path" generation_dir
+                _resolve_safe_promoted_rel_dir gen_mp "$footprint_root" "$gen_rel" false || exit 1
+                ! paths_equal "$gen_mp" "$footprint_root" || exit 1
+            fi
+            mp_type="$(json_optional_type_path "$manifest_path" marketplace_dir)"
+            [[ "$mp_type" == string ]] || exit 1
+            json_optional_string_into mp_rel "$manifest_path" marketplace_dir
+            _resolve_safe_promoted_rel_dir mp_dir_resolved "$footprint_root" "$mp_rel" true || exit 1
+            if [[ -n "$gen_type" && "$gen_type" != null ]] && paths_equal "$mp_dir_resolved" "$footprint_root"; then
+                exit 1
+            fi
+            pers_type="$(json_optional_type_path "$manifest_path" persistent_marketplace_dir)"
+            if [[ -n "$pers_type" && "$pers_type" != null ]]; then
+                [[ "$pers_type" == string ]] || exit 1
+                json_optional_string_into pers_rel "$manifest_path" persistent_marketplace_dir
+                _resolve_safe_promoted_rel_dir pers_resolved "$footprint_root" "$pers_rel" true || exit 1
+                ! paths_equal "$pers_resolved" "$footprint_root" || exit 1
+            fi
+            if paths_equal "$declared" "$mp_dir_resolved"; then
+                exit 0
+            fi
+            if [[ -n "${pers_resolved:-}" ]] && paths_equal "$declared" "$pers_resolved"; then
+                exit 0
+            fi
             receipt_path="$footprint_root/marketplace-manifest.json"
             if [[ -f "$receipt_path" && ! -L "$receipt_path" ]]; then
                 json_optional_string_into r_commit "$receipt_path" source_commit
                 json_optional_string_into r_tree "$receipt_path" source_tree
                 if [[ "$r_commit" == "$commit" && "$r_tree" == "$tree" ]] &&
-                    _resolve_safe_promoted_rel_dir resolved_mp "$footprint_root" "marketplace"; then
-                    has_active_mp=true
+                    _resolve_safe_promoted_rel_dir resolved_mp "$footprint_root" "marketplace" true; then
                     if paths_equal "$declared" "$resolved_mp"; then
                         exit 0
                     fi
                 fi
             fi
-            if [[ "$has_active_mp" == true && -d "$footprint_root/generations" && ! -L "$footprint_root/generations" && -d "$declared" && ! -L "$declared" ]] &&
+            if [[ -d "$footprint_root/generations" && ! -L "$footprint_root/generations" && -d "$declared" && ! -L "$declared" ]] &&
                 path_is_within "$declared" "$footprint_root/generations" &&
                 _has_valid_marketplace_manifest "$declared"; then
                 ledger_path="$DURABLE_HOME/agent-worktrees/promoted-footprint-overlays.json"
