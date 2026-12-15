@@ -17,6 +17,7 @@ from . import (
     session_lease,
     tracking,
     tracking_claims,
+    tracking_lookup,
 )
 
 _AGENT_BOUND_STATES = frozenset({"bound-here", "handed-off"})
@@ -522,6 +523,46 @@ def _collect_node_blockers_and_steps(
             command=f"{proj_prefix} follow-ups {wid} --json",
         ))
 
+    # 5b. Nonterminal claim-handoff bundles owned by this source (checked
+    # independently of rec.resources so an interrupted accepting bundle whose
+    # source claims were already removed still blocks automatic finalization).
+    try:
+        from . import claim_handoffs
+        from .record_machine_identity import execution_machine
+
+        source_ref = tracking_claims.format_claim_ref(
+            execution_machine(rec), rec.repo or project, wid,
+        )
+        active_handoffs = claim_handoffs.active_bundle_ids_for_source(source_ref)
+    except Exception as exc:
+        blockers.append({
+            "code": "claim-handoff-registry-unavailable",
+            "detail": f"cannot verify claim-handoff registry ({exc})",
+            "safe_automatic": False,
+        })
+        steps.append(_step_dict(
+            project=project, worktree_id=wid, role=role,
+            category="inspect-claim-handoff-registry", safe_automatic=False,
+            summary=f"Verify claim-handoff registry before finalizing {wid} ({exc})",
+            command=f"{proj_prefix} claims show --worktree-id {wid} --json",
+        ))
+    else:
+        if active_handoffs:
+            joined = ", ".join(active_handoffs)
+            blockers.append({
+                "code": "active-claim-handoff-bundles",
+                "count": len(active_handoffs),
+                "bundle_ids": list(active_handoffs),
+                "detail": f"{len(active_handoffs)} nonterminal claim-handoff bundle(s): {joined}",
+                "safe_automatic": False,
+            })
+            steps.append(_step_dict(
+                project=project, worktree_id=wid, role=role,
+                category="reconcile-claim-handoff-bundles", safe_automatic=False,
+                summary=f"Complete or cancel nonterminal claim-handoff bundle(s) {joined} owned by {wid}",
+                command=f"{proj_prefix} claims show --worktree-id {wid} --json",
+            ))
+
     # 6. Finalize step when not yet finalized (session claims are advisory for finalize)
     has_manual_finalize_blocker = any(
         not b.get("safe_automatic", False) and b.get("blocks_finalize", True)
@@ -656,6 +697,7 @@ def build_closeout_plan(
         # pair settles cleanly). Anchor-kind pairs reference a shared anchor, not
         # a tracked companion worktree.
         pair_edge: tuple[str, str] | None = None
+        pair_claim_ref: str | None = None
         knowledge_pair_harness: tuple[str, str] | None = None
         if rec.is_paired and rec.pair_role == "harness" and rec.pair_kind == "worktree":
             parsed_pair = tracking_claims.parse_claim_ref(rec.pair_ref or "")
@@ -665,9 +707,14 @@ def build_closeout_plan(
                 and parsed_pair is not None
                 and parsed_pair.is_qualified
                 and parsed_pair.project
-                and (not parsed_pair.machine or parsed_pair.machine == machine)
+                and (
+                    not parsed_pair.machine
+                    or parsed_pair.machine == machine
+                    or tracking_lookup.local_pair_subjects(rec, sibling)
+                )
             ):
                 pair_edge = (sibling.repo, sibling.worktree_id)
+                pair_claim_ref = rec.pair_ref
             else:
                 unresolved.append({
                     "path": list(here),
@@ -692,7 +739,11 @@ def build_closeout_plan(
                 and parsed_harness is not None
                 and parsed_harness.is_qualified
                 and parsed_harness.project
-                and (not parsed_harness.machine or parsed_harness.machine == machine)
+                and (
+                    not parsed_harness.machine
+                    or parsed_harness.machine == machine
+                    or tracking_lookup.local_pair_subjects(rec, sibling)
+                )
             ):
                 knowledge_pair_harness = (sibling.repo, sibling.worktree_id)
                 if sibling.status != "finalized":
@@ -739,7 +790,13 @@ def build_closeout_plan(
                 })
                 child_had_steps = True
                 continue
-            if parsed.machine and parsed.machine != machine:
+            is_exact_pair_claim = (
+                pair_edge is not None
+                and pair_claim_ref is not None
+                and claim.ref == pair_claim_ref
+                and (parsed.project, parsed.worktree_id) == pair_edge
+            )
+            if parsed.machine and parsed.machine != machine and not is_exact_pair_claim:
                 unresolved.append({
                     "path": list(here),
                     "ref": claim.ref,

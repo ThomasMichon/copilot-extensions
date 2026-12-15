@@ -518,3 +518,144 @@ def test_closeout_plan_handles_gone_pair_mismatch_abandoned_pr_handoff_reservati
     assert idx_ap_c_fin < idx_ap_rec < idx_ap_c_clean
     assert s_ap[idx_ap_rec]["safe_automatic"] is False
     assert "claims sweep" not in (s_ap[idx_ap_rec]["command"] or "")
+
+
+def test_closeout_plan_blocks_accepting_handoff_bundle_on_empty_ledger_and_unavailable_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import claim_handoffs
+
+    monkeypatch.setattr(cfg, "project_dir", lambda project=None: tmp_path / (project or "p"))
+    monkeypatch.setattr(closeout_plan_cli, "_classify_git_read_only", lambda rec, proj: ("completed", 0))
+    reg_path = tmp_path / "claim-handoffs.yaml"
+    monkeypatch.setattr(claim_handoffs, "registry_path", lambda: reg_path)
+
+    # Empty source ledger, but an interrupted handoff left a nonterminal `accepting` bundle.
+    _write_record(tmp_path, "p", "wt-empty-src", status="active", resources=[])
+    bundle = claim_handoffs.ClaimBundle(
+        bundle_id="bundle-accepting-1",
+        state="accepting",
+        source="test-host/p/wt-empty-src",
+        consumer="test-host/p/wt-consumer",
+        claims=({"kind": "worktree", "ref": "test-host/p/wt-moved", "created_at": "2026-09-01T10:00:00", "note": ""},),
+        offered_at="2026-09-01T10:00:00",
+        updated_at="2026-09-01T10:05:00",
+    )
+    claim_handoffs._save_registry(reg_path, [bundle])
+
+    plan = closeout_plan_cli.build_closeout_plan("wt-empty-src", "p", machine="test-host")
+    assert plan["ready_to_finalize"] is False
+    node_blockers = plan["nodes"][0]["blockers"]
+    handoff_blocker = next(b for b in node_blockers if b["code"] == "active-claim-handoff-bundles")
+    assert handoff_blocker["bundle_ids"] == ["bundle-accepting-1"]
+    assert handoff_blocker["safe_automatic"] is False
+    fin_step = next(s for s in plan["steps"] if s["category"] == "finalize-worktree")
+    clean_step = next(s for s in plan["steps"] if s["category"] == "cleanup-worktree")
+    assert fin_step["safe_automatic"] is False
+    assert clean_step["safe_automatic"] is False
+    for step in plan["steps"]:
+        cmd = step.get("command") or ""
+        assert "claims handoff" not in cmd
+        assert "--handoff-to" not in cmd
+
+    # Corrupt/unavailable claim-handoff registry fails closed as a manual blocker.
+    reg_path.write_text(":::not valid yaml::: [", encoding="utf-8")
+    plan_err = closeout_plan_cli.build_closeout_plan("wt-empty-src", "p", machine="test-host")
+    assert plan_err["ready_to_finalize"] is False
+    assert any(b["code"] == "claim-handoff-registry-unavailable" for b in plan_err["nodes"][0]["blockers"])
+    fin_err = next(s for s in plan_err["steps"] if s["category"] == "finalize-worktree")
+    clean_err = next(s for s in plan_err["steps"] if s["category"] == "cleanup-worktree")
+    assert fin_err["safe_automatic"] is False
+    assert clean_err["safe_automatic"] is False
+
+
+def test_closeout_plan_accepts_machine_renamed_local_pair_and_exact_companion_claim(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import execution_spaces, record_reporting
+
+    monkeypatch.setattr(cfg, "project_dir", lambda project=None: tmp_path / (project or "harness"))
+    monkeypatch.setattr(closeout_plan_cli, "_classify_git_read_only", lambda rec, proj: ("completed", 0))
+
+    # Create reciprocal pair under "old-host" with preserved pair_ref and active companion claim.
+    monkeypatch.setattr(cfg, "detect_machine", lambda: "old-host")
+    monkeypatch.setattr(record_reporting, "_hostname", lambda: "old-host")
+    _write_record(
+        tmp_path, "knowledge", "ren-k", machine="old-host", status="active",
+        pair_id="pair-renamed", pair_role="knowledge", pair_ref="old-host/harness/ren-h",
+    )
+    _write_record(
+        tmp_path, "harness", "ren-h", machine="old-host", status="active",
+        pair_id="pair-renamed", pair_role="harness", pair_ref="old-host/knowledge/ren-k",
+        resources=[
+            tracking_claims.ResourceClaim(kind="worktree", ref="old-host/knowledge/ren-k", state="active"),
+        ],
+    )
+
+    # Simulate local machine rename: host now reports as "new-host", both projects live on this host.
+    monkeypatch.setattr(cfg, "detect_machine", lambda: "new-host")
+    monkeypatch.setattr(record_reporting, "_hostname", lambda: "new-host")
+    plat = record_reporting._platform()
+    monkeypatch.setattr(
+        execution_spaces,
+        "project_record_config",
+        lambda rec: cfg.Config(
+            srcroot=str(tmp_path),
+            repo_name=rec.repo,
+            machine="new-host",
+            platform=plat,
+            repos={
+                rec.repo: cfg.RepoConfig(
+                    anchor=str(tmp_path / "anchors" / rec.repo),
+                    worktree_root=str(tmp_path / "checkouts" / rec.repo),
+                ),
+            },
+        ),
+    )
+
+    # 1. Harness root after rename: local pair and exact companion claim resolve cleanly.
+    plan_h = closeout_plan_cli.build_closeout_plan("ren-h", "harness", machine="new-host")
+    assert plan_h["unresolved"] == []
+    assert any(n["worktree_id"] == "ren-k" and n["role"] == "companion" for n in plan_h["nodes"])
+    idx_k_fin = next(
+        i for i, s in enumerate(plan_h["steps"])
+        if s["worktree_id"] == "ren-k" and s["category"] == "finalize-worktree"
+    )
+    idx_h_fin = next(
+        i for i, s in enumerate(plan_h["steps"])
+        if s["worktree_id"] == "ren-h" and s["category"] == "finalize-worktree"
+    )
+    idx_joint = next(
+        i for i, s in enumerate(plan_h["steps"])
+        if s["worktree_id"] == "ren-h" and s["category"] == "joint-paired-cleanup"
+    )
+    assert idx_k_fin < idx_h_fin < idx_joint
+
+    # 2. Only the exact companion claim ref is exempted; other remote refs remain cross-machine-child.
+    h_path = tmp_path / "harness" / "worktrees" / "ren-h.yaml"
+    h_rec = tracking.load_record(h_path)
+    h_rec.resources.extend([
+        tracking_claims.ResourceClaim(kind="worktree", ref="other-host/knowledge/ren-k", state="active"),
+        tracking_claims.ResourceClaim(kind="worktree", ref="other-host/lib/remote-wt", state="active"),
+    ])
+    tracking.save_record(h_rec, h_path)
+    plan_h_remote = closeout_plan_cli.build_closeout_plan("ren-h", "harness", machine="new-host")
+    remote_refs = {
+        u["ref"] for u in plan_h_remote["unresolved"] if u["category"] == "cross-machine-child"
+    }
+    assert remote_refs == {"other-host/knowledge/ren-k", "other-host/lib/remote-wt"}
+    assert not any(u["category"] == "unresolved-pair-ref" for u in plan_h_remote["unresolved"])
+
+    # 3. Knowledge root after rename: resolves harness and emits inspect-paired-harness + joint cleanup.
+    plan_k = closeout_plan_cli.build_closeout_plan("ren-k", "knowledge", machine="new-host")
+    assert plan_k["unresolved"] == []
+    assert any(
+        s["category"] == "inspect-paired-harness" and s["worktree_id"] == "ren-h"
+        for s in plan_k["steps"]
+    )
+    assert any(
+        s["category"] == "joint-paired-cleanup"
+        and "--project harness cleanup --worktree-id ren-h --paired --json" in (s["command"] or "")
+        for s in plan_k["steps"]
+    )
+
