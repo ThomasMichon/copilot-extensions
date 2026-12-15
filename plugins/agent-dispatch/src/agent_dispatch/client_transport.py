@@ -6,9 +6,12 @@ module-size ceiling.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import threading
 import time
+from collections.abc import Callable, Iterator
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -154,16 +157,99 @@ class ConnectRetryClient(httpx.Client):
         self._connect_retries = (
             connect_retries if connect_retries is not None else default_connect_retries()
         )
+        self._deadline_local = threading.local()
+
+    def _deadline_stack(self) -> list[tuple[float, Callable[[], float]]]:
+        stack: list[tuple[float, Callable[[], float]]] | None = getattr(
+            self._deadline_local, "stack", None,
+        )
+        if stack is None:
+            stack = []
+            self._deadline_local.stack = stack
+        return stack
+
+    def remaining_deadline(self) -> float | None:
+        """Remaining monotonic seconds in the tightest active deadline scope, or None."""
+        stack: list[tuple[float, Callable[[], float]]] | None = getattr(
+            self._deadline_local, "stack", None,
+        )
+        if not stack:
+            return None
+        return float(min(deadline - monotonic() for deadline, monotonic in stack))
+
+    @contextlib.contextmanager
+    def deadline_scope(
+        self,
+        deadline: float,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> Iterator[None]:
+        """Bound every request and retry on this thread by an absolute monotonic deadline."""
+        stack = self._deadline_stack()
+        stack.append((deadline, monotonic))
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    def _clamp_request_timeout(
+        self,
+        request: httpx.Request,
+        base_timeout: dict[str, float | None],
+        remaining: float,
+    ) -> None:
+        clamped: dict[str, float | None] = {}
+        for key in ("connect", "read", "write", "pool"):
+            val = base_timeout.get(key)
+            clamped[key] = remaining if val is None else min(float(val), remaining)
+        request.extensions = {**request.extensions, "timeout": clamped}
 
     def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         attempts = self._connect_retries + 1
         delay = 0.1
+        has_deadline = self.remaining_deadline() is not None
+        orig_ext_timeout = request.extensions.get("timeout")
+        base_timeout: dict[str, float | None] = (
+            dict(orig_ext_timeout)
+            if isinstance(orig_ext_timeout, dict)
+            else self.timeout.as_dict()
+        )
+        caller_stream = bool(kwargs.get("stream", False))
         for attempt in range(attempts):
+            remaining = self.remaining_deadline()
+            if remaining is not None:
+                if remaining <= 0.0:
+                    raise httpx.ReadTimeout(
+                        "dispatch request deadline exceeded", request=request,
+                    )
+                self._clamp_request_timeout(request, base_timeout, remaining)
             try:
-                response = super().send(request, **kwargs)
+                if has_deadline and not caller_stream:
+                    response = super().send(request, **{**kwargs, "stream": True})
+                    try:
+                        chunks: list[bytes] = []
+                        for chunk in response.iter_bytes():
+                            chunks.append(chunk)
+                            rem_body = self.remaining_deadline()
+                            if rem_body is not None and rem_body <= 0.0:
+                                raise httpx.ReadTimeout(
+                                    "dispatch request deadline exceeded",
+                                    request=request,
+                                )
+                        response._content = b"".join(chunks)
+                    except BaseException:
+                        response.close()
+                        raise
+                else:
+                    response = super().send(request, **kwargs)
             except httpx.ConnectError:
                 if attempt == attempts - 1:
                     raise
+                rem_retry = self.remaining_deadline()
+                if rem_retry is not None and rem_retry <= delay:
+                    raise httpx.ConnectTimeout(
+                        "dispatch request deadline exceeded", request=request,
+                    ) from None
                 time.sleep(delay)
                 delay = min(delay * 2, 1.0)
                 continue

@@ -233,12 +233,17 @@ class SteeringClientMixin(PreparedSteeringClientMixin):
                     raise DispatchUpgradeRequired("coordinator lacks guarded steering acceptance") from exc
                 raise
             except httpx.TimeoutException:
-                if attempt == attempts - 1:
+                rem_fn = getattr(self._http, "remaining_deadline", None)
+                rem = rem_fn() if callable(rem_fn) else None
+                if attempt == attempts - 1 or (rem is not None and rem <= delay):
                     raise
                 if not checked_capability:
                     checked_capability = True
                     if not self._coordinator_supports_steer_idempotency_key():
                         raise
+                rem = rem_fn() if callable(rem_fn) else None
+                if rem is not None and rem <= delay:
+                    raise
                 time.sleep(delay)
                 delay = min(delay * 2, 1.0)
         raise AssertionError("unreachable")  # pragma: no cover

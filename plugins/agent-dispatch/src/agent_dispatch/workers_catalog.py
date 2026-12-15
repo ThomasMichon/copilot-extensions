@@ -41,6 +41,10 @@ TEMPLATE_METADATA = {
     "effort-builder": ("Effort builder", "Turn repository issues into tracked implementation efforts."),
     "effort-driver": ("Effort driver", "Drive tracked efforts through their planned work and validation."),
     "reviewer": ("Pull request reviewer", "Discover, review and evaluate repository pull requests."),
+    "pr-reviewer": (
+        "PR service reviewer",
+        "Subscribe to an agent-pull-requests service endpoint to create, steer and evaluate pull request review tasks.",
+    ),
     "conflict-resolution": ("Pull request conflict resolver", "Reconcile conflicted pull requests under the repository's landing policy."),
 }
 TEMPLATE_DESCRIPTIONS = {name: description for name, (_, description) in TEMPLATE_METADATA.items()}
@@ -155,6 +159,17 @@ def _declared_routing(declaration: ProfileDeclaration) -> tuple[list[str], list[
         if not isinstance(repo, str):
             raise RegistrarError(f"{declaration.name}: declared repo scope must be text")
         return [repo], labels
+    if declaration.kind == "emitter" and spec.get("pr_service_reviewer") is not None:
+        pr_cfg = spec["pr_service_reviewer"]
+        if not isinstance(pr_cfg, Mapping):
+            raise RegistrarError(f"{declaration.name}: PR service reviewer routing requires an object")
+        pr_repo = pr_cfg.get("dispatch_repo")
+        if pr_repo is not None and not isinstance(pr_repo, str):
+            raise RegistrarError(f"{declaration.name}: declared repo scope must be text")
+        pr_label = pr_cfg.get("task_label")
+        if pr_label is not None and not isinstance(pr_label, str):
+            raise RegistrarError(f"{declaration.name}: declared task_label must be text")
+        return ([pr_repo] if pr_repo else []), ([pr_label] if pr_label else [])
     loop = next(
         (spec[key] for key in ("repository_issue_loop", "effort_driver_loop") if spec.get(key) is not None),
         None,

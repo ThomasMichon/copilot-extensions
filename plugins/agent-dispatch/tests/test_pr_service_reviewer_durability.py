@@ -22,6 +22,7 @@ from agent_dispatch.pr_service_client import (
     PRServiceUnavailableError,
 )
 from agent_dispatch.producers.pr_service_reviewer import (
+    run_side_load,
     run_tick,
     validate_emitter_config,
 )
@@ -883,5 +884,177 @@ def test_slow_trickling_response_headers_stop_within_shared_deadline() -> None:
         stop_flag.set()
         sock.close()
         t.join(timeout=2)
+
+
+def test_apply_actions_preserves_partial_progress_across_ticks_on_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.events_queue = [
+        {"sequence": 201, "event_id": "evt-batch-1", "number": 1, "kind": "pr_opened"},
+    ]
+    server.actions = [
+        {
+            "pr": n,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "actor": "reviewer-bot",
+            "actor_role": "reviewer",
+            "candidate": {"head": f"{n:040x}", "base": "b" * 40},
+            "cause": {"event_id": f"ev-{n}", "since": now - 5},
+            "observed_at": now,
+            "expires_at": now + 200_000,
+        }
+        for n in (1, 2, 3)
+    ]
+    try:
+        mono = [100.0]
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=10.0),
+            clock=lambda: float(now),
+            monotonic=lambda: mono[0],
+        )
+
+        class _ClockAdvancingDispatch(_MiniDispatchClient):
+            def __init__(self) -> None:
+                super().__init__()
+                self.lookups: list[str] = []
+
+            def lookup_dedup(self, dedup_key: str, *, repo: str | None) -> list[dict[str, Any]]:
+                self.lookups.append(dedup_key)
+                return super().lookup_dedup(dedup_key, repo=repo)
+
+            def create(self, title: str, **fields: Any) -> dict[str, Any]:
+                out = super().create(title, **fields)
+                # Burn 0.6s per created task so tick 1 (budget 1.0s) finishes PR #1
+                # and hits the deadline before PR #2.
+                mono[0] += 0.6
+                return out
+
+        dispatch = _ClockAdvancingDispatch()
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "timeout_seconds": 1.0,
+        }
+        # Tick 1: creates PR #1, then hits deadline before PR #2 (mono=100.6 -> +0.6 on #2).
+        # Make tick 1 expire immediately after PR #1 by setting budget 0.5s.
+        cfg["timeout_seconds"] = 0.5
+        with pytest.raises(PRServiceUnavailableError) as exc_info:
+            run_tick(
+                dispatch, cfg, emitter_id="partial-src",
+                clock=lambda: float(now), pr_client=pr_client,
+            )
+        assert exc_info.value.code == "pr_service_deadline_exceeded"
+        assert len(dispatch.tasks) == 1
+        # Event must NOT have been acknowledged before all actions completed!
+        assert server.acknowledged_seq == 100
+
+        # Tick 2 (plenty of budget): MUST skip PR #1 via saved reconcile_progress (no re-lookup)
+        # and finish PR #2 and PR #3, then acknowledge evt-batch-1!
+        dispatch.lookups.clear()
+        cfg["timeout_seconds"] = 10.0
+        res2 = run_tick(
+            dispatch, cfg, emitter_id="partial-src",
+            clock=lambda: float(now), pr_client=pr_client,
+        )
+        assert res2["reconciled"] is True
+        assert len(dispatch.tasks) == 3
+        assert len(dispatch.lookups) == 2
+        assert server.acknowledged_seq == 201
+    finally:
+        server.close()
+
+
+def test_real_dispatch_client_bounded_by_shared_deadline_in_tick_and_side_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from agent_dispatch.client import DispatchClient
+
+    monkeypatch.setattr("agent_dispatch.install_paths.install_dir", lambda: tmp_path)
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    server.actions = [
+        {
+            "pr": 9,
+            "action": "initial_verdict",
+            "reason": "author_create",
+            "actor": "reviewer-bot",
+            "actor_role": "reviewer",
+            "candidate": {"head": "9" * 40, "base": "b" * 40},
+            "cause": {"event_id": "ev-9", "since": now - 5},
+            "observed_at": now,
+            "expires_at": now + 200_000,
+        }
+    ]
+    release_slow = threading.Event()
+
+    class _SlowCoordinatorHandler(BaseHTTPRequestHandler):
+        def log_message(self, _fmt: str, *_args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            release_slow.wait(timeout=3.0)
+            body = json.dumps({"exact_dedup_lookup": 1}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            try:
+                self.wfile.write(body)
+            except OSError:
+                pass
+
+    slow_coord = ThreadingHTTPServer(("127.0.0.1", 0), _SlowCoordinatorHandler)
+    slow_thread = threading.Thread(target=slow_coord.serve_forever, daemon=True)
+    slow_thread.start()
+    coord_url = f"http://127.0.0.1:{slow_coord.server_port}"
+    try:
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=10.0),
+            clock=lambda: float(now),
+        )
+        cfg: dict[str, Any] = {
+            "target": "project",
+            "reviewer": "reviewer-bot",
+            "task_label": "pr-review:project",
+            "dispatch_repo": "gitea.example.test/owner/project",
+            "timeout_seconds": 0.5,
+        }
+        # DispatchClient has a 10s default timeout; shared deadline (0.5s) must clamp it!
+        with DispatchClient(coord_url, timeout=10.0) as real_client:
+            t0 = time.monotonic()
+            with pytest.raises(PRServiceUnavailableError) as exc1:
+                run_tick(
+                    real_client, cfg, emitter_id="slow-coord-tick",
+                    clock=lambda: float(now), pr_client=pr_client,
+                )
+            elapsed_tick = time.monotonic() - t0
+            assert exc1.value.code == "pr_service_deadline_exceeded"
+            assert elapsed_tick < 1.5
+
+            t1 = time.monotonic()
+            with pytest.raises(PRServiceUnavailableError) as exc2:
+                run_side_load(
+                    real_client, cfg, "owner/project#9",
+                    emitter_id="slow-coord-side",
+                    clock=lambda: float(now), pr_client=pr_client,
+                )
+            elapsed_side = time.monotonic() - t1
+            assert exc2.value.code == "pr_service_deadline_exceeded"
+            assert elapsed_side < 1.5
+    finally:
+        release_slow.set()
+        slow_coord.shutdown()
+        slow_coord.server_close()
+        slow_thread.join(timeout=2)
+        server.close()
+
 
 

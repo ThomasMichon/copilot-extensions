@@ -9,14 +9,17 @@ whole-goal verification — keeping ``agent-pull-requests`` completely unaware o
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import math
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from typing import Any
 from urllib.parse import urlsplit
+
+import httpx
 
 from ..pr_service_client import (
     REVIEWER_ACTIONS_PROTOCOL,
@@ -557,6 +560,48 @@ def _steer_existing_task(
     return {"task_id": task_id, "pr_number": payload["pr_number"], "head": head, "result": steered}
 
 
+def _action_fingerprint(payload: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "action": payload.get("action"),
+        "head": payload.get("candidate_head"),
+        "base": payload.get("candidate_base"),
+        "event_id": payload.get("event_id"),
+    }
+
+
+def _require_budget(deadline: float | None, monotonic: Callable[[], float]) -> float | None:
+    if deadline is None:
+        return None
+    remaining = deadline - monotonic()
+    if remaining <= 0.0:
+        raise PRServiceUnavailableError("pr_service_deadline_exceeded")
+    return remaining
+
+
+@contextlib.contextmanager
+def _client_deadline(
+    client: Any,
+    deadline: float | None,
+    *,
+    monotonic: Callable[[], float],
+) -> Iterator[None]:
+    if deadline is None:
+        yield
+        return
+    http = getattr(client, "_http", None)
+    scope = getattr(http, "deadline_scope", None)
+    if callable(scope):
+        with scope(deadline, monotonic=monotonic):
+            yield
+        return
+    client_scope = getattr(client, "deadline_scope", None)
+    if callable(client_scope):
+        with client_scope(deadline, monotonic=monotonic):
+            yield
+        return
+    yield
+
+
 def _apply_actions(
     client: Any,
     identity: Mapping[str, str],
@@ -569,60 +614,117 @@ def _apply_actions(
     clock: Callable[[], float],
     state: dict[str, Any],
     state_path: Any,
+    deadline: float | None = None,
+    monotonic: Callable[[], float] = time.monotonic,
+    use_progress: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     dispatch_repo = _req_str(cfg, "dispatch_repo")
     steer_enabled = bool(cfg.get("steer_retained", True))
     recorded_ids = _recorded_receipt_task_ids(emitter_id)
     created: list[dict[str, Any]] = []
     steered: list[dict[str, Any]] = []
+    raw_progress = state.get("reconcile_progress") if use_progress else None
+    progress: dict[str, Any] = dict(raw_progress) if isinstance(raw_progress, Mapping) else {}
 
-    for action in actions:
-        dedup, title, fields, payload = _build_task_fields(
-            identity, cfg, action, emitter_id=emitter_id, evaluator_ref=evaluator_ref,
-        )
-        existing_rows = client.lookup_dedup(dedup, repo=dispatch_repo)
-        active = next(
-            (
-                row
-                for row in (existing_rows if isinstance(existing_rows, list) else [])
-                if isinstance(row, Mapping) and row.get("status") in _ACTIVE_STATUSES
-            ),
-            None,
-        )
-        if active is not None:
-            # Recover missing durable receipt for deduplicated tasks owned by this emitter.
-            if (
-                active.get("origin_ref") == emitter_id
-                and active.get("source") == "pr-service"
-            ):
+    with _client_deadline(client, deadline, monotonic=monotonic):
+        try:
+            for action in actions:
+                dedup, title, fields, payload = _build_task_fields(
+                    identity, cfg, action, emitter_id=emitter_id, evaluator_ref=evaluator_ref,
+                )
+                fp = _action_fingerprint(payload)
+                if use_progress and progress.get(dedup) == fp:
+                    continue
+                _require_budget(deadline, monotonic)
+                existing_rows = client.lookup_dedup(dedup, repo=dispatch_repo)
+                active = next(
+                    (
+                        row
+                        for row in (existing_rows if isinstance(existing_rows, list) else [])
+                        if isinstance(row, Mapping) and row.get("status") in _ACTIVE_STATUSES
+                    ),
+                    None,
+                )
+                if active is not None:
+                    # Recover missing durable receipt for deduplicated tasks owned by this emitter.
+                    if (
+                        active.get("origin_ref") == emitter_id
+                        and active.get("source") == "pr-service"
+                    ):
+                        _record_receipt_if_missing(
+                            emitter_id, active, recorded_ids, tick_id=tick_id, clock=clock,
+                        )
+                    if steer_enabled:
+                        _require_budget(deadline, monotonic)
+                        task_detail = (
+                            client.get(active["id"])
+                            if hasattr(client, "get") and isinstance(active.get("id"), str)
+                            else active
+                        )
+                        _require_budget(deadline, monotonic)
+                        steer_out = _steer_existing_task(
+                            client,
+                            task_detail,
+                            dedup=dedup,
+                            payload=payload,
+                            emitter_id=emitter_id,
+                            state=state,
+                            state_path=state_path,
+                        )
+                        if steer_out is not None:
+                            steered.append(steer_out)
+                    if use_progress:
+                        progress[dedup] = fp
+                        state["reconcile_pending"] = True
+                        state["reconcile_progress"] = progress
+                        _save_state(state_path, state)
+                    continue
+                _require_budget(deadline, monotonic)
+                task = client.create(title, **fields)
+                # Persist the receipt immediately on confirmation so later errors cannot drop it.
                 _record_receipt_if_missing(
-                    emitter_id, active, recorded_ids, tick_id=tick_id, clock=clock,
+                    emitter_id, task, recorded_ids, tick_id=tick_id, clock=clock,
                 )
-            if steer_enabled:
-                task_detail = (
-                    client.get(active["id"])
-                    if hasattr(client, "get") and isinstance(active.get("id"), str)
-                    else active
-                )
-                steer_out = _steer_existing_task(
-                    client,
-                    task_detail,
-                    dedup=dedup,
-                    payload=payload,
-                    emitter_id=emitter_id,
-                    state=state,
-                    state_path=state_path,
-                )
-                if steer_out is not None:
-                    steered.append(steer_out)
-            continue
-        task = client.create(title, **fields)
-        # Persist the receipt immediately on confirmation so later errors cannot drop it.
-        _record_receipt_if_missing(
-            emitter_id, task, recorded_ids, tick_id=tick_id, clock=clock,
-        )
-        created.append(task)
+                created.append(task)
+                if use_progress:
+                    progress[dedup] = fp
+                    state["reconcile_pending"] = True
+                    state["reconcile_progress"] = progress
+                    _save_state(state_path, state)
+        except (PRServiceUnavailableError, TimeoutError, httpx.TimeoutException) as exc:
+            if (
+                isinstance(exc, PRServiceUnavailableError)
+                and exc.code != "pr_service_deadline_exceeded"
+            ):
+                raise
+            if use_progress:
+                state["reconcile_pending"] = True
+                state["reconcile_progress"] = progress
+                _save_state(state_path, state)
+            if isinstance(exc, PRServiceUnavailableError):
+                raise
+            raise PRServiceUnavailableError("pr_service_deadline_exceeded") from exc
     return created, steered
+
+
+@contextlib.contextmanager
+def _locked_state_path(
+    emitter_id: str,
+    *,
+    deadline: float | None,
+    monotonic: Callable[[], float],
+) -> Iterator[Any]:
+    from . import emitter
+
+    lock_budget = _require_budget(deadline, monotonic)
+    lock_timeout = min(5.0, lock_budget) if lock_budget is not None else 5.0
+    try:
+        with emitter.locked_receipts_path(
+            emitter_id, name="pr-service-state.json", timeout=lock_timeout,
+        ) as state_path:
+            yield state_path
+    except TimeoutError as exc:
+        raise PRServiceUnavailableError("pr_service_deadline_exceeded") from exc
 
 
 def run_tick(
@@ -636,8 +738,6 @@ def run_tick(
     pr_client: PRServiceClient | None = None,
 ) -> dict[str, Any]:
     """Subscribe to the PR service endpoint, receive updates, create & steer tasks."""
-    from . import emitter
-
     cfg = validate_emitter_config(config)
     target = _req_str(cfg, "target")
     ttl = _opt_int(cfg, "subscription_ttl_seconds", default=86400, minimum=14400, maximum=86400)
@@ -654,7 +754,9 @@ def run_tick(
     caps = svc.capabilities(target, deadline=deadline)
     validate_identity(caps.identity, scope)
 
-    with emitter.locked_receipts_path(emitter_id, name="pr-service-state.json") as state_path:
+    with _locked_state_path(
+        emitter_id, deadline=deadline, monotonic=svc._monotonic,
+    ) as state_path:
         state = _load_state(state_path)
         sub_mode = "subscription" if caps.subscriptions_supported else "poll-fallback"
         events_received: list[dict[str, Any]] = []
@@ -664,7 +766,11 @@ def run_tick(
             else None
         )
         next_cursor = state.get("cursor")
-        needs_reconcile = bool(ack_event_id) or bool(state.get("unsettled_predecessors"))
+        needs_reconcile = (
+            bool(ack_event_id)
+            or bool(state.get("unsettled_predecessors"))
+            or bool(state.get("reconcile_pending"))
+        )
 
         if caps.subscriptions_supported:
             reg_id = state.get("registration_id")
@@ -782,8 +888,14 @@ def run_tick(
                 clock=clock,
                 state=state,
                 state_path=state_path,
+                deadline=deadline,
+                monotonic=svc._monotonic,
+                use_progress=True,
             )
             state["last_baseline_at"] = now
+            state.pop("reconcile_pending", None)
+            state.pop("reconcile_progress", None)
+            _save_state(state_path, state)
 
         if caps.subscriptions_supported:
             _settle_unsettled_predecessors(svc, target, state, state_path, deadline=deadline)
@@ -820,8 +932,6 @@ def run_side_load(
     pr_client: PRServiceClient | None = None,
 ) -> dict[str, Any]:
     """On-demand reconcile for a single ``owner/repo#number`` PR."""
-    from . import emitter
-
     cfg = validate_emitter_config(config)
     scope = _scope_from_config(cfg)
     svc = pr_client if pr_client is not None else _client_from_config(cfg, clock=clock)
@@ -833,7 +943,9 @@ def run_side_load(
     identity, actions = _collect_actions(
         svc, cfg, scope=scope, now=now, filter_pr=pr_num, deadline=deadline,
     )
-    with emitter.locked_receipts_path(emitter_id, name="pr-service-state.json") as state_path:
+    with _locked_state_path(
+        emitter_id, deadline=deadline, monotonic=svc._monotonic,
+    ) as state_path:
         state = _load_state(state_path)
         created, steered = _apply_actions(
             client,
@@ -846,6 +958,9 @@ def run_side_load(
             clock=clock,
             state=state,
             state_path=state_path,
+            deadline=deadline,
+            monotonic=svc._monotonic,
+            use_progress=False,
         )
         _save_state(state_path, state)
     return {"created": created, "steered": steered}

@@ -360,6 +360,46 @@ def test_global_pr_reviewer_recipe_expands_gitea_charter_declaration(
     assert isinstance(loaded, PRServiceReviewerEvaluator)
 
 
+def test_workers_catalog_enumerates_pr_reviewer_template_and_routing(
+    tmp_path: Path,
+) -> None:
+    from agent_dispatch import workers_catalog
+
+    rows = workers_catalog.builtin_template_rows()
+    by_name = {row["name"]: row for row in rows}
+    assert "pr-reviewer" in by_name
+    pr_row = by_name["pr-reviewer"]
+    assert pr_row["id"] == "template:pr-reviewer"
+    assert pr_row["kind"] == "reviewer-loop"
+    assert pr_row["title"] == workers_catalog.TEMPLATE_METADATA["pr-reviewer"][0]
+    assert pr_row["description"] == workers_catalog.TEMPLATE_METADATA["pr-reviewer"][1]
+
+    yaml_file = tmp_path / "catalog-gitea-reviewer.yaml"
+    yaml_file.write_text(
+        "\n".join(
+            [
+                "extends: global:pr-reviewer",
+                "name: catalog-gitea-reviewer",
+                "repo: gitea.example.test/owner/project",
+                "task_label: pr-review:project",
+                "pr_service:",
+                "  target: project",
+                "  reviewer: reviewer-bot",
+                "pool:",
+                "  body:",
+                "    type: headless",
+                "    charter: example-review-plugin:custom-dispatch-reviewer",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    decls = read_declaration_file_set(yaml_file)
+    emitter_decl = next(d for d in decls if d.kind == RegistrationKind.EMITTER)
+    scopes, labels = workers_catalog._declared_routing(emitter_decl)
+    assert scopes == ["gitea.example.test/owner/project"]
+    assert labels == ["pr-review:project"]
+
+
 def test_pr_service_emitter_subscribes_creates_steers_and_recovers_history_gap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
