@@ -188,7 +188,7 @@ def test_logger_installer_seed(
     if mode in ("Prepare", "Inspect", "cold-uv"):
         observed = json.loads(result.stdout)
         assert Path(observed["python"]).resolve() == seed.python
-        assert observed["version"] == [3, 11, 18]
+        assert observed["version"] == [3, 12, 16]
         assert observed["stdin"] == "caller input\n"
         assert observed["isolated"] == 1 and observed["bytecode"]
     elif source_mode.startswith("source-"):

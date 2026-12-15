@@ -92,7 +92,7 @@ def test_inspect_reuses_managed_bootstrap_without_acquisition(
         assert result.returncode == 0, result
         proof = json.loads(result.stdout)
         assert Path(proof["python"]).resolve() == bootstrap.python
-        assert proof["version"] == [3, 11, 18]
+        assert proof["version"] == [3, 12, 16]
         assert proof["stdin"] == "caller input\n"
         assert proof["selector"] == "unrelated-python"
         assert not bootstrap.poison.exists()
@@ -532,7 +532,7 @@ def test_application_constructor_uses_independent_managed_requirement(
     )
     assert observed.returncode == 0, observed.stdout + observed.stderr
     version, prefix, base = json.loads(observed.stdout)
-    assert version == [3, 11] and Path(prefix) != Path(base)
+    assert version == [3, 12] and Path(prefix) != Path(base)
     expected_base = bootstrap.python.parent if os.name == "nt" else bootstrap.python.parent.parent
     assert Path(base).resolve() == expected_base
     assert not bootstrap.poison.exists()

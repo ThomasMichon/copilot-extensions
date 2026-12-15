@@ -120,7 +120,7 @@ def test_ssh_application_construction(
         if scenario == "install":
             assert result.returncode == 0, result.stdout + result.stderr
             observed = json.loads(proof.read_text())
-            assert observed["version"] == [3, 11, 18]
+            assert observed["version"] == [3, 12, 16]
             assert Path(observed["prefix"]).is_relative_to(seed.root / "versions")
             expected_base = seed.python.parent if os.name == "nt" else seed.python.parent.parent
             assert Path(observed["base"]).resolve() == expected_base

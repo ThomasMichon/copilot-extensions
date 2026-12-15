@@ -85,7 +85,7 @@ function Invoke-Hidden {{
         throw 'probe did not suppress automatic installation'
     }}
     $code=$ArgList[[array]::IndexOf($ArgList,'-c')+1]
-    $version=if ({_quote(scenario)} -eq 'below-minimum') {{ '(3,9)' }} else {{ '(3,11,18)' }}
+    $version=if ({_quote(scenario)} -eq 'below-minimum') {{ '(3,9)' }} else {{ '(3,12,16)' }}
     $prefix='import sys; sys.version_info=' + $version + '; sys._base_executable=' +
         (ConvertTo-Json -Compress ([string]{_quote(base)})) + '; '
     $captured=''

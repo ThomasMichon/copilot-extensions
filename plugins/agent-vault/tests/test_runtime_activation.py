@@ -730,7 +730,7 @@ function Invoke-Hidden {{
         return {literal(physical)}
     }}
     if ($ArgList -contains '-c') {{
-        $version=if ({literal(scenario)} -eq 'unsupported') {{ '(3,9)' }} else {{ '(3,11,18)' }}
+        $version=if ({literal(scenario)} -eq 'unsupported') {{ '(3,9)' }} else {{ '(3,12,16)' }}
         $prefix='import sys;sys.version_info=' + $version + ';'
         return Invoke-ActivationRealHidden -FilePath {literal(physical)} -ArgList @(
             '-I','-S','-B','-c',($prefix+$ArgList[[array]::IndexOf($ArgList,'-c')+1]),

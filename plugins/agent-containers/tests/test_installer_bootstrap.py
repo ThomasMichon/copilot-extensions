@@ -131,7 +131,7 @@ def test_seed_selects_managed_python_without_using_ambient(
         assert result.returncode == 0, result.stdout + result.stderr
         proof = json.loads(result.stdout)
         assert Path(proof["python"]).resolve() == python
-        assert proof["version"] == [3, 11, 18]
+        assert proof["version"] == [3, 12, 16]
         assert proof["stdin"] == "caller input\n"
         assert not seed.poison.exists()
     calls = seed.calls.read_text(encoding="utf-8").splitlines()
@@ -292,7 +292,7 @@ def test_constructor_uses_independent_managed_application_floor(seed: Removal, h
     )
     assert checked.returncode == 0, checked.stdout + checked.stderr
     observed = json.loads(checked.stdout)
-    assert observed["version"] == [3, 11] and Path(observed["prefix"]) == slot
+    assert observed["version"] == [3, 12] and Path(observed["prefix"]) == slot
     assert not seed.poison.exists()
 
 

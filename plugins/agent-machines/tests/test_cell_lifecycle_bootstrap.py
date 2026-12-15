@@ -186,7 +186,7 @@ def test_cell_lifecycle_uses_prepared_installer_python(
         assert result.stderr == "lifecycle stderr\n", result
         proof = json.loads(lifecycle.proof.read_text(encoding="utf-8"))
         assert Path(proof["python"]).resolve() == lifecycle.python
-        assert proof["version"] == [3, 11, 18]
+        assert proof["version"] == [3, 12, 16]
         assert proof["argv"] == [
             action, "--context", "context with spaces", "--durable-home", "durable home",
             "--expect-current-absent",

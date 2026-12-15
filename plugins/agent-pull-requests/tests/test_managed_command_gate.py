@@ -284,7 +284,7 @@ def test_ready_command_admits_exact_prepared_application(
         }
         if cell:
             assert json.loads(bootstrap_proof.read_text(encoding="utf-8")) == {
-                "python": str(bootstrap), "version": [3, 11, 18], "argv": ["--", *arguments],
+                "python": str(bootstrap), "version": [3, 12, 16], "argv": ["--", *arguments],
             }
         if host == "bash" and scenario == "current":
             assert descriptors.read_text(encoding="utf-8").splitlines() == (
