@@ -48,7 +48,10 @@ DRAIN_POLL_S = 0.05
 # an unreaped zombie keeps ``kill -0 -- -$pgid`` succeeding until reaped.
 ORPHAN_REAP_INTERVAL_S = 0.2
 # Fallback /proc scan cadence when waitid(WNOWAIT) is unavailable or errors.
-ORPHAN_REAP_FALLBACK_INTERVAL_S = 5.0
+# Rate-limited relative to ORPHAN_REAP_INTERVAL_S while staying well inside
+# native_capture.sh's worst-case 4s integer-second settlement window + two 20ms
+# empty-group checks even when an orphan exits immediately after a scan.
+ORPHAN_REAP_FALLBACK_INTERVAL_S = 2.0
 
 _PR_SET_CHILD_SUBREAPER = 36
 _PR_GET_CHILD_SUBREAPER = 37

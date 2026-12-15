@@ -120,8 +120,49 @@ async def test_cached_transport_reresolves_only_absolute_spawn_command_on_relaun
     shutil.rmtree(versions / "0.1.0")
     (tmp_path / "current-version").write_text("0.2.0\n", encoding="utf-8")
 
+    probe_calls: list[list[str]] = []
+    probe_response: dict[str, Any] = {
+        "venue": {
+            "target_id": "container:demo-1",
+            "driver": "custom-driver",
+            "transport": "driver-exec",
+            "portable_receiving_policy": {"version": 1},
+        },
+    }
+    probe_rc = 0
+
+    async def _fake_run_provider(
+        argv: list[str], *, timeout: int = 70, **_kwargs: Any,
+    ) -> tuple[int, bytes, bytes]:
+        probe_calls.append(list(argv))
+        return probe_rc, json.dumps(probe_response).encode("utf-8"), b""
+
+    monkeypatch.setattr(
+        "agent_bridge.session_host.container_transport._run_provider",
+        _fake_run_provider,
+    )
+
     second_argv, _ = await transport._resolve_launch_inputs(None)
     assert second_argv == (str(new_bin), "-m", "agent_containers", "exec", "--stdio", "demo-1")
+    assert probe_calls == [
+        [str(new_bin), "-m", "agent_containers", "namespace-resolve", "demo-1", "--driver-exec-only"],
+    ]
+
+    # Pre-v1 replacement omitting portable_receiving_policy must be refused (fail closed).
+    probe_response = {
+        "venue": {
+            "target_id": "container:demo-1",
+            "driver": "custom-driver",
+            "transport": "driver-exec",
+        },
+    }
+    with pytest.raises(RuntimeError, match="portable receiving policy v1"):
+        await transport._resolve_launch_inputs(None)
+
+    # Replacement rejecting --driver-exec-only (older CLI) must also be refused.
+    probe_rc = 2
+    with pytest.raises(RuntimeError, match="policy verification"):
+        await transport._resolve_launch_inputs(None)
 
     # Explicit missing copilot_path must NOT be substituted with a sibling-slot binary.
     direct_copilot = build_venue_transport(
@@ -369,24 +410,39 @@ def test_subreaper_watch_skips_child_scans_while_idle_and_preserves_child_status
 
 
 @pytest.mark.asyncio
-async def test_subreaper_watch_rate_limits_fallback_scans_when_waitid_unavailable(
+async def test_subreaper_watch_rate_limits_fallback_scans_and_reaps_post_scan_orphan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import asyncio
     from agent_remote_driver.session_host import host_shutdown
 
+    # Default fallback cadence must stay well inside native_capture.sh's worst-case
+    # 4s integer-second settlement window + two 20ms empty-group checks.
+    assert host_shutdown.ORPHAN_REAP_INTERVAL_S < host_shutdown.ORPHAN_REAP_FALLBACK_INTERVAL_S <= 2.0
+
     monkeypatch.setattr(host_shutdown, "ORPHAN_REAP_INTERVAL_S", 0.01)
-    monkeypatch.setattr(host_shutdown, "ORPHAN_REAP_FALLBACK_INTERVAL_S", 10.0)
+    monkeypatch.setattr(host_shutdown, "ORPHAN_REAP_FALLBACK_INTERVAL_S", 0.06)
     monkeypatch.setattr(host_shutdown, "is_child_subreaper", lambda: True)
     monkeypatch.setattr(host_shutdown, "has_exited_child", lambda: None)
+    children: set[int] = {4242}
     scans = 0
+    reaped: list[int] = []
 
     def _counted_list() -> set[int]:
         nonlocal scans
         scans += 1
-        return {4242}
+        snap = set(children)
+        if scans == 1:
+            # Guardian exits immediately after the first fallback scan.
+            children.add(7777)
+        return snap
+
+    def _reap(pid: int) -> None:
+        reaped.append(pid)
+        children.discard(pid)
 
     monkeypatch.setattr(host_shutdown, "list_children", _counted_list)
+    monkeypatch.setattr(host_shutdown, "reap_child", _reap)
 
     class _DummyChild:
         pid: int | None = 4242
@@ -406,13 +462,18 @@ async def test_subreaper_watch_rate_limits_fallback_scans_when_waitid_unavailabl
     )
     watch = asyncio.create_task(shutdown.watch())
     try:
-        # 8+ watch ticks at 10ms each must trigger at most 1 fallback scan under the 10s cadence.
-        await asyncio.sleep(0.09)
+        # After 40ms (3-4 ticks at 10ms), rate limit holds scans to 1 even though orphan 7777 appeared.
+        await asyncio.sleep(0.04)
+        assert scans == 1
+        assert reaped == []
+        # By 100ms, the second fallback scan fires and reaps the post-scan orphan 7777.
+        await asyncio.sleep(0.06)
     finally:
         watch.cancel()
         with pytest.raises(asyncio.CancelledError):
             await watch
-    assert scans == 1
+    assert scans == 2
+    assert reaped == [7777]
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux subreaper orphan reaping")
