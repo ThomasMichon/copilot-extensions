@@ -3557,7 +3557,7 @@ def test_slot_binstubs_override_cross_drive_uv_cache_dir_and_preserve_same_drive
         assert res.returncode == 0, res.stdout + res.stderr
         lines = [line for line in res.stdout.splitlines() if line.startswith("{")]
         assert len(lines) == 1, res.stdout + res.stderr
-        return json.loads(lines[0])
+        return cast(dict[str, Any], json.loads(lines[0]))
 
     def run_cmd(entry: Path, uv_cache: str | None) -> dict[str, Any]:
         env = dict(base_env)
@@ -3573,7 +3573,7 @@ def test_slot_binstubs_override_cross_drive_uv_cache_dir_and_preserve_same_drive
         assert res.returncode == 0, res.stdout + res.stderr
         lines = [line for line in res.stdout.splitlines() if line.startswith("{")]
         assert len(lines) == 1, res.stdout + res.stderr
-        return json.loads(lines[0])
+        return cast(dict[str, Any], json.loads(lines[0]))
 
     for entry, runner in (
         (slot / "install.ps1", run_ps1),
