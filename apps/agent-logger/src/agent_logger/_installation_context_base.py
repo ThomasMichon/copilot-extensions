@@ -64,6 +64,7 @@ MAX_SNAPSHOT_CONTENT_BYTES = 4_294_967_296
 DEACTIVATION_RECORDS_DIR = "deactivations"
 RETIREMENT_RECORDS_DIR = "retirements"
 RETIREMENT_ID = re.compile(r"[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?", flags=re.ASCII)
+_PROMOTED_MARKETPLACE_KEY = "copilot-extensions"
 
 
 @dataclass(frozen=True)
