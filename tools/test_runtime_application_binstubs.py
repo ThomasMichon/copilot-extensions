@@ -3598,8 +3598,13 @@ def test_slot_binstubs_override_cross_drive_uv_cache_dir_and_preserve_same_drive
         same = runner(entry, same_drive_cache)
         assert os.path.normcase(same["uv_cache_dir"]) == os.path.normcase(same_drive_cache)
 
-    # Extended-length cross-drive and extended-length UNC paths in .ps1 -> overridden
-    for extended_cache in (f"\\\\?\\{cross_drive_cache}", r"\\?\UNC\server\share\uv-cache", r"\\x\share\uv-cache"):
+    # Extended-length cross-drive, extended-length UNC, single-char UNC, and forward-slash UNC in .ps1 -> overridden
+    for extended_cache in (
+        f"\\\\?\\{cross_drive_cache}",
+        r"\\?\UNC\server\share\uv-cache",
+        r"\\x\share\uv-cache",
+        "//server/share/uv-cache",
+    ):
         ext_cross = run_ps1(slot / "install.ps1", extended_cache)
         assert os.path.normcase(ext_cross["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
 
