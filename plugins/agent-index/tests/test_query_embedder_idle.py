@@ -201,3 +201,12 @@ def test_disabled_idle_timeout_never_auto_unloads(timeout: float | None) -> None
 def test_invalid_idle_or_thread_options_fail_fast(kwargs: dict[str, Any]) -> None:
     with pytest.raises(ValueError):
         InProcessQueryEmbedder(_profile(), **kwargs)
+
+
+def test_embed_texts_empty_rejects_without_loading_cold_model() -> None:
+    embedder, fake, _clock = _make_embedder(idle_timeout_s=60.0)
+    with pytest.raises(ValueError, match="empty"):
+        embedder.embed_texts([])
+    assert fake.warm_calls == 0
+    assert not embedder.is_ready()
+    assert embedder.last_used_at is None

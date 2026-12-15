@@ -98,6 +98,8 @@ def file_batches(
     iterator = iter(files)
     batch = FileBatch([], [])
 
+    max_pending_checkpoints = max(stream_batch_size, lookup_window)
+
     def _process_window(window: list[FileEntry], index: ResumeIndex) -> Iterator[FileBatch]:
         nonlocal batch
         for entry in window:
@@ -127,7 +129,10 @@ def file_batches(
                 counts.chunks_generated += len(chunks)
             batch.chunks.extend(chunks)
             batch.checkpoints.append((entry.source, entry.path, fingerprint, len(chunks)))
-            if len(batch.chunks) >= stream_batch_size or len(batch.checkpoints) >= lookup_window:
+            if (
+                len(batch.chunks) >= stream_batch_size
+                or len(batch.checkpoints) >= max_pending_checkpoints
+            ):
                 yield batch
                 batch = FileBatch([], [])
 

@@ -141,6 +141,8 @@ class InProcessQueryEmbedder:
 
     def embed_texts(self, texts: list[str]) -> np.ndarray[Any, Any]:
         """Embed a batch of texts (no query prefix; matches indexing semantics)."""
+        if not texts:
+            raise ValueError("Cannot embed an empty list of texts")
         with self._lock:
             self._ensure_loaded_locked()
             self._in_flight += 1

@@ -170,7 +170,7 @@ def test_zero_chunk_files_flush_within_lookup_window(tmp_path: Path) -> None:
         _empty_stream(),
         path_index=path_index,
         model_profiles=None,
-        stream_batch_size=64,
+        stream_batch_size=3,
         force=False,
         resume_since=None,
         chunker_revision="1",
@@ -184,6 +184,26 @@ def test_zero_chunk_files_flush_within_lookup_window(tmp_path: Path) -> None:
     batches = [first, *list(gen)]
     assert yielded == 9
     assert [len(b.checkpoints) for b in batches] == [3, 3, 3]
+
+
+def test_stream_batch_size_exceeding_lookup_window_does_not_split_batches(tmp_path: Path) -> None:
+    path_index = PathIndex(tmp_path / "paths.db")
+    entries = _make_entries(10)
+    batches = list(
+        file_batches(
+            (entry for entry in entries),
+            path_index=path_index,
+            model_profiles=None,
+            stream_batch_size=10,
+            force=False,
+            resume_since=None,
+            chunker_revision="1",
+            lookup_window=3,
+        )
+    )
+    assert len(batches) == 1
+    assert len(batches[0].checkpoints) == 10
+    assert len(batches[0].chunks) == 10
 
 
 def test_prepared_path_paces_outside_store_write_fence(
