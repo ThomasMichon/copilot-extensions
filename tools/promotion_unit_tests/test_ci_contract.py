@@ -116,6 +116,11 @@ def declarations() -> tuple[dict[str, Any], dict[str, Any]]:
         "python tools/typecheck.py --enforced",
     ))
     ci["jobs"]["checks"]["steps"].append({
+        "run": "tools/check-pre-uv-tier",
+        "if": GUARD.CODE_CONDITION,
+        "timeout-minutes": 3,
+    })
+    ci["jobs"]["checks"]["steps"].append({
         "run": "python tools/check-changefile-presence.py --base base --head head",
         "if": GUARD.CHANGEFILE_CONDITION,
     })
@@ -147,6 +152,39 @@ def test_workflow_loader_preserves_scalar_strings_and_rejects_malformed_input(
 def test_positive_compact_profile_has_no_self_hosted_pr_test_route(tmp_path: Path) -> None:
     routing, ci = declarations()
     assert validate(tmp_path, routing, ci) == []
+
+
+@pytest.mark.parametrize("change", [
+    {"if": None}, {"if": "false"}, {"continue-on-error": True},
+    {"timeout-minutes": 30}, {"run": "echo compiled"},
+])
+def test_pre_uv_compilation_requires_bounded_code_admission(
+    tmp_path: Path, change: dict[str, Any],
+) -> None:
+    routing, ci = declarations()
+    step = next(step for step in ci["jobs"]["checks"]["steps"]
+                if step.get("run") == "tools/check-pre-uv-tier")
+    step.update(change)
+    assert "pre-uv compilation requires prior code admission and its bounded required step" in validate(
+        tmp_path, routing, ci,
+    )
+
+
+@pytest.mark.parametrize("mutation", ["missing", "duplicate", "before-admission"])
+def test_pre_uv_compilation_cannot_disappear_duplicate_or_precede_admission(
+    tmp_path: Path, mutation: str,
+) -> None:
+    routing, ci = declarations()
+    steps = ci["jobs"]["checks"]["steps"]
+    step = next(step for step in steps if step.get("run") == "tools/check-pre-uv-tier")
+    steps.remove(step)
+    if mutation == "duplicate":
+        steps.extend([step, dict(step)])
+    elif mutation == "before-admission":
+        steps.insert(0, step)
+    assert "pre-uv compilation requires prior code admission and its bounded required step" in validate(
+        tmp_path, routing, ci,
+    )
 
 
 @pytest.mark.parametrize("event,allocated", [

@@ -426,6 +426,8 @@ def test_markdown_has_no_executable_unit_or_guard_overlap(path: str) -> None:
 @pytest.mark.parametrize("paths", [
     b"docs/readme.md\0tools/source.py\0", b"docs/example.json\0",
     b".github/workflows/example.yml\0", b"tools/deleted.py\0docs/moved.md\0", b"",
+    b"tools/check-pre-uv-tier\0", b"tools/check_pre_uv_tier.py\0",
+    b"tools/pre-uv-tier.txt\0", b"libs/uv-python/uv_python.py\0",
 ])
 def test_code_guard_selection_keeps_mixed_unknown_and_empty_changes(paths: bytes) -> None:
     assert ci_requires_code_checks(
