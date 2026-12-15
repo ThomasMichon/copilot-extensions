@@ -169,12 +169,26 @@ def slot_binstubs(
             "foreach ($key in @(" + ",".join("'" + key + "'" for key in _CLEAR) + ")) {\n"
             '    Remove-Item "Env:$key" -ErrorAction SilentlyContinue\n'
             "}\n"
-            "$slotDrive = [IO.Path]::GetPathRoot(($slot -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', ''))\n"
-            "$cacheNorm = if ($env:UV_CACHE_DIR) { $env:UV_CACHE_DIR -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', '' } else { '' }\n"
-            "$cacheDrive = if ($cacheNorm) { try { [IO.Path]::GetPathRoot($cacheNorm) } catch { '' } } else { '' }\n"
-            "if (-not $env:UV_CACHE_DIR -or ($slotDrive -match '^[A-Za-z]:' -and (($cacheDrive -match '^[A-Za-z]:' -and $cacheDrive -ine $slotDrive) -or $cacheDrive -match '^\\\\\\\\'))) {\n"
-            "    $root = Split-Path -Parent (Split-Path -Parent $slot)\n"
-            "    $env:UV_CACHE_DIR = Join-Path $root 'cache\\uv'\n"
+            "$slotNorm = $slot -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', ''\n"
+            "$slotRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($slotNorm))\n"
+            "$cacheRoot = ''\n"
+            "if ($env:UV_CACHE_DIR) {\n"
+            "    $cacheNorm = $env:UV_CACHE_DIR -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', ''\n"
+            "    try {\n"
+            "        $baseDir = $PWD.ProviderPath\n"
+            "        $resolvedCache = if ($cacheNorm -match '^[A-Za-z]:' -or $cacheNorm -match '^\\\\\\\\') {\n"
+            "            [IO.Path]::GetFullPath($cacheNorm)\n"
+            "        } elseif ($cacheNorm -match '^[\\\\/]') {\n"
+            "            [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetPathRoot($baseDir), $cacheNorm.TrimStart('\\', '/')))\n"
+            "        } else {\n"
+            "            [IO.Path]::GetFullPath([IO.Path]::Combine($baseDir, $cacheNorm))\n"
+            "        }\n"
+            "        $cacheRoot = [IO.Path]::GetPathRoot($resolvedCache)\n"
+            "    } catch { $cacheRoot = '' }\n"
+            "}\n"
+            "if (-not $env:UV_CACHE_DIR -or ($slotRoot -match '^(?:[A-Za-z]:|\\\\\\\\)' -and (-not $cacheRoot -or ($cacheRoot -ine $slotRoot)))) {\n"
+            "    $root = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($slot))\n"
+            "    $env:UV_CACHE_DIR = [IO.Path]::Combine($root, 'cache\\uv')\n"
             "}\n"
             "$forwarded = @($args)\n"
             "if (Get-Variable PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue) {\n"
@@ -230,29 +244,48 @@ def slot_binstubs(
             "if command -v cygpath >/dev/null 2>&1; then\n"
             '    _slot_posix="$slot"\n'
             '    slot=$(cygpath -w "$slot") || exit\n'
+            '    _cache_abs=$(cygpath -wa "$UV_CACHE_DIR") || exit\n'
             '    UV_CACHE_DIR=$(cygpath -w "$UV_CACHE_DIR") || exit\n'
-            '    _s="${slot#\\\\\\\\?\\\\}"\n'
-            '    _c="${UV_CACHE_DIR#\\\\\\\\?\\\\}"\n'
-            '    case "$_c" in [Uu][Nn][Cc]\\\\*) _c="\\\\${_c#[Uu][Nn][Cc]}" ;; esac\n'
+            '    _s="$slot"\n'
+            '    case "$_s" in\n'
+            '        \\\\\\\\[?]\\\\[Uu][Nn][Cc]\\\\*) _s="\\\\${_s#\\\\\\\\[?]\\\\[Uu][Nn][Cc]}" ;;\n'
+            '        \\\\\\\\[?]\\\\*) _s="${_s#\\\\\\\\[?]\\\\}" ;;\n'
+            '    esac\n'
+            '    _c="$_cache_abs"\n'
+            '    case "$_c" in\n'
+            '        \\\\\\\\[?]\\\\[Uu][Nn][Cc]\\\\*) _c="\\\\${_c#\\\\\\\\[?]\\\\[Uu][Nn][Cc]}" ;;\n'
+            '        \\\\\\\\[?]\\\\*) _c="${_c#\\\\\\\\[?]\\\\}" ;;\n'
+            '    esac\n'
+            '    _override_cache=""\n'
             '    case "$_s" in\n'
             '        [A-Za-z]:*)\n'
             '            case "$_c" in\n'
             '                [A-Za-z]:*)\n'
             '                    case "${_s%%:*}:${_c%%:*}" in\n'
             '                        [Aa]:[Aa]|[Bb]:[Bb]|[Cc]:[Cc]|[Dd]:[Dd]|[Ee]:[Ee]|[Ff]:[Ff]|[Gg]:[Gg]|[Hh]:[Hh]|[Ii]:[Ii]|[Jj]:[Jj]|[Kk]:[Kk]|[Ll]:[Ll]|[Mm]:[Mm]|[Nn]:[Nn]|[Oo]:[Oo]|[Pp]:[Pp]|[Qq]:[Qq]|[Rr]:[Rr]|[Ss]:[Ss]|[Tt]:[Tt]|[Uu]:[Uu]|[Vv]:[Vv]|[Ww]:[Ww]|[Xx]:[Xx]|[Yy]:[Yy]|[Zz]:[Zz]) ;;\n'
-            '                        *)\n'
-            '                            root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit\n'
-            '                            UV_CACHE_DIR=$(cygpath -w "$root/cache/uv") || exit\n'
-            '                            ;;\n'
+            '                        *) _override_cache=1 ;;\n'
             '                    esac\n'
             '                    ;;\n'
+            '                *) _override_cache=1 ;;\n'
+            '            esac\n'
+            '            ;;\n'
+            '        \\\\\\\\*)\n'
+            '            case "$_c" in\n'
             '                \\\\\\\\*)\n'
-            '                    root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit\n'
-            '                    UV_CACHE_DIR=$(cygpath -w "$root/cache/uv") || exit\n'
+            '                    _sr="${_s#\\\\\\\\}"; _sh="${_sr%%\\\\*}"; _sr="${_sr#*\\\\}"; _ss="${_sr%%\\\\*}"\n'
+            '                    _cr="${_c#\\\\\\\\}"; _ch="${_cr%%\\\\*}"; _cr="${_cr#*\\\\}"; _cs="${_cr%%\\\\*}"\n'
+            '                    if [ "$(printf "%s\\%s" "$_sh" "$_ss" | tr "A-Z" "a-z")" != "$(printf "%s\\%s" "$_ch" "$_cs" | tr "A-Z" "a-z")" ]; then\n'
+            '                        _override_cache=1\n'
+            '                    fi\n'
             '                    ;;\n'
+            '                *) _override_cache=1 ;;\n'
             '            esac\n'
             '            ;;\n'
             '    esac\n'
+            '    if [ -n "$_override_cache" ]; then\n'
+            '        root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit\n'
+            '        UV_CACHE_DIR=$(cygpath -w "$root/cache/uv") || exit\n'
+            '    fi\n'
             "fi\n"
             "export UV_CACHE_DIR\n"
             + sh_removal + sh_prepare

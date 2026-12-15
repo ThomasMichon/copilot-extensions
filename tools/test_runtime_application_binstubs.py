@@ -3599,16 +3599,55 @@ def test_slot_binstubs_override_cross_drive_uv_cache_dir_and_preserve_same_drive
         assert os.path.normcase(same["uv_cache_dir"]) == os.path.normcase(same_drive_cache)
 
     # Extended-length cross-drive and extended-length UNC paths in .ps1 -> overridden
-    for extended_cache in (f"\\\\?\\{cross_drive_cache}", r"\\?\UNC\server\share\uv-cache"):
+    for extended_cache in (f"\\\\?\\{cross_drive_cache}", r"\\?\UNC\server\share\uv-cache", r"\\x\share\uv-cache"):
         ext_cross = run_ps1(slot / "install.ps1", extended_cache)
         assert os.path.normcase(ext_cross["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
 
-    # POSIX / Git Bash .sh launcher guards cross-drive and UNC Windows paths when cygpath is present
+    # Same-drive relative & root-relative paths from same-drive cwd -> preserved
+    for rel_cache in (r".cache\uv", r"\uv-cache"):
+        rel_same = run_ps1(slot / "install.ps1", rel_cache)
+        assert rel_same["uv_cache_dir"] == rel_cache
+
+    # Relative & root-relative paths when caller cwd is on a different drive than the slot -> overridden
+    # Also verify UNC-hosted slot preserves same-share cache and overrides different-share or local-drive cache.
+    ps1_src = binstubs["install.ps1"]
+    guard_start = ps1_src.index("$slotNorm =")
+    guard_end = ps1_src.index("$forwarded =")
+    guard_snippet = ps1_src[guard_start:guard_end]
+    for case_slot, case_cache, expected_result in (
+        # Caller cwd is on slot_drive (tmp_path); slot is on other_drive -> relative/root-relative must override
+        (f"{other_drive}\\apps\\fixture\\versions\\1.0.0", r".cache\uv", f"{other_drive}\\apps\\fixture\\cache\\uv"),
+        (f"{other_drive}\\apps\\fixture\\versions\\1.0.0", r"\uv-cache", f"{other_drive}\\apps\\fixture\\cache\\uv"),
+        # UNC slot: local drive or different share -> override; same share (different case) -> preserve
+        (r"\\srv\shareA\apps\fixture\versions\1.0.0", r"C:\uv-cache", r"\\srv\shareA\apps\fixture\cache\uv"),
+        (r"\\srv\shareA\apps\fixture\versions\1.0.0", r"\\srv\shareB\uv-cache", r"\\srv\shareA\apps\fixture\cache\uv"),
+        (r"\\srv\shareA\apps\fixture\versions\1.0.0", r"\\SRV\SHAREA\custom-cache", r"\\SRV\SHAREA\custom-cache"),
+    ):
+        probe_script = (
+            f"$slot = '{case_slot}'\n"
+            f"$env:UV_CACHE_DIR = '{case_cache}'\n"
+            + guard_snippet
+            + "Write-Output $env:UV_CACHE_DIR\n"
+        )
+        res = subprocess.run(
+            [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-EncodedCommand",
+             base64.b64encode(probe_script.encode("utf-16-le")).decode("ascii")],
+            cwd=tmp_path, env=base_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", timeout=60, creationflags=vars(subprocess)["CREATE_NO_WINDOW"],
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        assert os.path.normcase(res.stdout.strip()) == os.path.normcase(expected_result), (
+            case_slot, case_cache, res.stdout, res.stderr
+        )
+
+    # POSIX / Git Bash .sh launcher guards cross-drive, single-char UNC host (\\x\share), and UNC Windows paths
     sh = shutil.which("sh") or shutil.which("bash")
     if sh and shutil.which("cygpath"):
         for sh_cache, expected in (
             (cross_drive_cache, expected_app_cache),
             (r"\\server\share\uv-cache", expected_app_cache),
+            (r"\\x\share\uv-cache", expected_app_cache),
+            (r"\\?\UNC\server\share\uv-cache", expected_app_cache),
             (same_drive_cache, same_drive_cache),
         ):
             sh_env = dict(base_env, UV_CACHE_DIR=sh_cache)
