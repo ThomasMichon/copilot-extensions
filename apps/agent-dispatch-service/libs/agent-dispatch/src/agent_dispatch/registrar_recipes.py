@@ -330,6 +330,15 @@ Completion requires the workspace to be clean and synchronized for reuse.
         "kind": "reviewer-loop",
         "pool": {"body": {"type": "headless", "charter": _REVIEWER_CHARTER}},
     },
+    # Portable registrar core for an agent-pull-requests-backed charter reviewer.
+    # Deliberately omits static prose in pool.body.charter so a consuming repo
+    # supplies its own role/charter overlay (e.g. a plugin-qualified agent name)
+    # alongside a compact `pr_service:` block subscribed to an agent-pull-requests
+    # master service.
+    "pr-reviewer": {
+        "kind": "reviewer-loop",
+        "pool": {"body": {"type": "headless"}},
+    },
     "conflict-resolution": {
         "kind": "reviewer-loop",
         "pool": {
@@ -379,7 +388,7 @@ def _safe_resolve_ref_path(path: Path, *, ref: str) -> Path:
         # genuinely malformed ref, so a plugin declaration's last-known
         # state is preserved rather than this one ref aborting the whole
         # scan.
-        from .registrar_discovery import RegistrarIndeterminateError
+        from .registrar_configuration import RegistrarIndeterminateError
 
         raise RegistrarIndeterminateError(
             f"extends: could not resolve recipe ref {ref!r} to a path: {exc}"
@@ -457,7 +466,7 @@ def _resolve_plugin_root(
                 "not an active plugin (check the consuming repo's/machine's "
                 "enabledPlugins)"
             )
-        return plugin.root
+        return Path(plugin.root)
     matches = {p.root for p in report.active.values() if p.name == name_part}
     if not matches:
         raise RegistrarError(
@@ -475,7 +484,7 @@ def _resolve_plugin_root(
             f"({', '.join(sources)}) -- disambiguate with "
             f"'plugin:{name_part}@<marketplace>:...'"
         )
-    return next(iter(matches))
+    return Path(next(iter(matches)))
 
 
 def _resolve_plugin_ref_path(ref: str, *, activation: ActivationReport | None = None) -> Path:
@@ -713,7 +722,7 @@ def resolve_extends(
     path_origins: dict[str, Path | str] | None = None,
     activation: ActivationReport | None = None,
     resolution_context: dict[str, Any] | None = None,
-    expected_context: Mapping | None = None,
+    expected_context: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Expand an ``extends:``-bearing declaration mapping into its fully
     resolved, ordinary ``kind:``-shaped form.
@@ -786,7 +795,7 @@ def _resolve_extends_tracking_cwd_origin(
     _base_resource: str | None = None,
     _activation: ActivationReport | None = None,
     _resolution_context: dict[str, Any] | None = None,
-    _expected_context: Mapping | None = None,
+    _expected_context: Mapping[str, Any] | None = None,
 ) -> tuple[dict[str, Any], Path | str | None, dict[str, Path | str]]:
     """:func:`resolve_extends`'s actual implementation, additionally
     returning the directory a still-unresolved inherited ``spec.cwd``
@@ -877,6 +886,7 @@ def _resolve_extends_tracking_cwd_origin(
     pending_cwd_origin: Path | str | None = None
     origins: dict[str, Path | str] = {}
     if "extends" in template:
+        assert next_base_dir is not None
         template, pending_cwd_origin, origins = _resolve_extends_tracking_cwd_origin(
             template, base_dir=next_base_dir, _chain=(*_chain, identity), _snapshot=snapshot,
             _base_resource=next_base_resource,

@@ -21,21 +21,32 @@ from ..task_relevance_contract import emitter_spec_revision
 from . import emitter
 
 
-def validate_config(spec: dict) -> None:
+def validate_config(spec: dict[str, Any]) -> None:
     config = spec["relevance"]
-    if (
-        not isinstance(config, dict)
-        or set(config) - {"command", "batch_size", "timeout_seconds"}
-        or not spec.get("command") or spec.get("task_output") != "json"
-    ):
-        raise emitter.EmitterError("relevance requires a task-authoring command emitter")
-    command = config.get("command")
-    if (
-        not isinstance(command, list) or not command
-        or any(not isinstance(part, str) or not part for part in command)
-    ):
-        raise emitter.EmitterError("relevance.command must be a nonempty argument list")
-    validate_resource_arguments(command)
+    if not isinstance(config, dict):
+        raise emitter.EmitterError("relevance requires a mapping configuration")
+    builtin = config.get("builtin")
+    if builtin == "pr_service_reviewer":
+        if (
+            set(config) - {"builtin", "batch_size", "timeout_seconds"}
+            or not spec.get("pr_service_reviewer")
+        ):
+            raise emitter.EmitterError(
+                "pr_service_reviewer relevance requires a pr_service_reviewer emitter"
+            )
+    else:
+        if (
+            set(config) - {"command", "batch_size", "timeout_seconds"}
+            or not spec.get("command") or spec.get("task_output") != "json"
+        ):
+            raise emitter.EmitterError("relevance requires a task-authoring command emitter")
+        command = config.get("command")
+        if (
+            not isinstance(command, list) or not command
+            or any(not isinstance(part, str) or not part for part in command)
+        ):
+            raise emitter.EmitterError("relevance.command must be a nonempty argument list")
+        validate_resource_arguments(command)
     size = config.get("batch_size", 25)
     if type(size) is not int or not 1 <= size <= 100:
         raise emitter.EmitterError("relevance.batch_size must be an integer from 1 to 100")
@@ -47,7 +58,7 @@ def validate_config(spec: dict) -> None:
         raise emitter.EmitterError("relevance.timeout_seconds must be finite and at most 300")
 
 
-def _load(path: Path) -> dict:
+def _load(path: Path) -> dict[str, Any]:
     if not path.exists():
         return {"version": 1, "cursor": 0, "pending": {}, "recovery_cursor": "", "sweep": []}
     state = json.loads(path.read_text(encoding="utf-8"))
@@ -70,11 +81,11 @@ def _load(path: Path) -> dict:
     return state
 
 
-def _save(path: Path, state: dict) -> None:
+def _save(path: Path, state: dict[str, Any]) -> None:
     emitter._write_receipt_lines(path, [json.dumps(state, sort_keys=True, allow_nan=False)])
 
 
-def _observations(stdout: str, tasks: list[dict]) -> dict[str, dict]:
+def _observations(stdout: str, tasks: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     result = json.loads(stdout)
     if (
         not isinstance(result, dict) or set(result) != {"version", "observations"}
@@ -107,7 +118,7 @@ def _observations(stdout: str, tasks: list[dict]) -> dict[str, dict]:
 
 
 def reconcile_receipts(
-    client: DispatchClient, spec: dict, *, registration_id: str | None,
+    client: DispatchClient, spec: dict[str, Any], *, registration_id: str | None,
     runner: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
     """Check a bounded rotating batch; never infer closure or retry an uncertain POST."""
@@ -192,23 +203,32 @@ def reconcile_receipts(
         )
         if tasks:
             try:
-                command, cwd = resolve_execution_resources(
-                    emitter._render_command(config["command"]), spec.get("cwd"),
-                    bind_relative_executable=True,
-                )
-                completed = runner(
-                    command, cwd=cwd,
-                    env={
-                        **os.environ, **(spec.get("env") or {}),
-                        emitter.RECEIPTS_PATH_ENV: str(emitter.receipts_path(spec["id"])),
-                    },
-                    input=json.dumps({"version": 1, "tasks": tasks}),
-                    capture_output=True, text=True, check=False,
-                    timeout=config.get("timeout_seconds", 30), **no_window_kwargs(),
-                )
-                if completed.returncode != 0:
-                    raise emitter.EmitterError(f"source check exited {completed.returncode}")
-                observations = _observations(completed.stdout, tasks)
+                if config.get("builtin") == "pr_service_reviewer":
+                    from .pr_service_reviewer_evaluator import check_retained_tasks
+
+                    observations = check_retained_tasks(
+                        spec["pr_service_reviewer"],
+                        tasks,
+                        timeout_seconds=config.get("timeout_seconds", 30),
+                    )
+                else:
+                    command, cwd = resolve_execution_resources(
+                        emitter._render_command(config["command"]), spec.get("cwd"),
+                        bind_relative_executable=True,
+                    )
+                    completed = runner(
+                        command, cwd=cwd,
+                        env={
+                            **os.environ, **(spec.get("env") or {}),
+                            emitter.RECEIPTS_PATH_ENV: str(emitter.receipts_path(spec["id"])),
+                        },
+                        input=json.dumps({"version": 1, "tasks": tasks}),
+                        capture_output=True, text=True, check=False,
+                        timeout=config.get("timeout_seconds", 30), **no_window_kwargs(),
+                    )
+                    if completed.returncode != 0:
+                        raise emitter.EmitterError(f"source check exited {completed.returncode}")
+                    observations = _observations(completed.stdout, tasks)
             except Exception as exc:
                 result["errors"].append({"error": str(exc)})
             else:

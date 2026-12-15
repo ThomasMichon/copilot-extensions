@@ -564,6 +564,7 @@ def build_command(
             or "repository_issue_loop" in spec
             or "effort_driver_loop" in spec
             or "ci_repair" in spec
+            or "pr_service_reviewer" in spec
         ):
             holder = str(reg.get("machine") or platform.node() or "local")
             return base + [

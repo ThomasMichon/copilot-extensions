@@ -6,6 +6,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 import json
 import sqlite3
+from typing import Any
 
 from .queue_common import Task
 from .queue_records import TaskError
@@ -24,9 +25,9 @@ class RelevanceRegistration:
 
 @dataclass(frozen=True)
 class EffectiveRelevanceSources:
-    registrations: dict[str, dict]
+    registrations: dict[str, dict[str, Any]]
     revision: str
-    foreign_emitters: tuple[dict, ...] = ()
+    foreign_emitters: tuple[dict[str, Any], ...] = ()
     predecessor_override_ids: dict[str, frozenset[str]] = field(default_factory=dict)
 
 
@@ -41,9 +42,11 @@ RelevanceAdmission = Callable[[sqlite3.Connection, RelevanceRegistration], Effec
 
 
 def registration_revision(conn: sqlite3.Connection) -> int:
-    return conn.execute(
-        "SELECT registration_revision FROM pool_catalog_clock WHERE singleton=1",
-    ).fetchone()["registration_revision"]
+    return int(
+        conn.execute(
+            "SELECT registration_revision FROM pool_catalog_clock WHERE singleton=1",
+        ).fetchone()["registration_revision"]
+    )
 
 
 def resolve_registration(
@@ -70,9 +73,9 @@ def resolve_registration(
             raise TaskError("declared relevance scope requires effective registrar admission")
         registrations = {}
         for row in conn.execute("SELECT * FROM registrations").fetchall():
-            reg = dict(row)
-            reg["spec"] = json.loads(row["spec"])
-            registrations[reg["id"]] = reg
+            row_reg = dict(row)
+            row_reg["spec"] = json.loads(row["spec"])
+            registrations[row_reg["id"]] = row_reg
         effective_revision = None
         foreign_emitters, predecessor_overrides = (), {}
     reg = registrations.get(selector.registration_id)
@@ -105,8 +108,16 @@ def resolve_registration(
         or _held(emitter, disabled_ids, predecessor_overrides)
     ):
         raise TaskError("relevance companion emitter is unavailable or disabled by operator override")
-    if spec.get("task_output") != "json" or not spec.get("command"):
-        raise TaskError("relevance requires a task-authoring command emitter")
+    is_command_emitter = spec.get("task_output") == "json" and bool(spec.get("command"))
+    is_pr_service_emitter = (
+        isinstance(spec.get("pr_service_reviewer"), dict)
+        and isinstance(spec.get("relevance"), dict)
+        and spec["relevance"].get("builtin") == "pr_service_reviewer"
+    )
+    if not is_command_emitter and not is_pr_service_emitter:
+        raise TaskError(
+            "relevance requires a task-authoring command emitter or built-in pr_service_reviewer emitter"
+        )
     if reg["kind"] == RegistrationKind.EVALUATOR:
         from .verification import _evaluator_for_task
 
@@ -129,18 +140,20 @@ def resolve_registration(
     from .task_relevance_contract import emitter_spec_revision
 
     return ResolvedRelevanceScope(
-        (task.repo, task.source, task.origin_ref), effective_revision, emitter_spec_revision(spec),
+        (str(task.repo or ""), str(task.source or ""), str(task.origin_ref or "")),
+        effective_revision,
+        emitter_spec_revision(spec),
     )
 
 
-def _local_active(reg: dict, selector: RelevanceRegistration) -> bool:
-    return (
+def _local_active(reg: dict[str, Any], selector: RelevanceRegistration) -> bool:
+    return bool(
         reg["status"] == RegistrationStatus.ACTIVE
         and reg["machine"] == selector.machine and reg["env"] == selector.env
     )
 
 
-def _held(reg: dict, disabled_ids: frozenset[str], predecessors: dict[str, frozenset[str]]) -> bool:
+def _held(reg: dict[str, Any], disabled_ids: frozenset[str], predecessors: dict[str, frozenset[str]]) -> bool:
     return bool((
         registration_override_ids(reg) | predecessors.get(reg["id"], frozenset())
     ) & disabled_ids)

@@ -6,12 +6,17 @@ module-size ceiling.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
+import ssl
+import threading
 import time
+from collections.abc import Callable, Iterable, Iterator
 from typing import Any
 from urllib.parse import urlsplit
 
+import httpcore
 import httpx
 
 
@@ -131,6 +136,103 @@ def forget_rejected_credentials(response: httpx.Response) -> None:
     forget_presented(presented_credentials(response.request))
 
 
+def _clamp_stream_timeout(
+    timeout: float | None,
+    remaining_fn: Callable[[], float | None],
+    exc_type: type[httpcore.TimeoutException],
+) -> float | None:
+    remaining = remaining_fn()
+    if remaining is None:
+        return timeout
+    if remaining <= 0.0:
+        raise exc_type("dispatch request deadline exceeded")
+    return remaining if timeout is None else min(timeout, remaining)
+
+
+class _DeadlineNetworkStream(httpcore.NetworkStream):
+    """Wraps an ``httpcore.NetworkStream`` to enforce an absolute monotonic deadline on every socket I/O."""
+
+    def __init__(
+        self,
+        stream: httpcore.NetworkStream,
+        remaining_fn: Callable[[], float | None],
+    ) -> None:
+        self._stream = stream
+        self._remaining = remaining_fn
+
+    def read(self, max_bytes: int, timeout: float | None = None) -> bytes:
+        eff = _clamp_stream_timeout(timeout, self._remaining, httpcore.ReadTimeout)
+        return self._stream.read(max_bytes, timeout=eff)
+
+    def write(self, buffer: bytes, timeout: float | None = None) -> None:
+        eff = _clamp_stream_timeout(timeout, self._remaining, httpcore.WriteTimeout)
+        self._stream.write(buffer, timeout=eff)
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def start_tls(
+        self,
+        ssl_context: ssl.SSLContext,
+        server_hostname: str | None = None,
+        timeout: float | None = None,
+    ) -> httpcore.NetworkStream:
+        eff = _clamp_stream_timeout(timeout, self._remaining, httpcore.ConnectTimeout)
+        tls_stream = self._stream.start_tls(
+            ssl_context, server_hostname=server_hostname, timeout=eff,
+        )
+        return _DeadlineNetworkStream(tls_stream, self._remaining)
+
+    def get_extra_info(self, info: str) -> Any:
+        return self._stream.get_extra_info(info)
+
+
+class _DeadlineNetworkBackend(httpcore.NetworkBackend):
+    """Wraps an ``httpcore.NetworkBackend`` so fresh and pooled streams honor ``ConnectRetryClient.deadline_scope``."""
+
+    def __init__(
+        self,
+        inner: httpcore.NetworkBackend,
+        remaining_fn: Callable[[], float | None],
+    ) -> None:
+        self._inner = inner
+        self._remaining = remaining_fn
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.NetworkStream:
+        eff = _clamp_stream_timeout(timeout, self._remaining, httpcore.ConnectTimeout)
+        stream = self._inner.connect_tcp(
+            host,
+            port,
+            timeout=eff,
+            local_address=local_address,
+            socket_options=socket_options,
+        )
+        return _DeadlineNetworkStream(stream, self._remaining)
+
+    def connect_unix_socket(
+        self,
+        path: str,
+        timeout: float | None = None,
+        socket_options: Iterable[Any] | None = None,
+    ) -> httpcore.NetworkStream:
+        eff = _clamp_stream_timeout(timeout, self._remaining, httpcore.ConnectTimeout)
+        stream = self._inner.connect_unix_socket(
+            path, timeout=eff, socket_options=socket_options,
+        )
+        return _DeadlineNetworkStream(stream, self._remaining)
+
+    def sleep(self, seconds: float) -> None:
+        eff = _clamp_stream_timeout(seconds, self._remaining, httpcore.PoolTimeout)
+        self._inner.sleep(seconds if eff is None else eff)
+
+
 class ConnectRetryClient(httpx.Client):
     """``httpx.Client`` that retries a bare connect failure a bounded number
     of times before giving up.
@@ -154,16 +256,114 @@ class ConnectRetryClient(httpx.Client):
         self._connect_retries = (
             connect_retries if connect_retries is not None else default_connect_retries()
         )
+        self._deadline_local = threading.local()
+        self._install_deadline_backends()
+
+    def _install_deadline_backends(self) -> None:
+        transports: list[Any] = [self._transport, *self._mounts.values()]
+        for transport in transports:
+            pool = getattr(transport, "_pool", None)
+            backend = getattr(pool, "_network_backend", None)
+            if (
+                pool is not None
+                and isinstance(backend, httpcore.NetworkBackend)
+                and not isinstance(backend, _DeadlineNetworkBackend)
+            ):
+                pool._network_backend = _DeadlineNetworkBackend(
+                    backend, self.remaining_deadline,
+                )
+
+    def _deadline_stack(self) -> list[tuple[float, Callable[[], float]]]:
+        stack: list[tuple[float, Callable[[], float]]] | None = getattr(
+            self._deadline_local, "stack", None,
+        )
+        if stack is None:
+            stack = []
+            self._deadline_local.stack = stack
+        return stack
+
+    def remaining_deadline(self) -> float | None:
+        """Remaining monotonic seconds in the tightest active deadline scope, or None."""
+        stack: list[tuple[float, Callable[[], float]]] | None = getattr(
+            self._deadline_local, "stack", None,
+        )
+        if not stack:
+            return None
+        return float(min(deadline - monotonic() for deadline, monotonic in stack))
+
+    @contextlib.contextmanager
+    def deadline_scope(
+        self,
+        deadline: float,
+        *,
+        monotonic: Callable[[], float] = time.monotonic,
+    ) -> Iterator[None]:
+        """Bound every request and retry on this thread by an absolute monotonic deadline."""
+        stack = self._deadline_stack()
+        stack.append((deadline, monotonic))
+        try:
+            yield
+        finally:
+            stack.pop()
+
+    def _clamp_request_timeout(
+        self,
+        request: httpx.Request,
+        base_timeout: dict[str, float | None],
+        remaining: float,
+    ) -> None:
+        clamped: dict[str, float | None] = {}
+        for key in ("connect", "read", "write", "pool"):
+            val = base_timeout.get(key)
+            clamped[key] = remaining if val is None else min(float(val), remaining)
+        request.extensions = {**request.extensions, "timeout": clamped}
 
     def send(self, request: httpx.Request, **kwargs: Any) -> httpx.Response:
         attempts = self._connect_retries + 1
         delay = 0.1
+        has_deadline = self.remaining_deadline() is not None
+        orig_ext_timeout = request.extensions.get("timeout")
+        base_timeout: dict[str, float | None] = (
+            dict(orig_ext_timeout)
+            if isinstance(orig_ext_timeout, dict)
+            else self.timeout.as_dict()
+        )
+        caller_stream = bool(kwargs.get("stream", False))
         for attempt in range(attempts):
+            remaining = self.remaining_deadline()
+            if remaining is not None:
+                if remaining <= 0.0:
+                    raise httpx.ReadTimeout(
+                        "dispatch request deadline exceeded", request=request,
+                    )
+                self._clamp_request_timeout(request, base_timeout, remaining)
             try:
-                response = super().send(request, **kwargs)
+                if has_deadline and not caller_stream:
+                    response = super().send(request, **{**kwargs, "stream": True})
+                    try:
+                        chunks: list[bytes] = []
+                        for chunk in response.iter_bytes():
+                            chunks.append(chunk)
+                            rem_body = self.remaining_deadline()
+                            if rem_body is not None and rem_body <= 0.0:
+                                raise httpx.ReadTimeout(
+                                    "dispatch request deadline exceeded",
+                                    request=request,
+                                )
+                        response._content = b"".join(chunks)
+                    except BaseException:
+                        response.close()
+                        raise
+                else:
+                    response = super().send(request, **kwargs)
             except httpx.ConnectError:
                 if attempt == attempts - 1:
                     raise
+                rem_retry = self.remaining_deadline()
+                if rem_retry is not None and rem_retry <= delay:
+                    raise httpx.ConnectTimeout(
+                        "dispatch request deadline exceeded", request=request,
+                    ) from None
                 time.sleep(delay)
                 delay = min(delay * 2, 1.0)
                 continue

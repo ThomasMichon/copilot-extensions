@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import time
+from typing import Any
 
 from . import registrar_discovery as rd
 from .config import overrides_path
@@ -41,12 +42,16 @@ TEMPLATE_METADATA = {
     "effort-builder": ("Effort builder", "Turn repository issues into tracked implementation efforts."),
     "effort-driver": ("Effort driver", "Drive tracked efforts through their planned work and validation."),
     "reviewer": ("Pull request reviewer", "Discover, review and evaluate repository pull requests."),
+    "pr-reviewer": (
+        "PR service reviewer",
+        "Subscribe to an agent-pull-requests service endpoint to create, steer and evaluate pull request review tasks.",
+    ),
     "conflict-resolution": ("Pull request conflict resolver", "Reconcile conflicted pull requests under the repository's landing policy."),
 }
 TEMPLATE_DESCRIPTIONS = {name: description for name, (_, description) in TEMPLATE_METADATA.items()}
 
 
-def _fields(name: str, document: dict, repo_root: str = "") -> list[dict]:
+def _fields(name: str, document: dict[str, Any], repo_root: str = "") -> list[dict[str, Any]]:
     return [
         {"name": "name", "type": "text", "label": "Unique local instance name (immutable)", "default": name},
         {"name": "declaration", "type": "textarea", "label": "Complete declaration JSON", "default": json.dumps(document, indent=2)},
@@ -54,24 +59,34 @@ def _fields(name: str, document: dict, repo_root: str = "") -> list[dict]:
     ]
 
 
-def _template_defaults(fragment: dict) -> dict:
+def _template_defaults(fragment: dict[str, Any], *, name: str = "") -> dict[str, Any]:
     from .registrar_recipes import deep_merge
+    if name == "pr-reviewer":
+        return dict(deep_merge(fragment, {
+            "repo": "",
+            "task_label": "",
+            "pr_service": {
+                "target": "",
+                "reviewer": "",
+                "interval_seconds": 60,
+            },
+        }))
     if fragment["kind"] == "repository-issue-loop":
-        return deep_merge(fragment, {
+        return dict(deep_merge(fragment, {
             "repo": "", "source": "", "task_label": "", "cadence_seconds": 3600,
             "forge": {"provider": "github", "producer_login": ""},
             "reservation": {"label": "", "comment": True},
-        })
+        }))
     if fragment["kind"] == "reviewer-loop":
-        return deep_merge(fragment, {
+        return dict(deep_merge(fragment, {
             "repo": "", "task_label": "",
             "emitter": {"command": [], "interval_seconds": 60},
             "evaluator": {"evaluator_spec": {"rules": []}},
-        })
+        }))
     return fragment
 
 
-def _observation() -> dict:
+def _observation() -> dict[str, Any]:
     from .remote_dispatch import local_machine
     from .supervisor_registration import supervisor_lease_scope
     from .supervisor_status_io import read_status, runtime_status_path
@@ -85,7 +100,11 @@ def _observation() -> dict:
     return {"known": True, **payload}
 
 
-def _states(declarations: tuple, overrides: set, observed: dict) -> dict:
+def _states(
+    declarations: tuple[ProfileDeclaration, ...],
+    overrides: set[str],
+    observed: dict[str, Any],
+) -> dict[str, Any]:
     ids = [declared_registration_id(d) for d in declarations]
     disabled = [
         d for d in declarations
@@ -116,7 +135,7 @@ def _code_span(value: str) -> str:
     return f"{delimiter} {value} {delimiter}"
 
 
-def _cards(row: dict, body: str) -> dict:
+def _cards(row: dict[str, Any], body: str) -> dict[str, Any]:
     if row.get("operator_unsupported_reason"):
         body += "\n\nOperator controls unavailable: " + row["operator_unsupported_reason"]
     body += (
@@ -155,38 +174,55 @@ def _declared_routing(declaration: ProfileDeclaration) -> tuple[list[str], list[
         if not isinstance(repo, str):
             raise RegistrarError(f"{declaration.name}: declared repo scope must be text")
         return [repo], labels
+    if declaration.kind == "emitter" and spec.get("pr_service_reviewer") is not None:
+        pr_cfg = spec["pr_service_reviewer"]
+        if not isinstance(pr_cfg, Mapping):
+            raise RegistrarError(f"{declaration.name}: PR service reviewer routing requires an object")
+        pr_repo = pr_cfg.get("dispatch_repo")
+        if pr_repo is not None and not isinstance(pr_repo, str):
+            raise RegistrarError(f"{declaration.name}: declared repo scope must be text")
+        pr_label = pr_cfg.get("task_label")
+        if pr_label is not None and not isinstance(pr_label, str):
+            raise RegistrarError(f"{declaration.name}: declared task_label must be text")
+        return ([pr_repo] if pr_repo else []), ([pr_label] if pr_label else [])
     loop = next(
         (spec[key] for key in ("repository_issue_loop", "effort_driver_loop") if spec.get(key) is not None),
         None,
     ) if declaration.kind == "emitter" else None
-    if declaration.kind == "schedule":
-        entries = spec.get("schedules") or [spec]
-    else:
-        entries = [spec if loop is None else loop]
-    scopes = []
-    labels = []
+    raw_schedules = spec.get("schedules") if declaration.kind == "schedule" else None
+    entries: list[Any] = (
+        list(raw_schedules)
+        if declaration.kind == "schedule" and isinstance(raw_schedules, (list, tuple)) and raw_schedules
+        else ([spec] if declaration.kind == "schedule" else [spec if loop is None else loop])
+    )
+    scopes: list[str] = []
+    collected_labels: list[str] = []
     for entry in entries:
         if not isinstance(entry, Mapping):
             raise RegistrarError(f"{declaration.name}: routing metadata requires an object")
-        repo = "all" if declaration.kind == "evaluator" and entry.get("all_repos") else entry.get("repo")
+        entry_repo: Any = (
+            "all" if declaration.kind == "evaluator" and entry.get("all_repos") else entry.get("repo")
+        )
         if declaration.kind == "schedule":
-            repo = repo or spec.get("default_repo")
-        if repo is not None and not isinstance(repo, str):
+            entry_repo = entry_repo or spec.get("default_repo")
+        if entry_repo is not None and not isinstance(entry_repo, str):
             raise RegistrarError(f"{declaration.name}: declared repo scope must be text")
-        if repo:
-            scopes.append(repo)
-        selected_labels = [entry.get("task_label")] if loop is not None else entry.get("labels", ())
+        if entry_repo:
+            scopes.append(entry_repo)
+        selected_labels: Any = [entry.get("task_label")] if loop is not None else entry.get("labels", ())
         if selected_labels is None:
             selected_labels = ()
         if not isinstance(selected_labels, (list, tuple)) or any(
             not isinstance(label, str) for label in selected_labels
         ):
             raise RegistrarError(f"{declaration.name}: declared labels must be a list of text")
-        labels.extend(selected_labels)
-    return list(dict.fromkeys(scopes)), list(dict.fromkeys(labels))
+        collected_labels.extend(selected_labels)
+    return list(dict.fromkeys(scopes)), list(dict.fromkeys(collected_labels))
 
 
-def _component_metadata(declarations: tuple, *, basis: str, source_path: str | None = None) -> dict:
+def _component_metadata(
+    declarations: tuple[ProfileDeclaration, ...], *, basis: str, source_path: str | None = None,
+) -> dict[str, Any]:
     """Project registrar identity without exposing executable specs or environment."""
     components = []
     for declaration in declarations:
@@ -216,9 +252,9 @@ def _component_metadata(declarations: tuple, *, basis: str, source_path: str | N
 
 
 def _catalog_components(
-    declarations: tuple, *, basis: str, context: str, errors: list[str],
+    declarations: tuple[ProfileDeclaration, ...], *, basis: str, context: str, errors: list[str],
     source_path: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     try:
         return {
             **_component_metadata(declarations, basis=basis, source_path=source_path),
@@ -233,9 +269,9 @@ def _catalog_components(
         }
 
 
-def builtin_template_rows() -> list[dict]:
+def builtin_template_rows() -> list[dict[str, Any]]:
     from .worker_operator_inputs import builtin_fields, project
-    rows = []
+    rows: list[dict[str, Any]] = []
     for name, fragment in templates().items():
         kind = fragment["kind"]
         title, description = TEMPLATE_METADATA[name]
@@ -244,6 +280,8 @@ def builtin_template_rows() -> list[dict]:
             + ("Requires repository root, repo, source, task_label, cadence_seconds, forge "
                "identity, reservation and any referenced evaluator/worker identity dependencies."
                if kind == "repository-issue-loop" else
+               "Requires repo, task_label, pr_service (target, reviewer) and pool body inputs."
+               if name == "pr-reviewer" else
                "Requires complete emitter discovery/evaluator policy and pool inputs."
                if kind == "reviewer-loop" else
                "Choose watched labels, placement/filter, capacity and worker body.")
@@ -261,7 +299,7 @@ def builtin_template_rows() -> list[dict]:
             "enabled": "not-instantiated", "activity": "not-applicable",
             "editable": "false", "instantiable": "true", "prerequisites": prerequisite,
             "dependency_status": "inputs-required", "dependency_errors": [],
-            "revision": digest(fragment), "fields": _fields("", _template_defaults(fragment)),
+            "revision": digest(fragment), "fields": _fields("", _template_defaults(fragment, name=name)),
             "kind": kind, "components": [], "components_basis": "template",
         }, f"Template: {name}\n\n{prerequisite}\n\nValidation refuses missing inputs/dependencies "
            "before saving or publishing. The template/source remains unchanged.")
@@ -272,7 +310,7 @@ def builtin_template_rows() -> list[dict]:
     return rows
 
 
-def catalog() -> dict:
+def catalog() -> dict[str, Any]:
     """No mkdir, network clients, mutation, service ensure, or task access."""
     from functools import cache
     from plugin_activation import resolve_active_plugins
@@ -282,7 +320,7 @@ def catalog() -> dict:
     from .repository_resources import RepositoryResourceSnapshot
 
     activation = cache(resolve_active_plugins)
-    errors = []
+    errors: list[str] = []
     records = read_records(errors=errors)
     report = rd.RegistrarSources(activation_source=activation).refresh(emit_warnings=False)
     errors.extend(str(finding) for finding in report.combined.findings)
@@ -290,12 +328,12 @@ def catalog() -> dict:
         errors.append(report.trusted_error)
     overrides = overridden_off_ids(load_overrides(overrides_path()))
     observed = _observation()
-    definitions = {}
+    definitions: dict[str, Any] = {}
     resources = RepositoryResourceSnapshot(execution=False)
     provider_rows, template_discovery = discover_templates(
         activation(), _definitions=definitions, snapshot=resources,
     )
-    rows = []
+    rows: list[dict[str, Any]] = []
     for index, error in enumerate(errors):
         rows.append(_cards({
             "id": f"discovery-error:{index}", "title": "Discovery requires repair",
@@ -305,11 +343,11 @@ def catalog() -> dict:
             "provenance": "registrar discovery",
             "kind": "error", "components": [], "components_basis": "unknown",
         }, error + "\n\nRun registrar doctor; unsafe mutations are refused."))
-    local_names = set()
+    local_names: set[str] = set()
     for record in records:
         conf = record["configuration"]
-        draft_errors = []
-        declarations = ()
+        draft_errors: list[str] = []
+        declarations: tuple[ProfileDeclaration, ...] = ()
         try:
             _, declarations = validate_configuration(
                 record["name"], conf["declaration"], conf["repo_root"], snapshot=resources,
@@ -322,15 +360,15 @@ def catalog() -> dict:
         except RegistrarError as exc:
             draft_errors.append(str(exc))
         publication = active_dir() / f"{record['name']}.json"
-        active_conf = None
-        active_declarations = ()
-        publication_errors = []
+        active_conf: dict[str, Any] | None = None
+        active_declarations: tuple[ProfileDeclaration, ...] = ()
+        publication_errors: list[str] = []
         try:
             from .worker_instances import _regular
             _regular(publication)
             if publication.exists():
                 payload = rd._decode(publication.read_text(encoding="utf-8"), ".json", where=str(publication))
-                loaded_conf = (
+                loaded_conf: dict[str, Any] = (
                     {"declaration": payload.get("configuration"), "repo_root": payload.get("repo_root", "")}
                     if payload.get("kind") == "user-worker-instance"
                     else {"declaration": payload, "repo_root": ""}
@@ -343,14 +381,14 @@ def catalog() -> dict:
         except (RegistrarError, OSError, UnicodeError) as exc:
             publication_errors.append(f"{publication}: cannot read published configuration: {exc}")
             errors.extend(publication_errors)
-        local_names.update(d.name for d in (*declarations, *active_declarations))
+        local_names.update(decl.name for decl in (*declarations, *active_declarations))
         runtime_declarations = active_declarations if active_conf is not None else declarations
         state = _states(runtime_declarations, overrides, observed)
         discovered_names = {
-            d.name for d in report.combined.declarations if d.owner == OWNER
+            decl.name for decl in report.combined.declarations if decl.owner == OWNER
         }
         discovered = bool(active_declarations) and all(
-            d.name in discovered_names for d in active_declarations
+            decl.name in discovered_names for decl in active_declarations
         )
         published_revision = digest(active_conf) if active_conf is not None else None
         display_document = (active_conf or conf)["declaration"]
@@ -358,7 +396,7 @@ def catalog() -> dict:
             title = _load_title(display_document.get("title"))
         except RegistrarError:
             title = None
-        row = {
+        row: dict[str, Any] = {
             "id": record["id"], "name": record["name"], "title": title or record["name"],
             "group": "Configured",
             "description": display_document.get("description") or "User-local worker instance",
@@ -374,7 +412,7 @@ def catalog() -> dict:
             else "modified" if active_conf is not None else "unpublished",
             "draft_statistics": {
                 "declarations": len(declarations),
-                "lanes": sum(d.concurrency for d in declarations if d.kind == "supervised-lane"),
+                "lanes": sum(decl.concurrency for decl in declarations if decl.kind == "supervised-lane"),
             },
             "pool_toggleable": str(
                 not errors and discovered and len(runtime_declarations) == 1
@@ -529,7 +567,7 @@ def command(args: argparse.Namespace) -> int:
         return 2
 
 
-def register_commands(sub) -> None:
+def register_commands(sub: Any) -> None:
     listing = sub.add_parser("catalog", help="read-only local worker instances, source declarations and templates")
     listing.add_argument("--stream", action="store_true", help="stream known templates before source discovery")
     listing.set_defaults(func=command)

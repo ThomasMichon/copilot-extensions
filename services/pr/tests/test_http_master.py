@@ -198,9 +198,9 @@ def test_http_master_security_boundaries_and_local_socket_reader() -> None:
         assert exc2.value.code == 403
         exc2.value.close()
 
-        # Non-read operation -> 405.
+        # Unsupported operation -> 405.
         req_write = urllib.request.Request(
-            server.url + "/v1/repositories/project/subscribe",
+            server.url + "/v1/repositories/project/delete",
             data=b"{}",
             headers={
                 custom_header: "secret-cap-value",
@@ -416,3 +416,103 @@ def test_serve_master_sanitizes_capability_command_timeout(
     captured = capsys.readouterr()
     assert "serve-master unavailable (ValueError)" in captured.err
     assert secret_arg not in captured.err and secret_arg not in captured.out
+
+
+def test_http_master_exposes_subscriptions_and_structured_protocol_errors() -> None:
+    now = int(time.time())
+
+    class _SubReader(_StubReader):
+        def request(self, operation: str, payload: dict[str, Any]) -> dict[str, Any]:
+            self.calls.append((operation, dict(payload)))
+            if operation == "subscribe":
+                return {
+                    "registration_id": "reg-sub-1",
+                    "expires_at": self.now + int(payload["ttl"]),
+                    "cursor": 10,
+                }
+            if operation == "events":
+                if payload.get("after") == 1:
+                    raise ValueError("repository_history_gap")
+                if payload.get("registration_id") == "reg-missing":
+                    raise ValueError("repository_registration_not_found")
+                return {
+                    "events": [
+                        {"sequence": 11, "event_id": "evt-11", "number": 7, "kind": "pr_updated"}
+                    ],
+                    "more": False,
+                }
+            if operation == "acknowledge":
+                return {"acknowledged": 11}
+            if operation == "cancel":
+                return {"cancelled": True}
+            return super().request(operation, payload)
+
+    reader = _SubReader("project", now)
+    server = HttpMasterServer(
+        HttpMasterConfig(
+            namespace="pr-master-ns",
+            targets=("project",),
+            host="127.0.0.1",
+            port=0,
+            require_capability=False,
+        ),
+        lambda _t: reader,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with urllib.request.urlopen(
+            server.url + "/v1/repositories/project/capabilities", timeout=5,
+        ) as resp:
+            caps = json.loads(resp.read().decode("utf-8"))
+        assert caps["subscriptions"]["protocol"] == REPOSITORY_PROTOCOL
+        assert set(caps["subscriptions"]["operations"]) == {
+            "subscribe", "inspect-request", "inspect", "events", "acknowledge", "cancel",
+        }
+
+        def post(op: str, req_body: dict[str, Any]) -> dict[str, Any]:
+            envelope = {
+                "protocol": caps["protocol"],
+                "namespace": caps["namespace"],
+                "repository_key": caps["repository_key"],
+                "request": req_body,
+            }
+            req = urllib.request.Request(
+                f"{server.url}/v1/repositories/project/{op}",
+                data=json.dumps(envelope).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                loaded: dict[str, Any] = json.loads(r.read().decode("utf-8"))
+                return loaded
+
+        sub_out = post("subscribe", {"request_id": "req-1", "ttl": 600})
+        assert sub_out["result"]["registration_id"] == "reg-sub-1"
+
+        ev_out = post("events", {"registration_id": "reg-sub-1", "after": 10, "limit": 20})
+        assert ev_out["result"]["events"][0]["event_id"] == "evt-11"
+
+        ack_out = post("acknowledge", {"registration_id": "reg-sub-1", "event_id": "evt-11"})
+        assert ack_out["result"]["acknowledged"] == 11
+
+        # Structured 410 history gap and 404 registration not found propagate cleanly.
+        with pytest.raises(urllib.error.HTTPError) as gap_exc:
+            post("events", {"registration_id": "reg-sub-1", "after": 1, "limit": 20})
+        assert gap_exc.value.code == 410
+        assert json.loads(gap_exc.value.read().decode("utf-8"))["error"] == "repository_history_gap"
+
+        with pytest.raises(urllib.error.HTTPError) as miss_exc:
+            post("events", {"registration_id": "reg-missing", "after": 10, "limit": 20})
+        assert miss_exc.value.code == 404
+        assert (
+            json.loads(miss_exc.value.read().decode("utf-8"))["error"]
+            == "repository_registration_not_found"
+        )
+
+        cancel_out = post("cancel", {"registration_id": "reg-sub-1"})
+        assert cancel_out["result"]["cancelled"] is True
+    finally:
+        server.close()
+        thread.join(timeout=5)
+
