@@ -262,3 +262,202 @@ def test_runtime_source_prepare_locks_active_worktree_lease_footprint(
     assert first_standing_lock < first_standing_validate
 
 
+def test_prepare_suite_uses_active_worktree_lease_instead_of_main(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import engine_client as ec
+    from worktree_manager import runtime_source_config as rsc
+    from worktree_manager import runtime_source_prepare as rsp
+    from worktree_manager import runtime_source_update as rsu
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("WORKTREE_MANAGER_ROOT", str(tmp_path / "manager"))
+    monkeypatch.delenv(pf.OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    cfg_root = tmp_path / ".copilot-extensions"
+    cfg_root.mkdir()
+    monkeypatch.setattr(pf, "default_override_root", lambda: cfg_root)
+    leased = _make_local_footprint(tmp_path / "leased", commit="2" * 40)
+    main_seed = "9" * 40
+    (leased / "generations" / "gen-1" / "install-source.json").write_text(
+        json.dumps({"source_commit": "2" * 40, "source_tree": "b" * 40, "main_head": main_seed}),
+        encoding="utf-8",
+    )
+    now = datetime.now(timezone.utc)
+    (cfg_root / LEASE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": LEASE_SCHEMA,
+            "version": LEASE_VERSION,
+            "lease_id": "suitelease1",
+            "path": str(leased),
+            "owner_ref": "host/repo/wt-a",
+            "worktree_id": "wt-a",
+            "acquired_at": _fmt(now - timedelta(minutes=1)),
+            "expires_at": _fmt(now + timedelta(hours=2)),
+        }),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(rsu, "configured_source", lambda: rsc.RuntimeSource("marketplace"))
+    monkeypatch.setattr(rsu, "_on_profile_new_footprint", lambda: True)
+    monkeypatch.setattr(ec, "engine_base_command", lambda: ["agent-worktrees"])
+    monkeypatch.setattr(
+        ec,
+        "run_json",
+        lambda *_a, **_kw: {
+            "contract": 1,
+            "runtime_sources": {
+                "schema": rsu.SCHEMA,
+                "version": rsu.CONTRACT,
+                "application_footprint_targeting": 1,
+                "application_profiles": {},
+            },
+            "entries": [{
+                "id": "agent-worktrees",
+                "title": "agent-worktrees",
+                "kind": "universal",
+                "enabled": "active",
+                "installed": True,
+                "payload": "1",
+                "selected": "1",
+                "running": "1",
+                "source": "marketplace",
+                "updatable": True,
+                "limitation": "",
+            }],
+        },
+    )
+    fake_tool = tmp_path / "tools" / "prepare_runtime_source.py"
+    fake_tool.parent.mkdir(parents=True)
+    fake_tool.write_text("# stub\n", encoding="utf-8")
+    monkeypatch.setattr(rsu, "_preparer", lambda: fake_tool)
+    monkeypatch.setattr(rsp, "_load_local_promoted_fs", lambda _tool: None)
+    monkeypatch.setattr(
+        rsu,
+        "acquire",
+        lambda *_a, **_kw: pytest.fail("prepare_suite must not acquire standing main while a lease is active"),
+    )
+
+    prepared_calls: list[tuple[Path, tuple[str, ...], str]] = []
+
+    def _fake_prepare_local_apps(
+        _tool: Path,
+        local_folder: Path,
+        names: tuple[str, ...],
+        output: Path,
+        *,
+        commit: str,
+        deadline: float,
+        environment: dict[str, str] | None = None,
+        extras: dict[str, tuple[str, ...]] | None = None,
+    ) -> dict[str, Path]:
+        del deadline, environment, extras
+        prepared_calls.append((local_folder.resolve(), names, commit))
+        out: dict[str, Path] = {}
+        for name in names:
+            snap = output / name / "profile" / "snapshot"
+            snap.mkdir(parents=True, exist_ok=True)
+            (snap / "install-source.json").write_text(
+                json.dumps({"source_commit": commit, "source_tree": "b" * 40, "main_head": main_seed}),
+                encoding="utf-8",
+            )
+            out[name] = snap
+        return out
+
+    monkeypatch.setattr(rsu, "prepare_local_applications", _fake_prepare_local_apps)
+
+    suite = rsu.prepare_suite(None, ["update"])
+    assert prepared_calls == [((leased / "generations" / "gen-1").resolve(), ("agent-worktrees",), "2" * 40)]
+    assert suite.arguments[:2] == ["update", "--runtime-sources"]
+    packet = json.loads(suite.arguments[2])
+    assert packet["source"] == {"commit": "2" * 40, "tree": "b" * 40, "main_seed": main_seed}
+    assert packet["sources"]["agent-worktrees"]["snapshot"].endswith("/agent-worktrees/profile/snapshot")
+
+
+def test_engine_update_process_forwards_active_lease_to_require_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+    from worktree_manager import engine_toolchain_context as etc
+    from worktree_manager import engine_update_process as eup
+    from worktree_manager import picker_review
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.delenv(pf.OVERRIDE_ENV, raising=False)
+
+    cfg_root = tmp_path / ".copilot-extensions"
+    cfg_root.mkdir()
+    monkeypatch.setattr(pf, "default_override_root", lambda: cfg_root)
+    leased = _make_local_footprint(tmp_path / "leased", commit="2" * 40)
+    explicit = _make_local_footprint(tmp_path / "explicit", commit="3" * 40)
+
+    monkeypatch.setattr(picker_review, "require_writable", lambda: None)
+    seen_require_envs: list[str | None] = []
+    seen_spawn_envs: list[str | None] = []
+
+    def _record_require(
+        _project: str | None, _args: list[str], _cmd: list[str], env: dict[str, str],
+    ) -> None:
+        seen_require_envs.append(env.get(pf.OVERRIDE_ENV))
+
+    def _fake_run(_cmd: list[str], **kw: object) -> SimpleNamespace:
+        env = kw.get("env")
+        assert isinstance(env, dict)
+        seen_spawn_envs.append(env.get(pf.OVERRIDE_ENV))
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(etc, "require_context", _record_require)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    # 1. Active lease is injected before require_context() and into the child engine env.
+    now = datetime.now(timezone.utc)
+    (cfg_root / LEASE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": LEASE_SCHEMA,
+            "version": LEASE_VERSION,
+            "lease_id": "ctxlease1",
+            "path": str(leased),
+            "owner_ref": "host/repo/wt-a",
+            "worktree_id": "wt-a",
+            "acquired_at": _fmt(now - timedelta(minutes=1)),
+            "expires_at": _fmt(now + timedelta(hours=2)),
+        }),
+        encoding="utf-8",
+    )
+    rc = eup.run_engine_passthrough(None, ["update"], engine_command=["agent-worktrees"])
+    assert rc == 0
+    assert seen_require_envs[-1] == str(leased)
+    assert seen_spawn_envs[-1] == str(leased)
+
+    # 2. Explicit env var still outranks the active lease.
+    rc2 = eup.run_engine_passthrough(
+        None, ["update"], environment={pf.OVERRIDE_ENV: str(explicit)}, engine_command=["agent-worktrees"],
+    )
+    assert rc2 == 0
+    assert seen_require_envs[-1] == str(explicit)
+    assert seen_spawn_envs[-1] == str(explicit)
+
+    # 3. Expired lease is NOT injected.
+    (cfg_root / LEASE_FILE_NAME).write_text(
+        json.dumps({
+            "schema": LEASE_SCHEMA,
+            "version": LEASE_VERSION,
+            "lease_id": "ctxlease1",
+            "path": str(leased),
+            "owner_ref": "host/repo/wt-a",
+            "worktree_id": "wt-a",
+            "acquired_at": _fmt(now - timedelta(hours=3)),
+            "expires_at": _fmt(now - timedelta(minutes=1)),
+        }),
+        encoding="utf-8",
+    )
+    rc3 = eup.run_engine_passthrough(None, ["update"], engine_command=["agent-worktrees"])
+    assert rc3 == 0
+    assert seen_require_envs[-1] is None
+    assert seen_spawn_envs[-1] is None
+
+

@@ -15,8 +15,8 @@ def run_engine_passthrough(
     engine_command: list[str] | None = None,
 ) -> int:
     """Run the exact selected engine with inherited stdio and no effectful retry."""
-    from . import engine_client as ec
-    from . import picker_review
+    from . import _promoted_footprint_lease, engine_client as ec
+    from . import picker_review, promoted_footprint
     from .engine_toolchain_context import require_context
     from .update_driver_cli import handoff_environment, handoff_launch_options
     from agent_procutil import no_window_kwargs
@@ -30,6 +30,20 @@ def run_engine_passthrough(
     cmd = [*base, *(["--project", project] if project else []), *args]
     handoff = handoff_environment(args)
     child_environment = ec._engine_environment() if environment is None else ec._engine_environment(environment)
+    # Translate a live, unexpired worktree deploy lease into the promoted-footprint request
+    # context at execution time (never persisted in queued requests) so require_context()
+    # negotiates promoted_footprint_request_context v1 with the selected engine.
+    if (
+        args[:1] == ["update"]
+        and "--auth-report" not in args
+        and not child_environment.get(promoted_footprint.OVERRIDE_ENV)
+    ):
+        leased_path = _promoted_footprint_lease.read_active_lease_path(
+            promoted_footprint.default_override_root(),
+            error_type=promoted_footprint.PromotedFootprintError,
+        )
+        if leased_path is not None:
+            child_environment = {**child_environment, promoted_footprint.OVERRIDE_ENV: str(leased_path)}
     require_context(project, args, list(base), child_environment)
     headless_options: dict[str, Any] = no_window_kwargs() if headless else {}
     if headless and os.name == "nt":

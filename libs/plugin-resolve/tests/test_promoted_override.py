@@ -484,4 +484,41 @@ def test_write_promoted_footprint_lease_handles_partial_os_write(
     assert fallback is not None and fallback.footprint_root == leased.resolve()
 
 
+def test_same_second_lease_rewrites_emit_distinct_revision_tokens(tmp_path: Path) -> None:
+    from plugin_resolve import (
+        read_promoted_footprint_lease,
+        write_promoted_footprint_lease,
+    )
+
+    cfg_root = tmp_path / "suite"
+    cfg_root.mkdir()
+    leased = _make_footprint(tmp_path / "leased")
+    fixed_now = 1_800_000_000.0
+    first = write_promoted_footprint_lease(
+        path=leased,
+        owner_ref="host/repo/wt-1",
+        worktree_id="wt-1",
+        ttl_seconds=600.0,
+        root=cfg_root,
+        lease_id="same-id-1",
+        acquired_at="2026-12-14T00:00:00Z",
+        now=fixed_now,
+    )
+    second = write_promoted_footprint_lease(
+        path=leased,
+        owner_ref="host/repo/wt-1",
+        worktree_id="wt-1",
+        ttl_seconds=600.0,
+        root=cfg_root,
+        lease_id="same-id-1",
+        acquired_at="2026-12-14T00:00:00Z",
+        now=fixed_now,
+    )
+    assert first.revision is not None and second.revision is not None
+    assert first.revision != second.revision
+    assert first.expires_at == second.expires_at
+    assert first.renewed_at == second.renewed_at
+    assert read_promoted_footprint_lease(cfg_root) == second
+
+
 

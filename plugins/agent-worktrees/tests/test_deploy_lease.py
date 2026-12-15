@@ -680,3 +680,47 @@ def test_safe_replace_rollback_directory_and_mixed_version_update_env(
         )
     assert any(c.ref == f"deploy-lease:{active_lease.lease_id}" and c.is_unsettled for c in tracking.load_record(tmp_path / "tracking" / "wt-a.yaml").resources)
 
+
+def test_deploy_lease_rejects_release_pipeline_checkout_without_promoted_manifest(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _setup_worktrees(tmp_path, monkeypatch)
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+    pipeline_only = tmp_path / "release-checkout"
+    (pipeline_only / ".github" / "plugin").mkdir(parents=True)
+    (pipeline_only / ".github" / "release-pipeline-state.json").write_text(
+        json.dumps({"last_promotion": {"dev_head": "a" * 40}}),
+        encoding="utf-8",
+    )
+    (pipeline_only / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-worktrees", "source": "./plugins/agent-worktrees"}],
+        }),
+        encoding="utf-8",
+    )
+    (pipeline_only / "plugins" / "agent-worktrees").mkdir(parents=True)
+    (pipeline_only / "plugins" / "agent-worktrees" / "plugin.json").write_text(
+        json.dumps({"name": "agent-worktrees"}), encoding="utf-8",
+    )
+
+    rc, res = _run_cli(
+        [
+            "acquire",
+            "--worktree",
+            "wt-a",
+            "--staging-dir",
+            str(pipeline_only),
+            "--suite-root",
+            str(suite_root),
+            "--json",
+        ],
+        capsys,
+    )
+    assert rc == 1
+    assert "promoted-footprint.json" in res["error"]
+    assert read_promoted_footprint_lease(suite_root) is None
+

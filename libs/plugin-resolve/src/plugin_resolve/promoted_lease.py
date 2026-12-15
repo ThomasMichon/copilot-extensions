@@ -136,6 +136,7 @@ class PromotedFootprintLease:
     expires_at: str
     acquired_at_epoch: float
     expires_at_epoch: float
+    revision: str | None = None
     renewed_at: str | None = None
     worktree_path: str | None = None
     source_commit: str | None = None
@@ -160,6 +161,8 @@ class PromotedFootprintLease:
             "acquired_at": self.acquired_at,
             "expires_at": self.expires_at,
         }
+        if self.revision is not None:
+            payload["revision"] = self.revision
         if self.renewed_at is not None:
             payload["renewed_at"] = self.renewed_at
         if self.worktree_path is not None:
@@ -211,6 +214,13 @@ def _parse_lease_dict(
         parsed.get("path"), field="path", check_fs=(check_target_fs and current < expires_epoch),
     )
 
+    revision: str | None = None
+    raw_revision = parsed.get("revision")
+    if raw_revision is not None:
+        if not isinstance(raw_revision, str) or _LEASE_ID_RE.fullmatch(raw_revision) is None:
+            raise PromotedLeaseError(f"{LEASE_FILE_NAME} revision must be a valid token")
+        revision = raw_revision
+
     worktree_path: str | None = None
     raw_wt_path = parsed.get("worktree_path")
     if raw_wt_path is not None:
@@ -237,6 +247,7 @@ def _parse_lease_dict(
         expires_at=expires_at,
         acquired_at_epoch=acquired_epoch,
         expires_at_epoch=expires_epoch,
+        revision=revision,
         renewed_at=renewed_at,
         worktree_path=worktree_path,
         source_commit=source_commit,
@@ -489,6 +500,7 @@ def write_promoted_footprint_lease(
         "schema": LEASE_SCHEMA,
         "version": LEASE_VERSION,
         "lease_id": eff_id,
+        "revision": secrets.token_hex(8),
         "path": str(Path(path).expanduser()),
         "owner_ref": owner_ref,
         "worktree_id": worktree_id,

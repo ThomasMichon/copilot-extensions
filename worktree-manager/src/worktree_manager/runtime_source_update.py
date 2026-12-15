@@ -17,7 +17,12 @@ from . import application_footprints
 from . import engine_client as ec
 from .runtime_source import ResolvedSource, acquire
 from .runtime_source_config import RuntimeSource, configured_source
-from .runtime_source_prepare import prepare_applications, preparer as _preparer
+from .runtime_source_prepare import (
+    prepare_applications,
+    prepare_local_applications,
+    preparer as _preparer,
+    resolve_leased_promoted_override,
+)
 from .self_install import default_root
 
 SCHEMA = "copilot-extensions.prepared-runtime-sources"
@@ -172,6 +177,27 @@ def _application_profiles(
     return result
 
 
+def _local_main_seed(
+    leased_target: Path,
+    snapshots: dict[str, Path],
+    manifest: dict[str, Any],
+    expected_commit: str,
+) -> str:
+    candidates = [*(snap / "install-source.json" for snap in snapshots.values()), leased_target / "install-source.json"]
+    for candidate in candidates:
+        try:
+            if candidate.is_symlink() or not candidate.is_file():
+                continue
+            data = json.loads(candidate.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        main_head = data.get("main_head") if isinstance(data, dict) else None
+        if isinstance(main_head, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", main_head):
+            return main_head
+    seed = manifest.get("main_seed")
+    return seed if isinstance(seed, str) and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", seed) else expected_commit
+
+
 def prepare_suite(
     project: str | None, arguments: list[str], *, environment: dict[str, str] | None = None,
     runtime_source: ResolvedSource | None = None,
@@ -209,14 +235,46 @@ def prepare_suite(
     tool = _preparer()
     output = default_root().absolute() / "runtime-sources" / "applications" / uuid.uuid4().hex
     deadline = time.monotonic() + _preparation_budget_seconds(len(names))
+    extras_map = {
+        name: tuple(profile["extras"])
+        for name, profile in profiles.items()
+        if profile is not None
+    }
+    if runtime_source is None:
+        with resolve_leased_promoted_override(tool, env=environment, deadline=deadline) as leased_override:
+            if leased_override is not None:
+                folder, metadata, leased_target = leased_override
+                if metadata.get("kind") == "local-promotion":
+                    manifest = metadata["manifest"]
+                    expected_commit = manifest["source_commit"]
+                    expected_tree = manifest["source_tree"]
+                    snapshots = prepare_local_applications(
+                        tool,
+                        leased_target,
+                        tuple(names),
+                        output,
+                        commit=expected_commit,
+                        deadline=deadline,
+                        environment=environment,
+                        extras=extras_map,
+                    )
+                    main_seed = _local_main_seed(leased_target, snapshots, manifest, expected_commit)
+                    records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in names}
+                    packet = json.dumps({
+                        "schema": SCHEMA,
+                        "version": CONTRACT,
+                        "source": {"commit": expected_commit, "tree": expected_tree, "main_seed": main_seed},
+                        "sources": records,
+                    }, sort_keys=True)
+                    return PreparedSuite([*arguments, "--runtime-sources", packet], command)
+                effective = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
     with (nullcontext(runtime_source) if runtime_source is not None else acquire(
         effective, environment=environment, deadline=deadline,
     )) as resolved:
         snapshots = prepare_applications(
             tool, resolved, tuple(names), output, deadline=deadline,
             environment=environment,
-            extras={name: tuple(profile["extras"]) for name, profile in profiles.items()
-                    if profile is not None},
+            extras=extras_map,
         )
     records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in names}
     packet = json.dumps({

@@ -234,7 +234,11 @@ def _load_local_promoted_fs(tool: Path) -> Any | None:
 
 @contextmanager
 def resolve_leased_promoted_override(
-    tool: Path | None, *, root: Path | None = None, deadline: float,
+    tool: Path | None,
+    *,
+    root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    deadline: float,
 ) -> Iterator[tuple[Path, dict[str, Any], Path] | None]:
     """Acquire the shared footprint lease BEFORE validating the selected promoted override."""
     from contextlib import ExitStack
@@ -243,7 +247,7 @@ def resolve_leased_promoted_override(
     with ExitStack() as stack:
         folder: Path | None = None
         for _attempt in range(3):
-            candidate = promoted_footprint.resolve_promoted_footprint_override_path(root=root)
+            candidate = promoted_footprint.resolve_promoted_footprint_override_path(root=root, env=env)
             if candidate is None:
                 yield None
                 return
@@ -253,7 +257,7 @@ def resolve_leased_promoted_override(
                     attempt_stack.enter_context(
                         module.hold_footprint_lease(candidate, exclusive=False, deadline=deadline)
                     )
-                rechecked = promoted_footprint.resolve_promoted_footprint_override_path(root=root)
+                rechecked = promoted_footprint.resolve_promoted_footprint_override_path(root=root, env=env)
                 if rechecked is None:
                     attempt_stack.close()
                     yield None
@@ -367,6 +371,83 @@ def prepare_local_footprint(
     if not reported or Path(native(Path(reported))) != Path(native(output / "footprint")):
         raise ValueError("Local application footprint preparer returned a different output")
     return output / "footprint"
+
+
+def prepare_local_applications(
+    tool: Path, local_folder: Path, names: tuple[str, ...], output: Path, *,
+    commit: str, deadline: float, environment: dict[str, str] | None = None,
+    extras: Mapping[str, tuple[str, ...]] | None = None,
+) -> dict[str, Path]:
+    """Prepare per-application snapshots from a validated local-promotion folder without GitHub calls."""
+    from .engine_environment import _engine_environment
+
+    if (
+        isinstance(deadline, bool) or not isinstance(deadline, (int, float))
+        or not math.isfinite(deadline) or deadline <= time.monotonic()
+    ):
+        raise ValueError("Local application preparation requires a live finite deadline")
+    if (
+        not names or len(names) > 64
+        or any(not isinstance(name, str) or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) is None
+               for name in names)
+        or len(set(names)) != len(names)
+        or not output.is_absolute()
+    ):
+        raise ValueError("Local application preparation requires a bounded portfolio and absolute output")
+    validated_extras = _validate_application_extras(names, extras)
+    provider = tool.parent / "bootstrap_manager_release.py"
+    if not provider.is_file():
+        raise ValueError("Manager local footprint preparation assets are unavailable")
+    engine = _runtime_installer().engine
+    native: Callable[[Path], str] = engine._native_retained_path
+    _ensure_private_parent(output, native=native)
+    snapshots: dict[str, Path] = {}
+    for name in names:
+        remaining = deadline - time.monotonic()
+        if not math.isfinite(remaining) or not 0 < remaining <= 7200:
+            raise ValueError("Local application preparation exceeded its live deadline")
+        component_out = output / name
+        command = [
+            native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+            "--local-promoted-footprint", str(local_folder),
+            "--commit", commit,
+            "--output", native(component_out),
+            "--component", name,
+            "--snapshot",
+            "--deadline", str(deadline),
+        ]
+        values = validated_extras.get(name, ())
+        if values:
+            if name == "agent-index" and set(values) == {"server", "store"}:
+                command.append("--index-host")
+            elif name == "chat-service" and set(values) == {"service"}:
+                command.append("--chat-host")
+            else:
+                raise ValueError(f"Local application preparation does not support extras for {name}: {values}")
+        result = engine.run_owned(
+            command, cwd=_windows_safe_cwd(provider),
+            env=_engine_environment(environment),
+            timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+        )
+        if (
+            not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
+            or time.monotonic() >= deadline
+        ):
+            raise ValueError(f"Local application preparation for {name} returned an over-budget receipt")
+        record = json.loads(result.stdout)
+        if (
+            not isinstance(record, dict) or set(record) != {"snapshot"}
+            or not isinstance(record["snapshot"], str)
+            or not Path(record["snapshot"]).is_absolute()
+            or ".." in Path(record["snapshot"]).parts
+        ):
+            raise ValueError(f"Local application preparer returned an invalid snapshot for {name}")
+        snapshot = Path(native(Path(record["snapshot"])))
+        expected = Path(native(component_out / "profile" / "snapshot"))
+        if snapshot != expected:
+            raise ValueError(f"Local application preparer returned a different snapshot for {name}")
+        snapshots[name] = snapshot
+    return snapshots
 
 
 def prepare(tool: Path, resolved: ResolvedSource, name: str, output: Path) -> dict[str, Any]:
