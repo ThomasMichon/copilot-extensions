@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 import asyncio
 import base64
 import ctypes
+import importlib
 import json
 import os
 import platform
@@ -15,6 +18,10 @@ import time
 from ctypes import wintypes
 from dataclasses import replace
 from pathlib import Path
+
+
+def _observer_module() -> Any:
+    return importlib.import_module("windows_proxy_probe")
 
 
 def require_hosted_windows() -> None:
@@ -47,7 +54,7 @@ def profile_text(proxy_command: str) -> str:
 
 class NativeCensus:
     def __init__(self) -> None:
-        self.kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        self.kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
         self.kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
         self.kernel.OpenProcess.restype = wintypes.HANDLE
         self.kernel.CloseHandle.argtypes = [wintypes.HANDLE]
@@ -64,7 +71,7 @@ class NativeCensus:
         self.kernel.IsProcessInJob.restype = wintypes.BOOL
         self.handles: dict[int, int] = {}
 
-    def pin(self, jobs: list) -> None:
+    def pin(self, jobs: list[Any]) -> None:
         class Members(ctypes.Structure):
             _fields_ = [
                 ("assigned", wintypes.DWORD), ("count", wintypes.DWORD),
@@ -76,7 +83,7 @@ class NativeCensus:
             if not self.kernel.QueryInformationJobObject(
                 int(job.handle), 3, ctypes.byref(members), ctypes.sizeof(members), None,
             ):
-                raise ctypes.WinError(ctypes.get_last_error())
+                raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
             if members.count > 64:
                 raise RuntimeError("Native fixture Job census exceeded its budget")
             for pid in members.pids[:members.count]:
@@ -84,11 +91,11 @@ class NativeCensus:
                     continue
                 handle = self.kernel.OpenProcess(0x100000 | 0x1000, False, pid)
                 if not handle:
-                    raise ctypes.WinError(ctypes.get_last_error())
+                    raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
                 member = wintypes.BOOL()
                 if not self.kernel.IsProcessInJob(handle, int(job.handle), ctypes.byref(member)):
                     self.kernel.CloseHandle(handle)
-                    raise ctypes.WinError(ctypes.get_last_error())
+                    raise getattr(ctypes, "WinError")(getattr(ctypes, "get_last_error")())
                 if not member.value:
                     self.kernel.CloseHandle(handle)
                     raise RuntimeError("Native fixture identity left its owning Job")
@@ -108,16 +115,16 @@ class NativeCensus:
 
 def serve_proxy(marker: Path) -> None:
     require_hosted_windows()
-    from windows_proxy_probe import serve_proxy as observe_console
+    observe_console = _observer_module().serve_proxy
 
     observe_console(marker)
     time.sleep(60)
 
 
-def window_identity(window: int) -> dict:
+def window_identity(window: int) -> dict[str, Any]:
     require_hosted_windows()
-    user = ctypes.WinDLL("user32", use_last_error=True)
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    user = getattr(ctypes, "WinDLL")("user32", use_last_error=True)
+    kernel = getattr(ctypes, "WinDLL")("kernel32", use_last_error=True)
     user.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
     user.GetWindowThreadProcessId.restype = wintypes.DWORD
     user.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
@@ -134,21 +141,21 @@ def window_identity(window: int) -> dict:
     evidence = {"window": window, "pid": pid.value, "class": name.value}
     handle = kernel.OpenProcess(0x1000, False, pid.value) if pid.value else None
     if not handle:
-        return {**evidence, "image_query_error": ctypes.get_last_error()}
+        return {**evidence, "image_query_error": getattr(ctypes, "get_last_error")()}
     try:
         image = ctypes.create_unicode_buffer(32768)
         size = wintypes.DWORD(len(image))
         if not kernel.QueryFullProcessImageNameW(handle, 0, image, ctypes.byref(size)):
-            return {**evidence, "image_query_error": ctypes.get_last_error()}
+            return {**evidence, "image_query_error": getattr(ctypes, "get_last_error")()}
         return {**evidence, "image": Path(image.value).name}
     finally:
         kernel.CloseHandle(handle)
 
 
-def observe_canary(console_python: Path) -> dict:
+def observe_canary(console_python: Path) -> dict[str, Any]:
     require_hosted_windows()
     from agent_procutil import spawn_sync_in_kill_on_close_job
-    from windows_proxy_probe import terminal_windows
+    terminal_windows = _observer_module().terminal_windows
 
     baseline = set(terminal_windows())
     process, job = spawn_sync_in_kill_on_close_job(
@@ -156,7 +163,7 @@ def observe_canary(console_python: Path) -> dict:
         require_job=True, allow_breakaway=False, stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         # headless-guard: allow hosted-only visible observer sensitivity control.
-        creationflags=subprocess.CREATE_NEW_CONSOLE,
+        creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE"),
     )
     if job is None:
         process.kill()
@@ -164,7 +171,7 @@ def observe_canary(console_python: Path) -> dict:
         raise RuntimeError("Observer canary has no native Job custody")
     try:
         deadline = time.monotonic() + 5
-        visible: dict[int, dict] = {}
+        visible: dict[int, dict[str, Any]] = {}
         while not visible:
             for window in set(terminal_windows()) - baseline:
                 identity = window_identity(window)
@@ -196,7 +203,7 @@ def observe_canary(console_python: Path) -> dict:
     return evidence
 
 
-async def verify_cached_profile_refresh(root: Path, client: Path) -> dict:
+async def verify_cached_profile_refresh(root: Path, client: Path) -> dict[str, Any]:
     require_hosted_windows()
     from ssh_manager.config_sources import SSHProfileSource, ssh_option
     from ssh_manager.proxy_jump import prepare_windows_launch
@@ -266,17 +273,20 @@ async def verify_cached_profile_refresh(root: Path, client: Path) -> dict:
     return evidence
 
 
-async def drive(root: Path) -> dict:
+async def drive(root: Path) -> dict[str, Any]:
     require_hosted_windows()
     from agent_ssh.probe import _probe_windows
-    from windows_proxy_probe import DESCRIPTOR_STATE, console_window, terminal_windows
+    observer = _observer_module()
+    DESCRIPTOR_STATE = observer.DESCRIPTOR_STATE
+    console_window = observer.console_window
+    terminal_windows = observer.terminal_windows
 
-    from ssh_manager import proxy
+    from ssh_manager import profile_probe, proxy
     from ssh_manager.config_sources import SSHProfileSource
     from ssh_manager.process import terminate_ssh_process_tree
 
     client = Path(os.environ["SSH_MANAGER_SELECTED_CLIENT"]).resolve(strict=True)
-    console_python = Path(sys._base_executable).with_name("python.exe")
+    console_python = Path(getattr(sys, "_base_executable")).with_name("python.exe")
     if not console_python.is_file():
         raise RuntimeError("The selected Python has no console-subsystem peer")
     canary = await asyncio.to_thread(observe_canary, console_python)
@@ -292,26 +302,39 @@ async def drive(root: Path) -> dict:
     original_spawn = proxy._ProxyBroker._spawn_child
     original_track = proxy._track_owner_job
     original_resolve = SSHProfileSource._resolve_effective_config
-    processes: dict[int, object] = {}
-    jobs: list = []
-    missing_jobs = []
+    original_probe = profile_probe.capture
+    processes: dict[int, asyncio.subprocess.Process] = {}
+    jobs: list[Any] = []
+    missing_jobs: list[Any] = []
     ssh_processes: set[int] = set()
     query_seconds: list[float] = []
+    version_queries = 0
 
-    def record_profile(self):
+    def record_profile(self: Any) -> Any:
         started = time.monotonic()
         try:
             return original_resolve(self)
         finally:
             query_seconds.append(time.monotonic() - started)
 
-    async def record_create(*args, **kwargs):
+    async def record_probe(arguments: Any, **kwargs: Any) -> Any:
+        nonlocal version_queries
+        started = time.monotonic()
+        try:
+            if arguments[1] == "-V":
+                version_queries += 1
+            return await original_probe(arguments, **kwargs)
+        finally:
+            if arguments[1] == "-G":
+                query_seconds.append(time.monotonic() - started)
+
+    async def record_create(*args: Any, **kwargs: Any) -> Any:
         process = await original_create(*args, **kwargs)
         processes[process.pid] = process
         ssh_processes.add(process.pid)
         return process
 
-    async def record_spawn(self):
+    async def record_spawn(self: Any) -> Any:
         process, job = await original_spawn(self)
         processes[process.pid] = process
         if self._ssh_route is None:
@@ -321,23 +344,23 @@ async def drive(root: Path) -> dict:
                 jobs.append(job)
         return process, job
 
-    def record_track(process, job):
+    def record_track(process: Any, job_handle: Any) -> None:
         processes[process.pid] = process
-        if job is None:
+        if job_handle is None:
             missing_jobs.append(process.pid)
         else:
-            jobs.append(job)
-        original_track(process, job)
+            jobs.append(job_handle)
+        original_track(process, job_handle)
 
     baseline = terminal_windows()
     observed: dict[int, bool] = {}
-    window_events: dict[int, dict] = {}
+    window_events: dict[int, dict[str, Any]] = {}
     foreground_changed = False
     stop = asyncio.Event()
     observation_started = time.monotonic()
     phase = "before-cycles"
 
-    async def monitor():
+    async def monitor() -> Any:
         nonlocal foreground_changed
         while not stop.is_set():
             for window, foreground in terminal_windows().items():
@@ -357,14 +380,15 @@ async def drive(root: Path) -> dict:
             await asyncio.sleep(0.01)
 
     watcher = asyncio.create_task(monitor())
-    cycles = []
+    cycles: list[Any] = []
     try:
         os.environ["PATH"] = str(client.parent) + os.pathsep + previous_path
         os.environ[DESCRIPTOR_STATE] = base64.b64encode(b"\x00\x00\x00\x00\x01\x01\x01\x00").decode()
         proxy._create_prepared_ssh = record_create
-        proxy._ProxyBroker._spawn_child = record_spawn
+        setattr(proxy._ProxyBroker, "_spawn_child", record_spawn)
         proxy._track_owner_job = record_track
-        SSHProfileSource._resolve_effective_config = record_profile
+        setattr(SSHProfileSource, "_resolve_effective_config", record_profile)
+        profile_probe.capture = record_probe
         refresh_control = await verify_cached_profile_refresh(root, client)
         refresh_control["metadata_queries"] = len(query_seconds)
         for index, mode in enumerate(("timeout", "cancel")):
@@ -374,7 +398,7 @@ async def drive(root: Path) -> dict:
             jobs.clear()
             missing_jobs.clear()
             query_seconds.clear()
-            version_queries = proxy._client_shell.cache_info().misses
+            previous_version_queries = version_queries
             cycle_started = time.monotonic()
             marker = root / f"jump-{index}.json"
             command = subprocess.list2cmdline([
@@ -387,7 +411,7 @@ async def drive(root: Path) -> dict:
                 "jump-target.invalid", 8 if index == 0 else 15, config_file=str(config_file),
             ))
             try:
-                async def marker_ready():
+                async def marker_ready() -> Any:
                     while not marker.is_file():
                         if task.done():
                             raise RuntimeError(f"Native probe ended before proxy readiness: {task.result()}")
@@ -419,7 +443,7 @@ async def drive(root: Path) -> dict:
                     "pinned_process_ids": sorted(census.handles),
                     "metadata_queries": len(query_seconds),
                     "metadata_seconds": round(sum(query_seconds), 6),
-                    "version_queries": proxy._client_shell.cache_info().misses - version_queries,
+                    "version_queries": version_queries - previous_version_queries,
                     "elapsed_seconds": round(time.monotonic() - cycle_started, 6),
                     **evidence,
                 })
@@ -436,9 +460,10 @@ async def drive(root: Path) -> dict:
                 census.close()
     finally:
         proxy._create_prepared_ssh = original_create
-        proxy._ProxyBroker._spawn_child = original_spawn
+        setattr(proxy._ProxyBroker, "_spawn_child", original_spawn)
         proxy._track_owner_job = original_track
-        SSHProfileSource._resolve_effective_config = original_resolve
+        setattr(SSHProfileSource, "_resolve_effective_config", original_resolve)
+        profile_probe.capture = original_probe
         os.environ["PATH"] = previous_path
         if previous_state is None:
             os.environ.pop(DESCRIPTOR_STATE, None)
@@ -470,7 +495,7 @@ if __name__ == "__main__":
                 site.addsitedir(sys.argv[3])
             result = {"ok": True, **asyncio.run(drive(Path(sys.argv[1])))}
         except Exception as error:
-            causes = []
+            causes: list[Any] = []
             cause = error.__cause__ or error.__context__
             while cause is not None and len(causes) < 8:
                 causes.append(f"{type(cause).__name__}: {cause}")

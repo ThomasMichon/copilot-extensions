@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any, cast
+
 import asyncio
 import importlib.util
 import json
@@ -17,14 +19,20 @@ from agent_procutil import no_window_kwargs, windowless_python
 
 from ssh_manager import SSHConfig
 from ssh_manager import proxy, proxy_jump
-from ssh_manager.process import register_process_cleanup, run_process_cleanup
+from ssh_manager.process import (
+    _OWNER_JOBS, register_process_cleanup, run_process_cleanup,
+)
+from ssh_manager.proxy_jump import expand_proxy_tokens
 
 
 @pytest.fixture(autouse=True)
-def isolate_native_profile_resolution(monkeypatch):
+def isolate_native_profile_resolution(monkeypatch: pytest.MonkeyPatch) -> Any:
     monkeypatch.setattr(
         proxy_jump, "SSHProfileSource",
-        lambda host, **kwargs: SimpleNamespace(get_ssh_config=lambda: SSHConfig(host)),
+        lambda host, **kwargs: SimpleNamespace(
+            get_ssh_config=lambda: SSHConfig(host),
+            get_ssh_config_async=AsyncMock(return_value=SSHConfig(host)),
+        ),
     )
 
 
@@ -32,8 +40,8 @@ def isolate_native_profile_resolution(monkeypatch):
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 @pytest.mark.parametrize("prior_state", [None, "original-parent-state"])
 async def test_native_probe_cancels_pipe_drain_even_when_cleanup_fails(
-    tmp_path, monkeypatch, cleanup_fails, prior_state,
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cleanup_fails: Any, prior_state: Any,
+) -> None:
     fixture = Path(__file__).parent / "fixtures" / "windows_proxy_probe.py"
     spec = importlib.util.spec_from_file_location("native_proxy_probe", fixture)
     assert spec is not None and spec.loader is not None
@@ -48,23 +56,23 @@ async def test_native_probe_cancels_pipe_drain_even_when_cleanup_fails(
         monkeypatch.setenv(probe.DESCRIPTOR_STATE, prior_state)
     monkeypatch.setenv("SSH_MANAGER_TEST_SSH", sys.executable)
     monkeypatch.setenv("SSH_MANAGER_TEST_SSH_KIND", "native")
-    drains = []
-    processes = []
+    drains: list[Any] = []
+    processes: list[Any] = []
 
-    async def communicate(marker):
+    async def communicate(marker: Any) -> Any:
         drains.append(asyncio.current_task())
         marker.write_text(json.dumps({
             "console_handles": [0], "inherited_descriptor_state": False,
         }), encoding="utf-8")
         await asyncio.Event().wait()
 
-    async def spawn(*args, **kwargs):
+    async def spawn(*args: Any, **kwargs: Any) -> Any:
         marker = tmp_path / f"proxy-{len(processes)}.json"
-        process = SimpleNamespace(returncode=None, communicate=lambda: communicate(marker))
+        process: Any = SimpleNamespace(returncode=None, communicate=lambda: communicate(marker))
         processes.append(process)
         return process
 
-    async def terminate(process):
+    async def terminate(process: Any) -> Any:
         process.returncode = 1
         if cleanup_fails:
             raise RuntimeError("owned cleanup failed")
@@ -95,8 +103,8 @@ async def test_native_probe_cancels_pipe_drain_even_when_cleanup_fails(
 @pytest.mark.parametrize("has_proxy", [False, True])
 @pytest.mark.parametrize("descriptor_present", [False, True])
 async def test_ssh_spawn_discards_only_inherited_windows_descriptor_state(
-    monkeypatch, windows, environment, has_proxy, descriptor_present,
-):
+    monkeypatch: pytest.MonkeyPatch, windows: Any, environment: Any, has_proxy: Any, descriptor_present: Any,
+) -> None:
     key = "c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE"
     inherited = {
         "OTHER_POSIX_FD_STATE": "keep",
@@ -112,12 +120,12 @@ async def test_ssh_spawn_discards_only_inherited_windows_descriptor_state(
     explicit = {} if environment == "empty" else dict(inherited)
     ambient = environment.startswith("ambient")
     before = dict(os.environ if ambient else explicit)
-    process = SimpleNamespace(wait=AsyncMock(return_value=0))
-    spawn = AsyncMock(return_value=(process, None))
-    broker_environments = []
-    broker = SimpleNamespace(start=AsyncMock(return_value=34567), close=AsyncMock())
+    process: Any = SimpleNamespace(wait=AsyncMock(return_value=0))
+    spawn: Any = AsyncMock(return_value=(process, None))
+    broker_environments: list[Any] = []
+    broker: Any = SimpleNamespace(start=AsyncMock(return_value=34567), close=AsyncMock())
 
-    def make_broker(command, env, **kwargs):
+    def make_broker(command: Any, env: Any, **kwargs: Any) -> Any:
         broker_environments.append(env)
         return broker
 
@@ -126,7 +134,7 @@ async def test_ssh_spawn_discards_only_inherited_windows_descriptor_state(
     monkeypatch.setattr(proxy, "_resolve_shell", AsyncMock(return_value=None))
     monkeypatch.setattr(proxy, "_split_windows_command", lambda command: ["proxy"])
     monkeypatch.setattr(proxy, "_client_command", lambda *args, **kwargs: "client")
-    kwargs = {} if environment == "ambient" else {"env": explicit}
+    kwargs: dict[str, Any] = {} if environment == "ambient" else {"env": explicit}
     if environment == "ambient-none":
         kwargs = {"env": None}
     try:
@@ -157,7 +165,7 @@ async def test_ssh_spawn_discards_only_inherited_windows_descriptor_state(
 
 
 @pytest.mark.asyncio
-async def test_pump_treats_connection_reset_as_clean_eof():
+async def test_pump_treats_connection_reset_as_clean_eof() -> None:
     """A read-side ConnectionResetError is a peer-gone-away signal, not a bug.
 
     Regression: on Windows, ProactorEventLoop pipe/socket reads commonly raise
@@ -168,39 +176,39 @@ async def test_pump_treats_connection_reset_as_clean_eof():
     """
 
     class ResetThenNothingReader:
-        def __init__(self):
+        def __init__(self) -> None:
             self._raised = False
 
-        async def read(self, n):
+        async def read(self, n: Any) -> Any:
             if not self._raised:
                 self._raised = True
                 raise ConnectionResetError(64, "The specified network name is no longer available")
             return b""
 
-    writer = SimpleNamespace(write=lambda data: None, drain=AsyncMock())
+    writer: Any = SimpleNamespace(write=lambda data: None, drain=AsyncMock())
     # Must return normally (no exception) -- this is the fix under test.
-    await proxy._pump(ResetThenNothingReader(), writer)
+    await proxy._pump(cast(asyncio.StreamReader, ResetThenNothingReader()), writer)
     writer.drain.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_pump_still_relays_data_before_reset():
+async def test_pump_still_relays_data_before_reset() -> None:
     chunks = [b"hello", ConnectionResetError(64, "reset")]
 
     class FlakyReader:
-        async def read(self, n):
+        async def read(self, n: Any) -> Any:
             item = chunks.pop(0)
             if isinstance(item, Exception):
                 raise item
             return item
 
-    written = []
-    writer = SimpleNamespace(write=written.append, drain=AsyncMock())
-    await proxy._pump(FlakyReader(), writer)
+    written: list[Any] = []
+    writer: Any = SimpleNamespace(write=written.append, drain=AsyncMock())
+    await proxy._pump(cast(asyncio.StreamReader, FlakyReader()), writer)
     assert written == [b"hello"]
 
 
-def test_loopback_routing_preserves_remote_identity_and_command():
+def test_loopback_routing_preserves_remote_identity_and_command() -> None:
     config = SSHConfig(
         host_alias="codespace.example",
         hostname="ssh.example",
@@ -222,7 +230,7 @@ def test_loopback_routing_preserves_remote_identity_and_command():
     assert routed == ["ssh", "-o", "ProxyCommand=windowless-client", *args[1:]]
 
 
-def test_loopback_routing_preserves_explicit_host_key_alias():
+def test_loopback_routing_preserves_explicit_host_key_alias() -> None:
     config = SSHConfig(host_alias="example", extra_options={"HostKeyAlias": "stable"})
     args = ["ssh", "-o", "HostKeyAlias=stable", config.ssh_target]
     routed = proxy._broker_args(args, "windowless-client")
@@ -231,27 +239,27 @@ def test_loopback_routing_preserves_explicit_host_key_alias():
     ]
 
 
-def test_proxy_tokens_use_remote_not_loopback_identity():
+def test_proxy_tokens_use_remote_not_loopback_identity() -> None:
     config = SSHConfig(
         host_alias="alias", hostname="remote.example", user="tester", port=2222,
     )
-    assert proxy._expand_tokens("%h %n %p %r %%", config) == (
+    assert expand_proxy_tokens("%h %n %p %r %%", config) == (
         "remote.example alias 2222 tester %"
     )
     with pytest.raises(ValueError, match="Unsupported SSH proxy token"):
-        proxy._expand_tokens("%Z", config)
+        expand_proxy_tokens("%Z", config)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="native Windows argument parser")
-def test_windows_proxy_command_preserves_quoted_arguments():
+def test_windows_proxy_command_preserves_quoted_arguments() -> None:
     args = [r"C:\Program Files\Example\gh.exe", "cs", "ssh", "a b", r"C:\path with spaces\x"]
     assert proxy._split_windows_command(subprocess.list2cmdline(args)) == args
 
 
 @pytest.mark.asyncio
-async def test_no_proxy_preserves_existing_subprocess_contract(monkeypatch):
+async def test_no_proxy_preserves_existing_subprocess_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     process = object()
-    spawn = AsyncMock(return_value=(process, None))
+    spawn: Any = AsyncMock(return_value=(process, None))
     monkeypatch.setattr(proxy, "spawn_in_kill_on_close_job", spawn)
     config = SSHConfig(host_alias="example")
     result = await proxy.create_ssh_subprocess(
@@ -264,26 +272,26 @@ async def test_no_proxy_preserves_existing_subprocess_contract(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_create_ssh_subprocess_binds_root_to_owner_job(monkeypatch):
+async def test_create_ssh_subprocess_binds_root_to_owner_job(monkeypatch: pytest.MonkeyPatch) -> None:
     class FakeProcess:
         pid = 12345
 
-        def __init__(self):
+        def __init__(self) -> None:
             self.released = asyncio.Event()
 
-        async def wait(self):
+        async def wait(self) -> Any:
             await self.released.wait()
             return 0
 
     class FakeJobHandle:
-        def __init__(self):
+        def __init__(self) -> None:
             self.closed = 0
 
-        def close(self):
+        def close(self) -> Any:
             self.closed += 1
 
-    fake_process = FakeProcess()
-    job_handle = FakeJobHandle()
+    fake_process: Any = FakeProcess()
+    job_handle: Any = FakeJobHandle()
     monkeypatch.setattr(
         proxy, "spawn_in_kill_on_close_job", AsyncMock(return_value=(fake_process, job_handle))
     )
@@ -291,20 +299,20 @@ async def test_create_ssh_subprocess_binds_root_to_owner_job(monkeypatch):
     result = await proxy.create_ssh_subprocess("ssh", "example", config=SSHConfig("example"))
 
     assert result is fake_process
-    assert proxy._OWNER_JOBS[id(fake_process)] is job_handle
+    assert _OWNER_JOBS[id(fake_process)] is job_handle
     fake_process.released.set()
     for _ in range(10):
         await asyncio.sleep(0)
         if job_handle.closed:
             break
     assert job_handle.closed == 1
-    assert id(fake_process) not in proxy._OWNER_JOBS
+    assert id(fake_process) not in _OWNER_JOBS
 
 
 @pytest.mark.asyncio
-async def test_non_windows_proxy_keeps_native_ssh_routing(monkeypatch):
+async def test_non_windows_proxy_keeps_native_ssh_routing(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(proxy, "_is_windows", lambda: False)
-    spawn = AsyncMock(return_value=(object(), None))
+    spawn: Any = AsyncMock(return_value=(object(), None))
     monkeypatch.setattr(proxy, "spawn_in_kill_on_close_job", spawn)
     config = SSHConfig(host_alias="example", proxy_command="some-proxy")
     await proxy.create_ssh_subprocess("ssh", "example", config=config)
@@ -313,12 +321,12 @@ async def test_non_windows_proxy_keeps_native_ssh_routing(monkeypatch):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("error", [OSError("spawn failed"), asyncio.CancelledError()])
-async def test_ssh_spawn_failure_closes_broker(monkeypatch, error):
+async def test_ssh_spawn_failure_closes_broker(monkeypatch: pytest.MonkeyPatch, error: Any) -> None:
     monkeypatch.setattr(proxy, "_is_windows", lambda: True)
     monkeypatch.setattr(proxy, "_resolve_shell", AsyncMock(return_value=None))
     monkeypatch.setattr(proxy, "_split_windows_command", lambda command: ["proxy"])
     monkeypatch.setattr(proxy, "_client_command", lambda port, capability, **kwargs: "client")
-    broker = SimpleNamespace(start=AsyncMock(return_value=34567), close=AsyncMock())
+    broker: Any = SimpleNamespace(start=AsyncMock(return_value=34567), close=AsyncMock())
     monkeypatch.setattr(proxy, "_ProxyBroker", lambda command, env, **kwargs: broker)
     monkeypatch.setattr(
         proxy, "spawn_in_kill_on_close_job", AsyncMock(side_effect=error),
@@ -332,18 +340,18 @@ async def test_ssh_spawn_failure_closes_broker(monkeypatch, error):
 
 
 @pytest.mark.asyncio
-async def test_process_cleanup_is_shared_between_concurrent_owners():
+async def test_process_cleanup_is_shared_between_concurrent_owners() -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
     calls = 0
 
-    async def close():
+    async def close() -> Any:
         nonlocal calls
         calls += 1
         entered.set()
         await release.wait()
 
-    process = SimpleNamespace()
+    process: Any = SimpleNamespace()
     register_process_cleanup(process, close)
     first = asyncio.create_task(run_process_cleanup(process))
     await entered.wait()
@@ -356,11 +364,104 @@ async def test_process_cleanup_is_shared_between_concurrent_owners():
 
 
 @pytest.mark.asyncio
-async def test_proxy_preserves_binary_stream_and_reaps_on_close(monkeypatch):
-    spawn = asyncio.create_subprocess_exec
-    processes = []
+async def test_registered_cleanup_can_return_its_existing_completion_future() -> None:
+    completion: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+    process: Any = SimpleNamespace()
+    close = Mock(return_value=completion)
+    register_process_cleanup(process, close)
+    operation = asyncio.create_task(run_process_cleanup(process))
+    await asyncio.sleep(0)
+    assert not operation.done()
+    completion.set_result(None)
+    await operation
+    close.assert_called_once_with()
 
-    async def record(*args, **kwargs):
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", [OSError("cleanup refused"), TimeoutError("cleanup deadline")])
+async def test_failed_process_cleanup_keeps_the_original_callback_for_retry(
+    failure: Exception,
+) -> None:
+    from ssh_manager import process as owner
+
+    process: Any = SimpleNamespace()
+    close = AsyncMock(side_effect=[failure, None])
+    register_process_cleanup(process, close)
+    with pytest.raises(type(failure)):
+        await run_process_cleanup(process)
+    assert owner._CLEANUPS[id(process)].close is close
+    await run_process_cleanup(process)
+    assert close.await_count == 2
+    assert id(process) not in owner._CLEANUPS
+
+
+def test_explicit_job_transfer_disables_ambient_close() -> None:
+    from ssh_manager import process as owner
+
+    process: Any = SimpleNamespace()
+    job = Mock()
+    owner._OWNER_JOBS[id(process)] = job
+    try:
+        assert owner.take_process_job(process) is job
+        assert not owner.close_process_job(process)
+        job.close.assert_not_called()
+        job.close()
+    finally:
+        owner._OWNER_JOBS.pop(id(process), None)
+
+
+@pytest.mark.asyncio
+async def test_failed_broker_close_retries_the_original_server() -> None:
+    broker = proxy._ProxyBroker(["unused"], None)
+    server = SimpleNamespace(
+        close=Mock(), wait_closed=AsyncMock(side_effect=[OSError("close refused"), None]),
+    )
+    expected = cast(asyncio.Server, server)
+    broker._server = expected
+    with pytest.raises(OSError, match="close refused"):
+        await broker.close()
+    assert broker._server is expected
+    await broker.close()
+    assert server.wait_closed.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_writer_close_keeps_original_connection_pending_until_retry() -> None:
+    failed = asyncio.Event()
+    allowed = False
+
+    def close() -> None:
+        if not allowed:
+            failed.set()
+            raise OSError("writer close refused")
+
+    writer: Any = SimpleNamespace(close=Mock(side_effect=close), wait_closed=AsyncMock())
+    broker = proxy._ProxyBroker(["unused"], None)
+    cleanup = asyncio.create_task(broker._cleanup_connection(None, [], writer, None))
+    broker._cleanups.add(cleanup)
+    cleanup.add_done_callback(broker._cleanup_done)
+    closing = asyncio.create_task(broker.close())
+    try:
+        await asyncio.wait_for(failed.wait(), 2)
+        await asyncio.sleep(0)
+        assert not cleanup.done() and not closing.done()
+        assert cleanup in broker._cleanups
+        allowed = True
+        await asyncio.wait_for(closing, 2)
+        assert writer.close.call_count >= 2
+        writer.wait_closed.assert_awaited_once()
+        assert not broker._cleanups
+    finally:
+        allowed = True
+        await asyncio.gather(cleanup, closing, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_proxy_preserves_binary_stream_and_reaps_on_close(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn = asyncio.create_subprocess_exec
+    processes: list[Any] = []
+
+    async def record(*args: Any, **kwargs: Any) -> Any:
         process = await spawn(*args, **kwargs)
         processes.append(process)
         return process, None
@@ -390,11 +491,11 @@ async def test_proxy_preserves_binary_stream_and_reaps_on_close(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_proxy_cancellation_reaps_hung_child(monkeypatch):
+async def test_proxy_cancellation_reaps_hung_child(monkeypatch: pytest.MonkeyPatch) -> None:
     spawn = asyncio.create_subprocess_exec
-    processes = []
+    processes: list[Any] = []
 
-    async def record(*args, **kwargs):
+    async def record(*args: Any, **kwargs: Any) -> Any:
         process = await spawn(*args, **kwargs)
         processes.append(process)
         return process, None
@@ -423,14 +524,14 @@ async def test_proxy_cancellation_reaps_hung_child(monkeypatch):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("legacy_asyncio_timeout", [False, True])
 async def test_proxy_cleanup_aborts_a_writer_that_will_not_close(
-    monkeypatch, caplog, legacy_asyncio_timeout,
-):
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, legacy_asyncio_timeout: Any,
+) -> None:
     class LegacyAsyncioTimeout(Exception):
         pass
 
     wait_for = asyncio.wait_for
 
-    async def legacy_wait_for(awaitable, *, timeout):
+    async def legacy_wait_for(awaitable: Any, *, timeout: Any) -> Any:
         try:
             return await wait_for(awaitable, timeout=timeout)
         except TimeoutError:
@@ -440,10 +541,10 @@ async def test_proxy_cleanup_aborts_a_writer_that_will_not_close(
         monkeypatch.setattr(asyncio, "TimeoutError", LegacyAsyncioTimeout)
         monkeypatch.setattr(asyncio, "wait_for", legacy_wait_for)
 
-    async def stalled_close():
+    async def stalled_close() -> Any:
         await asyncio.Event().wait()
 
-    writer = SimpleNamespace(
+    writer: Any = SimpleNamespace(
         close=Mock(), wait_closed=stalled_close, transport=SimpleNamespace(abort=Mock()),
     )
     broker = proxy._ProxyBroker(["unused"], None)
@@ -457,28 +558,31 @@ async def test_proxy_cleanup_aborts_a_writer_that_will_not_close(
 
 
 @pytest.mark.asyncio
-async def test_proxy_cleanup_overlaps_stalled_writer_with_slow_retirement(monkeypatch):
+async def test_proxy_cleanup_overlaps_stalled_writer_with_slow_retirement(monkeypatch: pytest.MonkeyPatch) -> None:
     retiring = asyncio.Event()
     aborted = asyncio.Event()
     release_retirement = asyncio.Event()
 
-    async def slow_retirement(process):
+    async def slow_retirement(process: Any) -> Any:
         retiring.set()
         await release_retirement.wait()
 
-    async def stalled_close():
+    async def stalled_close() -> Any:
         await retiring.wait()
         await asyncio.Event().wait()
 
     monkeypatch.setattr(proxy, "terminate_ssh_process_tree", slow_retirement)
     monkeypatch.setattr(proxy, "_DRAIN_TIMEOUT", 0.01)
-    writer = SimpleNamespace(
+    writer: Any = SimpleNamespace(
         close=Mock(), wait_closed=stalled_close,
         transport=SimpleNamespace(abort=Mock(side_effect=aborted.set)),
     )
     broker = proxy._ProxyBroker(["unused"], None)
     cleanup = asyncio.create_task(
-        broker._cleanup_connection(SimpleNamespace(), [], writer, None)
+        broker._cleanup_connection(
+            cast(asyncio.subprocess.Process, SimpleNamespace(wait=AsyncMock(return_value=0))),
+            [], writer, None,
+        )
     )
     try:
         await asyncio.wait_for(retiring.wait(), timeout=1)
@@ -492,25 +596,27 @@ async def test_proxy_cleanup_overlaps_stalled_writer_with_slow_retirement(monkey
 
 
 @pytest.mark.asyncio
-async def test_proxy_binds_spawned_child_to_kill_on_close_job(monkeypatch):
+async def test_proxy_binds_spawned_child_to_kill_on_close_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ssh_manager.profile_probe._job_retirement",
+                        lambda: lambda job, timeout: job.close())
     class FakeJobHandle:
-        def __init__(self, process):
+        def __init__(self, process: Any) -> None:
             self.closed = 0
             self.process = process
 
-        def close(self):
+        def close(self) -> Any:
             self.closed += 1
             if self.process.returncode is None:
                 self.process.kill()
 
     spawn = asyncio.create_subprocess_exec
-    processes = []
-    handles = []
+    processes: list[Any] = []
+    handles: list[Any] = []
 
-    async def record(*args, **kwargs):
+    async def record(*args: Any, **kwargs: Any) -> Any:
         process = await spawn(*args, **kwargs)
         processes.append(process)
-        handle = FakeJobHandle(process)
+        handle: Any = FakeJobHandle(process)
         handles.append(handle)
         return process, handle
 
@@ -536,17 +642,17 @@ async def test_proxy_binds_spawned_child_to_kill_on_close_job(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_broker_close_waits_for_already_started_cleanup(monkeypatch):
+async def test_broker_close_waits_for_already_started_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
     entered = asyncio.Event()
     release = asyncio.Event()
-    terminate = proxy.terminate_ssh_process_tree
+    retire = proxy._ProxyBroker._retire_child
 
-    async def delayed_terminate(process):
+    async def delayed_retire(broker: Any, process: Any, job: Any) -> None:
         entered.set()
         await release.wait()
-        await terminate(process)
+        await retire(broker, process, job)
 
-    monkeypatch.setattr(proxy, "terminate_ssh_process_tree", delayed_terminate)
+    monkeypatch.setattr(proxy._ProxyBroker, "_retire_child", delayed_retire)
     monkeypatch.setattr(proxy, "_DRAIN_TIMEOUT", 0.01)
     script = "import time; print('ready',flush=True); time.sleep(60)"
     broker = proxy._ProxyBroker([sys.executable, "-u", "-c", script], None)
@@ -575,8 +681,73 @@ async def test_broker_close_waits_for_already_started_cleanup(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_invalid_capability_does_not_spawn_proxy(monkeypatch):
-    spawn = AsyncMock()
+@pytest.mark.parametrize("backpressured", [False, True])
+async def test_proxy_child_retirement_refusal_keeps_connection_cleanup_owned(
+    monkeypatch: pytest.MonkeyPatch, backpressured: bool,
+) -> None:
+    retrying, finish = asyncio.Event(), asyncio.Event()
+    retire = proxy._ProxyBroker._retire_child
+    attempts: list[Any] = []
+
+    async def retirement(broker: Any, process: Any, job: Any) -> None:
+        attempts.append(process)
+        if len(attempts) == 1:
+            raise OSError("child retirement refused")
+        retrying.set()
+        await finish.wait()
+        await retire(broker, process, job)
+
+    monkeypatch.setattr(proxy._ProxyBroker, "_retire_child", retirement)
+    script = "import sys,time;sys.stdout.buffer.write(b'ready\\n');sys.stdout.buffer.flush();"
+    if backpressured:
+        script += (
+            "sys.stdout.buffer.write(b'x'*(8*1024*1024));sys.stdout.buffer.flush();"
+            "sys.stderr.buffer.write(b'x'*(8*1024*1024));sys.stderr.buffer.flush();"
+        )
+    script += "time.sleep(60)"
+    broker = proxy._ProxyBroker([windowless_python(), "-u", "-c", script], None)
+    spawn = broker._spawn_child
+    children: list[asyncio.subprocess.Process] = []
+
+    async def spawn_child() -> tuple[asyncio.subprocess.Process, Any]:
+        process, job = await spawn()
+        children.append(process)
+        return process, job
+
+    monkeypatch.setattr(broker, "_spawn_child", spawn_child)
+    port = await broker.start()
+    reader, writer = await asyncio.open_connection("127.0.0.1", port)
+    closing = None
+    try:
+        writer.write(broker.capability.encode("ascii"))
+        await writer.drain()
+        assert await asyncio.wait_for(reader.readline(), 5) == b"ready\n"
+        if backpressured:
+            async def paused() -> None:
+                while not getattr(children[0].stdout, "_paused", False):
+                    await asyncio.sleep(.001)
+
+            await asyncio.wait_for(paused(), 5)
+        closing = asyncio.create_task(broker.close())
+        await asyncio.wait_for(retrying.wait(), 5)
+        assert not closing.done()
+        assert len(broker._cleanups) == 1
+        assert attempts[0] is attempts[1]
+        finish.set()
+        await asyncio.wait_for(closing, 5)
+        assert attempts[0].returncode is not None
+        assert not broker._cleanups and not broker._child_jobs
+    finally:
+        finish.set()
+        writer.close()
+        await broker.close()
+        if closing is not None:
+            await closing
+
+
+@pytest.mark.asyncio
+async def test_invalid_capability_does_not_spawn_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    spawn: Any = AsyncMock()
     monkeypatch.setattr(proxy, "spawn_in_kill_on_close_job", spawn)
     broker = proxy._ProxyBroker(["unused"], None)
     port = await broker.start()
@@ -593,7 +764,7 @@ async def test_invalid_capability_does_not_spawn_proxy(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_stdio_client_streams_binary_before_stdin_closes():
+async def test_stdio_client_streams_binary_before_stdin_closes() -> None:
     script = (
         "import sys\n"
         "while data := sys.stdin.buffer.read1(65536):\n"
@@ -609,6 +780,7 @@ async def test_stdio_client_streams_binary_before_stdin_closes():
         stderr=asyncio.subprocess.PIPE, **no_window_kwargs(),
     )
     try:
+        assert client.stdin is not None and client.stdout is not None
         greeting = b"SSH-2.0-local-test\r\n"
         client.stdin.write(greeting)
         await client.stdin.drain()
