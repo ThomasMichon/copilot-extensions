@@ -1,9 +1,0 @@
-{
-  "comment": "Add native read-only HTTP master server (serve-master) and public LocalClient list_repositories/capabilities methods",
-  "changes": [
-    {
-      "plugin": "services/pr",
-      "type": "minor"
-    }
-  ]
-}

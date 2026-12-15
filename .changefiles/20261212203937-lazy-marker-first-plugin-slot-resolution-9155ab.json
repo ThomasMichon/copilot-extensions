@@ -1,9 +1,0 @@
-{
-  "comment": "Lazy marker-first plugin slot resolution and default runtime-home reuse in terminal watch-cache",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

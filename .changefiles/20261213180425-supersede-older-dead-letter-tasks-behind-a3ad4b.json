@@ -1,9 +1,0 @@
-{
-  "comment": "Supersede older dead-letter tasks behind newer abandoned or dead-letter siblings so merged/closed work is never resurrected and duplicate dead-letters collapse to the newest row",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

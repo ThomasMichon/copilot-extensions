@@ -1,9 +1,0 @@
-{
-  "comment": "Enforce state-gated send rules (reject STOPPED/STOPPING with 409 requiring explicit Resume; accept and queue on STARTING/STARTED) and queue Resume after an active stop completes",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "minor"
-    }
-  ]
-}

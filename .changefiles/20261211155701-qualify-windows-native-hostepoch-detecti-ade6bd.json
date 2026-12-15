@@ -1,9 +1,0 @@
-{
-  "comment": "Qualify Windows native HostEpoch detection in restart_observer",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "dev"
-    }
-  ]
-}

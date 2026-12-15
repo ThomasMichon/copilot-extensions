@@ -1,9 +1,0 @@
-{
-  "comment": "Add truthful agent-index search mode execution metadata and strict fallback refusal controls",
-  "changes": [
-    {
-      "plugin": "agent-index",
-      "type": "patch"
-    }
-  ]
-}

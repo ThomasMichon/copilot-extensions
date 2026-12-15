@@ -1,9 +1,0 @@
-{
-  "comment": "Emit durable builtin:<transport> module references in managed fragment metadata instead of versioned snapshot paths",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

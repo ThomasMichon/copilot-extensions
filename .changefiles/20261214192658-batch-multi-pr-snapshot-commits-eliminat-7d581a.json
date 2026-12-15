@@ -1,9 +1,0 @@
-{
-  "comment": "Batch multi-PR snapshot commits, eliminate redundant validation JSON dumps, compact replay JSON, and throttle wait-loop timeout sweeps",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

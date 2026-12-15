@@ -1,9 +1,0 @@
-{
-  "comment": "Persist SelectionIndex differentially using off-lock IndexDiff, reuse unchanged rows in WorktreesProjection.prepare, and throttle repeated legacy locality warnings.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "dev"
-    }
-  ]
-}

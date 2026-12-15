@@ -1,9 +1,0 @@
-{
-  "comment": "Ignore WezTerm .txt/.log files and preserve WezTerm native endpoint selection in WezTermCliBackend",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

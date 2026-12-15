@@ -1,9 +1,0 @@
-{
-  "comment": "Add shared libs/cli-core, wire agent-worktrees job and space NDJSON pipelines, and add the 5 scripted orchestration scenario drills",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "minor"
-    }
-  ]
-}

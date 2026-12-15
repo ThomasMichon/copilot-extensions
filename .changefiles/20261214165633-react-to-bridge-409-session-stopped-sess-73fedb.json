@@ -1,9 +1,0 @@
-{
-  "comment": "React to Bridge 409 session_stopped/session_stopping send rejections by queuing Resume, waiting until the session accepts messages again, and retrying idempotently",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "minor"
-    }
-  ]
-}

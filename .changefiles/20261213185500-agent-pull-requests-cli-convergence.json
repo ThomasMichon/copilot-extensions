@@ -1,9 +1,0 @@
-{
-  "comment": "Converge agent-pull-requests onto libs/cli-core with list/checks NDJSON streaming, --dry-run plans, SQLite-WAL --key idempotency, outbound @mention sanitization, MIGRATION_MAP re-learning, and automatic $CE_JOB_ID emergent-PR capture",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "minor"
-    }
-  ]
-}

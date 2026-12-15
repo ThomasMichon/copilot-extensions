@@ -1,9 +1,0 @@
-{
-  "comment": "Sync automatic source-attribution killswitch GUID into bundled killswitches.json",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

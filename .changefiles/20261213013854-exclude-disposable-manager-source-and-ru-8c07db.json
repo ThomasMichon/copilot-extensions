@@ -1,9 +1,0 @@
-{
-  "comment": "Exclude disposable manager-source and runtime-sources caches from footprint migration state map (E29)",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

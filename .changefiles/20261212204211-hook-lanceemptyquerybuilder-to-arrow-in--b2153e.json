@@ -1,9 +1,0 @@
-{
-  "comment": "Hook LanceEmptyQueryBuilder.to_arrow in native matrix query measurement for LanceDB 0.42+",
-  "changes": [
-    {
-      "plugin": "agent-index",
-      "type": "patch"
-    }
-  ]
-}
