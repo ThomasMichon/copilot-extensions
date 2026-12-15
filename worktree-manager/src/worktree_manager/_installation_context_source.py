@@ -486,9 +486,6 @@ def source_identity(source: NormalizedSource, readable_name: str) -> dict[str, A
     }
 
 
-_PROMOTED_MARKETPLACE_KEY = "copilot-extensions"
-
-
 def _get_declarations(
     key: str,
     copilot_home: Path,

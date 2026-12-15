@@ -498,3 +498,115 @@ def test_unverified_directory_overlay_still_fails_closed(
             project_root=project,
             environment=env,
         )
+
+
+def test_constant_marketplace_receipt_and_pipeline_state_branches(
+    tmp_path: Path, context_module: _PayloadModule,
+) -> None:
+    # Branch 1: legacy manifest omitting persistent_marketplace_dir falls back to
+    # constant <footprint>/marketplace only when marketplace-manifest.json matches.
+    copilot, payload, project, _durable, footprint, env = _setup_promoted_overlay_case(
+        tmp_path / "receipt",
+    )
+    _write_json(
+        footprint / "promoted-footprint.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "marketplace_dir": "generations/gen-active/marketplace",
+        },
+    )
+    _write_json(
+        footprint / "marketplace-manifest.json",
+        {"source_commit": "c" * 40, "source_tree": "b" * 40},
+    )
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot,
+            project_root=project,
+            environment=env,
+        )
+    _write_json(
+        footprint / "marketplace-manifest.json",
+        {"source_commit": "a" * 40, "source_tree": "b" * 40},
+    )
+    resolved_receipt = context_module.resolve_payload_source(
+        payload_root=payload,
+        plugin_id="agent-worktrees",
+        copilot_home=copilot,
+        project_root=project,
+        environment=env,
+    )
+    assert resolved_receipt["source"]["canonical"] == "github:example/copilot-extensions"
+
+    # Branch 2: promoted checkout validated via .github/release-pipeline-state.json.
+    p_root = tmp_path / "pipeline"
+    p_home = p_root / "home"
+    p_copilot = p_home / ".copilot"
+    p_durable = p_home / ".copilot-extensions"
+    p_payload = p_copilot / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    p_payload.mkdir(parents=True)
+    auth = {"source": "github", "repo": "Example/copilot-extensions"}
+    _write_json(
+        p_copilot / "settings.json",
+        {"extraKnownMarketplaces": {"copilot-extensions": {"source": auth}}},
+    )
+    p_project = p_root / "project"
+    p_checkout = p_durable / "promoted-checkout"
+    p_checkout.mkdir(parents=True)
+    _write_json(
+        p_durable / "promoted-footprint-override.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint-override",
+            "version": 1,
+            "path": str(p_checkout),
+        },
+    )
+    _write_json(
+        p_project / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": p_checkout.as_posix()},
+                }
+            }
+        },
+    )
+    p_env = {"HOME": str(p_home), "USERPROFILE": str(p_home)}
+    _write_json(
+        p_checkout / ".github" / "release-pipeline-state.json",
+        {
+            "schema": "copilot-extensions.release-pipeline-state",
+            "version": 1,
+            "last_promotion": {"dev_head": "not-a-sha"},
+        },
+    )
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=p_payload,
+            plugin_id="agent-worktrees",
+            copilot_home=p_copilot,
+            project_root=p_project,
+            environment=p_env,
+        )
+    _write_json(
+        p_checkout / ".github" / "release-pipeline-state.json",
+        {
+            "schema": "copilot-extensions.release-pipeline-state",
+            "version": 1,
+            "last_promotion": {"dev_head": "d" * 40},
+        },
+    )
+    resolved_pipeline = context_module.resolve_payload_source(
+        payload_root=p_payload,
+        plugin_id="agent-worktrees",
+        copilot_home=p_copilot,
+        project_root=p_project,
+        environment=p_env,
+    )
+    assert resolved_pipeline["source"]["canonical"] == "github:example/copilot-extensions"
