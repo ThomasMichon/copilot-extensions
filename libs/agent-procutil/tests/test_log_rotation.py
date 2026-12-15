@@ -386,7 +386,7 @@ def test_spawn_daemon_rotates_before_header_and_fails_open_on_rotation_error(
 
     import agent_procutil.daemon  # noqa: F401 -- import before monkeypatching subprocess.Popen
 
-    monkeypatch.setattr(pu.subprocess, "Popen", fake_popen)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
     monkeypatch.setenv("COPILOT_EXTENSIONS_TEST_CONTAINED", "1")
     monkeypatch.setenv(lr.MAX_BYTES_ENV, "64")
     monkeypatch.setenv(lr.BACKUP_COUNT_ENV, "2")
