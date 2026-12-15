@@ -58,6 +58,7 @@ def rotate_native_logs(
     descriptors matches the file's inode (``require_stream_match=True``).
     """
     rotated: list[Path] = []
+    stream_tuple = None if streams is None else tuple(streams)
     if rotate_capture:
         for path in _owned_capture_log_paths():
             try:
@@ -65,7 +66,7 @@ def rotate_native_logs(
                     path,
                     max_bytes=max_bytes,
                     backup_count=backup_count,
-                    streams=streams,
+                    streams=stream_tuple,
                     require_stream_match=True,
                 ):
                     rotated.append(path)

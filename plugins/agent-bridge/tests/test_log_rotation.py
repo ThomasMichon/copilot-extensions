@@ -34,7 +34,7 @@ def test_rotate_native_logs_splits_owned_stdout_stderr_and_watchdog_logs(
         out_h.seek(120)
         err_h.seek(120)
         rotated = log_rotation.rotate_native_logs(
-            max_bytes=64, backup_count=2, streams=(out_h, err_h),
+            max_bytes=64, backup_count=2, streams=iter((out_h, err_h)),
         )
         assert set(rotated) == {out_log.resolve(), err_log.resolve(), wd_log.resolve()}
         for path, marker in ((out_log, b"O"), (err_log, b"E"), (wd_log, b"W")):

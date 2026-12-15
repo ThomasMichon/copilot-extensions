@@ -125,7 +125,7 @@ def test_rotate_live_log_inherited_stdout_and_stderr_multiple_cycles(tmp_path: P
         "sys.stderr.write('final-err\\n'); sys.stderr.flush()\n"
     )
     env = {**os.environ, "PYTHONPATH": str(src_root)}
-    with log_path.open("ab") as handle:
+    with lr.open_append_daemon_log(log_path) as handle:
         proc = subprocess.run(  # noqa: S603
             [sys.executable, "-c", child_code],
             stdout=handle,
