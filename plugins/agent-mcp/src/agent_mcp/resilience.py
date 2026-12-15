@@ -557,6 +557,8 @@ class ResilientStdioCore:
                 ) from exc
 
             self._epoch += 1
+            self._catalog_invalidation_seq += 1
+            self._annotations_epoch = -1
             self._server_request_map.clear()
             reconnected = self._epoch > 1 or self._cached_tools_result is not None
             try:

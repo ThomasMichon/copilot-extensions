@@ -199,8 +199,6 @@ class StdioTransport(Transport):
         reader = self._reader_task
         reaper = self._reaper
         self._reader_task = None
-        self._proc = None
-        self._reaper = None
 
         if reader and not reader.done():
             reader.cancel()
@@ -217,16 +215,30 @@ class StdioTransport(Transport):
         #   ``child`` (default) -- terminate only the direct child.
         reap = self.cfg.server.reap
         if reap == "none":
+            self._proc = None
+            self._reaper = None
             return
-        if reaper is not None:  # reap == "tree"
-            reaper.close()
-        if proc and proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
-            try:
-                await asyncio.wait_for(proc.wait(), timeout=2.0)
-            except (TimeoutError, asyncio.TimeoutError):
+        try:
+            if reaper is not None:  # reap == "tree"
+                reaper.close()
+            if proc and proc.returncode is None:
                 with contextlib.suppress(ProcessLookupError):
-                    proc.kill()
-                with contextlib.suppress(TimeoutError, asyncio.TimeoutError, ProcessLookupError):
-                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=2.0)
+                except (TimeoutError, asyncio.TimeoutError):
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    with contextlib.suppress(
+                        TimeoutError, asyncio.TimeoutError, ProcessLookupError
+                    ):
+                        await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except asyncio.CancelledError:
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.kill()
+                    raise
+        finally:
+            if self._proc is proc and (proc is None or proc.returncode is not None):
+                self._proc = None
+            if self._reaper is reaper:
+                self._reaper = None
