@@ -1423,6 +1423,37 @@ def test_nested_repo_init_at_managed_execution_dir_blocks_cli_registration(
         worktree_id=None, repo=None, branch="main", pid=9984, role="worker", now=now + 10,
     ) == "reserved"
 
+    # Descendant-overlap exemption: incumbent CLI at canonical anchor root continues heartbeating
+    # cleanly (no KeyError/IndexError on registered_at) when an additional-anchor bridge runs in a subdir.
+    anchor_repo = tmp_path / "anchor-desc-repo"
+    anchor_sub = anchor_repo / "nested-cwd"
+    anchor_sub.mkdir(parents=True)
+    subprocess.run(["git", "init", str(anchor_repo)], check=True, capture_output=True)
+    anchor_canon = norm_path(str(anchor_repo))
+    assert anchor_canon is not None
+    assert tmp_db.register_live_session(
+        session_id="cli-anchor-incumbent", machine=host, cwd=str(anchor_repo),
+        worktree_id="desc@anchor", repo="desc", branch="main", pid=9985, role="worker", now=now,
+    ) == "live"
+    tmp_db.create_session(
+        "add-anchor-sub", "add-anchor-sub", "desc", str(anchor_sub), "local", "idle", now + 1,
+        target_json=SpawnTarget(
+            type="local", cwd=str(anchor_sub), project="desc",
+            worktree_id="desc@anchor", explicit_cwd=True,
+        ).to_json(),
+        placement_worktree_id="desc@anchor",
+        placement_anchor_dir=anchor_canon,
+        allow_additional_anchor=True,
+    )
+    assert tmp_db.register_live_session(
+        session_id="cli-anchor-incumbent", machine=host, cwd=str(anchor_repo),
+        worktree_id="desc@anchor", repo="desc", branch="main", pid=9985, role="worker", now=now + 30,
+    ) == "live"
+    assert tmp_db.register_live_session(
+        session_id="cli-anchor-newcomer", machine=host, cwd=str(anchor_repo),
+        worktree_id="desc@anchor", repo="desc", branch="main", pid=9986, role="worker", now=now + 31,
+    ) == "reserved"
+
 
 
 

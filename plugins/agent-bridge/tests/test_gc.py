@@ -460,6 +460,15 @@ class TestManagerGc:
         assert "legacy-null-json" not in pruned
         assert tmp_db.get_session("legacy-http") is not None
         assert tmp_db.get_session("legacy-null-json") is not None
+        from agent_bridge.placement_admission import check_placement_before_start
+
+        with pytest.raises(PlacementAdmissionError) as null_exc:
+            check_placement_before_start(
+                mgr,
+                SpawnTarget(type="local", cwd=str(null_dir), explicit_cwd=True),
+            )
+        assert null_exc.value.code == "placement_assigned"
+        assert null_exc.value.detail()["existing_session_id"] == "legacy-null-json"
 
         restarted = SessionManager(
             tmp_db, retention=RetentionConfig(max_age_hours=168.0, vacuum=False),

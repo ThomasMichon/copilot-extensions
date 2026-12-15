@@ -303,7 +303,7 @@ def register_live_session_atomic(
                 }
                 existing = conn.execute(
                     "SELECT machine, cwd, canonical_cwd, worktree_id, repo, branch, pid, role, driven_by, "
-                    "venue, process_started_at, status, updated_at "
+                    "venue, process_started_at, status, registered_at, updated_at "
                     "FROM live_sessions WHERE session_id=?", (cur_sid,),
                 ).fetchone()
                 mismatch = _incarnation_mismatch(
