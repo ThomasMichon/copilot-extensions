@@ -74,6 +74,32 @@ def test_follow_never_starts_ack_after_its_original_window(
     assert calls == ["events"]
 
 
+def test_local_client_refuses_exclude_authors_when_peer_omits_capability(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def fake_http(
+        _self: LocalClient, method: str, operation: str, _value: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        calls.append((method, operation))
+        return {
+            "protocol": local_client.PROTOCOL,
+            "namespace": "test",
+            "repository_key": "a" * 64,
+            "continuing": True,
+            "storage": "repository_cache_version:2",
+            "forge_writes": False,
+            "task_emissions": False,
+        }
+
+    monkeypatch.setattr(LocalClient, "_http", fake_http)
+    client = LocalClient(tmp_path / "local.sock", "test", "repository")
+    with pytest.raises(LocalClientError, match="author-exclusions profile unsupported"):
+        client.request("query", {"exclude_authors": ["maintainer-b"]})
+    assert calls == [("GET", "capabilities")]
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux local transport")
 @pytest.mark.parametrize("phase", ["capabilities", "events", "acknowledge"])
 def test_original_deadline_bounds_every_actual_local_http_phase(tmp_path: Path, phase: str) -> None:

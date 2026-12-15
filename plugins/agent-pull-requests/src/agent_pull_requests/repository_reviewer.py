@@ -120,6 +120,13 @@ def projection(
         number, facts, activity = pull["number"], pull["facts"], pull["activity"]
         if not pull["member"]:
             continue
+        if (
+            excluded_set
+            and isinstance(facts, dict)
+            and isinstance(facts.get("author"), str)
+            and facts["author"].casefold() in excluded_set
+        ):
+            continue
         if facts is None or activity is None or pull["observed_at"] is None:
             result["unavailable"].append({"pr": number, "reason": "activity-unavailable"})
             continue

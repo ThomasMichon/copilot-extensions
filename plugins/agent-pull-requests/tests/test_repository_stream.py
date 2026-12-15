@@ -69,6 +69,31 @@ def test_stream_stale_or_future_resume_never_rebinds_or_advances_ack(tmp_path: P
     assert selected[1].path.read_bytes() == before
 
 
+def test_stream_propagates_registration_exclude_authors_across_views_and_events(
+    tmp_path: Path,
+) -> None:
+    selected = setup(tmp_path)
+    observe(selected, number=7, members=(7, 8), author="Contributor-A")
+    observe(selected, number=8, members=(7, 8), author="Maintainer-B")
+    sub = request(
+        selected, "subscribe", request_id="sse-filtered", ttl=3600,
+        exclude_authors=["maintainer-b"],
+    )["subscription"]
+    reg_id = sub["registration_id"]
+    # Emit changes for both an excluded author and an included author.
+    observe(selected, number=8, members=(7, 8), author="Maintainer-B", head_sha="c" * 40)
+    observe(selected, number=7, members=(7, 8), author="Contributor-A", head_sha="d" * 40)
+
+    stream = RepositoryStream(selected[-1], selected[2].key, "consumer", {
+        "registration_id": reg_id, "reviewer": "reviewer", "limit": 16,
+    }, None)
+    sample = stream.sample(expires_at=10000)
+    frames = dict(sample["frames"])
+    assert [ev["number"] for ev in frames["status"]["view"]["events"]] == [7]
+    assert [p["number"] for p in frames["pulls"]["view"]["pulls"]] == [7]
+    assert [a["pr"] for a in frames["next-actions"]["view"]["next_actions"]] == [7]
+
+
 def test_stream_reprojects_freshness_without_a_new_durable_event(tmp_path: Path) -> None:
     selected = setup(tmp_path)
     observe(selected)

@@ -12,7 +12,8 @@ import time
 from typing import Any, cast
 
 from .repository_subscriptions import (
-    RESPONSE_BYTES, RepositoryHistoryGap, RepositoryRequestConflict, _integer, _page, _text,
+    RESPONSE_BYTES, RepositoryHistoryGap, RepositoryRequestConflict,
+    _event_excluded, _integer, _page, _text,
 )
 
 PROTOCOL = "agent-pull-requests.repository-stream/v1"
@@ -96,16 +97,40 @@ class RepositoryStream:
             status = "cancelled" if row["cancelled"] else (
                 "expired" if row["expires_at"] <= now else "active"
             )
+            raw_excluded = row["request"].get("exclude_authors")
+            excluded_tuple = tuple(raw_excluded) if isinstance(raw_excluded, list) else ()
+            excluded_set = frozenset(excluded_tuple)
+            changed = False
+            if status == "active" and excluded_set and row["acknowledged"] == row["delivered"]:
+                settled = row["acknowledged"]
+                for ev in state["events"]:
+                    if ev["target"] == self.key and ev["sequence"] > settled:
+                        if _event_excluded(ev, excluded_set):
+                            settled = ev["sequence"]
+                        else:
+                            break
+                if settled > row["acknowledged"]:
+                    row["acknowledged"] = settled
+                    row["delivered"] = settled
+                    after = max(after, settled)
+                    changed = True
             events = [event for event in state["events"] if (
                 event["target"] == self.key and event["sequence"] > after
                 and (status == "active" or event["sequence"] <= row["delivered"])
+                and not _event_excluded(event, excluded_set)
             )]
             batch = events[:self.limit]
             sequence = batch[-1]["sequence"] if batch else after
             cursor = f"v1.{self.scope}.{sequence}"
-            pulls = _page(state, self.identity, limit=self.limit, now=now)
-            actions = page(state, self.identity, self.consumer, reviewer=self.reviewer,
-                           now=now, limit=self.limit, max_age_seconds=self.age)
+            pulls = _page(
+                state, self.identity, limit=self.limit, now=now,
+                exclude_authors=excluded_tuple,
+            )
+            actions = page(
+                state, self.identity, self.consumer, reviewer=self.reviewer,
+                now=now, limit=self.limit, max_age_seconds=self.age,
+                exclude_authors=list(excluded_tuple) if excluded_tuple else None,
+            )
             common = {
                 "protocol": PROTOCOL, "namespace": self.identity.namespace,
                 "repository_key": self.key, "consumer": self.consumer,
@@ -128,6 +153,8 @@ class RepositoryStream:
                 encode(name, value, cursor)
             if sequence > row["delivered"]:
                 row["delivered"] = sequence
+                changed = True
+            if changed:
                 commit()
             return {"frames": frames, "after": sequence, "cursor": cursor,
                     "more": len(events) > len(batch), "status": status}

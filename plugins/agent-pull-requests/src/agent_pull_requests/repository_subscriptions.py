@@ -9,7 +9,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Any
 
 from .repository_contract import (
-    MAX_REGISTRATIONS, PROTOCOL, RepositoryIdentity, normalize_exclude_authors,
+    MAX_EXCLUDE_AUTHORS, MAX_REGISTRATIONS, PROTOCOL, RepositoryIdentity, normalize_exclude_authors,
 )
 
 if TYPE_CHECKING:
@@ -69,16 +69,11 @@ def _author_excluded(facts: object, excluded: frozenset[str]) -> bool:
     return isinstance(author, str) and author.casefold() in excluded
 
 
-def _event_excluded(
-    event: dict[str, Any], known_authors: dict[int, str], excluded: frozenset[str],
-) -> bool:
+def _event_excluded(event: dict[str, Any], excluded: frozenset[str]) -> bool:
+    """Evaluate exclusion solely from immutable event facts so replay eligibility never drifts."""
     if not excluded or event["kind"] == "coverage" or event["number"] is None:
         return False
-    facts = event.get("facts")
-    if isinstance(facts, dict):
-        return _author_excluded(facts, excluded)
-    author = known_authors.get(event["number"])
-    return isinstance(author, str) and author.casefold() in excluded
+    return _author_excluded(event.get("facts"), excluded)
 
 
 def _page(
@@ -263,19 +258,23 @@ class RepositorySubscriptions:
                         raise ValueError("event cursor must retain the admitted delivery position")
                     raw_excluded = row["request"].get("exclude_authors")
                     excluded_set = frozenset(raw_excluded) if isinstance(raw_excluded, list) else frozenset()
-                    known_authors: dict[int, str] = {}
-                    if excluded_set:
-                        repo_row = next((item for item in state["repositories"]
-                                         if RepositoryIdentity.parse(item["identity"]).key == key), None)
-                        if repo_row is not None:
-                            for pull in repo_row["pulls"]:
-                                pull_facts = pull.get("facts")
-                                if isinstance(pull_facts, dict) and isinstance(pull_facts.get("author"), str):
-                                    known_authors[pull["number"]] = pull_facts["author"]
+                    if status == "active" and excluded_set and row["acknowledged"] == row["delivered"]:
+                        settled = row["acknowledged"]
+                        for ev in state["events"]:
+                            if ev["target"] == key and ev["sequence"] > settled:
+                                if _event_excluded(ev, excluded_set):
+                                    settled = ev["sequence"]
+                                else:
+                                    break
+                        if settled > row["acknowledged"]:
+                            row["acknowledged"] = settled
+                            row["delivered"] = settled
+                            after = max(after, settled)
+                            changed = True
                     events = [event for event in state["events"] if (
                         event["target"] == key and event["sequence"] > after
                         and (status == "active" or event["sequence"] <= row["delivered"])
-                        and not _event_excluded(event, known_authors, excluded_set)
+                        and not _event_excluded(event, excluded_set)
                     )]
                     batch: list[dict[str, Any]] = []
                     result = {"status": status, "registration_id": registration_id,
@@ -326,6 +325,11 @@ def contract(*, reviewer_actions: bool = False) -> dict[str, object]:
         "protocol": "agent-pull-requests.repository-request-recovery/v1",
         "inspection": "inspect-request", "cutoff": "not_after",
         "clock": "unix-seconds", "expiry": "min-ttl-cutoff",
+    }
+    result["author_exclusions"] = {
+        "protocol": "agent-pull-requests.author-exclusions/v1",
+        "max_authors": MAX_EXCLUDE_AUTHORS,
+        "operations": ["query", "worklists", "next-actions", "subscribe"],
     }
     from .repository_audit import capability as audit_capability
     result["audit"] = audit_capability()

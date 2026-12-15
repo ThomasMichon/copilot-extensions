@@ -107,6 +107,7 @@ class LocalClient:
         self.worklists = False
         self.streaming = False
         self.webhook_ping_supported = False
+        self.author_exclusions = False
 
     def _http(self, method: str, operation: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
         if self.deadline is not None and time.monotonic() >= self.deadline:
@@ -213,6 +214,12 @@ class LocalClient:
             and feature.get("ack_on_write") is False
             and feature.get("resume") == "registration-scoped-current-views"
         )
+        feature = selected.get("author_exclusions")
+        self.author_exclusions = isinstance(feature, dict) and (
+            feature.get("protocol") == "agent-pull-requests.author-exclusions/v1"
+            and type(feature.get("max_authors")) is int
+            and feature["max_authors"] >= 1
+        )
 
     def _envelope(self, payload: dict[str, Any]) -> dict[str, Any]:
         assert self.binding is not None
@@ -228,6 +235,8 @@ class LocalClient:
             raise LocalClientError("selected local audit profile unsupported")
         if operation == "worklists" and not self.worklists:
             raise LocalClientError("selected local worklists profile unsupported")
+        if "exclude_authors" in payload and not self.author_exclusions:
+            raise LocalClientError("selected local author-exclusions profile unsupported")
         value = self._http("POST", operation, self._envelope(payload))
         result = value.get("result")
         if value.get("repository_key") != self.binding["repository_key"] or not isinstance(result, dict):

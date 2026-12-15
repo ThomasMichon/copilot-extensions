@@ -642,3 +642,63 @@ def test_exclude_authors_filters_query_baseline_and_events_and_enforces_immutabl
     inspected = execute(reloaded, "reader", "inspect", {"registration_id": reg_id})
     assert inspected["subscription"]["request"]["exclude_authors"] == ["maintainer-b", "maintainer-c"]
 
+
+def test_exclude_authors_preserves_replay_eligibility_and_advances_retention(
+    selected: Selection, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import repository_projection
+
+    _now, _store, identity, projection, _registry = selected
+
+    def snap(number: int, author: str, head: str) -> Any:
+        return decode_snapshot({
+            "schema": "agent-worktrees.pr-snapshot", "version": 1,
+            "provider": identity.provider, "api_base": identity.endpoint, "repo": identity.repo,
+            "pr": number, "pr_state": "open", "merged": False, "head_sha": head, "base_ref": "dev",
+            "mergeable": None, "checks_state": "", "title": f"PR {number}", "draft": False,
+            "author": author, "reviews": [],
+        }, identity.repo, number)
+
+    # 1. Factless entry event delivered while author is unknown remains replayable after
+    #    a later snapshot identifies an excluded author.
+    sub = execute(selected, "reader", "subscribe", {
+        "request_id": "replay-immutable", "ttl": 3600, "exclude_authors": ["maintainer-b"],
+    })
+    reg_id = sub["subscription"]["registration_id"]
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": [8], "pages": 1, "error": ""}},
+        {},
+        expires_at=10000,
+    )
+    first_delivery = execute(selected, "reader", "events", {"registration_id": reg_id})
+    entry_event = next(ev for ev in first_delivery["events"] if ev["number"] == 8)
+    assert entry_event["facts"] is None
+    # Later snapshot identifies PR #8 as authored by excluded Maintainer-B.
+    projection.apply(
+        {identity.key: {"outcome": "complete", "numbers": [8], "pages": 1, "error": ""}},
+        {(identity.key, identity.repo, 8): snap(8, "Maintainer-B", head="a")},
+        expires_at=10000,
+    )
+    # Replaying after lost response still returns the admitted factless entry event.
+    replayed = execute(selected, "reader", "events", {"registration_id": reg_id})
+    assert [ev["event_id"] for ev in replayed["events"]] == [
+        ev["event_id"] for ev in first_delivery["events"]
+    ]
+    execute(selected, "reader", "acknowledge", {
+        "registration_id": reg_id, "event_id": replayed["events"][-1]["event_id"],
+    })
+
+    # 2. Excluded-only traffic beyond MAX_EVENTS advances retention without backpressure.
+    monkeypatch.setattr(repository_projection, "MAX_EVENTS", 4)
+    for idx in range(8):
+        projection.apply(
+            {identity.key: {"outcome": "complete", "numbers": [8], "pages": 1, "error": ""}},
+            {(identity.key, identity.repo, 8): snap(8, "Maintainer-B", head=f"h-{idx}")},
+            expires_at=10000,
+        )
+        polled = execute(selected, "reader", "events", {"registration_id": reg_id})
+        assert polled["events"] == []
+    status = execute(selected, "reader", "inspect", {"registration_id": reg_id})["subscription"]
+    assert status["acknowledged"] == status["delivered"] > entry_event["sequence"]
+
+

@@ -223,3 +223,19 @@ def test_exclude_authors_filters_maintainer_worklists_and_next_actions_fail_clos
         )
     with pytest.raises(ValueError, match="invalid excluded author"):
         request(selected, "worklists", role="author", exclude_authors=["bad login"])
+
+
+def test_exclude_authors_omits_known_excluded_author_before_availability_checks(
+    tmp_path: Path,
+) -> None:
+    selected = setup(tmp_path)
+    observe(selected, number=7, members=(7, 8), author="Maintainer-B", base_sha="")
+    observe(selected, number=8, members=(7, 8), author="")
+
+    unfiltered = request(selected, "next-actions", reviewer="reviewer")
+    assert {item["pr"] for item in unfiltered["unavailable"]} == {7, 8}
+
+    filtered = request(
+        selected, "next-actions", reviewer="reviewer", exclude_authors=["maintainer-b"],
+    )
+    assert filtered["unavailable"] == [{"pr": 8, "reason": "author-unavailable"}]

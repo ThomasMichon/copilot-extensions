@@ -516,6 +516,20 @@ def test_real_shipped_repository_gateway_interoperability(
         assert rc == 0
         assert json.loads(capsys.readouterr().out)["status"] == "cancelled"
 
+        # Mixed-version negotiation: legacy master without author_exclusions refuses before POST.
+        legacy = _FakeRepositoryGatewayServer()
+        try:
+            legacy_client = MasterClient(
+                MasterConfig(url=legacy.url, targets={"owner/sample": "sample-repo"}),
+                clock=lambda: float(legacy.now),
+            )
+            with pytest.raises(MasterUnavailableError) as exc_info:
+                legacy_client.query("sample-repo", {"exclude_authors": ["maintainer-b"]})
+            assert exc_info.value.code == "master_author_exclusions_unsupported"
+            assert not any(m == "POST" for m, _, _ in legacy.requests)
+        finally:
+            legacy.close()
+
         # CLI worklists (--role author and paginated --role reviewer with --cursor).
         rc = cli_main.main(
             ["master", "worklists", "--target", "real-repo", "--role", "author",

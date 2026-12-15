@@ -89,17 +89,30 @@ def _active(state: dict[str, Any], now: int) -> list[dict[str, Any]]:
     )]
 
 
+def _registration_protects(row: dict[str, Any], event: dict[str, Any], now: int) -> bool:
+    if row["target"] != event["target"] or row["acknowledged"] >= event["sequence"]:
+        return False
+    if not (
+        not row["cancelled"] and row["expires_at"] > now
+        or event["sequence"] <= row.get("delivered", row["acknowledged"])
+    ):
+        return False
+    req = row.get("request")
+    raw_excluded = req.get("exclude_authors") if isinstance(req, dict) else None
+    if isinstance(raw_excluded, list) and raw_excluded:
+        from .repository_subscriptions import _event_excluded
+        if _event_excluded(event, frozenset(raw_excluded)):
+            return False
+    return True
+
+
 def _event(
     state: dict[str, Any], target: str, number: int | None, kind: str,
     facts: dict[str, Any] | None, now: int,
 ) -> str:
     if len(state["events"]) == MAX_EVENTS:
         first = state["events"][0]
-        if any(row["target"] == first["target"] and row["acknowledged"] < first["sequence"] and (
-                   not row["cancelled"] and row["expires_at"] > now
-                   or first["sequence"] <= row.get("delivered", row["acknowledged"])
-               )
-               for row in _active(state, now)):
+        if any(_registration_protects(row, first, now) for row in _active(state, now)):
             raise RepositoryBackpressure("repository event backpressure; unresolved delivery retained")
         state["events"].pop(0)
     event_id = uuid.uuid4().hex
@@ -120,12 +133,7 @@ def _trim_bytes(state: dict[str, Any], now: int, first_new: int, version: int) -
         if removed == len(events):
             raise RepositoryBackpressure("current facts exceed the reserved payload capacity")
         first = events[removed]
-        protected = any(
-            row["target"] == first["target"] and row["acknowledged"] < first["sequence"]
-            and (not row["cancelled"] and row["expires_at"] > now
-                 or first["sequence"] <= row.get("delivered", row["acknowledged"]))
-            for row in active
-        )
+        protected = any(_registration_protects(row, first, now) for row in active)
         if protected or first["sequence"] >= first_new:
             raise RepositoryBackpressure("unsettled or newly published events exceed capacity")
         amount = len(json.dumps(first, allow_nan=False).encode()) + (
