@@ -1913,6 +1913,13 @@ Intentional exclusions and already-current runtimes do not require unused
 installers; existing module update/install fallback and cell-specific invocation
 contracts remain intact.
 
+A failed legacy module update whose installer result confirms the target receipt
+was published retains its original nonzero outcome. It does not retry `install`:
+published runtime bytes do not prove successful serving activation, and another
+installer invocation must not mask that failure. The existing install fallback
+remains available when the failed update did not confirm the target receipt.
+Prepared-source execution remains outside this legacy fallback.
+
 This is a cheap configuration preflight, not dependency admission, a retained
 prepared candidate, or a readiness/activation transaction. The installers still
 own their combined construction and activation, live revalidation and recovery.

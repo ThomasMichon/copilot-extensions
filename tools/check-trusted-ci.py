@@ -527,6 +527,20 @@ def _validate_ci(path: Path) -> list[str]:
                 or any(key in code_impact[0] for key in ("if", "continue-on-error"))
             ):
                 errors.append("code guards require conservative pinned-input coverage admission")
+            pre_uv_steps = [
+                step for step in check_steps if isinstance(step, dict)
+                and str(step.get("run", "")).strip() == "tools/check-pre-uv-tier"
+            ]
+            if len(pre_uv_steps) != 1 or (
+                len(pre_uv_steps) == 1 and (
+                    pre_uv_steps[0].get("if") != CODE_CONDITION
+                    or pre_uv_steps[0].get("timeout-minutes") != "3"
+                    or "continue-on-error" in pre_uv_steps[0]
+                    or len(code_impact) != 1
+                    or check_steps.index(pre_uv_steps[0]) <= check_steps.index(code_impact[0])
+                )
+            ):
+                errors.append("pre-uv compilation requires prior code admission and its bounded required step")
             typecheck_steps = [
                 [
                     step for step in check_steps if isinstance(step, dict)
