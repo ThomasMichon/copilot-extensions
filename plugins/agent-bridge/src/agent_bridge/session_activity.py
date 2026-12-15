@@ -693,6 +693,22 @@ def _resolve_db(manager: Any) -> Any:
     return getattr(manager, "db", None)
 
 
+def host_record_launch_key(rec: Any) -> str | None:
+    """Stable launch-incarnation key for a legacy or v2 HostRecord."""
+    if rec is None:
+        return None
+    lid = getattr(rec, "launch_id", None)
+    if isinstance(lid, str) and lid:
+        return lid
+    host_pid = getattr(rec, "host_pid", None)
+    child_pid = getattr(rec, "child_pid", None)
+    nonce = getattr(rec, "nonce", "") or ""
+    boundary = getattr(rec, "boundary", "local") or "local"
+    if host_pid or child_pid or nonce:
+        return f"legacy:{boundary}:{host_pid}:{child_pid}:{nonce}"
+    return None
+
+
 def restore_client_activity_from_event_log(
     client: Any,
     event_log: Any,

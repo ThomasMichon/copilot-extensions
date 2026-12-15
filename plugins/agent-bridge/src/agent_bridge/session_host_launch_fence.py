@@ -334,6 +334,7 @@ class _SessionHostLaunchFenceMixin:
             session_id, expected, retire=retire, replacement=replacement, apply=apply,
         )
         if fence is None:
+            self._record_retired_host(session_id, expected, retire=retire, confirmed_stop=confirmed_stop)
             return
         from .session_host.host_index import HostIndexFenceError
 
@@ -347,6 +348,7 @@ class _SessionHostLaunchFenceMixin:
         except HostIndexFenceError as exc:
             raise self._fence_refused(session_id, fence, exc) from None
         self._fence_settled(session_id, fence)
+        self._record_retired_host(session_id, expected, retire=retire, confirmed_stop=confirmed_stop)
 
     async def _fence_launch_off_loop(
         self,
@@ -381,6 +383,7 @@ class _SessionHostLaunchFenceMixin:
             session_id, expected, retire=retire, replacement=replacement, apply=apply,
         )
         if fence is None:
+            self._record_retired_host(session_id, expected, retire=retire, confirmed_stop=confirmed_stop)
             return
         from .session_host.host_index import HostIndexFenceError
 
@@ -400,6 +403,7 @@ class _SessionHostLaunchFenceMixin:
             if fence.apply is not None:
                 fence.apply()
             self._fence_settled(session_id, fence)
+            self._record_retired_host(session_id, expected, retire=retire, confirmed_stop=confirmed_stop)
         except Exception as exc:
             if not interrupted:
                 raise
@@ -449,6 +453,20 @@ class _SessionHostLaunchFenceMixin:
         elif fence.reserved and exc.reason == "superseded":
             self._release_venue_lock(session_id)  # a different launch stands
         return LaunchFencePendingError(session_id, exc.reason, standing=standing)
+
+    def _record_retired_host(
+        self, session_id: str, expected: Any, *, retire: bool, confirmed_stop: bool,
+    ) -> None:
+        """Journal a durable child-retirement boundary after a confirmed Host reap commits."""
+        if not (retire and confirmed_stop):
+            return
+        self = cast("SessionManager", self)
+        sess = self._sessions.get(session_id)
+        ev_log = getattr(sess, "event_log", None) if sess is not None else None
+        if ev_log is not None:
+            from .session_activity import host_record_launch_key
+
+            ev_log.append("host_child_retired", {"launch_id": host_record_launch_key(expected)})
 
     def _fence_settled(self, session_id: str, fence: _OpenFence) -> None:
         """Release a reservation the committed row no longer needs."""

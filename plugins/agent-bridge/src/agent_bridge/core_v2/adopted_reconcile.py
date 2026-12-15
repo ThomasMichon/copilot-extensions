@@ -192,12 +192,15 @@ async def complete_reattached_host_adoption(
     acp_session_id: str | None,
     *,
     timeout: float | None = None,
+    allow_stopping: bool = False,
 ) -> tuple[str | None, bool]:
     """Connect ACP driver and restore durable activity before clearing ``_reattach_pending``.
 
     Returns ``(acp_sid, fully_adopted)``. Keeps ``sid`` in ``_reattach_pending``
     when driver connection times out, fails, or yields no ACP client, so a later
     foreground-idle probe can never drop unseen shell/schedule obligations.
+    When ``allow_stopping=True``, permits a stop-owned reconnect while still
+    fencing against any newer concurrent stop (``stop_seq``) or driver swap.
     """
     from agent_bridge.session_activity import restore_client_activity_from_event_log
 
@@ -208,7 +211,7 @@ async def complete_reattached_host_adoption(
     stop_seq = facade._stop_seqs().get(sid, 0)
     if (
         driver is None
-        or facade._is_stopping(sid, actor=actor)
+        or (not allow_stopping and facade._is_stopping(sid, actor=actor))
         or (timeout is not None and timeout <= 0.0)
     ):
         return None, False
@@ -226,7 +229,7 @@ async def complete_reattached_host_adoption(
         cur_actor is not actor
         or actor.driver is not driver
         or facade._stop_seqs().get(sid, 0) != stop_seq
-        or facade._is_stopping(sid, actor=actor)
+        or (not allow_stopping and facade._is_stopping(sid, actor=actor))
     ):
         return None, False
     client = getattr(driver, "acp_client", None)
@@ -240,6 +243,46 @@ async def complete_reattached_host_adoption(
         )
     facade._reattach_pending.discard(sid)
     return acp_sid, True
+
+
+async def adopt_reattached_for_stop(
+    facade: CoreV2SessionFacade,
+    sid: str,
+    actor: SessionActor,
+    record: Any,
+) -> None:
+    """Reattach and connect an ACP driver inside an explicit non-reaping stop so cancel can reach the Host."""
+    from .transports import TransportUnavailableError
+
+    reattached = False
+    if actor.driver is None and (
+        record.state is not SessionState.STOPPED or record.background_recovery_enabled
+    ):
+        snap = await actor.try_reattach(passive=True)
+        if snap is not None:
+            facade._adopted_hosts.add(sid)
+            reattached = True
+        elif actor.snapshot().state is not SessionState.STOPPED:
+            raise TransportUnavailableError(
+                f"Cannot cancel active turn on {sid}: SessionHost is unreachable"
+            )
+    needs_connect = reattached or (
+        actor.driver is not None
+        and actor.reattached_host
+        and hasattr(actor.driver, "acp_client")
+        and getattr(actor.driver, "acp_client", None) is None
+    )
+    if needs_connect:
+        adopted_ok = await facade._adopt_if_reattached(
+            sid,
+            actor,
+            acp_session_id=record.acp_session_id,
+            allow_stopping=True,
+        )
+        if not adopted_ok:
+            raise TransportUnavailableError(
+                f"Cannot cancel active turn on {sid}: ACP connection could not be adopted"
+            )
 
 
 async def inspect_adopted_hosts_due(

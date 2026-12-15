@@ -826,25 +826,10 @@ class CoreV2SessionFacade(
         )
         with self._stopping_scope(sid, dedup_key=dedup_key):
             if not reap_host:
-                if (
-                    cancel_turn
-                    and actor.driver is None
-                    and (record.state is not SessionState.STOPPED or record.background_recovery_enabled)
-                ):
-                    reattached = await actor.try_reattach(passive=True)
-                    if reattached is not None:
-                        self._adopted_hosts.add(sid)
-                        await self._adopt_if_reattached(
-                            sid,
-                            actor,
-                            acp_session_id=record.acp_session_id,
-                        )
-                    elif actor.snapshot().state is not SessionState.STOPPED:
-                        from .transports import TransportUnavailableError
+                if cancel_turn:
+                    from .adopted_reconcile import adopt_reattached_for_stop
 
-                        raise TransportUnavailableError(
-                            f"Cannot cancel active turn on {sid}: SessionHost is unreachable"
-                        )
+                    await adopt_reattached_for_stop(self, sid, actor, record)
                 driver = actor.driver
                 client = getattr(driver, "acp_client", None) if driver is not None else None
                 force_adopted = (

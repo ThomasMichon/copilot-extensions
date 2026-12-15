@@ -1071,12 +1071,102 @@ async def test_round7_reattach_unreachable_driver_swap_and_legacy_restore(
     monkeypatch.setattr(acp_adapter, "open_acp_streams", _fake_open)
     monkeypatch.setattr(AcpClient, "start_streams", _fake_start_streams)
     monkeypatch.setattr(mgr, "_ensure_forward", lambda *_a, **_kw: _asyncio.sleep(0))
-    rec_leg = types.SimpleNamespace(
+    from agent_bridge.session_host.host_index import HostRecord
+
+    rec_leg = HostRecord(
         session_id=sid_leg, port=52030, host_pid=8888, child_pid=9999,
-        nonce="", boundary="local", endpoint="", extra={"unreapable": True},
+        host_version="0.4.0", protocol_version=1, state_file=str(tmp_path / "leg.json"),
+        created_at=100.0, nonce="n1", boundary="local", extra={"unreapable": True},
     )
+    if mgr._host_index is not None:
+        mgr._host_index.register(rec_leg)
     assert await mgr._reattach_one(rec_leg, sess, new_status=SessionStatus.IDLE) is True
     assert sess.client is not None
     assert sess.client.active_background_shells == ["sh-leg"]
     assert sess.client.active_schedules == ["44"]
+
+    # 4. Legacy confirmed reap + fresh launch boundary clears retired shells/schedules on later reattach.
+    await mgr._fence_launch_off_loop(sid_leg, rec_leg, retire=True, confirmed_stop=True)
+    rec_leg2 = HostRecord(
+        session_id=sid_leg, port=52031, host_pid=8889, child_pid=9998,
+        host_version="0.4.0", protocol_version=1, state_file=str(tmp_path / "leg2.json"),
+        created_at=200.0, nonce="n2", boundary="local", extra={"unreapable": True},
+    )
+    if mgr._host_index is not None:
+        mgr._host_index.register(rec_leg2)
+    sess.client = None
+    assert await mgr._reattach_one(rec_leg2, sess, new_status=SessionStatus.IDLE) is True
+    assert sess.client is not None
+    assert sess.client.active_background_shells == []
+    assert sess.client.active_schedules == []
+
+    # 5. Content-only tool completion (raw_output=None) after reattach reconstructs ToolCallRecord from pending_tool_starts.
+    from acp.schema import ContentToolCallContent, TextContentBlock
+
+    c_content = AcpClient()
+    c_content._activity.pending_tool_starts["tc-content-1"] = (
+        "Build", {"command": "make", "mode": "async"},
+    )
+    c_content._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update",
+        tool_call_id="tc-content-1",
+        status="completed",
+        content=[ContentToolCallContent(
+            type="content",
+            content=TextContentBlock(
+                type="text",
+                text="Command started in background with shellId: sh-content-only",
+            ),
+        )],
+        raw_output=None,
+    ))
+    assert c_content.active_background_shells == ["sh-content-only"]
+
+    # 6. Explicit non-reaping stop with an initially unconnected driver connects ACP & cancels Host turn.
+    sid_stop = "v2-stop-unconnected"
+    _seed_record(reg, tmp_path, sid_stop, state=SessionState.RUNNING, bg_recovery=True)
+    t_stop = _Transport(live_regs=[HostRegistration(sid_stop, _LAUNCH_A, 52025, 4265, 10, _BOOT_ID)])
+    cancel_calls: list[bool] = []
+    connect_calls: list[bool] = []
+
+    class _InitiallyUnconnectedDriver:
+        def __init__(self, conn: ConnectedHost) -> None:
+            self._connected = conn
+            self.last_acked = 0
+            self.acp_client: AcpClient | None = None
+            self.fail_connect = False
+
+        async def connect(self, *, adopt: bool = False) -> str:
+            connect_calls.append(adopt)
+            if self.fail_connect:
+                raise TimeoutError("connect failed")
+            self.acp_client = AcpClient()
+            return f"acp-{sid_stop}"
+
+        async def interrupt(self, *, force: bool = False) -> None:
+            if self.acp_client is not None:
+                cancel_calls.append(force)
+
+        async def close(self) -> None:
+            await self._connected.close()
+
+    drivers_stop: list[_InitiallyUnconnectedDriver] = []
+
+    def _mk_stop_drv(c: ConnectedHost) -> _InitiallyUnconnectedDriver:
+        d = _InitiallyUnconnectedDriver(c)
+        drivers_stop.append(d)
+        return d
+
+    eng_stop = SessionEngine(
+        tmp_path / "ops_stop.db",
+        reconciler=RegistrationReconciler(attach_fn=_att),
+        driver_factory=_mk_stop_drv,
+    )
+    f_stop = CoreV2SessionFacade(
+        legacy_manager=_LegacyStub(), engine=eng_stop, registry=reg,
+        transport_factory=lambda _s, _m: t_stop, enabled=True,
+    )
+    await f_stop.stop_session(sid_stop, force=False, reap_host=False, cancel_turn=True)
+    assert connect_calls == [True]
+    assert cancel_calls == [True]
     db.close()

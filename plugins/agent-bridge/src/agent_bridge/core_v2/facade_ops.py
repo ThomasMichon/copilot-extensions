@@ -223,6 +223,7 @@ class _FacadeOpsMixin:
         actor: SessionActor,
         *,
         acp_session_id: str | None,
+        allow_stopping: bool = False,
     ) -> bool:
         """Adopt a surviving reattached Host without issuing ``session/load``."""
         from .adopted_reconcile import complete_reattached_host_adoption
@@ -230,8 +231,14 @@ class _FacadeOpsMixin:
         facade = cast("CoreV2SessionFacade", self)
         if not actor.reattached_host:
             return False
-        await complete_reattached_host_adoption(facade, session_id, actor, acp_session_id)
-        return True
+        _acp_sid, adopted_ok = await complete_reattached_host_adoption(
+            facade,
+            session_id,
+            actor,
+            acp_session_id,
+            allow_stopping=allow_stopping,
+        )
+        return adopted_ok
 
     async def _is_adopted_turn_live(
         self,

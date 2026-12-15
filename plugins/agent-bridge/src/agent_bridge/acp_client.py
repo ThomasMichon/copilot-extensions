@@ -903,6 +903,16 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         elif isinstance(update, ToolCallProgress):
             status = getattr(update, "status", None)
             existing = self._tool_calls.get(update.tool_call_id)
+            if existing is None and update.tool_call_id in self._activity.pending_tool_starts:
+                p_title, p_raw_in = self._activity.pending_tool_starts[update.tool_call_id]
+                existing = ToolCallRecord(
+                    tool_call_id=update.tool_call_id,
+                    title=p_title,
+                    kind="other",
+                    status=str(status or "in_progress"),
+                    raw_input=p_raw_in,
+                )
+                self._tool_calls[update.tool_call_id] = existing
             if existing:
                 if status:
                     existing.status = status
