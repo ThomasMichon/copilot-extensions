@@ -336,6 +336,8 @@ class PostClearWitnessTracker:
     _boundary_user: _SingleWitness | None = None
     _boundary_human_user: _SingleWitness | None = None
     _boundary_tool_pair: _PairWitness | None = None
+    _boundary_open_tools: dict[str, _SingleWitness] = field(default_factory=dict)
+    _straddling_start: _SingleWitness | None = None
 
     tail_has_qualifying_user: bool = False
     tail_has_rollover_progress: bool = False
@@ -359,6 +361,8 @@ class PostClearWitnessTracker:
         self._boundary_user = None
         self._boundary_human_user = None
         self._boundary_tool_pair = None
+        self._boundary_open_tools.clear()
+        self._straddling_start = None
         self.tail_has_qualifying_user = False
         self.tail_has_rollover_progress = False
         self._tail_open_tools.clear()
@@ -369,6 +373,8 @@ class PostClearWitnessTracker:
         self._boundary_user = self._current_user
         self._boundary_human_user = self._current_human_user
         self._boundary_tool_pair = self._current_tool_pair
+        self._boundary_open_tools = dict(self._current_open_tools)
+        self._straddling_start = None
         self.tail_has_qualifying_user = False
         self.tail_has_rollover_progress = False
         self._tail_open_tools.clear()
@@ -421,12 +427,18 @@ class PostClearWitnessTracker:
             # Always evict matching starts on every durable root completion so
             # failed tool calls cannot saturate the bounded open-tool maps.
             tail_matched = self._tail_open_tools.pop(call_id, False)
+            straddling = self._boundary_open_tools.pop(call_id, None)
             start = self._current_open_tools.pop(call_id, None)
             if not succeeded:
                 return
             if tail_matched:
                 self.tail_has_rollover_progress = True
                 self._tail_open_tools.clear()
+            if straddling is not None and (
+                self._straddling_start is None
+                or straddling.raw_len < self._straddling_start.raw_len
+            ):
+                self._straddling_start = straddling
             if start is not None:
                 total_len = start.raw_len + raw_len
                 if (
@@ -452,6 +464,10 @@ class PostClearWitnessTracker:
                 tokens.append(self._boundary_human_user.token)
                 assets.update(self._boundary_human_user.asset_ids)
                 need_hint = False
+            elif self._straddling_start is not None:
+                # Its matching successful completion already survives in the active tail.
+                tokens.append(self._straddling_start.token)
+                assets.update(self._straddling_start.asset_ids)
             elif self._boundary_tool_pair is not None:
                 tokens.append(self._boundary_tool_pair.start_token)
                 tokens.append(self._boundary_tool_pair.complete_token)

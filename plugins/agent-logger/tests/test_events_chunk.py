@@ -1723,3 +1723,101 @@ def test_failed_tool_completions_do_not_saturate_post_clear_witness_tracking(
     assert "fail-done-0" not in head_ids
 
 
+def test_straddling_tool_start_preserved_when_completion_survives_compaction(
+    tmp_path: Path,
+) -> None:
+    state = tmp_path / "session-state"
+    sid = "sess-straddling-tool"
+    asset_id = "straddle-asset-1"
+    start_ev = _ev("session.start", {"sessionId": sid, "version": 1, "producer": "copilot-agent"})
+    asset_ev = _ev(
+        "session.binary_asset",
+        {"assetId": asset_id, "mimeType": "image/png", "data": "AA=="},
+        event_id="asset-def-1",
+    )
+    clear_ev = _ev(
+        "session.context_cleared",
+        {"reason": "new_context", "initialMessage": "Continue across compaction"},
+        event_id="clear-strad-1",
+    )
+    auto_ev = _ev(
+        "user.message",
+        {"content": "autopilot step", "isAutopilotContinuation": True},
+        event_id="auto-strad-1",
+    )
+    tool_start_ev = _ev(
+        "tool.execution_start",
+        {"toolCallId": "tc-straddle", "toolName": "bash", "assetId": asset_id},
+        event_id="strad-start",
+    )
+    comp_ev = _ev(
+        "session.compaction_complete",
+        {"success": True, "outcome": "applied", "summaryContent": "compacted"},
+        event_id="comp-strad-1",
+    )
+    tool_done_ev = _ev(
+        "tool.execution_complete",
+        {"toolCallId": "tc-straddle", "success": True},
+        event_id="strad-done",
+    )
+    lines: list[bytes] = [
+        start_ev,
+        asset_ev,
+        _ev("user.message", {"content": "old filler " + ("f" * 500)}),
+        clear_ev,
+        auto_ev,
+        tool_start_ev,
+        comp_ev,
+        tool_done_ev,
+        _ev("assistant.message", {"content": "finished after compaction"}),
+    ]
+    sdir = _make_session(state, sid, lines)
+
+    res = chunk_session(
+        sdir, threshold_bytes=400, max_chunk_bytes=2000, min_idle_seconds=0.0, backup_root=None
+    )
+    assert res.status == "chunked" and res.verified_conservation
+    head_events = [json.loads(ln) for ln in (sdir / "events.jsonl").read_bytes().splitlines()[1:]]
+    head_ids = [ev.get("id") for ev in head_events]
+    assert (
+        head_ids.index("asset-def-1")
+        < head_ids.index("clear-strad-1")
+        < head_ids.index("auto-strad-1")
+        < head_ids.index("strad-start")
+        < head_ids.index("comp-strad-1")
+        < head_ids.index("strad-done")
+    )
+    assert head_ids.count("strad-done") == 1
+
+    # Also verify offline repair recovers the missing straddling start without duplicating
+    # the surviving completion, and that a second repair run is idempotent.
+    sid_rep = "sess-straddling-repair"
+    sdir_rep = state / sid_rep
+    sdir_rep.mkdir(parents=True)
+    (sdir_rep / "events.1.jsonl").write_bytes(b"".join(lines))
+    broken_head = (
+        make_journal_link_line(sid_rep, "events.1.jsonl", "strad-done")
+        + mark_checkpoint(start_ev)
+        + mark_checkpoint(comp_ev)
+        + mark_checkpoint(tool_done_ev)
+    )
+    ep = sdir_rep / "events.jsonl"
+    ep.write_bytes(broken_head)
+    rep1 = repair_session_head(sdir_rep, min_idle_seconds=0.0, backup_root=None, dry_run=False)
+    assert rep1.status == "repaired" and rep1.verified_conservation
+    rep_ids = [json.loads(ln).get("id") for ln in ep.read_bytes().splitlines()[1:]]
+    assert (
+        rep_ids.index("asset-def-1")
+        < rep_ids.index("clear-strad-1")
+        < rep_ids.index("auto-strad-1")
+        < rep_ids.index("strad-start")
+        < rep_ids.index("comp-strad-1")
+        < rep_ids.index("strad-done")
+    )
+    assert rep_ids.count("strad-done") == 1
+
+    rep2 = repair_session_head(sdir_rep, min_idle_seconds=0.0, backup_root=None, dry_run=False)
+    assert rep2.status == "skipped" and rep2.reason == "already-compatible"
+
+
+
