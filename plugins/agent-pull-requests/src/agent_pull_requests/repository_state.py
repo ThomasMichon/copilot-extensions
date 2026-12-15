@@ -30,33 +30,38 @@ def _integer(value: object, minimum: int = 0) -> None:
 def _facts_bytes_upper_bound(value: dict[str, Any]) -> int:
     """Cheap guaranteed upper bound on UTF-8 JSON bytes of a validated facts dict.
 
-    Each JSON string character encodes to at most 6 bytes (worst-case ``\\uXXXX``
-    escape); fixed keys, punctuation, booleans and integers add bounded overhead.
-    When this upper bound is <= 65536, exact ``json.dumps`` is guaranteed <= 65536.
+    Default ``json.dumps`` (``ensure_ascii=True``) encodes each string character
+    to at most 12 bytes (UTF-16 surrogate pair ``\\uXXXX\\uXXXX`` for non-BMP
+    code points); unbounded integer review IDs add at most
+    ``bit_length // 3 + 2`` decimal bytes. When this upper bound is <= 65536,
+    exact ``json.dumps`` is guaranteed <= 65536.
     """
     # Fixed key names + punctuation + scalar fields (provider, pr_state, shas, etc.)
     total = 512
     for key in ("head_sha", "base_ref", "base_sha", "checks_state", "title", "author", "updated_at"):
         text = value.get(key)
         if isinstance(text, str):
-            total += len(text) * 6 + 4
+            total += len(text) * 12 + 4
     for review in value["reviews"]:
         total += 128
+        rid = review.get("id")
+        if isinstance(rid, int):
+            total += rid.bit_length() // 3 + 2
         for field in ("state", "user", "commit_id", "submitted_at"):
             text = review.get(field)
             if isinstance(text, str):
-                total += len(text) * 6 + 4
+                total += len(text) * 12 + 4
     for failure in value["check_failures"]:
         total += 96
         for field in ("name", "state", "source", "url"):
             text = failure.get(field)
             if isinstance(text, str):
-                total += len(text) * 6 + 4
+                total += len(text) * 12 + 4
     fingerprints = value["fingerprints"]
     if fingerprints is not None:
         total += 128
         for part in fingerprints.values():
-            total += len(part) * 6 + 4
+            total += len(part) * 12 + 4
     return total
 
 

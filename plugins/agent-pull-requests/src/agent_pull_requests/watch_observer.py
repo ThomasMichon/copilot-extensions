@@ -239,23 +239,44 @@ class ReplayObserver:
                 prepared_ancestry.pop(key, None)
             return key
 
+        def _commit_chunk(chunk_keys: list[TargetKey]) -> None:
+            batch_snaps = {k: prepared[k] for k in chunk_keys}
+            batch_anc = {k: prepared_ancestry[k] for k in chunk_keys if k in prepared_ancestry}
+            self._disk_call(lambda: repositories.apply_facts(
+                {}, batch_snaps, observed_at=observed_at,
+                **({"commit_ancestry": batch_anc} if batch_anc else {}),
+                **authority,
+            ), **authority)
+
         def capture_batch(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
             nonlocal backpressured
-            keys = [_prepare_one(target, snapshot) for target, snapshot in reads]
+            keys = list(dict.fromkeys(_prepare_one(target, snapshot) for target, snapshot in reads))
             if not keys or (backpressured and not inventoried):
                 return
-            batch_snaps = {k: prepared[k] for k in keys}
-            batch_anc = {k: prepared_ancestry[k] for k in keys if k in prepared_ancestry}
             try:
-                self._disk_call(lambda: repositories.apply_facts(
-                    {}, batch_snaps, observed_at=observed_at,
-                    **({"commit_ancestry": batch_anc} if batch_anc else {}),
-                    **authority,
-                ), **authority)
+                _commit_chunk(keys)
             except RepositoryBackpressure:
-                if inventoried:
-                    raise
-                backpressured = True
+                if len(keys) <= 1:
+                    if inventoried:
+                        raise
+                    backpressured = True
+                else:
+                    # Near cache capacity, a multi-PR transaction cannot evict
+                    # events created within the same transaction. Fall back to
+                    # per-PR commits so each commit can evict earlier
+                    # unprotected events and still make progress.
+                    for key in keys:
+                        try:
+                            _commit_chunk([key])
+                        except RepositoryBackpressure:
+                            if inventoried:
+                                raise
+                            backpressured = True
+                            break
+                        if inventoried:
+                            prepared.pop(key, None)
+                            prepared_ancestry.pop(key, None)
+                    return
             if inventoried:
                 for k in keys:
                     prepared.pop(k, None)

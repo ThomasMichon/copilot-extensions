@@ -1162,6 +1162,28 @@ def test_encoded_sizes_and_facts_upper_bound_preserve_exact_limits() -> None:
     oversized = {**base_facts, "title": "x" * 66_000}
     with pytest.raises(ValueError, match="byte bound"):
         validate_facts(oversized)
+    # Non-BMP characters encode to 12 bytes (\uXXXX\uXXXX) under default json.dumps.
+    emoji_oversized = {**base_facts, "title": "\U0001f680" * 6_000}
+    with pytest.raises(ValueError, match="byte bound"):
+        validate_facts(emoji_oversized)
+    # Unbounded integer review IDs can push serialized facts past 65,536 bytes.
+    huge_id_review = {
+        "id": 10**66_000, "state": "APPROVED", "user": "bob",
+        "commit_id": "a" * 40, "dismissed": False,
+    }
+    with pytest.raises(ValueError):
+        validate_facts({**base_facts, "reviews": [huge_id_review]})
+    # Moderate multi-thousand-digit review IDs (within Python's str limit) must
+    # still trigger exact validation and fail when combined size > 65,536 bytes.
+    many_big_reviews = [
+        {
+            "id": 10**4000, "state": "APPROVED", "user": "bob",
+            "commit_id": "a" * 40, "dismissed": False,
+        }
+        for _ in range(18)
+    ]
+    with pytest.raises(ValueError, match="byte bound"):
+        validate_facts({**base_facts, "reviews": many_big_reviews})
 
 
 def test_snapshot_batch_commits_multi_pr_group_in_single_apply_facts(
@@ -1216,3 +1238,59 @@ def test_snapshot_batch_commits_multi_pr_group_in_single_apply_facts(
     assert result["observed"] == 5
     # All 5 PRs returned in one batch must commit in ONE apply_facts call, not 5.
     assert apply_snapshot_counts == [5]
+
+
+def test_snapshot_batch_falls_back_to_per_pr_commits_on_backpressure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, native: Any,
+) -> None:
+    from agent_pull_requests.repository_contract import RepositoryBackpressure
+    from agent_pull_requests.repository_projection import RepositoryProjection
+
+    payload, contract = native
+    clock = [1000.0]
+    selected = binding(tmp_path)
+    store = ReplayStore(
+        tmp_path, "test", clock=lambda: clock[0],
+        repository_cache=True, repository_continuing=True, repository_activity=True,
+        github_snapshot_batches=True,
+    )
+    store.provision()
+    owner = ReplayObserver(store, bindings=(selected,), native_read_concurrency=1)
+
+    def invoke(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--contract" in argv:
+            value: Document = {
+                "protocol": "agent-worktrees.pr-inventory/v1", "providers": ["github", "gitea"],
+                "credential": "observe/per-request", "effects": "none",
+                "snapshot_request_budget": 64, "snapshot_capture_bytes": 1_048_584,
+                "snapshot_batch": contract,
+            }
+        elif argv[1:3] == ["pr-watch", "inventory"]:
+            value = {
+                "schema": "agent-worktrees.pr-inventory", "version": 1, "provider": "github",
+                "api_base": "https://github.com", "repo": "owner/repository",
+                "outcome": "complete", "numbers": [1, 2, 3], "pages": 1,
+                "error": "", "max_pages": 4, "max_pulls": 200,
+            }
+        else:
+            assert argv[1:3] == ["pr-watch", "snapshot-batch"]
+            numbers = tuple(int(n) for n in argv[4:argv.index("--config")])
+            value = envelope(payload, numbers)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(value), "")
+
+    monkeypatch.setattr(repository_native, "run_command", invoke)
+    assert isinstance(owner.repositories, RepositoryProjection)
+    real_apply = owner.repositories.apply_facts
+    apply_snapshot_counts: list[int] = []
+
+    def backpressured_batch_apply(inventories: Any, snapshots: Any, **kw: Any) -> Any:
+        if snapshots:
+            apply_snapshot_counts.append(len(snapshots))
+            if len(snapshots) > 1:
+                raise RepositoryBackpressure("batch exceeds remaining cache headroom")
+        return real_apply(inventories, snapshots, **kw)
+
+    monkeypatch.setattr(owner.repositories, "apply_facts", backpressured_batch_apply)
+    result = owner.cycle(expires_at=5000)
+    assert result["observed"] == 3
+    assert apply_snapshot_counts == [3, 1, 1, 1]
