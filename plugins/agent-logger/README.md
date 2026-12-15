@@ -156,9 +156,12 @@ narrow a run and `--json` for a machine-readable summary.
 sessions offline without launching Copilot CLI. It streams the original lines
 verbatim into bounded `events.<n>.jsonl` segments (default `--max-chunk-mb 100`)
 and writes a compact standalone head `events.jsonl` starting at the latest
-`session.context_cleared` or `session.compaction_complete` boundary (preserving
-required session state, anchored inline skill bodies, and binary assets while
-keeping 100% of original lines in the chained segments).
+`session.context_cleared` or `session.compaction_complete` boundary. The head
+retains every prior durable root `session.context_cleared` and reduced
+`session.compaction_complete` marker (plus minimal post-clear recovery
+witnesses when a compaction boundary follows the last clear), required session
+state, anchored inline skill bodies, and binary assets, and verifies window
+ordinal parity against `recovery/agents/*/checkpoint.json` before publishing.
 
 By default, before mutating any session, `chunk-events --apply` writes and
 SHA-256-verifies a lossless ZIP backup of the untouched `events.jsonl` under
@@ -167,6 +170,12 @@ SHA-256-verifies a lossless ZIP backup of the untouched `events.jsonl` under
 `session-state/` and `archived-sessions/` prevents `session-sync` or `compact`
 from overwriting them. Roll back a session to its untouched pre-chunk state
 with `session-sync chunk-events --restore <backup.zip> --session <id> --apply`.
+
+To repair already-chunked idle sessions whose head `events.jsonl` is missing
+prior durable root `session.context_cleared` / `session.compaction_complete`
+markers (while preserving every byte of post-chunk appended turns verbatim),
+run `session-sync chunk-events --repair` (dry run by default; pass `--apply`
+and optionally `--session <id>` or `--session-state-dir <path>`).
 
 Chunking targets Copilot CLI startup/resume latency and memory by shrinking the
 active head `events.jsonl`. It does not reduce total on-disk `session-state`

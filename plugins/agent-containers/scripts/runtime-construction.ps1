@@ -24,7 +24,7 @@ foreach ($name in $environment.Keys) {
 }
 $python = Join-Path $VenvDir 'Scripts/python.exe'
 if (-not (New-SignedVenv -VenvDir $VenvDir -VenvPython $python -UvCommand $Uv `
-    -PythonVersion '3.11' -MinimumSignedBaseVersion ([version]'3.11') `
+    -PythonVersion '3.12' -MinimumSignedBaseVersion ([version]'3.11') `
     -AllowExisting $false -WithoutPip)) {
     throw 'Managed Containers application environment construction failed.'
 }

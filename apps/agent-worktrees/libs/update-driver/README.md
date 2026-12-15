@@ -1002,7 +1002,7 @@ The fixed owned acquisition child loads that frozen canonical
 rather than another downloader. `Ensure-Uv` retains its pinned
 archive/hash and existing-tool policy. `New-SignedVenv` prefers a compatible
 signed base and otherwise uses its canonical managed-Python fallback.
-Foundation bootstrap requests Python 3.11 and a 3.11 minimum signed base for
+Foundation bootstrap requests Python 3.12 and a 3.11 minimum signed base for
 stdlib TOML support; other adopters retain their 3.10 defaults.
 
 The logical UV returned by canonical acquisition is handed to the construction

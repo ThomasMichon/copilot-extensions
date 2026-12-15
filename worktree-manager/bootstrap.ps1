@@ -459,7 +459,7 @@ function Find-SystemBootstrapPython {
             throw 'System Python acquisition requires a real interactive Windows terminal; no package was installed.'
         }
         Write-BootstrapProgress 'No signed Python 3.11+ found; installing user-scoped Python through WinGet...'
-        & $winget.Source install --id Python.Python.3.11 --exact --source winget --scope user `
+        & $winget.Source install --id Python.Python.3.12 --exact --source winget --scope user `
             --accept-source-agreements --accept-package-agreements |
             ForEach-Object { [Console]::Error.WriteLine([string]$_) }
         if ($LASTEXITCODE -ne 0) { throw "System Python acquisition failed (WinGet exit $LASTEXITCODE)." }
@@ -512,7 +512,7 @@ function Find-BootstrapUv {
 
 function Find-PhysicalManagedBootstrapPython([string]$Uv) {
     # RedirectionGuard (os error 448) refuses uv's minor-version junction, such as
-    # cpython-3.11-windows-x86_64-none, in some network-logon sessions. Select the
+    # cpython-3.12-windows-x86_64-none, in some network-logon sessions. Select the
     # physical patch-level installation instead, without traversing any junction.
     $directory = @(& $Uv python dir 2>$null)
     if ($LASTEXITCODE -ne 0) { return $null }
@@ -534,7 +534,7 @@ function Find-PhysicalManagedBootstrapPython([string]$Uv) {
     $candidates = @(
         foreach ($item in @(Get-ChildItem -LiteralPath $directory -Directory -Force -ErrorAction Stop)) {
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
-            $match = [regex]::Match($item.Name, '\Acpython-3\.11\.(0|[1-9][0-9]*)-windows-(x86_64|aarch64|x86)-none\z')
+            $match = [regex]::Match($item.Name, '\Acpython-3\.12\.(0|[1-9][0-9]*)-windows-(x86_64|aarch64|x86)-none\z')
             if (-not $match.Success -or $runnable -cnotcontains $match.Groups[2].Value) { continue }
             $python = [IO.Path]::Combine($item.FullName, 'python.exe')
             $file = Get-Item -LiteralPath $python -Force -ErrorAction SilentlyContinue
@@ -557,8 +557,8 @@ function Find-PhysicalManagedBootstrapPython([string]$Uv) {
 
 function Get-BootstrapPythonPolicyFailure([string[]]$Lookup) {
     return ('Manager managed Python lookup is blocked by operating-system policy, and no physical ' +
-        'cpython-3.11.<patch> installation was found under the uv Python directory. ' +
-        'Reinstall it from an interactive logon with `uv python install --reinstall 3.11`, ' +
+        'cpython-3.12.<patch> installation was found under the uv Python directory. ' +
+        'Reinstall it from an interactive logon with `uv python install --reinstall 3.12`, ' +
         'or run this update from an interactive logon session. Lookup failed: ' + ($Lookup -join "`n"))
 }
 
@@ -577,7 +577,7 @@ function Find-BootstrapPython {
     }
     try {
         foreach ($key in $selectors) { Remove-Item -LiteralPath "Env:$key" -ErrorAction SilentlyContinue }
-        $lookup = @(& $Uv python find --no-project --system --managed-python --no-python-downloads 3.11 2>&1)
+        $lookup = @(& $Uv python find --no-project --system --managed-python --no-python-downloads 3.12 2>&1)
         $lookupExit = $LASTEXITCODE
         if ($lookupExit -eq 0) {
             $output = @($lookup | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
@@ -602,12 +602,12 @@ function Find-BootstrapPython {
             throw (Get-BootstrapPythonPolicyFailure $lookup)
         }
         if ($Operation -eq 'Inspect') {
-            throw ('Recovery requires prepared uv-managed Python 3.11; run explicit Manager setup first. ' +
+            throw ('Recovery requires prepared uv-managed Python 3.12; run explicit Manager setup first. ' +
                 'No interpreter was installed. Lookup failed: ' + ($lookup -join "`n"))
         }
-        & $Uv python install --no-bin --no-registry 3.11 | ForEach-Object { [Console]::Error.WriteLine([string]$_) }
+        & $Uv python install --no-bin --no-registry 3.12 | ForEach-Object { [Console]::Error.WriteLine([string]$_) }
         if ($LASTEXITCODE -ne 0) { throw 'Manager base Python acquisition failed.' }
-        $python = @(& $Uv python find --no-project --system --managed-python --no-python-downloads 3.11 2>&1)
+        $python = @(& $Uv python find --no-project --system --managed-python --no-python-downloads 3.12 2>&1)
         if ($LASTEXITCODE -ne 0) {
             if (($python -join "`n") -match '(?i)(?:os error|WinError)\s+448\b') {
                 $physical = $null
@@ -615,12 +615,12 @@ function Find-BootstrapPython {
                 if ($physical) { return $physical }
                 throw (Get-BootstrapPythonPolicyFailure $python)
             }
-            throw ('Manager uv-managed Python 3.11 lookup failed: ' + ($python -join "`n"))
+            throw ('Manager uv-managed Python 3.12 lookup failed: ' + ($python -join "`n"))
         }
         $python = @($python | Where-Object { $_ -isnot [Management.Automation.ErrorRecord] })
         if ($python.Count -ne 1 -or [string]::IsNullOrWhiteSpace([string]$python[0]) -or
             -not [IO.Path]::IsPathRooted([string]$python[0])) {
-            throw 'Manager uv-managed Python 3.11 lookup returned an invalid executable.'
+            throw 'Manager uv-managed Python 3.12 lookup returned an invalid executable.'
         }
         if ($onWindows) { return Resolve-BootstrapExecutable ([string]$python[0]) }
         return [string]$python[0]
@@ -656,7 +656,7 @@ if ($args -ccontains '--recover-source' -or $args -ccontains '--describe-recover
     # Neither configured transport nor an installed dispatcher supplies this toolkit.
     $uv = Find-BootstrapUv
     if (-not $uv) {
-        throw 'Recovery requires uv 0.8.0+ on PATH and prepared uv-managed Python 3.11; run explicit Manager setup first. Nothing was provisioned.'
+        throw 'Recovery requires uv 0.8.0+ on PATH and prepared uv-managed Python 3.12; run explicit Manager setup first. Nothing was provisioned.'
     }
     $python = Find-BootstrapPython $uv -Operation Inspect
     if (-not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) {

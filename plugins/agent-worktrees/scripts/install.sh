@@ -2548,7 +2548,7 @@ deploy_venv() {
         err "Runtime slot still in use after retries -- refusing to build into a possibly-contended slot: $VENV_DIR. Re-run update once the prior process has exited."
         return 1
     fi
-    if ! uv venv "$VENV_DIR" --python 3.11 --allow-existing 2>/dev/null; then
+    if ! uv venv "$VENV_DIR" --python 3.12 --allow-existing 2>/dev/null; then
         if ! uv venv "$VENV_DIR" --allow-existing 2>/dev/null; then
             err "Failed to create venv at $VENV_DIR"
             return 1

@@ -1,7 +1,7 @@
 # hook-uv-python
 
 One small helper that session hooks use to run their Python writer on the
-repository's pinned, uv-managed CPython (`.python-version`, today 3.11).
+repository's pinned, uv-managed CPython (`.python-version`, today 3.12).
 
 ## Why
 
@@ -20,7 +20,7 @@ that search:
   result. For a plugin with a runtime installer or the bootstrap, that setup
   prepares it. Installer-free adopters (`ai-attribution`, `context-handoff`)
   document a one-time host step instead: install uv, then run
-  `uv python install 3.11`. The same command is the recovery step on any host.
+  `uv python install 3.12`. The same command is the recovery step on any host.
 - It ignores uv configuration files, `.env` files and an ambient `.venv`, and
   it clears inherited selectors (`UV_PYTHON`, `UV_CONFIG_FILE`, `VIRTUAL_ENV`,
   `PYTHONPATH` and similar) so that they cannot change the interpreter or its

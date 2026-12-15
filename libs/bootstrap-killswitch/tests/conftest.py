@@ -29,7 +29,7 @@ def prepared_controller_uv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> P
         '${UV_PROJECT+x}${UV_FROZEN+x}${UV_LOCKED+x}${UV_NO_SYNC+x}" ]] || exit 96\n'
         'case "$*" in\n'
         '  --version) printf "uv 0.8.0\\n" ;;\n'
-        '  "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18")\n'
+        '  "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16")\n'
         f"    printf '%s\\n' {shlex.quote(sys.executable)} ;;\n"
         '  *) exit 97 ;;\n'
         'esac\n',

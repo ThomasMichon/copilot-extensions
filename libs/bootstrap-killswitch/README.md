@@ -149,10 +149,10 @@ PowerShell uses `FileStream.Lock`. All canonical writers, including the
 Machines CLI, participate and refuse after a bounded five-second contention
 wait. Process exit releases the native lock; never unlink its inode as a
 stale-PID cleanup. Bash mutations require uv 0.8.0 or newer, prepared
-uv-managed CPython 3.11.18 and the shipped helper. The version matches the
+uv-managed CPython 3.12.16 and the shipped helper. The version matches the
 shared command-bootstrap baseline and supports this stdlib-only helper.
 Explicit prerequisite preparation uses
-`uv python install --no-bin --no-registry cpython@3.11.18`; it changes no
+`uv python install --no-bin --no-registry cpython@3.12.16`; it changes no
 system-Python registration or PATH entries. Missing prerequisites refuse
 before opening the state or writer lock. PowerShell remains Python-free.
 

@@ -1097,7 +1097,7 @@ function New-CodespacesApplicationVenv {
             }
         }
         return (New-SignedVenv -VenvDir $Directory -VenvPython $Python -UvCommand $UvCommand `
-            -PythonVersion '3.11' -MinimumSignedBaseVersion ([version]'3.11') -WithoutPip)
+            -PythonVersion '3.12' -MinimumSignedBaseVersion ([version]'3.11') -WithoutPip)
     } finally {
         foreach ($name in $previous.Keys) {
             if ($null -eq $previous[$name]) {

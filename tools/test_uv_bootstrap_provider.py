@@ -489,11 +489,11 @@ def test_native_runtime_selection_uses_real_uv_and_capture_without_path_python(
     flags = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW")} if os.name == "nt" else {}
     prepared = subprocess.run(
         [uv, "python", "find", "--no-project", "--system", "--managed-python",
-         "--no-python-downloads", "cpython@3.11.18"],
+         "--no-python-downloads", "cpython@3.12.16"],
         env=environment, capture_output=True, text=True, timeout=20, **flags,
     )
     if prepared.returncode in (1, 2) and "No interpreter found" in prepared.stderr:
-        pytest.skip("Explicitly prepare managed CPython 3.11.18 for this offline native witness")
+        pytest.skip("Explicitly prepare managed CPython 3.12.16 for this offline native witness")
     assert prepared.returncode == 0, prepared.stdout + prepared.stderr
     constructed = subprocess.run(
         [uv, "venv", "--no-project", "--no-python-downloads", "--python",

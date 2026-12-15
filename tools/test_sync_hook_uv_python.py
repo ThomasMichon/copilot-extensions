@@ -39,7 +39,7 @@ def fake_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     canonical.mkdir(parents=True)
     for name in sync_hook_uv_python.HELPER_NAMES:
         shutil.copyfile(CANONICAL / name, canonical / name)
-    (tmp_path / ".python-version").write_text("3.11\n", encoding="utf-8")
+    (tmp_path / ".python-version").write_text("3.12\n", encoding="utf-8")
     monkeypatch.setattr(sync_hook_uv_python, "ADOPTERS", {"demo": (".sh", ".ps1")})
     scripts = tmp_path / "plugins" / "demo" / "scripts"
     scripts.mkdir(parents=True)
@@ -71,14 +71,14 @@ def test_check_reports_drift_missing_call_and_system_python(fake_repo: Path) -> 
 
 
 def test_check_reports_version_mismatch(fake_repo: Path) -> None:
-    (fake_repo / ".python-version").write_text("3.12\n", encoding="utf-8")
+    (fake_repo / ".python-version").write_text("3.13\n", encoding="utf-8")
     problems = sync_hook_uv_python.check(fake_repo)
-    assert sum("pins 3.11; .python-version is 3.12" in p for p in problems) == 2
+    assert sum("pins 3.12; .python-version is 3.13" in p for p in problems) == 2
 
 
 PINNED_ARGS = [
     "run", "--quiet", "--isolated", "--no-project", "--no-config", "--no-env-file",
-    "--no-python-downloads", "--managed-python", "--python", "3.11", "python",
+    "--no-python-downloads", "--managed-python", "--python", "3.12", "python",
 ]
 SANITIZED = ("UV_PYTHON", "UV_CONFIG_FILE", "VIRTUAL_ENV", "PYTHONPATH", "UV_PROJECT")
 FAKE_UV = """import json, os, sys
@@ -177,11 +177,11 @@ def test_sh_helper_runs_prepared_python_without_download_config_or_ambient_venv(
         pytest.skip("uv is required")
     no_download = dict(os.environ, UV_PYTHON_DOWNLOADS="never")
     venv = subprocess.run(
-        [uv, "venv", "--quiet", "--no-config", "--python", "3.11", str(tmp_path / ".venv")],
+        [uv, "venv", "--quiet", "--no-config", "--python", "3.12", str(tmp_path / ".venv")],
         capture_output=True, text=True, env=no_download, timeout=120, check=False,
     )
     if venv.returncode != 0:
-        pytest.skip("uv-managed Python 3.11 is not prepared on this host")
+        pytest.skip("uv-managed Python 3.12 is not prepared on this host")
     env = dict(no_download)
     env.update({
         "UV_PYTHON": "3.9",
@@ -194,9 +194,9 @@ def test_sh_helper_runs_prepared_python_without_download_config_or_ambient_venv(
         cwd=tmp_path,
     )
     if "No interpreter found" in result.stderr:
-        pytest.skip("uv-managed Python 3.11 is not prepared on this host")
+        pytest.skip("uv-managed Python 3.12 is not prepared on this host")
     assert "rc=0" in result.stdout, result.stderr
-    assert "(3, 11) None" in result.stdout
+    assert "(3, 12) None" in result.stdout
     assert str(tmp_path / ".venv") not in result.stdout
 
 

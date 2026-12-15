@@ -15,14 +15,12 @@ the untouched ``events.jsonl`` outside ``session-state/`` before mutating.
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import os
 import re
 import secrets
 import sys
 from collections import deque
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -42,11 +40,36 @@ from agent_logger.sync.events_chunk_backup import (
     validate_session_backup_dir,
     validate_session_id,
 )
+from agent_logger.sync.events_chunk_models import (
+    ChunkResult,
+    ChunkSummary,
+    SegmentInfo,
+    SegmentStager,
+)
+from agent_logger.sync.events_chunk_recovery import (
+    PostClearWitnessTracker,
+    RecoveryParityError,
+    event_dedup_key,
+    extract_asset_ids,
+    has_non_empty_initial_message,
+    inspect_recovery_checkpoints,
+    is_durable_root_compaction_complete,
+    is_durable_root_context_cleared,
+    journal_history_digest,
+    reduce_prior_compaction_complete,
+    reduce_prior_context_cleared,
+    verify_head_recovery_parity,
+)
+from agent_logger.sync.events_chunk_repair import (
+    RepairResult,
+    RepairSummary,
+    repair_chunked_sessions,
+    repair_session_head,
+)
 from agent_logger.sync.events_chunk_schema import (
     FALLBACK_ACCOUNTING_TYPES,
     HEAD_REPLAY_NOISE_TYPES,
     LATEST_STATE_TYPES,
-    extract_event_id,
     is_checkpoint_eligible_event,
     make_journal_link_line,
     mark_checkpoint,
@@ -75,11 +98,16 @@ __all__ = [
     "BackupInfo",
     "ChunkResult",
     "ChunkSummary",
+    "RecoveryParityError",
+    "RepairResult",
+    "RepairSummary",
     "RestoreResult",
     "SegmentInfo",
     "chunk_inactive_sessions",
     "chunk_session",
     "create_events_backup",
+    "repair_chunked_sessions",
+    "repair_session_head",
     "resolve_backup_root",
     "restore_events_backup",
     "validate_session_id",
@@ -92,100 +120,6 @@ DEFAULT_MIN_IDLE_SECONDS = 1800.0
 
 _COPY_CHUNK_BYTES = 1024 * 1024
 _ASSET_ID_RE = re.compile(rb'"assetId"\s*:\s*"([^"]+)"')
-
-
-@dataclass
-class SegmentInfo:
-    name: str
-    bytes: int
-    original_lines: int
-    total_lines: int
-    previous_file: str | None
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "name": self.name,
-            "bytes": self.bytes,
-            "original_lines": self.original_lines,
-            "total_lines": self.total_lines,
-            "previous_file": self.previous_file,
-        }
-
-
-@dataclass
-class ChunkResult:
-    session_id: str
-    events_path: str
-    original_bytes: int
-    status: str
-    reason: str = ""
-    final_bytes: int | None = None
-    original_history_lines: int = 0
-    new_head_lines: int = 0
-    anchored_skill_bodies: int = 0
-    anchored_binary_assets: int = 0
-    dropped_unknown_in_head: int = 0
-    boundary_type: str = ""
-    boundary_line: int = 0
-    segments: list[SegmentInfo] = field(default_factory=list)
-    backup: BackupInfo | None = None
-    verified_conservation: bool = False
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "session_id": self.session_id,
-            "events_path": self.events_path,
-            "original_bytes": self.original_bytes,
-            "final_bytes": self.final_bytes,
-            "status": self.status,
-            "reason": self.reason,
-            "original_history_lines": self.original_history_lines,
-            "new_head_lines": self.new_head_lines,
-            "anchored_skill_bodies": self.anchored_skill_bodies,
-            "anchored_binary_assets": self.anchored_binary_assets,
-            "dropped_unknown_in_head": self.dropped_unknown_in_head,
-            "boundary_type": self.boundary_type,
-            "boundary_line": self.boundary_line,
-            "segments": [s.to_dict() for s in self.segments],
-            "backup": self.backup.to_dict() if self.backup is not None else None,
-            "verified_conservation": self.verified_conservation,
-        }
-
-
-@dataclass
-class ChunkSummary:
-    threshold_bytes: int
-    max_chunk_bytes: int
-    dry_run: bool
-    backup_root: str | None = None
-    scanned: int = 0
-    skipped_small: int = 0
-    skipped_active: int = 0
-    candidates: int = 0
-    chunked: int = 0
-    bytes_before: int = 0
-    bytes_after: int = 0
-    backup_bytes: int = 0
-    failed: list[str] = field(default_factory=list)
-    results: list[ChunkResult] = field(default_factory=list)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "threshold_bytes": self.threshold_bytes,
-            "max_chunk_bytes": self.max_chunk_bytes,
-            "dry_run": self.dry_run,
-            "backup_root": self.backup_root,
-            "scanned": self.scanned,
-            "skipped_small": self.skipped_small,
-            "skipped_active": self.skipped_active,
-            "candidates": self.candidates,
-            "chunked": self.chunked,
-            "bytes_before": self.bytes_before,
-            "bytes_after": self.bytes_after,
-            "backup_bytes": self.backup_bytes,
-            "failed": self.failed,
-            "results": [r.to_dict() for r in self.results],
-        }
 
 
 def chunk_session(
@@ -265,6 +199,12 @@ def chunk_session(
         )
         return result
 
+    try:
+        recovery_state = inspect_recovery_checkpoints(resolved_dir, session_id)
+    except RecoveryParityError as exc:
+        result.reason = str(exc)
+        return result
+
     # ------------------------------------------------------------------
     # Pass 1: bounded-memory streaming scan + exact sequential packing check
     # ------------------------------------------------------------------
@@ -292,6 +232,12 @@ def chunk_session(
 
     last_boundary_idx: int | None = None
     last_boundary_type = ""
+    last_clear_idx: int | None = None
+    prior_clear_indices: list[int] = []
+    seen_clear_keys: set[tuple[str, ...]] = set()
+    prior_compaction_indices: list[int] = []
+    seen_compaction_keys: set[tuple[str, ...]] = set()
+    witness_tracker = PostClearWitnessTracker()
 
     # Bounded state dicts (O(distinct state keys), never history-wide lists!)
     current_state: dict[tuple[str, str | None], int] = {}
@@ -340,6 +286,10 @@ def chunk_session(
                 or b'"instruction.update"' in raw
                 or b'"user.message"' in raw
                 or b'"skill.' in raw
+                or (
+                    witness_tracker.needs_tool_parsing()
+                    and (b'"tool.execution_start"' in raw or b'"tool.execution_complete"' in raw)
+                )
             ):
                 try:
                     obj = json.loads(raw)
@@ -358,7 +308,12 @@ def chunk_session(
                     session_start_idx = idx
                     session_start_raw = raw
                     seg_checkpoint_start_bytes = mark_checkpoint(raw)
-                elif t == "session.context_cleared" and not is_child:
+                elif is_durable_root_context_cleared(parsed):
+                    ckey = event_dedup_key(parsed)
+                    if ckey not in seen_clear_keys:
+                        seen_clear_keys.add(ckey)
+                        prior_clear_indices.append(idx)
+                    last_clear_idx = idx
                     last_boundary_idx = idx
                     last_boundary_type = "session.context_cleared"
                     boundary_state = dict(current_state)
@@ -368,7 +323,14 @@ def chunk_session(
                     tail_skill_refs.clear()
                     tail_asset_refs.clear()
                     fallback_turns.clear()
-                elif t == "session.compaction_complete" and not is_child:
+                    witness_tracker.on_context_cleared(
+                        has_initial_message=has_non_empty_initial_message(parsed)
+                    )
+                elif is_durable_root_compaction_complete(parsed):
+                    comp_key = event_dedup_key(parsed)
+                    if comp_key not in seen_compaction_keys:
+                        seen_compaction_keys.add(comp_key)
+                        prior_compaction_indices.append(idx)
                     if _is_applied_compaction(parsed):
                         last_boundary_idx = idx
                         last_boundary_type = "session.compaction_complete"
@@ -379,6 +341,7 @@ def chunk_session(
                         tail_skill_refs.clear()
                         tail_asset_refs.clear()
                         fallback_turns.clear()
+                        witness_tracker.on_compaction_boundary()
                 elif t == "instruction.update" and not is_child:
                     iname = data.get("name")
                     current_state[(t, iname if isinstance(iname, str) else None)] = idx
@@ -426,6 +389,13 @@ def chunk_session(
                     aid = data.get("assetId")
                     if isinstance(aid, str) and aid not in binary_asset_defs:
                         binary_asset_defs[aid] = idx
+
+                if (
+                    witness_tracker.has_clear
+                    and t in ("user.message", "tool.execution_start", "tool.execution_complete")
+                    and is_checkpoint_eligible_event(parsed, drop_noise=drop_noise_in_head)
+                ):
+                    witness_tracker.observe_event(idx, parsed, raw_len, extract_asset_ids(raw))
 
             if idx >= prefix_lines:
                 new_history_lines += 1
@@ -525,6 +495,38 @@ def chunk_session(
     result.boundary_type = boundary_type
     result.boundary_line = boundary_idx
 
+    # Retain every prior durable root session.context_cleared and
+    # session.compaction_complete marker so the standalone head preserves
+    # exact v2 context-window ordinals and cumulative compaction accounting.
+    prior_clear_header_set: set[int] = {
+        cidx for cidx in prior_clear_indices if cidx < boundary_idx
+    }
+    prior_compaction_header_set: set[int] = {
+        cidx for cidx in prior_compaction_indices if cidx < boundary_idx
+    }
+    selected_header_indices.update(prior_clear_header_set)
+    selected_header_indices.update(prior_compaction_header_set)
+
+    # When boundary_idx falls after the latest durable root session.context_cleared,
+    # ensure CAR's recovery_hint_due and awaiting_rollover_progress witnesses exist.
+    if last_clear_idx is not None and boundary_idx > last_clear_idx:
+        witness_indices, witness_assets = witness_tracker.select_pre_boundary_witnesses()
+        selected_header_indices.update(witness_indices)
+        tail_asset_refs.update(witness_assets)
+
+    if len(prior_clear_indices) < recovery_state.required_root_window:
+        hint = (
+            f" Run 'session-sync chunk-events --repair --session {session_id} --apply' first."
+            if prev_seg_name is not None
+            else ""
+        )
+        result.reason = (
+            f"standalone head durable root session.context_cleared count "
+            f"({len(prior_clear_indices)}) is below recovery checkpoint required window "
+            f"({recovery_state.required_root_window}); aborting fail-closed.{hint}"
+        )
+        return result
+
     anchored_skills = 0
     missing_skills: set[str] = set()
     for cid in tail_skill_refs:
@@ -603,7 +605,6 @@ def chunk_session(
     # ------------------------------------------------------------------
     tmp_files: list[Path] = []
     moved_segments: list[Path] = []
-    committed_segments: list[tuple[Path, Path, SegmentInfo]] = []
     head_published = False
     head_bytes = 0
     prepend_start = False
@@ -611,76 +612,20 @@ def chunk_session(
     head_replay_count = 0
     head_replay_first_type: str | None = None
 
-    current_seg_num = base_seg_num + 1
-    prev_file_for_seg: str | None = prev_seg_name
-    prev_last_id: str | None = (
-        read_last_event_id(resolved_dir / prev_seg_name) if prev_seg_name else None
+    stager = SegmentStager(
+        resolved_dir=resolved_dir,
+        session_id=session_id,
+        base_seg_num=base_seg_num,
+        prev_seg_name=prev_seg_name,
+        prev_last_id=(
+            read_last_event_id(resolved_dir / prev_seg_name) if prev_seg_name else None
+        ),
+        seg_checkpoint_start_bytes=seg_checkpoint_start_bytes,
+        link_ts=link_ts,
+        max_chunk_bytes=max_chunk_bytes,
+        tmp_files=tmp_files,
     )
-
-    seg_fh = None
     head_body_fh = None
-    seg_tmp: Path | None = None
-    seg_final: Path | None = None
-    seg_bytes = 0
-    seg_orig_lines = 0
-    seg_total_lines = 0
-    seg_last_id: str | None = prev_last_id
-    last_raw_in_seg: bytes | None = None
-
-    def _open_new_segment() -> None:
-        nonlocal seg_fh, seg_tmp, seg_final, seg_bytes, seg_orig_lines, seg_total_lines
-        nonlocal last_raw_in_seg
-        seg_name = f"events.{current_seg_num}.jsonl"
-        seg_final = resolved_dir / seg_name
-        seg_tmp = resolved_dir / f".{seg_name}.{os.getpid()}.{secrets.token_hex(4)}.tmp"
-        tmp_files.append(seg_tmp)
-        seg_fh = open_private_binary(seg_tmp)
-        seg_bytes = 0
-        seg_orig_lines = 0
-        seg_total_lines = 0
-        last_raw_in_seg = None
-        if current_seg_num >= 2:
-            assert prev_file_for_seg is not None
-            assert seg_checkpoint_start_bytes is not None
-            link_bytes = make_journal_link_line(
-                session_id=session_id,
-                previous_file=prev_file_for_seg,
-                parent_id=prev_last_id,
-                timestamp=link_ts,
-            )
-            seg_fh.write(link_bytes)
-            seg_fh.write(seg_checkpoint_start_bytes)
-            seg_bytes += len(link_bytes) + len(seg_checkpoint_start_bytes)
-            seg_total_lines += 2
-
-    def _close_current_segment() -> None:
-        nonlocal seg_fh, seg_tmp, seg_final, current_seg_num
-        nonlocal prev_file_for_seg, prev_last_id, seg_last_id, last_raw_in_seg
-        if seg_fh is None:
-            return
-        seg_fh.flush()
-        os.fsync(seg_fh.fileno())
-        seg_fh.close()
-        assert seg_tmp is not None and seg_final is not None
-        extracted = extract_event_id(last_raw_in_seg)
-        if extracted:
-            seg_last_id = extracted
-        info = SegmentInfo(
-            name=seg_final.name,
-            bytes=seg_bytes,
-            original_lines=seg_orig_lines,
-            total_lines=seg_total_lines,
-            previous_file=prev_file_for_seg if current_seg_num >= 2 else None,
-        )
-        committed_segments.append((seg_tmp, seg_final, info))
-        prev_file_for_seg = seg_final.name
-        prev_last_id = seg_last_id
-        current_seg_num += 1
-        seg_fh = None
-        seg_tmp = None
-        seg_final = None
-        last_raw_in_seg = None
-
     head_body_tmp = resolved_dir / f".events.head-body.{os.getpid()}.{secrets.token_hex(4)}.tmp"
     tmp_files.append(head_body_tmp)
 
@@ -692,18 +637,9 @@ def chunk_session(
                 result.reason = "events.jsonl changed before acquiring session ownership"
                 return result
 
-            if verify:
-                # Capture the full reader-visible history (including existing
-                # predecessors) through journal_chain.iter_session_history before
-                # mutating, so post-commit verification proves reader parity.
-                chain_sha_before = hashlib.sha256()
-                chain_lines_before = 0
-                for hline in journal_chain.iter_session_history(resolved_dir):
-                    chain_sha_before.update(hline.encode("utf-8"))
-                    chain_lines_before += 1
-            else:
-                chain_sha_before = None
-                chain_lines_before = 0
+            chain_before: tuple[str, int] | None = (
+                journal_history_digest(resolved_dir) if verify else None
+            )
 
             if backup_root is not None:
                 try:
@@ -723,22 +659,7 @@ def chunk_session(
             with open(events_path, "rb") as src:
                 for idx, raw in enumerate(src):
                     if idx >= prefix_lines:
-                        if seg_fh is None:
-                            _open_new_segment()
-                        elif seg_orig_lines > 0 and (seg_bytes + len(raw)) > max_chunk_bytes:
-                            _close_current_segment()
-                            _open_new_segment()
-                        if (seg_bytes + len(raw)) > max_chunk_bytes:
-                            raise RuntimeError(
-                                f"segment {current_seg_num} would exceed max_chunk_bytes "
-                                f"({seg_bytes + len(raw)} > {max_chunk_bytes})"
-                            )
-                        assert seg_fh is not None
-                        seg_fh.write(raw)
-                        seg_bytes += len(raw)
-                        seg_orig_lines += 1
-                        seg_total_lines += 1
-                        last_raw_in_seg = raw
+                        stager.write_record(raw)
 
                     if idx in selected_header_indices or idx >= boundary_idx:
                         try:
@@ -752,7 +673,14 @@ def chunk_session(
                             if t not in HEAD_REPLAY_NOISE_TYPES and t != "session.journal_link":
                                 dropped_unknown += 1
                             continue
-                        ev["checkpoint"] = True
+                        if idx in prior_clear_header_set:
+                            ev = reduce_prior_context_cleared(
+                                ev, strip_initial_message=(idx != last_clear_idx)
+                            )
+                        elif idx in prior_compaction_header_set:
+                            ev = reduce_prior_compaction_complete(ev)
+                        else:
+                            ev["checkpoint"] = True
                         encoded = (
                             json.dumps(ev, separators=(",", ":"), ensure_ascii=False) + "\n"
                         ).encode("utf-8")
@@ -761,19 +689,19 @@ def chunk_session(
                             head_replay_first_type = t
                         head_replay_count += 1
 
-            _close_current_segment()
+            stager.finish_current()
             head_body_fh.flush()
             head_body_fh.close()
             head_body_fh = None
             result.dropped_unknown_in_head = dropped_unknown
 
-            if not committed_segments:
+            if not stager.committed:
                 raise RuntimeError("no archived segments produced")
-            last_seg_name = committed_segments[-1][2].name
+            last_seg_name = stager.committed[-1][2].name
             head_link_bytes = make_journal_link_line(
                 session_id=session_id,
                 previous_file=last_seg_name,
-                parent_id=prev_last_id,
+                parent_id=stager.prev_last_id,
                 timestamp=utc_now_iso(),
             )
             prepend_start = head_replay_first_type != "session.start"
@@ -809,6 +737,22 @@ def chunk_session(
                 os.fsync(hfh.fileno())
             head_body_tmp.unlink(missing_ok=True)
 
+            # Pre-publish fail-closed verification against native recovery state
+            # and pre-chunk durable window/compaction counts before any rename.
+            staged_clears, staged_compactions, _ = verify_head_recovery_parity(
+                head_tmp, resolved_dir, session_id, recovery_state=recovery_state
+            )
+            if staged_clears < len(prior_clear_indices):
+                raise RecoveryParityError(
+                    f"staged head lost context_cleared markers "
+                    f"({staged_clears} < {len(prior_clear_indices)})"
+                )
+            if staged_compactions < len(prior_compaction_indices):
+                raise RecoveryParityError(
+                    f"staged head lost compaction_complete markers "
+                    f"({staged_compactions} < {len(prior_compaction_indices)})"
+                )
+
             # Final directory, stat, and open-writer/idleness checks right before swap.
             if not is_plain_directory(raw_session_dir):
                 raise RuntimeError("session directory changed or became a link during chunking")
@@ -818,7 +762,7 @@ def chunk_session(
             if not session_is_idle(events_path, min_idle_seconds=min_idle_seconds):
                 raise RuntimeError("events.jsonl became active or open for writing before commit")
 
-            for seg_tmp_path, seg_final_path, _ in committed_segments:
+            for seg_tmp_path, seg_final_path, _ in stager.committed:
                 if seg_final_path.exists():
                     raise RuntimeError(
                         f"refusing to overwrite existing segment {seg_final_path.name}"
@@ -839,39 +783,32 @@ def chunk_session(
                     head_published = False
                 raise
 
-            result.segments = [info for _, _, info in committed_segments]
+            result.segments = [info for _, _, info in stager.committed]
             result.final_bytes = head_bytes
             result.new_head_lines = (
                 1 + head_replay_count + len(prior_anchor_lines) + (1 if prepend_start else 0)
             )
 
             # Verify conservation end-to-end through journal_chain.iter_session_history
-            # while still holding exclusive session ownership.
-            if verify:
-                assert chain_sha_before is not None
-                chain_sha_after = hashlib.sha256()
-                chain_lines_after = 0
-                for hline in journal_chain.iter_session_history(resolved_dir):
-                    chain_sha_after.update(hline.encode("utf-8"))
-                    chain_lines_after += 1
-                result.verified_conservation = (
-                    chain_sha_after.hexdigest() == chain_sha_before.hexdigest()
-                    and chain_lines_after == chain_lines_before
-                )
+            # and native recovery parity while still holding exclusive session ownership.
+            if verify and chain_before is not None:
+                chain_after = journal_history_digest(resolved_dir)
+                result.verified_conservation = chain_after == chain_before
                 if not result.verified_conservation:
                     result.reason = (
                         f"conservation mismatch via journal_chain: lines "
-                        f"{chain_lines_after} vs {chain_lines_before}"
+                        f"{chain_after[1]} vs {chain_before[1]}"
                     )
                     return result
+                verify_head_recovery_parity(
+                    events_path, resolved_dir, session_id, recovery_state=recovery_state
+                )
     except SessionOwnershipError as exc:
         result.status = "skipped"
         result.reason = str(exc)
         return result
     except BaseException as exc:
-        if seg_fh is not None:
-            with contextlib.suppress(OSError):
-                seg_fh.close()
+        stager.close_quietly()
         if head_body_fh is not None:
             with contextlib.suppress(OSError):
                 head_body_fh.close()

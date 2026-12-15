@@ -46,7 +46,7 @@ def test_mutation_uses_managed_selection_not_poisoned_python(
     assert not marker.exists()
     assert trace.read_text().splitlines() == [
         "--version",
-        "python find --no-project --system --managed-python --no-python-downloads cpython@3.11.18",
+        "python find --no-project --system --managed-python --no-python-downloads cpython@3.12.16",
     ]
     if action == "on":
         assert json.loads(state.read_bytes())["reason"] == reason

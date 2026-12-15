@@ -10,7 +10,7 @@
 # keeps its own no-op result. A system Python is never used as a fallback.
 # When uv is not available, it prints a clear message and returns 127. The
 # version matches the repository's .python-version.
-HOOK_UV_PYTHON_VERSION=3.11
+HOOK_UV_PYTHON_VERSION=3.12
 
 hook_uv_python() (
     uv_path="$(command -v uv 2>/dev/null || true)"
