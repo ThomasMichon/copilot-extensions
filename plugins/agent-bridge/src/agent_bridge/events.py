@@ -447,6 +447,40 @@ class EventLog:
                 return None
             return self._telemetry.log_epoch or None
 
+    def snapshot_window_with_floor(
+        self, *, after: int | None, limit: int, durable: bool = False
+    ) -> tuple[str | None, int, int, list[SseEvent]]:
+        """Atomically snapshot continuity, retained floor, head, and a bounded window."""
+        durable_head: int | None = None
+        if durable and self._db is not None and self._session_id is not None:
+            durable_head = self._db.get_max_event_id(self._session_id)
+        with self._lock:
+            if not self._events:
+                return (None, 0, 0, [])
+            head_limit = (
+                durable_head if durable_head is not None else self._events[-1].id
+            )
+            visible_count = bisect_right(
+                self._events, head_limit, key=lambda event: event.id
+            )
+            if visible_count <= 0:
+                return (None, 0, 0, [])
+            continuity = self._telemetry.log_epoch or None
+            floor = self._events[0].id
+            head = self._events[visible_count - 1].id
+            if limit <= 0:
+                return (continuity, floor, head, [])
+            if after is None:
+                start = max(0, visible_count - limit)
+                rows = list(self._events[start:visible_count])
+            else:
+                start = bisect_right(
+                    self._events, after, 0, visible_count, key=lambda event: event.id
+                )
+                end = min(visible_count, start + limit)
+                rows = list(self._events[start:end])
+            return (continuity, floor, head, rows)
+
     def snapshot_window(
         self, *, after: int | None, limit: int, durable: bool = False
     ) -> tuple[str | None, int, list[SseEvent]]:
@@ -457,34 +491,10 @@ class EventLog:
         an append or rebuild from mixing a position from one history with events
         from another.
         """
-        durable_head: int | None = None
-        if durable and self._db is not None and self._session_id is not None:
-            durable_head = self._db.get_max_event_id(self._session_id)
-        with self._lock:
-            if not self._events:
-                return (None, 0, [])
-            head_limit = (
-                durable_head if durable_head is not None else self._events[-1].id
-            )
-            visible_count = bisect_right(
-                self._events, head_limit, key=lambda event: event.id
-            )
-            if visible_count <= 0:
-                return (None, 0, [])
-            continuity = self._telemetry.log_epoch or None
-            head = self._events[visible_count - 1].id
-            if limit <= 0:
-                return (continuity, head, [])
-            if after is None:
-                start = max(0, visible_count - limit)
-                rows = list(self._events[start:visible_count])
-            else:
-                start = bisect_right(
-                    self._events, after, 0, visible_count, key=lambda event: event.id
-                )
-                end = min(visible_count, start + limit)
-                rows = list(self._events[start:end])
-            return (continuity, head, rows)
+        continuity, _floor, head, rows = self.snapshot_window_with_floor(
+            after=after, limit=limit, durable=durable
+        )
+        return (continuity, head, rows)
 
     def snapshot_before(
         self, before: int, limit: int

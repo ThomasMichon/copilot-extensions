@@ -15,6 +15,7 @@ MAX_REPRESENTED_EVENTS = 4096
 # Bounds on represented text and tool-input fields retained in memory.
 MAX_REPRESENTED_TEXT_CHARS = 32_768
 MAX_RAW_INPUT_STR_CHARS = 4_096
+MAX_RAW_INPUT_KEY_CHARS = 256
 MAX_RAW_INPUT_ITEMS = 64
 
 
@@ -42,7 +43,18 @@ def bound_raw_input(value: Any, *, depth: int = 0) -> Any:
         for idx, (k, v) in enumerate(value.items()):
             if idx >= MAX_RAW_INPUT_ITEMS:
                 break
-            out[str(k)] = bound_raw_input(v, depth=depth + 1)
+            raw_key = str(k)
+            if len(raw_key) > MAX_RAW_INPUT_KEY_CHARS:
+                seq = idx
+                while True:
+                    suffix = f"~{seq}\u2026"
+                    key = raw_key[: MAX_RAW_INPUT_KEY_CHARS - len(suffix)] + suffix
+                    if key not in out:
+                        break
+                    seq += 1
+            else:
+                key = raw_key
+            out[key] = bound_raw_input(v, depth=depth + 1)
         return out
     if isinstance(value, (list, tuple)):
         return [

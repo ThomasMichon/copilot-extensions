@@ -10,6 +10,7 @@ from agent_bridge.db import Database
 from agent_bridge.events import EventLog
 from agent_bridge.live_backfill import HistoryBackfill
 from agent_bridge.live_memory_bounds import (
+    MAX_RAW_INPUT_KEY_CHARS,
     MAX_RAW_INPUT_STR_CHARS,
     MAX_REPRESENTED_EVENTS,
     MAX_REPRESENTED_TEXT_CHARS,
@@ -17,6 +18,7 @@ from agent_bridge.live_memory_bounds import (
 )
 from agent_bridge.live_representation import LiveEventStore, translate_sdk_event
 from agent_bridge.live_runtime import capture_live_events, restore_live_events
+from agent_bridge.result_snapshot import build_represented_result_snapshot
 
 
 def test_event_log_max_events_preserves_monotonic_ids_and_bisect_reads() -> None:
@@ -201,3 +203,81 @@ def test_restored_represented_logs_keep_max_events_cap() -> None:
     stats = target.snapshot_observation_with_statistics()[-1]
     assert stats.unavailable_reason is None
     assert stats.observed_records == MAX_REPRESENTED_EVENTS
+
+
+def test_translate_sdk_event_bounds_oversized_dict_keys_without_collision() -> None:
+    prefix = "k" * (MAX_RAW_INPUT_KEY_CHARS + 200)
+    k1 = prefix + "-one"
+    k2 = prefix + "-two"
+    nested_k = "n" * (MAX_RAW_INPUT_KEY_CHARS + 300)
+    events = translate_sdk_event(
+        "tool.execution_start",
+        {
+            "toolCallId": "tc-keys",
+            "toolName": "custom",
+            "arguments": {k1: 1, k2: {nested_k: "v"}},
+        },
+    )
+    assert len(events) == 1
+    raw_input = events[0][1]["raw_input"]
+    assert len(raw_input) == 2
+    assert all(len(key) <= MAX_RAW_INPUT_KEY_CHARS for key in raw_input)
+    nested = [val for val in raw_input.values() if isinstance(val, dict)]
+    assert len(nested) == 1
+    assert all(len(key) <= MAX_RAW_INPUT_KEY_CHARS for key in nested[0])
+
+
+def test_represented_result_snapshot_reports_discontinuous_after_head_eviction(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "bridge.db")
+    try:
+        db.register_live_session(
+            "evict-1",
+            machine="host-a",
+            cwd="/tmp/a",
+            worktree_id="wt-a",
+            repo="demo/repo",
+            branch="main",
+            role="interactive",
+            pid=1111,
+            now=1000.0,
+        )
+        reg = db.get_live_session("evict-1")
+        assert reg is not None
+        log = EventLog(session_id="evict-1", telemetry_source="represented", max_events=4)
+        log.append("agent_message", {"text": "m1"})
+        first = build_represented_result_snapshot(
+            registration=reg,
+            event_log=log,
+            requested_ref="evict-1",
+            position=None,
+        )
+        pos_at_1 = first.incremental.position
+        assert pos_at_1 is not None
+
+        # Append 5 more events (IDs 2..6) -> retained window is [3..6]; ID 2 evicted.
+        for i in range(2, 7):
+            log.append("agent_message", {"text": f"m{i}"})
+
+        # Reading from pre-eviction position 1 (after=1 < floor-1=2) must be discontinuous.
+        after_evict = build_represented_result_snapshot(
+            registration=reg,
+            event_log=log,
+            requested_ref="evict-1",
+            position=pos_at_1,
+        )
+        assert after_evict.incremental.availability == "discontinuous"
+        assert "evicted" in (after_evict.incremental.reason or "")
+
+        # Reading fresh tail without position marks truncated_before=True since floor > 1.
+        tail = build_represented_result_snapshot(
+            registration=reg,
+            event_log=log,
+            requested_ref="evict-1",
+            position=None,
+        )
+        assert tail.incremental.availability == "available"
+        assert tail.incremental.truncated_before is True
+    finally:
+        db.close()
