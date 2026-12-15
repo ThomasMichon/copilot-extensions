@@ -48,6 +48,7 @@ from .promoted_lease import (
     lease_lock as promoted_lease_lock,
     read_promoted_footprint_lease,
     remove_promoted_footprint_lease,
+    restore_promoted_footprint_lease,
     validate_lease_ttl as validate_promoted_lease_ttl,
     write_promoted_footprint_lease,
 )
@@ -109,6 +110,7 @@ __all__ = [
     "remove_promoted_footprint_lease",
     "resolve_promoted_marketplace_override",
     "resolve_repo_plugins",
+    "restore_promoted_footprint_lease",
     "split_source",
     "validate_promoted_lease_ttl",
     "write_promoted_footprint_lease",

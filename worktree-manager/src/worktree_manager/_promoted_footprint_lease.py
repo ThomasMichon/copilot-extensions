@@ -19,6 +19,9 @@ from typing import Any
 LEASE_FILE_NAME = "promoted-footprint-lease.json"
 LEASE_SCHEMA = "copilot-extensions.promoted-footprint-lease"
 LEASE_VERSION = 1
+OVERRIDE_FILE_NAME = "promoted-footprint-override.json"
+OVERRIDE_SCHEMA = "copilot-extensions.promoted-footprint-override"
+OVERRIDE_VERSION = 1
 MAX_LEASE_BYTES = 65536
 MAX_LEASE_TTL_SECONDS = 86400.0
 
@@ -156,4 +159,65 @@ def read_active_lease_path(
     current = time.time() if now is None else float(now)
     if current >= expires_epoch:
         return None
+    return candidate
+
+
+def read_override_config_path(
+    config_root: Path,
+    *,
+    error_type: type[ValueError],
+) -> Path | None:
+    """Read ``<config_root>/promoted-footprint-override.json``; return ``None`` if absent."""
+    path = config_root / OVERRIDE_FILE_NAME
+    try:
+        metadata = path.stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    _check_ordinary(path, error_type)
+    if not stat.S_ISREG(metadata.st_mode):
+        raise error_type(f"{OVERRIDE_FILE_NAME} must be an ordinary regular file: {path}")
+    if metadata.st_size > MAX_LEASE_BYTES:
+        raise error_type(f"{OVERRIDE_FILE_NAME} exceeds its 64 KiB budget: {path}")
+    try:
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(opened.st_mode)
+                or (metadata.st_dev, metadata.st_ino) != (opened.st_dev, opened.st_ino)
+            ):
+                raise error_type(f"{OVERRIDE_FILE_NAME} changed during validation: {path}")
+            content = stream.read(MAX_LEASE_BYTES + 1)
+    except FileNotFoundError:
+        return None
+    if len(content) > MAX_LEASE_BYTES:
+        raise error_type(f"{OVERRIDE_FILE_NAME} exceeds its 64 KiB budget: {path}")
+    try:
+        parsed = json.loads(
+            content.decode("utf-8"),
+            object_pairs_hook=lambda pairs: _unique_object_pairs(pairs, error_type),
+        )
+    except (UnicodeError, ValueError) as error:
+        if isinstance(error, error_type):
+            raise
+        raise error_type(f"Invalid {OVERRIDE_FILE_NAME}: {error}") from error
+    if not isinstance(parsed, dict):
+        raise error_type(f"{OVERRIDE_FILE_NAME} must be a JSON object")
+    if (
+        parsed.get("schema") != OVERRIDE_SCHEMA
+        or type(parsed.get("version")) is not int
+        or parsed["version"] != OVERRIDE_VERSION
+    ):
+        raise error_type(f"Unsupported {OVERRIDE_FILE_NAME} schema or version")
+    raw_path = parsed.get("path")
+    if (
+        not isinstance(raw_path, str)
+        or not raw_path
+        or raw_path != raw_path.strip()
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_path)
+    ):
+        raise error_type(f"{OVERRIDE_FILE_NAME} requires a valid string path field")
+    candidate = Path(raw_path).expanduser()
+    if not candidate.is_absolute():
+        raise error_type(f"{OVERRIDE_FILE_NAME} promoted-footprint override must resolve to an absolute path: {raw_path!r}")
+    _check_ordinary(candidate, error_type)
     return candidate

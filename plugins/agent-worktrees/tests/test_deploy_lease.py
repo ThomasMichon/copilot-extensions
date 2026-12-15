@@ -70,7 +70,7 @@ def _setup_worktrees(
         worktree_id="wt-a",
         branch="worktree/wt-a",
         worktree_path=str(wt_a_dir),
-        repo="aperture-labs",
+        repo="demo-repo",
         machine="host-a",
         platform="linux",
         status="active",
@@ -84,7 +84,7 @@ def _setup_worktrees(
         worktree_id="wt-b",
         branch="worktree/wt-b",
         worktree_path=str(wt_b_dir),
-        repo="aperture-labs",
+        repo="demo-repo",
         machine="host-a",
         platform="linux",
         status="active",
@@ -269,3 +269,106 @@ def test_safe_prune_refuses_directory_outside_worktree_footprints(tmp_path: Path
     assert res["pruned"] is False
     assert res["reason"] == "outside_worktree_footprints_root"
     assert outside.is_dir()
+
+
+def test_deploy_lease_dry_run_project_routing_handoff_and_prune_guards(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import project_routing
+    from plugin_resolve import write_promoted_footprint_lease
+
+    # Project routing: status & help are project-independent; mutations resolve project.
+    assert project_routing._is_no_project_invocation(["deploy-lease"]) is True
+    assert project_routing._is_no_project_invocation(["deploy-lease", "status", "--json"]) is True
+    assert project_routing._is_no_project_invocation(["deploy-lease", "acquire", "--help"]) is True
+    assert project_routing._is_no_project_invocation(["deploy-lease", "acquire", "--promote"]) is False
+    assert project_routing._is_no_project_invocation(["deploy-lease", "renew"]) is False
+    assert project_routing._is_no_project_invocation(["deploy-lease", "release"]) is False
+
+    _tracking_dir, path_a, path_b = _setup_worktrees(tmp_path, monkeypatch)
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+    staging = _make_footprint(suite_root / "worktree-footprints" / "wt-a", commit="2" * 40)
+
+    # Dry-run acquire does not create lease file or claim.
+    rc, plan_acq = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--dry-run", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 0 and plan_acq["dry_run"] is True
+    assert not (suite_root / PROMOTED_LEASE_FILE_NAME).exists()
+
+    # Acquire real lease for wt-a.
+    rc, acq = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--ttl-hours", "4", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 0
+    lease_a_id = acq["lease"]["lease_id"]
+
+    # Forced renew by wt-b that fails claim journaling MUST restore wt-a's exact lease AND preserve wt-a's claim.
+    real_dispatch = claims_cli._dispatch_claim
+    displaced_calls: list[str] = []
+    monkeypatch.setattr(
+        deploy_lease,
+        "_best_effort_release_displaced_claim",
+        lambda prior: displaced_calls.append(prior.lease_id) or [f"deploy-lease:{prior.lease_id}"],
+    )
+    monkeypatch.setattr(
+        claims_cli,
+        "_dispatch_claim",
+        lambda verb, payload: {"error": "frozen", "message": "wt-b frozen"} if payload.get("worktree_id") == "wt-b" else real_dispatch(verb, payload),
+    )
+    rc, fail_ren = _run_cli(
+        ["renew", "--worktree", "wt-b", "--force", "--ttl-hours", "2", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 1 and "wt-b frozen" in fail_ren["error"]
+    assert displaced_calls == []  # wt-a's claim was NOT settled before wt-b's claim succeeded
+    restored = read_promoted_footprint_lease(suite_root)
+    assert restored is not None and restored.lease_id == lease_a_id and restored.worktree_id == "wt-a"
+
+    # Forced renew by wt-b succeeding mints a new lease_id and settles wt-a's claim afterward.
+    monkeypatch.setattr(claims_cli, "_dispatch_claim", real_dispatch)
+    rc, ok_ren = _run_cli(
+        ["renew", "--worktree", "wt-b", "--force", "--ttl-hours", "2", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 0 and ok_ren["lease"]["lease_id"] != lease_a_id
+    assert displaced_calls == [lease_a_id]
+    assert any(c.ref == f"deploy-lease:{ok_ren['lease']['lease_id']}" and c.is_unsettled for c in tracking.load_record(path_b).resources)
+
+    # Dry-run release leaves lease intact.
+    rc, plan_rel = _run_cli(
+        ["release", "--worktree", "wt-b", "--prune-staging", "-n", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 0 and plan_rel["dry_run"] is True
+    assert (suite_root / PROMOTED_LEASE_FILE_NAME).is_file()
+
+    # Pruning refuses when staging is actively leased (reacquired) or when liveness modules are unavailable.
+    prune_active = deploy_lease._safe_prune_staging_dir(staging, suite_root)
+    assert prune_active["pruned"] is False and prune_active["reason"] == "reacquired_by_active_lease"
+
+    monkeypatch.setattr(deploy_lease, "_load_footprint_liveness_modules", lambda: None)
+    prune_unavail = deploy_lease._safe_prune_staging_dir(staging, suite_root)
+    assert prune_unavail["pruned"] is False and prune_unavail["reason"] == "liveness_protection_unavailable"
+
+    # Revision-guarded rollback does NOT overwrite a newer lease written by another caller.
+    newer = write_promoted_footprint_lease(
+        path=staging, owner_ref="host-a/demo-repo/wt-a", worktree_id="wt-a", ttl_seconds=600.0, root=suite_root,
+    )
+    stale_published = read_promoted_footprint_lease(suite_root)
+    assert stale_published is not None
+    write_promoted_footprint_lease(
+        path=staging, owner_ref="host-a/demo-repo/wt-b", worktree_id="wt-b", ttl_seconds=900.0, root=suite_root,
+    )
+    latest = read_promoted_footprint_lease(suite_root)
+    assert latest is not None and latest != stale_published
+    deploy_lease._rollback_lease_write(suite_root, published=stale_published, prior=None)
+    assert read_promoted_footprint_lease(suite_root) == latest
+    assert newer.lease_id != ""
+    assert path_a.is_file()
+

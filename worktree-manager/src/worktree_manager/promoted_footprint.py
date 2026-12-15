@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import importlib.util
 import json
 import math
 import os
@@ -13,7 +14,13 @@ import tempfile
 import time
 from typing import Any
 
-from . import _promoted_footprint_lease as _lease
+if __package__:
+    from . import _promoted_footprint_lease as _lease
+else:
+    _spec = importlib.util.spec_from_file_location("_promoted_footprint_lease", Path(__file__).resolve().with_name("_promoted_footprint_lease.py"))
+    assert _spec is not None and _spec.loader is not None
+    _lease = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_lease)
 
 PIPELINE_STATE_PATH = ".github/release-pipeline-state.json"
 PIPELINE_STATE_SCHEMA = "copilot-extensions.release-pipeline-state"
@@ -923,44 +930,7 @@ def parse_promoted_footprint_path(raw: str | Path, *, source: str = "promoted-fo
 
 
 def _read_override_config(path: Path) -> Path | None:
-    _ordinary(path)
-    try:
-        metadata = path.stat(follow_symlinks=False)
-    except FileNotFoundError:
-        return None
-    if not stat.S_ISREG(metadata.st_mode):
-        raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} must be an ordinary regular file: {path}")
-    if metadata.st_size > MAX_OVERRIDE_BYTES:
-        raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} exceeds its 64 KiB budget: {path}")
-    try:
-        with path.open("rb") as stream:
-            opened = os.fstat(stream.fileno())
-            if (
-                not stat.S_ISREG(opened.st_mode)
-                or (metadata.st_dev, metadata.st_ino) != (opened.st_dev, opened.st_ino)
-            ):
-                raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} changed during validation: {path}")
-            content = stream.read(MAX_OVERRIDE_BYTES + 1)
-    except FileNotFoundError:
-        return None
-    if len(content) > MAX_OVERRIDE_BYTES:
-        raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} exceeds its 64 KiB budget: {path}")
-    try:
-        parsed = json.loads(content.decode("utf-8"), object_pairs_hook=_unique_object_pairs)
-    except (UnicodeError, ValueError) as error:
-        raise PromotedFootprintError(f"Invalid {OVERRIDE_FILE_NAME}: {error}") from error
-    if not isinstance(parsed, dict):
-        raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} must be a JSON object")
-    if (
-        parsed.get("schema") != OVERRIDE_SCHEMA
-        or type(parsed.get("version")) is not int
-        or parsed["version"] != OVERRIDE_VERSION
-    ):
-        raise PromotedFootprintError(f"Unsupported {OVERRIDE_FILE_NAME} schema or version")
-    raw_path = parsed.get("path")
-    if not isinstance(raw_path, str):
-        raise PromotedFootprintError(f"{OVERRIDE_FILE_NAME} requires a string path field")
-    return parse_promoted_footprint_path(raw_path, source=OVERRIDE_FILE_NAME)
+    return _lease.read_override_config_path(path.parent, error_type=PromotedFootprintError)
 
 
 def resolve_promoted_footprint_override(
@@ -991,7 +961,7 @@ def resolve_promoted_footprint_override(
             config_root = default_override_root() if root is None else Path(root)
             candidate = _lease.read_active_lease_path(config_root, error_type=PromotedFootprintError)
             if candidate is None:
-                candidate = _read_override_config(config_root / OVERRIDE_FILE_NAME)
+                candidate = _lease.read_override_config_path(config_root, error_type=PromotedFootprintError)
     if candidate is None:
         return None
     metadata = validate_promoted_directory(candidate, deadline=deadline)

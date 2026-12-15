@@ -250,26 +250,42 @@ def resolve_leased_promoted_override(
             raw_path = None
     else:
         cfg_root = promoted_footprint.default_override_root() if root is None else Path(root)
-        cfg_file = cfg_root / promoted_footprint.OVERRIDE_FILE_NAME
-        if os.path.lexists(cfg_file) and not cfg_file.is_symlink() and cfg_file.is_file():
-            try:
-                parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and isinstance(parsed.get("path"), str):
-                    raw_path = promoted_footprint.parse_promoted_footprint_path(
-                        parsed["path"], source=promoted_footprint.OVERRIDE_FILE_NAME,
-                    )
-            except (OSError, ValueError, promoted_footprint.PromotedFootprintError):
-                raw_path = None
+        try:
+            raw_path = promoted_footprint._lease.read_active_lease_path(
+                cfg_root, error_type=promoted_footprint.PromotedFootprintError,
+            )
+        except (OSError, promoted_footprint.PromotedFootprintError):
+            raw_path = None
+        if raw_path is None:
+            cfg_file = cfg_root / promoted_footprint.OVERRIDE_FILE_NAME
+            if os.path.lexists(cfg_file) and not cfg_file.is_symlink() and cfg_file.is_file():
+                try:
+                    parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict) and isinstance(parsed.get("path"), str):
+                        raw_path = promoted_footprint.parse_promoted_footprint_path(
+                            parsed["path"], source=promoted_footprint.OVERRIDE_FILE_NAME,
+                        )
+                except (OSError, ValueError, promoted_footprint.PromotedFootprintError):
+                    raw_path = None
 
     with ExitStack() as stack:
         module = _load_local_promoted_fs(tool) if tool is not None else None
+        locked_root: Path | None = None
         if raw_path is not None and module is not None and hasattr(module, "hold_footprint_lease"):
             stack.enter_context(module.hold_footprint_lease(raw_path, exclusive=False, deadline=deadline))
+            locked_root = raw_path.resolve(strict=False)
         override = promoted_footprint.resolve_promoted_footprint_override(root=root, deadline=deadline)
         if override is None:
             yield None
             return
         folder, metadata = override
+        if (
+            module is not None
+            and hasattr(module, "hold_footprint_lease")
+            and (locked_root is None or folder.resolve(strict=False) != locked_root)
+        ):
+            stack.enter_context(module.hold_footprint_lease(folder, exclusive=False, deadline=deadline))
+            metadata = promoted_footprint.validate_promoted_directory(folder, deadline=deadline)
         target = promoted_footprint.promoted_generation_root(folder, metadata)
         manifest = metadata.get("manifest")
         generation_dir = manifest.get("generation_dir") if isinstance(manifest, dict) else None

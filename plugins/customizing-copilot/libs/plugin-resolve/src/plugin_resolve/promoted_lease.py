@@ -398,6 +398,43 @@ def lease_lock(root: Path | None = None, *, timeout: float = 10.0) -> Iterator[P
         os.close(fd)
 
 
+def _atomic_write_lease_file(base: Path, validated: PromotedFootprintLease) -> PromotedFootprintLease:
+    _check_ordinary(base)
+    base.mkdir(parents=True, exist_ok=True)
+    target = base / LEASE_FILE_NAME
+    _check_ordinary(target)
+    nonce = secrets.token_hex(6)
+    temp_path = base / f".{LEASE_FILE_NAME}.{os.getpid()}.{nonce}.tmp"
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    raw_bytes = (json.dumps(validated.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd = os.open(str(temp_path), flags, 0o600)
+    try:
+        try:
+            os.write(fd, raw_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(str(temp_path), str(target))
+    except Exception:
+        try:
+            temp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    return validated
+
+
+def restore_promoted_footprint_lease(
+    lease: PromotedFootprintLease,
+    *,
+    root: Path | None = None,
+) -> PromotedFootprintLease:
+    """Atomically restore an exact prior lease snapshot (caller must hold :func:`lease_lock`)."""
+    base = default_lease_root() if root is None else Path(root)
+    validated = _parse_lease_dict(lease.to_dict())
+    return _atomic_write_lease_file(base, validated)
+
+
 def write_promoted_footprint_lease(
     *,
     path: Path,
@@ -415,10 +452,6 @@ def write_promoted_footprint_lease(
     """Atomically write ``<root>/promoted-footprint-lease.json`` (caller should hold :func:`lease_lock`)."""
     ttl = validate_lease_ttl(ttl_seconds)
     base = default_lease_root() if root is None else Path(root)
-    _check_ordinary(base)
-    base.mkdir(parents=True, exist_ok=True)
-    target = base / LEASE_FILE_NAME
-    _check_ordinary(target)
 
     current = time.time() if now is None else float(now)
     # Truncate to whole seconds so expires_epoch - effective_start_epoch stays <= MAX_LEASE_TTL_SECONDS
@@ -449,26 +482,7 @@ def write_promoted_footprint_lease(
         **({"reason": reason} if reason else {}),
     }
     validated = _parse_lease_dict(candidate_dict)
-
-    nonce = secrets.token_hex(6)
-    temp_path = base / f".{LEASE_FILE_NAME}.{os.getpid()}.{nonce}.tmp"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    raw_bytes = (json.dumps(validated.to_dict(), indent=2, sort_keys=True) + "\n").encode("utf-8")
-    fd = os.open(str(temp_path), flags, 0o600)
-    try:
-        try:
-            os.write(fd, raw_bytes)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(str(temp_path), str(target))
-    except Exception:
-        try:
-            temp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-    return validated
+    return _atomic_write_lease_file(base, validated)
 
 
 def remove_promoted_footprint_lease(

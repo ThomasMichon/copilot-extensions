@@ -22,9 +22,11 @@ reconverge onto the machine's standing install-source.
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 from pathlib import Path
+import secrets
 import shlex
 import shutil
 import subprocess
@@ -47,6 +49,7 @@ from plugin_resolve import (
     read_promoted_footprint_lease,
     remove_promoted_footprint_lease,
     resolve_promoted_marketplace_override,
+    restore_promoted_footprint_lease,
     validate_promoted_lease_ttl,
     write_promoted_footprint_lease,
 )
@@ -141,26 +144,24 @@ def _journal_lease_claim(wt_id: str, rec_path: Path, lease: PromotedFootprintLea
     return result
 
 
-def _release_lease_claims_on_record(
-    wt_id: str,
-    rec_path: Path,
-    *,
-    lease_id: str | None = None,
-) -> list[str]:
-    """Release matching active ``deploy-lease`` claims on ``wt_id``; returns released refs."""
+def _snapshot_live_lease_claims(rec_path: Path) -> list[str]:
+    """Return currently live ``deploy-lease`` claim refs recorded on ``rec_path``."""
     if not rec_path.is_file():
         return []
     record = tracking.load_record(rec_path)
-    target_ref = claim_ref_for_lease(lease_id) if lease_id else None
-    refs = [
-        c.ref
-        for c in record.resources
-        if c.kind == DEPLOY_LEASE_CLAIM_KIND
-        and c.is_live
-        and (target_ref is None or c.ref == target_ref)
-    ]
+    return [c.ref for c in record.resources if c.kind == DEPLOY_LEASE_CLAIM_KIND and c.is_live]
+
+
+def _release_specific_claim_refs(wt_id: str, rec_path: Path, refs: list[str]) -> list[str]:
+    """Release only the explicitly listed claim ``refs`` on ``wt_id``."""
+    if not rec_path.is_file() or not refs:
+        return []
     released: list[str] = []
+    seen: set[str] = set()
     for ref in refs:
+        if ref in seen:
+            continue
+        seen.add(ref)
         res = claims_cli._dispatch_claim(
             "claim_release",
             {
@@ -174,6 +175,38 @@ def _release_lease_claims_on_record(
         if not res.get("error"):
             released.append(ref)
     return released
+
+
+def _rollback_lease_write(
+    suite_root: Path,
+    *,
+    published: PromotedFootprintLease,
+    prior: PromotedFootprintLease | None,
+) -> None:
+    """Revision-guarded rollback: only undo if ``published`` is still the exact live file."""
+    try:
+        with promoted_lease_lock(suite_root):
+            current = read_promoted_footprint_lease(suite_root)
+            if current != published:
+                return
+            if prior is not None and not prior.is_expired() and prior.remaining_seconds() > 1.0:
+                restore_promoted_footprint_lease(prior, root=suite_root)
+            else:
+                remove_promoted_footprint_lease(suite_root, expected_lease_id=published.lease_id)
+    except Exception:
+        pass
+
+
+def _release_lease_claims_on_record(
+    wt_id: str,
+    rec_path: Path,
+    *,
+    lease_id: str | None = None,
+) -> list[str]:
+    """Release matching active ``deploy-lease`` claims on ``wt_id``; returns released refs."""
+    if lease_id is not None:
+        return _release_specific_claim_refs(wt_id, rec_path, [claim_ref_for_lease(lease_id)])
+    return _release_specific_claim_refs(wt_id, rec_path, _snapshot_live_lease_claims(rec_path))
 
 
 def _best_effort_release_displaced_claim(prior: PromotedFootprintLease) -> list[str]:
@@ -228,15 +261,14 @@ def _resolve_producer_checkout(explicit: str | None, worktree_path: str | None) 
     )
 
 
-def _run_local_promotion(
+def _build_local_promotion_cmd(
     *,
     source_checkout: Path,
     staging_dir: Path,
     commit: str,
     source_policy: str,
-    allow_dirty: bool,
     uv: str | None = None,
-) -> dict[str, Any]:
+) -> list[str]:
     producer = source_checkout / "tools" / "local_promoted_footprint.py"
     if not producer.is_file():
         raise DeployLeaseError(f"Missing local promotion producer: {producer}")
@@ -252,10 +284,26 @@ def _run_local_promotion(
         "--source-policy",
         source_policy,
     ]
-    if allow_dirty:
-        cmd.append("--allow-dirty-worktree")
     if uv:
         cmd.extend(["--uv", uv])
+    return cmd
+
+
+def _run_local_promotion(
+    *,
+    source_checkout: Path,
+    staging_dir: Path,
+    commit: str,
+    source_policy: str,
+    uv: str | None = None,
+) -> dict[str, Any]:
+    cmd = _build_local_promotion_cmd(
+        source_checkout=source_checkout,
+        staging_dir=staging_dir,
+        commit=commit,
+        source_policy=source_policy,
+        uv=uv,
+    )
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
@@ -306,8 +354,44 @@ def _run_update_and_overlays(
     return result
 
 
+def _load_footprint_liveness_modules() -> tuple[Any, Any] | None:
+    """Load packaged or source ``_local_promoted_footprint_{fs,liveness}`` modules, or ``None``."""
+    here = Path(__file__).resolve()
+    candidates = [
+        here.parents[2] / "scripts" / "project-manager-release" / "tools",
+        here.parents[4] / "tools",
+    ]
+    for tools_dir in candidates:
+        fs_path = tools_dir / "_local_promoted_footprint_fs.py"
+        lv_path = tools_dir / "_local_promoted_footprint_liveness.py"
+        if not (fs_path.is_file() and lv_path.is_file()):
+            continue
+        tools_str = str(tools_dir)
+        if tools_str not in sys.path:
+            sys.path.insert(0, tools_str)
+        try:
+            lv_spec = importlib.util.spec_from_file_location("_local_promoted_footprint_liveness", lv_path)
+            fs_spec = importlib.util.spec_from_file_location("_local_promoted_footprint_fs", fs_path)
+            if lv_spec is None or lv_spec.loader is None or fs_spec is None or fs_spec.loader is None:
+                continue
+            lv_mod = sys.modules.get("_local_promoted_footprint_liveness")
+            if lv_mod is None:
+                lv_mod = importlib.util.module_from_spec(lv_spec)
+                sys.modules["_local_promoted_footprint_liveness"] = lv_mod
+                lv_spec.loader.exec_module(lv_mod)
+            fs_mod = sys.modules.get("_local_promoted_footprint_fs")
+            if fs_mod is None:
+                fs_mod = importlib.util.module_from_spec(fs_spec)
+                sys.modules["_local_promoted_footprint_fs"] = fs_mod
+                fs_spec.loader.exec_module(fs_mod)
+            return fs_mod, lv_mod
+        except Exception:
+            continue
+    return None
+
+
 def _safe_prune_staging_dir(staging_dir: Path, suite_root: Path) -> dict[str, Any]:
-    """Remove ``staging_dir`` only if it lives under ``<suite_root>/worktree-footprints``."""
+    """Coordinate with acquisition/readers and remove ``staging_dir`` only when provably idle."""
     allowed_parent = (suite_root / PROMOTED_WORKTREE_FOOTPRINTS_DIR).resolve()
     resolved_target = staging_dir.resolve()
     if resolved_target == allowed_parent or not resolved_target.is_relative_to(allowed_parent):
@@ -316,26 +400,62 @@ def _safe_prune_staging_dir(staging_dir: Path, suite_root: Path) -> dict[str, An
             "reason": "outside_worktree_footprints_root",
             "path": str(staging_dir),
         }
-    if not staging_dir.exists():
-        return {"pruned": False, "reason": "already_absent", "path": str(staging_dir)}
-    # Guard against deleting an active footprint still referenced by another running process.
-    if sys.platform != "win32" and Path("/proc").is_dir():
-        needle = os.fsencode(str(resolved_target))
-        for entry in os.scandir("/proc"):
-            if not entry.name.isdigit():
-                continue
-            pdir = Path(entry.path)
-            for fname in ("environ", "cmdline"):
-                try:
-                    if needle in (pdir / fname).read_bytes():
-                        return {
-                            "pruned": False,
-                            "reason": f"referenced_by_live_pid_{entry.name}",
-                            "path": str(staging_dir),
-                        }
-                except OSError:
-                    continue
-    shutil.rmtree(resolved_target)
+    modules = _load_footprint_liveness_modules()
+    if modules is None:
+        return {
+            "pruned": False,
+            "reason": "liveness_protection_unavailable",
+            "path": str(resolved_target),
+        }
+    fs_mod, lv_mod = modules
+    reclaim_path: Path | None = None
+    with promoted_lease_lock(suite_root):
+        if not resolved_target.exists():
+            return {"pruned": False, "reason": "already_absent", "path": str(resolved_target)}
+        active_lease = active_promoted_footprint_lease(suite_root)
+        if active_lease is not None and active_lease.path.resolve(strict=False) == resolved_target:
+            return {"pruned": False, "reason": "reacquired_by_active_lease", "path": str(resolved_target)}
+        effective_root = configured_promoted_footprint_root(root=suite_root)
+        if effective_root is not None and effective_root.resolve(strict=False) == resolved_target:
+            return {"pruned": False, "reason": "selected_as_standing_override", "path": str(resolved_target)}
+
+        deadline = time.monotonic() + 10.0
+        try:
+            with fs_mod.hold_footprint_lease(resolved_target, exclusive=True, deadline=time.monotonic() + 1.0):
+                # Cross-platform live-process check (Linux /proc, macOS ps/lsof, Windows WTS/PEB)
+                # for the staging folder itself.
+                held_staging = lv_mod.live_process_generations(
+                    suite_root,
+                    frozenset({resolved_target.name}),
+                    generations_dir=PROMOTED_WORKTREE_FOOTPRINTS_DIR,
+                    deadline=deadline,
+                )
+                if resolved_target.name in held_staging:
+                    return {"pruned": False, "reason": "referenced_by_live_process", "path": str(resolved_target)}
+                # Also check any legacy generation directories and PID-backed session leases inside staging_dir.
+                gen_root = resolved_target / "generations"
+                if gen_root.is_dir():
+                    gen_names = frozenset(
+                        entry.name
+                        for entry in gen_root.iterdir()
+                        if entry.is_dir() and not entry.name.startswith(".")
+                    )
+                    if gen_names:
+                        held_gens = lv_mod.live_process_generations(
+                            resolved_target, gen_names, deadline=deadline,
+                        )
+                        if held_gens:
+                            return {"pruned": False, "reason": "generation_referenced_by_live_process", "path": str(resolved_target)}
+                        for gen_name in sorted(gen_names):
+                            if lv_mod.has_live_session_leases(resolved_target, gen_name, deadline=deadline):
+                                return {"pruned": False, "reason": "generation_held_by_session_lease", "path": str(resolved_target)}
+                reclaim_path = resolved_target.parent / f".{resolved_target.name}.reclaiming-{secrets.token_hex(4)}"
+                os.replace(str(resolved_target), str(reclaim_path))
+        except Exception as exc:
+            return {"pruned": False, "reason": f"footprint_busy_or_locked: {exc}", "path": str(resolved_target)}
+
+    if reclaim_path is not None and reclaim_path.exists():
+        shutil.rmtree(reclaim_path)
     return {"pruned": True, "path": str(resolved_target)}
 
 
@@ -415,29 +535,86 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
     )
     reason = getattr(args, "reason", None)
     force = bool(getattr(args, "force", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     do_promote = bool(getattr(args, "promote", False)) or bool(getattr(args, "source_checkout", None))
     source_commit: str | None = getattr(args, "commit", None)
     promotion_result: dict[str, Any] | None = None
 
     # Pre-check exclusivity before an expensive promotion build.
-    existing_pre = active_promoted_footprint_lease(suite_root)
-    if existing_pre is not None and not _owner_matches(existing_pre, owner_ref, wt_id) and not force:
+    existing_pre = read_promoted_footprint_lease(suite_root)
+    if (
+        existing_pre is not None
+        and not existing_pre.is_expired()
+        and not _owner_matches(existing_pre, owner_ref, wt_id)
+        and not force
+    ):
         raise DeployLeaseError(
             f"Deploy lease is already held by {existing_pre.owner_ref} "
             f"(lease_id={existing_pre.lease_id}, expires {existing_pre.expires_at}); "
             "wait for release/expiry or pass --force to take over"
         )
 
+    planned_promote_cmd: list[str] | None = None
+    src_checkout: Path | None = None
     if do_promote:
-        src = _resolve_producer_checkout(getattr(args, "source_checkout", None), record.worktree_path)
+        src_checkout = _resolve_producer_checkout(getattr(args, "source_checkout", None), record.worktree_path)
         if not source_commit:
-            source_commit = _resolve_git_head(src)
-        promotion_result = _run_local_promotion(
-            source_checkout=src,
+            source_commit = _resolve_git_head(src_checkout)
+        planned_promote_cmd = _build_local_promotion_cmd(
+            source_checkout=src_checkout,
             staging_dir=staging_dir,
             commit=source_commit,
             source_policy=getattr(args, "source_policy", "seasoned-public"),
-            allow_dirty=bool(getattr(args, "allow_dirty_worktree", False)),
+            uv=getattr(args, "uv", None),
+        )
+
+    update_cmd = getattr(args, "update_cmd", None)
+    if getattr(args, "update", False) and not update_cmd:
+        update_cmd = f"{record.repo} update" if shutil.which(record.repo) else "worktree-manager update"
+
+    if dry_run:
+        if not do_promote:
+            validated_pre = resolve_promoted_marketplace_override(explicit=staging_dir)
+            if validated_pre is None:
+                raise DeployLeaseError(f"Staging directory {staging_dir} is not a valid promoted footprint")
+            if source_commit is None:
+                source_commit = validated_pre.source_commit
+        plan = {
+            "ok": True,
+            "dry_run": True,
+            "action": "dry_run",
+            "planned_action": (
+                "renew"
+                if (existing_pre is not None and not existing_pre.is_expired() and _owner_matches(existing_pre, owner_ref, wt_id))
+                else "acquire"
+            ),
+            "owner_ref": owner_ref,
+            "worktree_id": wt_id,
+            "staging_dir": str(staging_dir),
+            "ttl_seconds": ttl_seconds,
+            "source_commit": source_commit,
+            "claim_kind": DEPLOY_LEASE_CLAIM_KIND,
+            "would_supersede": (
+                {"lease_id": existing_pre.lease_id, "owner_ref": existing_pre.owner_ref, "was_expired": existing_pre.is_expired()}
+                if existing_pre is not None and not _owner_matches(existing_pre, owner_ref, wt_id)
+                else None
+            ),
+            "planned_promote_cmd": planned_promote_cmd,
+            "planned_update_cmd": update_cmd,
+            "planned_refresh_overlays": bool(update_cmd or getattr(args, "refresh_overlays", False)),
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(plan, sort_keys=True))
+        else:
+            output.info(f"[dry-run] Would {plan['planned_action']} deploy lease for {owner_ref} -> {staging_dir} ({ttl_seconds / 3600:g}h)")
+        return 0
+
+    if do_promote and src_checkout is not None and source_commit is not None:
+        promotion_result = _run_local_promotion(
+            source_checkout=src_checkout,
+            staging_dir=staging_dir,
+            commit=source_commit,
+            source_policy=getattr(args, "source_policy", "seasoned-public"),
             uv=getattr(args, "uv", None),
         )
 
@@ -447,7 +624,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
     if source_commit is None:
         source_commit = validated.source_commit
 
-    superseded: dict[str, Any] | None = None
+    displaced_prior: PromotedFootprintLease | None = None
     expired_self_lease_id: str | None = None
     prior_for_rollback: PromotedFootprintLease | None = None
     with promoted_lease_lock(suite_root):
@@ -462,13 +639,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
         if prior is not None and same_owner and prior.is_expired():
             expired_self_lease_id = prior.lease_id
         if prior is not None and not same_owner:
-            displaced_refs = _best_effort_release_displaced_claim(prior)
-            superseded = {
-                "lease_id": prior.lease_id,
-                "owner_ref": prior.owner_ref,
-                "was_expired": prior.is_expired(),
-                "released_claims": displaced_refs,
-            }
+            displaced_prior = prior
         reuse_id = prior.lease_id if (same_owner and prior is not None and not prior.is_expired()) else None
         reuse_acquired = prior.acquired_at if reuse_id is not None and prior is not None else None
         lease = write_promoted_footprint_lease(
@@ -487,36 +658,23 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
     try:
         _journal_lease_claim(wt_id, rec_path, lease)
     except Exception:
-        # Roll back the lease file if claim journaling fails so no untracked lease lingers.
-        try:
-            with promoted_lease_lock(suite_root):
-                if prior_for_rollback is None:
-                    remove_promoted_footprint_lease(suite_root, expected_lease_id=lease.lease_id)
-                elif not prior_for_rollback.is_expired():
-                    rem = prior_for_rollback.remaining_seconds()
-                    if rem > 1.0:
-                        write_promoted_footprint_lease(
-                            path=prior_for_rollback.path,
-                            owner_ref=prior_for_rollback.owner_ref,
-                            worktree_id=prior_for_rollback.worktree_id,
-                            ttl_seconds=min(rem, PROMOTED_MAX_LEASE_TTL_SECONDS),
-                            root=suite_root,
-                            lease_id=prior_for_rollback.lease_id,
-                            acquired_at=prior_for_rollback.acquired_at,
-                            worktree_path=prior_for_rollback.worktree_path,
-                            source_commit=prior_for_rollback.source_commit,
-                            reason=prior_for_rollback.reason,
-                        )
-        except Exception:
-            pass
+        _rollback_lease_write(suite_root, published=lease, prior=prior_for_rollback)
         raise
 
+    # Only settle displaced or expired prior claims AFTER replacement claim journaling succeeded,
+    # and outside the file lock.
+    superseded: dict[str, Any] | None = None
+    if displaced_prior is not None:
+        displaced_refs = _best_effort_release_displaced_claim(displaced_prior)
+        superseded = {
+            "lease_id": displaced_prior.lease_id,
+            "owner_ref": displaced_prior.owner_ref,
+            "was_expired": displaced_prior.is_expired(),
+            "released_claims": displaced_refs,
+        }
     if expired_self_lease_id is not None:
-        _release_lease_claims_on_record(wt_id, rec_path, lease_id=expired_self_lease_id)
+        _release_specific_claim_refs(wt_id, rec_path, [claim_ref_for_lease(expired_self_lease_id)])
 
-    update_cmd = getattr(args, "update_cmd", None)
-    if getattr(args, "update", False) and not update_cmd:
-        update_cmd = f"{record.repo} update" if shutil.which(record.repo) else "worktree-manager update"
     post_update: dict[str, Any] = {}
     if update_cmd or getattr(args, "refresh_overlays", False):
         post_update = _run_update_and_overlays(
@@ -556,10 +714,48 @@ def _cmd_renew(args: argparse.Namespace) -> int:
     )
     validate_promoted_lease_ttl(ttl_seconds)
 
-    wt_id, rec_path, _record, owner_ref = _resolve_worktree_context(args)
+    wt_id, rec_path, record, owner_ref = _resolve_worktree_context(args)
     force = bool(getattr(args, "force", False))
+    dry_run = bool(getattr(args, "dry_run", False))
     reason = getattr(args, "reason", None)
 
+    if dry_run:
+        prior = read_promoted_footprint_lease(suite_root)
+        if prior is None:
+            raise DeployLeaseError("No deploy lease exists to renew; run `deploy-lease acquire` first")
+        if prior.is_expired():
+            raise DeployLeaseError(
+                f"Deploy lease {prior.lease_id} already expired at {prior.expires_at}; "
+                "run `deploy-lease acquire` to establish a new lease"
+            )
+        same_owner = _owner_matches(prior, owner_ref, wt_id)
+        if not same_owner and not force:
+            raise DeployLeaseError(
+                f"Deploy lease {prior.lease_id} is held by {prior.owner_ref}, not {owner_ref}"
+            )
+        resolve_promoted_marketplace_override(explicit=prior.path)
+        plan = {
+            "ok": True,
+            "dry_run": True,
+            "action": "dry_run",
+            "planned_action": "takeover_renew" if not same_owner else "renew",
+            "lease_id": prior.lease_id,
+            "owner_ref": owner_ref,
+            "staging_dir": str(prior.path),
+            "ttl_seconds": ttl_seconds,
+            "would_supersede": (
+                {"lease_id": prior.lease_id, "owner_ref": prior.owner_ref}
+                if not same_owner
+                else None
+            ),
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(plan, sort_keys=True))
+        else:
+            output.info(f"[dry-run] Would renew deploy lease {prior.lease_id} for {owner_ref} ({ttl_seconds / 3600:g}h)")
+        return 0
+
+    displaced_prior: PromotedFootprintLease | None = None
     with promoted_lease_lock(suite_root):
         prior = read_promoted_footprint_lease(suite_root)
         if prior is None:
@@ -569,30 +765,49 @@ def _cmd_renew(args: argparse.Namespace) -> int:
                 f"Deploy lease {prior.lease_id} already expired at {prior.expires_at}; "
                 "run `deploy-lease acquire` to establish a new lease"
             )
-        if not _owner_matches(prior, owner_ref, wt_id) and not force:
+        same_owner = _owner_matches(prior, owner_ref, wt_id)
+        if not same_owner and not force:
             raise DeployLeaseError(
                 f"Deploy lease {prior.lease_id} is held by {prior.owner_ref}, not {owner_ref}"
             )
         resolve_promoted_marketplace_override(explicit=prior.path)
+        if not same_owner:
+            displaced_prior = prior
         renewed = write_promoted_footprint_lease(
             path=prior.path,
-            owner_ref=prior.owner_ref if not force else owner_ref,
-            worktree_id=prior.worktree_id if not force else wt_id,
+            owner_ref=owner_ref if not same_owner else prior.owner_ref,
+            worktree_id=wt_id if not same_owner else prior.worktree_id,
             ttl_seconds=ttl_seconds,
             root=suite_root,
-            lease_id=prior.lease_id,
-            acquired_at=prior.acquired_at,
-            worktree_path=prior.worktree_path,
+            # Mint a fresh lease_id on forced ownership transfer so old and new claims stay distinct.
+            lease_id=prior.lease_id if same_owner else None,
+            acquired_at=prior.acquired_at if same_owner else None,
+            worktree_path=(record.worktree_path or None) if not same_owner else prior.worktree_path,
             source_commit=prior.source_commit,
             reason=reason if reason is not None else prior.reason,
         )
 
-    _journal_lease_claim(wt_id, rec_path, renewed)
-    payload = {
+    try:
+        _journal_lease_claim(wt_id, rec_path, renewed)
+    except Exception:
+        _rollback_lease_write(suite_root, published=renewed, prior=prior)
+        raise
+
+    superseded: dict[str, Any] | None = None
+    if displaced_prior is not None:
+        displaced_refs = _best_effort_release_displaced_claim(displaced_prior)
+        superseded = {
+            "lease_id": displaced_prior.lease_id,
+            "owner_ref": displaced_prior.owner_ref,
+            "released_claims": displaced_refs,
+        }
+
+    payload: dict[str, Any] = {
         "ok": True,
         "action": "renewed",
         "claim_ref": claim_ref_for_lease(renewed.lease_id),
         "lease": renewed.to_dict(),
+        **({"superseded": superseded} if superseded is not None else {}),
     }
     if getattr(args, "json", False):
         print(json.dumps(payload, sort_keys=True))
@@ -605,8 +820,48 @@ def _cmd_release(args: argparse.Namespace) -> int:
     suite_root = _resolve_suite_root(args)
     wt_id, rec_path, record, owner_ref = _resolve_worktree_context(args)
     force = bool(getattr(args, "force", False))
+    dry_run = bool(getattr(args, "dry_run", False))
+
+    update_cmd = getattr(args, "update_cmd", None)
+    if getattr(args, "reconverge", False) and not update_cmd:
+        update_cmd = f"{record.repo} update" if shutil.which(record.repo) else "worktree-manager update"
+
+    # Snapshot caller's existing live deploy-lease claim refs BEFORE unlinking so a concurrent
+    # acquisition by another session of this worktree after the lock drops is never wiped.
+    snapshotted_claims = _snapshot_live_lease_claims(rec_path)
+
+    if dry_run:
+        prior = read_promoted_footprint_lease(suite_root)
+        if prior is not None:
+            same_owner = _owner_matches(prior, owner_ref, wt_id)
+            if not same_owner and not prior.is_expired() and not force:
+                raise DeployLeaseError(
+                    f"Deploy lease {prior.lease_id} is held by {prior.owner_ref}, not {owner_ref}; "
+                    "pass --force to release another worktree's active lease"
+                )
+        plan = {
+            "ok": True,
+            "dry_run": True,
+            "action": "dry_run",
+            "planned_action": "release" if (prior is not None or snapshotted_claims) else "noop",
+            "would_remove_lease": prior is not None,
+            "would_release_claims": (
+                sorted(set(snapshotted_claims) | ({claim_ref_for_lease(prior.lease_id)} if (prior is not None and _owner_matches(prior, owner_ref, wt_id)) else set()))
+            ),
+            "planned_update_cmd": update_cmd,
+            "planned_refresh_overlays": bool(update_cmd or getattr(args, "reconverge", False)),
+            "planned_prune_staging": str(prior.path) if (getattr(args, "prune_staging", False) and prior is not None) else None,
+            "standing_fallback": _standing_fallback_summary(suite_root),
+        }
+        if getattr(args, "json", False):
+            print(json.dumps(plan, sort_keys=True))
+        else:
+            output.info(f"[dry-run] Would {plan['planned_action']} deploy lease for {owner_ref}")
+        return 0
+
     removed = False
     released_lease: PromotedFootprintLease | None = None
+    refs_to_release_on_caller: list[str] = []
 
     with promoted_lease_lock(suite_root):
         prior = read_promoted_footprint_lease(suite_root)
@@ -619,15 +874,19 @@ def _cmd_release(args: argparse.Namespace) -> int:
                 )
             removed = remove_promoted_footprint_lease(suite_root, expected_lease_id=prior.lease_id)
             released_lease = prior
+            if same_owner:
+                refs_to_release_on_caller = list(dict.fromkeys([*snapshotted_claims, claim_ref_for_lease(prior.lease_id)]))
+            else:
+                refs_to_release_on_caller = list(snapshotted_claims)
+        else:
+            # No lease file existed under lock -> all snapshotted caller claims are stale and safe to settle.
+            refs_to_release_on_caller = list(snapshotted_claims)
 
-    released_claims = _release_lease_claims_on_record(wt_id, rec_path)
+    released_claims = _release_specific_claim_refs(wt_id, rec_path, refs_to_release_on_caller)
     if released_lease is not None and not _owner_matches(released_lease, owner_ref, wt_id):
         released_claims.extend(_best_effort_release_displaced_claim(released_lease))
 
     post_reconverge: dict[str, Any] = {}
-    update_cmd = getattr(args, "update_cmd", None)
-    if getattr(args, "reconverge", False) and not update_cmd:
-        update_cmd = f"{record.repo} update" if shutil.which(record.repo) else "worktree-manager update"
     if update_cmd or getattr(args, "reconverge", False):
         post_reconverge = _run_update_and_overlays(
             update_cmd=update_cmd,
@@ -692,12 +951,12 @@ def add_parsers(sub: Any) -> None:
         default="seasoned-public",
         help="Toolchain source policy passed to local_promoted_footprint.py",
     )
-    p_acq.add_argument("--allow-dirty-worktree", action="store_true", help="Forward --allow-dirty-worktree when promoting")
     p_acq.add_argument("--uv", default=None, help="Optional uv executable path for local promotion")
     p_acq.add_argument("--update", action="store_true", help="Run `<project> update` + refresh overlays after acquiring")
     p_acq.add_argument("--update-cmd", default=None, help="Explicit update command to run after acquiring")
     p_acq.add_argument("--refresh-overlays", action="store_true", help="Refresh promoted marketplace overlays after acquiring")
     p_acq.add_argument("--force", action="store_true", help="Take over an active lease held by another worktree")
+    p_acq.add_argument("-n", "--dry-run", action="store_true", help="Report planned actions without modifying files or claims")
     p_acq.add_argument("--suite-root", default=None, help=argparse.SUPPRESS)
     p_acq.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -705,7 +964,8 @@ def add_parsers(sub: Any) -> None:
     p_ren.add_argument("--worktree", default=None, help="Owning worktree id (default: infer from cwd)")
     p_ren.add_argument("--ttl-hours", type=float, default=None, help="New lease duration in hours from now (max 24)")
     p_ren.add_argument("--reason", default=None, help="Optional updated reason")
-    p_ren.add_argument("--force", action="store_true", help="Renew a lease held by another worktree")
+    p_ren.add_argument("--force", action="store_true", help="Take over and renew a lease held by another worktree")
+    p_ren.add_argument("-n", "--dry-run", action="store_true", help="Report planned renewal without modifying files or claims")
     p_ren.add_argument("--suite-root", default=None, help=argparse.SUPPRESS)
     p_ren.add_argument("--json", action="store_true", help="Emit JSON output")
 
@@ -715,6 +975,7 @@ def add_parsers(sub: Any) -> None:
     p_rel.add_argument("--update-cmd", default=None, help="Explicit update command to run after releasing")
     p_rel.add_argument("--prune-staging", action="store_true", help="Remove unreferenced staging folder under worktree-footprints/")
     p_rel.add_argument("--force", action="store_true", help="Release an active lease held by another worktree")
+    p_rel.add_argument("-n", "--dry-run", action="store_true", help="Report planned release without modifying files or claims")
     p_rel.add_argument("--suite-root", default=None, help=argparse.SUPPRESS)
     p_rel.add_argument("--json", action="store_true", help="Emit JSON output")
 
