@@ -108,8 +108,11 @@ def retire_or_park_predecessor(
         return
     try:
         svc.cancel(target, registration_id=prev_reg, deadline=deadline)
+    except PRServiceHttpError as exc:
+        if exc.code != "repository_registration_not_found":
+            _park(None)
     except PRServiceUnavailableError:
-        pass
+        _park(None)
 
 
 def _predecessor_entry(
@@ -255,8 +258,11 @@ def settle_unsettled_predecessors(
             continue
         try:
             svc.cancel(target, registration_id=pred_id, deadline=deadline)
+        except PRServiceHttpError as exc:
+            if exc.code != "repository_registration_not_found":
+                remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
         except PRServiceUnavailableError:
-            pass
+            remaining.append(_predecessor_entry(pred_id, ev_id, page_cursor, acked_ev_id))
     state["unsettled_predecessors"] = remaining
     save_state(state_path, state)
 

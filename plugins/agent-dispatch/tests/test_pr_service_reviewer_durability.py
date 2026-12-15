@@ -1467,4 +1467,61 @@ def test_next_actions_pagination_resumes_from_persisted_cursor_at_fixed_budget(
         server.close()
 
 
+def test_predecessor_cancel_failure_preserves_tracking_for_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_dispatch.producers.pr_service_subscription import (
+        load_state,
+        retire_or_park_predecessor,
+        save_state,
+        settle_unsettled_predecessors,
+    )
+
+    now = int(time.time())
+    server = _MiniPRMaster(now=now)
+    try:
+        pr_client = PRServiceClient(
+            PRServiceConnectionConfig(url=server.url, timeout_seconds=5.0),
+            clock=lambda: float(now),
+        )
+        orig_cancel = pr_client.cancel
+        fail_remaining = [2]
+
+        def flaky_cancel(target: str, **kwargs: Any) -> dict[str, Any]:
+            if fail_remaining[0] > 0:
+                fail_remaining[0] -= 1
+                raise PRServiceUnavailableError("cancel_reply_lost")
+            return orig_cancel(target, **kwargs)
+
+        monkeypatch.setattr(pr_client, "cancel", flaky_cancel)
+
+        state_path = tmp_path / "cancel-retry-state.json"
+        state: dict[str, Any] = {
+            "version": 1,
+            "registration_id": "reg-old",
+            "steered": {},
+            "pending_steers": {},
+            "unsettled_predecessors": [],
+        }
+        save_state(state_path, state)
+
+        # Renewal retirement fails on cancel() -> must park reg-old instead of dropping it!
+        retire_or_park_predecessor(pr_client, "project", state, state_path)
+        st1 = load_state(state_path)
+        assert [p["registration_id"] for p in st1["unsettled_predecessors"]] == ["reg-old"]
+
+        # First settlement attempt also fails on cancel() -> must keep reg-old in remaining!
+        settle_unsettled_predecessors(pr_client, "project", st1, state_path)
+        st2 = load_state(state_path)
+        assert [p["registration_id"] for p in st2["unsettled_predecessors"]] == ["reg-old"]
+
+        # Next settlement attempt succeeds on cancel() -> reg-old is cancelled and cleared!
+        settle_unsettled_predecessors(pr_client, "project", st2, state_path)
+        st3 = load_state(state_path)
+        assert st3["unsettled_predecessors"] == []
+        assert ("cancel", {"registration_id": "reg-old"}) in server.calls
+    finally:
+        server.close()
+
+
 
