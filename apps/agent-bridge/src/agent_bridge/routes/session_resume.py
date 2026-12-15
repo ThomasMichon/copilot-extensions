@@ -58,7 +58,13 @@ async def resume_session(
     except RuntimeError as exc:
         raise HTTPException(status_code=500, detail=str(exc))
 
-    return _session_info(session, mgr)
+    info = _session_info(session, mgr)
+    if getattr(session, "resume_queued", False):
+        return JSONResponse(
+            status_code=202,
+            content={**info.model_dump(mode="json"), "stopping": True, "resume_queued": True},
+        )
+    return info
 
 
 @router.get("/{session_id}/retained-recovery/{operation_id:path}")

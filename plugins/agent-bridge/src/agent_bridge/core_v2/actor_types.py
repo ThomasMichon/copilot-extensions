@@ -4,13 +4,42 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
 
+from agent_bridge.transport import SpawnTarget
+
 from .reconciler import ConnectedHost
+
+
+def canonical_payload_hash(payload: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest of a JSON-serializable payload."""
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def serialize_spawn_target(target: SpawnTarget) -> dict[str, Any]:
+    """Serialize a ``SpawnTarget`` into JSON-safe durable metadata."""
+    parsed = json.loads(target.to_json())
+    return dict(parsed) if isinstance(parsed, dict) else {"type": target.type, "cwd": target.cwd}
+
+
+def deserialize_spawn_target(raw: Any, fallback_cwd: str) -> SpawnTarget:
+    """Reconstruct a ``SpawnTarget`` from persisted durable metadata."""
+    if not isinstance(raw, Mapping):
+        return SpawnTarget(type="local", cwd=fallback_cwd or ".")
+    try:
+        target = SpawnTarget.from_json(json.dumps(dict(raw)))
+    except Exception:
+        return SpawnTarget(type="local", cwd=fallback_cwd or ".")
+    if not target.cwd:
+        target.cwd = fallback_cwd or "."
+    return target
 
 
 @dataclass
@@ -88,6 +117,8 @@ class SessionSnapshot:
     last_acked: int
     queued_prompts: int
     last_error: str | None
+    stopping: bool = False
+    starting: bool = False
 
 
 @dataclass

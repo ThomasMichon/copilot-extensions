@@ -181,7 +181,7 @@ async def _require_retained_codespace_checkout(target: SpawnTarget) -> None:
 def marketplace_id() -> str:
     """Use the receiving installation's scope, never request environment overrides."""
     from . import _peer_launch
-    from .install_paths import uses_legacy_install_dir
+    from .install_paths import uses_application_install_dir, uses_legacy_install_dir
     from .session_lifecycle_cli import (
         _agent_bridge_installation_context,
         _agent_bridge_owner_root,
@@ -190,7 +190,7 @@ def marketplace_id() -> str:
     root = _agent_bridge_owner_root()
     context = _agent_bridge_installation_context()
     if not context:
-        if not uses_legacy_install_dir(root):
+        if not uses_legacy_install_dir(root) and not uses_application_install_dir(root):
             raise AgentHostingError(
                 "Cannot establish repository hosting policy: non-legacy installation "
                 "context is unavailable"

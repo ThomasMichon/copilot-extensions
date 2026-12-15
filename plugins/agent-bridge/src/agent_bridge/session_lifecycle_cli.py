@@ -383,12 +383,12 @@ def _legacy_worktrees_selection(
 
 def _native_worktrees_peer(own_root: Path) -> Path | None:
     """The Worktrees owner beside a context-free legacy or application-footprint bridge."""
-    from .install_paths import uses_legacy_install_dir
+    from .install_paths import uses_application_install_dir, uses_legacy_install_dir
 
     if uses_legacy_install_dir(own_root):
         return Path.home() / ".agent-worktrees"  # marketplace-isolation: allow legacy-compatibility
     # The application footprint keeps sibling roots: <suite>/apps/<application>.
-    if own_root.name == "agent-bridge" and own_root.parent.name == "apps":
+    if uses_application_install_dir(own_root):
         return own_root.parent / "agent-worktrees"
     return None
 

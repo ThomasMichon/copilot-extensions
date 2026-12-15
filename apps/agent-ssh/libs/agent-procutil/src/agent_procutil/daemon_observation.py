@@ -27,29 +27,50 @@ class InspectionCache:
             raise ValueError("max_entries must be positive")
         self._max_entries = max_entries
         self._lock = threading.Lock()
-        self._entries: OrderedDict[tuple[str, str], _CachedRecord] = OrderedDict()
+        self._kept: OrderedDict[tuple[str, str], _CachedRecord] = OrderedDict()
+        self._rejected: OrderedDict[tuple[str, str], _CachedRecord] = OrderedDict()
 
     def get(self, root: str, name: str, keep: _Selection) -> _CachedRecord | None:
         with self._lock:
             key = (root, name)
-            entry = self._entries.get(key)
+            entry = self._kept.get(key)
+            bucket = self._kept
+            if entry is None:
+                entry = self._rejected.get(key)
+                bucket = self._rejected
             if entry is None or entry[1] is not keep:
                 return None
-            self._entries.move_to_end(key)
+            bucket.move_to_end(key)
             return entry
 
     def remember(self, root: str, name: str, entry: _CachedRecord) -> None:
         with self._lock:
             key = (root, name)
-            self._entries[key] = entry
-            self._entries.move_to_end(key)
-            if len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+            if entry[2] is not None:
+                self._rejected.pop(key, None)
+                self._kept[key] = entry
+                self._kept.move_to_end(key)
+            else:
+                self._kept.pop(key, None)
+                self._rejected[key] = entry
+                self._rejected.move_to_end(key)
+            while len(self._kept) + len(self._rejected) > self._max_entries:
+                if self._rejected:
+                    self._rejected.popitem(last=False)
+                else:
+                    self._kept.popitem(last=False)
+
+    def has_entries(self, root: str) -> bool:
+        with self._lock:
+            return any(key[0] == root for key in self._kept) or any(
+                key[0] == root for key in self._rejected
+            )
 
     def retain(self, root: str, present: set[str]) -> None:
         with self._lock:
-            for key in [key for key in self._entries if key[0] == root and key[1] not in present]:
-                del self._entries[key]
+            for bucket in (self._kept, self._rejected):
+                for key in [key for key in bucket if key[0] == root and key[1] not in present]:
+                    del bucket[key]
 
 
 def _inventory_keys(root: Path) -> list[tuple[str, tuple[int, int, int] | None]]:
@@ -105,7 +126,7 @@ def _inspect(
             cache.remember(cache_root, name, (key, keep, dict(record) if kept else None))
         if kept:
             results.append(record)
-    if cache is not None:
+    if cache is not None and cache.has_entries(cache_root):
         cache.retain(cache_root, {name for name, _ in listed})
     return results
 

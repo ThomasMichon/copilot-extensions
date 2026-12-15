@@ -25,6 +25,8 @@ from .append import (
 RETENTION = timedelta(days=30)
 MAINTENANCE_SECONDS = 60.0
 MAX_BYTES = 5_000_000
+CORRUPT_DIR_NAME = "corrupt"
+MAX_QUARANTINED_FILES = 8
 Event = dict[str, Any]
 CustodyFactory = Callable[[Path], AbstractContextManager[object]]
 TimestampDecoder = Callable[[Event], datetime]
@@ -89,6 +91,21 @@ def _diagnostic_files(directory: Path, component: str) -> list[Path]:
                   if pattern.fullmatch(p.name))
 
 
+def _archive_timestamp(path: Path, component: str) -> datetime | None:
+    match = re.fullmatch(
+        rf"{component}\.(\d{{8}}T\d{{12}}Z)-[0-9a-f]{{32}}\.jsonl",
+        path.name,
+    )
+    if match is None:
+        return None
+    try:
+        return datetime.strptime(match.group(1), "%Y%m%dT%H%M%S%fZ").replace(
+            tzinfo=timezone.utc,
+        )
+    except ValueError:
+        return None
+
+
 class DiagnosticLog(logging.Handler):
     """Short-lived file handles serialized with rotation and record-age pruning.
 
@@ -124,7 +141,7 @@ class DiagnosticLog(logging.Handler):
         self._warned = False
         self._last_maintenance: datetime | None = None
         self._last_monotonic = 0.0
-        self._expiry: dict[Path, tuple[Signature, datetime | None, bool]] = {}
+        self._expiry: dict[Path, tuple[Signature, datetime | None, bool, bool]] = {}
         self._custody_factory = custody
         self._create_parent = create_parent
         self.attribution = dict(attribution or {})
@@ -179,17 +196,62 @@ class DiagnosticLog(logging.Handler):
         info = path.stat()
         return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
-    def _scan(self, path: Path) -> tuple[datetime | None, bool]:
+    def _scan(self, path: Path) -> tuple[datetime | None, bool, bool]:
         earliest = None
         malformed = False
+        has_nul = False
         with path.open("rb") as source:
             for line in source:
+                if b"\x00" in line:
+                    has_nul = True
+                    continue
                 stamp = self._stamp(line)
                 if stamp is None:
                     malformed = True
                 elif earliest is None or stamp < earliest:
                     earliest = stamp
-        return earliest, malformed
+        return earliest, malformed, has_nul
+
+    def _quarantine_corrupt(self, path: Path) -> None:
+        self._plain_file(path)
+        quarantine = self.directory / CORRUPT_DIR_NAME
+        if quarantine.exists():
+            info = quarantine.lstat()
+            if (
+                not stat.S_ISDIR(info.st_mode)
+                or quarantine.is_symlink()
+                or getattr(info, "st_file_attributes", 0)
+                & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            ):
+                raise OSError("diagnostic quarantine path is not a plain directory")
+        else:
+            quarantine.mkdir(exist_ok=True)
+        os.replace(path, quarantine / path.name)
+        self._expiry.pop(path, None)
+        entries: list[tuple[int, str, Path]] = []
+        for entry in quarantine.iterdir():
+            try:
+                info = entry.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(info.st_mode) and not entry.is_symlink():
+                entries.append((info.st_mtime_ns, entry.name, entry))
+        entries.sort()
+        for _mtime, _name, stale in entries[:-MAX_QUARANTINED_FILES]:
+            try:
+                stale.unlink()
+            except OSError:
+                pass
+        try:
+            print(
+                f"{self.service}: quarantined corrupt {self.component} diagnostic archive "
+                f"({path.name}); {self.discovery_hint}",
+                file=(
+                    sys.stderr if self.diagnostic_stream is None else self.diagnostic_stream
+                ),
+            )
+        except Exception:
+            pass
 
     def _abandoned_prunes(self) -> None:
         pattern = re.compile(
@@ -209,33 +271,44 @@ class DiagnosticLog(logging.Handler):
         signature = self._signature(path)
         cached = self._expiry.get(path)
         if cached is not None and cached[0] == signature:
-            _, earliest, malformed = cached
+            _, earliest, malformed, has_nul = cached
         else:
-            earliest, malformed = self._scan(path)
-            self._expiry[path] = signature, earliest, malformed
+            earliest, malformed, has_nul = self._scan(path)
+            self._expiry[path] = signature, earliest, malformed, has_nul
+        if path != self.path and earliest is None:
+            archive_ts = _archive_timestamp(path, self.component)
+            if has_nul or (malformed and archive_ts is not None and archive_ts < cutoff):
+                self._quarantine_corrupt(path)
+                return
         if malformed:
             self._degraded(ValueError("unparseable diagnostic timestamp"))
-        if earliest is None or earliest >= cutoff:
+        needs_rewrite = has_nul or (earliest is not None and earliest < cutoff)
+        if not needs_rewrite:
             return
         temporary = path.with_name(f".{path.name}.prune-{uuid.uuid4().hex}")
         retained = False
         retained_earliest = None
+        retained_malformed = False
         try:
             opener = self.file_opener or os.open
             fd = opener(temporary, os.O_CREAT | os.O_EXCL | os.O_WRONLY, self.file_mode)
             with os.fdopen(fd, "wb") as target, path.open("rb") as source:
                 for line in source:
+                    if b"\x00" in line:
+                        continue
                     stamp = self._stamp(line)
                     if stamp is None or stamp >= cutoff:
                         target.write(line)
                         retained = True
-                        if stamp is not None and (
-                            retained_earliest is None or stamp < retained_earliest
-                        ):
+                        if stamp is None:
+                            retained_malformed = True
+                        elif retained_earliest is None or stamp < retained_earliest:
                             retained_earliest = stamp
             if retained or path == self.path:
                 os.replace(temporary, path)
-                self._expiry[path] = self._signature(path), retained_earliest, malformed
+                self._expiry[path] = (
+                    self._signature(path), retained_earliest, retained_malformed, False,
+                )
             else:
                 path.unlink()
                 self._expiry.pop(path, None)

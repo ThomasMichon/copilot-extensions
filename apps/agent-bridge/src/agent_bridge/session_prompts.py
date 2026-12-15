@@ -26,7 +26,8 @@ from .owned_passes import run_pass
 from .session_state import publish
 from .session_status import SessionStatus
 from .session_manager import DaemonDrainingError, Session, log
-from .session_stop import SESSION_NOT_RUNNING, SESSION_STOPPED
+from .session_stop import SESSION_NOT_RUNNING, SESSION_STOPPED, SESSION_STOPPING
+from .queued_resume import is_session_stopping, reconnect_disconnected_idle_client
 from .transport import SpawnTarget
 from .turn_admission import (
     TeardownRacedError,
@@ -47,10 +48,29 @@ class _TurnCustody(TypedDict, total=False):
 
 
 class SessionStoppedError(ValueError):
-    """A ``no_resume`` prompt reached a STOPPED session. A ``ValueError``, so the
-    turns route answers 409 with this message, which starts with ``code``."""
+    """A prompt reached a STOPPED session. A ``ValueError``, so the turns route
+    answers 409 with this message, which starts with ``code``."""
 
     code = SESSION_STOPPED
+
+
+class SessionStoppingError(ValueError):
+    """A prompt reached a STOPPING session; callers must Resume first."""
+
+    code = SESSION_STOPPING
+
+
+def _require_not_stopped_or_stopping(session: Session) -> None:
+    """Reject STOPPING or STOPPED sessions (safe to re-run after an await)."""
+    sid = session.session_id
+    if is_session_stopping(session):
+        raise SessionStoppingError(
+            f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
+        )
+    if session.status is SessionStatus.STOPPED:
+        raise SessionStoppedError(
+            f"{SessionStoppedError.code}: Session {sid} is stopped; resume it first"
+        )
 
 
 class SessionNotRunningError(ValueError):
@@ -152,17 +172,16 @@ class _SessionPromptMixin:
         if prompt_fenced(self, session_id):
             raise ValueError("exact_stop_requires_resume: Exact stop requires explicit resume")
         assert_prompt_allowed(self._db, session_id, delivery_id)
-        if session.status not in (SessionStatus.IDLE, SessionStatus.STOPPED) or session._stop_settling:
-            state = "stopping" if session._stop_settling else session.status.value
-            raise ValueError(f"Session {session_id} is {state}, not idle")
+        _require_not_stopped_or_stopping(session)
+        if session.status != SessionStatus.IDLE:
+            raise ValueError(f"Session {session_id} is {session.status.value}, not idle")
         require_admissible(session, epoch)
         # A reattached Host's own turn. A disconnected client is recovered
         # first (below), and the recovered Host's turn is checked after that.
         if self._client_running(session) and await self._hosted_turn_live(session):
             raise AdoptedTurnBusyError(f"Session {session_id} is running, not idle")
+        _require_not_stopped_or_stopping(session)
         require_admissible(session, epoch)
-        if no_resume and session.status == SessionStatus.STOPPED:
-            raise SessionStoppedError(f"{SessionStoppedError.code}: Session {session_id} is stopped")
         native_owner = session._native_turn_transport
         if native_owner is not None:
             native_owner.require_current()
@@ -171,58 +190,14 @@ class _SessionPromptMixin:
 
             require_unassociated_session(self, session, operation="prompt")
 
-        # Auto-resume if the process is dead but session is recoverable
+        # Reconnect a disconnected client on a STARTED (IDLE) session unless no_resume=True.
+        # STOPPED and STOPPING sessions were already rejected above and are never auto-resumed.
         if not session.client or not session.client.is_running:
-            if no_resume:  # re-checked here: a stop may have landed since admission
+            if no_resume:
                 raise SessionNotRunningError(
-                    f"{SessionNotRunningError.code}: Session {session_id} has no running client")
-            from .hosting_policy import require_session_hosting
-
-            await require_session_hosting(self, session, operation="implicit resume")
-            require_admissible(session, epoch)
-            # Re-checked after the await: a concurrent resume may have attached it.
-            if not self._client_running(session):
-                log.info(
-                    "Session %s (%s) process is dead -- auto-%s",
-                    session_id,
-                    session.name,
-                    (
-                        "resuming"
-                        if session.acp_session_id
-                        else "creating a fresh ACP session"
-                    ),
+                    f"{SessionNotRunningError.code}: Session {session_id} has no running client"
                 )
-                prior = (session.status, session.client)
-                publish(session, status=SessionStatus.STOPPED)  # so resume_session accepts it
-                # A `send`/prompt must land a working session, so opt into the
-                # end+create last resort: if the stop->resume ladder is exhausted,
-                # recreate a fresh ACP session in place rather than failing the send
-                # (#1468).
-                with resume_epoch(session, epoch):  # a stop that lands first keeps it stopped
-                    try:
-                        await self.resume_session(
-                            session_id, drain=False,
-                            allow_recreate=session.target.type != "remote-acp",
-                        )
-                    except TeardownRacedError:
-                        # Refused before it acted: the mark was never persisted,
-                        # so undo it unless a stop since made STOPPED durable.
-                        row = self._db.get_session(session_id) or {"status": "stopped"}
-                        if (session.status is SessionStatus.STOPPED and session.client is prior[1]
-                                and row["status"] != SessionStatus.STOPPED.value):
-                            publish(session, status=prior[0])
-                        raise
-                    except ValueError:
-                        # A concurrent resume attached it first: take that client.
-                        attached = self._client_running(session)
-                        if session.status != SessionStatus.IDLE or not attached:
-                            raise
-                require_admissible(session, epoch)
-            # A resume (ours or a concurrent one) sets IDLE and attaches a new
-            # client -- possibly a reattached Host still running the turn it had.
-            if await self._hosted_turn_live(session):
-                raise AdoptedTurnBusyError(f"Session {session_id} is running, not idle")
-            require_admissible(session, epoch)
+            await reconnect_disconnected_idle_client(self, session, epoch=epoch)
 
         from .remote_relationships import assert_admission
         await assert_admission(self, session)
@@ -378,8 +353,18 @@ class _SessionPromptMixin:
         async with session._turn_start_lock:
             if self._sessions.get(session_id) is not session:
                 raise KeyError(f"Session {session_id} not found")
-            if no_resume and session.status == SessionStatus.STOPPED:
-                raise SessionStoppedError(f"{SessionStoppedError.code}: Session {session_id} is stopped")
+            from .managed_stop_state import prompt_fenced
+
+            if prompt_fenced(self, session_id):
+                raise ValueError("exact_stop_requires_resume: Exact stop requires explicit resume")
+            if is_session_stopping(session):
+                raise SessionStoppingError(
+                    f"{SessionStoppingError.code}: Session {session_id} is stopping; resume it first"
+                )
+            if session.status == SessionStatus.STOPPED:
+                raise SessionStoppedError(
+                    f"{SessionStoppedError.code}: Session {session_id} is stopped; resume it first"
+                )
             epoch = admission_epoch(session)  # the one the queued admission decides under
             result, kick_session = await self._submit_or_queue_prompt_locked(
                 session,
@@ -410,6 +395,14 @@ class _SessionPromptMixin:
 
         if prompt_fenced(self, session_id):
             raise ValueError("exact_stop_requires_resume: Exact stop requires explicit resume")
+        if is_session_stopping(session):
+            raise SessionStoppingError(
+                f"{SessionStoppingError.code}: Session {session_id} is stopping; resume it first"
+            )
+        if session.status == SessionStatus.STOPPED:
+            raise SessionStoppedError(
+                f"{SessionStoppedError.code}: Session {session_id} is stopped; resume it first"
+            )
 
         # Context-pressure handoff (opt-in, prompt-triggered): a prompt into an
         # already-saturated session that is idle rolls the worktree to a fresh
@@ -427,8 +420,9 @@ class _SessionPromptMixin:
         # A turn a reattached Host still runs is live, though no local task
         # owns it. A disconnected client's Host is checked after its recovery.
         adopted_live = self._client_running(session) and await self._hosted_turn_live(session)
+        _require_not_stopped_or_stopping(session)
         if (not no_resume and admissible(session, epoch) and not adopted_live
-                and session.status in (SessionStatus.IDLE, SessionStatus.STOPPED)
+                and session.status == SessionStatus.IDLE
                 and self._is_over_critical(session)
                 and self._auto_handoff_eligible(session)):
             session._handoff_pending = False
@@ -442,8 +436,10 @@ class _SessionPromptMixin:
             # goes on to act on "its" session (a cooperative stop) follows it.
             return ({**delivered, "session_id": delivered.get("session_id") or successor.session_id}, None)
 
-        turn_live = (  # a stop, end or resync under way counts: queue it, kick nothing
-            session.status == SessionStatus.RUNNING or not admissible(session, epoch)
+        is_starting = session.status in (SessionStatus.CREATED, SessionStatus.STARTING)
+        turn_live = (  # a starting/running turn or teardown counts: queue it
+            is_starting
+            or session.status == SessionStatus.RUNNING or not admissible(session, epoch)
             or adopted_live
             or (session._prompt_task is not None and not session._prompt_task.done())
         )
@@ -495,21 +491,11 @@ class _SessionPromptMixin:
             queue_id, session_id, position, session.status.value,
         )
         # If no turn is live to drain the queue on settle -- and we are not
-        # mid-drain -- kick delivery now, resuming a recoverable STOPPED session
-        # if needed. A live turn's settle tail (or the post-restart resume) will
-        # drain otherwise. Arm recovery HERE, at admission -- not later inside
-        # the kick's resume_session() call -- so an explicit stop racing this
-        # admission cannot leave the session dormant despite a queued prompt
-        # already committed to running it (review of #3058).
+        # mid-drain -- kick delivery now. A live turn's settle tail (or the
+        # post-restart resume) will drain otherwise.
         kick_session = session if not turn_live and not self._draining else None
         if not admissible(session, epoch):
             defer_kick(session)  # the heartbeat kicks it once that teardown ends
-        if kick_session is not None and session.status == SessionStatus.STOPPED and not no_resume:
-            from .acquisition_worktree_writer import DELIVERY_KEY
-            from .creation_worktree_writer import JOURNAL_KEY as CREATION_WRITER_KEY
-
-            if not {DELIVERY_KEY, CREATION_WRITER_KEY}.intersection(session.target.venue or {}):
-                self._set_background_recovery_enabled(session, True)
         return (
             {
                 "queued": True,
@@ -539,9 +525,14 @@ class _SessionPromptMixin:
         try:
             if session.status == SessionStatus.IDLE and self._client_running(session):
                 await self._drain_pending_prompts(session)
-            elif (allow_resume and session.status in (SessionStatus.STOPPED, SessionStatus.IDLE)
+            elif (allow_resume and not is_session_stopping(session)
+                    and (
+                        session.status == SessionStatus.IDLE
+                        or (session.status == SessionStatus.STOPPED and session.background_recovery_enabled)
+                    )
                     and session.acp_session_id):
-                # STOPPED, or IDLE with a disconnected client: its fenced
+                # IDLE with a disconnected client (or an already-recoverable session
+                # whose prior queue-recovery resume failed/restarted): its fenced
                 # recovery delivers what was queued behind the lost transport.
                 await self.resume_session(session.session_id)
         except TeardownRacedError:

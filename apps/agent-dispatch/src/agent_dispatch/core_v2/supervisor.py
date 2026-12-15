@@ -23,6 +23,7 @@ from typing import Any
 from .models import (
     BridgeDeliveryTerminalError,
     BridgeSessionNotFoundError,
+    BridgeSessionResumePendingError,
     TaskStoreError,
     normalize_labels,
 )
@@ -58,7 +59,7 @@ from .supervisor_types import (
 
 log = logging.getLogger("agent-dispatch.core-v2.supervisor")
 
-_LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected"})
+_LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected", "stopping"})
 _STARTING_SESSION_STATES = frozenset({"created", "starting"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
 
@@ -483,7 +484,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     bridge_state = status.state.lower()
                     if (
                         bridge_state not in _STARTING_SESSION_STATES
-                        and bridge_state != "stopped"
+                        and bridge_state not in {"stopped", "stopping"}
                         and task.pickup_confirmed_at is None
                     ):
                         self._store.mark_pickup_confirmed(
@@ -554,7 +555,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                         can_deliver = admitted_now or (
                             not task_held
                             and task.pending_delivery_key is not None
-                            and bridge_state not in {"stopped", "disconnected", "idle"}
+                            and bridge_state not in {"stopped", "stopping", "disconnected", "idle"}
                         )
                         submit_fn = getattr(self._bridge, "submit_prompt", None)
                         if can_deliver and callable(submit_fn) and self._governance_ready("pre-mutation:deliver-steer"):
@@ -613,6 +614,8 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                                     self._steer_failures.pop(eff_key, None)
                                     self._steer_next_retry.pop(eff_key, None)
                                     report.delivered_steers.append(task.id)
+                                except BridgeSessionResumePendingError as exc:
+                                    log.info("Steer resume queued for %s (%s); deferring to next cycle", task.id, exc)
                                 except BridgeSessionNotFoundError:
                                     self._steer_failures.pop(eff_key, None)
                                     self._steer_next_retry.pop(eff_key, None)

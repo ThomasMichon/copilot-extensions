@@ -39,6 +39,8 @@ STOP_UNCONFIRMED_EXIT = 1
 STOP_UNSUPPORTED_EXIT = 69
 #: The 409 detail prefix a ``no_resume`` notice gets from a stopped session.
 SESSION_STOPPED = "session_stopped"
+#: The 409 detail prefix a send gets from a stopping session.
+SESSION_STOPPING = "session_stopping"
 #: ... and from a session whose client isn't running (not stopped: still stop it).
 SESSION_NOT_RUNNING = "session_not_running"
 
@@ -164,7 +166,10 @@ def _cooperate(
     except BridgeClientError as exc:
         if exc.status == 409 and str(exc.detail).startswith(SESSION_STOPPED):
             return None
-        if exc.status == 409 and str(exc.detail).startswith(SESSION_NOT_RUNNING):
+        if exc.status == 409 and (
+            str(exc.detail).startswith(SESSION_NOT_RUNNING)
+            or str(exc.detail).startswith(SESSION_STOPPING)
+        ):
             result["acknowledged"] = False  # nothing can take the notice; the provider stop still runs
             return session_id
         if exc.status != 404:

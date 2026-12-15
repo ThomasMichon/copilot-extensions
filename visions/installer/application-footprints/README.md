@@ -3,7 +3,7 @@
 - **Subject:** promotion-produced, independently usable application footprints
 - **Scope:** leaf
 - **Status:** Active
-- **Last revised:** 2026-12-09
+- **Last revised:** 2026-12-14
 - **Reality docs:** [`docs/install-contract.md`](../../../docs/install-contract.md) ·
   [`fast application installation`](../../../docs/patterns/fast-application-install-and-cutover.md)
 
@@ -29,9 +29,13 @@ An installed version stands on the exact prepared inputs that produced it.
   local promoted-footprint folder carries its locally-produced wheels alongside
   the promoted tree. A promoted footprint is the **only** valid install-source.
 - **Machine-local promoted-footprint override:** an uncommitted per-machine
-  setting (or explicit bootstrap invocation input) that redirects the suite
-  install-source to a local folder holding a valid promoted footprint instead
-  of remote `main`.
+  setting (or explicit bootstrap invocation input) that redirects the suite's
+  standing install-source to a local folder holding a valid promoted footprint
+  instead of remote `main`.
+- **Worktree-leased deployment override:** a temporary, time-bounded,
+  worktree-owned override — tracked as an explicit worktree claim — that lets an
+  active development worktree take control of a host's local deployment via an
+  alternate staging footprint without modifying the host's standing override.
 - **Manager installation orchestration:** finite selection, dependency ordering,
   copy, staging and activation, separate from the optional interactive UI.
 - **Application setup:** one version's self-contained preparation and full
@@ -81,10 +85,27 @@ installation contract:
   those local wheels rather than remote release assets.
 
 Refreshing a local promoted-footprint folder is the machine owner's separate
-responsibility, decoupled from bootstrap and update. Publication into that
-target folder is atomic so concurrent installs never observe a partial tree.
-Local output never claims public release attestation, and installed generations
-never follow later edits in the source checkout.
+responsibility, decoupled from bootstrap and update; a host may run a
+continuous rolling local-promotion loop from development trunk balanced by
+post-update health checks and automatic rollback rather than a slow
+pre-promotion suite. Publication into that target folder is atomic so concurrent
+installs never observe a partial tree. Local output never claims public release
+attestation, and installed generations never follow later edits in the source
+checkout.
+
+### worktree-leased-local-deployment
+
+To test or disperse an urgent local change before it reaches trunk, an active
+worktree may temporarily take control of a host's local deployment under a
+**time-bounded, renewable lease** (capped in duration — e.g. up to 24 hours)
+tracked as an explicit worktree claim. The worktree publishes a valid promoted
+footprint from its branch into an alternate staging folder, posts the lease
+marker, and triggers local updates against it without mutating the machine's
+standing override. Single-holder exclusivity prevents another worktree or a
+rolling local-promotion loop from clobbering the leased deployment while valid.
+Once released or expired, subsequent updates ignore the lease and automatically
+reconverge onto the machine's standing install-source, while live-process
+retention protects active sessions until retired staging footprints drain.
 
 ### staged-then-selected-application-setup
 
@@ -142,6 +163,10 @@ moving every existing repository or repurposing marketplace delivery identity.
 - **Atomic local publication:** Updating a local promoted-footprint folder
   publishes complete snapshots atomically so concurrent bootstrap or update
   runs never read a half-written footprint.
+- **Leased takeover with automatic reversion:** A worktree-leased override
+  supersedes the machine's standing install-source only while unexpired and
+  claimed; on release or expiry, the next update restores the standing source
+  automatically without leaving permanent host drift.
 - **Source-independent installation:** a copied app remains installable and
   runnable when its original checkout or plugin payload is unavailable.
 - **Explicit outcomes:** missing prerequisites, dependency readiness and partial

@@ -28,6 +28,22 @@ if TYPE_CHECKING:
 router = APIRouter()
 
 
+def _managed_reject_http_error(session_id: str, exc: ValueError) -> HTTPException:
+    code = str(exc)
+    if code in {"session_stopped", "session_stopping"}:
+        state = "stopping" if code == "session_stopping" else "stopped"
+        return HTTPException(
+            409,
+            detail={
+                "code": code,
+                "status": state,
+                "requires_resume": True,
+                "message": f"Session {session_id} is {state}; resume it before sending",
+            },
+        )
+    return HTTPException(409, detail={"code": code})
+
+
 @router.post("/{session_id}/messages", status_code=202)
 async def accept_managed_message(
     session_id: str, req: ManagedMessage, request: Request, background_tasks: BackgroundTasks,
@@ -35,6 +51,7 @@ async def accept_managed_message(
     """Accept durable ordinary input without admitting a turn or changing lifecycle."""
     from ..managed_exact_end import end_fence_active
     from ..managed_messages import accept
+    from ..queued_resume import is_session_stopping
 
     manager: SessionManager = request.app.state.session_manager
     owns_v2 = getattr(manager, "owns_core_v2_session", None)
@@ -45,24 +62,46 @@ async def accept_managed_message(
         except KeyError as exc:
             raise HTTPException(404, detail={"code": "session_not_found"}) from exc
         except ValueError as exc:
-            raise HTTPException(409, detail={"code": str(exc)}) from exc
+            raise _managed_reject_http_error(session_id, exc) from exc
         except sqlite3.Error as exc:
             raise HTTPException(503, detail={"code": "managed_message_write_unconfirmed"}) from exc
     session = manager._sessions.get(session_id)
+
+    def _legacy_reject_reason() -> str | None:
+        if session is None:
+            return None
+        if end_fence_active(session):
+            return "session_teardown_active"
+        if is_session_stopping(session):
+            return "session_stopping"
+        if session.status == SessionStatus.STOPPED:
+            return "session_stopped"
+        if session.status == SessionStatus.FAILED:
+            return "session_failed"
+        return None
+
     try:
         receipt = accept(
             manager.db,
             session_id,
             req,
-            reject_new=(lambda: end_fence_active(session)) if session is not None else None,
+            reject_reason=_legacy_reject_reason if session is not None else None,
+            allow_starting=(
+                session is not None
+                and session.status in (SessionStatus.CREATED, SessionStatus.STARTING)
+            ),
         )
     except KeyError as exc:
         raise HTTPException(404, detail={"code": "session_not_found"}) from exc
     except ValueError as exc:
-        raise HTTPException(409, detail={"code": str(exc)}) from exc
+        raise _managed_reject_http_error(session_id, exc) from exc
     except sqlite3.Error as exc:
         raise HTTPException(503, detail={"code": "managed_message_write_unconfirmed"}) from exc
-    if session is not None and not receipt["duplicate"]:
+    if (
+        session is not None
+        and not receipt["duplicate"]
+        and session.status not in (SessionStatus.CREATED, SessionStatus.STARTING)
+    ):
         background_tasks.add_task(manager._kick_pending_drain, session, allow_resume=False)
     return receipt
 
@@ -169,17 +208,28 @@ async def submit_prompt(
 ) -> SubmitPromptResponse:
     """Submit a prompt to a session.
 
-    Default (``queue=false``) preserves the legacy contract: run now, or
-    409 if the session is busy. With ``queue=true`` the prompt is durably
-    queued when busy (persisted to ``pending_prompts``, delivered FIFO on
-    settle, surviving remount/crash/restart); response is 202 with
-    ``queued=true`` and the queue position.
+    ``STOPPED`` and ``STOPPING`` sessions are rejected with HTTP 409
+    (``session_stopped:`` / ``session_stopping:``) and require an explicit
+    ``POST /resume`` first. ``STARTING`` sessions accept and durably queue
+    prompts (HTTP 202, ``queued=true``) for automatic drain on startup settle.
+    On ``STARTED`` sessions, ``queue=false`` (default) intentionally retains
+    direct-turn semantics (200 ``turn_index`` when idle, 409 when busy), while
+    ``queue=true`` durably queues when busy/draining (202, ``queued=true``).
+    For unconditional 202 queuing on both ``STARTING`` and ``STARTED`` sessions,
+    use ``POST /{session_id}/messages``.
     """
     mgr: SessionManager = request.app.state.session_manager
     try:
         if req.expected_native_session_id is not None and req.queue:
             raise ValueError("native-bound prompts cannot be queued")
-        if req.queue:
+        existing_session = mgr.get_session(session_id)
+        is_starting = (
+            existing_session is not None
+            and existing_session.status in (SessionStatus.CREATED, SessionStatus.STARTING)
+        )
+        if req.queue or (
+            is_starting and req.expected_native_session_id is None and not req.no_resume
+        ):
             result = await mgr.submit_or_queue_prompt(
                 session_id, req.prompt, caller_id=req.caller_id, no_resume=req.no_resume
             )
@@ -208,7 +258,12 @@ async def submit_prompt(
 
     effective = result.get("session_id") or session_id  # a successor, after a prompt-triggered handoff
     session = mgr.get_session(effective)
-    status = session.status if session else SessionStatus.IDLE
+    raw_status = result.get("status")
+    status = (
+        SessionStatus(raw_status)
+        if isinstance(raw_status, str) and raw_status in {s.value for s in SessionStatus}
+        else (session.status if session else SessionStatus.IDLE)
+    )
     if result.get("queued"):
         response.status_code = 202
         return SubmitPromptResponse(

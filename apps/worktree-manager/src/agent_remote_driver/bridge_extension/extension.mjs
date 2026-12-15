@@ -30,7 +30,7 @@ import {
   transcriptTail,
 } from "./delivery.mjs";
 import { firstLoadThisSession } from "./announce.mjs";
-import { makeBridgeEndpoint } from "./bridge-endpoint.mjs";
+import { makeBridgeEndpoint, resolveBridgeConfigDir } from "./bridge-endpoint.mjs";
 import {
   metadataRefresher, processIdentity, refreshRegistrationMetadata, resolveMachineAsync, resolveMetadataAsync,
 } from "./metadata.mjs";
@@ -92,9 +92,6 @@ export async function activateBridgeExtension({
     "session.compaction_start",
     "session.compaction_complete",
   ]);
-  const CONFIG_DIR = process.env.AGENT_BRIDGE_CONFIG_DIR
-    ? process.env.AGENT_BRIDGE_CONFIG_DIR
-    : join(homedir(), ".agent-bridge"); // marketplace-isolation: allow legacy-compatibility
 
   // --- State ---
   const state = {
@@ -139,11 +136,14 @@ export async function activateBridgeExtension({
   }
 
   // --- Bridge discovery (files written by the local daemon) ---
+  // Resolve the active config/runtime root on each lookup so sessions running
+  // across a footprint migration follow the selector without restarting.
   function resolveBaseUrl() {
     const host = "127.0.0.1";
+    const configDir = resolveBridgeConfigDir();
     // 1) active.json routing table (zero-downtime redeploy port flips live here).
     try {
-      const p = join(CONFIG_DIR, "active.json");
+      const p = join(configDir, "active.json");
       if (existsSync(p)) {
         const data = JSON.parse(readFileSync(p, "utf-8"));
         const port = data?.active?.port;
@@ -154,7 +154,7 @@ export async function activateBridgeExtension({
     }
     // 2) static config.yaml port.
     try {
-      const p = join(CONFIG_DIR, "config.yaml");
+      const p = join(configDir, "config.yaml");
       if (existsSync(p)) {
         const m = readFileSync(p, "utf-8").match(/^\s*port:\s*(\d+)/m);
         if (m) return `http://${host}:${m[1]}`;
@@ -169,7 +169,7 @@ export async function activateBridgeExtension({
 
   function resolveToken() {
     try {
-      const p = join(CONFIG_DIR, "auth.yaml");
+      const p = join(resolveBridgeConfigDir(), "auth.yaml");
       if (existsSync(p)) {
         const m = readFileSync(p, "utf-8").match(/^\s*token:\s*(\S+)/m);
         if (m) return m[1].replace(/^["']|["']$/g, "");

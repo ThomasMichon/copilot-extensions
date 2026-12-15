@@ -44,6 +44,7 @@ from ..dispatch_origin import CAPABILITY as DISPATCH_ORIGIN_CAPABILITY
 from ..dispatch_cli_origin import CAPABILITY as DISPATCH_CLI_ORIGIN_CAPABILITY
 from ..native_send_settlement import CAPABILITY as NATIVE_SEND_SETTLEMENT_CAPABILITY
 from ..managed_messages import CAPABILITY as MANAGED_MESSAGES_CAPABILITY
+from ..queued_resume import CAPABILITY as STATE_GATED_SEND_RESUME_CAPABILITY
 from ..client_worktree_exact_resume import CAPABILITY as WORKTREE_EXACT_RESUME_CAPABILITY
 from ..managed_exact_stop import CAPABILITY as MANAGED_EXACT_STOP_CAPABILITY
 from ..managed_exact_end import CAPABILITY as MANAGED_EXACT_END_CAPABILITY
@@ -92,6 +93,7 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             NATIVE_SEND_RECEIPT_CAPABILITY: NATIVE_SEND_RECEIPT_CAPABILITY_VERSION,
             NATIVE_SEND_SETTLEMENT_CAPABILITY: 1,
             MANAGED_MESSAGES_CAPABILITY: 1,
+            STATE_GATED_SEND_RESUME_CAPABILITY: 1,
             NATIVE_SEND_NO_RESUME_CAPABILITY: NATIVE_SEND_NO_RESUME_CAPABILITY_VERSION,
             LIVE_KEYED_RECEIPT_CAPABILITY: 1,
             LIVE_EXACT_NOTIFY_CAPABILITY: 1,

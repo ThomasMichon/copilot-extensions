@@ -12,6 +12,8 @@ from .models import (
     BridgeAdapterError,
     BridgeDeliveryTerminalError,
     BridgeSessionNotFoundError,
+    BridgeSessionResumePendingError,
+    BridgeSessionResumeRequiredError,
 )
 from .store import (
     LeaseOwnershipError,
@@ -34,7 +36,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("agent-dispatch.core-v2.supervisor")
 
 _LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected"})
-_NEEDS_RESUME_STATES = frozenset({"stopped", "disconnected"})
+_NEEDS_RESUME_STATES = frozenset({"stopped", "stopping", "disconnected"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
 _TERMINAL_DELIVERY_STATES = frozenset({"removed", "target_changed"})
 _BARE_CLI_CMD_RE = re.compile(r"`agent-dispatch\s+(?!--(?:local|shared|url)\b)")
@@ -177,12 +179,11 @@ class _SupervisorRoundsMixin:
     ) -> str:
         """Ensure the Bridge session's underlying client transport is connected before prompt delivery.
 
-        Bridge can report ``idle`` while the client transport is disconnected; managed
-        messages queue input without restarting a disconnected client. For ``stopped`` or
-        ``disconnected`` sessions, ``resume_session`` must succeed unconditionally. For
-        ``idle`` sessions, call ``resume_session(..., allow_already_active=True)`` when
-        supported so disconnected-idle clients are recovered while already-connected
-        clients proceed cleanly.
+        For ``stopped``, ``stopping``, or ``disconnected`` sessions, ``resume_session``
+        must succeed unconditionally; when Bridge queues the resume behind an active
+        stop (``resume_queued=True`` or state still ``stopping``/``stopped``), raises
+        :class:`BridgeSessionResumePendingError` immediately so ``run_cycle()`` never
+        blocks other tasks and retries delivery on the next cycle once accepting.
         """
         sup = cast("SupervisorV2", self)
         state = bridge_state.lower()
@@ -207,9 +208,19 @@ class _SupervisorRoundsMixin:
                 resumed = resume_fn(bridge_session_id)
         else:
             resumed = resume_fn(bridge_session_id)
-        if isinstance(resumed, BridgeSessionRef) and resumed.session_id:
-            return resumed.session_id
-        return bridge_session_id
+        effective_sid = (
+            resumed.session_id
+            if isinstance(resumed, BridgeSessionRef) and resumed.session_id
+            else bridge_session_id
+        )
+        if isinstance(resumed, BridgeSessionRef) and (
+            resumed.resume_queued or resumed.state in {"stopping", "stopped"}
+        ):
+            raise BridgeSessionResumePendingError(
+                f"resume queued for {effective_sid!r}; deferring send until session accepts messages",
+                session_id=effective_sid,
+            )
+        return effective_sid
 
     def _submit_idempotent_prompt(
         self,
@@ -219,28 +230,70 @@ class _SupervisorRoundsMixin:
         delivery_key: str,
         caller_id: str,
     ) -> str | None:
-        """Deliver a prompt with mandatory receiver-side deduplication; return effective session_id."""
+        """Deliver a prompt with mandatory receiver-side deduplication; return effective session_id.
+
+        If ``agent-bridge`` rejects the send because the session is ``stopped`` or
+        ``stopping`` (:class:`BridgeSessionResumeRequiredError`), react by calling
+        ``resume_session``: if Bridge queues the resume behind an active stop, raise
+        :class:`BridgeSessionResumePendingError` immediately so the supervisor retries
+        on the next cycle without blocking other tasks; if Bridge resumes immediately,
+        retry the send once right away with the exact same ``idempotency_key``.
+        """
         sup = cast("SupervisorV2", self)
         self._require_idempotent_delivery_support()
         submit_fn = getattr(sup._bridge, "submit_prompt")
-        res = submit_fn(
-            bridge_session_id,
-            prompt,
-            queue=True,
-            caller_id=caller_id,
-            idempotency_key=delivery_key,
-        )
+        current_sid = bridge_session_id
+        try:
+            res = submit_fn(
+                current_sid,
+                prompt,
+                queue=True,
+                caller_id=caller_id,
+                idempotency_key=delivery_key,
+            )
+        except BridgeSessionResumeRequiredError as exc:
+            resume_fn = getattr(sup._bridge, "resume_session", None)
+            if not callable(resume_fn):
+                raise
+            log.info(
+                "Send to %s rejected (%s); queuing resume before retrying send",
+                current_sid,
+                exc.state,
+            )
+            resumed = resume_fn(current_sid)
+            if isinstance(resumed, BridgeSessionRef) and resumed.session_id:
+                current_sid = resumed.session_id
+            if isinstance(resumed, BridgeSessionRef) and (
+                resumed.resume_queued or resumed.state in {"stopping", "stopped"}
+            ):
+                raise BridgeSessionResumePendingError(
+                    f"resume queued for {current_sid!r} after {exc.state} send rejection",
+                    session_id=current_sid,
+                ) from exc
+            try:
+                res = submit_fn(
+                    current_sid,
+                    prompt,
+                    queue=True,
+                    caller_id=caller_id,
+                    idempotency_key=delivery_key,
+                )
+            except BridgeSessionResumeRequiredError as exc2:
+                raise BridgeSessionResumePendingError(
+                    f"session {current_sid!r} still {exc2.state} after resume; deferring to next cycle",
+                    session_id=current_sid,
+                ) from exc2
         if isinstance(res, dict):
             delivery_state = str(res.get("delivery_state") or "").lower()
             if delivery_state in _TERMINAL_DELIVERY_STATES:
                 raise BridgeDeliveryTerminalError(
-                    f"message {delivery_key!r} on {bridge_session_id!r} ended in "
+                    f"message {delivery_key!r} on {current_sid!r} ended in "
                     f"terminal-undelivered state {delivery_state!r}"
                 )
             raw_sid = res.get("session_id")
             if isinstance(raw_sid, str) and raw_sid.strip():
                 return raw_sid.strip()
-        return None
+        return current_sid if current_sid != bridge_session_id else None
 
     def _has_pending_receiver_work(
         self,
@@ -303,6 +356,9 @@ class _SupervisorRoundsMixin:
                 expected_bridge_session_id=bridge_session_id,
                 now=ts,
             )
+            return
+        if status.state.lower() == "stopping":
+            sup._suspended_next_probe[att_id] = ts + sup._park_retry_base_seconds
             return
         if status.state.lower() == "stopped":
             sup._park_failures.pop(att_id, None)
@@ -487,6 +543,36 @@ class _SupervisorRoundsMixin:
             report.dispatched.append(claimed.id)
             report.resumed_tasks.append(claimed.id)
             return True, True
+        except BridgeSessionResumePendingError as exc:
+            log.info("Resume queued for %s (%s); deferring delivery to next cycle", claimed.id, exc)
+            deadline_reason = self._resume_deadline_reason(claimed, ts=ts)
+            if deadline_reason is not None:
+                reclaimed = sup._store.reclaim_timed_out_round(
+                    claimed.id,
+                    supervisor_id=sup._supervisor_id,
+                    expected_attachment_id=att_id,
+                    expected_bridge_session_id=bridge_session_id,
+                    expected_attempt=claimed.attempt,
+                    expected_owner=sup._supervisor_id,
+                    reason=deadline_reason,
+                    max_attempts=sup._max_attempts,
+                    now=ts,
+                )
+                if reclaimed:
+                    report.timed_out_rounds.append(claimed.id)
+                return False, bool(reclaimed)
+            yielded = sup._store.yield_claimed_attempt(
+                claimed.id,
+                sup._supervisor_id,
+                expected_attempt=claimed.attempt,
+                note="resume_queued_while_stopping",
+                retry_after=1.0,
+                preserve_pending=True,
+                launch_attempted=True,
+                count_failure=False,
+                now=ts,
+            )
+            return False, bool(yielded)
         except BridgeSessionNotFoundError:
             sup._store.detach_lost_resume_attachment(
                 claimed.id,
@@ -647,6 +733,9 @@ class _SupervisorRoundsMixin:
             sup._steer_next_retry.pop(eff_key, None)
             report.delivered_steers.append(task.id)
             return True
+        except BridgeSessionResumePendingError as exc:
+            log.info("Closeout resume queued for %s (%s); deferring to next cycle", task.id, exc)
+            return False
         except BridgeSessionNotFoundError:
             sup._steer_failures.pop(eff_key, None)
             sup._steer_next_retry.pop(eff_key, None)

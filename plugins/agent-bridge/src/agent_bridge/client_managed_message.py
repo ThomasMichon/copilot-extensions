@@ -59,7 +59,10 @@ def submit(client: Any, session_id: str, message: ManagedMessage) -> dict[str, A
         # Preserve exception types while exposing local evidence of no write attempt.
         setattr(exc, "_managed_message_attempted", attempted)
         if not attempted or (isinstance(exc.detail, dict) and (exc.status, exc.detail.get("code")) in (
-            (404, "session_not_found"), (409, "managed_message_key_conflict"),
+            (404, "session_not_found"),
+            (409, "managed_message_key_conflict"),
+            (409, "session_stopped"),
+            (409, "session_stopping"),
         )):
             raise
         raise unknown() from exc

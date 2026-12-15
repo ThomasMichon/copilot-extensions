@@ -274,9 +274,14 @@ def resolve_repo_remote(repo: str) -> str | None:
         log.debug("pyyaml not available -- cannot resolve repo remote")
         return None
 
-    repos_path = Path(
-        os.environ.get("AGENT_WORKTREES_REPOS_YAML", _REPOS_YAML_DEFAULT)
-    ).expanduser()
+    from .install_paths import worktrees_registry_dir
+
+    override = os.environ.get("AGENT_WORKTREES_REPOS_YAML")
+    repos_path = (
+        Path(override).expanduser()
+        if override
+        else worktrees_registry_dir() / "repos.yaml"
+    )
     if not repos_path.exists():
         log.debug("repos.yaml not found at %s -- no repo remote", repos_path)
         return None

@@ -46,6 +46,10 @@ Scheduled Tasks/S4U, services or UAC; repair the owned boundary and report exter
 restrictions without weakening cleanup proof. Flags are not instance custody.
 Test daemons need runner-renewed leases (defaults: 10 minutes; 4-hour unattended maximum);
 interactive tests declare a pause-tolerant policy. Retain exact cleanup receipts.
+Every daemon or process manager that creates instance records, lock sidecars, or
+rotated diagnostic archives must automatically prune finished records and orphan
+locks (on completion, startup, and periodic bounded TTL + count-capped passes
+preserving live PIDs and active locks) with corrupt-archive resilience.
 Before starting a long-lived, repeating, or backgrounded process, invoke the
 `spawning-headless-processes` skill to select the correct primitive for the
 target language and OS.

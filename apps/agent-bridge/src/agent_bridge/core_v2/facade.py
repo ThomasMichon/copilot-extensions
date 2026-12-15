@@ -26,6 +26,7 @@ from .engine import SessionEngine
 from .facade_compat import _FacadeCompatMixin, resolve_keyed_create_id
 from .facade_ops import _FacadeOpsMixin
 from .facade_prompts import _FacadePromptsMixin, _TurnHandle
+from .facade_resume import _FacadeResumeMixin
 from .session_view import (
     STATE_TO_STATUS,
     CoreV2SessionRecord,
@@ -55,7 +56,9 @@ def core_v2_enabled_from_env(environ: Mapping[str, str] | None = None) -> bool:
     return isinstance(raw, str) and raw.strip().lower() not in _FALSY
 
 
-class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMixin):
+class CoreV2SessionFacade(
+    _FacadeResumeMixin, _FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMixin
+):
     """Adapter exposing the ``SessionManager`` seam over ``SessionEngine`` + legacy fallback."""
 
     def __init__(
@@ -310,6 +313,9 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             prompt_task=self._turn_tasks.get(record.session_id),
             progress=self._progress.get(record.session_id),
             subscriber_state=self._subscriber_state_for(record.session_id),
+            stopping=self._is_stopping(record.session_id, actor=actor),
+            starting=self._is_starting(record.session_id, actor=actor),
+            resume_queued=self._has_queued_resume(record.session_id),
         )
         if (cached := self._usage_cache.get(record.session_id)) is not None:
             for key in ("context_size", "context_used", "usage_model", "last_usage_at"):
@@ -616,15 +622,18 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
                     self._registry.merge_metadata(sid, {"requires_manual_permission": True})
                     record = self._require_record(sid)
 
-            actor = await self._ensure_actor_for_record(record)
-            self._sync_transport_permission_posture(sid)
-            await actor.ensure(dedup_key=effective_key)
-            acp_sid = await self._connect_driver_if_supported(actor, adopt=False)
-            self._sync_record(
-                actor.snapshot(),
-                acp_session_id=acp_sid,
-                background_recovery_enabled=True,
-            )
+            with self._starting_scope(sid):
+                actor = await self._ensure_actor_for_record(record)
+                self._sync_transport_permission_posture(sid)
+                await actor.ensure(dedup_key=effective_key)
+                acp_sid = await self._connect_driver_if_supported(actor, adopt=False)
+                self._sync_record(
+                    actor.snapshot(),
+                    acp_session_id=acp_sid,
+                    background_recovery_enabled=True,
+                )
+            self._schedule_pending_drain(sid)
+            self._schedule_managed_message_drain(sid)
             return self._view_from_record(self._require_record(sid), snapshot=actor.snapshot())
         finally:
             if (
@@ -724,49 +733,13 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
 
             raise DaemonDrainingError("session")
 
-        self._active_v2_starts += 1
-        try:
-            await self._check_hosting_policy(record, operation="resume")
-            if permission_callback is not None:
-                self._permission_callbacks[sid] = permission_callback
-                self._registry.merge_metadata(sid, {"requires_manual_permission": True})
-                record = self._require_record(sid)
-            actor = await self._ensure_actor_for_record(record)
-            self._sync_transport_permission_posture(sid)
-            was_connected = actor.driver is not None
-            await actor.ensure()
-            newly_reattached = (not was_connected) and actor.reattached_host
-            driver = actor.driver
-            if permission_callback is not None and driver is not None:
-                rebind = getattr(driver, "set_permission_callback", None)
-                if callable(rebind):
-                    rebind(permission_callback)
-                else:
-                    client = getattr(driver, "acp_client", None)
-                    if client is not None:
-                        client._on_permission = permission_callback
-            if newly_reattached:
-                self._adopted_hosts.add(sid)
-            acp_sid = await self._connect_driver_if_supported(
-                actor,
-                adopt=bool(record.acp_session_id and newly_reattached),
+        if self._is_stopping(sid):
+            return self._queue_resume_after_stop(
+                sid, permission_callback=permission_callback, drain=drain
             )
-            if newly_reattached and driver is not None:
-                client = getattr(driver, "acp_client", None)
-                if client is not None:
-                    with contextlib.suppress(Exception):
-                        client.adopted_hosted_turn = True
-            self._sync_record(
-                actor.snapshot(),
-                acp_session_id=acp_sid,
-                background_recovery_enabled=True,
-            )
-            if drain:
-                self._schedule_pending_drain(sid)
-                self._schedule_managed_message_drain(sid)
-            return self._view_from_record(self._require_record(sid), snapshot=actor.snapshot())
-        finally:
-            self._active_v2_starts -= 1
+        return await self._execute_resume_v2(
+            sid, permission_callback=permission_callback, drain=drain
+        )
 
     async def stop_session(
         self,
@@ -822,47 +795,48 @@ class CoreV2SessionFacade(_FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMix
             if allow_background_recovery is None
             else bool(allow_background_recovery)
         )
-        if not reap_host:
-            if (
-                cancel_turn
-                and actor.driver is None
-                and (record.state is not SessionState.STOPPED or record.background_recovery_enabled)
-            ):
-                reattached = await actor.try_reattach(passive=True)
-                if reattached is not None:
-                    self._adopted_hosts.add(sid)
-                    await self._adopt_if_reattached(
-                        sid,
-                        actor,
-                        acp_session_id=record.acp_session_id,
-                    )
-                elif actor.snapshot().state is not SessionState.STOPPED:
-                    from .transports import TransportUnavailableError
+        with self._stopping_scope(sid, dedup_key=dedup_key):
+            if not reap_host:
+                if (
+                    cancel_turn
+                    and actor.driver is None
+                    and (record.state is not SessionState.STOPPED or record.background_recovery_enabled)
+                ):
+                    reattached = await actor.try_reattach(passive=True)
+                    if reattached is not None:
+                        self._adopted_hosts.add(sid)
+                        await self._adopt_if_reattached(
+                            sid,
+                            actor,
+                            acp_session_id=record.acp_session_id,
+                        )
+                    elif actor.snapshot().state is not SessionState.STOPPED:
+                        from .transports import TransportUnavailableError
 
-                    raise TransportUnavailableError(
-                        f"Cannot cancel active turn on {sid}: SessionHost is unreachable"
-                    )
-            driver = actor.driver
-            client = getattr(driver, "acp_client", None) if driver is not None else None
-            force_adopted = (
-                sid in self._adopted_hosts
-                or bool(getattr(client, "adopted_hosted_turn", False))
-                or actor.reattached_host
-            )
-            snap = await actor.detach(cancel_turn=cancel_turn, force_cancel=force_adopted)
-            self._adopted_hosts.discard(sid)
-            self._sync_record(snap, background_recovery_enabled=bg_recovery)
-            return self._view_from_record(self._require_record(sid), snapshot=snap)
-
-        snap = await actor.stop(dedup_key=dedup_key)
-        self._adopted_hosts.discard(sid)
-        self._sync_record(snap, background_recovery_enabled=False)
+                        raise TransportUnavailableError(
+                            f"Cannot cancel active turn on {sid}: SessionHost is unreachable"
+                        )
+                driver = actor.driver
+                client = getattr(driver, "acp_client", None) if driver is not None else None
+                force_adopted = (
+                    sid in self._adopted_hosts
+                    or bool(getattr(client, "adopted_hosted_turn", False))
+                    or actor.reattached_host
+                )
+                snap = await actor.detach(cancel_turn=cancel_turn, force_cancel=force_adopted)
+                self._adopted_hosts.discard(sid)
+                self._sync_record(snap, background_recovery_enabled=bg_recovery)
+            else:
+                snap = await actor.stop(dedup_key=dedup_key)
+                self._adopted_hosts.discard(sid)
+                self._sync_record(snap, background_recovery_enabled=False)
         return self._view_from_record(self._require_record(sid), snapshot=snap)
 
     def _retire_ended_session(self, sid: str, snap: SessionSnapshot) -> CoreV2SessionView:
         """Remove a confirmed-ended session from active registries and clean up state."""
         from agent_bridge.session_status import SessionStatus
 
+        self._cancel_queued_resume(sid)
         self._flush_meta_patches_sync()
         final_view = self._view_from_record(self._require_record(sid), snapshot=snap)
         final_view.status = SessionStatus.ENDED

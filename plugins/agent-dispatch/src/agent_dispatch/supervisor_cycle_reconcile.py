@@ -169,6 +169,10 @@ class SupervisorCycleReconciliation:
             # crashed -- capture first-observed exit time before retirement so
             # retry delays on companion teardown never look like healthy uptime.
             self._note_unit_crashed(unit, now)
+            if unit.kind != RegistrationKind.PLUGIN_COMPANION:
+                from .supervisor_registration import settle_exited_registration_instance
+
+                settle_exited_registration_instance(unit.proc)
             if unit.kind == RegistrationKind.PLUGIN_COMPANION:
                 resolution = unit.companion_resolution
                 if resolution is None:

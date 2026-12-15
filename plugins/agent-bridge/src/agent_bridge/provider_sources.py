@@ -68,6 +68,7 @@ from ._plugin_provider_discovery import (
     DiscoveryCache,
     PluginDiscoverySweep,
     is_plugin_template_entry,
+    resolve_selected_active_plugins,
     walk_active_plugin_manifests,
 )
 from .remote_acp_sources import RemoteContributionReport
@@ -473,7 +474,7 @@ def scan_provider_registry(
     def current_activation() -> ActivationReport:
         nonlocal resolved_activation
         if resolved_activation is None:
-            resolved_activation = resolve_active_plugins()
+            resolved_activation = resolve_selected_active_plugins(resolve_active_plugins)
         return resolved_activation
 
     snapshot = scan_directory(
