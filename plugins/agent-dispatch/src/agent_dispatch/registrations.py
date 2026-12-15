@@ -705,6 +705,7 @@ def validate_registration(kind: str, spec: dict[str, Any]) -> None:
             or "repository_issue_loop" in spec
             or "effort_driver_loop" in spec
             or "ci_repair" in spec
+            or "pr_service_reviewer" in spec
         ):
             from .producers.emitter import validate_spec
 
@@ -743,14 +744,21 @@ def validate_registration(kind: str, spec: dict[str, Any]) -> None:
 
             periodic = PeriodicRelevancePolicy.from_spec(spec)
             if periodic is not None and (
-                eval_spec is None or "scripts" not in eval_spec
+                eval_spec is None
+                or ("scripts" not in eval_spec and "pr_service_reviewer" not in eval_spec)
             ):
-                raise EvaluatorError("periodic relevance requires an inline trusted script evaluator")
+                raise EvaluatorError(
+                    "periodic relevance requires an inline trusted script or pr_service_reviewer evaluator"
+                )
             reviewer_loop_lifecycle_config(spec)
             if eval_spec is not None and "scripts" in eval_spec:
                 from .producers.evaluator import ScriptEvaluatorRegistry
 
                 ScriptEvaluatorRegistry.from_spec(eval_spec)
+            elif eval_spec is not None and "pr_service_reviewer" in eval_spec:
+                from .producers.evaluator import load_evaluator
+
+                load_evaluator(eval_spec)
         except ValueError as exc:
             raise RegistrationError(str(exc)) from exc
         _validate_disposable_cli_labels(spec)
