@@ -1477,6 +1477,51 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
             await f_st.end_session_exact_v2(sid_stall, f"acp-{sid_stall}", if_idle=True)
     finally:
         managed_exact_end._END_TIMEOUT_SECONDS = orig_timeout
+
+    # 15. Interrupted turn_complete after native_turn_started MUST NOT clear native_turn_active on replay!
+    ev_int = EventLog()
+    ev_int.append("native_turn_started", {})
+    ev_int.append("turn_complete", {"stop_reason": "interrupted"})
+    c_int = AcpClient()
+    restore_client_activity_from_event_log(c_int, ev_int)
+    assert c_int._subagent_attr.native_turn_active is True
+    ev_int.append("native_turn_ended", {"reason": "session.idle"})
+    c_int2 = AcpClient()
+    restore_client_activity_from_event_log(c_int2, ev_int)
+    assert c_int2._subagent_attr.native_turn_active is False
+
+    # 16. capture_idle_continuation() refuses when native_turn_active is True!
+    from agent_bridge.acp_continuation import capture_idle_continuation
+    from zdd.private_protocol import Deadline, PrivateIPCError
+
+    c_cap = AcpClient()
+    c_cap._subagent_attr.native_turn_active = True
+    with pytest.raises(PrivateIPCError):
+        capture_idle_continuation(
+            c_cap,
+            types.SimpleNamespace(),  # type: ignore[arg-type]
+            ev_int,
+            Deadline(1.0),
+        )
+
+    # 17. handoff_session() refuses an idle predecessor holding a live shell BEFORE creating any successor!
+    ho_dir = tmp_path / "ho"
+    ho_dir.mkdir()
+    db_ho = Database(ho_dir / "s.db")
+    reg_ho = SessionRegistryStore(ho_dir / "reg.db")
+    sid_ho = "v2-handoff-busy"
+    _seed_record(reg_ho, ho_dir, sid_ho, state=SessionState.IDLE, bg_recovery=True)
+    t_ho = _Transport(live_regs=[HostRegistration(sid_ho, _LAUNCH_A, 52052, 4282, 10, _BOOT_ID)])
+    c_ho = AcpClient()
+    f_ho = _make_facade(ho_dir, reg_ho, host, t_ho, db=db_ho, acp_client=c_ho)
+    f_ho._event_log_for(sid_ho).append("background_shell_started", {"shell_id": "sh-ho", "tool_call_id": "h1"})
+    db_ho.flush()
+    assert await f_ho.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+    before_ids = {r.session_id for r in reg_ho.list_all()}
+    with pytest.raises(SessionBusyError):
+        await f_ho.handoff_session(sid_ho, seed=False)
+    assert {r.session_id for r in reg_ho.list_all()} == before_ids
+    db_ho.close()
     db_13.close()
     db_p.close()
     db.close()

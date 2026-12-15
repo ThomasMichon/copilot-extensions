@@ -378,7 +378,7 @@ class SessionActivityTracker:
                         self.active_schedules.pop(sc_id, None)
                 elif kind == "native_turn_started":
                     self.native_turn_active = True
-                elif kind in {"native_turn_ended", "turn_complete"}:
+                elif kind == "native_turn_ended":
                     self.native_turn_active = False
             if expected_launch_id and active_launch_id and active_launch_id != expected_launch_id:
                 self.clear()

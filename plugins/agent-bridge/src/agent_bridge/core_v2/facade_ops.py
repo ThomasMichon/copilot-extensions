@@ -477,6 +477,10 @@ class _FacadeOpsMixin:
                     or await facade._is_adopted_turn_live(sid, actor, recover_disconnected=True)
                 ):
                     raise ValueError(f"Session {sid} is running; cannot hand off mid-turn")
+                if busy_items := facade._active_async_busy_items(sid, actor):
+                    from agent_bridge.session_manager import SessionBusyError
+
+                    raise SessionBusyError(sid, busy_items)
 
             succ_meta: dict[str, Any] = {"predecessor_session_id": sid}
             if meta.get("requires_manual_permission"):
