@@ -542,3 +542,30 @@ def test_wsl_identity_selection_falls_back_and_requires_public_sibling() -> None
     assert mod._select_identity_file("devbox", scratch) == "~/.ssh/id_ed25519_other"
     (scratch / "id_ed25519_other.pub").unlink()
     assert mod._select_identity_file("devbox", scratch) is None
+
+
+def test_openssh_syntax_error_strips_windows_posix_fd_state_and_closes_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg = tmp_path / "50-agent-ssh-direct.conf"
+    cfg.write_text("Host example\n    HostName 127.0.0.1\n", encoding="utf-8")
+    captured: list[dict[str, Any]] = []
+
+    def fake_run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        captured.append({"argv": argv, **kwargs})
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(ssh_profile.sys, "platform", "win32")
+    monkeypatch.setattr(ssh_profile.shutil, "which", lambda name: "ssh.exe")
+    monkeypatch.setattr(ssh_profile.subprocess, "run", fake_run)
+    monkeypatch.setenv("c28fc6f98a2c44abbbd89d6a3037d0d9_POSIX_FD_STATE", "inherited-fd-state")
+
+    assert ssh_profile.openssh_syntax_error(cfg, ("example",)) is None
+    assert len(captured) == 1
+    assert captured[0]["stdin"] is subprocess.DEVNULL
+    assert captured[0]["env"] is not None
+    assert not any(
+        key.casefold() == "c28fc6f98a2c44abbbd89d6a3037d0d9_posix_fd_state"
+        for key in captured[0]["env"]
+    )
+
