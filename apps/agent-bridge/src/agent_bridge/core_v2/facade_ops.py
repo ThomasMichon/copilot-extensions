@@ -370,26 +370,29 @@ class _FacadeOpsMixin:
 
             # Capture authoritative replay separately, then atomically rebuild the existing
             # DB-backed EventLog ONLY after load succeeds so DB binding & SSE subscribers survive.
+            from agent_bridge.placement_resume import v2_resume_placement_guard
+
             existing_log = facade._event_log_for(sid)
             captured: list[tuple[str, dict[str, Any]]] = []
             facade._replay_capture[sid] = captured
             try:
-                await actor.detach(cancel_turn=False)
-                await actor.ensure()
-                driver = actor.driver
-                connect_fn = getattr(driver, "connect", None) if driver is not None else None
-                if callable(connect_fn):
-                    params = inspect.signature(connect_fn).parameters
-                    kw: dict[str, Any] = {}
-                    if "adopt" in params:
-                        kw["adopt"] = False
-                    if "suppress_replay" in params:
-                        kw["suppress_replay"] = False
-                    await connect_fn(**kw)
+                with v2_resume_placement_guard(facade, fresh, actor=actor):
+                    await actor.detach(cancel_turn=False)
+                    await actor.ensure()
+                    driver = actor.driver
+                    connect_fn = getattr(driver, "connect", None) if driver is not None else None
+                    if callable(connect_fn):
+                        params = inspect.signature(connect_fn).parameters
+                        kw: dict[str, Any] = {}
+                        if "adopt" in params:
+                            kw["adopt"] = False
+                        if "suppress_replay" in params:
+                            kw["suppress_replay"] = False
+                        await connect_fn(**kw)
+                    facade._sync_record(actor.snapshot(), background_recovery_enabled=True)
             finally:
                 facade._replay_capture.pop(sid, None)
             rebuilt_count = existing_log.rebuild(captured)
-            facade._sync_record(actor.snapshot(), background_recovery_enabled=True)
             return rebuilt_count
 
     def _synthesize_handoff_brief(self, session_id: str, reason: str | None) -> str:
@@ -473,8 +476,12 @@ class _FacadeOpsMixin:
             succ_meta: dict[str, Any] = {"predecessor_session_id": sid}
             if meta.get("requires_manual_permission"):
                 succ_meta["requires_manual_permission"] = True
-            successor = await facade.start_session(
-                target=target,
+            from agent_bridge.placement_locality import start_v2_handoff_successor_guarded
+
+            successor = await start_v2_handoff_successor_guarded(
+                facade,
+                target,
+                predecessor_id=sid,
                 agent_name=meta.get("agent_name"),
                 caller_id=meta.get("caller_id"),
                 caller_session_id=meta.get("caller_session_id"),
@@ -486,7 +493,6 @@ class _FacadeOpsMixin:
                 model=meta.get("model"),
                 effort=meta.get("effort"),
                 cwd=fresh.cwd,
-                use_core_v2=True,
                 metadata=succ_meta,
             )
             succ_id = str(successor.session_id)
@@ -534,6 +540,10 @@ class _FacadeOpsMixin:
     ) -> int:
         """Passively rediscover/reattach persisted ``core_v2`` sessions plus legacy hosts."""
         facade = cast("CoreV2SessionFacade", self)
+        if recover_cold and claim_hosts:
+            from agent_bridge.placement_locality import reconcile_interrupted_v2_reservations
+
+            reconcile_interrupted_v2_reservations(facade)
         budget = max(0.0, float(remote_recovery_timeout))
         deadline = _monotonic() + budget
         eligible = []
@@ -561,31 +571,39 @@ class _FacadeOpsMixin:
                 remaining = deadline - _monotonic()
                 if remaining <= 0.0:
                     return False
+                from agent_bridge.placement_resume import v2_resume_placement_guard
+
                 actor = await facade._ensure_actor_for_record(record)
-                snap = await asyncio.wait_for(
-                    actor.try_reattach(passive=True),
-                    timeout=remaining,
+                guard = (
+                    v2_resume_placement_guard(facade, record, actor=actor)
+                    if claim_hosts
+                    else contextlib.nullcontext()
                 )
-                if snap is None:
-                    return False
-                facade._adopted_hosts.add(sid)
-                acp_sid: str | None = None
-                rem_connect = deadline - _monotonic()
-                if rem_connect > 0.0:
-                    with contextlib.suppress(Exception):
-                        acp_sid = await asyncio.wait_for(
-                            facade._connect_driver_if_supported(
-                                actor,
-                                adopt=bool(record.acp_session_id),
-                            ),
-                            timeout=rem_connect,
-                        )
-                driver = actor.driver
-                client = getattr(driver, "acp_client", None) if driver is not None else None
-                if client is not None:
-                    with contextlib.suppress(Exception):
-                        client.adopted_hosted_turn = True
-                facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
+                with guard:
+                    snap = await asyncio.wait_for(
+                        actor.try_reattach(passive=True),
+                        timeout=remaining,
+                    )
+                    if snap is None:
+                        raise RuntimeError("v2 reattach not attached")
+                    facade._adopted_hosts.add(sid)
+                    acp_sid: str | None = None
+                    rem_connect = deadline - _monotonic()
+                    if rem_connect > 0.0:
+                        with contextlib.suppress(Exception):
+                            acp_sid = await asyncio.wait_for(
+                                facade._connect_driver_if_supported(
+                                    actor,
+                                    adopt=bool(record.acp_session_id),
+                                ),
+                                timeout=rem_connect,
+                            )
+                    driver = actor.driver
+                    client = getattr(driver, "acp_client", None) if driver is not None else None
+                    if client is not None:
+                        with contextlib.suppress(Exception):
+                            client.adopted_hosted_turn = True
+                    facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
                 facade._reconcile_pending_receipt_turns(sid)
                 facade._schedule_pending_drain(sid)
                 facade._schedule_managed_message_drain(sid)
