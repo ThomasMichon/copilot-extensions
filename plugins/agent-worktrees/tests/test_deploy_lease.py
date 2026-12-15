@@ -512,16 +512,17 @@ def test_post_journal_recheck_strict_release_isolated_promote_and_overlay_retire
     assert rc_busy == 1 and "owner worktree is busy" in res_busy["error"]
     monkeypatch.setattr(claims_cli, "_dispatch_claim", real_dispatch)
 
-    # 3. Isolated promote build: while wt-b runs --promote against shared staging, wt-a acquires
-    #    staging first -> wt-b's admission is rejected and wt-a's footprint is NEVER overwritten!
+    # 3. Isolated promote build: while wt-b runs --promote into a fresh slot, wt-a acquires
+    #    a lease first -> wt-b's admission is rejected and wt-a's footprint is NEVER touched!
     (staging / "incumbent-marker.txt").write_text("wt-a-intact\n", encoding="utf-8")
     fake_src = tmp_path / "src-ce"
     (fake_src / "tools").mkdir(parents=True)
     (fake_src / "tools" / "local_promoted_footprint.py").write_text("# fake\n", encoding="utf-8")
+    fresh_slot = suite_root / "worktree-footprints" / "wt-b-fresh"
 
     def _sim_promote(**kwargs: Any) -> dict[str, Any]:
         build_target: Path = kwargs["staging_dir"]
-        assert build_target != staging  # isolated sibling, NOT shared staging!
+        assert build_target != staging and build_target != fresh_slot  # isolated per-attempt sibling!
         _make_footprint(build_target, commit="9" * 40)
         # Simulate wt-a winning the lease while wt-b's build was in progress.
         write_promoted_footprint_lease(
@@ -532,13 +533,14 @@ def test_post_journal_recheck_strict_release_isolated_promote_and_overlay_retire
     monkeypatch.setattr(deploy_lease, "_run_local_promotion", _sim_promote)
     rc_clobber, res_clobber = _run_cli(
         [
-            "acquire", "--worktree", "wt-b", "--staging-dir", str(staging),
+            "acquire", "--worktree", "wt-b", "--staging-dir", str(fresh_slot),
             "--source-checkout", str(fake_src), "--commit", "9" * 40,
             "--suite-root", str(suite_root), "--json",
         ],
         capsys,
     )
     assert rc_clobber == 1 and "already held" in res_clobber["error"]
+    assert not fresh_slot.exists()
     assert (staging / "incumbent-marker.txt").read_text(encoding="utf-8") == "wt-a-intact\n"
 
     # 4. Overlay retirement on lease expiry/release with no standing override:
@@ -590,35 +592,32 @@ def test_safe_replace_rollback_directory_and_mixed_version_update_env(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     import sys
-    from agent_worktrees import _deploy_lease_ops as ops
+    from agent_worktrees import _deploy_lease_ops as ops, promoted_footprint_overlay as pfo
     from plugin_resolve import PROMOTED_OVERRIDE_ENV
 
     _setup_worktrees(tmp_path, monkeypatch)
     suite_root = tmp_path / "suite"
     suite_root.mkdir()
     staging = _make_footprint(suite_root / "worktree-footprints" / "wt-a", commit="1" * 40)
-    (staging / ".local-promoted-footprint-owner.json").write_text(
-        json.dumps({"schema": "copilot-extensions.local-promoted-footprint-owner", "version": 1}),
-        encoding="utf-8",
-    )
     (staging / "version-marker.txt").write_text("commit-A\n", encoding="utf-8")
 
-    # 1. publish_staged_build refuses an unrelated directory (no owner marker / promoted manifest)
-    #    and fails closed when liveness helpers are unavailable.
+    # 1. publish_staged_build NEVER overwrites any existing directory (unrelated or prior footprint)
+    #    and refuses source-checkout overlap.
     unrelated = tmp_path / "unrelated-dir"
     unrelated.mkdir()
     (unrelated / "keep.txt").write_text("user-data\n", encoding="utf-8")
     candidate = _make_footprint(tmp_path / "candidate-build", commit="2" * 40)
-    with pytest.raises(RuntimeError, match="unsafe staging destination"):
-        ops.publish_staged_build(candidate, unrelated, suite_root=suite_root)
+    with pytest.raises(RuntimeError, match="already exists"):
+        ops.publish_staged_build(candidate, unrelated)
     assert (unrelated / "keep.txt").read_text(encoding="utf-8") == "user-data\n"
-
-    with pytest.raises(RuntimeError, match="protection helpers unavailable"):
-        ops.publish_staged_build(candidate, staging, suite_root=suite_root, loader=lambda: None)
+    with pytest.raises(RuntimeError, match="already exists"):
+        ops.publish_staged_build(candidate, staging)
     assert (staging / "version-marker.txt").read_text(encoding="utf-8") == "commit-A\n"
+    with pytest.raises(RuntimeError, match="overlaps source checkout"):
+        ops.publish_staged_build(candidate, tmp_path / "src-checkout" / "sub", source_checkout=tmp_path / "src-checkout")
 
-    # 2. Re-promote onto existing staging when claim_add fails MUST restore BOTH prior lease JSON
-    #    AND commit-A's directory contents!
+    # 2. Re-promoting without --staging-dir allocates a fresh immutable slot; if claim_add fails,
+    #    rollback restores commit-A's lease JSON pointing at commit-A's untouched directory!
     rc_a, acq_a = _run_cli(
         ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--suite-root", str(suite_root), "--json"],
         capsys,
@@ -645,7 +644,7 @@ def test_safe_replace_rollback_directory_and_mixed_version_update_env(
     )
     rc_rb, res_rb = _run_cli(
         [
-            "acquire", "--worktree", "wt-a", "--staging-dir", str(staging),
+            "acquire", "--worktree", "wt-a",
             "--source-checkout", str(fake_src), "--commit", "2" * 40,
             "--suite-root", str(suite_root), "--json",
         ],
@@ -654,14 +653,32 @@ def test_safe_replace_rollback_directory_and_mixed_version_update_env(
     assert rc_rb == 1 and "journal rejected" in res_rb["error"]
     assert (staging / "version-marker.txt").read_text(encoding="utf-8") == "commit-A\n"
     after_rb = read_promoted_footprint_lease(suite_root)
-    assert after_rb is not None and after_rb.lease_id == lease_a_id
+    assert after_rb is not None and after_rb.lease_id == lease_a_id and after_rb.path.resolve() == staging.resolve()
 
-    # 3. Mixed-version Manager: --update-cmd subprocess receives COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT=<leased_path>.
+    # 3. Mixed-version Manager + consistent overlay env:
+    #    --update passes COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT=<leased_path> to both update and overlays,
+    #    and clear_override_env=True strips inherited env for BOTH update and overlay refresh.
     env_dump = tmp_path / "seen-env.txt"
+    seen_overlay_envs: list[str | None] = []
+
+    def _record_overlay(**kw: Any) -> dict[str, Any]:
+        seen_overlay_envs.append((kw.get("env") or {}).get(PROMOTED_OVERRIDE_ENV))
+        return {"override_active": False, "marketplace_dir": None, "processed": 0, "changed": 0, "errors": []}
+
+    monkeypatch.setattr(pfo, "refresh_managed_overlays", _record_overlay)
     cmd_str = f'"{sys.executable}" -c "import os; open({str(env_dump)!r}, \'w\').write(os.environ.get({PROMOTED_OVERRIDE_ENV!r}, \'\'))"'
     res_upd = ops.run_update_and_overlays(
-        update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=False, leased_footprint=staging,
+        update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=True, leased_footprint=staging,
     )
     assert res_upd["update"]["returncode"] == 0
     assert Path(env_dump.read_text(encoding="utf-8")).resolve() == staging.resolve()
+    assert seen_overlay_envs[-1] == str(staging)
+
+    monkeypatch.setenv(PROMOTED_OVERRIDE_ENV, str(staging))
+    res_clr = ops.run_update_and_overlays(
+        update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=True, clear_override_env=True,
+    )
+    assert res_clr["update"]["returncode"] == 0
+    assert env_dump.read_text(encoding="utf-8") == ""
+    assert seen_overlay_envs[-1] is None
 
