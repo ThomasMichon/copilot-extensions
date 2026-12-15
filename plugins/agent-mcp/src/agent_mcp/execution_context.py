@@ -87,9 +87,23 @@ def _identity(cfg: Any, key: str, *, trace_bookkeeping: bool = False) -> str:
         or any(auth.normalized_kind not in {"none", "env"} for auth in cfg.auths)
     ):
         raise SharingUnavailable("execution context requires current direct execution")
+    # Strip inactive default stdio-resilience fields so non-resilient configs
+    # keep byte-identical v2 digests with older peers and checkpoints during
+    # mixed-version cutover (resilient configs are rejected above).
+    config_dict = asdict(cfg)
+    server_dict = config_dict.get("server")
+    if isinstance(server_dict, dict):
+        for field_name in (
+            "reconnect",
+            "lazy",
+            "upstream_idle_timeout",
+            "catalog_cache",
+            "retry_read_only_tools",
+        ):
+            server_dict.pop(field_name, None)
     # No raw context crosses IPC or enters a checkpoint, argv, or log.
     data = json.dumps(
-        {"config": asdict(cfg), "environment": semantic_environment(
+        {"config": config_dict, "environment": semantic_environment(
             cfg, trace_bookkeeping=trace_bookkeeping,
         ), "cwd": os.getcwd()},
         sort_keys=True, separators=(",", ":"), default=str,

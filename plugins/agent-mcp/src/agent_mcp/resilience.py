@@ -157,6 +157,7 @@ class ResilientStdioCore:
         self._tools_updated_at: float | None = None
         self._tool_annotations: dict[str, dict[str, Any]] = {}
         self._annotations_epoch = -1
+        self._catalog_invalidation_seq = 0
         self._store: CatalogSnapshotStore | None = None
         if cfg.server.catalog_cache.enabled:
             if _has_dynamic_auth(cfg) and not cfg.server.catalog_cache.path:
@@ -178,7 +179,8 @@ class ResilientStdioCore:
             out = {**msg, "id": wrapped_id}
         elif method == "notifications/tools/list_changed":
             # Invalidate cached readOnlyHint retry trust until tools/list is
-            # freshly fetched on this generation.
+            # freshly fetched after this notification.
+            self._catalog_invalidation_seq += 1
             self._annotations_epoch = -1
         elif method == "notifications/cancelled":
             params = msg.get("params")
@@ -282,7 +284,11 @@ class ResilientStdioCore:
             )
 
     async def _update_tools_cache(
-        self, tools_result: dict[str, Any], *, emit_if_changed: bool
+        self,
+        tools_result: dict[str, Any],
+        *,
+        emit_if_changed: bool,
+        invalidation_seq: int | None = None,
     ) -> None:
         if not _valid_tools_result(tools_result):
             return
@@ -292,7 +298,10 @@ class ResilientStdioCore:
         self._cached_tools_result = new_copy
         self._tools_updated_at = time.time()
         self._index_tool_annotations(new_copy)
-        self._annotations_epoch = self._epoch
+        if invalidation_seq is None or invalidation_seq == self._catalog_invalidation_seq:
+            self._annotations_epoch = self._epoch
+        else:
+            self._annotations_epoch = -1
         self._persist_snapshot()
         if emit_if_changed and prev_json is not None and new_json != prev_json:
             res = self._emit_to_client(
@@ -494,9 +503,12 @@ class ResilientStdioCore:
 
     async def _refresh_catalog(self, *, protocol_meta: dict[str, Any] | None = None) -> None:
         """Best-effort bounded catalog refresh after reconnect; emits list_changed on diff."""
+        seq_before = self._catalog_invalidation_seq
         merged = await self._fetch_complete_catalog(protocol_meta=protocol_meta)
         if merged is not None:
-            await self._update_tools_cache(merged, emit_if_changed=True)
+            await self._update_tools_cache(
+                merged, emit_if_changed=True, invalidation_seq=seq_before
+            )
 
     def _should_refresh_catalog(self) -> bool:
         if self._cached_tools_result is not None or self._store is not None:
@@ -676,6 +688,7 @@ class ResilientStdioCore:
         if not cursor and not self._is_connected() and self._cached_tools_result is not None:
             return result_response(msg, copy.deepcopy(self._cached_tools_result))
 
+        seq_before = self._catalog_invalidation_seq
         resp, transport_failed = await self._dispatch_upstream_ex(
             msg, allow_midflight_retry=True
         )
@@ -683,7 +696,9 @@ class ResilientStdioCore:
             res = resp["result"]
             if not cursor:
                 if not res.get("nextCursor"):
-                    await self._update_tools_cache(res, emit_if_changed=False)
+                    await self._update_tools_cache(
+                        res, emit_if_changed=False, invalidation_seq=seq_before
+                    )
                 else:
                     self._in_flight += 1
                     self._cancel_idle_timer()
@@ -696,7 +711,9 @@ class ResilientStdioCore:
                         if self._in_flight == 0:
                             self._arm_idle_timer()
                     if merged is not None:
-                        await self._update_tools_cache(merged, emit_if_changed=False)
+                        await self._update_tools_cache(
+                            merged, emit_if_changed=False, invalidation_seq=seq_before
+                        )
                         return result_response(msg, copy.deepcopy(merged))
             return resp
         if not cursor and transport_failed and self._cached_tools_result is not None:
