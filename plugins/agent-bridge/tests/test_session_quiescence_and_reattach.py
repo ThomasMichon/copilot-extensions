@@ -1,0 +1,466 @@
+"""Reproduction and regression tests for Bridge quiescence, async work, and startup-reattach durability."""
+
+from __future__ import annotations
+
+import types
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+import pytest
+from acp.schema import ToolCallProgress, ToolCallStart
+from fastapi import FastAPI
+
+from agent_bridge.acp_client import AcpClient
+from agent_bridge.core_v2.actor_types import SessionState
+from agent_bridge.core_v2.adopted_reconcile import inspect_adopted_hosts_due
+from agent_bridge.core_v2.engine import SessionEngine
+from agent_bridge.core_v2.facade import CoreV2SessionFacade
+from agent_bridge.core_v2.reconciler import ConnectedHost, RegistrationReconciler
+from agent_bridge.core_v2.session_view import SessionRegistryStore
+from agent_bridge.core_v2.transports import (
+    DirectTunnel,
+    HostRegistration,
+    TunnelHandle,
+    VenueCapabilities,
+)
+from agent_bridge.db import Database
+from agent_bridge.routes import sessions as sessions_route
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.status_store import SelectedAgent, Selection, StatusStore
+
+_BOOT_ID = "11111111-1111-1111-1111-111111111111"
+_LAUNCH_A = "a" * 32
+
+
+@dataclass
+class _InspectableHost:
+    turn_in_flight: bool = True
+    turn_tracking_reliable: bool = True
+    closed: bool = False
+
+    async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+        return {
+            "state": "responsive",
+            "snapshot": {
+                "turn_in_flight": self.turn_in_flight,
+                "turn_tracking_reliable": self.turn_tracking_reliable,
+            },
+        }
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@dataclass
+class _Attachment:
+    client: _InspectableHost
+    hello: Any = field(default_factory=lambda: type("H", (), {"max_seq": 0, "child_pid": 4242})())
+
+
+@dataclass
+class _Transport:
+    venue_id: str = "local:test"
+    capabilities: VenueCapabilities = field(default_factory=VenueCapabilities)
+    live_regs: list[HostRegistration] = field(default_factory=list)
+
+    async def is_target_awake(self) -> bool | None:
+        return True
+
+    async def list_registrations(self, session_id: str) -> list[HostRegistration]:
+        return [r for r in self.live_regs if r.session_id == session_id]
+
+    async def open_tunnel(self, reg: HostRegistration) -> TunnelHandle:
+        return DirectTunnel("127.0.0.1", reg.remote_port)
+
+    async def launch(
+        self,
+        *,
+        session_id: str,
+        launch_id: str,
+        secret_hex: str,
+        env: Mapping[str, str] | None = None,
+    ) -> HostRegistration:
+        reg = HostRegistration(session_id, launch_id, 52000, 4242, 10, _BOOT_ID)
+        self.live_regs = [r for r in self.live_regs if r.session_id != session_id] + [reg]
+        return reg
+
+    async def stop_host(self, reg: HostRegistration) -> bool:
+        self.live_regs = [r for r in self.live_regs if r.session_id != reg.session_id]
+        return True
+
+
+class _FakeDriver:
+    def __init__(self, connected: ConnectedHost, acp_client: Any | None = None) -> None:
+        self._connected = connected
+        self._sid = connected.registration.session_id
+        self.last_acked = 0
+        self.acp_client = acp_client if acp_client is not None else types.SimpleNamespace(
+            active_background_tasks=[],
+            active_background_shells=[],
+            active_schedules=[],
+            has_active_background_tasks=False,
+            adopted_hosted_turn=False,
+            _on_permission=None,
+            auto_approve=True,
+        )
+
+    async def connect(self, *, adopt: bool = False) -> str:
+        if adopt:
+            self.acp_client.adopted_hosted_turn = True
+        return f"acp-{self._sid}"
+
+    async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]:
+        return {"ok": True}
+
+    async def interrupt(self, *, force: bool = False) -> None:
+        return None
+
+    async def close(self) -> None:
+        await self._connected.close()
+
+
+class _LegacyStub:
+    def __init__(self, db: Database | None = None) -> None:
+        self._draining = False
+        self._db = db
+        self.db = db if db is not None else types.SimpleNamespace(get_session=lambda _sid: None)
+        self._sessions: dict[str, Any] = {}
+
+    async def reattach_session_hosts(self, **_kw: Any) -> int:
+        return 0
+
+    def list_sessions(self) -> list[Any]:
+        return []
+
+    def get_session(self, _sid: str, **_kw: Any) -> Any:
+        return None
+
+
+def _make_facade(
+    tmp_path: Path,
+    reg: SessionRegistryStore,
+    host: _InspectableHost,
+    transport: _Transport,
+    *,
+    db: Database | None = None,
+    acp_client: Any | None = None,
+) -> CoreV2SessionFacade:
+    async def _attach(_h: str, _p: int, _reg: HostRegistration, _target: Any) -> _Attachment:
+        return _Attachment(client=host)
+
+    engine = SessionEngine(
+        tmp_path / "ops.db",
+        reconciler=RegistrationReconciler(attach_fn=_attach),
+        driver_factory=lambda conn: _FakeDriver(conn, acp_client=acp_client),
+    )
+    return CoreV2SessionFacade(
+        legacy_manager=_LegacyStub(db=db),
+        engine=engine,
+        registry=reg,
+        transport_factory=lambda _sid, _m: transport,
+        enabled=True,
+    )
+
+
+def _seed_record(
+    reg: SessionRegistryStore,
+    tmp_path: Path,
+    sid: str,
+    *,
+    state: SessionState = SessionState.RUNNING,
+    bg_recovery: bool = True,
+) -> None:
+    reg.upsert(
+        session_id=sid,
+        venue_id="local:test",
+        secret_hex="ab" * 32,
+        cwd=str(tmp_path),
+        state=state,
+        launch_id=_LAUNCH_A,
+        acp_session_id=f"acp-{sid}",
+        metadata={"name": sid, "target": {"type": "local", "cwd": str(tmp_path)}},
+        background_recovery_enabled=bg_recovery,
+    )
+
+
+@pytest.mark.asyncio
+async def test_startup_pre_reattach_window_never_projects_idle_or_permits_quiescent_park(
+    tmp_path: Path,
+) -> None:
+    """Reproduces the Gen-30 startup race where HTTP opened before async reattach completed."""
+    sid = "v2-pre-reattach"
+    sid_idle_disk = "v2-pre-reattach-idle-disk"
+    reg = SessionRegistryStore(tmp_path / "reg.db")
+    # Persist RUNNING before restart (matching a live mid-turn daemon crash/cutover)
+    # AND an IDLE-on-disk record (matching upgrade from an older Bridge that clobbered state).
+    _seed_record(reg, tmp_path, sid, state=SessionState.RUNNING, bg_recovery=True)
+    _seed_record(reg, tmp_path, sid_idle_disk, state=SessionState.IDLE, bg_recovery=True)
+    host = _InspectableHost(turn_in_flight=True, turn_tracking_reliable=True)
+    transport = _Transport(live_regs=[
+        HostRegistration(sid, _LAUNCH_A, 52000, 4242, 10, _BOOT_ID),
+        HostRegistration(sid_idle_disk, _LAUNCH_A, 52001, 4243, 10, _BOOT_ID),
+    ])
+    facade = _make_facade(tmp_path, reg, host, transport)
+    facade.mark_startup_reattach_pending()
+
+    app = FastAPI()
+    app.include_router(sessions_route.router)
+    app.state.session_manager = facade
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge.local"
+    ) as client:
+        # Before reattach_session_hosts() runs, GET must NOT return idle / quiescent for EITHER record.
+        for target_sid in (sid, sid_idle_disk):
+            before = (await client.get(f"/api/v1/sessions/{target_sid}")).json()
+            assert before["status"] == "running"
+            assert before["reattach_pending"] is True
+            assert before["quiescent"] is False
+            assert "reattach_pending" in before["busy_reasons"]
+
+            # Conditional park MUST return 409 and keep the host alive.
+            park_resp = await client.post(
+                f"/api/v1/sessions/{target_sid}/stop?force=false&reap_host=true&if_quiescent=true"
+            )
+            assert park_resp.status_code == 409
+        assert len(transport.live_regs) == 2
+
+        # Reattach attaches to the still-running Host: reattach_pending clears, adopted_turn takes over.
+        assert await facade.reattach_session_hosts(remote_recovery_timeout=2.0) == 2
+        during = (await client.get(f"/api/v1/sessions/{sid}")).json()
+        assert during["status"] == "running"
+        assert during["reattach_pending"] is False
+        assert during["quiescent"] is False
+        assert "adopted_turn" in during["busy_reasons"]
+        # Durable state MUST stay RUNNING while adopted turn is unsettled!
+        rec = reg.get(sid)
+        assert rec is not None and rec.state is SessionState.RUNNING
+
+
+@pytest.mark.asyncio
+async def test_double_restart_preserves_durable_running_until_host_confirms_idle(
+    tmp_path: Path,
+) -> None:
+    """Reproduces ZDD cutover + systemd double-restart (Gen 29 -> Gen 30) durable state clobber."""
+    sid = "v2-double-restart"
+    reg = SessionRegistryStore(tmp_path / "reg.db")
+    _seed_record(reg, tmp_path, sid, state=SessionState.RUNNING, bg_recovery=True)
+    host = _InspectableHost(turn_in_flight=True, turn_tracking_reliable=True)
+    transport = _Transport(live_regs=[HostRegistration(sid, _LAUNCH_A, 52000, 4242, 10, _BOOT_ID)])
+
+    # Generation 29 reattaches to the live Host while turn is still in flight.
+    gen29 = _make_facade(tmp_path, reg, host, transport)
+    assert await gen29.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+    persisted = reg.get(sid)
+    assert persisted is not None
+    assert persisted.state is SessionState.RUNNING
+
+    # Generation 30 starts cold against the same registry BEFORE its own reattach runs.
+    gen30 = _make_facade(tmp_path, reg, host, transport)
+    view_before = gen30.get_session(sid)
+    assert view_before is not None
+    assert view_before.status == SessionStatus.RUNNING
+
+    # Gen 30 reattaches, then Host finishes the turn -> durable state settles cleanly to IDLE.
+    assert await gen30.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+    host.turn_in_flight = False
+    settled = await inspect_adopted_hosts_due(gen30, budget_seconds=2.0)
+    assert settled == [sid]
+    view_after = gen30.get_session(sid)
+    assert view_after is not None and view_after.status == SessionStatus.IDLE
+    persisted_after = reg.get(sid)
+    assert persisted_after is not None and persisted_after.state is SessionState.IDLE
+
+
+def _emit_settled_tool(
+    client: AcpClient,
+    *,
+    tool_call_id: str,
+    title: str,
+    raw_input: Any = None,
+    output_text: str = "",
+    status: Literal["pending", "in_progress", "completed", "failed"] = "completed",
+) -> None:
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call",
+        tool_call_id=tool_call_id,
+        title=title,
+        kind="other",
+        status="pending",
+        raw_input=raw_input,
+    ))
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update",
+        tool_call_id=tool_call_id,
+        status=status,
+        raw_output=output_text,
+    ))
+
+
+def test_acp_client_tracks_background_shells_and_schedules() -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+    client = AcpClient(on_event=lambda kind, data: events.append((kind, data)))
+
+    # Attached async bash shell starts -> active_background_shells non-empty.
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-sh-1",
+        title="bash",
+        raw_input={"command": "sleep 60", "mode": "async"},
+        output_text="Command started in background with shellId: sh-42",
+    )
+    assert client.active_background_shells == ["sh-42"]
+    assert client.has_active_background_tasks is True
+
+    # Detached background shell does NOT block quiescence.
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-sh-det",
+        title="bash",
+        raw_input={"command": "serve", "mode": "async", "detach": True},
+        output_text="Command started in background with shellId: sh-detached",
+    )
+    assert client.active_background_shells == ["sh-42"]
+
+    # Completing sh-42 clears it.
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-sh-read",
+        title="read_bash",
+        raw_input={"shellId": "sh-42"},
+        output_text="<shellId: sh-42 completed with exit code 0>",
+    )
+    assert client.active_background_shells == []
+    assert client.has_active_background_tasks is False
+
+    # Native schedule armed via manage_schedule -> active_schedules non-empty.
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-sched-1",
+        title="manage_schedule",
+        raw_input={"action": "create", "interval": "5m", "prompt": "check CI"},
+        output_text='{"id": 7, "status": "created"}',
+    )
+    assert client.active_schedules == ["7"]
+    assert client.has_active_background_tasks is True
+
+    # Stopping schedule 7 clears it.
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-sched-stop",
+        title="manage_schedule",
+        raw_input={"action": "stop", "id": 7},
+        output_text='{"id": 7, "status": "stopped"}',
+    )
+    assert client.active_schedules == []
+    assert client.has_active_background_tasks is False
+
+    # stop_agent clears tracked background sub-agent.
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-sub-1",
+        title="task",
+        output_text="Agent started in background with agent_id: worker-9.",
+    )
+    assert client.active_background_tasks == ["worker-9"]
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-sub-stop",
+        title="stop_agent",
+        raw_input={"agent_id": "worker-9"},
+        output_text="Stopped agent worker-9.",
+    )
+    assert client.active_background_tasks == []
+    assert client.has_active_background_tasks is False
+
+
+@pytest.mark.asyncio
+async def test_turn_idle_session_with_shell_schedule_or_subscription_is_not_quiescent(
+    tmp_path: Path,
+) -> None:
+    """Turn-idle sessions holding shells, schedules, or status subscriptions must refuse conditional park."""
+    sid = "v2-async-work"
+    db = Database(tmp_path / "sessions.db")
+    reg = SessionRegistryStore(tmp_path / "reg.db")
+    _seed_record(reg, tmp_path, sid, state=SessionState.IDLE, bg_recovery=True)
+    host = _InspectableHost(turn_in_flight=False, turn_tracking_reliable=True)
+    transport = _Transport(live_regs=[HostRegistration(sid, _LAUNCH_A, 52000, 4242, 10, _BOOT_ID)])
+    acp_client = AcpClient()
+    facade = _make_facade(tmp_path, reg, host, transport, db=db, acp_client=acp_client)
+
+    assert await facade.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+
+    app = FastAPI()
+    app.include_router(sessions_route.router)
+    app.state.session_manager = facade
+
+    status_store = StatusStore(db)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge.local"
+    ) as http:
+        # Initially quiescent once Host confirmed turn_in_flight=False.
+        base = (await http.get(f"/api/v1/sessions/{sid}")).json()
+        assert base["status"] == "idle"
+        assert base["quiescent"] is True
+        assert base["busy_reasons"] == []
+
+        # 1. Background shell makes turn-idle session non-quiescent and blocks conditional stop.
+        _emit_settled_tool(
+            acp_client, tool_call_id="s1", title="bash",
+            raw_input={"mode": "async"},
+            output_text="Command started in background with shellId: sh-99",
+        )
+        info = (await http.get(f"/api/v1/sessions/{sid}")).json()
+        assert info["status"] == "idle"
+        assert info["quiescent"] is False
+        assert info["active_background_shells"] == ["sh-99"]
+        assert "background_shells" in info["busy_reasons"]
+        assert (await http.post(f"/api/v1/sessions/{sid}/stop?force=false&reap_host=true&if_quiescent=true")).status_code == 409
+
+        _emit_settled_tool(
+            acp_client, tool_call_id="s2", title="stop_bash", raw_input={"shellId": "sh-99"}, output_text="stopped",
+        )
+
+        # 2. Native schedule makes turn-idle session non-quiescent and blocks conditional stop.
+        _emit_settled_tool(
+            acp_client, tool_call_id="m1", title="manage_schedule",
+            raw_input={"action": "create", "interval": "10m", "prompt": "poll"},
+            output_text='{"id": 12}',
+        )
+        info = (await http.get(f"/api/v1/sessions/{sid}")).json()
+        assert info["status"] == "idle"
+        assert info["quiescent"] is False
+        assert info["active_schedules"] == ["12"]
+        assert "active_schedules" in info["busy_reasons"]
+        assert (await http.post(f"/api/v1/sessions/{sid}/stop?force=false&reap_host=true&if_quiescent=true")).status_code == 409
+
+        _emit_settled_tool(
+            acp_client, tool_call_id="m2", title="manage_schedule",
+            raw_input={"action": "stop", "id": 12}, output_text="stopped",
+        )
+
+        # 3. Bridge status subscription makes turn-idle session non-quiescent and blocks conditional stop.
+        status_store.subscribe(
+            "sub-watch-1",
+            Selection(
+                watcher=sid,
+                agents=[SelectedAgent(host="local", session_id="peer-1")],
+                events=["idle"],
+            ),
+        )
+        info = (await http.get(f"/api/v1/sessions/{sid}")).json()
+        assert info["status"] == "idle"
+        assert info["quiescent"] is False
+        assert info["active_subscriptions"] == ["sub-watch-1"]
+        assert "active_subscriptions" in info["busy_reasons"]
+        assert (await http.post(f"/api/v1/sessions/{sid}/stop?force=false&reap_host=true&if_quiescent=true")).status_code == 409
+
+        # Clearing subscription restores full quiescence -> conditional park succeeds (204).
+        status_store.remove("sub-watch-1")
+        info = (await http.get(f"/api/v1/sessions/{sid}")).json()
+        assert info["quiescent"] is True
+        assert (await http.post(f"/api/v1/sessions/{sid}/stop?force=false&reap_host=true&if_quiescent=true")).status_code == 204
+    db.close()

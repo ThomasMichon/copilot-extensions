@@ -382,6 +382,7 @@ class _SessionLifecycleMixin:
         _automatic_reap: bool = False,
         expected_native_session_id: str | None = None,
         _pending_retry: bool = False,
+        if_quiescent: bool = False,
     ) -> None:
         """Stop a session -- shut down ACP client, preserve state for resume.
 
@@ -467,10 +468,9 @@ class _SessionLifecycleMixin:
                     raise RuntimeCustodyError("Automatic Host reaping cannot replace retained session custody")
 
         require_automatic_reap()
-        if not force and session.has_active_background_tasks:
-            if not exact:
-                session._stop_requested = False  # the stop a notice announced isn't happening
-            raise SessionBusyError(session_id, session.active_background_tasks)
+        if not force:
+            from .session_activity import assert_not_busy_for_stop
+            assert_not_busy_for_stop(session, self, if_quiescent=if_quiescent, exact=exact)
 
         if allow_background_recovery is None:
             allow_background_recovery = not cancel_turn
@@ -498,10 +498,9 @@ class _SessionLifecycleMixin:
                 raise
             require_exact_stop(before_teardown=True)
             if defer_stop_intent:
-                if not force and session.has_active_background_tasks:  # started during the wait
-                    if not exact:
-                        session._stop_requested = False
-                    raise SessionBusyError(session_id, session.active_background_tasks)
+                if not force:
+                    from .session_activity import assert_not_busy_for_stop
+                    assert_not_busy_for_stop(session, self, if_quiescent=if_quiescent, exact=exact)
                 if exact or (not allow_background_recovery and not _pending_retry):
                     stop_token = self._db.request_cold_recovery_stop(session_id, exact_stop=exact)
                     session.background_recovery_enabled = False

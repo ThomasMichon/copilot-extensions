@@ -30,12 +30,14 @@ from .bridge_adapter_http import (
     extract_created_worktree_id as _extract_created_worktree_id,
     extract_error_detail as _extract_error_detail,
     parse_resume_required_state as _parse_resume_required_state,
+    parse_session_status_body as _parse_session_status_body,
     session_item_scopes as _session_item_scopes,
 )
 from .models import (
     BridgeAdapterError as BridgeAdapterError,
     BridgeDeliveryTerminalError as BridgeDeliveryTerminalError,
     BridgePreAdmissionError as BridgePreAdmissionError,
+    BridgeSessionBusyError as BridgeSessionBusyError,
     BridgeSessionNotFoundError as BridgeSessionNotFoundError,
     BridgeSessionResumeRequiredError as BridgeSessionResumeRequiredError,
 )
@@ -702,14 +704,7 @@ class HttpKeyedBridgeClient:
             raise BridgeAdapterError(
                 f"agent-bridge GET /api/v1/sessions/{bridge_session_id} returned invalid payload"
             )
-        raw_q = body.get("pending_queue_count", body.get("queued_prompts"))
-        pending_q = int(raw_q) if isinstance(raw_q, int) and not isinstance(raw_q, bool) else None
-        raw_state = "stopping" if body.get("stopping") is True else str(body["status"]).lower()
-        return BridgeSessionStatus(
-            session_id=str(body.get("session_id") or bridge_session_id),
-            state=raw_state,
-            pending_queue_count=pending_q,
-        )
+        return _parse_session_status_body(body, bridge_session_id)
 
     def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
         """Return whether Bridge still holds queued undelivered prompts for ``bridge_session_id``."""
@@ -739,16 +734,20 @@ class HttpKeyedBridgeClient:
             settle_404_on_discovered=True,
         )
 
-    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
-        """Stop ``bridge_session_id`` while preserving its state and native conversation for resume."""
-        _ = dedup_key  # POST /stop?force=true&reap_host=true is idempotent on bridge_session_id.
+    def park_session(
+        self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False,
+    ) -> None:
+        """Non-forced stop preserving native conversation; raises ``BridgeSessionBusyError`` on 409."""
+        _ = dedup_key
         quoted = urllib.parse.quote(bridge_session_id, safe="")
-        self._request_json(
-            "POST",
-            f"/api/v1/sessions/{quoted}/stop?force=true&reap_host=true",
-            allow_statuses=frozenset({404}),
-            settle_404_on_discovered=True,
+        query = "force=false&reap_host=true&if_quiescent=true" if if_quiescent else "force=false&reap_host=true"
+        code, body = self._request_json(
+            "POST", f"/api/v1/sessions/{quoted}/stop?{query}",
+            allow_statuses=frozenset({404, 409}), settle_404_on_discovered=True,
         )
+        if code == 409:
+            detail = body.get("detail") if isinstance(body, dict) else body
+            raise BridgeSessionBusyError(f"agent-bridge refused to park busy session {bridge_session_id!r}: {detail}")
 
     def resume_session(
         self,

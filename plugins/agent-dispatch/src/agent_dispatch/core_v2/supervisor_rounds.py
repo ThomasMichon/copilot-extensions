@@ -11,9 +11,11 @@ from typing import TYPE_CHECKING, Any, cast
 from .models import (
     BridgeAdapterError,
     BridgeDeliveryTerminalError,
+    BridgeSessionBusyError,
     BridgeSessionNotFoundError,
     BridgeSessionResumePendingError,
     BridgeSessionResumeRequiredError,
+    TaskStoreError,
 )
 from .store import (
     LeaseOwnershipError,
@@ -315,6 +317,97 @@ class _SupervisorRoundsMixin:
             return False
         return None
 
+    @staticmethod
+    def _invoke_park_session(
+        park_fn: Callable[..., Any],
+        bridge_session_id: str,
+        *,
+        dedup_key: str,
+        if_quiescent: bool,
+    ) -> None:
+        if if_quiescent:
+            params: Mapping[str, inspect.Parameter] = {}
+            try:
+                params = inspect.signature(park_fn).parameters
+            except (TypeError, ValueError):
+                pass
+            if "if_quiescent" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                park_fn(bridge_session_id, dedup_key=dedup_key, if_quiescent=True)
+                return
+        park_fn(bridge_session_id, dedup_key=dedup_key)
+
+    def _try_auto_suspend_quiescent(
+        self,
+        task: TaskRecordV2,
+        att_id: int,
+        bridge_session_id: str,
+        *,
+        ts: float,
+        report: CycleReport,
+    ) -> None:
+        """Auto-suspend a quiescent ``idle_turn`` task and conditionally park its session.
+
+        If Bridge refuses to park because the session became non-quiescent (HTTP 409
+        ``BridgeSessionBusyError``), immediately restore the task to ``STARTED`` so live
+        turns, adopted hosts, background tasks/shells, schedules, or subscriptions are
+        never stranded in ``SUSPENDED``.
+        """
+        sup = cast("SupervisorV2", self)
+        try:
+            sup._store.suspend_task(
+                task.id,
+                sup._supervisor_id,
+                reason="idle_turn",
+                expected_attempt=task.attempt,
+                now=ts,
+            )
+        except (LeaseOwnershipError, TaskStoreError):
+            return
+        park_fn = getattr(sup._bridge, "park_session", None)
+        if not callable(park_fn):
+            report.auto_suspended.append(task.id)
+            return
+        fresh = sup._store.get_task(task.id)
+        fresh_att = sup._store.active_attachment(task.id)
+        if not (
+            fresh is not None
+            and fresh.status is TaskStatusV2.SUSPENDED
+            and fresh.attempt == task.attempt
+            and fresh_att is not None
+            and fresh_att.id == att_id
+            and fresh_att.bridge_session_id == bridge_session_id
+            and not sup._store.peek_unconsumed_inbox(task.id)
+        ):
+            report.auto_suspended.append(task.id)
+            return
+        try:
+            self._invoke_park_session(
+                park_fn,
+                bridge_session_id,
+                dedup_key=park_dedup_key_for(task.id, bridge_session_id, task.attempt),
+                if_quiescent=True,
+            )
+            sup._store.mark_suspended_parked(task.id, expected_attempt=task.attempt, now=ts)
+            sup._park_failures.pop(att_id, None)
+            sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds
+            report.auto_suspended.append(task.id)
+            report.parked_sessions.append(task.id)
+        except BridgeSessionBusyError as exc:
+            log.info("Bridge refused to park busy session %s for %s (%s); restoring STARTED", bridge_session_id, task.id, exc)
+            restored = sup._store.restore_suspended_to_started(
+                task.id,
+                sup._supervisor_id,
+                expected_attempt=task.attempt,
+                lease_seconds=sup._lease_seconds,
+                now=ts,
+            )
+            if not restored:
+                report.auto_suspended.append(task.id)
+        except Exception:
+            report.auto_suspended.append(task.id)
+
     def _reconcile_suspended_attachment(
         self,
         task: TaskRecordV2,
@@ -384,7 +477,9 @@ class _SupervisorRoundsMixin:
                 or sup._store.peek_unconsumed_inbox(task.id)
             ):
                 return
-            if queue_state is True:
+            if queue_state is True or (
+                fresh.suspend_reason == "idle_turn" and not status.is_quiescent_for_suspend
+            ):
                 if sup._store.restore_suspended_to_started(
                     task.id,
                     sup._supervisor_id,
@@ -418,9 +513,11 @@ class _SupervisorRoundsMixin:
             park_fn = getattr(sup._bridge, "park_session", None)
             if callable(park_fn):
                 try:
-                    park_fn(
+                    self._invoke_park_session(
+                        park_fn,
                         bridge_session_id,
                         dedup_key=park_dedup_key_for(task.id, bridge_session_id, task.attempt),
+                        if_quiescent=(fresh.suspend_reason == "idle_turn"),
                     )
                     sup._store.mark_suspended_parked(
                         task.id, expected_attempt=task.attempt, now=ts
@@ -428,6 +525,23 @@ class _SupervisorRoundsMixin:
                     sup._park_failures.pop(att_id, None)
                     sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds
                     report.parked_sessions.append(task.id)
+                except BridgeSessionBusyError as exc:
+                    if fresh.suspend_reason == "idle_turn" and sup._store.restore_suspended_to_started(
+                        task.id,
+                        sup._supervisor_id,
+                        expected_attempt=task.attempt,
+                        lease_seconds=sup._lease_seconds,
+                        now=ts,
+                    ):
+                        sup._park_failures.pop(att_id, None)
+                        sup._suspended_next_probe.pop(att_id, None)
+                        log.info("Restored busy idle_turn task %s to STARTED (%s)", task.id, exc)
+                        return
+                    fails = sup._park_failures.get(att_id, 0) + 1
+                    sup._park_failures[att_id] = fails
+                    backoff = min(300.0, sup._park_retry_base_seconds * (2 ** min(fails - 1, 5)))
+                    sup._suspended_next_probe[att_id] = ts + backoff
+                    log.info("Deferred parking busy session %s for %s: %s", bridge_session_id, task.id, exc)
                 except Exception as exc:
                     fails = sup._park_failures.get(att_id, 0) + 1
                     sup._park_failures[att_id] = fails

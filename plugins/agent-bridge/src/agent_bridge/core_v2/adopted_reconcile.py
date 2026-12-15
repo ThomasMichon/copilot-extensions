@@ -24,15 +24,42 @@ if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
 
 
+def mark_startup_reattach_pending(facade: CoreV2SessionFacade) -> None:
+    """Mark all persisted recoverable v2 sessions as pending startup reattach.
+
+    Called before HTTP serving opens so no caller observes a false ``idle``
+    status while ``reattach_session_hosts()`` is still reconnecting surviving
+    Session Hosts asynchronously.
+    """
+    for record in facade._registry.list_all():
+        if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
+            continue
+        facade._reattach_pending.add(record.session_id)
+
+
+def sync_effective_state(facade: CoreV2SessionFacade, snap: Any) -> SessionState:
+    """Preserve existing durable ``RUNNING`` while an adopted Host turn is still unsettled."""
+    state: SessionState = snap.state
+    if (
+        snap.session_id in facade._adopted_hosts
+        and state in (SessionState.IDLE, SessionState.DISCONNECTED)
+    ):
+        existing = facade._registry.get(snap.session_id)
+        if existing is not None and existing.state is SessionState.RUNNING:
+            return SessionState.RUNNING
+    return state
+
+
 def has_unsettled_adopted_turn(
     facade: CoreV2SessionFacade,
     session_id: str,
     *,
     client: Any = None,
 ) -> bool:
-    """Return True while a reattached Host may still be running an adopted turn."""
+    """Return True while a reattached or startup-pending Host may still run an adopted turn."""
     return (
         session_id in facade._adopted_hosts
+        or session_id in facade._reattach_pending
         or bool(getattr(client, "adopted_hosted_turn", False))
     )
 
@@ -257,5 +284,80 @@ async def inspect_adopted_hosts_due(
         adopted_turn.record_turn_state(holder, state)
         if state is False:
             clear_adopted_turn_mark(facade, sid, client=client)
+            facade._sync_record(actor.snapshot())
             settled.append(sid)
     return settled
+
+
+def active_async_busy_items(
+    facade: CoreV2SessionFacade,
+    session_id: str,
+    actor: SessionActor | None,
+) -> list[str]:
+    """Return active async obligations (subagents, shells, schedules, subscriptions) for a v2 session."""
+    from agent_bridge.session_activity import active_status_subscriptions
+
+    items: list[str] = list(facade._active_background_tasks(actor))
+    client = getattr(actor.driver, "acp_client", None) if actor and actor.driver else None
+    if client is not None:
+        shells = getattr(client, "active_background_shells", None)
+        if isinstance(shells, list):
+            items.extend(f"shell:{s}" for s in shells)
+        scheds = getattr(client, "active_schedules", None)
+        if isinstance(scheds, list):
+            items.extend(f"schedule:{s}" for s in scheds)
+    rec = facade._registry.get(session_id)
+    acp_sid = rec.acp_session_id if rec is not None else None
+    for sub_id in active_status_subscriptions(facade._legacy_db(), session_id, acp_sid):
+        items.append(f"subscription:{sub_id}")
+    return items
+
+
+async def stop_session_if_quiescent(
+    facade: CoreV2SessionFacade,
+    sid: str,
+    *,
+    reap_host: bool,
+    allow_background_recovery: bool | None,
+    dedup_key: str | None,
+) -> Any:
+    """Atomically stop ``sid`` under its turn lock only if fully quiescent."""
+    from agent_bridge.session_activity import evaluate_session_quiescence
+    from agent_bridge.session_manager import SessionBusyError
+
+    async with facade._turn_lock_for(sid):
+        facade._reconcile_pending_receipt_turns(sid)
+        fresh = facade._require_record(sid)
+        if sid in facade._reattach_pending or facade._has_active_turn_task(sid):
+            reason = "reattach_pending" if sid in facade._reattach_pending else "running_turn"
+            raise SessionBusyError(sid, [reason])
+        actor = await facade._ensure_actor_for_record(fresh)
+        if (
+            actor.snapshot().state is SessionState.RUNNING
+            or await facade._is_adopted_turn_live(sid, actor)
+        ):
+            raise SessionBusyError(sid, ["running_turn"])
+        if (
+            facade._registry.count_pending_prompts(sid) > 0
+            or facade._oldest_legacy_managed_created_at(sid) is not None
+            or facade._registry.peek_next_admitted_turn(sid) is not None
+            or bool(facade._registry.list_pending_receipt_turns(sid))
+        ):
+            raise SessionBusyError(sid, ["pending_queue"])
+        view = facade._view_from_record(fresh, snapshot=actor.snapshot())
+        q = evaluate_session_quiescence(view, facade)
+        if not q.quiescent:
+            raise SessionBusyError(sid, q.async_busy_items() or q.busy_reasons)
+        bg_recovery = False if allow_background_recovery is None else bool(allow_background_recovery)
+        with facade._stopping_scope(sid, dedup_key=dedup_key):
+            if not reap_host:
+                snap = await actor.detach(cancel_turn=False, force_cancel=False)
+                facade._adopted_hosts.discard(sid)
+                facade._reattach_pending.discard(sid)
+                facade._sync_record(snap, background_recovery_enabled=bg_recovery)
+            else:
+                snap = await actor.stop(dedup_key=dedup_key)
+                facade._adopted_hosts.discard(sid)
+                facade._reattach_pending.discard(sid)
+                facade._sync_record(snap, background_recovery_enabled=False)
+        return facade._view_from_record(facade._require_record(sid), snapshot=snap)

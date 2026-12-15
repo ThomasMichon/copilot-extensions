@@ -216,6 +216,7 @@ def test_suspended_task_with_stalled_closeout_wakes_and_redelivers_to_agent(tmp_
     assert att is not None
 
     # Suspend + park the session (matching PR #10237's post-idle_turn state).
+    bridge.sessions[att.bridge_session_id] = "idle"
     store.suspend_task(t.id, "sup-1", reason="idle_turn", now=200.0)
     sup.run_cycle(now=205.0)
     assert bridge.sessions[att.bridge_session_id] == "stopped"

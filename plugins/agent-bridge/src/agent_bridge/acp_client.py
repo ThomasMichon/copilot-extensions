@@ -46,15 +46,11 @@ from . import __version__
 from .acp_callbacks import _BridgeClientImpl
 from .acp_current_requests import CurrentRequests
 from .acp_subagents import (
-    BG_TASK_AGENT_ID_RE as _BG_TASK_AGENT_ID_RE,
-    BG_TASK_INACTIVE_STATUSES as _BG_TASK_INACTIVE_STATUSES,
-    BG_TASK_LAUNCH_RE as _BG_TASK_LAUNCH_RE,
-    BG_TASK_STATUS_RE as _BG_TASK_STATUS_RE,
     SubagentAttribution,
-    background_task_text,
     client_capabilities,
     subagent_event_meta,
 )
+from .session_activity import SessionActivityTracker
 from .procgroup import safe_killpg, terminate_windows_tree
 from .remote_acp_client import RemoteAcpClientMixin
 from .acp_preferences import (
@@ -181,13 +177,16 @@ async def _terminate_process_tree(proc: asyncio.subprocess.Process) -> None:
 class ToolCallRecord:
     """Tracks a single tool call during a turn."""
 
-    __slots__ = ("content", "kind", "status", "title", "tool_call_id")
+    __slots__ = ("content", "kind", "raw_input", "status", "title", "tool_call_id")
 
-    def __init__(self, tool_call_id: str, title: str, kind: str, status: str) -> None:
+    def __init__(
+        self, tool_call_id: str, title: str, kind: str, status: str, *, raw_input: Any = None,
+    ) -> None:
         self.tool_call_id = tool_call_id
         self.title = title
         self.kind = kind
         self.status = status
+        self.raw_input = raw_input
         self.content: list[str] = []
 
     def to_dict(self) -> dict[str, Any]:
@@ -340,14 +339,10 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         self._tool_calls: dict[str, ToolCallRecord] = {}
         self._prompt_complete = False
 
-        # Background sub-agent tracking. Keyed by Copilot agent_id; value is the
-        # tool_call_id of the launching `task` call (or "" if unknown). An entry
-        # is present from the moment we see "started in background with
-        # agent_id: <id>" until we observe that id reach an inactive status
-        # (completed/failed/idle/...). See acp_subagents. Used to keep the
-        # Copilot process alive while sub-agents are doing real work so a
-        # teardown does not kill the PR daemon or another waited-on session.
-        self._background_tasks: dict[str, str] = {}
+        # In-process async activity tracking (background sub-agents, attached
+        # background shells, and native scheduled prompts). See session_activity.
+        self._activity = SessionActivityTracker(self._emit)
+        self._background_tasks: dict[str, str] = self._activity.background_tasks
         # Sub-agent attribution from Copilot's raw session-event feed.
         self._subagent_attr = SubagentAttribution(
             self._emit, lambda: not (self._loading_session and self._suppress_replay),
@@ -492,23 +487,19 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
 
     @property
     def active_background_tasks(self) -> list[str]:
-        """Copilot agent_ids of background sub-agents still doing live work.
+        return self._activity.active_background_tasks
 
-        An id appears here from launch ("started in background with
-        agent_id: <id>") until it is first seen in an inactive status
-        (completed/failed/idle/...). Sorted for stable output.
-        """
-        return sorted(self._background_tasks)
+    @property
+    def active_background_shells(self) -> list[str]:
+        return self._activity.active_background_shells
+
+    @property
+    def active_schedules(self) -> list[str]:
+        return self._activity.active_schedule_ids
 
     @property
     def has_active_background_tasks(self) -> bool:
-        """True while any background sub-agent is still running.
-
-        Teardown gates on this so the Copilot process -- and the in-process
-        sub-agents it hosts -- survives while a conversation waits on the PR
-        daemon or another agent session.
-        """
-        return bool(self._background_tasks)
+        return self._activity.has_any_active
 
     # -- Lifecycle -----------------------------------------------------------
 
@@ -755,7 +746,7 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         # The process (and the in-process sub-agents it hosted) is gone; drop
         # any background-task tracking so a discarded client never reports
         # stale active tasks.
-        self._background_tasks.clear()
+        self._activity.clear()
         self._subagent_attr.reset()
 
     # -- Event emission ------------------------------------------------------
@@ -885,18 +876,20 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                     self._emit("plan_update", {"title": title})
 
         elif isinstance(update, ToolCallStart):
+            raw_input = getattr(update, "raw_input", None)
             tc = ToolCallRecord(
                 tool_call_id=update.tool_call_id,
                 title=update.title or "",
                 kind=getattr(update, "kind", "other") or "other",
                 status=getattr(update, "status", "pending") or "pending",
+                raw_input=raw_input,
             )
             self._tool_calls[update.tool_call_id] = tc
             self._emit("tool_call_start", {
                 "tool_call_id": tc.tool_call_id,
                 "title": tc.title,
                 "kind": tc.kind,
-                "raw_input": getattr(update, "raw_input", None),
+                "raw_input": raw_input,
                 **self._subagent_attr.tool_call_fields(update),
             })
 
@@ -935,6 +928,9 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
                     update.tool_call_id,
                     existing.content if existing else None,
                     raw_output,
+                    tool_title=existing.title if existing else "",
+                    raw_input=existing.raw_input if existing else None,
+                    tool_status=str(status) if status is not None else None,
                 )
 
         elif isinstance(update, UsageUpdate):
@@ -956,61 +952,22 @@ class AcpClient(RemoteAcpClientMixin, AcpHostStreamsMixin, AcpPreferencesMixin, 
         tool_call_id: str,
         content: list[str] | None,
         raw_output: Any,
+        *,
+        tool_title: str = "",
+        raw_input: Any = None,
+        tool_status: str | None = None,
     ) -> None:
-        """Track background sub-agents from a settled `task` tool's output.
-
-        Copilot exposes no structured background-task signal, so the launch and
-        completion of a background sub-agent are recovered from the `task`
-        tool's human-readable result text (see acp_subagents):
-
-          * launch     -> "...started in background with agent_id: <id>..."
-          * completion -> a later read_agent/task-wait result naming the same
-                          ``agent_id: <id>`` with an inactive ``status:`` (or an
-                          "Agent is idle" line).
-
-        Launch wins ties: a single tool result never both starts and finishes
-        the same id, and the launch phrase has no ``status:`` field, so the two
-        branches are mutually exclusive in practice.
-        """
+        """Track background sub-agents, background shells, and native schedules."""
         if self._remote_transport is not None and self._loading_session:
             return
-        text = background_task_text(content, raw_output)
-        if not text:
-            return
-
-        launched = False
-        for match in _BG_TASK_LAUNCH_RE.finditer(text):
-            agent_id = match.group(1)
-            if agent_id not in self._background_tasks:
-                self._background_tasks[agent_id] = tool_call_id
-                launched = True
-                log.info("background sub-agent started: %s", agent_id)
-                self._emit("background_task_started", {
-                    "agent_id": agent_id,
-                    "tool_call_id": tool_call_id,
-                    "active_background_tasks": self.active_background_tasks,
-                })
-        if launched:
-            return
-
-        # Completion: a status line for an already-tracked agent_id reaching an
-        # inactive state. A `task` result can mention an id without a status
-        # (e.g. a launch confirmation handled above); only act on a status.
-        status_match = _BG_TASK_STATUS_RE.search(text)
-        if not status_match:
-            return
-        status = status_match.group(1).lower()
-        if status not in _BG_TASK_INACTIVE_STATUSES:
-            return
-        for id_match in _BG_TASK_AGENT_ID_RE.finditer(text):
-            agent_id = id_match.group(1)
-            if self._background_tasks.pop(agent_id, None) is not None:
-                log.info("background sub-agent finished (%s): %s", status, agent_id)
-                self._emit("background_task_finished", {
-                    "agent_id": agent_id,
-                    "status": status,
-                    "active_background_tasks": self.active_background_tasks,
-                })
+        self._activity.scan_settled_tool(
+            tool_call_id,
+            content,
+            raw_output,
+            tool_title=tool_title,
+            raw_input=raw_input,
+            tool_status=tool_status,
+        )
 
     async def _handle_permission_request(
         self,

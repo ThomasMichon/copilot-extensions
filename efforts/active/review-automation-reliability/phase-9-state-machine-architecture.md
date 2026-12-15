@@ -90,6 +90,64 @@ of these three, not a bug in any single machine.
    handoff under context pressure or a runaway agent) stays distinct from
    resume's "give me whatever's there, however it stands."
 
+   **Bridge idle semantics: foreground turn-idle is NOT quiescence (parkability).**
+   A recurring coupling defect happens when a supervisor equates Bridge's
+   foreground turn status (`status == "idle"`) with "the agent has no live
+   work and its process may be stopped/reaped." In reality, an agent whose
+   foreground LLM turn has returned `end_turn` can still hold live
+   in-process or control-plane wake obligations that are destroyed if the
+   session is parked or reaped. The Bridge session machine therefore
+   exposes **two orthogonal dimensions**:
+
+   - **Foreground turn state (`status`)**: `starting | running | idle | stopping | stopped | ended | failed`.
+     `idle` means only that no foreground prompt turn is currently executing
+     and the session can accept a new prompt.
+   - **Quiescence / parkability (`quiescent: bool`, `busy_reasons: list[str]`)**:
+     `True` *if and only if* `status == "idle"`, `stopping == False`, and
+     every async obligation below is confirmed absent:
+
+     | Obligation class | Source of truth | Why parking while active is unsafe |
+     |---|---|---|
+     | **Startup reattach pending** (`reattach_pending`) | Bridge startup pre-reattach fence before async Host reattach finishes | Opening HTTP before reattach completes would project a false `idle` on a still-running surviving Host |
+     | **Unsettled adopted turn** (`adopted_turn`) | Reattached Session Host not yet confirmed `turn_in_flight=False` with `turn_tracking_reliable=True` | A surviving turn across a daemon restart/ZDD cutover has no local prompt task in the new frontend |
+     | **Background sub-agents** (`active_background_tasks`) | Settled `task` / `read_agent` / `stop_agent` ACP tool calls | Sub-agents execute in-process inside the Copilot child and auto-wake the parent on completion |
+     | **Attached background shells** (`active_background_shells`) | Settled async `bash` / `powershell` (`detach != true`) / `read_bash` / `stop_bash` tool calls | Attached async shells die with the Copilot process and never deliver completion notifications |
+     | **Native scheduled prompts** (`active_schedules`) | Settled `manage_schedule` (`create`/`wakeup`/`stop`/`list`) tool calls | In-process recurring or self-paced timers are destroyed when the Copilot child exits |
+     | **Bridge status subscriptions** (`active_subscriptions`) | Durable `bridge_status_subscriptions` rows where `watcher` matches this session's Bridge or native ACP ID | Bridge pushes wake notices to the watching session when monitored peer agents transition |
+     | **Queued inbound prompts** (`pending_queue`) | Durable `v2_pending_prompts`, managed message queue, and pending-receipt turns | Queued work is already admitted and owed execution |
+     | **Parked human interactions** (`pending_interaction`) | Outstanding `ask_user` elicitations or permission requests | Stopping discards the waiter the human is answering |
+
+   **Startup-adoption & cutover-durability invariant:**
+   1. Before opening HTTP serving on daemon startup, Bridge MUST mark all
+      persisted recoverable sessions `reattach_pending=True` (projecting
+      `status="running"` and `quiescent=False`) until `reattach_session_hosts()`
+      either adopts their surviving Host (transitioning seamlessly into
+      `adopted_turn=True` with zero gap) or confirms the Host is gone.
+   2. Reattaching to a surviving Host MUST NEVER overwrite an existing
+      durable `RUNNING` session record on disk with `IDLE` while the
+      adopted turn remains unsettled; durable state transitions back to
+      `IDLE` only after Host inspection explicitly confirms
+      `turn_in_flight=False` with `turn_tracking_reliable=True` (or the
+      session is explicitly stopped/interrupted). This prevents a double
+      restart (e.g., ZDD cutover followed by service-manager restart) from
+      booting the next generation with a falsely-clobbered `IDLE` row.
+
+   **Conditional-park coupling rule (Dispatch <-> Bridge):**
+   - Dispatch's `auto_suspend_on_idle` MUST gate strictly on Bridge
+     quiescence (`is_quiescent_for_suspend`), never on `status == "idle"`
+     alone.
+   - Parking a suspended session MUST use a non-forced stop
+     (`force=false&reap_host=true`, plus `&if_quiescent=true` for
+     supervisor-inferred `idle_turn` parking) -- never `force=true`, which
+     bypasses Bridge's quiescence fence.
+   - Bridge enforces `if_quiescent=true` atomically under the session's
+     turn lock, returning HTTP `409 Conflict` (`SessionBusyError`) if any
+     turn or async obligation became active after the status poll.
+   - On HTTP `409` (`BridgeSessionBusyError`) during `idle_turn`
+     auto-suspend or suspended-attachment reconciliation, Dispatch restores
+     the task to `STARTED` (`SELF_RECOVERING`), never stranding live work
+     in `SUSPENDED`.
+
 Each machine's states and legal transitions are declared independently.
 **Control flow couples them explicitly**, never implicitly: a task-state
 transition that requires a bridge action (spawn, resume, suspend, end)
@@ -313,6 +371,22 @@ that they needed new declared vocabulary:
 - [x] A resume is requested against a target that is genuinely hot (a live
   interactive controller already attached); the resume must refuse absent
   an explicit force-takeover, never silently spawn a second controller.
+- [x] Bridge opens HTTP serving on startup while async Host reattach is
+  still pending (`reattach_pending=True`), or suffers a double restart
+  (ZDD cutover + service-manager restart) while a turn is in flight:
+  status must remain `running` / `quiescent=False`, durable `RUNNING`
+  state must survive across restarts until Host inspection confirms
+  `turn_in_flight=False, turn_tracking_reliable=True`, and conditional
+  parking must refuse with HTTP 409
+  (`../../../plugins/agent-bridge/tests/test_session_quiescence_and_reattach.py`).
+- [x] A turn-idle session holds active background sub-agents, attached
+  background shells, native scheduled prompts (`manage_schedule`), or
+  Bridge status subscriptions (`bridge_status_subscriptions`): Bridge
+  projects `status="idle"` with `quiescent=False` and refuses conditional
+  parking (409), while Dispatch refuses `auto_suspend_on_idle` and
+  restores `STARTED` on a 409 TOCTOU race
+  (`../../../plugins/agent-bridge/tests/test_session_quiescence_and_reattach.py`,
+  `../../../plugins/agent-dispatch/tests/test_core_v2_quiescence_and_park.py`).
 
 Each fixture asserts: the correct terminal/next state is reached regardless
 of interleaving order, the transition is idempotent under replay, and the

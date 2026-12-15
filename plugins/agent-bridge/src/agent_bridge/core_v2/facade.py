@@ -85,7 +85,8 @@ class CoreV2SessionFacade(
         self._meta_flush_task: asyncio.Task[None] | None = None
         self._replay_capture: dict[str, list[tuple[str, dict[str, Any]]]] = {}
         self._crossed_thresholds: dict[str, set[str]] = {}
-        self._adopted_hosts: set[str] = set()
+        self._adopted_hosts: set[str] = {r.session_id for r in self._registry.list_all() if r.state is SessionState.RUNNING}
+        self._reattach_pending: set[str] = set()
         self._handoffs_in_progress: set[str] = set()
         self._reserved_ws_keys: dict[tuple[str, ...], str] = {}
         self._turn_locks: dict[str, asyncio.Lock] = {}
@@ -319,6 +320,7 @@ class CoreV2SessionFacade(
             starting=self._is_starting(record.session_id, actor=actor),
             resume_queued=self._has_queued_resume(record.session_id),
             adopted_turn=has_unsettled_adopted_turn(self, record.session_id, client=client),
+            reattach_pending=(record.session_id in self._reattach_pending),
         )
         if (cached := self._usage_cache.get(record.session_id)) is not None:
             for key in ("context_size", "context_used", "usage_model", "last_usage_at"):
@@ -372,26 +374,21 @@ class CoreV2SessionFacade(
             raise KeyError(f"Session {session_id} not found")
         return record
 
+    def mark_startup_reattach_pending(self) -> None:
+        from .adopted_reconcile import mark_startup_reattach_pending
+        mark_startup_reattach_pending(self)
+
     def _sync_record(
-        self,
-        snap: SessionSnapshot,
-        *,
-        acp_session_id: str | None = None,
+        self, snap: SessionSnapshot, *, acp_session_id: str | None = None,
         background_recovery_enabled: bool | None = None,
     ) -> None:
+        from .adopted_reconcile import sync_effective_state
+        eff_state = sync_effective_state(self, snap)
         self._registry.update_runtime(
-            snap.session_id,
-            state=snap.state,
-            launch_id=snap.launch_id,
-            last_acked=snap.last_acked,
-            acp_session_id=acp_session_id,
-            background_recovery_enabled=background_recovery_enabled,
+            snap.session_id, state=eff_state, launch_id=snap.launch_id, last_acked=snap.last_acked,
+            acp_session_id=acp_session_id, background_recovery_enabled=background_recovery_enabled,
         )
-        self._sync_legacy_db_status(
-            snap.session_id,
-            STATE_TO_STATUS[snap.state].value,
-            acp_session_id=acp_session_id,
-        )
+        self._sync_legacy_db_status(snap.session_id, STATE_TO_STATUS[eff_state].value, acp_session_id=acp_session_id)
 
     async def _connect_driver_if_supported(
         self,
@@ -773,46 +770,39 @@ class CoreV2SessionFacade(
         )
 
     async def stop_session(
-        self,
-        session_id: str,
-        *,
-        force: bool = False,
-        reap_host: bool = False,
-        cancel_turn: bool = True,
-        allow_background_recovery: bool | None = None,
-        _automatic_reap: bool = False,
-        expected_native_session_id: str | None = None,
-        _pending_retry: bool = False,
-        dedup_key: str | None = None,
+        self, session_id: str, *, force: bool = False, reap_host: bool = False,
+        cancel_turn: bool = True, allow_background_recovery: bool | None = None,
+        _automatic_reap: bool = False, expected_native_session_id: str | None = None,
+        _pending_retry: bool = False, dedup_key: str | None = None, if_quiescent: bool = False,
     ) -> Any:
         record = self._resolve_v2_record(session_id)
         if record is None:
-            return await self._legacy.stop_session(
-                session_id,
-                force=force,
-                reap_host=reap_host,
-                cancel_turn=cancel_turn,
-                allow_background_recovery=allow_background_recovery,
-                _automatic_reap=_automatic_reap,
-                expected_native_session_id=expected_native_session_id,
-                _pending_retry=_pending_retry,
+            leg_kw: dict[str, Any] = dict(
+                force=force, reap_host=reap_host, cancel_turn=cancel_turn,
+                allow_background_recovery=allow_background_recovery, _automatic_reap=_automatic_reap,
+                expected_native_session_id=expected_native_session_id, _pending_retry=_pending_retry,
             )
+            if if_quiescent:
+                leg_kw["if_quiescent"] = True
+            return await self._legacy.stop_session(session_id, **leg_kw)
         sid = record.session_id
-
         if expected_native_session_id is not None:
             if not expected_native_session_id or record.acp_session_id != expected_native_session_id:
                 raise ValueError("expected_native_mismatch: retained native conversation changed")
             if force or reap_host or not cancel_turn or allow_background_recovery or _automatic_reap:
                 raise ValueError("native_stop_options_unsupported")
             raise ValueError("native_stop_detach_unavailable")
-
+        if if_quiescent and not force:
+            from .adopted_reconcile import stop_session_if_quiescent
+            return await stop_session_if_quiescent(
+                self, sid, reap_host=reap_host, allow_background_recovery=allow_background_recovery, dedup_key=dedup_key,
+            )
         actor = await self._ensure_actor_for_record(record)
         if not force:
-            bg_tasks = self._active_background_tasks(actor)
-            if bg_tasks:
+            busy_items = self._active_async_busy_items(sid, actor)
+            if busy_items:
                 from agent_bridge.session_manager import SessionBusyError
-
-                raise SessionBusyError(sid, bg_tasks)
+                raise SessionBusyError(sid, busy_items)
 
         self._turn_generations[sid] = self._turn_generations.get(sid, 0) + 1
         handle = self._turn_handles.get(sid)
@@ -856,10 +846,12 @@ class CoreV2SessionFacade(
                 )
                 snap = await actor.detach(cancel_turn=cancel_turn, force_cancel=force_adopted)
                 self._adopted_hosts.discard(sid)
+                self._reattach_pending.discard(sid)
                 self._sync_record(snap, background_recovery_enabled=bg_recovery)
             else:
                 snap = await actor.stop(dedup_key=dedup_key)
                 self._adopted_hosts.discard(sid)
+                self._reattach_pending.discard(sid)
                 self._sync_record(snap, background_recovery_enabled=False)
         return self._view_from_record(self._require_record(sid), snapshot=snap)
 
@@ -886,6 +878,7 @@ class CoreV2SessionFacade(
         self._pending_meta_patches.pop(sid, None)
         self._crossed_thresholds.pop(sid, None)
         self._adopted_hosts.discard(sid)
+        self._reattach_pending.discard(sid)
         return final_view
 
     async def end_session(
@@ -902,11 +895,11 @@ class CoreV2SessionFacade(
         async with self._turn_lock_for(sid):
             if not force:
                 actor = self._engine.get_actor(sid)
-                bg_tasks = self._active_background_tasks(actor)
-                if bg_tasks:
+                busy_items = self._active_async_busy_items(sid, actor)
+                if busy_items:
                     from agent_bridge.session_manager import SessionBusyError
 
-                    raise SessionBusyError(sid, bg_tasks)
+                    raise SessionBusyError(sid, busy_items)
             cleared = self._registry.clear_pending_prompts(sid) + self._clear_legacy_managed_queue(sid)
             if cleared > 0:
                 self._event_log_for(sid).append("queue_cleared", {"cleared": cleared})
@@ -959,12 +952,13 @@ class CoreV2SessionFacade(
                     elif actor.snapshot().state is not SessionState.STOPPED:
                         from agent_bridge.session_manager import SessionBusyError
                         raise SessionBusyError(sid, [])
-                bg_tasks = self._active_background_tasks(actor)
-                if bg_tasks:
+                busy_items = self._active_async_busy_items(sid, actor)
+                if busy_items:
                     from agent_bridge.session_manager import SessionBusyError
-                    raise SessionBusyError(sid, bg_tasks)
+                    raise SessionBusyError(sid, busy_items)
                 if (
-                    await self._is_adopted_turn_live(sid, actor)
+                    sid in self._reattach_pending
+                    or await self._is_adopted_turn_live(sid, actor)
                     or self._oldest_legacy_managed_created_at(sid) is not None
                     or self._registry.peek_next_admitted_turn(sid) is not None
                     or bool(self._registry.list_pending_receipt_turns(sid))
@@ -979,8 +973,9 @@ class CoreV2SessionFacade(
                         or self._oldest_legacy_managed_created_at(sid) is not None
                         or self._registry.peek_next_admitted_turn(sid) is not None
                         or bool(self._registry.list_pending_receipt_turns(sid))
-                        or bool(self._active_background_tasks(actor))
+                        or bool(self._active_async_busy_items(sid, actor))
                         or sid in self._adopted_hosts
+                        or sid in self._reattach_pending
                         # The caller's own eligibility, re-checked after every await above.
                         or (extra_busy_check is not None and extra_busy_check())
                     ),

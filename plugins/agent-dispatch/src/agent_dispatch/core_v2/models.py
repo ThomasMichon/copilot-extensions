@@ -34,6 +34,10 @@ class BridgeSessionNotFoundError(BridgeAdapterError):
     """Raised when ``agent-bridge`` confirms a target session ID no longer exists (404)."""
 
 
+class BridgeSessionBusyError(BridgeAdapterError):
+    """Raised when ``agent-bridge`` refuses a conditional stop/park because the session is not quiescent (409)."""
+
+
 class BridgeSessionResumeRequiredError(BridgeAdapterError):
     """Raised when ``agent-bridge`` rejects a send because the session is ``stopped`` or ``stopping``."""
 
