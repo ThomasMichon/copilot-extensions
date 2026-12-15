@@ -1,0 +1,9 @@
+{
+  "comment": "Project running status and reconcile adopted core_v2 Session Hosts via bounded heartbeat inspection",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

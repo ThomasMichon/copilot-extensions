@@ -652,10 +652,11 @@ async def test_a_stop_starting_during_admission_inspection_refuses_the_turn(
     await mgr.stop_session("s1")
 
     if queued:
-        result = await admission
-        assert result["queued"] is True and mgr._db.count_pending_prompts("s1") == 1
+        with pytest.raises(ValueError, match="session_stopping|session_stopped"):
+            await admission
+        assert mgr._db.count_pending_prompts("s1") == 0
     else:
-        with pytest.raises(ValueError, match="stopping, not idle"):
+        with pytest.raises(ValueError, match="session_stopping|session_stopped"):
             await admission
     # The stop's cancel (always sent) never precedes a prompt: none was sent.
     assert ran == [] and session._prompt_task is None
@@ -682,7 +683,7 @@ async def test_a_stop_completing_during_admission_inspection_is_not_undone(
 
     await mgr.stop_session("s1")  # finished: no teardown is active any more
 
-    with pytest.raises(ValueError, match="stopping, not idle"):
+    with pytest.raises(ValueError, match="session_stopping|session_stopped"):
         await admission
     resume.assert_not_awaited()
     assert ran == [] and session.status is SessionStatus.STOPPED
