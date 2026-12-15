@@ -300,6 +300,7 @@ def has_live_session_leases(
     proc_root: Path = Path("/proc"),
     deadline: float | None = None,
     start_id_cache: dict[int, str | None] | None = None,
+    foreign_ns_cache: dict[str, tuple[bool, dict[str, dict[int, int]]]] | None = None,
 ) -> bool:
     """Return True if any PID-backed session lease for ``generation_name`` is still alive.
 
@@ -322,6 +323,7 @@ def has_live_session_leases(
     parsed_leases: list[tuple[Path, int | None, int | None, str | None, int | None, int | None, str | None, str | None]] = []
     darwin_pids_needed: set[int] = set()
     cache = start_id_cache if start_id_cache is not None else {}
+    ns_cache = foreign_ns_cache if foreign_ns_cache is not None else {}
     self_pid_ns = (
         _linux.read_self_pid_namespace(proc_root)
         if sys.platform != "win32" and sys.platform != "darwin" and proc_root.is_dir()
@@ -398,7 +400,7 @@ def has_live_session_leases(
                 if owner_pid is not None and owner_pid > 0
             )
             lease_live = _linux.foreign_pid_namespace_owner_alive(
-                pid_ns, owners, proc_root=proc_root, deadline=deadline,
+                pid_ns, owners, proc_root=proc_root, deadline=deadline, ns_cache=ns_cache,
             )
         else:
             lease_live = (

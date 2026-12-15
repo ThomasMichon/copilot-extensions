@@ -282,30 +282,23 @@ def linux_proc_matches_uid(
     return target_uid in uids
 
 
-def foreign_pid_namespace_owner_alive(
-    lease_pid_ns: str,
-    owners: tuple[tuple[int, int | None], ...],
-    *,
+def build_foreign_pid_namespace_index(
     proc_root: Path = Path("/proc"),
+    *,
     deadline: float | None = None,
-) -> bool:
-    """Check whether any ``(ns_pid, expected_start_ticks)`` owner is alive inside ``lease_pid_ns``.
+) -> tuple[bool, dict[str, dict[int, int]]]:
+    """Scan ``proc_root`` once to map ``pid_ns -> {inner_pid: start_ticks}`` across containers.
 
-    Conservatively returns True when ``proc_root`` or any foreign container's ``ns/pid``
-    cannot be read or when ``deadline`` expires.
+    Returns ``(inconclusive, ns_index)``. ``inconclusive=True`` when scanning failed,
+    ``deadline`` expired, or a foreign container's ``ns/pid`` or ``NSpid`` was unreadable.
     """
-    if not owners:
-        return False
     if deadline is not None and time.monotonic() >= deadline:
-        return True
+        return (True, {})
     try:
         entries = list(os.scandir(proc_root))
     except OSError:
-        return True
+        return (True, {})
 
-    owner_map = {ns_pid: expected_ticks for ns_pid, expected_ticks in owners if ns_pid > 0}
-    if not owner_map:
-        return False
     self_in_container = False
     try:
         self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace")
@@ -314,9 +307,10 @@ def foreign_pid_namespace_owner_alive(
         pass
 
     inconclusive = False
+    ns_index: dict[str, dict[int, int]] = {}
     for entry in entries:
         if deadline is not None and time.monotonic() >= deadline:
-            return True
+            return (True, ns_index)
         if not entry.name.isdigit():
             continue
         host_pid = int(entry.name)
@@ -330,20 +324,49 @@ def foreign_pid_namespace_owner_alive(
             if not is_exited_error(error) and _linux_in_foreign_container(proc_dir, self_in_container):
                 inconclusive = True
             continue
-        if proc_ns != lease_pid_ns:
-            continue
         meta = _linux_proc_status_meta(proc_dir)
         if meta is None or not meta[3]:
-            inconclusive = True
+            if _linux_in_foreign_container(proc_dir, self_in_container):
+                inconclusive = True
             continue
         inner_pid = meta[3][-1]
-        if inner_pid not in owner_map:
-            continue
-        expected_ticks = owner_map[inner_pid]
         observed_ticks = proc_stat[1] if proc_stat is not None else -1
-        if expected_ticks is not None and observed_ticks >= 0 and observed_ticks != expected_ticks:
-            continue
-        return True
+        ns_index.setdefault(proc_ns, {})[inner_pid] = observed_ticks
+    return (inconclusive, ns_index)
+
+
+def foreign_pid_namespace_owner_alive(
+    lease_pid_ns: str,
+    owners: tuple[tuple[int, int | None], ...],
+    *,
+    proc_root: Path = Path("/proc"),
+    deadline: float | None = None,
+    ns_cache: dict[str, tuple[bool, dict[str, dict[int, int]]]] | None = None,
+) -> bool:
+    """Check whether any ``(ns_pid, expected_start_ticks)`` owner is alive inside ``lease_pid_ns``.
+
+    Reuses ``ns_cache`` when provided so multiple foreign-namespace leases share one ``/proc`` scan.
+    """
+    owner_map = {ns_pid: expected_ticks for ns_pid, expected_ticks in owners if ns_pid > 0}
+    if not owner_map:
+        return False
+    cache_key = str(proc_root)
+    if ns_cache is not None and cache_key in ns_cache:
+        inconclusive, ns_index = ns_cache[cache_key]
+    else:
+        inconclusive, ns_index = build_foreign_pid_namespace_index(proc_root, deadline=deadline)
+        if ns_cache is not None:
+            ns_cache[cache_key] = (inconclusive, ns_index)
+
+    ns_pids = ns_index.get(lease_pid_ns)
+    if ns_pids:
+        for inner_pid, expected_ticks in owner_map.items():
+            if inner_pid not in ns_pids:
+                continue
+            observed_ticks = ns_pids[inner_pid]
+            if expected_ticks is not None and observed_ticks >= 0 and observed_ticks != expected_ticks:
+                continue
+            return True
     return inconclusive
 
 
@@ -467,9 +490,12 @@ def linux_process_generations(
                 proc_incomplete = True
 
         if proc_incomplete and not ctr_lacks_mount:
-            status_meta = _linux_proc_status_meta(proc_dir)
-            if not _linux_is_exempt_nondumpable(proc_dir, status_meta):
+            if ctr_has_mount:
                 incomplete = True
+            else:
+                status_meta = _linux_proc_status_meta(proc_dir)
+                if not _linux_is_exempt_nondumpable(proc_dir, status_meta):
+                    incomplete = True
 
     if incomplete:
         return candidates

@@ -600,6 +600,7 @@ def prune_inactive_entries(
         return
     current_time = time.time() if now is None else now
     darwin_start_cache: dict[int, str | None] = {}
+    foreign_ns_cache: dict[str, tuple[bool, dict[str, dict[int, int]]]] = {}
     generations_root = output / GENERATIONS_DIR
     if generations_root.is_dir() and not generations_root.is_symlink():
         entries = list(generations_root.iterdir())
@@ -629,6 +630,7 @@ def prune_inactive_entries(
                                 if not _liveness.has_live_session_leases(
                                     output, owner_name, now=current_time, deadline=deadline,
                                     start_id_cache=darwin_start_cache,
+                                    foreign_ns_cache=foreign_ns_cache,
                                 ):
                                     _remove_entry(entry)
                             else:
@@ -656,6 +658,7 @@ def prune_inactive_entries(
                     if _liveness.has_live_session_leases(
                         output, entry.name, now=current_time, deadline=deadline,
                         start_id_cache=darwin_start_cache,
+                        foreign_ns_cache=foreign_ns_cache,
                     ):
                         continue
                     lease_path = _lease_path_for(output, entry.name)
@@ -672,6 +675,7 @@ def prune_inactive_entries(
                     recheck_process_held = _liveness.live_process_generations(
                         output, frozenset(entry.name for entry, _, _, _ in claimed), deadline=deadline,
                     )
+                    recheck_foreign_ns_cache: dict[str, tuple[bool, dict[str, dict[int, int]]]] = {}
                     for entry, marker, lease_path, _reclaim_marker in claimed:
                         if deadline is not None and time.monotonic() >= deadline:
                             break
@@ -684,6 +688,7 @@ def prune_inactive_entries(
                             if _liveness.has_live_session_leases(
                                 output, entry.name, now=current_time, deadline=deadline,
                                 start_id_cache=darwin_start_cache,
+                                foreign_ns_cache=recheck_foreign_ns_cache,
                             ):
                                 continue
                             if _reclaim_entry_atomically(entry):

@@ -1916,7 +1916,22 @@ def test_updater_self_pid_container_reader_and_truncated_keyring_comm(
         output, candidates, proc_root=proc_root_ctr, self_pid=self_pid, uid=1001,
     ) == frozenset({"gen-container"})
 
-    # Case 6: cross-PID-namespace session lease resolution (container-local PID/PPID mapped via ns/pid + NSpid).
+    # Case 5b: unreadable root-owned container with overlapping mount AND nonzero CapEff retains conservatively.
+    (p_root / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nCapEff:\t00000000a80425fb\n", encoding="utf-8")
+
+    def deny_root_ctr(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == "environ" and self.parent == p_root:
+            raise PermissionError(errno.EACCES, "root-owned container")
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", deny_root_ctr)
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=proc_root_ctr, self_pid=self_pid, uid=1001,
+    ) == candidates
+    monkeypatch.setattr(Path, "open", real_open)
+
+    # Case 6: cross-PID-namespace session lease resolution (container-local PID/PPID mapped via ns/pid + NSpid)
+    # with pass-scoped caching so multiple foreign-namespace leases perform only one /proc enumeration.
     proc_ns = tmp_path / "proc-pidns"
     (proc_ns / "self" / "ns").mkdir(parents=True)
     (proc_ns / "self" / "ns" / "pid").symlink_to("pid:[4026531836]")
@@ -1933,26 +1948,46 @@ def test_updater_self_pid_container_reader_and_truncated_keyring_comm(
     sdir = producer_liveness.session_leases_dir(ns_out, ns_gen)
     sdir.mkdir(parents=True)
     lease_file = sdir / "ext-agent-worktrees-42.json"
-    lease_file.write_text(
-        json.dumps({
-            "schema": producer_liveness.SESSION_LEASE_SCHEMA,
-            "version": producer_liveness.SESSION_LEASE_VERSION,
-            "generation": ns_gen,
-            "pid": 42,
-            "process_start_ticks": 66666,
-            "ppid": 1,
-            "ppid_start_ticks": 55555,
-            "pid_namespace": "pid:[4026539999]",
-        }) + "\n",
-        encoding="utf-8",
-    )
-    # Surviving parent inside foreign PID namespace retains the lease even though extension PID 42 exited.
-    assert producer_liveness.has_live_session_leases(ns_out, ns_gen, proc_root=proc_ns) is True
-    assert lease_file.is_file()
-    # Once the container parent exits, foreign-namespace lease is cleaned up.
+    lease_file_2 = sdir / "ext-context-handoff-43.json"
+    for target_file, ext_pid in ((lease_file, 42), (lease_file_2, 43)):
+        target_file.write_text(
+            json.dumps({
+                "schema": producer_liveness.SESSION_LEASE_SCHEMA,
+                "version": producer_liveness.SESSION_LEASE_VERSION,
+                "generation": ns_gen,
+                "pid": ext_pid,
+                "process_start_ticks": 66666,
+                "ppid": 1,
+                "ppid_start_ticks": 55555,
+                "pid_namespace": "pid:[4026539999]",
+            }) + "\n",
+            encoding="utf-8",
+        )
+    scan_count = 0
+    real_build_index = producer_linux.build_foreign_pid_namespace_index
+
+    def counting_build_index(
+        proc_root_arg: Path = Path("/proc"), *, deadline: float | None = None,
+    ) -> tuple[bool, dict[str, dict[int, int]]]:
+        nonlocal scan_count
+        scan_count += 1
+        return real_build_index(proc_root_arg, deadline=deadline)
+
+    monkeypatch.setattr(producer_linux, "build_foreign_pid_namespace_index", counting_build_index)
+    shared_ns_cache: dict[str, tuple[bool, dict[str, dict[int, int]]]] = {}
+    # Surviving parent inside foreign PID namespace retains both leases with only ONE /proc index scan.
+    assert producer_liveness.has_live_session_leases(
+        ns_out, ns_gen, proc_root=proc_ns, foreign_ns_cache=shared_ns_cache,
+    ) is True
+    assert producer_liveness.has_live_session_leases(
+        ns_out, ns_gen, proc_root=proc_ns, foreign_ns_cache=shared_ns_cache,
+    ) is True
+    assert scan_count == 1
+    assert lease_file.is_file() and lease_file_2.is_file()
+    # Once the container parent exits, a fresh cache cleans up both foreign-namespace leases.
     shutil.rmtree(p_host)
     assert producer_liveness.has_live_session_leases(ns_out, ns_gen, proc_root=proc_ns) is False
-    assert not lease_file.exists()
+    assert not lease_file.exists() and not lease_file_2.exists()
 
 
 def test_prune_bounds_simultaneous_lease_fds_across_large_backlog(
