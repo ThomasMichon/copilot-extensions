@@ -834,3 +834,54 @@ def test_emitter_tick_enforces_default_overall_deadline_on_trickling_response(
         server.close()
 
 
+def test_slow_trickling_response_headers_stop_within_shared_deadline() -> None:
+    import socket
+
+    # Raw TCP server that trickles response header bytes every 0.05s for 3+ seconds.
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    sock.listen(1)
+    port = sock.getsockname()[1]
+    stop_flag = threading.Event()
+
+    def serve_slow_headers() -> None:
+        try:
+            conn, _ = sock.accept()
+            with conn:
+                conn.settimeout(1.0)
+                try:
+                    conn.recv(4096)
+                except OSError:
+                    pass
+                header_lines = [b"HTTP/1.1 200 OK\r\n"] + [
+                    f"X-Pad-{i}: value\r\n".encode("ascii") for i in range(80)
+                ]
+                for line in header_lines:
+                    if stop_flag.is_set():
+                        return
+                    try:
+                        conn.sendall(line)
+                    except OSError:
+                        return
+                    time.sleep(0.05)
+        except OSError:
+            pass
+
+    t = threading.Thread(target=serve_slow_headers, daemon=True)
+    t.start()
+    try:
+        client = PRServiceClient(
+            PRServiceConnectionConfig(url=f"http://127.0.0.1:{port}", timeout_seconds=10.0),
+        )
+        started = time.monotonic()
+        with pytest.raises(PRServiceUnavailableError) as exc_info:
+            client.capabilities("project", deadline=started + 0.25)
+        elapsed = time.monotonic() - started
+        assert exc_info.value.code == "pr_service_deadline_exceeded"
+        assert elapsed < 1.0
+    finally:
+        stop_flag.set()
+        sock.close()
+        t.join(timeout=2)
+
+

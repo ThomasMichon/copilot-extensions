@@ -8,15 +8,15 @@ standard ``~/.agent-pull-requests/master.json`` federation config file.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import re
+import socket
 import ssl
 import stat
 import subprocess
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -305,20 +305,112 @@ def validate_audit_pr(
     return ("merged" if is_merged else str(pr_state)), is_merged, head_sha, base_sha, observed_at
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Refuse HTTP redirects so Authorization headers can never leak across origins."""
+class _DeadlineSocket:
+    """Socket wrapper enforcing an absolute monotonic deadline on every I/O operation."""
 
-    def redirect_request(
+    def __init__(
         self,
-        req: urllib.request.Request,
-        fp: Any,
-        code: int,
-        msg: str,
-        headers: Any,
-        newurl: str,
+        sock: Any,
+        *,
+        deadline: float,
+        monotonic: Callable[[], float],
     ) -> None:
-        raise urllib.error.HTTPError(
-            req.full_url, code, "redirects refused for PR service requests", headers, fp,
+        self._sock = sock
+        self._deadline = deadline
+        self._monotonic = monotonic
+
+    def _apply_budget(self) -> float:
+        remaining = self._deadline - self._monotonic()
+        if remaining <= 0:
+            raise TimeoutError("pr_service_deadline_exceeded")
+        self._sock.settimeout(remaining)
+        return remaining
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._apply_budget()
+        data: bytes = self._sock.recv(bufsize, flags)
+        return data
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        self._apply_budget()
+        count: int = self._sock.recv_into(buffer, nbytes, flags)
+        return count
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        self._apply_budget()
+        self._sock.sendall(data, flags)
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        self._apply_budget()
+        sent: int = self._sock.send(data, flags)
+        return sent
+
+    def makefile(self, mode: str = "r", buffering: int | None = None, **kwargs: Any) -> Any:
+        # Wrap ``self`` in SocketIO so BufferedReader.readline() (response status & headers)
+        # and read1() (body chunks) route every recv_into() through _apply_budget().
+        import io
+
+        self._sock._io_refs += 1
+        raw = socket.SocketIO(self, mode)  # type: ignore[arg-type]
+        buf_size: int = (
+            io.DEFAULT_BUFFER_SIZE if (buffering is None or buffering == -1) else buffering
+        )
+        if buf_size == 0:
+            return raw
+        return io.BufferedReader(raw, buf_size)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._sock, name)
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None,
+        *,
+        deadline: float,
+        monotonic: Callable[[], float],
+    ) -> None:
+        self._deadline = deadline
+        self._monotonic = monotonic
+        remaining = max(0.001, deadline - monotonic())
+        super().__init__(host, port, timeout=remaining)
+
+    def connect(self) -> None:
+        remaining = self._deadline - self._monotonic()
+        if remaining <= 0:
+            raise TimeoutError("pr_service_deadline_exceeded")
+        self.timeout = remaining
+        super().connect()
+        self.sock = _DeadlineSocket(
+            self.sock, deadline=self._deadline, monotonic=self._monotonic,
+        )
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(
+        self,
+        host: str,
+        port: int | None,
+        *,
+        context: ssl.SSLContext | None,
+        deadline: float,
+        monotonic: Callable[[], float],
+    ) -> None:
+        self._deadline = deadline
+        self._monotonic = monotonic
+        remaining = max(0.001, deadline - monotonic())
+        super().__init__(host, port, timeout=remaining, context=context)
+
+    def connect(self) -> None:
+        remaining = self._deadline - self._monotonic()
+        if remaining <= 0:
+            raise TimeoutError("pr_service_deadline_exceeded")
+        self.timeout = remaining
+        super().connect()
+        self.sock = _DeadlineSocket(
+            self.sock, deadline=self._deadline, monotonic=self._monotonic,
         )
 
 
@@ -343,12 +435,13 @@ class PRServiceClient:
         self._ssl_context: ssl.SSLContext | None = (
             ssl.create_default_context(cafile=str(config.ca_file))
             if config.ca_file is not None
-            else None
+            else ssl.create_default_context()
         )
-        handlers: list[urllib.request.BaseHandler] = [_NoRedirectHandler()]
-        if self._ssl_context is not None:
-            handlers.append(urllib.request.HTTPSHandler(context=self._ssl_context))
-        self._opener = urllib.request.build_opener(*handlers)
+        parsed = urlsplit(config.url)
+        self._scheme = parsed.scheme
+        self._host = str(parsed.hostname or "")
+        self._port = parsed.port
+        self._base_path = parsed.path.rstrip("/")
 
     def _effective_timeout(self, deadline: float | None) -> float:
         if deadline is None:
@@ -392,7 +485,7 @@ class PRServiceClient:
         return token
 
     def _headers(self, *, has_body: bool, deadline: float | None = None) -> dict[str, str]:
-        headers: dict[str, str] = {"Accept": "application/json"}
+        headers: dict[str, str] = {"Accept": "application/json", "Connection": "close"}
         if has_body:
             headers["Content-Type"] = "application/json"
         token = self._bearer_token(deadline=deadline)
@@ -403,7 +496,7 @@ class PRServiceClient:
         return headers
 
     def _read_bounded(
-        self, stream: Any, max_bytes: int, deadline: float | None,
+        self, stream: Any, max_bytes: int, deadline: float,
     ) -> bytes:
         """Read up to ``max_bytes`` while enforcing the remaining monotonic deadline per chunk."""
         buf = bytearray()
@@ -413,16 +506,7 @@ class PRServiceClient:
         while len(buf) < max_bytes:
             if callable(getattr(stream, "isclosed", None)) and stream.isclosed():
                 break
-            if deadline is not None:
-                remaining = self._effective_timeout(deadline)
-                fp = getattr(stream, "fp", None)
-                raw_io = getattr(fp, "raw", None) if fp is not None else None
-                raw_sock = getattr(raw_io, "_sock", None) if raw_io is not None else None
-                if raw_sock is not None and hasattr(raw_sock, "settimeout"):
-                    try:
-                        raw_sock.settimeout(remaining)
-                    except OSError:
-                        pass
+            self._effective_timeout(deadline)
             chunk = read_fn(min(4096, max_bytes - len(buf)))
             if not chunk:
                 break
@@ -447,42 +531,58 @@ class PRServiceClient:
             if body is not None
             else None
         )
-        # Acquire headers (including credential command) first, then compute the
-        # remaining HTTP budget so credential lookup time counts against deadline.
+        # Acquire headers (including credential command) first, then verify remaining
+        # budget before opening the deadline-enforcing socket connection.
         headers = self._headers(has_body=raw_body is not None, deadline=eff_deadline)
-        timeout = self._effective_timeout(eff_deadline)
-        req = urllib.request.Request(
-            self.config.url + path,
-            data=raw_body,
-            headers=headers,
-            method=method,
-        )
+        self._effective_timeout(eff_deadline)
+        conn: http.client.HTTPConnection
+        if self._scheme == "https":
+            conn = _DeadlineHTTPSConnection(
+                self._host,
+                self._port,
+                context=self._ssl_context,
+                deadline=eff_deadline,
+                monotonic=self._monotonic,
+            )
+        else:
+            conn = _DeadlineHTTPConnection(
+                self._host,
+                self._port,
+                deadline=eff_deadline,
+                monotonic=self._monotonic,
+            )
         try:
-            with self._opener.open(req, timeout=timeout) as resp:
-                raw = self._read_bounded(resp, MAX_RESPONSE_BYTES + 1, eff_deadline)
-                if len(raw) > MAX_RESPONSE_BYTES:
-                    raise PRServiceUnavailableError("pr_service_response_too_large")
-                parsed = json.loads(raw.decode("utf-8"))
-        except urllib.error.HTTPError as exc:
-            err_code = f"http_{exc.code}"
-            if 300 <= exc.code < 400:
-                raise PRServiceUnavailableError("pr_service_redirect_refused", f"HTTP {exc.code}") from None
-            try:
-                err_raw = self._read_bounded(exc, 8192, eff_deadline)
-                err_doc = json.loads(err_raw.decode("utf-8"))
-                if isinstance(err_doc, dict) and isinstance(err_doc.get("error"), str):
-                    err_code = err_doc["error"]
-            except PRServiceUnavailableError:
-                raise
-            except Exception:
-                pass
-            if exc.code in (400, 404, 409, 410, 413):
-                raise PRServiceHttpError(exc.code, err_code) from None
-            raise PRServiceUnavailableError(err_code, f"HTTP {exc.code}") from None
-        except (urllib.error.URLError, TimeoutError, OSError, UnicodeError, ValueError) as exc:
-            if eff_deadline - self._monotonic() <= 0:
+            conn.request(method, self._base_path + path, body=raw_body, headers=headers)
+            resp = conn.getresponse()
+            status = int(resp.status)
+            if 300 <= status < 400:
+                raise PRServiceUnavailableError("pr_service_redirect_refused", f"HTTP {status}")
+            if status >= 400:
+                err_code = f"http_{status}"
+                try:
+                    err_raw = self._read_bounded(resp, 8192, eff_deadline)
+                    err_doc = json.loads(err_raw.decode("utf-8"))
+                    if isinstance(err_doc, dict) and isinstance(err_doc.get("error"), str):
+                        err_code = err_doc["error"]
+                except PRServiceUnavailableError:
+                    raise
+                except Exception:
+                    pass
+                if status in (400, 404, 409, 410, 413):
+                    raise PRServiceHttpError(status, err_code)
+                raise PRServiceUnavailableError(err_code, f"HTTP {status}")
+            raw = self._read_bounded(resp, MAX_RESPONSE_BYTES + 1, eff_deadline)
+            if len(raw) > MAX_RESPONSE_BYTES:
+                raise PRServiceUnavailableError("pr_service_response_too_large")
+            parsed = json.loads(raw.decode("utf-8"))
+        except PRServiceUnavailableError:
+            raise
+        except (http.client.HTTPException, TimeoutError, OSError, UnicodeError, ValueError) as exc:
+            if eff_deadline - self._monotonic() <= 0 or "pr_service_deadline_exceeded" in str(exc):
                 raise PRServiceUnavailableError("pr_service_deadline_exceeded") from None
             raise PRServiceUnavailableError("pr_service_unreachable", str(exc)) from None
+        finally:
+            conn.close()
         if not isinstance(parsed, dict):
             raise PRServiceUnavailableError("pr_service_invalid_response")
         return parsed
