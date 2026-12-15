@@ -834,6 +834,18 @@ def test_incumbent_cli_heartbeats_succeed_beside_additional_anchor_while_new_cli
         worktree_id="example@anchor", repo="example", branch="main", pid=9994, role="worker", now=now + 61,
     ) == "reserved"
 
+    # 5. An older live CLI registered at a DIFFERENT directory cannot move into the occupied anchor!
+    other_dir = tmp_path / "other-checkout"
+    other_dir.mkdir()
+    assert tmp_db.register_live_session(
+        session_id="cli-older-elsewhere", machine=host, cwd=str(other_dir),
+        worktree_id="wt-other", repo="example", branch="main", pid=9996, role="worker", now=now - 60,
+    ) == "live"
+    assert tmp_db.register_live_session(
+        session_id="cli-older-elsewhere", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9996, role="worker", now=now + 160,
+    ) == "reserved"
+
 
 def test_expired_cli_heartbeat_with_unconcluded_head_blocks_replacement_while_orphan_permitted(
     tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
@@ -889,6 +901,50 @@ def test_expired_cli_heartbeat_with_unconcluded_head_blocks_replacement_while_or
     assert dir_only_blocked.value.code == "placement_assigned"
     assert dir_only_blocked.value.detail()["existing_session_id"] == "cli-disconnected-1"
     assert dir_only_blocked.value.detail()["worktree_id"] == "wt-exp-1"
+
+    # 1c. Directory-only creation MUST also refuse a pending-handoff-only head (active=False, occupied=True)!
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(
+            active=False, occupied=True,
+            head_session="cli-disconnected-1", state="pending-handoff", tracked=True,
+        ),
+    )
+    with pytest.raises(PlacementAdmissionError) as pending_blocked:
+        check_placement_before_start(
+            mgr,
+            SpawnTarget(
+                type="local", cwd=str(wt_dir), project=None,
+                worktree_id=None, explicit_cwd=True,
+            ),
+        )
+    assert pending_blocked.value.code == "placement_assigned"
+    assert pending_blocked.value.detail()["worktree_id"] == "wt-exp-1"
+
+    # 1d. Cheap SQLite rejection for a FRESH live CLI must NOT invoke resolve_head() at all!
+    head_calls: list[str] = []
+
+    def _record_head_call(wid: str) -> HeadInfo:
+        head_calls.append(wid)
+        return HeadInfo(active=False, occupied=False, tracked=True)
+
+    monkeypatch.setattr("agent_bridge.worktree_head.resolve_head", _record_head_call)
+    fresh_dir = tmp_path / "wt-fresh-cli"
+    fresh_dir.mkdir()
+    assert tmp_db.register_live_session(
+        session_id="cli-fresh-1", machine=host, cwd=str(fresh_dir),
+        worktree_id="wt-fresh-1", repo="example", branch="main", pid=9997, role="worker", now=time.time(),
+    ) == "live"
+    with pytest.raises(PlacementAdmissionError) as fresh_blocked:
+        check_placement_before_start(
+            mgr,
+            SpawnTarget(
+                type="local", cwd=str(fresh_dir), project="example",
+                worktree_id="wt-fresh-1", explicit_cwd=True,
+            ),
+        )
+    assert fresh_blocked.value.code == "placement_assigned"
+    assert head_calls == []
 
     # 2. Genuinely orphaned head (unknown to Bridge) is still permitted by the head guard.
     monkeypatch.setattr(
@@ -1032,6 +1088,154 @@ async def test_start_v2_session_guarded_tracks_same_key_siblings_and_cleans_up_c
         await tc
     assert tmp_db.get_session(reg_sid) is not None
     tmp_db.delete_session(reg_sid, release_ownership=True)
+
+
+def test_v2_end_persists_shadow_deletion_before_removing_registry_and_reconciles_interrupted_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shadow deletion failure keeps V2 registry entry retryable; interrupted startup reservations are reconciled."""
+    import asyncio
+    from test_core_v2_routes import _make_v2_client
+    from agent_bridge.placement_locality import reconcile_interrupted_v2_reservations
+
+    dir_end = tmp_path / "v2-end-retry"
+    dir_end.mkdir()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+        r1 = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-end-retry", "caller_id": "k-end-retry", "target_dir": str(dir_end)},
+        )
+        assert r1.status_code == 200, r1.text
+        sid = r1.json()["session_id"]
+
+        # Inject a transient SQLite delete_session failure on first end_session().
+        real_delete = db.delete_session
+        fail_once = {"hit": False}
+
+        def _flaky_delete(session_id: str, *, release_ownership: bool = False) -> None:
+            if session_id == sid and not fail_once["hit"]:
+                fail_once["hit"] = True
+                raise RuntimeError("injected shadow delete failure")
+            real_delete(session_id, release_ownership=release_ownership)
+
+        monkeypatch.setattr(db, "delete_session", _flaky_delete)
+        with pytest.raises(RuntimeError, match="injected shadow delete failure"):
+            asyncio.run(facade.end_session(sid, force=True))
+        # Registry entry MUST remain intact so retrying end_session works!
+        assert facade._registry.get(sid) is not None
+        assert db.get_session(sid) is not None
+
+        # Retry succeeds and releases both SQLite shadow row and V2 registry entry.
+        asyncio.run(facade.end_session(sid, force=True))
+        assert facade._registry.get(sid) is None
+        assert db.get_session(sid) is None
+
+        # Interrupted pre-registration _core_v2_owned STARTING row is reconciled on startup.
+        dir_int = tmp_path / "v2-interrupted"
+        dir_int.mkdir()
+        shadow = SpawnTarget(
+            type="local", cwd=str(dir_int), project="example",
+            explicit_cwd=True, venue={"_core_v2_owned": True},
+        )
+        db.create_session(
+            "v2-interrupted-1", "v2-interrupted-1", "example", str(dir_int),
+            "local", "starting", time.time(), target_json=shadow.to_json(),
+            placement_explicit_dir=norm_path(str(dir_int)),
+        )
+        assert db.get_session("v2-interrupted-1") is not None
+        assert reconcile_interrupted_v2_reservations(facade) == 1
+        assert db.get_session("v2-interrupted-1") is None
+        r2 = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-after-reconcile", "caller_id": "k-after-reconcile", "target_dir": str(dir_int)},
+        )
+        assert r2.status_code == 200, r2.text
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_v2_handoff_end_successor_allows_new_key_and_avoids_repeated_dir_key_probes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ending a V2 handoff successor frees placement despite stopped predecessor; V2 creates reuse cached/persisted dir keys."""
+    import asyncio
+    import threading
+    import agent_bridge.placement_admission as pa
+    from agent_bridge.placement_locality import verify_stale_cli_heads_async
+    from agent_bridge.worktree_head import HeadInfo
+    from test_core_v2_routes import _make_v2_client
+
+    dir_ho = tmp_path / "v2-handoff-end"
+    dir_ho.mkdir()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        # 1. Handoff A -> B -> explicitly end B -> new-key create in same directory MUST succeed!
+        r1 = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-ho-a", "caller_id": "k-ho-a", "target_dir": str(dir_ho)},
+        )
+        assert r1.status_code == 200, r1.text
+        sid_a = r1.json()["session_id"]
+        succ = asyncio.run(facade.handoff_session(sid_a, reason="rotate"))
+        sid_b = succ.session_id
+        asyncio.run(facade.end_session(sid_b, force=True))
+        r_new = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-ho-fresh", "caller_id": "k-ho-fresh", "target_dir": str(dir_ho)},
+        )
+        assert r_new.status_code == 200, r_new.text
+
+        # 2. Retained stopped local V2 records do not trigger repeated _dir_keys() FS probes on new creates.
+        retained_dirs: list[Path] = []
+        for idx in range(5):
+            d = tmp_path / f"v2-retained-{idx}"
+            d.mkdir()
+            retained_dirs.append(d)
+            rr = client.post(
+                "/api/v1/sessions/workspace-creations",
+                json={"creation_key": f"k-ret-{idx}", "caller_id": f"k-ret-{idx}", "target_dir": str(d)},
+            )
+            assert rr.status_code == 200, rr.text
+            asyncio.run(facade.stop_session(rr.json()["session_id"]))
+
+        probed: list[str] = []
+        real_dir_keys = pa._dir_keys
+
+        def _counting_dir_keys(raw: str | None) -> frozenset[str]:
+            if raw:
+                probed.append(str(raw))
+            return real_dir_keys(raw)
+
+        monkeypatch.setattr(pa, "_dir_keys", _counting_dir_keys)
+        fresh_v2 = tmp_path / "v2-brand-new"
+        fresh_v2.mkdir()
+        r_probe = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-probe-1", "caller_id": "k-probe-1", "target_dir": str(fresh_v2)},
+        )
+        assert r_probe.status_code == 200, r_probe.text
+        assert not any("v2-retained-" in p for p in probed), probed
+
+        # 3. verify_stale_cli_heads_async runs resolve_head off the event loop and reuses head_cache.
+        loop_tid = threading.get_ident()
+        observed_tids: list[int] = []
+
+        def _record_tid(_wid: str) -> HeadInfo:
+            observed_tids.append(threading.get_ident())
+            return HeadInfo(active=False, occupied=False, tracked=True)
+
+        monkeypatch.setattr("agent_bridge.worktree_head.resolve_head", _record_tid)
+        cache: dict[str, Any] = {}
+        asyncio.run(verify_stale_cli_heads_async({"wt-offloop": {"cli-stale"}}, head_cache=cache))
+        assert len(observed_tids) == 1 and observed_tids[0] != loop_tid
+        asyncio.run(verify_stale_cli_heads_async({"wt-offloop": {"cli-stale"}}, head_cache=cache))
+        assert len(observed_tids) == 1
+    finally:
+        client.__exit__(None, None, None)
+
 
 
 

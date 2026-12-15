@@ -98,6 +98,9 @@ class CoreV2SessionFacade(
         self._register_lock = asyncio.Lock()
         self._closed = False
         self._hook_legacy_drain_gate()
+        from agent_bridge.placement_locality import reconcile_interrupted_v2_reservations
+
+        reconcile_interrupted_v2_reservations(self)
 
     def _hook_legacy_drain_gate(self) -> None:
         """Wake queued v2 prompts whenever the shared drain gate closes (including watchdog)."""
@@ -848,6 +851,9 @@ class CoreV2SessionFacade(
         self._flush_meta_patches_sync()
         final_view = self._view_from_record(self._require_record(sid), snapshot=snap)
         final_view.status = SessionStatus.ENDED
+        db = self._legacy_db()
+        if db is not None and callable(getattr(db, "delete_session", None)):
+            db.delete_session(sid, release_ownership=True)
         self._registry.remove_session(sid)
         self._engine.unregister_session(sid)
         self._transports.pop(sid, None)
@@ -860,10 +866,6 @@ class CoreV2SessionFacade(
         self._pending_meta_patches.pop(sid, None)
         self._crossed_thresholds.pop(sid, None)
         self._adopted_hosts.discard(sid)
-        db = self._legacy_db()
-        if db is not None and callable(getattr(db, "delete_session", None)):
-            with contextlib.suppress(Exception):
-                db.delete_session(sid, release_ownership=True)
         return final_view
 
     async def end_session(

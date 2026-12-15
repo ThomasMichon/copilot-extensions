@@ -694,10 +694,12 @@ def check_placement_before_start(
     allow_additional_anchor: bool = False,
     agent_name: str | None = None,
     resolved_dir: str | None = None,
-) -> None:
+    head_cache: dict[str, Any] | None = None,
+    defer_head_check: bool = False,
+) -> dict[str, set[str]]:
     """Fail fast before local plugin preparation or spawn side effects."""
     if target.type != "local":
-        return
+        return {}
     if not placement_anchor_dir and not allow_additional_anchor and not target.uses_worktree_owner:
         resolver = getattr(manager, "_resolver", None)
         if resolver is not None:
@@ -733,7 +735,7 @@ def check_placement_before_start(
     explicit_dir = canonical_placement_dir(candidate_dir) if explicit_keys else None
     anchor_keys = _dir_keys(placement_anchor_dir) if placement_anchor_dir else frozenset()
     if not worktree_id and not explicit_keys and not anchor_keys:
-        return
+        return {}
     exclude = {sid for sid in exclude_session_ids if sid}
     target_keys = explicit_keys | anchor_keys
     sess_overrides = prepare_managed_session_canonical_dirs(manager.db, target_keys=target_keys)
@@ -810,50 +812,8 @@ def check_placement_before_start(
         foreign_machines=foreign_hosts,
         target_keys=target_keys,
     )
-    if not allow_additional_anchor:
-        stale_by_wt: dict[str, set[str]] = {}
-        if worktree_id:
-            for row in manager.db.execute_read(
-                "SELECT session_id, machine, venue FROM live_sessions "
-                "WHERE worktree_id = ? AND status != 'taken-over'",
-                (worktree_id,),
-            ):
-                if row["session_id"] not in exclude and _is_local_live_row(
-                    dict(row), local_host, foreign_machines=foreign_hosts,
-                ):
-                    stale_by_wt.setdefault(worktree_id, set()).add(row["session_id"])
-        if target_keys:
-            for row in manager.db.execute_read(
-                "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue "
-                "FROM live_sessions WHERE worktree_id IS NOT NULL AND status != 'taken-over'",
-            ):
-                r_wt = row["worktree_id"]
-                if not r_wt or row["session_id"] in exclude or not _is_local_live_row(
-                    dict(row), local_host, foreign_machines=foreign_hosts,
-                ):
-                    continue
-                r_dirs = {
-                    d for d in (
-                        lexical_path_key(row["cwd"]),
-                        lexical_path_key(row["canonical_cwd"]),
-                        lexical_path_key(live_overrides.get(row["session_id"])),
-                    ) if d is not None
-                }
-                if r_dirs & target_keys:
-                    stale_by_wt.setdefault(r_wt, set()).add(row["session_id"])
-        if stale_by_wt:
-            from .worktree_head import resolve_head
-
-            for check_wt, candidates in stale_by_wt.items():
-                head = resolve_head(check_wt)
-                if head.active and head.head_session in candidates:
-                    raise PlacementAdmissionError(
-                        "placement_assigned",
-                        f"Workspace {check_wt} has an unconcluded CLI session ({head.head_session}); "
-                        "attach/resume or explicitly end it before creating another",
-                        worktree_id=check_wt,
-                        existing_session_id=head.head_session,
-                    )
+    # Run cheap SQLite admission first so fresh live/wedged registrations and assigned
+    # bridges fail immediately without spawning external Worktrees head queries.
     with manager.db._write_lock:
         conn = manager.db._get_conn()
         assert_placement_free_in_tx(
@@ -873,6 +833,23 @@ def check_placement_before_start(
             live_canonical_overrides=live_overrides,
             session_canonical_overrides=sess_overrides,
         )
+    if allow_additional_anchor:
+        return {}
+    from .placement_locality import find_stale_cli_worktree_candidates, verify_stale_cli_heads
+
+    stale_by_wt = find_stale_cli_worktree_candidates(
+        manager.db,
+        worktree_id=worktree_id,
+        target_keys=target_keys,
+        exclude=exclude,
+        local_host=local_host,
+        foreign_hosts=foreign_hosts,
+        live_overrides=live_overrides,
+    )
+    if defer_head_check:
+        return stale_by_wt
+    verify_stale_cli_heads(stale_by_wt, head_cache=head_cache)
+    return {}
 
 
 def enforce_anchor_policy(

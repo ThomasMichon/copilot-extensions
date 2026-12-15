@@ -241,6 +241,7 @@ def make_pre_plugin_placement_check(
     placement_anchor_dir: str | None,
     allow_additional_anchor: bool,
     agent_name: str | None,
+    head_cache: dict[str, Any] | None = None,
 ) -> Any:
     """Return a pre-plugin-preparation callback checking resolved checkout placement."""
     from .placement_admission import check_placement_before_start
@@ -255,6 +256,7 @@ def make_pre_plugin_placement_check(
                 allow_additional_anchor=allow_additional_anchor,
                 agent_name=agent_name,
                 resolved_dir=work_dir,
+                head_cache=head_cache,
             )
 
     return _check
@@ -269,6 +271,7 @@ async def prepare_local_launch_guarded(
     placement_anchor_dir: str | None,
     allow_additional_anchor: bool,
     agent_name: str | None,
+    head_cache: dict[str, Any] | None = None,
 ) -> Any:
     """Invoke ``local_launch_preparation.prepare`` with pre-plugin placement admission."""
     import inspect
@@ -281,6 +284,7 @@ async def prepare_local_launch_guarded(
         placement_anchor_dir=placement_anchor_dir,
         allow_additional_anchor=allow_additional_anchor,
         agent_name=agent_name,
+        head_cache=head_cache,
     )
     try:
         sig = inspect.signature(prepare)
@@ -704,6 +708,7 @@ def reserve_v2_local_placement(
     placement_anchor_dir: str | None,
     allow_additional_anchor: bool,
     existing_session_id: str | None = None,
+    head_cache: dict[str, Any] | None = None,
 ) -> str:
     """Atomically admit and reserve a local placement for a new keyed ``core_v2`` session."""
     from dataclasses import replace as _replace
@@ -714,6 +719,7 @@ def reserve_v2_local_placement(
         check_placement_before_start,
         start_placement_kwargs,
     )
+    from .placement_locality import v2_record_dir_keys, v2_record_is_superseded_inactive
 
     exclude = (existing_session_id,) if existing_session_id else ()
     legacy = getattr(facade, "_legacy", None)
@@ -725,13 +731,17 @@ def reserve_v2_local_placement(
             placement_anchor_dir=placement_anchor_dir,
             allow_additional_anchor=allow_additional_anchor,
             agent_name=agent_name,
+            head_cache=head_cache,
         )
+    db = facade._legacy_db()
     target_keys = _dir_keys(placement_anchor_dir or target.cwd)
     if not allow_additional_anchor:
         for rec in facade._registry.list_all():
             if rec.session_id in exclude or not str(rec.venue_id).startswith("local"):
                 continue
-            rec_keys = _dir_keys(rec.cwd)
+            if v2_record_is_superseded_inactive(rec, db):
+                continue
+            rec_keys = v2_record_dir_keys(facade, rec, db, target_keys)
             if target_keys and bool(rec_keys & target_keys):
                 raise PlacementAdmissionError(
                     "placement_assigned",
@@ -742,7 +752,6 @@ def reserve_v2_local_placement(
                     existing_status=rec.state.value,
                 )
     sid = existing_session_id or f"v2-{_uuid.uuid4().hex[:12]}"
-    db = facade._legacy_db()
     if db is not None and legacy is not None and db.get_session(sid) is None:
         venue = dict(target.venue) if isinstance(target.venue, dict) else {}
         venue["_core_v2_owned"] = True
@@ -890,6 +899,20 @@ async def start_v2_session_guarded(
     inflight: dict[str, int] = facade.__dict__.setdefault("_v2_guarded_start_inflight", {})
     reserved_sid: str | None = None
     if target.type == "local":
+        head_cache: dict[str, Any] = {}
+        legacy = getattr(facade, "_legacy", None)
+        if legacy is not None:
+            from .placement_admission import check_placement_before_start
+            from .placement_locality import verify_stale_cli_heads_async
+
+            exclude = (existing_session_id,) if existing_session_id else ()
+            stale_heads = check_placement_before_start(
+                legacy, target, exclude_session_ids=exclude, placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor, agent_name=agent_name,
+                head_cache=head_cache, defer_head_check=True,
+            )
+            if stale_heads:
+                await verify_stale_cli_heads_async(stale_heads, head_cache=head_cache)
         reserved_sid = reserve_v2_local_placement(
             facade,
             target,
@@ -899,6 +922,7 @@ async def start_v2_session_guarded(
             placement_anchor_dir=placement_anchor_dir,
             allow_additional_anchor=allow_additional_anchor,
             existing_session_id=existing_session_id,
+            head_cache=head_cache,
         )
         inflight[reserved_sid] = inflight.get(reserved_sid, 0) + 1
     succeeded = False

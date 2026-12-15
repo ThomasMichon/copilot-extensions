@@ -229,3 +229,250 @@ async def preflight_anchor_target_before_resolve(
             if all(not str(qualified).startswith("admin:") for qualified, _, _ in candidates):
                 raise _refuse()
 
+
+def find_stale_cli_worktree_candidates(
+    db: Any,
+    *,
+    worktree_id: str | None,
+    target_keys: frozenset[str],
+    exclude: set[str],
+    local_host: str,
+    foreign_hosts: frozenset[str],
+    live_overrides: Mapping[str, str],
+    now: float | None = None,
+) -> dict[str, set[str]]:
+    """Collect non-fresh local CLI rows (e.g. expired) whose Worktrees head may still block creation."""
+    import time
+
+    from .db_core import LIVE_SESSION_STALE_SECONDS, live_session_is_fresh
+    from .placement_admission import lexical_path_key
+
+    ts = time.time() if now is None else float(now)
+    stale_by_wt: dict[str, set[str]] = {}
+    if worktree_id:
+        for row in db.execute_read(
+            "SELECT session_id, status, updated_at, pid, machine, venue FROM live_sessions "
+            "WHERE worktree_id = ? AND status != 'taken-over'",
+            (worktree_id,),
+        ):
+            r_dict = dict(row)
+            if (
+                row["session_id"] not in exclude
+                and _is_local_live_row(r_dict, local_host, foreign_machines=foreign_hosts)
+                and not live_session_is_fresh(r_dict, ts, LIVE_SESSION_STALE_SECONDS)
+            ):
+                stale_by_wt.setdefault(worktree_id, set()).add(row["session_id"])
+    if target_keys:
+        for row in db.execute_read(
+            "SELECT session_id, worktree_id, cwd, canonical_cwd, status, updated_at, pid, machine, venue "
+            "FROM live_sessions WHERE worktree_id IS NOT NULL AND status != 'taken-over'",
+        ):
+            r_wt = row["worktree_id"]
+            r_dict = dict(row)
+            if (
+                not r_wt
+                or row["session_id"] in exclude
+                or not _is_local_live_row(r_dict, local_host, foreign_machines=foreign_hosts)
+                or live_session_is_fresh(r_dict, ts, LIVE_SESSION_STALE_SECONDS)
+            ):
+                continue
+            r_dirs = {
+                d for d in (
+                    lexical_path_key(row["cwd"]),
+                    lexical_path_key(row["canonical_cwd"]),
+                    lexical_path_key(live_overrides.get(row["session_id"])),
+                ) if d is not None
+            }
+            if r_dirs & target_keys:
+                stale_by_wt.setdefault(r_wt, set()).add(row["session_id"])
+    return stale_by_wt
+
+
+def verify_stale_cli_heads(
+    stale_by_wt: Mapping[str, set[str]],
+    *,
+    head_cache: dict[str, Any] | None = None,
+) -> None:
+    """Resolve Worktrees heads (reusing ``head_cache``) and refuse pending handoffs or active heads."""
+    if not stale_by_wt:
+        return
+    from .placement_admission import PlacementAdmissionError
+    from .worktree_head import resolve_head
+
+    cache = head_cache if head_cache is not None else {}
+    for check_wt, candidates in stale_by_wt.items():
+        head = cache.get(check_wt)
+        if head is None:
+            head = resolve_head(check_wt)
+            cache[check_wt] = head
+        if getattr(head, "pending_handoff", False):
+            raise PlacementAdmissionError(
+                "placement_assigned",
+                f"Workspace {check_wt} has a pending handoff; wait for handoff completion before creating another",
+                worktree_id=check_wt,
+                existing_session_id=getattr(head, "head_session", None),
+            )
+        if getattr(head, "active", False) and getattr(head, "head_session", None) in candidates:
+            raise PlacementAdmissionError(
+                "placement_assigned",
+                f"Workspace {check_wt} has an unconcluded CLI session ({head.head_session}); "
+                "attach/resume or explicitly end it before creating another",
+                worktree_id=check_wt,
+                existing_session_id=head.head_session,
+            )
+
+
+async def verify_stale_cli_heads_async(
+    stale_by_wt: Mapping[str, set[str]],
+    *,
+    head_cache: dict[str, Any] | None = None,
+) -> None:
+    """Run Worktrees head checks off the async event loop when uncached subprocess calls are needed."""
+    import asyncio
+
+    if not stale_by_wt:
+        return
+    if head_cache is not None and all(wt in head_cache for wt in stale_by_wt):
+        verify_stale_cli_heads(stale_by_wt, head_cache=head_cache)
+        return
+    await asyncio.to_thread(verify_stale_cli_heads, stale_by_wt, head_cache=head_cache)
+
+
+async def check_placement_before_start_async(
+    manager: Any,
+    target: Any,
+    *,
+    exclude_session_ids: tuple[str, ...] = (),
+    placement_anchor_dir: str | None = None,
+    allow_additional_anchor: bool = False,
+    agent_name: str | None = None,
+    head_cache: dict[str, Any] | None = None,
+) -> None:
+    """Run cheap SQLite placement check, then offload any stale-CLI head queries off the event loop."""
+    from .placement_admission import check_placement_before_start
+
+    stale = check_placement_before_start(
+        manager,
+        target,
+        exclude_session_ids=exclude_session_ids,
+        placement_anchor_dir=placement_anchor_dir,
+        allow_additional_anchor=allow_additional_anchor,
+        agent_name=agent_name,
+        head_cache=head_cache,
+        defer_head_check=True,
+    )
+    if stale:
+        await verify_stale_cli_heads_async(stale, head_cache=head_cache)
+
+
+def v2_record_is_superseded_inactive(rec: Any, db: Any) -> bool:
+    """Return True when a stopped V2 record was superseded by a handoff and not explicitly reactivated."""
+    from .placement_admission import _is_reactivated_row
+
+    state_val = getattr(getattr(rec, "state", None), "value", None)
+    if state_val != "stopped":
+        return False
+    meta = getattr(rec, "metadata", None) or {}
+    db_row = db.get_session(rec.session_id) if db is not None else None
+    has_successor = bool(
+        meta.get("successor_session_id")
+        or meta.get("successor_id")
+        or (db_row is not None and db_row.get("successor_id"))
+    )
+    if not has_successor:
+        return False
+    if db_row is not None and (
+        db_row.get("status") in {"created", "starting", "running", "idle"}
+        or _is_reactivated_row(db_row)
+    ):
+        return False
+    return True
+
+
+def v2_record_dir_keys(
+    facade: Any,
+    rec: Any,
+    db: Any,
+    target_keys: frozenset[str],
+) -> frozenset[str]:
+    """Return placement directory keys for a V2 record without repeating synchronous FS walks."""
+    import json
+
+    from .placement_admission import _dir_keys, lexical_path_key
+    from .placement_resume import _is_descendant_of_any
+
+    raw_cwd = getattr(rec, "cwd", None)
+    lex_cwd = lexical_path_key(raw_cwd)
+    # Reuse persisted placement_dir from SQLite when available (zero realpath/.git probes),
+    # re-probing only if the record lies strictly beneath target_keys (post-create Git init).
+    db_row = db.get_session(rec.session_id) if db is not None else None
+    persisted: str | None = None
+    if db_row is not None:
+        raw_cfg = db_row.get("config_json")
+        if isinstance(raw_cfg, str) and "placement_dir" in raw_cfg:
+            try:
+                cfg_obj = json.loads(raw_cfg)
+                if isinstance(cfg_obj, dict) and isinstance(cfg_obj.get("placement_dir"), str):
+                    persisted = lexical_path_key(cfg_obj["placement_dir"])
+            except Exception:
+                persisted = None
+    needs_descendant_probe = bool(
+        target_keys
+        and (
+            _is_descendant_of_any(lex_cwd, target_keys)
+            or _is_descendant_of_any(persisted, target_keys)
+        )
+    )
+    if persisted and not needs_descendant_probe:
+        return frozenset(k for k in (persisted, lex_cwd) if k)
+
+    cache: dict[tuple[str, str], frozenset[str]] = facade.__dict__.setdefault(
+        "_v2_record_dir_keys_cache", {}
+    )
+    cache_key = (str(rec.session_id), str(raw_cwd or ""))
+    if not needs_descendant_probe and cache_key in cache:
+        return cache[cache_key]
+    keys = _dir_keys(raw_cwd)
+    if persisted:
+        keys = keys | frozenset({persisted})
+    if len(cache) >= 256:
+        cache.clear()
+    cache[cache_key] = keys
+    return keys
+
+
+def reconcile_interrupted_v2_reservations(facade: Any) -> int:
+    """Release interrupted pre-registration ``_core_v2_owned`` STARTING rows missing from V2 registry."""
+    import contextlib
+    import json
+
+    db = facade._legacy_db() if hasattr(facade, "_legacy_db") else None
+    if db is None:
+        return 0
+    released = 0
+    try:
+        rows = db.execute_read(
+            "SELECT id, target_json FROM sessions WHERE status = 'starting' AND target_type = 'local'"
+        )
+    except Exception:
+        return 0
+    for row in rows:
+        sid = row["id"]
+        raw_target = row["target_json"]
+        if not sid or not isinstance(raw_target, str) or "_core_v2_owned" not in raw_target:
+            continue
+        try:
+            target_obj = json.loads(raw_target)
+            venue = target_obj.get("venue") if isinstance(target_obj, dict) else None
+        except Exception:
+            continue
+        if not (isinstance(venue, dict) and venue.get("_core_v2_owned") is True):
+            continue
+        if facade._registry.get(sid) is not None:
+            continue
+        with contextlib.suppress(Exception):
+            db.delete_session(sid, release_ownership=True)
+            released += 1
+    return released
+
+
