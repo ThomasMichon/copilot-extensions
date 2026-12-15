@@ -804,6 +804,9 @@ class CoreV2SessionFacade(
             )
         actor = await self._ensure_actor_for_record(record)
         if not force:
+            if _automatic_reap and (sid in self._reattach_pending or sid in self._adopted_hosts):
+                from agent_bridge.session_manager import SessionBusyError
+                raise SessionBusyError(sid, ["reattach_pending" if sid in self._reattach_pending else "adopted_turn"])
             busy_items = self._active_async_busy_items(sid, actor)
             if busy_items:
                 from agent_bridge.session_manager import SessionBusyError
@@ -855,6 +858,7 @@ class CoreV2SessionFacade(
                 self._sync_record(snap, background_recovery_enabled=bg_recovery)
             else:
                 snap = await actor.stop(dedup_key=dedup_key)
+                self._event_log_for(sid).append("host_child_retired", {"launch_id": record.launch_id})
                 self._adopted_hosts.discard(sid)
                 self._reattach_pending.discard(sid)
                 self._sync_record(snap, background_recovery_enabled=False)

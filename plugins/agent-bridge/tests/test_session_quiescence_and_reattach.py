@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -315,13 +316,30 @@ def test_acp_client_tracks_background_shells_and_schedules() -> None:
     assert client.active_background_shells == ["sh-42"]
     assert client.has_active_background_tasks is True
 
-    # Detached background shell does NOT block quiescence.
+    # Detached background shell stays excluded even after a subsequent read_bash running report!
     _emit_settled_tool(
         client,
         tool_call_id="tc-sh-det",
         title="bash",
         raw_input={"command": "serve", "mode": "async", "detach": True},
         output_text="Command started in background with shellId: sh-detached",
+    )
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-sh-det-read",
+        title="read_bash",
+        raw_input={"shellId": "sh-detached"},
+        output_text="<shellId: sh-detached running>",
+    )
+    assert client.active_background_shells == ["sh-42"]
+
+    # Non-shell tools (view/grep) quoting shell launch or completion text MUST be ignored!
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-view-launch",
+        title="view",
+        raw_input={"path": "/tmp/test.py"},
+        output_text="Command started in background with shellId: sh-phantom\n<shellId: sh-42 completed with exit code 0>",
     )
     assert client.active_background_shells == ["sh-42"]
 
@@ -609,4 +627,119 @@ async def test_legacy_session_conditional_stop_succeeds_when_quiescent(tmp_path:
 
     await mgr.stop_session(sid, force=False, reap_host=True, if_quiescent=True)
     assert sess.status == SessionStatus.STOPPED
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_round2_guards_placement_incomplete_connect_reap_resume_legacy_history_and_retire(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Covers Round-2 review invariants: placement guard, incomplete connect, auto-reap fence,
+    explicit resume restoration, legacy tool_call history restoration, and host_child_retired reset."""
+    from agent_bridge import hosting_policy, placement_resume
+    from agent_bridge.session_manager import SessionBusyError
+
+    # 1. Placement conflict on heartbeat retry refuses attach and preserves reattach_pending.
+    sid_place = "v2-place-guard"
+    reg = SessionRegistryStore(tmp_path / "reg.db")
+    _seed_record(reg, tmp_path, sid_place, state=SessionState.IDLE, bg_recovery=True)
+    host = _InspectableHost(turn_in_flight=False, turn_tracking_reliable=True)
+    transport = _Transport(live_regs=[HostRegistration(sid_place, _LAUNCH_A, 52000, 4242, 10, _BOOT_ID)])
+    facade = _make_facade(tmp_path, reg, host, transport)
+    facade.mark_startup_reattach_pending()
+
+    @contextlib.contextmanager
+    def _deny_placement(*_a: Any, **_kw: Any) -> Any:
+        raise RuntimeError("workspace owned by another session")
+        yield
+
+    monkeypatch.setattr(placement_resume, "v2_resume_placement_guard", _deny_placement)
+    assert await inspect_adopted_hosts_due(facade, budget_seconds=1.0) == []
+    assert sid_place in facade._reattach_pending
+
+    # 2. Automatic idle reap (_automatic_reap=True) is refused while reattach_pending.
+    with pytest.raises(SessionBusyError):
+        await facade.stop_session(sid_place, force=False, reap_host=True, _automatic_reap=True)
+    assert len(transport.live_regs) == 1
+
+    # 3. Incomplete ACP driver connect keeps sid in _reattach_pending until connect succeeds.
+    monkeypatch.setattr(placement_resume, "v2_resume_placement_guard", lambda *_a, **_kw: contextlib.nullcontext())
+    sid_conn = "v2-conn-fail"
+    _seed_record(reg, tmp_path, sid_conn, state=SessionState.IDLE, bg_recovery=True)
+    transport.live_regs.append(HostRegistration(sid_conn, _LAUNCH_A, 52001, 4243, 10, _BOOT_ID))
+
+    class _FlakyConnectDriver(_FakeDriver):
+        fail_connect: bool = True
+
+        async def connect(self, *, adopt: bool = False) -> str:
+            if self.fail_connect:
+                raise TimeoutError("acp handshake timed out")
+            return await super().connect(adopt=adopt)
+
+    flaky_drivers: list[_FlakyConnectDriver] = []
+
+    async def _attach_conn(_h: str, _p: int, _r: HostRegistration, _t: Any) -> _Attachment:
+        return _Attachment(client=host)
+
+    def _make_flaky(conn: ConnectedHost) -> _FlakyConnectDriver:
+        drv = _FlakyConnectDriver(conn)
+        flaky_drivers.append(drv)
+        return drv
+
+    eng_conn = SessionEngine(
+        tmp_path / "ops_conn.db",
+        reconciler=RegistrationReconciler(attach_fn=_attach_conn),
+        driver_factory=_make_flaky,
+    )
+    f_conn = CoreV2SessionFacade(
+        legacy_manager=_LegacyStub(), engine=eng_conn, registry=reg,
+        transport_factory=lambda _s, _m: transport, enabled=True,
+    )
+    f_conn._reattach_pending.add(sid_conn)
+    await f_conn.reattach_session_hosts(remote_recovery_timeout=1.0)
+    assert sid_conn in f_conn._reattach_pending  # connect failed -> MUST stay pending!
+
+    # 4. Legacy pre-upgrade tool_call_start/tool_call_update history + explicit detach/resume + retire boundary.
+    db = Database(tmp_path / "upgrade.db")
+    reg_u = SessionRegistryStore(tmp_path / "reg_u.db")
+    sid_u = "v2-upgrade-resume"
+    _seed_record(reg_u, tmp_path, sid_u, state=SessionState.IDLE, bg_recovery=True)
+    t_u = _Transport(live_regs=[HostRegistration(sid_u, _LAUNCH_A, 52002, 4244, 10, _BOOT_ID)])
+    f_u1 = _make_facade(tmp_path, reg_u, host, t_u, db=db)
+    ev = f_u1._event_log_for(sid_u)
+    # Seed ONLY legacy tool_call_start/tool_call_update events (no explicit shell/schedule events)
+    # PLUS a detached shell launch followed by read_bash running.
+    ev.append("tool_call_start", {"tool_call_id": "t1", "title": "bash", "raw_input": {"command": "w", "mode": "async"}})
+    ev.append("tool_call_update", {"tool_call_id": "t1", "status": "completed", "content": [], "raw_output": "Command started in background with shellId: sh-legacy"})
+    ev.append("tool_call_start", {"tool_call_id": "t2", "title": "bash", "raw_input": {"command": "srv", "mode": "async", "detach": True}})
+    ev.append("tool_call_update", {"tool_call_id": "t2", "status": "completed", "content": [], "raw_output": "Command started in background with shellId: sh-det-u"})
+    ev.append("tool_call_start", {"tool_call_id": "t3", "title": "read_bash", "raw_input": {"shellId": "sh-det-u"}})
+    ev.append("tool_call_update", {"tool_call_id": "t3", "status": "completed", "content": [], "raw_output": "<shellId: sh-det-u running>"})
+    ev.append("tool_call_start", {"tool_call_id": "t4", "title": "manage_schedule", "raw_input": {"action": "create", "interval": "5m", "prompt": "p"}})
+    ev.append("tool_call_update", {"tool_call_id": "t4", "status": "completed", "content": [], "raw_output": {"id": 21}})
+    db.flush()
+
+    # Explicit resume_session() against surviving Host restores legacy obligations (excluding detached shell).
+    async def _allow_host(*_a: Any, **_kw: Any) -> None:
+        return None
+
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", _allow_host)
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    fresh_u = AcpClient()
+    f_u2 = _make_facade(tmp_path, reg_u, host, t_u, db=db, acp_client=fresh_u)
+    view_resumed = await f_u2.resume_session(sid_u, drain=False)
+    assert view_resumed.active_background_shells == ["sh-legacy"]
+    assert view_resumed.active_schedules == ["21"]
+
+    # Force reap_host=True emits host_child_retired -> fresh Host restart must NOT resurrect old work!
+    await f_u2.stop_session(sid_u, force=True, reap_host=True)
+    db.flush()
+    t_u.live_regs = [HostRegistration(sid_u, "b" * 32, 52003, 4245, 11, _BOOT_ID)]
+    reg_u.update_runtime(sid_u, state=SessionState.IDLE, launch_id="b" * 32, last_acked=0, background_recovery_enabled=True)
+    fresh_u3 = AcpClient()
+    f_u3 = _make_facade(tmp_path, reg_u, host, t_u, db=db, acp_client=fresh_u3)
+    assert await f_u3.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+    assert fresh_u3.active_background_shells == []
+    assert fresh_u3.active_schedules == []
     db.close()

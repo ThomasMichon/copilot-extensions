@@ -687,49 +687,33 @@ class HttpKeyedBridgeClient:
         """Query live session status; returns ``None`` on 404, raises on transport/5xx errors."""
         quoted = urllib.parse.quote(bridge_session_id, safe="")
         code, body = self._request_json(
-            "GET",
-            f"/api/v1/sessions/{quoted}",
-            allow_statuses=frozenset({404}),
-            settle_404_on_discovered=True,
+            "GET", f"/api/v1/sessions/{quoted}", allow_statuses=frozenset({404}), settle_404_on_discovered=True,
         )
         if code == 404:
             return None
         if not isinstance(body, dict) or not body.get("status"):
-            raise BridgeAdapterError(
-                f"agent-bridge GET /api/v1/sessions/{bridge_session_id} returned invalid payload"
-            )
+            raise BridgeAdapterError(f"agent-bridge GET /api/v1/sessions/{bridge_session_id} returned invalid payload")
         return _parse_session_status_body(body, bridge_session_id)
 
     def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
         """Return whether Bridge still holds queued undelivered prompts for ``bridge_session_id``."""
         quoted = urllib.parse.quote(bridge_session_id, safe="")
         code, body = self._request_json(
-            "GET",
-            f"/api/v1/sessions/{quoted}/queue",
-            allow_statuses=frozenset({404}),
-            settle_404_on_discovered=True,
+            "GET", f"/api/v1/sessions/{quoted}/queue", allow_statuses=frozenset({404}), settle_404_on_discovered=True,
         )
         if code == 404:
             return False
         if not isinstance(body, dict) or not isinstance(body.get("pending"), list):
-            raise BridgeAdapterError(
-                f"agent-bridge GET /api/v1/sessions/{bridge_session_id}/queue returned invalid payload"
-            )
+            raise BridgeAdapterError(f"agent-bridge GET /api/v1/sessions/{bridge_session_id}/queue returned invalid payload")
         return len(body["pending"]) > 0
 
     def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
         """Idempotently end ``bridge_session_id`` (204/200/404 all confirm stopped)."""
-        _ = dedup_key  # DELETE ?force=true is inherently idempotent on bridge_session_id.
+        _ = dedup_key
         quoted = urllib.parse.quote(bridge_session_id, safe="")
-        self._request_json(
-            "DELETE",
-            f"/api/v1/sessions/{quoted}?force=true",
-            allow_statuses=frozenset({404}),
-            settle_404_on_discovered=True,
-        )
+        self._request_json("DELETE", f"/api/v1/sessions/{quoted}?force=true", allow_statuses=frozenset({404}), settle_404_on_discovered=True)
 
     def _supports_quiescent_stop(self) -> bool:
-        """Query ``/health`` once per cached connection to confirm ``quiescent_stop == 1``."""
         conn = self._connection()
         if conn.quiescent_stop_supported is not None:
             return conn.quiescent_stop_supported
@@ -741,22 +725,33 @@ class HttpKeyedBridgeClient:
                 self._cached_conn = replace(conn, quiescent_stop_supported=supported)
         return supported
 
-    def park_session(
-        self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False,
-    ) -> None:
+    def _rediscover_after_404(self, conn: _CachedConnection) -> bool:
+        if conn.config_dir is None or self._explicit_base_url is not None:
+            return False
+        self._invalidate_connection()
+        if self._connection().base_url != conn.base_url:
+            return True
+        if self._cutover_settle_s > 0.0:
+            self._sleep_fn(self._cutover_settle_s)
+            self._invalidate_connection()
+            return self._connection().base_url != conn.base_url
+        return False
+
+    def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
         """Non-forced stop preserving native conversation; raises ``BridgeSessionBusyError`` on 409/unsupported."""
         _ = dedup_key
-        if if_quiescent and not self._supports_quiescent_stop():
-            raise BridgeSessionBusyError(f"agent-bridge lacks quiescent_stop; skipping park of {bridge_session_id!r}")
         quoted = urllib.parse.quote(bridge_session_id, safe="")
-        query = "force=false&reap_host=true&if_quiescent=true" if if_quiescent else "force=false&reap_host=true"
-        code, body = self._request_json(
-            "POST", f"/api/v1/sessions/{quoted}/stop?{query}",
-            allow_statuses=frozenset({404, 409}), settle_404_on_discovered=True,
-        )
-        if code == 409:
-            detail = body.get("detail") if isinstance(body, dict) else body
-            raise BridgeSessionBusyError(f"agent-bridge refused to park busy session {bridge_session_id!r}: {detail}")
+        path = f"/api/v1/sessions/{quoted}/stop?{'force=false&reap_host=true&if_quiescent=true' if if_quiescent else 'force=false&reap_host=true'}"
+        for attempt in range(2):
+            conn = self._connection()
+            if if_quiescent and not self._supports_quiescent_stop():
+                raise BridgeSessionBusyError(f"agent-bridge lacks quiescent_stop; skipping park of {bridge_session_id!r}")
+            code, body = self._request_json("POST", path, allow_statuses=frozenset({404, 409}), settle_404_on_discovered=not if_quiescent)
+            if code == 404 and if_quiescent and attempt == 0 and self._rediscover_after_404(conn):
+                continue
+            if code == 409:
+                raise BridgeSessionBusyError(f"agent-bridge refused to park busy session {bridge_session_id!r}: {body.get('detail') if isinstance(body, dict) else body}")
+            return
 
     def resume_session(
         self,

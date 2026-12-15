@@ -225,23 +225,12 @@ class _FacadeOpsMixin:
         acp_session_id: str | None,
     ) -> bool:
         """Adopt a surviving reattached Host without issuing ``session/load``."""
+        from .adopted_reconcile import complete_reattached_host_adoption
+
         facade = cast("CoreV2SessionFacade", self)
         if not actor.reattached_host:
             return False
-        facade._adopted_hosts.add(session_id)
-        if actor.driver is not None:
-            with contextlib.suppress(Exception):
-                await facade._connect_driver_if_supported(
-                    actor,
-                    adopt=bool(acp_session_id),
-                )
-            client = getattr(actor.driver, "acp_client", None)
-            if client is not None:
-                with contextlib.suppress(Exception):
-                    client.adopted_hosted_turn = True
-                from agent_bridge.session_activity import restore_client_activity_from_event_log
-                restore_client_activity_from_event_log(client, facade._event_log_for(session_id))
-        facade._reattach_pending.discard(session_id)
+        await complete_reattached_host_adoption(facade, session_id, actor, acp_session_id)
         return True
 
     async def _is_adopted_turn_live(
@@ -601,26 +590,11 @@ class _FacadeOpsMixin:
                             facade._reattach_pending.discard(sid)
                             facade._adopted_hosts.discard(sid)
                         raise RuntimeError("v2 reattach not attached")
-                    facade._adopted_hosts.add(sid)
-                    facade._reattach_pending.discard(sid)
-                    acp_sid: str | None = None
-                    rem_connect = deadline - _monotonic()
-                    if rem_connect > 0.0:
-                        with contextlib.suppress(Exception):
-                            acp_sid = await asyncio.wait_for(
-                                facade._connect_driver_if_supported(
-                                    actor,
-                                    adopt=bool(record.acp_session_id),
-                                ),
-                                timeout=rem_connect,
-                            )
-                    driver = actor.driver
-                    client = getattr(driver, "acp_client", None) if driver is not None else None
-                    if client is not None:
-                        with contextlib.suppress(Exception):
-                            client.adopted_hosted_turn = True
-                        from agent_bridge.session_activity import restore_client_activity_from_event_log
-                        restore_client_activity_from_event_log(client, facade._event_log_for(sid))
+                    from .adopted_reconcile import complete_reattached_host_adoption
+
+                    acp_sid, _adopted_ok = await complete_reattached_host_adoption(
+                        facade, sid, actor, record.acp_session_id, timeout=deadline - _monotonic(),
+                    )
                     facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
                 facade._reconcile_pending_receipt_turns(sid)
                 facade._schedule_pending_drain(sid)

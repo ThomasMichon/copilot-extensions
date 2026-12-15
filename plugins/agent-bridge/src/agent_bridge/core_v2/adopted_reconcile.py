@@ -180,6 +180,46 @@ async def probe_adopted_turn_state(
     return None
 
 
+async def complete_reattached_host_adoption(
+    facade: CoreV2SessionFacade,
+    sid: str,
+    actor: SessionActor,
+    acp_session_id: str | None,
+    *,
+    timeout: float | None = None,
+) -> tuple[str | None, bool]:
+    """Connect ACP driver and restore durable activity before clearing ``_reattach_pending``.
+
+    Returns ``(acp_sid, fully_adopted)``. Keeps ``sid`` in ``_reattach_pending``
+    when driver connection times out, fails, or yields no ACP client, so a later
+    foreground-idle probe can never drop unseen shell/schedule obligations.
+    """
+    from agent_bridge.session_activity import restore_client_activity_from_event_log
+
+    facade._adopted_hosts.add(sid)
+    acp_sid: str | None = None
+    driver = actor.driver
+    if driver is None or (timeout is not None and timeout <= 0.0):
+        return None, False
+    in_progress: set[str] = facade.__dict__.setdefault("_adoptions_in_progress", set())
+    in_progress.add(sid)
+    try:
+        coro = facade._connect_driver_if_supported(actor, adopt=bool(acp_session_id))
+        acp_sid = await asyncio.wait_for(coro, timeout=timeout) if timeout is not None else await coro
+    except Exception:
+        return None, False
+    finally:
+        in_progress.discard(sid)
+    client = getattr(actor.driver, "acp_client", None) if actor.driver is not None else None
+    if client is None:
+        return acp_sid, False
+    with contextlib.suppress(Exception):
+        client.adopted_hosted_turn = True
+    restore_client_activity_from_event_log(client, facade._event_log_for(sid))
+    facade._reattach_pending.discard(sid)
+    return acp_sid, True
+
+
 async def inspect_adopted_hosts_due(
     facade: CoreV2SessionFacade,
     *,
@@ -204,27 +244,23 @@ async def inspect_adopted_hosts_due(
         return []
 
     async def _retry_reattach_pending(sid: str, rec: Any) -> bool | None:
+        from agent_bridge.placement_resume import v2_resume_placement_guard
+
         try:
             eff_actor = await facade._ensure_actor_for_record(rec)
-            snap = await eff_actor.try_reattach(passive=True)
-            if snap is not None:
-                facade._adopted_hosts.add(sid)
-                facade._reattach_pending.discard(sid)
-                acp_sid = await facade._connect_driver_if_supported(
-                    eff_actor, adopt=bool(rec.acp_session_id),
-                )
-                drv = eff_actor.driver
-                cli = getattr(drv, "acp_client", None) if drv is not None else None
-                if cli is not None:
-                    with contextlib.suppress(Exception):
-                        cli.adopted_hosted_turn = True
-                    from agent_bridge.session_activity import restore_client_activity_from_event_log
-                    restore_client_activity_from_event_log(cli, facade._event_log_for(sid))
-                facade._sync_record(eff_actor.snapshot(), acp_session_id=acp_sid)
-                return await probe_adopted_turn_state(facade, sid, eff_actor)
-            if eff_actor.snapshot().state is SessionState.STOPPED:
-                facade._sync_record(eff_actor.snapshot())
-                return False
+            with v2_resume_placement_guard(facade, rec, actor=eff_actor):
+                snap = await eff_actor.try_reattach(passive=True)
+                if snap is not None:
+                    acp_sid, adopted_ok = await complete_reattached_host_adoption(
+                        facade, sid, eff_actor, rec.acp_session_id,
+                    )
+                    facade._sync_record(eff_actor.snapshot(), acp_session_id=acp_sid)
+                    if not adopted_ok:
+                        return None
+                    return await probe_adopted_turn_state(facade, sid, eff_actor)
+                if eff_actor.snapshot().state is SessionState.STOPPED:
+                    facade._sync_record(eff_actor.snapshot())
+                    return False
         except Exception:
             return None
         return None
@@ -244,7 +280,8 @@ async def inspect_adopted_hosts_due(
         if rec is None:
             clear_adopted_turn_mark(facade, sid, client=client)
             continue
-        if sid in facade._reattach_pending and (actor is None or driver is None):
+        in_progress: set[str] = facade.__dict__.setdefault("_adoptions_in_progress", set())
+        if sid in facade._reattach_pending and not (sid in in_progress and actor is not None and driver is not None):
             holder = _backoff_holder(facade, sid, client)
             if adopted_turn.backed_off(holder):
                 continue
@@ -319,7 +356,7 @@ async def inspect_adopted_hosts_due(
         ):
             continue
         adopted_turn.record_turn_state(holder, state)
-        if state is False:
+        if state is False and (is_reattach_retry or sid not in facade._reattach_pending):
             clear_adopted_turn_mark(facade, sid, client=cur_client or client)
             if cur_actor is not None:
                 facade._sync_record(cur_actor.snapshot())
@@ -395,6 +432,7 @@ async def stop_session_if_quiescent(
                 facade._sync_record(snap, background_recovery_enabled=bg_recovery)
             else:
                 snap = await actor.stop(dedup_key=dedup_key)
+                facade._event_log_for(sid).append("host_child_retired", {"launch_id": fresh.launch_id})
                 facade._adopted_hosts.discard(sid)
                 facade._reattach_pending.discard(sid)
                 facade._sync_record(snap, background_recovery_enabled=False)

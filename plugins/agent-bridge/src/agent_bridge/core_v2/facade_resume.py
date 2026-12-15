@@ -259,6 +259,9 @@ class _FacadeResumeMixin:
                         if client is not None:
                             with contextlib.suppress(Exception):
                                 client.adopted_hosted_turn = True
+                            from agent_bridge.session_activity import restore_client_activity_from_event_log
+                            restore_client_activity_from_event_log(client, facade._event_log_for(sid))
+                            facade._reattach_pending.discard(sid)
                     if newly_reattached:
                         await facade._is_adopted_turn_live(sid, actor)
                         self._check_resume_stop_fence(sid, fence_seq)

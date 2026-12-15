@@ -34,24 +34,56 @@ log = logging.getLogger("agent-bridge")
 
 # -- Background shell (async bash/powershell) detection ----------------------
 
+_SHELL_LAUNCH_TOOLS = frozenset({"bash", "powershell", "pwsh", "shell", "run_in_terminal"})
+_SHELL_STATUS_TOOLS = frozenset({
+    "bash", "powershell", "pwsh", "shell", "run_in_terminal",
+    "read_bash", "read_powershell", "list_bash", "list_powershell",
+    "stop_bash", "stop_powershell",
+})
+
+# Harness-emitted shell lifecycle lines live on their own line boundaries (never
+# quoted mid-line inside file contents or command output from non-shell tools).
 BG_SHELL_LAUNCH_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"started in background with shellId:\s*([A-Za-z0-9][\w.-]*)", re.IGNORECASE),
-    re.compile(r"running in (?:the )?background[^\n]*?shellId[:=\s]+([A-Za-z0-9][\w.-]*)", re.IGNORECASE),
-    re.compile(r"<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:running|started)\b", re.IGNORECASE),
+    re.compile(r"(?:^|\n)\s*<?(?:Command\s+)?started in background with shellId:\s*([A-Za-z0-9][\w.-]*)>?\s*(?:\n|$)", re.IGNORECASE),
+    re.compile(r"(?:^|\n)\s*<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:running|started)[^>]*>\s*(?:\n|$)", re.IGNORECASE),
 )
 BG_SHELL_DONE_RE = re.compile(
-    r"<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:completed|exited|stopped|killed|failed|terminated)\b",
+    r"(?:^|\n)\s*<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:completed|exited|stopped|killed|failed|terminated)[^>]*>\s*(?:\n|$)",
     re.IGNORECASE,
 )
 BG_SHELL_ID_RE = re.compile(r"shellId[:=\s]+([A-Za-z0-9][\w.-]*)", re.IGNORECASE)
 BG_SHELL_STOPPED_TEXT_RE = re.compile(
-    r"(?:stopped|terminated|killed)\s+(?:background\s+)?shell(?:\s+session)?\s+([A-Za-z0-9][\w.-]*)",
+    r"(?:^|\n)\s*(?:stopped|terminated|killed)\s+(?:background\s+)?shell(?:\s+session)?\s+([A-Za-z0-9][\w.-]*)\b",
     re.IGNORECASE,
 )
 BG_SHELL_INACTIVE_STATUSES = frozenset({
     "completed", "complete", "exited", "finished", "succeeded", "success",
     "stopped", "killed", "terminated", "failed", "error", "cancelled", "canceled",
 })
+
+
+def _tool_token(tool_title: str) -> str:
+    stripped = tool_title.strip().lower()
+    if not stripped:
+        return ""
+    return stripped.split()[0].split(":")[0].split("/")[-1]
+
+
+def _is_shell_launch_tool(tool_title: str, raw_input: Any) -> bool:
+    tok = _tool_token(tool_title)
+    if tok:
+        return tok in _SHELL_LAUNCH_TOOLS
+    return isinstance(raw_input, Mapping) and "command" in raw_input and raw_input.get("mode") in {"async", "sync"}
+
+
+def _is_shell_tool(tool_title: str, raw_input: Any) -> bool:
+    tok = _tool_token(tool_title)
+    if tok:
+        return tok in _SHELL_STATUS_TOOLS
+    return isinstance(raw_input, Mapping) and (
+        isinstance(raw_input.get("shellId"), str)
+        or ("command" in raw_input and raw_input.get("mode") in {"async", "sync"})
+    )
 
 # -- Native scheduled prompt (manage_schedule) detection ---------------------
 
@@ -127,58 +159,89 @@ class SessionActivityTracker:
         self._emit = emit
         self.background_tasks: dict[str, str] = {}
         self.background_shells: dict[str, str] = {}
+        self.detached_shells: set[str] = set()
         self.active_schedules: dict[str, str] = {}
 
     def clear(self) -> None:
         self.background_tasks.clear()
         self.background_shells.clear()
+        self.detached_shells.clear()
         self.active_schedules.clear()
 
     def restore_from_events(self, events: Any) -> None:
         """Rebuild in-process async activity from durable EventLog entries after reattach.
 
-        Resets on ``host_child_exit`` or terminal ``stopped``/``ended`` state
-        transitions (which terminate any previous Copilot child and its
-        in-process obligations) so only obligations belonging to the surviving
-        child are restored.
+        Resets ONLY on confirmed child retirement (``host_child_exit``,
+        ``host_child_retired``, or terminal ``ended``/``failed``) -- never on a
+        plain frontend detach -- and reconstructs obligations from both explicit
+        activity events and legacy ``tool_call_start``/``tool_call_update`` pairs
+        (supporting first-upgrade reattach from older Bridge logs).
         """
         self.clear()
-        for ev in events or ():
-            kind = getattr(ev, "event", None)
-            data = getattr(ev, "data", None)
-            if not isinstance(kind, str) or not isinstance(data, Mapping):
-                continue
-            if kind == "host_child_exit" or (
-                kind == "session_state_changed"
-                and str(data.get("status") or "").lower() in {"stopped", "ended", "failed"}
-            ):
-                self.clear()
-            elif kind == "background_task_started":
-                aid = data.get("agent_id")
-                if isinstance(aid, str) and aid:
-                    self.background_tasks[aid] = str(data.get("tool_call_id") or "")
-            elif kind == "background_task_finished":
-                aid = data.get("agent_id")
-                if isinstance(aid, str):
-                    self.background_tasks.pop(aid, None)
-            elif kind == "background_shell_started":
-                sh_id = data.get("shell_id")
-                if isinstance(sh_id, str) and sh_id:
-                    self.background_shells[sh_id] = str(data.get("tool_call_id") or "")
-            elif kind == "background_shell_finished":
-                sh_id = data.get("shell_id")
-                if isinstance(sh_id, str):
-                    self.background_shells.pop(sh_id, None)
-            elif kind == "schedule_started":
-                sc_id = data.get("schedule_id")
-                if isinstance(sc_id, str) and sc_id:
-                    self.active_schedules[sc_id] = str(data.get("tool_call_id") or "")
-            elif kind == "schedule_stopped":
-                sc_id = data.get("schedule_id")
-                if sc_id is None:
-                    self.active_schedules.clear()
-                elif isinstance(sc_id, str):
-                    self.active_schedules.pop(sc_id, None)
+        starts: dict[str, tuple[str, Any]] = {}
+        orig_emit = self._emit
+        self._emit = lambda _k, _d: None
+        try:
+            for ev in events or ():
+                kind = getattr(ev, "event", None)
+                data = getattr(ev, "data", None)
+                if not isinstance(kind, str) or not isinstance(data, Mapping):
+                    continue
+                if kind in {"host_child_exit", "host_child_retired"} or (
+                    kind == "session_state_changed"
+                    and str(data.get("status") or "").lower() in {"ended", "failed"}
+                ):
+                    self.clear()
+                    starts.clear()
+                elif kind == "tool_call_start":
+                    tc_id = data.get("tool_call_id")
+                    if isinstance(tc_id, str) and tc_id:
+                        starts[tc_id] = (str(data.get("title") or ""), data.get("raw_input"))
+                elif kind == "tool_call_update":
+                    tc_id = data.get("tool_call_id")
+                    st = str(data.get("status") or "").lower()
+                    if isinstance(tc_id, str) and tc_id and st in {"completed", "failed", "error", "cancelled", "canceled"}:
+                        title, raw_in = starts.pop(tc_id, ("", None))
+                        raw_content = data.get("content")
+                        content_list = [str(c) for c in raw_content] if isinstance(raw_content, list) else None
+                        self.scan_settled_tool(
+                            tc_id, content_list, data.get("raw_output"),
+                            tool_title=title, raw_input=raw_in, tool_status=st,
+                        )
+                elif kind == "background_task_started":
+                    aid = data.get("agent_id")
+                    if isinstance(aid, str) and aid:
+                        self.background_tasks[aid] = str(data.get("tool_call_id") or "")
+                elif kind == "background_task_finished":
+                    aid = data.get("agent_id")
+                    if isinstance(aid, str):
+                        self.background_tasks.pop(aid, None)
+                elif kind == "background_shell_detached":
+                    sh_id = data.get("shell_id")
+                    if isinstance(sh_id, str) and sh_id:
+                        self.detached_shells.add(sh_id)
+                        self.background_shells.pop(sh_id, None)
+                elif kind == "background_shell_started":
+                    sh_id = data.get("shell_id")
+                    if isinstance(sh_id, str) and sh_id and sh_id not in self.detached_shells:
+                        self.background_shells[sh_id] = str(data.get("tool_call_id") or "")
+                elif kind == "background_shell_finished":
+                    sh_id = data.get("shell_id")
+                    if isinstance(sh_id, str):
+                        self.background_shells.pop(sh_id, None)
+                        self.detached_shells.discard(sh_id)
+                elif kind == "schedule_started":
+                    sc_id = data.get("schedule_id")
+                    if isinstance(sc_id, str) and sc_id:
+                        self.active_schedules[sc_id] = str(data.get("tool_call_id") or "")
+                elif kind == "schedule_stopped":
+                    sc_id = data.get("schedule_id")
+                    if sc_id is None:
+                        self.active_schedules.clear()
+                    elif isinstance(sc_id, str):
+                        self.active_schedules.pop(sc_id, None)
+        finally:
+            self._emit = orig_emit
 
     @property
     def active_background_tasks(self) -> list[str]:
@@ -274,25 +337,38 @@ class SessionActivityTracker:
         raw_input: Any,
         failed: bool,
     ) -> None:
+        if not _is_shell_tool(tool_title, raw_input):
+            return
         if not failed and _is_stop_shell_tool(tool_title, raw_input) and isinstance(raw_input, Mapping):
             stopped_id = raw_input.get("shellId")
-            if isinstance(stopped_id, str) and self.background_shells.pop(stopped_id, None) is not None:
-                log.info("background shell stopped: %s", stopped_id)
-                self._emit("background_shell_finished", {
-                    "shell_id": stopped_id,
-                    "status": "stopped",
-                    "active_background_shells": self.active_background_shells,
-                })
-                return
+            if isinstance(stopped_id, str):
+                self.detached_shells.discard(stopped_id)
+                if self.background_shells.pop(stopped_id, None) is not None:
+                    log.info("background shell stopped: %s", stopped_id)
+                    self._emit("background_shell_finished", {
+                        "shell_id": stopped_id,
+                        "status": "stopped",
+                        "active_background_shells": self.active_background_shells,
+                    })
+                    return
         if failed or not text:
             return
         detached = isinstance(raw_input, Mapping) and raw_input.get("detach") is True
         launched = False
-        if not failed and not detached:
+        if _is_shell_launch_tool(tool_title, raw_input):
             for pat in BG_SHELL_LAUNCH_RES:
                 for match in pat.finditer(text):
                     shell_id = match.group(1)
-                    if shell_id not in self.background_shells:
+                    if detached:
+                        if shell_id not in self.detached_shells:
+                            self.detached_shells.add(shell_id)
+                            self.background_shells.pop(shell_id, None)
+                            self._emit("background_shell_detached", {
+                                "shell_id": shell_id,
+                                "tool_call_id": tool_call_id,
+                            })
+                        launched = True
+                    elif shell_id not in self.detached_shells and shell_id not in self.background_shells:
                         self.background_shells[shell_id] = tool_call_id
                         launched = True
                         log.info("background shell started: %s", shell_id)
@@ -313,6 +389,7 @@ class SessionActivityTracker:
             for id_match in BG_SHELL_ID_RE.finditer(text):
                 done_ids.add(id_match.group(1))
         for shell_id in sorted(done_ids):
+            self.detached_shells.discard(shell_id)
             if self.background_shells.pop(shell_id, None) is not None:
                 log.info("background shell finished: %s", shell_id)
                 self._emit("background_shell_finished", {

@@ -151,6 +151,49 @@ def test_http_client_skips_conditional_park_against_older_bridge_without_quiesce
     assert recorded == [("GET", "http://127.0.0.1:45865/health")]
 
 
+def test_http_client_revalidates_quiescent_stop_after_404_endpoint_rediscovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """After a 404 endpoint flip to an older Bridge, conditional park must re-check /health and refuse."""
+    from agent_dispatch.core_v2 import bridge_adapter
+
+    cfg_dir = tmp_path / "bridge-cfg"
+    cfg_dir.mkdir()
+    (cfg_dir / "auth.yaml").write_text("token: tok\n", encoding="utf-8")
+    urls = ["http://127.0.0.1:45001", "http://127.0.0.1:45002"]
+    idx = [0]
+
+    def fake_discover(_dir: Path, **_kw: Any) -> tuple[str, str]:
+        url = urls[min(idx[0], len(urls) - 1)]
+        idx[0] += 1
+        return url, "tok"
+
+    monkeypatch.setattr(bridge_adapter, "_discover_bridge_connection", fake_discover)
+    recorded: list[tuple[str, str]] = []
+
+    def opener(req: Any, timeout: float) -> _FakeHttpResponse:
+        recorded.append((req.get_method(), req.full_url))
+        if req.full_url == "http://127.0.0.1:45001/health":
+            return _FakeHttpResponse(200, json.dumps({"capabilities": {"quiescent_stop": 1}}).encode())
+        if req.full_url.startswith("http://127.0.0.1:45001/api/v1/sessions/v2-s1/stop?"):
+            raise urllib.error.HTTPError(
+                req.full_url, 404, "Not Found", hdrs={}, fp=io.BytesIO(b'{"detail":"not found"}'),  # type: ignore[arg-type]
+            )
+        if req.full_url == "http://127.0.0.1:45002/health":
+            return _FakeHttpResponse(200, json.dumps({"capabilities": {"durable_managed_messages": 1}}).encode())
+        raise AssertionError(f"must not POST stop to older rediscovered Bridge: {req.get_method()} {req.full_url}")
+
+    client = HttpKeyedBridgeClient(config_dir=cfg_dir, http_opener=opener, cutover_settle_s=0.0)
+    with pytest.raises(BridgeSessionBusyError, match="quiescent_stop"):
+        client.park_session("v2-s1", dedup_key="park-flip", if_quiescent=True)
+    assert recorded == [
+        ("GET", "http://127.0.0.1:45001/health"),
+        ("POST", "http://127.0.0.1:45001/api/v1/sessions/v2-s1/stop?force=false&reap_host=true&if_quiescent=true"),
+        ("GET", "http://127.0.0.1:45002/health"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("label", "status_kwargs"),
     [
