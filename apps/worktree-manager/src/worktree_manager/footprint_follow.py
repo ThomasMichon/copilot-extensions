@@ -85,7 +85,7 @@ _RUNTIME_NAMES = frozenset({
 # its own root's paths. Only directly under an application root; a project's
 # identically named files are ordinary state.
 ROOT_SCAFFOLDING = frozenset({
-    "snapshots", "payload-dir", "payload-origin", "stamped-version", "running-version.json",
+    "snapshots", "tool", "payload-dir", "payload-origin", "stamped-version", "running-version.json",
     "resolve-runtime.ps1", "resolve-runtime.sh", "versioned_runtime.py",
     "versioned_runtime_leases.py", "versioned_runtime_construction.py",
     "versioned_runtime_source.py", "versioned_runtime_publication.py",

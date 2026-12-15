@@ -123,6 +123,7 @@ def resolve_context(
         source_descriptor=source_descriptor,
         marketplace_key=marketplace_key,
         environment=environment,
+        durable_home=durable,
     )
     payload = Path(provenance["payloadRoot"])
     resolved_plugin_id = provenance["pluginId"]

@@ -63,6 +63,74 @@ _SAFE_ERROR_CATEGORIES = (
 )
 
 
+_MAX_PREPARER_DETAIL = 4000
+_CREDENTIAL_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"(?i)\b((?:proxy-)?authorization\s*:\s*(?:bearer|basic|token)\s+|(?:bearer|basic)\s+)([^\s\"';,]+)"
+        ),
+        r"\1[redacted]",
+    ),
+    (
+        re.compile(r"(?<![a-zA-Z0-9+.-])([a-zA-Z][a-zA-Z0-9+.-]{0,31}://)([^\s/@\"']+?)@"),
+        r"\1[redacted]@",
+    ),
+    (
+        re.compile(
+            r"(?i)(?<![a-zA-Z0-9_.-])"
+            r"([a-z0-9_.-]{0,64}(?:token|secret|password|passwd|api[_-]?key|credential|auth)"
+            r"[\"']?\s*[:=]\s*)"
+            r"(?:\"(?:\\.|[^\"\\\n])*\"?|'(?:\\.|[^'\\\n])*'?|[^\s\"'&,;\]})]+)"
+        ),
+        r"\1[redacted]",
+    ),
+    (
+        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b"),
+        "[redacted]",
+    ),
+)
+_SENSITIVE_ENV_PARTS = ("TOKEN", "SECRET", "PASSWORD", "PASSWD", "CREDENTIAL", "AUTH", "API_KEY", "APIKEY")
+
+
+def _decode_stream(raw: object) -> str:
+    if isinstance(raw, bytes):
+        return raw.decode("utf-8", errors="replace")
+    return raw if isinstance(raw, str) else ""
+
+
+def _redact_preparer_text(text: str, environment: Mapping[str, str] | None = None) -> str:
+    """Redact credentials, authenticated URLs, and sensitive child env values."""
+    redacted = text
+    if environment:
+        for key, value in environment.items():
+            if len(value) >= 4 and any(part in key.upper() for part in _SENSITIVE_ENV_PARTS):
+                redacted = redacted.replace(value, "[redacted]")
+    for pattern, replacement in _CREDENTIAL_PATTERNS:
+        redacted = pattern.sub(replacement, redacted)
+    return redacted
+
+
+def _format_preparer_failure(
+    label: str, error: subprocess.CalledProcessError, *,
+    environment: Mapping[str, str] | None = None,
+) -> str:
+    """Format a redacted, bounded, sanitized stderr (or stdout) tail for a failed preparer child."""
+    raw = _decode_stream(error.stderr)
+    if not raw.strip():
+        raw = _decode_stream(error.stdout)
+    normalized = raw.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = "".join(
+        ch if (ch in ("\n", "\t") or (ord(ch) >= 32 and ord(ch) != 127)) else " "
+        for ch in normalized
+    ).strip()
+    if not cleaned:
+        return f"{label} failed (exit {error.returncode})"
+    redacted = _redact_preparer_text(cleaned, environment)
+    if len(redacted) > _MAX_PREPARER_DETAIL:
+        redacted = "... " + redacted[-_MAX_PREPARER_DETAIL:].lstrip()
+    return f"{label} failed (exit {error.returncode}): {redacted}"
+
+
 def _error_category(raw: object) -> str:
     """Return a fixed exception category from stderr, never echoing free-form text."""
     if isinstance(raw, bytes):
@@ -200,11 +268,19 @@ def prepare_footprint(
     if install_footprint() == "new":
         command.append("--published-applications")
     _ensure_private_parent(output.parent, native=native)
-    result = engine.run_owned(
-        command, cwd=_windows_safe_cwd(provider),
-        env=_engine_environment(environment),
-        timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-    )
+    child_env = _engine_environment(environment)
+    try:
+        result = engine.run_owned(
+            command, cwd=_windows_safe_cwd(provider),
+            env=child_env,
+            timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            _format_preparer_failure(
+                "Application footprint preparation", error, environment=child_env,
+            )
+        ) from error
     if (
         not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
         or time.monotonic() >= deadline
@@ -352,11 +428,19 @@ def prepare_local_footprint(
     if applications and install_footprint() == "new":
         command.append("--published-applications")
     _ensure_private_parent(output.parent, native=native)
-    result = engine.run_owned(
-        command, cwd=_windows_safe_cwd(provider),
-        env=_engine_environment(environment),
-        timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
-    )
+    child_env = _engine_environment(environment)
+    try:
+        result = engine.run_owned(
+            command, cwd=_windows_safe_cwd(provider),
+            env=child_env,
+            timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+        )
+    except subprocess.CalledProcessError as error:
+        raise RuntimeError(
+            _format_preparer_failure(
+                "Local application footprint preparation", error, environment=child_env,
+            )
+        ) from error
     if (
         not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 65536
         or time.monotonic() >= deadline
