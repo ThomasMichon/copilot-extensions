@@ -2307,6 +2307,24 @@ def test_host_containerd_and_podman_services_do_not_fail_closed(
     inconclusive_same, _ns_index_same = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
     assert inconclusive_same is False
 
+    # 6c. Host-mounted `/proc`: both caller and same-container peer 8801 have multi-entry NSpid (`len == 2`)
+    #     and matching `ns/mnt`; peer 8801 must still be exempted in both scans while deeper nested children stay foreign.
+    (fake_proc / "self" / "status").write_text("Name:\tpython3\nUid:\t1001\t1001\t1001\t1001\nNSpid:\t8800\t10\n", encoding="utf-8")
+    (p_svc_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8801\t1\n", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == frozenset()
+    inconclusive_host_proc, _ns_index_host_proc = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_host_proc is False
+
+    # Deeper nested child PID namespace (`len == 3 > self_nspid_depth == 2`) remains foreign even with matching ns/mnt.
+    (p_svc_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8801\t10\t1\n", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+    inconclusive_nested, _ns_index_nested = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_nested is True
+
 
 
 

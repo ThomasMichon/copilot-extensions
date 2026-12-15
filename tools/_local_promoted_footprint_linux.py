@@ -199,15 +199,16 @@ def _linux_proc_comm(
         return None
 
 
-def _linux_self_container_context(proc_root: Path) -> tuple[bool, str | None]:
-    """Return ``(self_pid_isolated, self_mnt_ns)`` describing ``/proc/self``'s container boundary.
+def _linux_self_container_context(proc_root: Path) -> tuple[bool, str | None, int]:
+    """Return ``(self_pid_isolated, self_mnt_ns, self_nspid_depth)`` for ``/proc/self``.
 
     ``self_pid_isolated`` is True only when ``/proc/self`` has concrete evidence of running
     inside an isolated container PID namespace (not ``--pid=host`` and not a host updater
     under a container-named ``.service`` unit like ``update-docker.service``).
-    When ``/proc/self`` is containerized with ``--pid=host`` (or host-mounted ``/proc``),
+    When ``/proc/self`` is containerized with ``--pid=host`` or a host-mounted ``/proc``,
     ``self_pid_isolated`` stays False and ``self_mnt_ns`` (from ``self/ns/mnt``) is returned
-    so only processes proven to share the caller's own mount namespace are exempted.
+    so only processes proven to share the caller's own mount namespace (and not in a deeper
+    nested PID namespace than ``self_nspid_depth``) are exempted.
     """
     try:
         self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
@@ -217,46 +218,47 @@ def _linux_self_container_context(proc_root: Path) -> tuple[bool, str | None]:
         pid1_cgroup = (proc_root / "1" / "cgroup").read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
         pid1_cgroup = ""
+    self_meta = _linux_proc_status_meta(proc_root / "self")
+    self_nspid_depth = len(self_meta[3]) if self_meta is not None and self_meta[3] else 1
 
     if self_cgroup and _cgroup_indicates_container(self_cgroup):
         if not pid1_cgroup or _cgroup_indicates_container(pid1_cgroup):
-            return (True, None)
-        # Caller has a container cgroup but host PID 1 (--pid=host): scope exemption to own mnt ns.
+            return (True, None, self_nspid_depth)
+        # Caller has a container cgroup but host PID 1 (--pid=host / host /proc): scope to own mnt ns.
         try:
-            return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")))
+            return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")), self_nspid_depth)
         except OSError:
-            return (False, None)
+            return (False, None, self_nspid_depth)
 
     if self_cgroup and _cgroup_has_container_service_unit(self_cgroup):
-        meta = _linux_proc_status_meta(proc_root / "self")
-        comm = _linux_proc_comm(proc_root / "self", meta)
+        comm = _linux_proc_comm(proc_root / "self", self_meta)
         if comm not in _HOST_CONTAINER_RUNTIME_COMMS and pid1_cgroup and pid1_cgroup == self_cgroup:
-            return (True, None)
+            return (True, None, self_nspid_depth)
 
     self_root = proc_root / "self" / "root"
     for sentinel in (".dockerenv", "run/.containerenv"):
         try:
             if (self_root / sentinel).exists():
                 try:
-                    return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")))
+                    return (False, os.readlink(str(proc_root / "self" / "ns" / "mnt")), self_nspid_depth)
                 except OSError:
-                    return (False, None)
+                    return (False, None, self_nspid_depth)
         except OSError:
             pass
-    return (False, None)
+    return (False, None, self_nspid_depth)
 
 
 def _linux_in_foreign_container(
     proc_dir: Path,
-    self_context: tuple[bool, str | None],
+    self_context: tuple[bool, str | None, int],
     *,
     status_meta: tuple[set[int], bool, str, tuple[int, ...]] | None = None,
 ) -> bool:
-    self_pid_isolated, self_mnt_ns = self_context
+    self_pid_isolated, self_mnt_ns, self_nspid_depth = self_context
     meta = _linux_proc_status_meta(proc_dir) if status_meta is None else status_meta
-    # A process with multiple NSpid entries lives in a nested child PID namespace
-    # (e.g. `podman run --cgroups=disabled` launched under an arbitrary `.service` unit).
-    if meta is not None and len(meta[3]) > 1:
+    nspid_depth = len(meta[3]) if meta is not None else 0
+    # Any process in a deeper nested PID namespace than the caller is always a foreign container.
+    if nspid_depth > self_nspid_depth:
         return True
     if self_pid_isolated:
         return False
@@ -266,6 +268,10 @@ def _linux_in_foreign_container(
                 return False
         except OSError:
             pass
+    # Multi-entry NSpid without a matching caller mount namespace denotes a sibling container
+    # (e.g. `podman run --cgroups=disabled` under an arbitrary `.service` unit).
+    if nspid_depth > 1:
+        return True
     try:
         cgroup = (proc_dir / "cgroup").read_text(encoding="utf-8", errors="replace")
     except OSError:
