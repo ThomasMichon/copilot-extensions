@@ -692,7 +692,10 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
                 target=step.source_target,
             )
 
+    published_target = False
+
     def execute(argv: tuple[str, ...]) -> str:
+        nonlocal published_target
         try:
             command = list(argv)
             if step.source is not None:
@@ -725,6 +728,8 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
             return f"prepared source execution refused: {error}"
         try:
             result = run(command)
+            if result.status.startswith("installer exited"):
+                published_target = result.receipt_complete
             if step.name == "agent-worktrees":
                 update_events.installer_diagnostics(
                     "agent-worktrees@copilot-extensions", result.diagnostics,
@@ -748,7 +753,10 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
         **cast(_DiagnosticOptions, {"diagnostics": True} if step.name == "agent-worktrees" else {}),
     )
     status = execute(step.argv)
-    if step.source is None and step.fallback_argv and status.startswith("installer exited"):
+    if (
+        step.source is None and step.fallback_argv
+        and status.startswith("installer exited") and not published_target
+    ):
         output.info(f"Module '{step.name}' update failed (not installed?), trying install...")
         status = execute(step.fallback_argv)
         return "OK (installed)" if status == "OK" else status.replace(

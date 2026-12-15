@@ -155,6 +155,47 @@ def test_rc0_with_the_target_receipt_is_ok(tmp_path, stub):
     assert run.status == "OK" and run.receipt_complete
 
 
+@pytest.mark.parametrize("published", [True, False])
+def test_update_preserves_failed_published_target_without_install_retry(
+    tmp_path, monkeypatch, published,
+):
+    from agent_worktrees import update_runtime, update_runtime_plan
+
+    script = tmp_path / "update.py"
+    receipt = tmp_path / "receipt"
+    retry = tmp_path / "install-retry"
+    script.write_text(
+        "import pathlib, sys\n"
+        "receipt, retry = map(pathlib.Path, sys.argv[1:3])\n"
+        "if sys.argv[3] == 'install':\n"
+        "    retry.write_text('retried')\n"
+        "    receipt.write_text('2.0.0')\n"
+        "    sys.exit(0)\n"
+        "if sys.argv[4] == 'True': receipt.write_text('2.0.0')\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        reconcile, "runtime_deployed_version",
+        lambda *a, **k: receipt.read_text() if receipt.exists() else None,
+    )
+    command = (sys.executable, str(script), str(receipt), str(retry))
+    step = update_runtime_plan.RuntimeUpdateStep(
+        "agent-example", "runtime_reconcile", tmp_path,
+        environment=dict(os.environ), runtime_root=tmp_path, target_version="2.0.0",
+        argv=(*command, "update", str(published)),
+        fallback_argv=(*command, "install"), deadline_s=20,
+    )
+    status = update_runtime._execute_runtime_step(step)
+    if published:
+        assert status == "installer exited 1"
+        assert not retry.exists()
+        assert update_events.classify_status(status)[0] != "verified_current"
+    else:
+        assert status == "OK (installed)"
+        assert retry.read_text() == "retried"
+
+
 def test_watchdog_exit_kills_what_the_installer_left(tmp_path, stub):
     # The installers' own watchdog exits 124 after signalling only its staged
     # group; whatever survived must not publish after the reported timeout.
