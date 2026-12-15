@@ -289,107 +289,49 @@ def test_ensure_supervisor_proactively_spawns_only_for_confirmed_older_lock_hold
         assert "candidate_pid=701" in text
 
 
-@pytest.mark.parametrize(
-    "outcome",
-    ["takeover-ready", "predecessor-exited-during-fallback", "retire-refused", "strict-no-retire"],
-)
-def test_ensure_supervisor_non_cooperating_predecessor_uses_bounded_identity_fallback(
+def test_ensure_supervisor_fails_closed_with_diagnostics_when_predecessor_does_not_withdraw(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    outcome: str,
 ) -> None:
     """When a predecessor never withdraws (e.g. AGENT_DISPATCH_SUPERVISOR_SELF_UPDATE=0),
-    ensure_supervisor never reports false success: under pending_on_timeout=True it
-    performs bounded identity-scoped fallback retirement once the incoming candidate is
-    prepared and confirms actual incoming activation, allows a concurrent voluntary
-    predecessor exit to hand off cleanly, or fails closed if the predecessor still holds the lock."""
+    ensure_supervisor fails closed at the readiness deadline with actionable diagnostics
+    instead of forcibly killing the predecessor or claiming false success."""
     from agent_dispatch import companion, config, single_instance, source_start, supervisor_source
     from agent_dispatch import supervisor_status_io
-    from agent_dispatch import __version__
 
     plan = _configured_plan(monkeypatch, tmp_path)
     settings: dict[str, Any] = {"fixture": "settings"}
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
     monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
     monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
-    handed_off = [False]
-    retire_calls: list[tuple[str, int, str]] = []
-
-    def holder_pid(_lock: Path) -> int:
-        return 701 if handed_off[0] else 700
-
-    monkeypatch.setattr(single_instance, "read_holder_pid", holder_pid)
-    monkeypatch.setattr(
-        companion, "process_start_token",
-        lambda pid: "old-birth" if pid == 700 else "new-birth",
-    )
+    monkeypatch.setattr(single_instance, "read_holder_pid", lambda _: 700)
+    monkeypatch.setattr(companion, "process_start_token", lambda _: "old-birth")
     monkeypatch.setattr(
         supervisor_source, "read_prepared",
         lambda _root, *_a, **_k: {"generation": {"pid": 701}, "settings": settings},
     )
-
-    def fake_retire(
-        _root: Path, _scope: str, old_ver: str, pid: int, token: str, **_kwargs: Any,
-    ) -> bool:
-        retire_calls.append((old_ver, pid, token))
-        if outcome == "takeover-ready":
-            handed_off[0] = True
-            return True
-        if outcome == "predecessor-exited-during-fallback":
-            # Predecessor exited voluntarily just before stop_identity, so fallback
-            # returns False while lock ownership already moved to successor 701.
-            handed_off[0] = True
-            return False
-        return False
-
-    monkeypatch.setattr(supervisor_source, "retire_superseded_predecessor", fake_retire)
     clock = [0.0]
 
     def sleep(_duration: float) -> None:
-        clock[0] = 45.0 if clock[0] < 45.0 else clock[0] + 15.0
+        clock[0] = 60.0
 
     monkeypatch.setattr(
         source_start, "time",
         SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep),
     )
+    monkeypatch.setattr(supervisor_status_io, "read_status", lambda _path: ({
+        "generation": {"pid": 700, "start_token": "old-birth"},
+        "runtime_version": "0.1.0-old",
+        "cycle_state": "completed",
+    }, None))
 
-    def read_status(_path: Path) -> tuple[dict[str, Any], None]:
-        if handed_off[0]:
-            return {
-                "generation": {"pid": 701, "start_token": "new-birth"},
-                "runtime_version": __version__,
-                "cycle_id": 1,
-                "cycle_started_at": 1.0,
-                "updated_at": 2.0,
-                "cycle_state": "completed",
-                "first_cycle_failed": False,
-            }, None
-        return {
-            "generation": {"pid": 700, "start_token": "old-birth"},
-            "runtime_version": "0.1.0-old",
-            "cycle_state": "completed",
-        }, None
-
-    monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
-
-    if outcome in {"takeover-ready", "predecessor-exited-during-fallback"}:
-        assert source_start.ensure_supervisor(
-            tmp_path, plan=plan, pending_on_timeout=True,
-        ) == {"status": "ready", "pid": 701}
-        assert retire_calls == [("0.1.0-old", 700, "old-birth")]
-    elif outcome == "retire-refused":
-        with pytest.raises(RuntimeError, match="native application readiness remains unconfirmed") as exc:
-            source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True)
-        assert retire_calls == [("0.1.0-old", 700, "old-birth")]
-        text = str(exc.value)
-        assert "fallback_attempted=True" in text
-        assert "fallback_retired=False" in text
-        assert "holder_pid=700" in text
-    else:
-        with pytest.raises(RuntimeError, match="native application readiness remains unconfirmed") as exc:
-            source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=False)
-        assert retire_calls == []
-        assert "prepared_pid=701" in str(exc.value)
+    with pytest.raises(RuntimeError, match="native application readiness remains unconfirmed") as exc:
+        source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True)
+    text = str(exc.value)
+    assert "elapsed=60.0s" in text
+    assert "holder_pid=700" in text
+    assert "status_version=0.1.0-old" in text
+    assert "prepared_pid=701" in text
 
 
 def test_ensure_supervisor_bounds_prepared_rediscovery_during_readiness_polling(

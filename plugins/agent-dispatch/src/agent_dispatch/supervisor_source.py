@@ -15,12 +15,6 @@ from typing import Any, cast
 
 from . import __version__
 from .supervisor_registration import supervisor_lease_scope
-from .supervisor_source_takeover import (
-    _settle_orphaned_registration_children as _settle_orphaned_registration_children,
-    _settle_registration_child_row as _settle_registration_child_row,
-    retire_superseded_predecessor as retire_superseded_predecessor,
-    unconfirmed_readiness_detail as unconfirmed_readiness_detail,
-)
 from .supervisor_status_io import read_status
 
 log = logging.getLogger("agent-dispatch.supervisor-source")
@@ -258,12 +252,6 @@ def acquire_candidate(
         verdict = daemon._recheck_governance("source-passive-admission")
         if verdict is None or verdict.get("status") == "ready":
             if daemon.acquire_singleton():
-                if not _settle_orphaned_registration_children(admission):
-                    daemon.release_singleton()
-                    daemon.sleep(backoff)
-                    waited_since_full_check += backoff
-                    backoff = min(backoff * 2.0, max_backoff)
-                    continue
                 try:
                     admission.check()
                     admission.probe()
@@ -758,6 +746,34 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
         return _pause_handoff(daemon)
     daemon.release_singleton()
     return True
+
+
+def unconfirmed_readiness_detail(
+    *,
+    elapsed: float,
+    lock: Path,
+    status: dict[str, Any] | None,
+    child: Any,
+    read_prepared_pid: Callable[[], int | None],
+) -> str:
+    from .single_instance import is_locked, read_holder_pid
+
+    locked = is_locked(lock)
+    holder_pid = read_holder_pid(lock) if locked else None
+    status_version = status.get("runtime_version") if isinstance(status, dict) else None
+    cycle_state = status.get("cycle_state") if isinstance(status, dict) else None
+    try:
+        prepared_pid = read_prepared_pid()
+    except Exception:
+        prepared_pid = None
+    candidate_pid = getattr(child, "pid", None) if child is not None else None
+    candidate_exit = child.poll() if child is not None else None
+    return (
+        f"elapsed={elapsed:.1f}s, locked={locked}, holder_pid={holder_pid}, "
+        f"status_version={status_version}, cycle_state={cycle_state}, "
+        f"prepared_pid={prepared_pid}, candidate_pid={candidate_pid}, "
+        f"candidate_exit={candidate_exit}"
+    )
 
 
 def entry(args: Any) -> int:

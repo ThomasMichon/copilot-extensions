@@ -620,8 +620,6 @@ def supervisor_plan(
 
 
 _SUPERVISOR_READINESS_TIMEOUT_S = 60.0
-_SUPERVISOR_WARM_HANDOFF_GRACE_S = 45.0
-_SUPERVISOR_FALLBACK_TAKEOVER_WINDOW_S = 15.0
 _SUPERVISOR_CANDIDATE_REDISCOVERY_S = 5.0
 
 
@@ -638,7 +636,6 @@ def ensure_supervisor(
     from .supervisor_source import (
         effective_settings,
         read_prepared,
-        retire_superseded_predecessor,
         spawn_candidate,
         unconfirmed_readiness_detail,
     )
@@ -763,10 +760,7 @@ def ensure_supervisor(
             initial_status, initial_error = read_status(runtime_status_path(scope))
             if initial_error is None:
                 _maybe_spawn_candidate(initial_status)
-    warm_deadline = started + _SUPERVISOR_WARM_HANDOFF_GRACE_S
     deadline = started + _SUPERVISOR_READINESS_TIMEOUT_S
-    fallback_attempted = False
-    fallback_retired = False
 
     def _current_prepared_pid() -> int | None:
         candidate = read_prepared(root, __version__, scope, authority=authority, expected=expected_criteria)
@@ -793,7 +787,6 @@ def ensure_supervisor(
                 detail = unconfirmed_readiness_detail(
                     elapsed=time.monotonic() - started, lock=lock, status=None,
                     child=child, read_prepared_pid=_current_prepared_pid,
-                    fallback_attempted=fallback_attempted, fallback_retired=fallback_retired,
                 )
                 raise RuntimeError(
                     f"selected supervisor native application readiness remains unconfirmed ({detail})"
@@ -834,50 +827,10 @@ def ensure_supervisor(
                     raise RuntimeError(
                         "Source supervisor's first cycle failed before readiness was confirmed"
                     )
-            elif (
-                pending_on_timeout
-                and not fallback_attempted
-                and time.monotonic() >= warm_deadline
-                and isinstance(status.get("runtime_version"), str)
-                and status.get("runtime_version") != __version__
-                and isinstance(pid, int) and pid > 0
-                and birth and generation.get("start_token") == birth
-                and is_locked(lock) and read_holder_pid(lock) == pid
-            ):
-                ready_candidate = read_prepared(
-                    root, __version__, scope, authority=authority, exclude_pid=pid, expected=expected_criteria,
-                )
-                if ready_candidate is not None:
-                    if ready_candidate.get("settings") != expected_settings:
-                        raise RuntimeError("selected supervisor effective settings do not match startup plan")
-                    fallback_attempted = True
-                    fallback_retired = retire_superseded_predecessor(
-                        root, scope, status["runtime_version"], pid, birth,
-                        deadline=deadline,
-                    )
-                    if fallback_retired:
-                        deadline = max(
-                            deadline,
-                            time.monotonic() + _SUPERVISOR_FALLBACK_TAKEOVER_WINDOW_S,
-                        )
-                        continue
-                    if not is_locked(lock) or read_holder_pid(lock) != pid:
-                        # The predecessor exited and released the lock concurrently;
-                        # keep polling so the prepared successor can take over.
-                        continue
-                    detail = unconfirmed_readiness_detail(
-                        elapsed=time.monotonic() - started, lock=lock, status=status,
-                        child=child, read_prepared_pid=_current_prepared_pid,
-                        fallback_attempted=fallback_attempted, fallback_retired=fallback_retired,
-                    )
-                    raise RuntimeError(
-                        f"selected supervisor native application readiness remains unconfirmed ({detail})"
-                    )
         if time.monotonic() >= deadline:
             detail = unconfirmed_readiness_detail(
                 elapsed=time.monotonic() - started, lock=lock, status=status,
                 child=child, read_prepared_pid=_current_prepared_pid,
-                fallback_attempted=fallback_attempted, fallback_retired=fallback_retired,
             )
             raise RuntimeError(
                 f"selected supervisor native application readiness remains unconfirmed ({detail})"
