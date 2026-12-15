@@ -26,8 +26,15 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any
 
+from .promoted_lease import (
+    PromotedLeaseError,
+    active_promoted_footprint_lease,
+    active_promoted_lease_root_best_effort,
+)
+
 MARKETPLACE_NAME = "copilot-extensions"
 OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
+OVERRIDE_DISABLE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE"
 OVERRIDE_FILE_NAME = "promoted-footprint-override.json"
 OVERRIDE_SCHEMA = "copilot-extensions.promoted-footprint-override"
 OVERRIDE_VERSION = 1
@@ -432,8 +439,13 @@ def configured_promoted_footprint_root(
         raw_env = environ.get(OVERRIDE_ENV)
         if raw_env is not None and raw_env != "":
             raw = raw_env
+        elif environ.get(OVERRIDE_DISABLE_ENV) == "1":
+            return None
         else:
             config_root = default_override_root() if root is None else Path(root)
+            leased_root = active_promoted_lease_root_best_effort(config_root)
+            if leased_root is not None:
+                return leased_root
             cfg_file = config_root / OVERRIDE_FILE_NAME
             try:
                 info = cfg_file.lstat()
@@ -471,6 +483,30 @@ def configured_promoted_footprint_root(
         return None
 
 
+def _resolve_override_candidate(
+    *,
+    explicit: str | Path | None = None,
+    root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    if explicit is not None:
+        return _parse_path(explicit, source="--promoted-footprint")
+    environ = os.environ if env is None else env
+    raw_env = environ.get(OVERRIDE_ENV)
+    if raw_env is not None and raw_env != "":
+        return _parse_path(raw_env, source=OVERRIDE_ENV)
+    if environ.get(OVERRIDE_DISABLE_ENV) == "1":
+        return None
+    config_root = default_override_root() if root is None else Path(root)
+    try:
+        lease = active_promoted_footprint_lease(config_root)
+    except PromotedLeaseError as exc:
+        raise PromotedOverrideError(str(exc)) from exc
+    if lease is not None:
+        return lease.path
+    return _read_override_file(config_root / OVERRIDE_FILE_NAME)
+
+
 def resolve_promoted_marketplace_override(
     *,
     explicit: str | Path | None = None,
@@ -480,21 +516,12 @@ def resolve_promoted_marketplace_override(
     """Resolve and validate the machine-local promoted-footprint marketplace override.
 
     Precedence: ``explicit`` > ``COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT`` env var >
+    active unexpired ``<root>/promoted-footprint-lease.json`` >
     ``<root>/promoted-footprint-override.json`` (default ``~/.copilot-extensions``).
     Returns ``None`` when no override is configured; raises :class:`PromotedOverrideError`
     fail-closed on any malformed, missing, linked, raw-source, or marketplace-less target.
     """
-    candidate: Path | None = None
-    if explicit is not None:
-        candidate = _parse_path(explicit, source="--promoted-footprint")
-    else:
-        environ = os.environ if env is None else env
-        raw_env = environ.get(OVERRIDE_ENV)
-        if raw_env is not None and raw_env != "":
-            candidate = _parse_path(raw_env, source=OVERRIDE_ENV)
-        else:
-            config_root = default_override_root() if root is None else Path(root)
-            candidate = _read_override_file(config_root / OVERRIDE_FILE_NAME)
+    candidate = _resolve_override_candidate(explicit=explicit, root=root, env=env)
     if candidate is None:
         return None
     try:
@@ -607,3 +634,53 @@ def hold_promoted_footprint_read_lease(
             except OSError:
                 pass
         os.close(fd)
+
+
+@contextmanager
+def resolve_leased_promoted_marketplace_override(
+    *,
+    explicit: str | Path | None = None,
+    root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    timeout: float = 30.0,
+) -> Iterator[PromotedMarketplaceOverride | None]:
+    """Lock the selected promoted footprint, recheck selection, and yield the validated override.
+
+    Retries if lease expiry/release/acquisition changes the selected root between discovery
+    and lock acquisition so readers never validate or consume an unlocked footprint.
+    """
+    from contextlib import ExitStack
+
+    with ExitStack() as stack:
+        selected: Path | None = None
+        for _attempt in range(3):
+            candidate = _resolve_override_candidate(explicit=explicit, root=root, env=env)
+            if candidate is None:
+                yield None
+                return
+            attempt_stack = ExitStack()
+            try:
+                attempt_stack.enter_context(
+                    hold_promoted_footprint_read_lease(candidate, timeout=timeout)
+                )
+                rechecked = _resolve_override_candidate(explicit=explicit, root=root, env=env)
+                if rechecked is None:
+                    attempt_stack.close()
+                    yield None
+                    return
+                if rechecked.resolve(strict=False) == candidate.resolve(strict=False):
+                    stack.enter_context(attempt_stack)
+                    selected = candidate
+                    break
+                attempt_stack.close()
+            except Exception:
+                attempt_stack.close()
+                raise
+        if selected is None:
+            raise PromotedOverrideError(
+                "Promoted-footprint override target kept changing during read-lease acquisition"
+            )
+        try:
+            yield _validate_footprint(selected)
+        except OSError as exc:
+            raise PromotedOverrideError(f"Cannot read promoted-footprint override {selected}: {exc}") from exc

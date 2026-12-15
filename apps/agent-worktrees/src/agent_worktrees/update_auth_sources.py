@@ -12,7 +12,6 @@ from plugin_resolve import (
     RepoPluginSettings,
     local_marketplace_path,
     read_repo_settings,
-    resolve_promoted_marketplace_override,
 )
 
 from . import bare_anchor_sync, config as cfg, git_ops
@@ -47,33 +46,25 @@ def settings(context: Path | None) -> RepoPluginSettings:
     # unless the checkout explicitly overrides it with an external local directory.
     # Acquire the shared rw lease before validation so concurrent promotions never
     # trigger spurious interrupted-mirror errors during auth inspection.
-    from plugin_resolve.promoted_override import (
-        configured_promoted_footprint_root,
-        hold_promoted_footprint_read_lease,
-    )
+    from plugin_resolve.promoted_override import resolve_leased_promoted_marketplace_override
 
-    configured_root = configured_promoted_footprint_root()
-    if configured_root is not None:
-        with hold_promoted_footprint_read_lease(configured_root):
-            promoted = resolve_promoted_marketplace_override()
-    else:
-        promoted = resolve_promoted_marketplace_override()
-    if promoted is not None:
-        existing_local = local_marketplace_path(
-            PROMOTED_MARKETPLACE_NAME,
-            RepoPluginSettings(enabled=enabled, marketplaces=marketplaces),
-            repo_dir=context,
-        )
-        external_override = False
-        if existing_local is not None:
-            try:
-                external_override = not existing_local.resolve(strict=False).is_relative_to(
-                    promoted.footprint_root.resolve(strict=False)
-                )
-            except OSError:
-                external_override = False
-        if not external_override:
-            marketplaces[PROMOTED_MARKETPLACE_NAME] = promoted.marketplace_definition()
+    with resolve_leased_promoted_marketplace_override() as promoted:
+        if promoted is not None:
+            existing_local = local_marketplace_path(
+                PROMOTED_MARKETPLACE_NAME,
+                RepoPluginSettings(enabled=enabled, marketplaces=marketplaces),
+                repo_dir=context,
+            )
+            external_override = False
+            if existing_local is not None:
+                try:
+                    external_override = not existing_local.resolve(strict=False).is_relative_to(
+                        promoted.footprint_root.resolve(strict=False)
+                    )
+                except OSError:
+                    external_override = False
+            if not external_override:
+                marketplaces[PROMOTED_MARKETPLACE_NAME] = promoted.marketplace_definition()
     return RepoPluginSettings(enabled=enabled, marketplaces=marketplaces)
 
 

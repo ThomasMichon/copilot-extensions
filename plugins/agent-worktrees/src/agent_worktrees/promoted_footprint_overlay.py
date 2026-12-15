@@ -897,21 +897,38 @@ def promoted_acquisition_contexts(
 ) -> Iterator[dict[Path | None, Path | None]]:
     """Hold the shared promoted-footprint read lease and materialize acquisition contexts."""
     from contextlib import ExitStack
-    from plugin_resolve.promoted_override import (
-        configured_promoted_footprint_root,
-        hold_promoted_footprint_read_lease,
-    )
+    from plugin_resolve.promoted_override import resolve_leased_promoted_marketplace_override
 
-    configured_root = configured_promoted_footprint_root()
-    if configured_root is None:
-        yield {}
-        return
     with ExitStack() as stack:
-        # Fail closed when a promoted override IS configured so acquisition never silently
-        # reads a mutating target or falls back to GitHub on lease/validation failure.
-        stack.enter_context(hold_promoted_footprint_read_lease(configured_root))
-        override = resolve_promoted_marketplace_override()
+        # Lock, recheck selection on concurrent lease expiry/release, and validate fail-closed
+        # so acquisition never reads a mutating target or silently falls back to GitHub.
+        override = stack.enter_context(resolve_leased_promoted_marketplace_override())
         if override is None:
+            # When a temporary lease expired or was released and no standing override exists,
+            # retire ledger-owned checkout overlays (including the fallback checkout for user-
+            # global None contexts) before payload acquisition, preserving operator edits.
+            retire_targets: list[Path] = []
+            has_none_ctx = False
+            for raw_ctx in dict.fromkeys(contexts):
+                if raw_ctx is None:
+                    has_none_ctx = True
+                elif raw_ctx.is_dir():
+                    retire_targets.append(raw_ctx)
+            if has_none_ctx:
+                try:
+                    fb = fallback_resolver()
+                except Exception:
+                    fb = None
+                if fb is not None and fb.is_dir():
+                    retire_targets.append(fb)
+                try:
+                    cwd_path = Path.cwd().resolve()
+                except OSError:
+                    cwd_path = None
+                if cwd_path is not None and cwd_path.is_dir():
+                    retire_targets.append(cwd_path)
+            for target_ctx in dict.fromkeys(retire_targets):
+                sync_checkout_overlay(target_ctx, override=None, ensure_trust=False)
             yield {}
             return
         try:

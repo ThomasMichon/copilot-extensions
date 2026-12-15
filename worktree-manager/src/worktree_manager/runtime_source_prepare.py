@@ -310,42 +310,47 @@ def _load_local_promoted_fs(tool: Path) -> Any | None:
 
 @contextmanager
 def resolve_leased_promoted_override(
-    tool: Path | None, *, root: Path | None = None, deadline: float,
+    tool: Path | None,
+    *,
+    root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    deadline: float,
 ) -> Iterator[tuple[Path, dict[str, Any], Path] | None]:
-    """Acquire the shared footprint lease BEFORE validating a configured promoted override."""
+    """Acquire the shared footprint lease BEFORE validating the selected promoted override."""
     from contextlib import ExitStack
 
-    raw_path: Path | None = None
-    raw_env = os.environ.get(promoted_footprint.OVERRIDE_ENV)
-    if raw_env is not None and raw_env != "":
-        try:
-            raw_path = promoted_footprint.parse_promoted_footprint_path(
-                raw_env, source=promoted_footprint.OVERRIDE_ENV,
-            )
-        except promoted_footprint.PromotedFootprintError:
-            raw_path = None
-    else:
-        cfg_root = promoted_footprint.default_override_root() if root is None else Path(root)
-        cfg_file = cfg_root / promoted_footprint.OVERRIDE_FILE_NAME
-        if os.path.lexists(cfg_file) and not cfg_file.is_symlink() and cfg_file.is_file():
-            try:
-                parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
-                if isinstance(parsed, dict) and isinstance(parsed.get("path"), str):
-                    raw_path = promoted_footprint.parse_promoted_footprint_path(
-                        parsed["path"], source=promoted_footprint.OVERRIDE_FILE_NAME,
-                    )
-            except (OSError, ValueError, promoted_footprint.PromotedFootprintError):
-                raw_path = None
-
+    module = _load_local_promoted_fs(tool) if tool is not None else None
     with ExitStack() as stack:
-        module = _load_local_promoted_fs(tool) if tool is not None else None
-        if raw_path is not None and module is not None and hasattr(module, "hold_footprint_lease"):
-            stack.enter_context(module.hold_footprint_lease(raw_path, exclusive=False, deadline=deadline))
-        override = promoted_footprint.resolve_promoted_footprint_override(root=root, deadline=deadline)
-        if override is None:
-            yield None
-            return
-        folder, metadata = override
+        folder: Path | None = None
+        for _attempt in range(3):
+            candidate = promoted_footprint.resolve_promoted_footprint_override_path(root=root, env=env)
+            if candidate is None:
+                yield None
+                return
+            attempt_stack = ExitStack()
+            try:
+                if module is not None and hasattr(module, "hold_footprint_lease"):
+                    attempt_stack.enter_context(
+                        module.hold_footprint_lease(candidate, exclusive=False, deadline=deadline)
+                    )
+                rechecked = promoted_footprint.resolve_promoted_footprint_override_path(root=root, env=env)
+                if rechecked is None:
+                    attempt_stack.close()
+                    yield None
+                    return
+                if rechecked.resolve(strict=False) == candidate.resolve(strict=False):
+                    stack.enter_context(attempt_stack)
+                    folder = candidate
+                    break
+                attempt_stack.close()
+            except Exception:
+                attempt_stack.close()
+                raise
+        if folder is None:
+            raise promoted_footprint.PromotedFootprintError(
+                "Promoted-footprint override target kept changing during lease acquisition"
+            )
+        metadata = promoted_footprint.validate_promoted_directory(folder, deadline=deadline)
         target = promoted_footprint.promoted_generation_root(folder, metadata)
         manifest = metadata.get("manifest")
         generation_dir = manifest.get("generation_dir") if isinstance(manifest, dict) else None
@@ -450,6 +455,84 @@ def prepare_local_footprint(
     if not reported or Path(native(Path(reported))) != Path(native(output / "footprint")):
         raise ValueError("Local application footprint preparer returned a different output")
     return output / "footprint"
+
+
+def prepare_local_applications(
+    tool: Path, local_folder: Path, names: tuple[str, ...], output: Path, *,
+    commit: str, deadline: float, environment: dict[str, str] | None = None,
+    extras: Mapping[str, tuple[str, ...]] | None = None,
+) -> dict[str, Path]:
+    """Prepare a portfolio of per-application snapshots from one leased local-promotion child."""
+    from .engine_environment import _engine_environment
+
+    remaining = deadline - time.monotonic()
+    if (
+        isinstance(deadline, bool) or not isinstance(deadline, (int, float))
+        or not math.isfinite(remaining) or not 0 < remaining <= 7200
+    ):
+        raise ValueError("Local application preparation requires a live finite deadline")
+    if (
+        not names or len(names) > 64
+        or any(not isinstance(name, str) or re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", name) is None
+               for name in names)
+        or len(set(names)) != len(names)
+        or not output.is_absolute()
+    ):
+        raise ValueError("Local application preparation requires a bounded portfolio and absolute output")
+    validated_extras = _validate_application_extras(names, extras)
+    provider = tool.parent / "bootstrap_manager_release.py"
+    if not provider.is_file():
+        raise ValueError("Manager local footprint preparation assets are unavailable")
+    engine = _runtime_installer().engine
+    native: Callable[[Path], str] = engine._native_retained_path
+    command = [
+        native(Path(sys.executable)), "-I", "-B", "-X", "utf8", native(provider),
+        "--local-promoted-footprint", str(local_folder),
+        "--commit", commit,
+        "--output", native(output),
+        "--snapshots",
+        "--deadline", str(deadline),
+    ]
+    for name in names:
+        command.extend(["--component", name])
+    if validated_extras:
+        command.extend([
+            "--application-extras",
+            json.dumps({name: list(values) for name, values in validated_extras.items()}, sort_keys=True),
+        ])
+    _ensure_private_parent(output.parent, native=native)
+    try:
+        result = engine.run_owned(
+            command, cwd=_windows_safe_cwd(provider),
+            env=_engine_environment(environment),
+            timeout=remaining, deadline=deadline, procutil=agent_procutil, construction_fd=None,
+        )
+    except subprocess.CalledProcessError as error:
+        category = _error_category(error.stderr)
+        suffix = f" ({category})" if category else ""
+        raise ValueError(
+            f"Local application preparation failed: preparer exited {error.returncode}{suffix}"
+        ) from error
+    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+        raise ValueError(f"Local application preparation failed: {error}") from error
+    if (
+        not isinstance(result.stdout, str) or len(result.stdout.encode("utf-8")) > 4 << 20
+        or time.monotonic() >= deadline
+    ):
+        raise ValueError("Local application preparation returned an over-budget receipt")
+    record = json.loads(result.stdout)
+    if not isinstance(record, dict) or set(record) != set(names):
+        raise ValueError("Local application preparer returned a different portfolio")
+    snapshots: dict[str, Path] = {}
+    for name, value in record.items():
+        if not isinstance(value, str) or not Path(value).is_absolute() or ".." in Path(value).parts:
+            raise ValueError(f"Local application preparer returned an invalid snapshot for {name}")
+        snapshot = Path(native(Path(value)))
+        expected = Path(native(output / "profiles" / name / "snapshot"))
+        if snapshot != expected:
+            raise ValueError(f"Local application preparer returned a different snapshot for {name}")
+        snapshots[name] = snapshot
+    return snapshots
 
 
 def prepare(tool: Path, resolved: ResolvedSource, name: str, output: Path) -> dict[str, Any]:

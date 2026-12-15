@@ -465,6 +465,48 @@ def _invoke(installation: _Installation, action: str, environment: dict[str, str
     return _wait(command, child, artifact)
 
 
+def _install_repaired_engine_footprint(
+    footprint: Path, environment: dict[str, str], *, deadline: float,
+) -> RepairResult:
+    from . import application_footprints, footprint_migration_shims
+    from .self_install import current_version
+
+    home = Path.home()
+    apps_root = home / ".copilot-extensions" / "apps"
+    applications = application_footprints.plan(
+        footprint, apps_root, selected=("agent-worktrees",),
+    )
+    if len(applications) != 1 or applications[0].name != "agent-worktrees":
+        raise RuntimeError("Prepared application footprint does not contain agent-worktrees")
+    selected = application_footprints.select_generation(
+        applications[0], current_version(apps_root / "agent-worktrees"), deadline=deadline,
+    )
+    application_footprints.install((selected,), stage=False, deadline=deadline)
+    if not (apps_root / "agent-worktrees" / "current-version").is_file():
+        raise RuntimeError("Application engine repair did not select current-version")
+    footprint_migration_shims.install(home)
+    return RepairResult(0, environment)
+
+
+def _repair_local_application_engine(
+    leased_target: Path, commit: str, environment: dict[str, str], *, deadline: float,
+) -> RepairResult:
+    """Repair ``agent-worktrees`` on the ``new`` footprint from a leased local-promotion folder."""
+    import tempfile
+
+    from .runtime_source_prepare import prepare_local_footprint, preparer
+    from .self_install import default_root
+
+    staging_parent = default_root().absolute() / "runtime-sources" / "prepared"
+    staging_parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix="engine-repair-", dir=staging_parent) as staging:
+        footprint = prepare_local_footprint(
+            preparer(), leased_target, Path(staging) / "output", commit=commit,
+            applications=("agent-worktrees",), deadline=deadline, environment=environment,
+        )
+        return _install_repaired_engine_footprint(footprint, environment, deadline=deadline)
+
+
 def _repair_application_engine(
     runtime_source: ResolvedSource, environment: dict[str, str],
 ) -> RepairResult:
@@ -472,12 +514,9 @@ def _repair_application_engine(
     import tempfile
     import time
 
-    from . import application_footprints, footprint_migration_shims
     from .runtime_source_prepare import prepare_footprint, preparer
-    from .self_install import current_version, default_root
+    from .self_install import default_root
 
-    home = Path.home()
-    apps_root = home / ".copilot-extensions" / "apps"
     staging_parent = default_root().absolute() / "runtime-sources" / "prepared"
     staging_parent.mkdir(parents=True, exist_ok=True)
     deadline = time.monotonic() + 1800.0
@@ -486,19 +525,7 @@ def _repair_application_engine(
             preparer(), runtime_source, Path(staging),
             applications=("agent-worktrees",), deadline=deadline, environment=environment,
         )
-        applications = application_footprints.plan(
-            footprint, apps_root, selected=("agent-worktrees",),
-        )
-        if len(applications) != 1 or applications[0].name != "agent-worktrees":
-            raise RuntimeError("Prepared application footprint does not contain agent-worktrees")
-        selected = application_footprints.select_generation(
-            applications[0], current_version(apps_root / "agent-worktrees"), deadline=deadline,
-        )
-        application_footprints.install((selected,), stage=False, deadline=deadline)
-    if not (apps_root / "agent-worktrees" / "current-version").is_file():
-        raise RuntimeError("Application engine repair did not select current-version")
-    footprint_migration_shims.install(home)
-    return RepairResult(0, environment)
+        return _install_repaired_engine_footprint(footprint, environment, deadline=deadline)
 
 
 def _repair_installation(
@@ -508,8 +535,10 @@ def _repair_installation(
     """Restore only the attributable installation, using its owning source."""
     environment = dict(os.environ)
     try:
-        from . import application_footprints
-        from .runtime_source_config import configured_source, require_marketplace
+        import time
+        from . import application_footprints, promoted_footprint
+        from .runtime_source_config import RuntimeSource, configured_source, require_marketplace
+        from .runtime_source_prepare import preparer, resolve_leased_promoted_override
         from .runtime_source_update import effective_selection
 
         if prepared_source is not None and runtime_source is not None:
@@ -518,9 +547,38 @@ def _repair_installation(
             if environment.get("COPILOT_EXTENSIONS_CONTEXT"):
                 raise ValueError("Prepared-source repair requires an authorized legacy installation")
         elif runtime_source is None:
+            if (
+                not environment.get("COPILOT_EXTENSIONS_CONTEXT")
+                and application_footprints.install_footprint() == "new"
+            ):
+                tool_path: Path | None
+                try:
+                    tool_path = preparer()
+                except ValueError:
+                    tool_path = None
+                deadline = time.monotonic() + 1800.0
+                with resolve_leased_promoted_override(
+                    tool_path, env=environment, deadline=deadline,
+                ) as leased_override:
+                    if leased_override is not None and leased_override[1].get("kind") == "local-promotion":
+                        folder, metadata, leased_target = leased_override
+                        pinned_env = {**environment, promoted_footprint.OVERRIDE_ENV: str(folder)}
+                        return _repair_local_application_engine(
+                            leased_target,
+                            metadata["manifest"]["source_commit"],
+                            pinned_env,
+                            deadline=deadline,
+                        )
             require_marketplace()
         elif effective_selection(configured_source()) != runtime_source.selection:
-            raise ValueError("Runtime source policy changed before engine repair")
+            override = promoted_footprint.resolve_promoted_footprint_override(env=environment)
+            if (
+                override is None
+                or override[1].get("kind") != "promoted-checkout"
+                or runtime_source.selection != RuntimeSource("exact", repo=str(override[0]), ref=override[1]["commit"])
+            ):
+                raise ValueError("Runtime source policy changed before engine repair")
+            environment = {**environment, promoted_footprint.OVERRIDE_ENV: str(override[0])}
         if (
             runtime_source is not None
             and not environment.get("COPILOT_EXTENSIONS_CONTEXT")
