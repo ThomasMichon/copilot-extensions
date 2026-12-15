@@ -1374,8 +1374,12 @@ def test_real_successor_is_ready_before_self_retirement_and_cannot_overlap_write
         assert int((tmp_path / "vault.pid").read_text()) == new_pid
         (tmp_path / "older.release").touch()
         assert _send(new_port, {"action": "has", "kpdb": str(durable), "entry": "fixture"})["ok"]
-        assert not _serving(old_port, new_pid)
-        assert _send(new_port, {"action": "ping"})["pid"] == new_pid
+        if isinstance(old_port, str):
+            _until(lambda: _serving(old_port, new_pid), [new])
+            assert _send(old_port, {"action": "ping"})["pid"] == new_pid
+        else:
+            assert not _serving(old_port, new_pid)
+            assert _send(new_port, {"action": "ping"})["pid"] == new_pid
         assert [json.loads(row) for row in (tmp_path / "work.jsonl").read_text().splitlines()] == [
             ["newer", "entered"], ["newer", "settled"], ["older", "entered"], ["older", "settled"],
         ]
