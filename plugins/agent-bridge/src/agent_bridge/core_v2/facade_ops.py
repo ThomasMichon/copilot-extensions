@@ -540,7 +540,7 @@ class _FacadeOpsMixin:
     ) -> int:
         """Passively rediscover/reattach persisted ``core_v2`` sessions plus legacy hosts."""
         facade = cast("CoreV2SessionFacade", self)
-        if recover_cold:
+        if recover_cold and claim_hosts:
             from agent_bridge.placement_locality import reconcile_interrupted_v2_reservations
 
             reconcile_interrupted_v2_reservations(facade)

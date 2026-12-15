@@ -809,7 +809,7 @@ def test_incumbent_cli_heartbeats_succeed_beside_additional_anchor_while_new_cli
         worktree_id=None, repo=None, branch=None, pid=9993, role=None, now=now + 60,
     ) == "live"
 
-    # 3b. Incumbent CLI demoted to 'wedged' by the reaper MUST also recover on returning heartbeats!
+    # 3b. Incumbent CLI demoted to 'wedged' OR 'expired' by the reaper MUST recover on returning heartbeats!
     tmp_db.execute_write("UPDATE live_sessions SET status='wedged' WHERE session_id='cli-incumbent'")
     assert tmp_db.register_live_session(
         session_id="cli-incumbent", machine=host, cwd=str(anchor_dir),
@@ -820,11 +820,33 @@ def test_incumbent_cli_heartbeats_succeed_beside_additional_anchor_while_new_cli
         session_id="cli-incumbent", machine=None, cwd=None,
         worktree_id=None, repo=None, branch=None, pid=9993, role=None, now=now + 120,
     ) == "live"
-
-    # 3c. A taken-over incumbent stays refused even when registered before the additional anchor.
-    tmp_db.execute_write("UPDATE live_sessions SET status='taken-over' WHERE session_id='cli-incumbent'")
+    tmp_db.execute_write("UPDATE live_sessions SET status='expired' WHERE session_id='cli-incumbent'")
     assert tmp_db.register_live_session(
         session_id="cli-incumbent", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9993, role="worker", now=now + 125,
+    ) == "live"
+
+    # 3b2. Same-process CLI rollover under a new resumed native ID inherits the incumbent exemption!
+    tmp_db.execute_write(
+        "UPDATE live_sessions SET cli_mode=1, process_started_at=? WHERE session_id='cli-incumbent'",
+        (now - 5.0,),
+    )
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent-resumed", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9993,
+        role="worker", process_started_at=now - 5.0, now=now + 130,
+    ) == "live"
+    # Unrelated newcomer (different PID) is still refused even with process_started_at.
+    assert tmp_db.register_live_session(
+        session_id="cli-unrelated-pid", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9999,
+        role="worker", process_started_at=now - 5.0, now=now + 131,
+    ) == "reserved"
+
+    # 3c. A taken-over incumbent stays refused even when registered before the additional anchor.
+    tmp_db.execute_write("UPDATE live_sessions SET status='taken-over' WHERE session_id='cli-incumbent-resumed'")
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent-resumed", machine=host, cwd=str(anchor_dir),
         worktree_id="example@anchor", repo="example", branch="main", pid=9993, role="worker", now=now + 150,
     ) == "taken-over"
 
@@ -1159,11 +1181,14 @@ def test_v2_end_persists_shadow_deletion_before_removing_registry_and_reconciles
             enabled=True,
         )
         assert db.get_session("v2-interrupted-1") is not None
-        # Pre-retirement reattach (recover_cold=False) also preserves incumbent reservations.
+        # Pre-retirement reattach (recover_cold=False) AND passive scan (claim_hosts=False, default recover_cold=True)
+        # both preserve incumbent reservations.
         asyncio.run(passive_facade.reattach_session_hosts(recover_cold=False))
         assert db.get_session("v2-interrupted-1") is not None
-        # Lifecycle-owner activation (recover_cold=True) reconciles the interrupted reservation.
-        asyncio.run(passive_facade.reattach_session_hosts(recover_cold=True))
+        asyncio.run(passive_facade.reattach_session_hosts(claim_hosts=False))
+        assert db.get_session("v2-interrupted-1") is not None
+        # Lifecycle-owner activation (recover_cold=True, claim_hosts=True) reconciles the interrupted reservation.
+        asyncio.run(passive_facade.reattach_session_hosts(recover_cold=True, claim_hosts=True))
         assert db.get_session("v2-interrupted-1") is None
         # Direct helper stays safe when no interrupted rows remain.
         assert reconcile_interrupted_v2_reservations(facade) == 0
@@ -1172,6 +1197,24 @@ def test_v2_end_persists_shadow_deletion_before_removing_registry_and_reconciles
             json={"creation_key": "k-after-reconcile", "caller_id": "k-after-reconcile", "target_dir": str(dir_int)},
         )
         assert r2.status_code == 200, r2.text
+
+        # Direct Core V2 start_session (e.g. /api/v1/acquisitions on Linux without placement_guarded)
+        # enforces placement admission at the common local boundary and refuses an occupied directory!
+        dir_acq = tmp_path / "v2-direct-acq"
+        dir_acq.mkdir()
+        host = local_machine_key()
+        assert db.register_live_session(
+            session_id="cli-dir-incumbent", machine=host, cwd=str(dir_acq),
+            worktree_id=None, repo="example", branch="main", pid=9979, role="worker", now=time.time(),
+        ) == "live"
+        with pytest.raises(PlacementAdmissionError) as acq_blocked:
+            asyncio.run(facade.start_session(
+                SpawnTarget(type="local", cwd=str(dir_acq), project="example", explicit_cwd=True),
+                agent_name="example",
+                use_core_v2=True,
+            ))
+        assert acq_blocked.value.code == "placement_assigned"
+        assert acq_blocked.value.detail()["existing_session_id"] == "cli-dir-incumbent"
     finally:
         client.__exit__(None, None, None)
 

@@ -97,7 +97,7 @@ _REGISTER_SQL = (
     "          AND NOT EXISTS ("
     "            SELECT 1 FROM live_sessions ls "
     "            WHERE ls.session_id = " + CANONICAL_SESSION_SQL + " "
-    "              AND ls.status IN ('live', 'wedged') AND ls.registered_at <= s.created_at "
+    "              AND ls.status != 'taken-over' AND ls.registered_at <= s.created_at "
     "              AND ("
     "                (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') IS NOT NULL "
     "                 AND ls.worktree_id = json_extract(s.target_json, '$.worktree_id')) "
@@ -161,7 +161,7 @@ _REGISTER_SQL = (
     "      OR (json_extract(s.config_json, '$.allow_additional_anchor') = 1 "
     "          AND json_extract(s.config_json, '$.placement_assigned') = 1 "
     "          AND NOT ("
-    "            live_sessions.status IN ('live', 'wedged') AND live_sessions.registered_at <= s.created_at "
+    "            live_sessions.status != 'taken-over' AND live_sessions.registered_at <= s.created_at "
     "            AND ("
     "              (json_valid(s.target_json) = 1 AND json_extract(s.target_json, '$.worktree_id') IS NOT NULL "
     "               AND live_sessions.worktree_id = json_extract(s.target_json, '$.worktree_id')) "
@@ -302,10 +302,37 @@ def register_live_session_atomic(
                     "process_started_at": process_started_at,
                 }
                 existing = conn.execute(
-                    "SELECT machine, cwd, canonical_cwd, worktree_id, repo, branch, pid, role, driven_by, "
+                    "SELECT session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, pid, role, driven_by, "
                     "venue, process_started_at, status, registered_at, updated_at "
                     "FROM live_sessions WHERE session_id=?", (cur_sid,),
                 ).fetchone()
+                rollover_predecessor = None
+                if existing is None and worktree_id is not None and pid is not None and machine:
+                    rollover_predecessor = conn.execute(
+                        "SELECT session_id, machine, cwd, canonical_cwd, worktree_id, repo, branch, pid, role, driven_by, "
+                        "venue, process_started_at, status, registered_at, updated_at "
+                        "FROM live_sessions WHERE worktree_id=? "
+                        "AND session_id != ? AND pid IS NOT NULL AND status != 'taken-over' "
+                        "AND session_id NOT IN (SELECT target_session_id FROM live_session_aliases "
+                        "WHERE alias_session_id=?) "
+                        "AND pid=? AND machine = ? COLLATE NOCASE AND CASE "
+                        "WHEN ? IS NOT NULL AND process_started_at IS NOT NULL "
+                        "THEN ABS(process_started_at - ?) < ? "
+                        "WHEN ? IS NOT NULL OR process_started_at IS NOT NULL THEN 0 "
+                        "ELSE status='wedged' OR (status='live' AND updated_at >= ?) END "
+                        "ORDER BY updated_at DESC LIMIT 1",
+                        (
+                            worktree_id, cur_sid, cur_sid, pid, machine,
+                            process_started_at, process_started_at, PROCESS_START_TOLERANCE_SECONDS,
+                            process_started_at, now - LIVE_SESSION_STALE_SECONDS,
+                        ),
+                    ).fetchone()
+                incumbent_row = existing if existing is not None else rollover_predecessor
+                incumbent_sid = (
+                    rollover_predecessor["session_id"]
+                    if (existing is None and rollover_predecessor is not None)
+                    else cur_sid
+                )
                 mismatch = _incarnation_mismatch(
                     existing, machine=machine, pid=pid, process_started_at=process_started_at,
                     aliased=cur_sid != requested, now=now)
@@ -352,7 +379,7 @@ def register_live_session_atomic(
                             ).fetchone()
                             if still_active is not None:
                                 exempt = False
-                                if existing is not None and (existing["status"] or "live") in ("live", "wedged"):
+                                if incumbent_row is not None and (incumbent_row["status"] or "live") != "taken-over":
                                     raw_cfg = still_active["config_json"]
                                     if isinstance(raw_cfg, str) and "allow_additional_anchor" in raw_cfg:
                                         try:
@@ -363,7 +390,7 @@ def register_live_session_atomic(
                                             isinstance(cfg_obj, dict)
                                             and cfg_obj.get("allow_additional_anchor") is True
                                             and cfg_obj.get("placement_assigned") is True
-                                            and (existing["registered_at"] or 0.0) <= (still_active["created_at"] or 0.0)
+                                            and (incumbent_row["registered_at"] or 0.0) <= (still_active["created_at"] or 0.0)
                                         ):
                                             pdir_val = cfg_obj.get("placement_dir")
                                             wt_val = None
@@ -375,10 +402,10 @@ def register_live_session_atomic(
                                                         wt_val = tgt_obj.get("worktree_id")
                                                 except ValueError:
                                                     pass
-                                            ex_canon = existing["canonical_cwd"] or existing["cwd"]
+                                            ex_canon = incumbent_row["canonical_cwd"] or incumbent_row["cwd"]
                                             if (
-                                                (wt_val is not None and existing["worktree_id"] == wt_val)
-                                                or (pdir_val is not None and (ex_canon == pdir_val or existing["cwd"] == pdir_val))
+                                                (wt_val is not None and incumbent_row["worktree_id"] == wt_val)
+                                                or (pdir_val is not None and (ex_canon == pdir_val or incumbent_row["cwd"] == pdir_val))
                                             ):
                                                 exempt = True
                                 if not exempt:
@@ -431,7 +458,7 @@ def register_live_session_atomic(
                          role, driven_by, venue, process_started_at, origin, now, now,
                          guarded_wt_insert, guarded_wt_insert, legacy_wt_insert, legacy_wt_insert,
                          eff_dir_key, eff_dir_key,
-                         cur_sid, cur_sid,
+                         incumbent_sid, incumbent_sid,
                          guarded_wt_insert, guarded_wt_insert, eff_dir_key, eff_dir_key,
                          guarded_wt_update, guarded_wt_update, legacy_wt_update, legacy_wt_update,
                          eff_dir_key, eff_dir_key,

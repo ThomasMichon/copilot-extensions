@@ -609,4 +609,119 @@ async def start_v2_handoff_successor_guarded(
     return successor
 
 
+async def ensure_v2_local_placement_admitted(
+    facade: Any,
+    target: Any,
+    *,
+    sid: str,
+    agent_name: str | None,
+    caller_id: str | None,
+    caller_session_id: str | None,
+    replace_session_id: str | None = None,
+) -> str | None:
+    """Enforce placement admission and reserve SQLite shadow ownership at the common V2 local boundary."""
+    import time
+    from dataclasses import replace as _replace
+
+    from .placement_admission import PlacementAdmissionError, _dir_keys, start_placement_kwargs
+
+    if getattr(target, "type", None) != "local":
+        return None
+    inflight: dict[str, int] = facade.__dict__.setdefault("_v2_guarded_start_inflight", {})
+    if inflight.get(sid, 0) > 0:
+        return None
+    legacy = getattr(facade, "_legacy", None)
+    db = facade._legacy_db() if hasattr(facade, "_legacy_db") else None
+    exclude = tuple(x for x in (sid, replace_session_id) if x)
+    if legacy is not None:
+        head_cache: dict[str, Any] = {}
+        await check_placement_before_start_async(
+            legacy,
+            target,
+            exclude_session_ids=exclude,
+            agent_name=agent_name,
+            head_cache=head_cache,
+        )
+    target_keys = _dir_keys(target.cwd)
+    for rec in facade._registry.list_all():
+        if rec.session_id in exclude or not str(rec.venue_id).startswith("local"):
+            continue
+        if v2_record_is_superseded_inactive(rec, db):
+            continue
+        rec_keys = v2_record_dir_keys(facade, rec, db, target_keys)
+        if target_keys and bool(rec_keys & target_keys):
+            raise PlacementAdmissionError(
+                "placement_assigned",
+                f"Directory {target.cwd} already has an assigned bridge ({rec.session_id}); "
+                "resume it or explicitly end it before creating another",
+                worktree_id=target.worktree_id,
+                existing_session_id=rec.session_id,
+                existing_status=rec.state.value,
+            )
+    if db is not None and legacy is not None and db.get_session(sid) is None:
+        venue = dict(target.venue) if isinstance(target.venue, dict) else {}
+        venue["_core_v2_owned"] = True
+        shadow = _replace(target, venue=venue)
+        p_kwargs = start_placement_kwargs(
+            legacy,
+            target,
+            prepared_local_cwd=target.cwd,
+            placement_anchor_dir=None,
+            allow_additional_anchor=False,
+            replace_session_id=replace_session_id,
+        )
+        db.create_session(
+            sid,
+            sid,
+            agent_name,
+            target.cwd or ".",
+            "local",
+            "starting",
+            time.time(),
+            target_json=shadow.to_json(),
+            caller_id=caller_id,
+            caller_session_id=caller_session_id,
+            background_recovery_enabled=True,
+            **p_kwargs,
+        )
+        inflight[sid] = inflight.get(sid, 0) + 1
+        return sid
+    return None
+
+
+def finalize_v2_local_placement_reservation(
+    facade: Any,
+    reserved_sid: str | None,
+    *,
+    succeeded: bool,
+) -> None:
+    """Release an unrecorded direct-boundary V2 reservation on failure/cancel, or mark idle on success."""
+    import contextlib
+    import time
+
+    if reserved_sid is None:
+        return
+    inflight: dict[str, int] = facade.__dict__.setdefault("_v2_guarded_start_inflight", {})
+    remaining = inflight.get(reserved_sid, 1) - 1
+    if remaining <= 0:
+        inflight.pop(reserved_sid, None)
+    else:
+        inflight[reserved_sid] = remaining
+    db = facade._legacy_db() if hasattr(facade, "_legacy_db") else None
+    if db is None:
+        return
+    if succeeded:
+        with contextlib.suppress(Exception):
+            db.update_session_status(reserved_sid, "idle", time.time())
+        return
+    actors = getattr(facade, "_actors", None)
+    has_actor = isinstance(actors, Mapping) and reserved_sid in actors
+    is_starting_fn = getattr(facade, "_is_starting", None)
+    starting = bool(callable(is_starting_fn) and is_starting_fn(reserved_sid))
+    if remaining <= 0 and facade._registry.get(reserved_sid) is None and not has_actor and not starting:
+        with contextlib.suppress(Exception):
+            db.delete_session(reserved_sid, release_ownership=True)
+
+
+
 
