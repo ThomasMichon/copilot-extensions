@@ -31,8 +31,8 @@ def test_iter_item_representations_uses_bulk_scan_without_n_plus_one(
     config = IndexConfig(
         data_dir=tmp_path / "data",
         model_profiles={
-            "small": ModelProfile("small", "fixture-model", dim=2),
-            "extra": ModelProfile("extra", "fixture-extra", dim=2),
+            "small": ModelProfile("small", "fixture-model", dim=2, table_name="vectors_small"),
+            "extra": ModelProfile("extra", "fixture-extra", dim=2, table_name="vectors_extra"),
         },
         cluster_enabled=True,
     )
@@ -66,6 +66,9 @@ def test_iter_item_representations_uses_bulk_scan_without_n_plus_one(
 
     bulk = list(store.iter_item_representations(strict=True))
     assert [(r.source, r.file_path) for r in bulk] == sorted(expected)
+    by_path = {r.file_path: r for r in bulk}
+    assert set(by_path["one.md"].centroids) == {"small"}
+    assert set(by_path["multi.md"].centroids) == {"small", "extra"}
     for rep in bulk:
         ref = expected[(rep.source, rep.file_path)]
         assert ref is not None
@@ -113,3 +116,33 @@ def test_build_clusters_blocked_matches_unblocked_across_tile_boundaries() -> No
         ]
         for bm, um in zip(b_cl.members, u_cl.members, strict=True):
             assert np.isclose(bm.score, um.score, atol=1e-6)
+
+
+def test_build_clusters_medoid_near_tie_matches_across_block_sizes() -> None:
+    """Tiled medoid reduction preserves float32 precision so block_size cannot flip ties."""
+    entries: list[ClusterEntry] = [
+        ClusterEntry(
+            "git:sample", f"item_{i:04d}.md",
+            np.array([1.0, 0.0], dtype=np.float32), "same_hash",
+        )
+        for i in range(512)
+    ]
+    v_nudge = np.array([1.0, 1e-8], dtype=np.float32)
+    v_nudge = v_nudge / np.linalg.norm(v_nudge)
+    entries.append(ClusterEntry("git:sample", "item_0512.md", v_nudge, "same_hash"))
+    entries.append(
+        ClusterEntry(
+            "git:sample", "item_0513.md",
+            np.array([0.0, 1.0], dtype=np.float32), "same_hash",
+        )
+    )
+
+    dense = build_clusters(
+        entries, bucket="git:sample", model_id="small", threshold=0.95, block_size=1024,
+    )
+    tiled = build_clusters(
+        entries, bucket="git:sample", model_id="small", threshold=0.95, block_size=64,
+    )
+    assert len(dense) == len(tiled) == 1
+    assert tiled[0].members[0].file_path == dense[0].members[0].file_path
+    assert tiled[0].members[0].file_path == "item_0000.md"

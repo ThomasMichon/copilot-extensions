@@ -125,17 +125,19 @@ def _component_medoid(
 ) -> tuple[int, np.ndarray[Any, Any]]:
     """Return ``(rep_local_index, cosine_scores_to_rep)`` for one component."""
     m = sub_matrix.shape[0]
+    lo = np.float32(-1.0)
+    hi = np.float32(1.0)
     if m <= block_size:
-        sub = np.clip(sub_matrix @ sub_matrix.T, -1.0, 1.0)
+        sub = np.clip(sub_matrix @ sub_matrix.T, lo, hi)
         rep_local = int(np.argmax(sub.sum(axis=1)))
         return rep_local, sub[:, rep_local]
-    row_sums = np.empty(m, dtype=np.float64)
+    row_sums = np.empty(m, dtype=np.float32)
     for start in range(0, m, block_size):
         end = min(start + block_size, m)
-        tile = np.clip(sub_matrix[start:end] @ sub_matrix.T, -1.0, 1.0)
-        row_sums[start:end] = tile.sum(axis=1, dtype=np.float64)
+        tile = np.clip(sub_matrix[start:end] @ sub_matrix.T, lo, hi)
+        row_sums[start:end] = tile.sum(axis=1)
     rep_local = int(np.argmax(row_sums))
-    rep_scores = np.clip(sub_matrix @ sub_matrix[rep_local], -1.0, 1.0)
+    rep_scores = np.clip(sub_matrix @ sub_matrix[rep_local], lo, hi)
     return rep_local, rep_scores
 
 
@@ -171,18 +173,20 @@ def build_clusters(
     uf = _UnionFind(n)
 
     # Blocked upper-triangle similarity edges: computes (B x (n - start)) tiles
-    # so large slices never materialize an n x n matrix or int64 triu_indices.
+    # and scans one row at a time so dense duplicate-heavy buckets never
+    # materialize all matching (row, col) edge coordinates for an entire tile.
     for start in range(0, n, block_size):
         end = min(start + block_size, n)
         width = end - start
         tile = matrix[start:end] @ matrix[start:].T
         np.clip(tile, -1.0, 1.0, out=tile)
-        # Mask diagonal and lower triangle of the leading square block.
-        tril_r, tril_c = np.tril_indices(width)
-        tile[tril_r, tril_c] = -2.0
-        edge_r, edge_c = np.nonzero(tile >= threshold)
-        for r, c in zip(edge_r.tolist(), edge_c.tolist(), strict=True):
-            uf.union(start + r, start + c)
+        for r in range(width):
+            cols = np.flatnonzero(tile[r, r + 1 :] >= threshold)
+            if cols.size:
+                a = start + r
+                offset = start + r + 1
+                for c in cols.tolist():
+                    uf.union(a, offset + c)
 
     # Exact-duplicate edges: identical content always lands in one cluster,
     # even if a (mis)tuned threshold would otherwise separate it.
