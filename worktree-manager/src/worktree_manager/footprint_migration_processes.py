@@ -652,6 +652,28 @@ def census(
                 hosting.append(process)
             continue
         excluded.append((reason, process))
+    trampoline_check = getattr(hosted, "trampoline_parent", None) if hosted is not None else None
+    if callable(trampoline_check) and holders:
+        hosted_pids = {proc.pid for reason, proc in excluded if reason == "hosted-session"}
+        if hosted_pids:
+            children_by_parent: dict[int, list[ProcessInfo]] = {}
+            for proc in processes:
+                if proc.parent is not None:
+                    children_by_parent.setdefault(proc.parent, []).append(proc)
+            still_held: list[ProcessInfo] = []
+            for proc in holders:
+                kids = [k for k in children_by_parent.get(proc.pid, ()) if _linked(proc, k)]
+                if (
+                    kids
+                    and all(k.pid in hosted_pids for k in kids)
+                    and any(bool(trampoline_check(proc, k)) for k in kids)
+                ):
+                    excluded.append(("hosted-session", proc))
+                else:
+                    still_held.append(proc)
+            holders = still_held
+            held_pids = {proc.pid for proc in holders}
+            hosting = [proc for proc in hosting if proc.pid in held_pids]
     return Census(tuple(holders), tuple(excluded), tuple(hosting))
 
 
