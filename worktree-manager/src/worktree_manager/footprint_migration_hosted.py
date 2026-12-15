@@ -362,7 +362,10 @@ def _select_repository_bridge(path: Path) -> Path:
 
 
 def _decorators_are_stateless(
-    raw: Any, home: Path, migrated_roots: Sequence[Path],
+    raw: Any,
+    home: Path,
+    migrated_roots: Sequence[Path],
+    link_deps: list[tuple[Path, str]],
 ) -> bool:
     if raw is None:
         return True
@@ -380,7 +383,47 @@ def _decorators_are_stateless(
         if not isinstance(raw_dir, str) or not raw_dir.strip():
             return False
         expanded = _expand_path(raw_dir.strip(), home)
-        if not expanded.is_absolute() or not _path_outside_migrated_roots(expanded, migrated_roots):
+        real = _resolve_real_path(expanded)
+        if real is None or not expanded.is_absolute() or not _path_outside_migrated_roots(
+            expanded, migrated_roots,
+        ):
+            return False
+        link_deps.append((expanded, _norm_path(real)))
+    return True
+
+
+def _token_cache_is_stateless(
+    raw_auth: Any,
+    mcp_homes: Sequence[Path],
+    migrated_roots: Sequence[Path],
+    link_deps: list[tuple[Path, str]],
+) -> bool:
+    """Validate ``<AGENT_MCP_HOME>/token-cache`` real targets when shared token caching is enabled."""
+    if raw_auth is None:
+        return True
+    entries = raw_auth if isinstance(raw_auth, list) else [raw_auth]
+    uses_shared = False
+    for entry in entries:
+        if not isinstance(entry, dict):
+            return False
+        cache = entry.get("cache")
+        if cache is None:
+            continue
+        if not isinstance(cache, dict):
+            return False
+        if str(cache.get("scope", "memory")).strip().lower() == "shared":
+            uses_shared = True
+    if not uses_shared:
+        return True
+    for mcp_home in mcp_homes:
+        token_dir = mcp_home / "token-cache"
+        real = _resolve_real_path(token_dir)
+        if real is None:
+            return False
+        link_deps.append((token_dir, _norm_path(real)))
+        if _path_outside_migrated_roots(token_dir, migrated_roots):
+            continue
+        if "token-cache" not in {part.casefold() for part in real.parts}:
             return False
     return True
 
@@ -391,6 +434,7 @@ def _catalog_cache_is_stateless(
     profile_home: Path,
     mcp_homes: Sequence[Path],
     migrated_roots: Sequence[Path],
+    link_deps: list[tuple[Path, str]],
 ) -> bool:
     if not isinstance(server, dict):
         return True
@@ -417,6 +461,7 @@ def _catalog_cache_is_stateless(
             real = _resolve_real_path(default_dir)
             if real is None:
                 return False
+            link_deps.append((default_dir, _norm_path(real)))
             if _path_outside_migrated_roots(default_dir, migrated_roots):
                 continue
             if "catalog-cache" not in {part.casefold() for part in real.parts}:
@@ -430,6 +475,7 @@ def _catalog_cache_is_stateless(
     real = _resolve_real_path(expanded)
     if real is None:
         return False
+    link_deps.append((expanded, _norm_path(real)))
     if _path_outside_migrated_roots(expanded, migrated_roots):
         return True
     return (
@@ -444,11 +490,14 @@ def _mapping_is_stateless(
     profile_home: Path,
     mcp_homes: Sequence[Path],
     migrated_roots: Sequence[Path],
+    link_deps: list[tuple[Path, str]],
 ) -> bool:
-    if not _decorators_are_stateless(data.get("decorators"), profile_home, migrated_roots):
+    if not _decorators_are_stateless(data.get("decorators"), profile_home, migrated_roots, link_deps):
+        return False
+    if not _token_cache_is_stateless(data.get("auth"), mcp_homes, migrated_roots, link_deps):
         return False
     if not _catalog_cache_is_stateless(
-        data.get("server"), source_path, profile_home, mcp_homes, migrated_roots,
+        data.get("server"), source_path, profile_home, mcp_homes, migrated_roots, link_deps,
     ):
         return False
     routing = data.get("routing")
@@ -457,11 +506,16 @@ def _mapping_is_stateless(
             if not isinstance(target_cfg, dict):
                 return False
             if not _decorators_are_stateless(
-                target_cfg.get("decorators"), profile_home, migrated_roots,
+                target_cfg.get("decorators"), profile_home, migrated_roots, link_deps,
+            ):
+                return False
+            if not _token_cache_is_stateless(
+                target_cfg.get("auth"), mcp_homes, migrated_roots, link_deps,
             ):
                 return False
             if not _catalog_cache_is_stateless(
-                target_cfg.get("server"), source_path, profile_home, mcp_homes, migrated_roots,
+                target_cfg.get("server"), source_path, profile_home, mcp_homes,
+                migrated_roots, link_deps,
             ):
                 return False
     return True
@@ -575,6 +629,7 @@ class _VerdictEntry:
     expires_at: float
     fingerprint: tuple[_StatKey, ...]
     watched_paths: tuple[Path, ...]
+    resolved_paths: tuple[tuple[Path, str], ...]
     max_mtime_ns: int
 
 
@@ -704,10 +759,14 @@ class HostedSessionCache:
         )
         entry = self._verdicts.get(verdict_key)
         if entry is not None and now < entry.expires_at:
-            if _stat_fingerprint(entry.watched_paths) == entry.fingerprint:
+            if (
+                _stat_fingerprint(entry.watched_paths) == entry.fingerprint
+                and _resolved_paths_unchanged(entry.resolved_paths)
+            ):
                 return entry.verdict and entry.max_mtime_ns < started_epoch_ns
-        verdict, watched, resolved, max_mtime_ns = _evaluate_mcp_bridge(
-            target, profile_home, mcp_homes, roots, observed_dirs=self._observed_dirs,
+        verdict, watched, resolved, max_mtime_ns, link_deps = _evaluate_mcp_bridge(
+            target, profile_home, mcp_homes, roots,
+            is_wrapper=is_wrapper, observed_dirs=self._observed_dirs,
         )
         if not resolved:
             self._record_backoff(backoff_key, now)
@@ -719,6 +778,7 @@ class HostedSessionCache:
             expires_at=now + self._ttl,
             fingerprint=_stat_fingerprint(watched),
             watched_paths=tuple(watched),
+            resolved_paths=tuple(link_deps),
             max_mtime_ns=max_mtime_ns,
         )
         # Retain holders when relevant config/override declarations changed at or after startup.
@@ -741,6 +801,15 @@ class HostedSessionCache:
         )
 
 
+def _resolved_paths_unchanged(resolved_paths: Sequence[tuple[Path, str]]) -> bool:
+    """Whether every symlink/junction-dependent storage/cache target still resolves identically."""
+    for path, expected in resolved_paths:
+        real = _resolve_real_path(path)
+        if real is None or _norm_path(real) != expected:
+            return False
+    return True
+
+
 def _is_non_state_root_entry(name: str) -> bool:
     folded = name.casefold()
     return (
@@ -751,34 +820,33 @@ def _is_non_state_root_entry(name: str) -> bool:
     )
 
 
-def _parent_mtime_explained_by_runtime_writes(ancestor: Path, ancestor_mtime: int) -> bool:
-    """Whether ``ancestor``'s mtime is explained by an excluded runtime/staging child entry."""
+def _is_staged_only_incoming_root(root: Path, profile_home: Path) -> bool:
+    """Whether ``root`` is the incoming app root carrying only staged/excluded scaffolding."""
+    incoming_app_root = suite_root(profile_home) / "apps" / "agent-mcp"
+    if _norm_path(root) != _norm_path(incoming_app_root):
+        return False
     try:
-        entries = list(os.scandir(ancestor))
+        entries = list(os.scandir(root))
     except OSError:
         return False
-    for entry in entries:
-        if not _is_non_state_root_entry(entry.name):
-            continue
-        try:
-            if entry.stat(follow_symlinks=False).st_mtime_ns >= ancestor_mtime:
-                return True
-        except OSError:
-            continue
-    return False
+    return all(_is_non_state_root_entry(entry.name) for entry in entries)
 
 
 def _declaration_mtime_and_watch(
-    path: Path, *, allow_runtime_parent_writes: bool = False, observed_dirs: set[str] | None = None,
+    path: Path,
+    *,
+    profile_home: Path | None = None,
+    allow_staged_incoming_root: bool = False,
+    observed_dirs: set[str] | None = None,
 ) -> tuple[int, list[Path]]:
     """Return ``(mtime_ns, watched_paths)`` preserving deleted-directory evidence.
 
     When ``path`` exists, its own ``st_mtime_ns`` is authoritative (and recorded
     in ``observed_dirs`` so any subsequent removal fails closed). When ``path``
-    is absent, its nearest existing ancestor is inspected; for an application
-    root (``overrides/``), an ancestor mtime explained solely by excluded
-    runtime/cache/staging children (``serve.log``, ``catalog-cache``,
-    ``current-version``, ``versions``) is not mistaken for a deleted override.
+    is absent, its nearest existing ancestor's ``st_mtime_ns`` is used so any
+    deletion/rename (even followed by a runtime log write) fails closed; only an
+    un-staged or staged-only incoming ``apps/agent-mcp`` root checked for an
+    unset-env launcher wrapper is exempted from blocking an outgoing session.
     """
     norm = _norm_path(path)
     try:
@@ -793,17 +861,15 @@ def _declaration_mtime_and_watch(
         return sys.maxsize, [path]
 
     current = path.parent
-    if allow_runtime_parent_writes:
+    if allow_staged_incoming_root and profile_home is not None:
         try:
             ancestor_mtime = current.stat().st_mtime_ns
         except FileNotFoundError:
-            # The application root itself does not exist (e.g. an un-staged incoming
-            # app root); watch it so later creation invalidates the cache.
             return -1, [path, current]
         except OSError:
             return sys.maxsize, [path]
         watched = [path, current]
-        if _parent_mtime_explained_by_runtime_writes(current, ancestor_mtime):
+        if _is_staged_only_incoming_root(current, profile_home):
             return -1, watched
         return ancestor_mtime, watched
 
@@ -825,16 +891,18 @@ def _evaluate_mcp_bridge(
     mcp_homes: Sequence[Path],
     migrated_roots: Sequence[Path],
     *,
+    is_wrapper: bool = False,
     observed_dirs: set[str] | None = None,
-) -> tuple[bool, list[Path], bool, int]:
-    """Return ``(is_stateless, watched_paths, target_resolved, max_declaration_mtime_ns)``."""
+) -> tuple[bool, list[Path], bool, int, list[tuple[Path, str]]]:
+    """Return ``(is_stateless, watched_paths, target_resolved, max_mtime_ns, link_deps)``."""
     candidates, watched_dirs, startup_dirs = _resolve_mcp_config_candidates(
         target, profile_home, mcp_homes,
     )
     if not candidates:
-        return False, watched_dirs, False, sys.maxsize
+        return False, watched_dirs, False, sys.maxsize, []
     override_dirs = [mcp_home / "overrides" for mcp_home in mcp_homes]
     watched: list[Path] = [*watched_dirs, *override_dirs]
+    link_deps: list[tuple[Path, str]] = []
     max_mtime = -1
     for dir_path in startup_dirs:
         mtime, extra = _declaration_mtime_and_watch(dir_path, observed_dirs=observed_dirs)
@@ -842,7 +910,10 @@ def _evaluate_mcp_bridge(
         watched.extend(p for p in extra if p not in watched)
     for dir_path in override_dirs:
         mtime, extra = _declaration_mtime_and_watch(
-            dir_path, allow_runtime_parent_writes=True, observed_dirs=observed_dirs,
+            dir_path,
+            profile_home=profile_home,
+            allow_staged_incoming_root=is_wrapper,
+            observed_dirs=observed_dirs,
         )
         max_mtime = max(max_mtime, mtime)
         watched.extend(p for p in extra if p not in watched)
@@ -852,9 +923,9 @@ def _evaluate_mcp_bridge(
         max_mtime = max(max_mtime, mtime)
         data = _read_mapping(path)
         if data is None or not _mapping_is_stateless(
-            data, path, profile_home, mcp_homes, migrated_roots,
+            data, path, profile_home, mcp_homes, migrated_roots, link_deps,
         ):
-            return False, watched, True, max_mtime
+            return False, watched, True, max_mtime, link_deps
         oid = _overlay_id(data, path)
         if not oid:
             continue
@@ -869,10 +940,10 @@ def _evaluate_mcp_bridge(
                 overlay = _read_mapping(opath)
                 # CatalogSnapshotStore resolves relative override paths against the original config.
                 if overlay is None or not _mapping_is_stateless(
-                    overlay, path, profile_home, mcp_homes, migrated_roots,
+                    overlay, path, profile_home, mcp_homes, migrated_roots, link_deps,
                 ):
-                    return False, watched, True, max_mtime
-    return True, watched, True, max_mtime
+                    return False, watched, True, max_mtime, link_deps
+    return True, watched, True, max_mtime, link_deps
 
 
 def hosted_session(

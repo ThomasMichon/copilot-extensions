@@ -1771,6 +1771,19 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         "name: omitted-enabled-cache\nserver:\n  type: stdio\n  command: [echo]\n"
         "  catalog_cache:\n    ttl: 600\n",
     )
+    # Shared token-cache redirected via symlink/junction into another migrated root (~/.agent-vault).
+    redirected_token_home = home / "redirected-token-home"
+    redirected_token_home.mkdir(parents=True, exist_ok=True)
+    vault_auth_dir = home / ".agent-vault" / "mcp-auth"
+    vault_auth_dir.mkdir(parents=True, exist_ok=True)
+    link_directory(redirected_token_home / "token-cache", vault_auth_dir)
+    shared_token_cfg = home / "configs" / "shared-token.mcp.yaml"
+    write(
+        shared_token_cfg,
+        "name: shared-token\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "auth:\n  kind: entra\n  resource: https://example.invalid\n"
+        "  cache:\n    scope: shared\n",
+    )
     bad_cache_cfg = home / "configs" / "custom-cache.mcp.yaml"
     write(
         bad_cache_cfg,
@@ -1799,6 +1812,7 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         32042: ({}, steady_start_ns),  # missing HOME/USERPROFILE -> fail closed
         32043: ({**base_env, "AGENT_MCP_HOME": str(redirected_cache_home)}, steady_start_ns),
         32044: ({**base_env, "AGENT_MCP_HOME": str(redirected_cache_home)}, steady_start_ns),
+        32045: ({**base_env, "AGENT_MCP_HOME": str(redirected_token_home)}, steady_start_ns),
     }
     monkeypatch.setattr(
         hosted_mod,
@@ -2159,6 +2173,11 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
             pid=32044, parent=1, exe=mcp_win_py,
             cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{omitted_enabled_cache_cfg}"',
         ),
+        # Shared token-cache symlinked/junctioned into ~/.agent-vault/mcp-auth -> fail closed.
+        ProcessInfo(
+            pid=32045, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{shared_token_cfg}"',
+        ),
     ]
     for proc in non_hosted_cases:
         assert services.hosted_session(proc, home=home) is False, proc.cmdline
@@ -2305,8 +2324,8 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     # Removing overrides/ updates ~/.agent-mcp mtime >= started_before_delete_ns -> fail closed.
     assert services.hosted_session(removal_proc, home=removal_home, cache=removal_cache) is False
 
-    # Session that started BEFORE staging and BEFORE excluded runtime writes (with no overrides/ dir)
-    # MUST stay hosted (not falsely rejected by staging apps/agent-mcp or writing serve.log).
+    # Session that started BEFORE staging (with no overrides/ dir): staging the incoming
+    # apps/agent-mcp root must NOT reject the unchanged outgoing session.
     pre_stage_home = home / "pre-stage-case"
     pre_stage_root = pre_stage_home / ".agent-mcp"
     pre_stage_cfg = pre_stage_root / "bridges" / "live.mcp.yaml"
@@ -2315,8 +2334,7 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     os.utime(pre_stage_cfg, ns=(old_ts, old_ts))
     os.utime(pre_stage_root, ns=(old_ts, old_ts))
     session_start_ns = old_ts + 1_000_000_000
-    # After session start: bridge writes excluded serve.log AND migration stages apps/agent-mcp.
-    write(pre_stage_root / "serve.log", "started\n")
+    # After session start: migration stages incoming apps/agent-mcp.
     write(
         pre_stage_home / ".copilot-extensions" / "apps" / "agent-mcp" / "current-version",
         "0.5.0-dev1\n",
@@ -2336,6 +2354,70 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     )
     assert services.hosted_session(pre_stage_cmd, home=pre_stage_home, cache=pre_stage_cache) is True
     assert services.hosted_session(pre_stage_py, home=pre_stage_home, cache=pre_stage_cache) is True
+
+    # Deletion of overrides/ followed by a serve.log write BEFORE the cache's first observation
+    # MUST stay held (fail closed; serve.log never discards an ambiguous override deletion).
+    del_log_home = home / "del-then-log-case"
+    del_log_root = del_log_home / ".agent-mcp"
+    del_log_cfg = del_log_root / "bridges" / "demo.mcp.yaml"
+    write(del_log_cfg, "name: demo\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    del_log_ov = del_log_root / "overrides"
+    del_log_ov.mkdir(parents=True, exist_ok=True)
+    del_old_ts = del_log_cfg.stat().st_mtime_ns - 5_000_000_000
+    os.utime(del_log_cfg, ns=(del_old_ts, del_old_ts))
+    os.utime(del_log_ov, ns=(del_old_ts, del_old_ts))
+    os.utime(del_log_root, ns=(del_old_ts, del_old_ts))
+    del_start_ns = del_old_ts + 1_000_000_000
+    del_log_ov.rmdir()
+    write(del_log_root / "serve.log", "noise after override deletion\n")
+    del_log_env = {"HOME": str(del_log_home), "USERPROFILE": str(del_log_home)}
+    del_log_proc = ProcessInfo(
+        pid=35006, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{del_log_cfg}"',
+    )
+    del_log_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (del_log_env, del_start_ns),
+    )
+    assert services.hosted_session(del_log_proc, home=del_log_home, cache=del_log_cache) is False
+
+    # Within-TTL retargeting of a storage symlink/junction into a migrated root invalidates cache immediately.
+    from _footprint_migration_fixtures import link_directory
+
+    retarget_home = home / "retarget-case"
+    retarget_root = retarget_home / ".agent-mcp"
+    retarget_safe_target = retarget_home / "safe-storage-target"
+    retarget_safe_target.mkdir(parents=True, exist_ok=True)
+    retarget_migrated_target = retarget_root / "storage"
+    retarget_migrated_target.mkdir(parents=True, exist_ok=True)
+    retarget_link = retarget_home / "storage-link"
+    link_directory(retarget_link, retarget_safe_target)
+    retarget_cfg = retarget_root / "bridges" / "retarget.mcp.yaml"
+    write(
+        retarget_cfg,
+        "name: retarget\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        f"decorators:\n  - type: storage\n    backend: file\n    dir: {str(retarget_link)!r}\n",
+    )
+    retarget_start_ns = time.time_ns() + 10_000_000_000
+    retarget_env = {"HOME": str(retarget_home), "USERPROFILE": str(retarget_home)}
+    retarget_proc = ProcessInfo(
+        pid=35007, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{retarget_cfg}"',
+    )
+    retarget_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, monotonic=lambda: clock[0],
+        context_reader=lambda _p: (retarget_env, retarget_start_ns),
+    )
+    clock[0] = 300.0
+    assert services.hosted_session(retarget_proc, home=retarget_home, cache=retarget_cache) is True
+    # Retarget symlink/junction into ~/.agent-mcp/storage without editing retarget_cfg.
+    if retarget_link.is_symlink():
+        retarget_link.unlink()
+    else:
+        os.rmdir(retarget_link)
+    link_directory(retarget_link, retarget_migrated_target)
+    clock[0] = 300.5  # still well within 5.0s TTL!
+    assert services.hosted_session(retarget_proc, home=retarget_home, cache=retarget_cache) is False
 
     # Unresolved target backs off instead of hitting context_reader on every 0.5s poll.
     env_calls = 0
