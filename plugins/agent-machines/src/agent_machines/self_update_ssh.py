@@ -33,7 +33,11 @@ _MACHINES_RELATIVES = (
     Path(".agent-worktrees/machines.yaml"),  # marketplace-isolation: allow registry
     Path("config/machines.yaml"),
 )
-_WORKTREES_CONFIG = Path(".agent-worktrees/config.yaml")  # marketplace-isolation: allow registry
+_WORKTREES_CONFIGS = (
+    # marketplace-isolation: allow registry
+    Path(".copilot-extensions/agent-worktrees/config.yaml"),
+    Path(".agent-worktrees/config.yaml"),  # marketplace-isolation: allow registry
+)
 
 
 def _repo_has_machines_file(root: Path) -> bool:
@@ -49,11 +53,14 @@ def _repo_has_machines_file(root: Path) -> bool:
 
 
 def _repo_has_worktrees_config(root: Path) -> bool:
-    candidate = root / _WORKTREES_CONFIG
-    try:
-        return stat.S_ISREG(candidate.stat().st_mode)
-    except OSError:
-        return False
+    for relative in _WORKTREES_CONFIGS:
+        candidate = root / relative
+        try:
+            if stat.S_ISREG(candidate.stat().st_mode):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def has_ssh_topology(discovered_repos: list[Any] | None) -> bool:
@@ -67,28 +74,39 @@ def has_ssh_topology(discovered_repos: list[Any] | None) -> bool:
     return False
 
 
-def resolve_ssh_driver_cwd(discovered_repos: list[Any] | None) -> Path | None:
-    """Pick the best repository directory for ``agent-ssh`` topology discovery.
+def _candidate_cwds(discovered_repos: list[Any] | None) -> list[Path | None]:
+    """Ordered candidate repository directories for ``agent-ssh`` topology discovery.
 
-    Prefers a discovered repository that directly holds ``machines.yaml`` (such
-    as the bound configuration repository), then an adopted worktrees repository
-    (so ``agent-ssh`` resolves its bound external state root without ``--machines``),
-    then the first discovered repository directory.
+    Places repos directly containing ``machines.yaml`` first, then adopted
+    Worktrees repos (canonical or legacy config), then any remaining discovered
+    repo directories so an unrelated or unbound repo does not shadow a later
+    applicable topology.
     """
-    worktrees_candidate: Path | None = None
-    fallback: Path | None = None
+    direct: list[Path] = []
+    worktrees: list[Path] = []
+    other: list[Path] = []
+    seen: set[Path] = set()
     for repo in discovered_repos or []:
         path = getattr(repo, "path", None)
         if not isinstance(path, Path) or not path.is_dir():
             continue
         resolved = path.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
         if _repo_has_machines_file(resolved):
-            return resolved
-        if worktrees_candidate is None and _repo_has_worktrees_config(resolved):
-            worktrees_candidate = resolved
-        if fallback is None:
-            fallback = resolved
-    return worktrees_candidate or fallback
+            direct.append(resolved)
+        elif _repo_has_worktrees_config(resolved):
+            worktrees.append(resolved)
+        else:
+            other.append(resolved)
+    ordered: list[Path | None] = [*direct, *worktrees, *other]
+    return ordered or [None]
+
+
+def resolve_ssh_driver_cwd(discovered_repos: list[Any] | None) -> Path | None:
+    """Pick the highest-priority repository directory for ``agent-ssh`` discovery."""
+    return _candidate_cwds(discovered_repos)[0]
 
 
 def _parse_driver_result(result: CommandResult) -> tuple[dict[str, Any] | None, str | None]:
@@ -126,6 +144,15 @@ def _driver_argv(prefix: list[str], verb: str, *, machine: str | None, apply: bo
     return argv
 
 
+def _is_inapplicable_topology(detail: str) -> bool:
+    low = detail.casefold()
+    return (
+        low.startswith("no machines.yaml")
+        or "is not declared in machines.yaml" in low
+        or "no machines.yaml entry matches local hostname" in low
+    )
+
+
 def converge_ssh_driver(
     *,
     discovered_repos: list[Any] | None = None,
@@ -139,18 +166,42 @@ def converge_ssh_driver(
             "ssh-driver", "skipped", "agent-ssh is not installed on this machine",
         )
 
-    cwd = resolve_ssh_driver_cwd(discovered_repos)
     status_argv = _driver_argv(prefix, "status", machine=machine, apply=False)
-    status_result = runner(status_argv, cwd=cwd, timeout=300)
-    status_payload, status_err = _parse_driver_result(status_result)
-    if status_payload is None:
+    selected_cwd: Path | None = None
+    status_result: CommandResult | None = None
+    status_payload: dict[str, Any] | None = None
+    status_err: str | None = None
+    last_skipped_detail = ""
+    for candidate_cwd in _candidate_cwds(discovered_repos):
+        res = runner(status_argv, cwd=candidate_cwd, timeout=300)
+        payload, err = _parse_driver_result(res)
+        if payload is not None and str(payload["state"]) == "failed":
+            detail_text = str(payload.get("detail") or "").strip()
+            if _is_inapplicable_topology(detail_text):
+                last_skipped_detail = detail_text
+                status_result = res
+                continue
+        selected_cwd = candidate_cwd
+        status_result = res
+        status_payload = payload
+        status_err = err
+        break
+
+    if status_payload is None or status_result is None:
+        if last_skipped_detail and status_err is None and status_result is not None:
+            return StepResult(
+                "ssh-driver",
+                "skipped",
+                last_skipped_detail,
+                command=status_result.argv,
+            )
         return StepResult(
             "ssh-driver",
             "error",
             status_err
-            or status_result.output
+            or (status_result.output if status_result is not None else "")
             or "agent-ssh status returned invalid driver output",
-            command=status_result.argv,
+            command=status_result.argv if status_result is not None else status_argv,
         )
 
     state = str(status_payload["state"])
@@ -170,13 +221,6 @@ def converge_ssh_driver(
             command=status_result.argv,
         )
     if state == "failed":
-        if detail.casefold().startswith("no machines.yaml"):
-            return StepResult(
-                "ssh-driver",
-                "skipped",
-                detail,
-                command=status_result.argv,
-            )
         return StepResult(
             "ssh-driver",
             "error",
@@ -192,7 +236,7 @@ def converge_ssh_driver(
         )
 
     apply_argv = _driver_argv(prefix, "setup", machine=machine, apply=True)
-    apply_result = runner(apply_argv, cwd=cwd, timeout=900)
+    apply_result = runner(apply_argv, cwd=selected_cwd, timeout=900)
     apply_payload, apply_err = _parse_driver_result(apply_result)
     if apply_payload is None:
         return StepResult(

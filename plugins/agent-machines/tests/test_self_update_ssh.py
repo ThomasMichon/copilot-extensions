@@ -329,3 +329,48 @@ def test_ssh_tier_rejects_timeout_exit_code_with_success_shaped_json(
     assert result.status == "error"
     assert "124" in result.detail
     assert self_update_state.tier_status(tmp_path, "ssh").last_success is None
+
+
+def test_converge_ssh_driver_detects_canonical_worktrees_config_and_skips_unrelated_registry(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    unrelated = tmp_path / "unrelated-repo"
+    unrelated.mkdir()
+    (unrelated / "machines.yaml").write_text("machines: {}\n", encoding="utf-8")
+
+    canonical_harness = tmp_path / "canonical-harness"
+    (canonical_harness / ".copilot-extensions" / "agent-worktrees").mkdir(parents=True)
+    (canonical_harness / ".copilot-extensions" / "agent-worktrees" / "config.yaml").write_text(
+        "state_root:\n  requires_external: true\n", encoding="utf-8",
+    )
+    assert self_update_ssh.has_ssh_topology([SimpleNamespace(path=canonical_harness)]) is True
+
+    monkeypatch.setattr(self_update_ssh, "_agent_ssh_argv_prefix", lambda: ["agent-ssh"])
+    seen_cwds: list[Path | None] = []
+
+    def runner(
+        argv: list[str], *, cwd: Path | None = None, timeout: float = 0,
+    ) -> CommandResult:
+        _ = timeout
+        seen_cwds.append(cwd)
+        if cwd == unrelated.resolve():
+            msg = "machine 'node-1' is not declared in machines.yaml"
+            return CommandResult(list(argv), 1, _driver_json("failed", msg), "")
+        if argv[1] == "status":
+            return CommandResult(list(argv), 0, _driver_json("planned", "peer missing"), "")
+        return CommandResult(list(argv), 0, _driver_json("applied", "peer converged"), "")
+
+    step = self_update_ssh.converge_ssh_driver(
+        discovered_repos=[
+            SimpleNamespace(name="unrelated", path=unrelated),
+            SimpleNamespace(name="harness", path=canonical_harness),
+        ],
+        machine="node-1",
+        runner=runner,
+    )
+    assert step.status == "changed"
+    assert seen_cwds == [
+        unrelated.resolve(),
+        canonical_harness.resolve(),
+        canonical_harness.resolve(),
+    ]
