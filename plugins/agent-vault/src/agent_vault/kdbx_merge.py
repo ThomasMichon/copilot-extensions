@@ -37,12 +37,14 @@ from .kdbx_merge_io import (
     capture_target_security,
     default_archive_dir,
     default_backup_dir,
+    file_sha256,
     is_ordinary_dir,
     is_ordinary_file,
     plan_snapshot_backup,
     restore_file_preserving_security,
     snapshot_backup,
     stage_immutable_copy,
+    write_private_file_from,
 )
 
 SCHEMA = "agent-vault.kdbx-merge"
@@ -151,6 +153,7 @@ def _default_runner(
 
 def _default_invalidate_caches(target: Path) -> None:
     """Clear local persistent cache and ask any running daemon to invalidate *target*."""
+    resolved = str(target.resolve())
     try:
         from .cache import get_cache
 
@@ -162,7 +165,7 @@ def _default_invalidate_caches(target: Path) -> None:
 
         context = config.resolve_context()
         cli.send_command(
-            {"action": "lock", "kpdb": str(target), "reason": "kdbx-merge"},
+            {"action": "lock", "kpdb": resolved, "reason": "kdbx-merge"},
             timeout=3.0,
             require_endpoint=True,
             _context=context,
@@ -256,6 +259,9 @@ def _merge_locked(
     try:
         saved_security = capture_target_security(target)
         backup = snapshot_backup(target, backup_dir=backup_dir, _lock_acquired=True)
+        pre_digest = file_sha256(backup)
+        work_copy = backup.with_name(f".{backup.name}.work-{os.getpid()}.kdbx")
+        write_private_file_from(backup, work_copy)
     except (OSError, ValueError, PermissionError) as exc:
         return MergeResult(
             False, str(target), reported_source, detail=f"pre-merge backup failed: {exc}",
@@ -268,45 +274,74 @@ def _merge_locked(
         args.append("-s")
     else:
         stdin += source_password + "\n"
-    args.extend([str(target), str(source)])
+    args.extend([str(work_copy), str(source)])
 
-    def _restore(reason: str) -> MergeResult:
-        restored = False
-        try:
-            restore_file_preserving_security(backup, target, saved_security)
-            restored = True
-        except OSError as exc:
-            reason = f"{reason}; backup restore failed: {exc}"
+    def _fail_untouched(reason: str) -> MergeResult:
         return MergeResult(
             ok=False,
             target=str(target),
             source=reported_source,
             backup_path=str(backup),
-            restored_from_backup=restored,
+            restored_from_backup=False,
             detail=reason,
         )
 
     try:
-        merged = runner(args, stdin=stdin, timeout=timeout)
-    except Exception as exc:
-        return _restore(f"keepassxc-cli merge raised {type(exc).__name__}")
-    if merged.returncode != 0:
-        out_text = (merged.stderr or merged.stdout).strip()
-        detail = out_text or f"keepassxc-cli merge exited {merged.returncode}"
-        return _restore(detail)
+        try:
+            merged = runner(args, stdin=stdin, timeout=timeout)
+        except Exception as exc:
+            return _fail_untouched(f"keepassxc-cli merge raised {type(exc).__name__}")
+        if merged.returncode != 0:
+            out_text = (merged.stderr or merged.stdout).strip()
+            detail = out_text or f"keepassxc-cli merge exited {merged.returncode}"
+            return _fail_untouched(detail)
 
-    try:
-        verified = runner(
-            [cli_path, "ls", "-q", str(target), "/"],
-            stdin=password + "\n",
-            timeout=timeout,
-        )
-    except Exception as exc:
-        return _restore(f"post-merge verification raised {type(exc).__name__}")
-    if verified.returncode != 0:
-        out_text = (verified.stderr or verified.stdout).strip()
-        detail = out_text or "post-merge ls verification failed"
-        return _restore(f"post-merge verification failed: {detail}")
+        try:
+            verified = runner(
+                [cli_path, "ls", "-q", str(work_copy), "/"],
+                stdin=password + "\n",
+                timeout=timeout,
+            )
+        except Exception as exc:
+            return _fail_untouched(f"post-merge verification raised {type(exc).__name__}")
+        if verified.returncode != 0:
+            out_text = (verified.stderr or verified.stdout).strip()
+            detail = out_text or "post-merge ls verification failed"
+            return _fail_untouched(f"post-merge verification failed: {detail}")
+
+        # Refuse to publish if an external writer (sync client / GUI) changed the
+        # live database while merge ran on the isolated working copy.
+        try:
+            live_digest = file_sha256(target)
+        except OSError as exc:
+            return _fail_untouched(f"target database became unreadable before publish: {exc}")
+        if live_digest != pre_digest:
+            return _fail_untouched(
+                "target database changed externally during merge; live database left untouched",
+            )
+
+        try:
+            restore_file_preserving_security(work_copy, target, saved_security)
+        except OSError as exc:
+            restored = False
+            try:
+                if file_sha256(target) == pre_digest:
+                    restored = True
+                else:
+                    restore_file_preserving_security(backup, target, saved_security)
+                    restored = True
+            except OSError:
+                restored = False
+            return MergeResult(
+                ok=False,
+                target=str(target),
+                source=reported_source,
+                backup_path=str(backup),
+                restored_from_backup=restored,
+                detail=f"publishing merged database failed: {exc}",
+            )
+    finally:
+        work_copy.unlink(missing_ok=True)
 
     cache_invalidator(target)
 
@@ -510,10 +545,14 @@ def reconcile_conflicts(
                         row["archived_to"] = str(archived)
             else:
                 any_degraded = True
-                if res.backup_path and not res.restored_from_backup:
+                if (
+                    res.backup_path
+                    and not res.restored_from_backup
+                    and res.detail.startswith("publishing merged database failed:")
+                ):
                     row["aborted_remaining"] = True
                     abort_detail = (
-                        "stopped after backup rollback failure to protect target database "
+                        "stopped after publish/rollback failure to protect target database "
                         "and backup"
                     )
                     results.append(row)

@@ -17,6 +17,12 @@ import pytest
 from agent_vault import kdbx_merge, kdbx_merge_io, keepassxc, vault_merge_cli
 
 
+@pytest.fixture(autouse=True)
+def _isolate_default_cache_invalidator(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent unit tests from clearing the host's real vault cache or contacting a live daemon."""
+    monkeypatch.setattr(kdbx_merge, "_default_invalidate_caches", lambda _target: None)
+
+
 def test_detect_conflict_copies_excludes_ambiguous_hyphenated_siblings(tmp_path: Path) -> None:
     target = tmp_path / "vault.kdbx"
     target.write_bytes(b"canonical")
@@ -65,7 +71,7 @@ def test_reconcile_requires_explicit_source_for_ambiguous_siblings(tmp_path: Pat
         argv: list[str], *, stdin: str, timeout: float,
     ) -> subprocess.CompletedProcess[str]:
         if argv[1] == "merge":
-            target.write_bytes(b"merged-explicit")
+            Path(argv[-2]).write_bytes(b"merged-explicit")
         return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
 
     explicit = kdbx_merge.reconcile_conflicts(
@@ -195,7 +201,7 @@ def test_merge_databases_backs_up_merges_and_verifies(tmp_path: Path) -> None:
         assert timeout == 30.0
         if argv[1] == "merge":
             assert "-s" in argv
-            target.write_bytes(b"merged-bytes")
+            Path(argv[-2]).write_bytes(b"merged-bytes")
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         if argv[1] == "ls":
             return subprocess.CompletedProcess(argv, 0, stdout="Root/\n", stderr="")
@@ -238,7 +244,7 @@ def test_merge_databases_restores_backup_and_preserves_security_on_failure(tmp_p
         argv: list[str], *, stdin: str, timeout: float,
     ) -> subprocess.CompletedProcess[str]:
         if argv[1] == "merge":
-            target.write_bytes(b"corrupted")
+            Path(argv[-2]).write_bytes(b"corrupted")
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         if argv[1] == "ls":
             return subprocess.CompletedProcess(argv, 1, stdout="", stderr="corrupt header")
@@ -253,7 +259,8 @@ def test_merge_databases_restores_backup_and_preserves_security_on_failure(tmp_p
         runner=corrupting_runner,
     )
     assert result.ok is False
-    assert result.restored_from_backup is True
+    # Live target was never mutated because merge+verify ran on an isolated working copy.
+    assert result.restored_from_backup is False
     assert target.read_bytes() == b"original-good"
     assert source.read_bytes() == b"peer-changes"
     if os.name == "nt":
@@ -283,14 +290,14 @@ def test_merge_databases_serializes_overlapping_success_and_failure(tmp_path: Pa
         if argv[1] == "merge":
             entered_first.set()
             assert release_first.wait(timeout=5.0)
-            target.write_bytes(b"v1-merged-success")
+            Path(argv[-2]).write_bytes(b"v1-merged-success")
         return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
 
     def runner_fail(
         argv: list[str], *, stdin: str, timeout: float,
     ) -> subprocess.CompletedProcess[str]:
         if argv[1] == "merge":
-            target.write_bytes(b"corrupted-by-second")
+            Path(argv[-2]).write_bytes(b"corrupted-by-second")
             return subprocess.CompletedProcess(argv, 1, stdout="", stderr="merge boom")
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
@@ -353,7 +360,7 @@ def test_reconcile_preserves_conflict_when_source_mutates_before_archival(tmp_pa
             # Verify merge reads the immutable staged snapshot, not the live synced sibling.
             assert Path(argv[-1]) != conflict
             assert Path(argv[-1]).read_bytes() == b"rev1-merged"
-            target.write_bytes(b"merged-rev1")
+            Path(argv[-2]).write_bytes(b"merged-rev1")
             # Simulate sync client writing a newer revision to the live conflict file mid-merge.
             conflict.write_bytes(b"rev2-newer-unmerged")
         return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
@@ -397,7 +404,7 @@ def test_reconcile_archive_failure_preserves_merge_and_continues_remaining(tmp_p
     ) -> subprocess.CompletedProcess[str]:
         if argv[1] == "merge":
             merged_sources.append(Path(argv[-1]).read_bytes())
-            target.write_bytes(b"merged")
+            Path(argv[-2]).write_bytes(b"merged")
         return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
 
     report = kdbx_merge.reconcile_conflicts(
@@ -437,7 +444,7 @@ def test_reconcile_conflicts_dry_run_then_apply_archives_merged_copies(tmp_path:
         argv: list[str], *, stdin: str, timeout: float,
     ) -> subprocess.CompletedProcess[str]:
         if argv[1] == "merge":
-            target.write_bytes(b"merged")
+            Path(argv[-2]).write_bytes(b"merged")
         return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
 
     applied = kdbx_merge.reconcile_conflicts(
@@ -580,7 +587,7 @@ def test_ordinary_backend_mutation_serializes_with_merge_lock(
     ) -> subprocess.CompletedProcess[str]:
         _ = stdin, timeout
         if argv[1] == "merge":
-            target.write_bytes(b"corrupted-by-merge")
+            Path(argv[-2]).write_bytes(b"corrupted-by-merge")
             return subprocess.CompletedProcess(argv, 1, stdout="", stderr="merge boom")
         return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
 
@@ -627,22 +634,24 @@ def test_reconcile_stops_remaining_conflicts_when_rollback_fails(
     backups = tmp_path / "backups"
     archive = tmp_path / "archive"
 
-    def fail_restore(*_a: Any, **_kw: Any) -> None:
-        raise OSError("disk full during restore")
+    def fail_restore(src: Path, dst: Path, _sec: Any) -> None:
+        _ = src
+        dst.write_bytes(b"partial-publish")
+        raise OSError("disk full during publish")
 
     monkeypatch.setattr(kdbx_merge, "restore_file_preserving_security", fail_restore)
 
     merge_calls = 0
 
-    def failing_runner(
+    def ok_merge_runner(
         argv: list[str], *, stdin: str, timeout: float,
     ) -> subprocess.CompletedProcess[str]:
         nonlocal merge_calls
         _ = stdin, timeout
         if argv[1] == "merge":
             merge_calls += 1
-            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="merge error")
-        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            Path(argv[-2]).write_bytes(b"merged-work")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
 
     report = kdbx_merge.reconcile_conflicts(
         "keepassxc-cli",
@@ -651,7 +660,7 @@ def test_reconcile_stops_remaining_conflicts_when_rollback_fails(
         apply=True,
         backup_dir=backups,
         archive_dir=archive,
-        runner=failing_runner,
+        runner=ok_merge_runner,
     )
     assert report["state"] == "degraded"
     assert merge_calls == 1
@@ -659,6 +668,36 @@ def test_reconcile_stops_remaining_conflicts_when_rollback_fails(
     assert report["results"][0]["aborted_remaining"] is True
     assert "rollback failure" in report["detail"]
     assert c2.read_bytes() == b"second"
+
+
+def test_merge_preserves_external_live_target_update(tmp_path: Path) -> None:
+    target = tmp_path / "vault.kdbx"
+    source = tmp_path / "vault (1).kdbx"
+    target.write_bytes(b"v0-base")
+    source.write_bytes(b"conflict-delta")
+    backups = tmp_path / "backups"
+
+    def racing_external_writer(
+        argv: list[str], *, stdin: str, timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = stdin, timeout
+        if argv[1] == "merge":
+            Path(argv[-2]).write_bytes(b"merged-stale")
+            # External sync client or KeePassXC GUI updates the live target mid-merge.
+            target.write_bytes(b"v2-external-sync-update")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    res = kdbx_merge.merge_databases(
+        "keepassxc-cli",
+        target,
+        source,
+        "secret",
+        backup_dir=backups,
+        runner=racing_external_writer,
+    )
+    assert res.ok is False
+    assert "changed externally" in res.detail
+    assert target.read_bytes() == b"v2-external-sync-update"
 
 
 def test_archive_preserves_unmerged_claim_when_live_file_recreated(
@@ -710,7 +749,7 @@ def test_merge_databases_invokes_cache_invalidator_only_on_verified_success(
     ) -> subprocess.CompletedProcess[str]:
         _ = stdin, timeout
         if argv[1] == "merge":
-            target.write_bytes(b"merged")
+            Path(argv[-2]).write_bytes(b"merged")
         return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
 
     res = kdbx_merge.merge_databases(

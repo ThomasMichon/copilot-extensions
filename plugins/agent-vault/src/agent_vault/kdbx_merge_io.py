@@ -346,16 +346,20 @@ def snapshot_backup(
 def _preserve_unmerged_claim(
     claim: Path, live_conflict: Path, dest_dir: Path,
 ) -> tuple[Path | None, str]:
-    """Restore *claim* to *live_conflict* without clobbering a recreated live file."""
-    if not os.path.lexists(live_conflict):
-        try:
-            os.replace(claim, live_conflict)
-            return (
-                None,
-                "live conflict file changed before removal; restored newer revision in place",
-            )
-        except OSError:
-            pass
+    """Restore *claim* to *live_conflict* atomically without clobbering a recreated live file."""
+    windows = _windows_security()
+    try:
+        if windows is not None:
+            windows.publish(claim, live_conflict)
+        else:
+            os.link(claim, live_conflict, follow_symlinks=False)
+            claim.unlink()
+        return (
+            None,
+            "live conflict file changed before removal; restored newer revision in place",
+        )
+    except (FileExistsError, OSError):
+        pass
     stamp = _utc_now().strftime("%Y%m%dT%H%M%S.%fZ")
     nonce = uuid.uuid4().hex[:6]
     recovery = dest_dir / f"{live_conflict.stem}.unmerged-{stamp}-{nonce}{live_conflict.suffix}"
