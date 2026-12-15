@@ -35,6 +35,32 @@ Invoke `agent-dispatch`, `agent-worktrees` directly on `PATH` (`~/.local/bin`, w
 health. It is **per-project** (run it through each project's binstub, e.g.
 `dotfiles worktrees doctor`, `test-chamber worktrees doctor`) and **read-only by default**.
 
+## Footprint and promoted-overlay repair
+
+Before assuming a worktree or registry is corrupt on a migrated or
+local-promotion host, verify the active footprint boundary:
+
+1. **Footprint selector & registry home:** check
+   `~/.copilot-extensions/install-footprint` (`new` stores `config.yaml`,
+   `repos.yaml`, and `projects.yaml` in `~/.copilot-extensions/registry/` and
+   runtimes in `~/.copilot-extensions/apps/<app>/`; unset or `legacy` uses
+   `~/.agent-worktrees/`). Clear stale `WORKTREE_MANAGER_ROOT` /
+   `WORKTREE_MANAGER_ENGINE_ARGV` env pins, and confirm shared
+   `~/.agent-worktrees/control-plane-providers.d/` plus migrated
+   `~/.<app>/bin/resolve-runtime.{ps1,sh}` forwarding shims are intact.
+2. **Pure-schema marketplace overlays (`settings.local.json`):** when using or
+   retiring a machine-local promoted footprint
+   (`COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT` or
+   `~/.copilot-extensions/promoted-footprint-override.json`), run
+   `agent-worktrees refresh-promoted-overlays --json` to reconcile
+   `<checkout>/.github/copilot/settings.local.json` across managed anchors and
+   active worktrees (provenance lives in
+   `~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json`,
+   with zero non-Copilot files under `~/.copilot/`).
+3. **Post-repair verification:** from a local `copilot-extensions` checkout
+   root, run `python3 tools/runtime_smoke_test.py --project <project> --json`
+   to verify CLI aliases, services, Picker TUI, and launch plans.
+
 ## PSMux in-place upgrades and renamed live images
 
 For an in-place PSMux upgrade or a live server whose image was renamed, follow

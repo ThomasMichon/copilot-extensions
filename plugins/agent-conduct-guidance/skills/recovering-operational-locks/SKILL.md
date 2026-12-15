@@ -36,7 +36,11 @@ blocker until verified recovery restores a known state.
    identities and reboot evidence. Do not infer death from age or PID alone.
 2. Use the owner's supported inspect/repair path first. For installation-context
    directory locks, follow the [standalone recipe](references/installation-locks.md).
-   It remains callable when ordinary command binding is broken.
+   It remains callable when ordinary command binding is broken. On the new
+   application footprint (`~/.copilot-extensions/apps/<app>/`) and local
+   promoted footprints (`tools/local_promoted_footprint.py`), also check the
+   footprint-specific guards in [references/installation-locks.md](references/installation-locks.md#new-footprint-and-promoted-footprint-guards)
+   before hand-editing any lock or marker file.
 3. Establish whether the owner is live, stale, foreign or unknown. Coordinate
    with a legitimate live owner. For incomplete records, establish inactivity
    independently: for example, native boot evidence proving the residue predates

@@ -20,27 +20,40 @@ if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
 
 
-async def _hold_manual_posture(manager: SessionManager, session: Session, rec: Any) -> None:
-    """Persist a manual permission posture on ``rec``'s launch before its client is published.
+async def _hold_launch_posture(
+    manager: SessionManager, session: Session, rec: Any, *, manual: bool,
+) -> None:
+    """Persist an adopted launch's posture on its record before its client is published.
 
-    A client's posture lives on its launch record, so a later reattach with no
-    callback to supply (a restart) keeps it manual. Posture only tightens: an
-    automatic launch resumed with a callback becomes manual for good. A write
-    that cannot be committed raises :class:`LaunchFencePendingError` and the
-    caller publishes nothing. The index transaction runs off the event loop
-    (:meth:`_fence_launch_off_loop`) and is awaited before the publish.
+    A reattached launch is marked ``unreapable``: it may run background work
+    from before the restart that this bridge cannot see, so no automatic reap
+    ever frees it. A manual permission posture is kept the same way, so a later
+    reattach with no callback to supply (a restart) keeps it manual. Posture
+    only tightens. A write that cannot be committed raises
+    :class:`LaunchFencePendingError` and the caller publishes nothing. The index
+    transaction runs off the event loop (:meth:`_fence_launch_off_loop`) and is
+    awaited before the publish.
     """
     index = manager._host_index
     if index is None:
         return
+    from .hosted_transport_launch import is_hosted_transport
+
     current = index.get(session.session_id)
     if launch_identity(current) != launch_identity(rec):
         current = rec  # no longer indexed: the fence below refuses it
-    if (getattr(current, "extra", {}) or {}).get("manual_permissions") is True:
+    extra = dict(getattr(current, "extra", {}) or {})
+    # A hosted command transport runs no local agent with hidden sub-agents: its
+    # settled turn is enough to free it, so only a local agent launch is marked.
+    posture = {
+        **({} if is_hosted_transport(current) else {"unreapable": True}),
+        **({"manual_permissions": True} if manual else {}),
+    }
+    if not posture or all(extra.get(key) is True for key in posture):
         return
     await manager._fence_launch_off_loop(
         session.session_id, current, replacement=dataclasses.replace(
-            current, extra={**current.extra, "manual_permissions": True},
+            current, extra={**extra, **posture},
         ),
     )
 
@@ -189,10 +202,10 @@ class _SessionHostReattachMixin:
             from .privileged_plugins import restore_host_launch
 
             restore_host_launch(session, rec, client)
-            if manual and retained_check is None:
-                # Retained completion keeps its record unchanged; it was
-                # registered manual.
-                await _hold_manual_posture(self, session, rec)
+            if retained_check is None:
+                # Retained completion keeps its record unchanged (it was
+                # registered with its posture).
+                await _hold_launch_posture(self, session, rec, manual=manual)
             from .pending_stop import cancel_owed, owed_on_reattach
 
             owed = owed_on_reattach(self, session, rec) if retained_check is None else None

@@ -690,10 +690,9 @@ def register_task_routes(
     def hold(task_id: str, body: HoldBody) -> dict[str, Any]:
         return _guard(
             lambda: queue.set_hold(
-                task_id,
-                reason=body.reason,
-                actor=body.actor,
-                expected_status=body.expected_status,
+                task_id, reason=body.reason, actor=body.actor, expected_status=body.expected_status,
+                expected_generation=body.expected_generation,
+                expected_reservation_key=body.expected_reservation_key, preserve_existing=body.preserve_existing,
             ),
             "task.held",
         )

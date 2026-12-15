@@ -6,13 +6,21 @@ mechanics. Plugin-local guides and skills own their current commands.
 
 ## Suite references
 
-- [Architecture](architecture.md), [configuration](configuration.md), and
-  [install contract](install-contract.md).
-- [Installation footprint and repair boundaries](installation-footprint.md):
-  artifact ownership/variants and failed-installer subtask verification.
 - [New-footprint machine onboarding](new-footprint-bootstrap.md) and
   [migrating an existing machine to the new application footprint](footprint-migration.md):
-  opt-in cold bootstrap and repeatable single-machine / fleet migration runbook.
+  primary fresh-machine bootstrap (`~/.copilot-extensions/apps/<app>/`),
+  local promoted footprints (`tools/local_promoted_footprint.py` promote,
+  `--restore`, `--prune-only`), pure-schema marketplace overlays, zero-install
+  smoke verification (`tools/runtime_smoke_test.py`), legacy bootstrap
+  compatibility, and repeatable single-machine / fleet migration.
+- [Installation footprint and repair boundaries](installation-footprint.md):
+  artifact ownership across new and legacy footprints, promoted-footprint
+  recovery, and failed-installer subtask verification.
+- [Suite invariants](INVARIANTS.md) and
+  [transitional compatibility](COMPATIBILITY.md): non-negotiable architectural
+  boundaries, active legacy bridges, and retired paradigms.
+- [Architecture](architecture.md), [configuration](configuration.md), and
+  [install contract](install-contract.md).
 - [Harness and knowledge repositories](harness-and-knowledge.md): private-state
   binding, configuration tiers and source ownership.
 - [Harness runbook](harness-runbook.md) and [architecture patterns](patterns/README.md).

@@ -368,13 +368,9 @@ class QueueLifecycleMixin(QueueProgressMixin, QueueLifecycleHost):
         ))
 
     def set_hold(
-        self,
-        task_id: str,
-        *,
-        reason: str,
-        actor: str,
-        expected_status: str | None = None,
-        now: float | None = None,
+        self, task_id: str, *, reason: str, actor: str, expected_status: str | None = None,
+        expected_generation: int | None = None, expected_reservation_key: str | None = None,
+        preserve_existing: bool = False, now: float | None = None,
     ) -> Task:
         """Set a durable, operator-owned hold on ``task_id``."""
         meaningful = _clip(reason, PROGRESS_SUMMARY_MAX)
@@ -391,6 +387,18 @@ class QueueLifecycleMixin(QueueProgressMixin, QueueLifecycleHost):
             if task.status in Status.CONCLUDED:
                 conn.execute("COMMIT")
                 raise TaskError(f"cannot hold a {task.status!r} task {task_id!r}")
+            if expected_generation is not None and task.generation != expected_generation:
+                conn.execute("COMMIT")
+                raise TaskError(f"task {task_id!r} generation changed ({task.generation} != {expected_generation})")
+            if expected_reservation_key is not None:
+                row = conn.execute("SELECT task_id, state FROM spawn_reservations WHERE key = ?",
+                                   (expected_reservation_key,)).fetchone()
+                if row is None or row["task_id"] != task_id or row["state"] != SpawnState.RESERVING:
+                    conn.execute("COMMIT")
+                    raise TaskError(f"spawn reservation {expected_reservation_key!r} is no longer reserving task {task_id!r}")
+            if preserve_existing and task.hold_reason is not None:
+                conn.execute("COMMIT")  # keep the existing hold and its audit trail untouched
+                return task
             from .queue_pool_recovery import hold_recovery
             hold_recovery(conn, task_id, held=True, ts=ts)
             conn.execute(
@@ -398,15 +406,8 @@ class QueueLifecycleMixin(QueueProgressMixin, QueueLifecycleHost):
                 " updated_at = ? WHERE id = ?",
                 (meaningful, actor, ts, ts, task_id),
             )
-            self._audit(
-                conn,
-                task_id,
-                ts=ts,
-                from_status=task.status,
-                to_status=task.status,
-                worker=actor,
-                note=f"hold: {meaningful}",
-            )
+            self._audit(conn, task_id, ts=ts, from_status=task.status, to_status=task.status,
+                        worker=actor, note=f"hold: {meaningful}")
             result = self._fetch(conn, task_id)
             conn.execute("COMMIT")
         return result  # type: ignore[return-value]

@@ -8,11 +8,19 @@ health and recovery workflow; do not build a parallel fleet controller.
 ## Release and installation
 
 1. Is the contribution merged, and is its effective content in the selected
-   released channel? Regenerated release history may not preserve contribution
-   ancestry. A merged PR or bumped version alone is insufficient.
-2. Which payload/runtime generation is installed, and which one do current
-   invocation paths, service routes and service/task registrations select?
-   Inspect each addressed environment, not the orchestrator's shell alone.
+   **promoted footprint** (promoted `main` release, or an opted-in
+   machine-local constant-target promoted footprint built via
+   `tools/local_promoted_footprint.py`)? Raw source checkouts (`dev`, PR
+   branches) are never valid install-sources. Regenerated release history may
+   not preserve contribution ancestry; a merged PR or bumped version alone is
+   insufficient.
+2. Which footprint (`~/.copilot-extensions/install-footprint`: `new` using
+   `~/.copilot-extensions/apps/<app>/` + `~/.copilot-extensions/registry/`, vs
+   legacy `~/.<app>/`) and payload/runtime generation is installed, and which
+   one do current `PATH` commands, service routes, pure-schema
+   `settings.local.json` marketplace overlays (`agent-worktrees refresh-promoted-overlays`),
+   and service/task registrations select? Inspect each addressed environment, not
+   the orchestrator's shell alone.
 3. Are all requested incoming runtimes ready and required central services
    actually serving them? Verify a bounded consumer request through the normal
    route. Distinguish authenticated readiness from a listening port.
@@ -22,6 +30,14 @@ health and recovery workflow; do not build a parallel fleet controller.
 5. Does separate outgoing retirement remain with the lifecycle owner, scoped to
    obsolete central generations? Never target session hosts, keepers,
    session-owned processes, foreground clients or protected connectivity.
+6. On hosts using a local promoted footprint, recover a regressed or
+   interrupted candidate (`.local-promotion-in-progress.json`) via
+   `python3 tools/local_promoted_footprint.py --restore <backup-dir> --output <root>`
+   followed by `<repo> update`, and run `tools/local_promoted_footprint.py --prune-only`
+   on the same schedule as promotion so old rollback backups, retired legacy
+   generations, and orphaned staging directories never exhaust disk space.
+   For migrating an existing legacy host to the new footprint (or rolling it
+   back), follow `docs/footprint-migration.md` (`worktree-manager footprint migrate`).
 
 This follows the [authoritative replacement contract](https://github.com/ThomasMichon/copilot-extensions/blob/main/visions/installer/README.md#authoritative-runtime-replacement)
 and [graceful central-daemon cutover](https://github.com/ThomasMichon/copilot-extensions/blob/main/docs/patterns/graceful-daemon-cutover.md).

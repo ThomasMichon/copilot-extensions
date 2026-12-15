@@ -324,15 +324,20 @@ newly enabled skills. In greenfield/brownfield, the order is: write
 plugin skills loaded → then continue. (agent-worktrees especially only takes
 effect after a restart.)
 
-**Verify the selected runtimes.** Use the
-[installation waypoint](installation.md#payload-runtime-and-adoption-are-different-steps)
-and each selected plugin's owner. Runtime readiness, first-use provisioning,
-service registration, and adoption are distinct contracts. The
-`agent-worktrees:copilot-extensions-setup` skill covers selected mesh/MCP setup;
-logger and dispatch retain their own setup procedures.
-Agent-facing checks use the plugin's attributable session command glossary;
-legacy `~/.local/bin` management wrappers are not generic cross-plugin
-discovery paths. Payload-only plugins have no separate Python package to
+**Verify the selected runtimes.** On a fresh machine, onboard onto the unified
+application footprint (`~/.copilot-extensions/apps/<app>/`) via
+[New-footprint machine onboarding](new-footprint-bootstrap.md) (or migrate an
+existing legacy `~/.<app>/` machine via
+[Footprint migration](footprint-migration.md)); raw `dev` or PR checkouts are
+never valid install-sources — install only from promoted `main` releases or an
+opted-in local promoted footprint (`tools/local_promoted_footprint.py`). Use
+the [installation waypoint](installation.md#payload-runtime-and-adoption-are-different-steps)
+and each selected plugin's owner. Runtime readiness, service registration, and
+adoption are distinct contracts. The
+`agent-worktrees:copilot-extensions-setup` skill covers adoption and selected
+mesh/MCP wiring; logger and dispatch retain their own setup procedures.
+Public CLI commands resolve directly on `PATH` (`~/.local/bin/` and per-project
+`<repo>` binstubs). Payload-only plugins have no separate Python package to
 deploy, but may still need hook/extension prerequisites.
 
 **Done when:** `.github/copilot/settings.json` lists the chosen set, the session
@@ -530,11 +535,20 @@ listing `agent-bridge agents` shows the remote agent and
 ## Phase 6 — Validate end-to-end with the Picker
 
 **For a selected Picker deployment:** run a real session through the
-**Picker** after following the separate
-[Worktree Manager setup](../worktree-manager/README.md).
+**Picker** after onboarding the machine via
+[New-footprint machine onboarding](new-footprint-bootstrap.md) (or the legacy
+[Worktree Manager setup](../worktree-manager/README.md) on unmigrated hosts).
 For standalone local CLI use, validate the lifecycle through the
 [worktrees owner guide](../plugins/agent-worktrees/docs/getting-started.md)
 instead; do not make the optional Picker host a universal installation gate.
+
+Before or alongside interactive validation, verify the installed runtime
+footprint with the standalone zero-install smoke test (`<=5 min`, stdlib-only
+Python 3.9+):
+
+```bash
+python3 tools/runtime_smoke_test.py --project <harness> --json
+```
 
 For the selected Picker lane, launch it:
 

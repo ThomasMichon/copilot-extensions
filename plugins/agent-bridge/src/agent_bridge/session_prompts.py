@@ -860,8 +860,8 @@ class _SessionPromptMixin:
         if (
             session.status != SessionStatus.IDLE or session.has_active_background_tasks
             or session._native_turn_transport is not None
-            # A reattached Host may still run a turn this bridge did not start.
-            or getattr(session.client, "adopted_hosted_turn", False) is True
+            or getattr(session.client, "adopted_hosted_turn", False) is True  # reattached turn
+            or self._host_marked_unreapable(session.session_id)  # unknown work in its launch
         ):
             return False
         from .acquisition_launch_owner import session_association

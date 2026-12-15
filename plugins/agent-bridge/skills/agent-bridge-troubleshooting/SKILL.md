@@ -439,9 +439,21 @@ legacy 9280 (fixed separately) -- always confirm via the routing table.
   next command brings the bridge back. Confirm live state, don't assume "down":
 
   ```pwsh
-  Get-Content ~/.agent-bridge/active.json | ConvertFrom-Json | Select -Expand active  # marketplace-isolation: allow deployed-runtime-diagnostics
-  # then GET http://127.0.0.1:<that port>/health
+  # Active Bridge root: ~/.copilot-extensions/apps/agent-bridge (new footprint)
+  # or ~/.agent-bridge (legacy footprint); `agent-bridge status --json` resolves
+  # the live port and reports `worktree_record_writer.installation_root`.
+  agent-bridge status --json  # marketplace-isolation: allow deployed-runtime-diagnostics
   ```
+
+On migrated new-footprint hosts (`~/.copilot-extensions/install-footprint` =
+`new`), confirm `agent-bridge status --json` reports `"ready": true` with
+`worktree_record_writer.installation_root` under `apps/agent-worktrees`, and
+run `python3 tools/runtime_smoke_test.py --json` from a local
+`copilot-extensions` checkout root to cross-check Bridge live sessions against
+local mux sessions. During `worktree-manager footprint migrate`, Bridge is
+deliberately not auto-stopped — confirm `"live_host_count": 0` and run
+`agent-bridge service stop` before `--apply` (then `agent-bridge service start`
+afterward).
 
 **Repairing a broken/never-ran auto-start task (one self-elevating command,
 operator-directed only).** A
