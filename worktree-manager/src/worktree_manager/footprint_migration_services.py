@@ -27,6 +27,8 @@ from .footprint_migration_copy import write_json_private, write_private
 from .footprint_migration_hosted import (
     HOSTED_ADVICE as HOSTED_ADVICE,
     LAUNCHER_SUFFIXES as LAUNCHER_SUFFIXES,
+    EnvReader as EnvReader,
+    HostedSessionCache as HostedSessionCache,
     _hosted_program as _hosted_program,
     _shell_script as _shell_script,
     hosted_session as hosted_session,
@@ -228,12 +230,22 @@ def service_for(process: ProcessInfo) -> Service | None:
 
 
 def incoming_writer_blockers(
-    holders: Sequence[ProcessInfo], *, home: Path | None = None,
+    holders: Sequence[ProcessInfo],
+    *,
+    home: Path | None = None,
+    migrated_roots: Sequence[Path] | None = None,
+    cache: HostedSessionCache | None = None,
+    env_reader: EnvReader | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
     """E12: classify incoming-side writers that quiesce/drain will not stop."""
     blockers = [
-        classify(process, home=home) for process in holders
-        if not hosted_session(process, home=home)
+        classify(
+            process, home=home, migrated_roots=migrated_roots, cache=cache, env_reader=env_reader,
+        )
+        for process in holders
+        if not hosted_session(
+            process, home=home, migrated_roots=migrated_roots, cache=cache, env_reader=env_reader,
+        )
     ]
     if not blockers:
         return [], None
@@ -248,7 +260,14 @@ def incoming_writer_blockers(
     }
 
 
-def classify(process: ProcessInfo, *, home: Path | None = None) -> dict[str, Any]:
+def classify(
+    process: ProcessInfo,
+    *,
+    home: Path | None = None,
+    migrated_roots: Sequence[Path] | None = None,
+    cache: HostedSessionCache | None = None,
+    env_reader: EnvReader | None = None,
+) -> dict[str, Any]:
     """Name the receiver or the operator step that ends one holder."""
     record: dict[str, Any] = {"pid": process.pid, "exe": process.exe, "cmdline": process.cmdline}
     service = service_for(process)
@@ -266,7 +285,9 @@ def classify(process: ProcessInfo, *, home: Path | None = None) -> dict[str, Any
         if service.note:
             record["note"] = service.note
         return record
-    if hosted_session(process, home=home):
+    if hosted_session(
+        process, home=home, migrated_roots=migrated_roots, cache=cache, env_reader=env_reader,
+    ):
         return {**record, "class": "hosted-session", "advice": HOSTED_ADVICE}
     text = _text(process)
     for name, matches, advice in OPERATOR_STEPS:

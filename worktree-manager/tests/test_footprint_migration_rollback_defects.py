@@ -1644,11 +1644,14 @@ def test_e31_normalized_backend_classifies_as_hosted_session_and_does_not_block_
 
 
 def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain(
-    home: Path,
+    home: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """E36: stateless agent-mcp bridge/forward stdio MCP servers follow the move."""
+    from _footprint_migration_fixtures import link_directory
+    from worktree_manager import footprint_migration_hosted as hosted_mod
     from worktree_manager import footprint_migration_processes as processes
 
+    dispatch_profile(home)
     mcp_root = home / ".agent-mcp"
     index_root = home / ".agent-index"
     stateless_cfg = mcp_root / "bridges" / "example.mcp.yaml"
@@ -1668,6 +1671,45 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         external_storage_cfg,
         "name: external-storage\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
         f"decorators:\n  - type: storage\n    backend: file\n    dir: {str(external_dir)!r}\n",
+    )
+    # Symlink / Windows junction pointing from an external path into ~/.agent-mcp/storage.
+    real_storage_target = mcp_root / "storage"
+    real_storage_target.mkdir(parents=True, exist_ok=True)
+    linked_storage_dir = home / "linked-mcp-storage"
+    link_directory(linked_storage_dir, real_storage_target)
+    linked_storage_cfg = home / "configs" / "linked-storage.mcp.yaml"
+    write(
+        linked_storage_cfg,
+        "name: linked-storage\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        f"decorators:\n  - type: storage\n    backend: file\n    dir: {str(linked_storage_dir)!r}\n",
+    )
+    # Cross-application (~/.agent-vault) and registered project (~/.demo) storage dirs.
+    cross_app_storage_cfg = home / "configs" / "cross-app-storage.mcp.yaml"
+    write(
+        cross_app_storage_cfg,
+        "name: cross-app\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n    backend: file\n    dir: ~/.agent-vault/mcp-streams\n",
+    )
+    project_storage_cfg = home / "configs" / "project-storage.mcp.yaml"
+    write(
+        project_storage_cfg,
+        "name: project-store\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n    backend: file\n    dir: ~/.demo/mcp-streams\n",
+    )
+    # Conflicting canonical (.copilot-extensions/agent-mcp/agents) vs legacy (.github/agents).
+    repo_dir = home / "sample-repo"
+    legacy_repo_cfg = repo_dir / ".github" / "agents" / "demo.json"
+    canonical_repo_cfg = repo_dir / ".copilot-extensions" / "agent-mcp" / "agents" / "demo.json"
+    write(legacy_repo_cfg, '{"server": {"type": "http", "url": "https://example.invalid/mcp"}}\n')
+    write(
+        canonical_repo_cfg,
+        '{"server": {"type": "http", "url": "https://example.invalid/mcp"}, '
+        '"decorators": [{"type": "storage"}]}\n',
+    )
+    # Bare name that only exists in installed-plugins (NOT user-space bridges/): must fail closed.
+    write(
+        home / ".copilot" / "installed-plugins" / "mkt" / "plug" / "mcp" / "plugin-only.yaml",
+        "name: plugin-only\nserver:\n  type: http\n  url: https://example.invalid/mcp\n",
     )
     file_storage_cfg = home / "configs" / "file-storage.mcp.yaml"
     write(
@@ -1690,6 +1732,19 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         mcp_root / "overrides" / "overridden.yaml",
         "decorators:\n  - type: storage\n",
     )
+    # Relative catalog_cache.path in an override resolves against the original bridge config, not the override.
+    nested_cfg = mcp_root / "bridges" / "nested" / "nested-demo.yaml"
+    write(nested_cfg, "name: nested-demo\nserver:\n  type: stdio\n  command: [echo]\n")
+    write(
+        mcp_root / "overrides" / "nested-demo.yaml",
+        "server:\n  catalog_cache:\n    enabled: true\n    path: ../../snapshot.json\n",
+    )
+    # Custom AGENT_MCP_HOME tenant override enabling storage.
+    tenant_home = mcp_root / "tenant"
+    write(
+        tenant_home / "overrides" / "example.yaml",
+        "decorators:\n  - type: storage\n",
+    )
     bad_cache_cfg = home / "configs" / "custom-cache.mcp.yaml"
     write(
         bad_cache_cfg,
@@ -1698,6 +1753,19 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
     )
     named_cfg = mcp_root / "bridges" / "named.yaml"
     write(named_cfg, "name: named\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+
+    # Synthetic PIDs have no real OS process: default synthetic env is empty (standard ~/.agent-mcp),
+    # while specific PIDs exercise custom AGENT_MCP_HOME and unreadable-env fail-closed behavior.
+    custom_envs: dict[int, dict[str, str] | None] = {
+        32028: {"AGENT_MCP_HOME": str(tenant_home)},
+        32029: None,  # unreadable process environment -> fail closed
+        32030: {"AGENT_MCP_HOME": "relative-home"},  # relative AGENT_MCP_HOME -> fail closed
+    }
+    monkeypatch.setattr(
+        hosted_mod,
+        "read_process_env",
+        lambda proc: custom_envs.get(proc.pid, {}) if proc.pid in custom_envs else {},
+    )
 
     mcp_win_py = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "python.exe")
     mcp_posix_py = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "bin" / "python")
@@ -1815,7 +1883,7 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
             cmdline=f'cmd.exe /d /s /c "agent-mcp bridge --config {cfg_str}"',
             argv=("cmd.exe", "/d", "/s", "/c", f"agent-mcp bridge --config {cfg_str}"),
         ),
-        # Storage decorator with HTTP backend or file dir outside migrated roots is stateless w.r.t. migration.
+        # Storage decorator with HTTP backend or file dir genuinely outside all migrated roots.
         ProcessInfo(
             pid=31020, parent=1, exe=mcp_win_py,
             cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{http_storage_cfg}"',
@@ -1941,10 +2009,52 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
             pid=32026, parent=1, exe=mcp_win_py,
             cmdline=f'"{mcp_win_py}" -m agent_mcp bridge missing-bridge',
         ),
-        # agent-index mcp does not follow the footprint selector, so it stays classified as non-hosted.
+        # agent-index mcp does not follow the footprint selector, so it stays non-hosted.
         ProcessInfo(
             pid=32027, parent=1, exe=idx_win_py,
             cmdline=f'"{idx_win_py}" -m agent_index mcp',
+        ),
+        # Effective AGENT_MCP_HOME tenant override, unreadable env, and relative AGENT_MCP_HOME fail closed.
+        ProcessInfo(
+            pid=32028, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=32029, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        ProcessInfo(
+            pid=32030, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cfg_str}"',
+        ),
+        # Symlink/junction pointing into migrated storage root.
+        ProcessInfo(
+            pid=32031, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{linked_storage_cfg}"',
+        ),
+        # Cross-application (~/.agent-vault) and registered project (~/.demo) storage roots.
+        ProcessInfo(
+            pid=32032, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{cross_app_storage_cfg}"',
+        ),
+        ProcessInfo(
+            pid=32033, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{project_storage_cfg}"',
+        ),
+        # Legacy .github/agents path shadowed by stateful canonical .copilot-extensions/agent-mcp/agents.
+        ProcessInfo(
+            pid=32034, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{legacy_repo_cfg}"',
+        ),
+        # Bare name present only in installed-plugins (no user-space bridge): fail closed.
+        ProcessInfo(
+            pid=32035, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge plugin-only',
+        ),
+        # Override relative catalog_cache.path resolved against original nested config lands in ~/.agent-mcp.
+        ProcessInfo(
+            pid=32036, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp bridge --config "{nested_cfg}"',
         ),
     ]
     for proc in non_hosted_cases:
@@ -1980,7 +2090,6 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
     assert holder_pids == {proc.pid for proc in non_hosted_cases}
 
     # Storage-enabled bridge MUST block drain before copy (stopped-before-copy).
-    dispatch_profile(home)
     write(mcp_root / "catalog-cache" / "abc123.json", '{"schema_version": 1}\n')
     storage_world = World(home)
     storage_world.running["stateful-mcp-bridge"] = ProcessInfo(
@@ -2009,3 +2118,90 @@ def test_e36_stdio_mcp_servers_classify_as_hosted_session_and_do_not_block_drain
         "name: example\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
     )
     assert not (apps / "agent-mcp" / "catalog-cache").exists()
+
+
+def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E36: HostedSessionCache avoids repeated YAML parses across drain polls and invalidates on edits."""
+    from worktree_manager import footprint_migration_hosted as hosted_mod
+
+    mcp_root = home / ".agent-mcp"
+    cfg = mcp_root / "bridges" / "cached.mcp.yaml"
+    write(cfg, "name: cached\nserver:\n  type: http\n  url: https://example.invalid/mcp\n")
+    py = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "python.exe")
+    proc = ProcessInfo(
+        pid=35001, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{cfg}"',
+    )
+    missing_proc = ProcessInfo(
+        pid=35002, parent=1, exe=py,
+        cmdline=f'"{py}" -m agent_mcp bridge --config "{mcp_root / "bridges" / "absent.yaml"}"',
+    )
+
+    clock = [100.0]
+    cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, backoff_base=1.0, backoff_max=4.0,
+        monotonic=lambda: clock[0], env_reader=lambda _p: {},
+    )
+    read_calls = 0
+    original_read = hosted_mod._read_mapping
+
+    def counting_read(path: Path) -> dict[str, Any] | None:
+        nonlocal read_calls
+        read_calls += 1
+        return original_read(path)
+
+    monkeypatch.setattr(hosted_mod, "_read_mapping", counting_read)
+
+    # 5 rapid drain polls within TTL parse the config only once.
+    for step in range(5):
+        clock[0] = 100.0 + step * 0.5
+        assert services.hosted_session(proc, home=home, cache=cache) is True
+    assert read_calls == 1
+
+    # Editing the config to add FileBackend storage invalidates immediately even within TTL.
+    write(
+        cfg,
+        "name: cached\nserver:\n  type: http\n  url: https://example.invalid/mcp\n"
+        "decorators:\n  - type: storage\n",
+    )
+    clock[0] = 102.5
+    assert services.hosted_session(proc, home=home, cache=cache) is False
+    assert read_calls == 2
+
+    # Unresolved target backs off instead of hitting env_reader on every 0.5s poll.
+    env_calls = 0
+
+    def counting_env(_p: ProcessInfo) -> dict[str, str]:
+        nonlocal env_calls
+        env_calls += 1
+        return {}
+
+    backoff_cache = hosted_mod.HostedSessionCache(
+        ttl_seconds=5.0, backoff_base=1.0, backoff_max=4.0,
+        monotonic=lambda: clock[0], env_reader=counting_env,
+    )
+    clock[0] = 200.0
+    assert services.hosted_session(missing_proc, home=home, cache=backoff_cache) is False
+    assert env_calls == 1
+    clock[0] = 200.5  # inside 1.0s backoff window -> skipped without re-reading env
+    assert services.hosted_session(missing_proc, home=home, cache=backoff_cache) is False
+    assert env_calls == 1
+    clock[0] = 201.1  # backoff expired -> retried
+    assert services.hosted_session(missing_proc, home=home, cache=backoff_cache) is False
+    assert env_calls == 1  # env itself is still cached within TTL; verdict backoff doubled to 2.0s
+
+
+def test_e36_live_process_environment_observation_reads_current_process(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E36: read_process_env reads the live OS process environment on Linux and 64-bit Windows."""
+    from worktree_manager import footprint_migration_hosted as hosted_mod
+
+    if os.name != "nt" and not sys.platform.startswith("linux"):
+        pytest.skip("native process environment reader is Windows/Linux only")
+    monkeypatch.setenv("AGENT_MCP_HOME_E36_TEST", "observed-live")
+    env = hosted_mod.read_process_env(ProcessInfo(os.getpid(), None, sys.executable, "python"))
+    assert env is not None
+    assert env.get("AGENT_MCP_HOME_E36_TEST") == "observed-live"
