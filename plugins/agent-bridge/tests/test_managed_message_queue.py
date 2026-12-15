@@ -62,13 +62,14 @@ async def test_known_managed_target_queues_before_carrier_and_delivers_original_
     ) as client:
         with observing_commits(session_manager.db) as acceptance_commits:
             accepted = await client.post(path, json=payload)
-        if accepted.status_code == 404:
-            legacy = await client.post(path.removesuffix("/messages") + "/turns", json={
-                "prompt": payload["prompt"], "queue": True, "no_resume": True,
-            })
-            assert legacy.status_code == 409, legacy.text
+        if unavailable == "stopped":
+            assert accepted.status_code == 409, accepted.text
+            assert accepted.json()["detail"]["code"] == "session_stopped"
+            assert accepted.json()["detail"]["requires_resume"] is True
             assert session_manager.db.list_pending_prompts(session.session_id) == []
-            pytest.fail(f"Known target has no durable message ingress; old queue path refused: {legacy.text}")
+            resume.assert_not_awaited()
+            mock_acp_client.send_prompt.assert_not_awaited()
+            return
         assert accepted.status_code == 202, accepted.text
         assert acceptance_commits == [2]
         original = accepted.json()
@@ -479,7 +480,7 @@ async def test_real_serving_frontdoor_authenticates_before_durable_acceptance(
     from agent_bridge.models import ServiceConfig
 
     session = await session_manager.start_session(spawn_target)
-    session.status = SessionStatus.STOPPED
+    session.status = SessionStatus.IDLE
     mock_acp_client.is_running = False
     app = configure_serving_app(ServiceConfig(), "fixture-only", lifespan=None)
     app.state.session_manager = session_manager

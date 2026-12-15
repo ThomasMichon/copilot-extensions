@@ -122,23 +122,27 @@ async def test_a_prompt_racing_the_settled_stop_is_queued_not_started(
     raced: list[Any] = []
 
     async def detach(reapable: bool) -> None:
-        # The turn has settled to IDLE; the stop has not committed yet.
+        # The turn has settled to IDLE; the stop has not committed yet (STOPPING).
+        # Under Rule 1, both direct and queued sends reject STOPPING and require Resume first.
         assert session.status is SessionStatus.IDLE
         try:
             await mgr.submit_prompt("s1", "direct")
         except ValueError as exc:
             raced.append(str(exc))
-        raced.append(await mgr.submit_or_queue_prompt("s1", "queued"))
+        try:
+            await mgr.submit_or_queue_prompt("s1", "queued")
+        except ValueError as exc:
+            raced.append(str(exc))
         order.append(f"detach:{reapable}")
 
     client.session_host_client.detach = AsyncMock(side_effect=detach)
 
     await mgr.stop_session("s1")
 
-    assert raced[0] == "Session s1 is stopping, not idle"
-    assert raced[1]["queued"] is True
+    assert raced[0].startswith("session_stopping:")
+    assert raced[1].startswith("session_stopping:")
     assert prompts == ["long tool run"]
-    assert mgr._db.count_pending_prompts("s1") == 1
+    assert mgr._db.count_pending_prompts("s1") == 0
     assert session.status is SessionStatus.STOPPED
     mgr._db.close()
 
@@ -476,7 +480,7 @@ async def test_a_prompt_to_an_unattached_session_queues_behind_the_turn_its_resu
 
     mgr, session, first, host = await _adopted(tmp_path, monkeypatch, turn=True)
     monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock())
-    # A restarted bridge: nothing is attached, so admission sees no turn yet.
+    # A restarted bridge: nothing is attached; Rule 1 requires explicit resume on STOPPED.
     session.client, session.status = None, SessionStatus.STOPPED
     session._stop_requested = True
     ran: list[str] = []
@@ -486,9 +490,12 @@ async def test_a_prompt_to_an_unattached_session_queues_behind_the_turn_its_resu
 
     monkeypatch.setattr(mgr, "_run_prompt", run_prompt)
 
+    with pytest.raises(ValueError, match="session_stopped:"):
+        await mgr.submit_or_queue_prompt("s1", "follow-up")
+    await mgr.resume_session("s1")
     queued = await mgr.submit_or_queue_prompt("s1", "follow-up")
 
-    # The implicit resume reattached the Host mid-turn: the prompt waits behind it.
+    # Explicit resume reattached the Host mid-turn: the prompt waits behind it.
     resumed: Any = session.client
     assert resumed is not None and resumed is not first and resumed.adopted_hosted_turn is True
     assert queued["queued"] is True and ran == [] and session._prompt_task is None
@@ -515,6 +522,9 @@ async def test_a_direct_prompt_to_an_unattached_session_refuses_the_turn_its_res
     session.client, session.status = None, SessionStatus.STOPPED
     monkeypatch.setattr(mgr, "_run_prompt", AsyncMock())
 
+    with pytest.raises(ValueError, match="session_stopped:"):
+        await mgr.submit_prompt("s1", "direct")
+    await mgr.resume_session("s1")
     with pytest.raises(ValueError, match="running, not idle"):
         await mgr.submit_prompt("s1", "direct")
 
@@ -911,23 +921,24 @@ async def test_a_stop_landing_before_a_prompts_resume_keeps_the_session_stopped(
 ) -> None:
     mgr, session, client, _host = await _adopted(tmp_path, monkeypatch, turn=None)
     _host_exited(mgr, monkeypatch, client)
-    if queued:  # a dormant session with a backlog: a new prompt queues; its kick resumes
+    if queued:  # Rule 1: dormant STOPPED sessions reject new prompts instead of auto-resuming.
         await mgr.stop_session("s1")
         mgr._db.enqueue_prompt("s1", "earlier follow-up", time.time())
         assert session.status is SessionStatus.STOPPED
+        with pytest.raises(ValueError, match="session_stopped:"):
+            await mgr.submit_or_queue_prompt("s1", "follow-up")
+        assert mgr._db.count_pending_prompts("s1") == 1
+        assert session.status is SessionStatus.STOPPED
+        mgr._db.close()
+        return
     ran = _record_prompts(mgr, monkeypatch)
     entered, release, relaunched = _resume_waits_for_a_stop(mgr, monkeypatch)
-    submit = mgr.submit_or_queue_prompt if queued else mgr.submit_prompt
 
-    admission: asyncio.Future[Any] = asyncio.ensure_future(submit("s1", "follow-up"))
+    admission: asyncio.Future[Any] = asyncio.ensure_future(mgr.submit_prompt("s1", "follow-up"))
     await _stop_while_resume_waits(mgr, entered, release, detach=detach)
 
-    if queued:
-        assert (await admission)["queued"] is True
-        assert mgr._db.count_pending_prompts("s1") == 2
-    else:
-        with pytest.raises(ValueError, match="stopping, not idle|superseded"):
-            await admission
+    with pytest.raises(ValueError, match="stopping, not idle|superseded"):
+        await admission
     assert relaunched == [] and ran == [] and session.status is SessionStatus.STOPPED
     mgr._db.close()
 

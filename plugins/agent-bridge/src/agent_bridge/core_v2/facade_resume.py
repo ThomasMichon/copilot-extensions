@@ -1,0 +1,247 @@
+"""Lifecycle state tracking and queued-resume mixin for ``CoreV2SessionFacade``."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Iterator
+from typing import TYPE_CHECKING, Any, cast
+
+from agent_bridge.session_status import SessionStatus
+
+from .actor import SessionActor, SessionState
+
+if TYPE_CHECKING:
+    from .facade import CoreV2SessionFacade
+
+log = logging.getLogger("agent-bridge.core-v2.resume")
+
+
+class _FacadeResumeMixin:
+    """Tracks ``STARTING`` / ``STOPPING`` windows and coalesces resumes queued during stop."""
+
+    def _stopping_counts(self) -> dict[str, int]:
+        facade = cast("CoreV2SessionFacade", self)
+        return cast(
+            "dict[str, int]",
+            facade.__dict__.setdefault("_stopping_session_counts", {}),
+        )
+
+    def _starting_counts(self) -> dict[str, int]:
+        facade = cast("CoreV2SessionFacade", self)
+        return cast(
+            "dict[str, int]",
+            facade.__dict__.setdefault("_starting_session_counts", {}),
+        )
+
+    def _stop_seqs(self) -> dict[str, int]:
+        facade = cast("CoreV2SessionFacade", self)
+        return cast(
+            "dict[str, int]",
+            facade.__dict__.setdefault("_stop_seq_map", {}),
+        )
+
+    def _stop_done_events(self) -> dict[str, asyncio.Event]:
+        facade = cast("CoreV2SessionFacade", self)
+        return cast(
+            "dict[str, asyncio.Event]",
+            facade.__dict__.setdefault("_stop_done_event_map", {}),
+        )
+
+    def _queued_resume_tasks(self) -> dict[str, asyncio.Task[Any]]:
+        facade = cast("CoreV2SessionFacade", self)
+        return cast(
+            "dict[str, asyncio.Task[Any]]",
+            facade.__dict__.setdefault("_queued_resume_map", {}),
+        )
+
+    def _is_stopping(self, session_id: str, *, actor: SessionActor | None = None) -> bool:
+        facade = cast("CoreV2SessionFacade", self)
+        if self._stopping_counts().get(session_id, 0) > 0:
+            return True
+        eff_actor = actor if actor is not None else facade._engine.get_actor(session_id)
+        return eff_actor is not None and eff_actor.is_stopping
+
+    def _is_starting(self, session_id: str, *, actor: SessionActor | None = None) -> bool:
+        facade = cast("CoreV2SessionFacade", self)
+        if self._is_stopping(session_id, actor=actor):
+            return False
+        if self._starting_counts().get(session_id, 0) > 0:
+            return True
+        eff_actor = actor if actor is not None else facade._engine.get_actor(session_id)
+        return eff_actor is not None and eff_actor.is_starting
+
+    def _has_queued_resume(self, session_id: str) -> bool:
+        task = self._queued_resume_tasks().get(session_id)
+        return task is not None and not task.done()
+
+    @contextlib.contextmanager
+    def _stopping_scope(self, session_id: str) -> Iterator[None]:
+        counts = self._stopping_counts()
+        seqs = self._stop_seqs()
+        events = self._stop_done_events()
+        counts[session_id] = counts.get(session_id, 0) + 1
+        seqs[session_id] = seqs.get(session_id, 0) + 1
+        ev = events.get(session_id)
+        if ev is None:
+            ev = asyncio.Event()
+            events[session_id] = ev
+        ev.clear()
+        try:
+            yield
+        finally:
+            rem = counts.get(session_id, 1) - 1
+            if rem <= 0:
+                counts.pop(session_id, None)
+                ev.set()
+            else:
+                counts[session_id] = rem
+
+    @contextlib.contextmanager
+    def _starting_scope(self, session_id: str) -> Iterator[None]:
+        counts = self._starting_counts()
+        counts[session_id] = counts.get(session_id, 0) + 1
+        try:
+            yield
+        finally:
+            rem = counts.get(session_id, 1) - 1
+            if rem <= 0:
+                counts.pop(session_id, None)
+            else:
+                counts[session_id] = rem
+
+    async def _wait_stop_settled(self, session_id: str) -> None:
+        facade = cast("CoreV2SessionFacade", self)
+        while self._is_stopping(session_id):
+            ev = self._stop_done_events().get(session_id)
+            if ev is not None and not ev.is_set():
+                await ev.wait()
+                continue
+            actor = facade._engine.get_actor(session_id)
+            if actor is not None and actor.is_stopping:
+                await actor.wait_stop_settled()
+                continue
+            await asyncio.sleep(0.01)
+
+    def _cancel_queued_resume(self, session_id: str) -> None:
+        task = self._queued_resume_tasks().pop(session_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+
+    def _managed_message_reject_reason(self, session_id: str) -> str | None:
+        facade = cast("CoreV2SessionFacade", self)
+        fence_counts: dict[str, int] = facade.__dict__.setdefault("_exact_end_fence_counts", {})
+        if fence_counts.get(session_id, 0) > 0:
+            return "session_teardown_active"
+        if self._is_stopping(session_id):
+            return "session_stopping"
+        if self._is_starting(session_id):
+            return None
+        record = facade._registry.get(session_id)
+        if record is None:
+            return None
+        actor = facade._engine.get_actor(session_id)
+        state = actor.snapshot().state if actor is not None else record.state
+        if state is SessionState.STOPPED:
+            return "session_stopped"
+        return None
+
+    async def _execute_resume_v2(
+        self,
+        sid: str,
+        *,
+        permission_callback: Any | None = None,
+        drain: bool = True,
+    ) -> Any:
+        facade = cast("CoreV2SessionFacade", self)
+        facade._active_v2_starts += 1
+        try:
+            with self._starting_scope(sid):
+                record = facade._require_record(sid)
+                await facade._check_hosting_policy(record, operation="resume")
+                if permission_callback is not None:
+                    facade._permission_callbacks[sid] = permission_callback
+                    facade._registry.merge_metadata(sid, {"requires_manual_permission": True})
+                    record = facade._require_record(sid)
+                actor = await facade._ensure_actor_for_record(record)
+                facade._sync_transport_permission_posture(sid)
+                was_connected = actor.driver is not None
+                await actor.ensure()
+                newly_reattached = (not was_connected) and actor.reattached_host
+                driver = actor.driver
+                if permission_callback is not None and driver is not None:
+                    rebind = getattr(driver, "set_permission_callback", None)
+                    if callable(rebind):
+                        rebind(permission_callback)
+                    else:
+                        client = getattr(driver, "acp_client", None)
+                        if client is not None:
+                            client._on_permission = permission_callback
+                if newly_reattached:
+                    facade._adopted_hosts.add(sid)
+                acp_sid = await facade._connect_driver_if_supported(
+                    actor,
+                    adopt=bool(record.acp_session_id and newly_reattached),
+                )
+                if newly_reattached and driver is not None:
+                    client = getattr(driver, "acp_client", None)
+                    if client is not None:
+                        with contextlib.suppress(Exception):
+                            client.adopted_hosted_turn = True
+                facade._sync_record(
+                    actor.snapshot(),
+                    acp_session_id=acp_sid,
+                    background_recovery_enabled=True,
+                )
+            if drain:
+                facade._schedule_pending_drain(sid)
+                facade._schedule_managed_message_drain(sid)
+            return facade._view_from_record(facade._require_record(sid), snapshot=actor.snapshot())
+        finally:
+            facade._active_v2_starts -= 1
+
+    def _queue_resume_after_stop(
+        self,
+        sid: str,
+        *,
+        permission_callback: Any | None = None,
+        drain: bool = True,
+    ) -> Any:
+        facade = cast("CoreV2SessionFacade", self)
+        tasks = self._queued_resume_tasks()
+        existing = tasks.get(sid)
+        if existing is None or existing.done():
+            target_seq = self._stop_seqs().get(sid, 0)
+
+            async def _run() -> None:
+                current = asyncio.current_task()
+                try:
+                    await self._wait_stop_settled(sid)
+                    if facade._closed or facade._is_draining():
+                        return
+                    if facade._registry.get(sid) is None:
+                        return
+                    if self._stop_seqs().get(sid, 0) != target_seq:
+                        return
+                    await self._execute_resume_v2(
+                        sid,
+                        permission_callback=permission_callback,
+                        drain=drain,
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning("Queued core_v2 resume after stop failed for %s: %s", sid, exc)
+                finally:
+                    if tasks.get(sid) is current:
+                        tasks.pop(sid, None)
+
+            task: asyncio.Task[Any] = asyncio.create_task(_run())
+            tasks[sid] = task
+            facade._drain_tasks.add(task)
+            task.add_done_callback(facade._drain_tasks.discard)
+        view = facade._view_from_record(facade._require_record(sid))
+        view.status = SessionStatus.STOPPING
+        view.resume_queued = True
+        return view

@@ -440,7 +440,7 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
             inspection(manager, s)
             if manager is not None and s.target.type == "remote-acp" else None
         ),
-        status=status,
+        status=status, resume_queued=bool(getattr(s, "resume_queued", False)),
         pid=s.pid,
         turn_count=s.turn_count,
         context_size=s.context_size,

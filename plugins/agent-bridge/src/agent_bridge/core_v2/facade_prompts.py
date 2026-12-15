@@ -175,6 +175,8 @@ class _FacadePromptsMixin:
         facade = cast("CoreV2SessionFacade", self)
         if facade._closed or facade._is_draining():
             return
+        if facade._is_stopping(session_id) or facade._is_starting(session_id):
+            return
         has_work = (
             facade._registry.peek_next_admitted_turn(session_id) is not None
             or facade._registry.count_pending_prompts(session_id) > 0
@@ -192,6 +194,8 @@ class _FacadePromptsMixin:
                 async with facade._turn_lock_for(session_id):
                     while True:
                         if facade._closed or facade._is_draining():
+                            return
+                        if facade._is_stopping(session_id) or facade._is_starting(session_id):
                             return
                         if session_id in facade._handoffs_in_progress:
                             return
@@ -428,7 +432,18 @@ class _FacadePromptsMixin:
             raise DaemonDrainingError("turn")
 
         import agent_bridge.session_manager  # noqa: F401 -- initialize before session_prompts
-        from agent_bridge.session_prompts import SessionNotRunningError, SessionStoppedError
+        from agent_bridge.session_prompts import (
+            SessionNotRunningError,
+            SessionStoppedError,
+            SessionStoppingError,
+        )
+
+        if facade._is_stopping(sid):
+            raise SessionStoppingError(
+                f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
+            )
+        if facade._is_starting(sid):
+            raise ValueError(f"Session {sid} is starting, not idle")
 
         facade._active_v2_admissions += 1
         try:
@@ -439,6 +454,10 @@ class _FacadePromptsMixin:
             if not no_resume and expected_native_session_id is None:
                 pre_rec = facade._require_record(sid)
                 pre_actor = await facade._ensure_actor_for_record(pre_rec)
+                if facade._is_stopping(sid, actor=pre_actor):
+                    raise SessionStoppingError(
+                        f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
+                    )
                 if (
                     pre_actor.driver is None
                     and pre_actor.snapshot().state is SessionState.DISCONNECTED
@@ -504,6 +523,12 @@ class _FacadePromptsMixin:
 
                 actor = await facade._ensure_actor_for_record(fresh)
                 snap = actor.snapshot()
+                if facade._is_stopping(sid, actor=actor):
+                    raise SessionStoppingError(
+                        f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
+                    )
+                if facade._is_starting(sid, actor=actor):
+                    raise ValueError(f"Session {sid} is starting, not idle")
                 if sid in facade._handoffs_in_progress:
                     raise ValueError(f"Session {sid} handoff is in progress")
                 if snap.state is SessionState.RUNNING or facade._has_active_turn_task(sid):
@@ -514,27 +539,14 @@ class _FacadePromptsMixin:
                     raise AdoptedTurnBusyError(f"Session {sid} is running, not idle")
                 if facade._registry.count_pending_prompts(sid) > 0:
                     raise ValueError(f"Session {sid} has queued prompts, not idle")
-                if no_resume and snap.state is SessionState.STOPPED:
+                if snap.state is SessionState.STOPPED:
                     raise SessionStoppedError(
-                        f"{SessionStoppedError.code}: Session {sid} is stopped"
+                        f"{SessionStoppedError.code}: Session {sid} is stopped; resume it first"
                     )
                 if no_resume and (snap.state is SessionState.DISCONNECTED or actor.driver is None):
                     raise SessionNotRunningError(
                         f"{SessionNotRunningError.code}: Session {sid} has no running client"
                     )
-                if snap.state is SessionState.STOPPED:
-                    await facade._check_hosting_policy(fresh, operation="resume")
-                    snap = await actor.ensure()
-                    facade._sync_record(snap, background_recovery_enabled=True)
-                    await facade._adopt_if_reattached(
-                        sid,
-                        actor,
-                        acp_session_id=fresh.acp_session_id,
-                    )
-                    if await facade._is_adopted_turn_live(sid, actor):
-                        from agent_bridge.adopted_turn import AdoptedTurnBusyError
-
-                        raise AdoptedTurnBusyError(f"Session {sid} is running, not idle")
 
                 return await facade._admit_turn_locked(
                     sid,
@@ -570,7 +582,11 @@ class _FacadePromptsMixin:
         sid = record.session_id
 
         import agent_bridge.session_manager  # noqa: F401 -- initialize before session_prompts
-        from agent_bridge.session_prompts import SessionNotRunningError, SessionStoppedError
+        from agent_bridge.session_prompts import (
+            SessionNotRunningError,
+            SessionStoppedError,
+            SessionStoppingError,
+        )
 
         facade._active_v2_admissions += 1
         try:
@@ -591,19 +607,26 @@ class _FacadePromptsMixin:
                             "status": STATE_TO_STATUS[snap.state].value,
                             "session_id": sid,
                         }
-                if no_resume and snap.state is SessionState.STOPPED:
-                    raise SessionStoppedError(
-                        f"{SessionStoppedError.code}: Session {sid} is stopped"
+                if facade._is_stopping(sid, actor=actor):
+                    raise SessionStoppingError(
+                        f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
                     )
-                adopted_busy = await facade._is_adopted_turn_live(sid, actor)
+                is_starting = facade._is_starting(sid, actor=actor)
+                if not is_starting and snap.state is SessionState.STOPPED:
+                    raise SessionStoppedError(
+                        f"{SessionStoppedError.code}: Session {sid} is stopped; resume it first"
+                    )
+                adopted_busy = False if is_starting else await facade._is_adopted_turn_live(sid, actor)
                 disconnected_unverified = (
-                    not no_resume
+                    not is_starting
+                    and not no_resume
                     and actor.driver is None
                     and snap.state is SessionState.DISCONNECTED
                 )
                 has_managed_backlog = facade._oldest_legacy_managed_created_at(sid) is not None
                 must_queue = (
-                    snap.state is SessionState.RUNNING
+                    is_starting
+                    or snap.state is SessionState.RUNNING
                     or facade._has_active_turn_task(sid)
                     or adopted_busy
                     or disconnected_unverified
@@ -619,53 +642,25 @@ class _FacadePromptsMixin:
                         caller_id=caller_id,
                         dedup_key=dedup_key,
                     )
-                    if snap.state is SessionState.STOPPED and has_managed_backlog and not no_resume and not facade._is_draining():
-                        await facade._check_hosting_policy(fresh, operation="resume")
-                        snap = await actor.ensure()
-                        facade._sync_record(snap, background_recovery_enabled=True)
-                        await facade._adopt_if_reattached(
-                            sid, actor, acp_session_id=fresh.acp_session_id
-                        )
-                        facade._schedule_managed_message_drain(sid)
-                    elif disconnected_unverified:
-                        facade._schedule_pending_drain(sid)
-                    elif has_managed_backlog and snap.state is SessionState.IDLE:
-                        facade._schedule_managed_message_drain(sid)
+                    if is_starting:
+                        queued_status = SessionStatus.STARTING.value
+                    else:
+                        if disconnected_unverified:
+                            facade._schedule_pending_drain(sid)
+                        elif has_managed_backlog and snap.state is SessionState.IDLE:
+                            facade._schedule_managed_message_drain(sid)
+                        queued_status = STATE_TO_STATUS[snap.state].value
                     return {
                         "queued": True,
                         "queue_id": qid + _V2_QUEUE_ID_OFFSET,
                         "position": pos,
-                        "status": STATE_TO_STATUS[snap.state].value,
+                        "status": queued_status,
                         "session_id": sid,
                     }
                 if no_resume and (snap.state is SessionState.DISCONNECTED or actor.driver is None):
                     raise SessionNotRunningError(
                         f"{SessionNotRunningError.code}: Session {sid} has no running client"
                     )
-                if snap.state is SessionState.STOPPED:
-                    await facade._check_hosting_policy(fresh, operation="resume")
-                    snap = await actor.ensure()
-                    facade._sync_record(snap, background_recovery_enabled=True)
-                    await facade._adopt_if_reattached(
-                        sid,
-                        actor,
-                        acp_session_id=fresh.acp_session_id,
-                    )
-                    if await facade._is_adopted_turn_live(sid, actor):
-                        qid, pos = facade._registry.enqueue_pending_prompt(
-                            sid,
-                            prompt,
-                            caller_id=caller_id,
-                            dedup_key=dedup_key,
-                        )
-                        facade._schedule_pending_drain(sid, delay=0.25)
-                        return {
-                            "queued": True,
-                            "queue_id": qid + _V2_QUEUE_ID_OFFSET,
-                            "position": pos,
-                            "status": SessionStatus.RUNNING.value,
-                            "session_id": sid,
-                        }
                 # Recheck drain gate right before allocation after any await above.
                 if facade._is_draining():
                     qid, pos = facade._registry.enqueue_pending_prompt(

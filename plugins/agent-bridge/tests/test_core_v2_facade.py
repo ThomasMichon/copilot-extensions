@@ -873,7 +873,10 @@ async def test_facade_preserves_legacy_and_core_v2_sessions_across_flip_and_roll
     assert detached.status is SessionStatus.STOPPED
     assert transports["v2-1"].stop_calls == 0
     assert len(transports["v2-1"].live_regs) == 1
-    # Explicit submit resumes the detached actor without hitting a closed-actor error.
+    # Rule 1: submit on detached STOPPED session requires explicit resume_session first!
+    with pytest.raises(SessionStoppedError):
+        await facade2.submit_prompt("v2-1", "resume-after-detach")
+    await facade2.resume_session("v2-1")
     resumed_turn = await facade2.submit_prompt("v2-1", "resume-after-detach")
     assert resumed_turn == 2
     await facade2.wait_turn("v2-1")
@@ -1092,8 +1095,14 @@ async def test_restored_disconnected_codespace_skips_passive_wake_then_recovers_
         with pytest.raises(SessionNotRunningError):
             await facade.submit_prompt("cs-sleep", "no-wake", no_resume=True)
 
-        # Target becomes reachable: explicit prompt recovers the preserved DISCONNECTED session!
+        # Target becomes reachable: passive reattach confirms host absent (STOPPED),
+        # so submit_prompt requires an explicit resume_session() first (Rule 1).
         stopped_cs.awake = True
+        with pytest.raises(SessionStoppedError):
+            await facade.submit_prompt("cs-sleep", "wake-and-run")
+        assert stopped_cs.launch_calls == 0
+
+        await facade.resume_session("cs-sleep")
         turn_idx = await facade.submit_prompt("cs-sleep", "wake-and-run")
         assert turn_idx == 0
         res = await facade.wait_turn("cs-sleep")

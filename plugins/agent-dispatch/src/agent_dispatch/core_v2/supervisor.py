@@ -483,7 +483,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                     bridge_state = status.state.lower()
                     if (
                         bridge_state not in _STARTING_SESSION_STATES
-                        and bridge_state != "stopped"
+                        and bridge_state not in {"stopped", "stopping"}
                         and task.pickup_confirmed_at is None
                     ):
                         self._store.mark_pickup_confirmed(
@@ -554,7 +554,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                         can_deliver = admitted_now or (
                             not task_held
                             and task.pending_delivery_key is not None
-                            and bridge_state not in {"stopped", "disconnected", "idle"}
+                            and bridge_state not in {"stopped", "stopping", "disconnected", "idle"}
                         )
                         submit_fn = getattr(self._bridge, "submit_prompt", None)
                         if can_deliver and callable(submit_fn) and self._governance_ready("pre-mutation:deliver-steer"):

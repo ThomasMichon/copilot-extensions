@@ -127,6 +127,9 @@ class _SupervisorSubmittedMixin:
                 task, att_id, bridge_session_id, ts=ts, report=report, bridge_status=status
             )
             return
+        if state == "stopping":
+            sup._suspended_next_probe[att_id] = ts + sup._park_retry_base_seconds
+            return
         if state == "stopped":
             sup._park_failures.pop(att_id, None)
             sup._suspended_next_probe[att_id] = ts + sup._suspended_probe_interval_seconds

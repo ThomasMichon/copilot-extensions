@@ -25,11 +25,19 @@ import yaml
 
 from agent_dispatch import install_paths, peer_launch
 
+from .bridge_adapter_http import (
+    decode_json_optional as _decode_json_optional,
+    extract_created_worktree_id as _extract_created_worktree_id,
+    extract_error_detail as _extract_error_detail,
+    parse_resume_required_state as _parse_resume_required_state,
+    session_item_scopes as _session_item_scopes,
+)
 from .models import (
     BridgeAdapterError as BridgeAdapterError,
     BridgeDeliveryTerminalError as BridgeDeliveryTerminalError,
     BridgePreAdmissionError as BridgePreAdmissionError,
     BridgeSessionNotFoundError as BridgeSessionNotFoundError,
+    BridgeSessionResumeRequiredError as BridgeSessionResumeRequiredError,
 )
 from .supervisor import BridgeSessionRef, BridgeSessionStatus
 
@@ -771,7 +779,11 @@ class HttpKeyedBridgeClient:
         if code == 409:
             detail = str(body.get("detail") or "") if isinstance(body, dict) else ""
             lower_detail = detail.lower()
-            if "is idle, not stopped" in lower_detail or "is running, not stopped" in lower_detail:
+            if (
+                "is idle, not stopped" in lower_detail
+                or "is running, not stopped" in lower_detail
+                or "is starting, not stopped" in lower_detail
+            ):
                 return BridgeSessionRef(session_id=bridge_session_id)
             raise BridgeAdapterError(
                 f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/resume rejected (409): {detail}"
@@ -782,7 +794,14 @@ class HttpKeyedBridgeClient:
             )
         resolved_sid = str(body.get("session_id") or bridge_session_id)
         resolved_wt = _extract_created_worktree_id(body)
-        return BridgeSessionRef(session_id=resolved_sid, worktree_id=resolved_wt)
+        raw_status = body.get("status")
+        resolved_state = str(raw_status).strip().lower() if isinstance(raw_status, str) and raw_status.strip() else None
+        return BridgeSessionRef(
+            session_id=resolved_sid,
+            worktree_id=resolved_wt,
+            resume_queued=bool(body.get("resume_queued")),
+            state=resolved_state,
+        )
 
     def _require_managed_messages_capability(self) -> None:
         """Verify the Bridge daemon advertises receiver-deduplicated ``durable_managed_messages``."""
@@ -851,12 +870,23 @@ class HttpKeyedBridgeClient:
                 "POST",
                 f"/api/v1/sessions/{quoted}/messages",
                 body=msg_payload,
-                allow_statuses=frozenset({404}),
+                allow_statuses=frozenset({404, 409}),
                 settle_404_on_discovered=True,
             )
             if code == 404:
                 raise BridgeSessionNotFoundError(
                     f"agent-bridge session {bridge_session_id!r} not found for message delivery"
+                )
+            if code == 409:
+                req_state = _parse_resume_required_state(body)
+                detail = body.get("detail") if isinstance(body, dict) else body
+                if req_state is not None:
+                    raise BridgeSessionResumeRequiredError(
+                        f"agent-bridge session {bridge_session_id!r} requires resume ({req_state}): {detail}",
+                        state=req_state,
+                    )
+                raise BridgeAdapterError(
+                    f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/messages failed (409): {detail}"
                 )
             if not isinstance(body, dict):
                 raise BridgeAdapterError(
@@ -877,12 +907,23 @@ class HttpKeyedBridgeClient:
             "POST",
             f"/api/v1/sessions/{quoted}/turns",
             body=payload,
-            allow_statuses=frozenset({404}),
+            allow_statuses=frozenset({404, 409}),
             settle_404_on_discovered=True,
         )
         if code == 404:
             raise BridgeSessionNotFoundError(
                 f"agent-bridge session {bridge_session_id!r} not found for prompt submission"
+            )
+        if code == 409:
+            req_state = _parse_resume_required_state(body)
+            detail = body.get("detail") if isinstance(body, dict) else body
+            if req_state is not None:
+                raise BridgeSessionResumeRequiredError(
+                    f"agent-bridge session {bridge_session_id!r} requires resume ({req_state}): {detail}",
+                    state=req_state,
+                )
+            raise BridgeAdapterError(
+                f"agent-bridge POST /api/v1/sessions/{bridge_session_id}/turns failed (409): {detail}"
             )
         if not isinstance(body, dict):
             raise BridgeAdapterError(
@@ -948,49 +989,3 @@ class HttpKeyedBridgeClient:
             if sid and status != "ended":
                 self.stop_session(sid, dedup_key=stop_dedup_key)
         return matched or bool(allow_settled_absent)
-
-
-def _session_item_scopes(item: dict[str, Any]) -> tuple[str, ...]:
-    """Extract project/cwd scopes from a ``GET /api/v1/sessions`` item for caller_id matching."""
-    scopes: list[str] = []
-    for key in ("project", "cwd"):
-        val = item.get(key)
-        if isinstance(val, str) and val.strip():
-            scopes.append(val.strip())
-    target = item.get("target")
-    if isinstance(target, dict):
-        for key in ("project", "cwd"):
-            val = target.get(key)
-            if isinstance(val, str) and val.strip():
-                scopes.append(val.strip())
-    return tuple(scopes)
-
-
-def _extract_created_worktree_id(created: dict[str, Any]) -> str | None:
-    creation = created.get("creation")
-    if isinstance(creation, dict):
-        wt = creation.get("worktree")
-        if isinstance(wt, dict) and isinstance(wt.get("id"), str) and wt["id"].strip():
-            return str(wt["id"]).strip()
-    top = created.get("worktree_id")
-    if isinstance(top, str) and top.strip():
-        return top.strip()
-    return None
-
-
-def _decode_json_optional(raw: bytes) -> Any:
-    if not raw or not raw.strip():
-        return None
-    try:
-        return json.loads(raw.decode("utf-8", errors="replace"))
-    except ValueError:
-        return None
-
-
-def _extract_error_detail(raw: bytes) -> str:
-    parsed = _decode_json_optional(raw)
-    if isinstance(parsed, dict) and parsed.get("detail"):
-        return str(parsed["detail"])
-    if raw:
-        return raw.decode("utf-8", errors="replace").strip()[:300]
-    return ""

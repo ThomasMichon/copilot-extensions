@@ -239,35 +239,57 @@ def test_managed_message_route_delivers_into_core_v2(
         )
         assert r_alias_msg.status_code == 404
 
-        # Managed message accepted while stopped is visible via GET /queue and cleared by DELETE /queue.
+        # Managed message rejected while stopped (Rule 1: require explicit resume first).
         r_stop = client.post(f"/api/v1/sessions/{sid}/stop?reap_host=true")
         assert r_stop.status_code == 204
-        r_to_clear = client.post(
+        r_stopped = client.post(
             f"/api/v1/sessions/{sid}/messages",
-            json={"prompt": "cancel me before resume", "idempotency_key": "k-msg-cancel"},
+            json={"prompt": "must reject while stopped", "idempotency_key": "k-msg-stopped"},
         )
-        assert r_to_clear.status_code == 202
-        q_list = client.get(f"/api/v1/sessions/{sid}/queue")
-        assert q_list.status_code == 200
-        assert any(item["prompt"] == "cancel me before resume" for item in q_list.json()["pending"])
-        r_del_q = client.delete(f"/api/v1/sessions/{sid}/queue")
-        assert r_del_q.status_code == 204
+        assert r_stopped.status_code == 409, r_stopped.text
+        assert r_stopped.json()["detail"]["code"] == "session_stopped"
+        assert r_stopped.json()["detail"]["requires_resume"] is True
         assert client.get(f"/api/v1/sessions/{sid}/queue").json()["pending"] == []
-        cancelled_row = facade._legacy.db.execute_read(
-            "SELECT state FROM managed_message_receipts WHERE idempotency_key = ?",
-            ("k-msg-cancel",),
-        )
-        assert cancelled_row and cancelled_row[0]["state"] == "removed"
 
-        r_while_stopped = client.post(
-            f"/api/v1/sessions/{sid}/messages",
-            json={"prompt": "drain after resume", "idempotency_key": "k-msg-after-stop"},
-        )
-        assert r_while_stopped.status_code == 202
-        time.sleep(0.1)
-        assert all("drain after resume" not in d.prompts for d in drivers)
+        # Duplicate replay of an already-accepted key still returns its receipt even while stopped.
+        r_dup_stopped = client.post(f"/api/v1/sessions/{sid}/messages", json=msg_body)
+        assert r_dup_stopped.status_code == 202 and r_dup_stopped.json()["duplicate"] is True
+
+        # Explicit resume restores the session; queued messages (e.g. during drain) are visible via
+        # GET /queue, clearable via DELETE /queue, and delivered after drain lifts.
         r_res = client.post(f"/api/v1/sessions/{sid}/resume")
         assert r_res.status_code == 200
+        facade._legacy._draining = True
+        try:
+            r_to_clear = client.post(
+                f"/api/v1/sessions/{sid}/messages",
+                json={"prompt": "cancel me before drain", "idempotency_key": "k-msg-cancel"},
+            )
+            assert r_to_clear.status_code == 202
+            q_list = client.get(f"/api/v1/sessions/{sid}/queue")
+            assert q_list.status_code == 200
+            assert any(item["prompt"] == "cancel me before drain" for item in q_list.json()["pending"])
+            r_del_q = client.delete(f"/api/v1/sessions/{sid}/queue")
+            assert r_del_q.status_code == 204
+            assert client.get(f"/api/v1/sessions/{sid}/queue").json()["pending"] == []
+            cancelled_row = facade._legacy.db.execute_read(
+                "SELECT state FROM managed_message_receipts WHERE idempotency_key = ?",
+                ("k-msg-cancel",),
+            )
+            assert cancelled_row and cancelled_row[0]["state"] == "removed"
+
+            r_queued_drain = client.post(
+                f"/api/v1/sessions/{sid}/messages",
+                json={"prompt": "drain after resume", "idempotency_key": "k-msg-after-stop"},
+            )
+            assert r_queued_drain.status_code == 202
+            time.sleep(0.1)
+            assert all("drain after resume" not in d.prompts for d in drivers)
+        finally:
+            facade._legacy._draining = False
+        # Re-trigger managed drain on the ASGI event loop via resume (or a follow-up send).
+        r_res2 = client.post(f"/api/v1/sessions/{sid}/resume")
+        assert r_res2.status_code == 200
         deadline = time.monotonic() + 3.0
         while time.monotonic() < deadline and not any("drain after resume" in d.prompts for d in drivers):
             time.sleep(0.02)
@@ -604,13 +626,17 @@ async def test_pending_receipt_reconciliation_exact_end_race_and_startup_reattac
             assert any("persisted before restart" in d.prompts for d in drivers2)
 
             # 4. Disjoint public queue IDs & ambiguous pre-upgrade raw ID refusal + end_session_if_idle busy check!
+            legacy._draining = True
+            try:
+                v2_qid, _ = reg2.enqueue_pending_prompt(sid, "v2 prompt one", caller_id="c1")
+                managed_rcpt = facade2.accept_managed_message(
+                    sid,
+                    ManagedMessage(prompt="managed prompt one", idempotency_key="k-disjoint-1"),
+                    background_tasks=None,
+                )
+            finally:
+                legacy._draining = False
             await facade2.stop_session(sid, reap_host=True)
-            v2_qid, _ = reg2.enqueue_pending_prompt(sid, "v2 prompt one", caller_id="c1")
-            managed_rcpt = facade2.accept_managed_message(
-                sid,
-                ManagedMessage(prompt="managed prompt one", idempotency_key="k-disjoint-1"),
-                background_tasks=None,
-            )
             listed = facade2.list_pending_queue(sid)
             ids = [item["id"] for item in listed]
             assert len(ids) == len(set(ids)) == 2

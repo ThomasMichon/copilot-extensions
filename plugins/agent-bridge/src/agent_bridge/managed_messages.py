@@ -41,6 +41,8 @@ def accept(
     message: ManagedMessage,
     *,
     reject_new: Callable[[], bool] | None = None,
+    reject_reason: Callable[[], str | None] | None = None,
+    allow_starting: bool = False,
 ) -> dict[str, Any]:
     """Commit the input and its original-key receipt before inspecting a carrier."""
     digest = hashlib.sha256(json.dumps(
@@ -56,13 +58,24 @@ def accept(
             if saved["request_digest"] != digest:
                 raise ValueError("managed_message_key_conflict")
             return _receipt(saved, duplicate=True)
+        if reject_reason is not None and (reason := reject_reason()) is not None:
+            raise ValueError(reason)
         if reject_new is not None and reject_new():
             raise ValueError("session_teardown_active")
         target = conn.execute(
-            "SELECT acp_session_id FROM sessions WHERE id=? AND status!='ended'", (session_id,),
+            "SELECT acp_session_id, status FROM sessions WHERE id=? AND status!='ended'",
+            (session_id,),
         ).fetchone()
         if target is None:
             raise KeyError(session_id)
+        if not allow_starting:
+            db_status = str(target["status"] or "").lower()
+            if db_status == "stopping":
+                raise ValueError("session_stopping")
+            if db_status == "stopped":
+                raise ValueError("session_stopped")
+            if db_status == "failed":
+                raise ValueError("session_failed")
         queue_id = conn.execute(
             "INSERT INTO pending_prompts (session_id,caller_id,prompt,created_at) VALUES (?,?,?,?)",
             (session_id, message.caller_id, message.prompt, time.time()),

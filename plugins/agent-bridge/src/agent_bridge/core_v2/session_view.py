@@ -9,7 +9,6 @@ pending prompts.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import sqlite3
@@ -26,7 +25,12 @@ from agent_bridge.session_status import SessionStatus
 from agent_bridge.transport import SpawnTarget
 
 from .actor import SessionSnapshot, SessionState
-from .actor_types import SessionSubscriberState
+from .actor_types import (
+    SessionSubscriberState,
+    canonical_payload_hash as canonical_payload_hash,
+    deserialize_spawn_target as deserialize_spawn_target,
+    serialize_spawn_target as serialize_spawn_target,
+)
 from .operations import OperationConflictError
 
 STATE_TO_STATUS: dict[SessionState, SessionStatus] = {
@@ -35,31 +39,6 @@ STATE_TO_STATUS: dict[SessionState, SessionStatus] = {
     SessionState.DISCONNECTED: SessionStatus.IDLE,
     SessionState.STOPPED: SessionStatus.STOPPED,
 }
-
-
-def canonical_payload_hash(payload: Mapping[str, Any]) -> str:
-    """Compute a deterministic SHA-256 digest of a JSON-serializable payload."""
-    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-    return hashlib.sha256(encoded).hexdigest()
-
-
-def serialize_spawn_target(target: SpawnTarget) -> dict[str, Any]:
-    """Serialize a ``SpawnTarget`` into JSON-safe durable metadata."""
-    parsed = json.loads(target.to_json())
-    return dict(parsed) if isinstance(parsed, dict) else {"type": target.type, "cwd": target.cwd}
-
-
-def deserialize_spawn_target(raw: Any, fallback_cwd: str) -> SpawnTarget:
-    """Reconstruct a ``SpawnTarget`` from persisted durable metadata."""
-    if not isinstance(raw, Mapping):
-        return SpawnTarget(type="local", cwd=fallback_cwd or ".")
-    try:
-        target = SpawnTarget.from_json(json.dumps(dict(raw)))
-    except Exception:
-        return SpawnTarget(type="local", cwd=fallback_cwd or ".")
-    if not target.cwd:
-        target.cwd = fallback_cwd or "."
-    return target
 
 
 @dataclass(frozen=True)
@@ -116,6 +95,7 @@ class CoreV2SessionView:
         last_usage_at: float | None = None,
         last_output_at: float | None = None,
         subscriber_state: SessionSubscriberState | None = None,
+        resume_queued: bool = False,
     ) -> None:
         self.session_id = session_id
         self.name = name
@@ -147,6 +127,7 @@ class CoreV2SessionView:
         self.client = client
         self._prompt_task = prompt_task
         self.progress: dict[str, Any] = dict(progress or {})
+        self.resume_queued = bool(resume_queued)
         self.engine_kind = "core_v2"
 
     @property
@@ -206,10 +187,20 @@ def build_session_view(
     prompt_task: Any = None,
     progress: dict[str, Any] | None = None,
     subscriber_state: SessionSubscriberState | None = None,
+    stopping: bool = False,
+    starting: bool = False,
+    resume_queued: bool = False,
 ) -> CoreV2SessionView:
     """Build a ``CoreV2SessionView`` from durable record + optional live actor snapshot."""
     meta = record.metadata
     state = snapshot.state if snapshot is not None else record.state
+    is_stopping = stopping or (snapshot is not None and snapshot.stopping)
+    is_starting = not is_stopping and (starting or (snapshot is not None and snapshot.starting))
+    status = (
+        SessionStatus.STOPPING
+        if is_stopping
+        else (SessionStatus.STARTING if is_starting else STATE_TO_STATUS[state])
+    )
     queued = (snapshot.queued_prompts if snapshot is not None else 0) + max(0, pending_queue_count)
     def _s(k: str) -> str | None:
         return v if isinstance(v := meta.get(k), str) and v else None
@@ -229,7 +220,7 @@ def build_session_view(
         session_id=record.session_id,
         name=_s("name") or record.session_id,
         target=deserialize_spawn_target(meta.get("target"), record.cwd),
-        status=STATE_TO_STATUS[state],
+        status=status,
         state=state,
         venue_id=snapshot.venue_id if snapshot is not None else record.venue_id,
         launch_id=snapshot.launch_id if snapshot is not None else record.launch_id,
@@ -255,6 +246,7 @@ def build_session_view(
         last_usage_at=_f("last_usage_at"),
         last_output_at=_f("last_output_at"),
         subscriber_state=subscriber_state,
+        resume_queued=resume_queued,
     )
 
 

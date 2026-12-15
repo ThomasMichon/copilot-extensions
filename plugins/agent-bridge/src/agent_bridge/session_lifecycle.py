@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, cast
 
 from . import pending_stop, queued_recovery
+from .queued_resume import cancel_queued_resume, stopping_scope
 from .adopted_turn import hosted_turn_state as _hosted_turn_state
 from .adopted_turn import is_adopted, record_turn_state, turn_live
 from .interleave_points import checkpoint
@@ -524,6 +525,7 @@ class _SessionLifecycleMixin:
             if _pending_retry and not pending_stop.still_due(session, rec):
                 return  # a resume or retirement discharged it meanwhile
             # No refusal remains: drop unsent prompts before the first cancel.
+            locks.enter_context(stopping_scope(session))
             fence.commit()
             if (
                 cancel_turn and not allow_background_recovery and not exact and not reap_host
@@ -677,6 +679,7 @@ class _SessionLifecycleMixin:
         from .runtime_custody import RuntimeCustodyError
         from .creation_worktree_writer import JOURNAL_KEY
 
+        cancel_queued_resume(self, session_id)
         if self._db.retained_recovery_held(session_id):
             raise RuntimeCustodyError("Retained recovery requires outcome reconciliation before teardown")
         from .remote_relationships import owned

@@ -36,7 +36,10 @@ def send(
         code = detail.get("code")
         code = code if isinstance(code, str) else None
         if (exc.status, code) in {
-            (404, "session_not_found"), (409, "managed_message_key_conflict"),
+            (404, "session_not_found"),
+            (409, "managed_message_key_conflict"),
+            (409, "session_stopped"),
+            (409, "session_stopping"),
         } or exc.status == 426:
             raise SendRefused(
                 "refused_conflict" if exc.status == 409 else "refused_unavailable",

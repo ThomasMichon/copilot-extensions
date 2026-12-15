@@ -3625,19 +3625,16 @@ async def test_prompt_admission_arms_recovery_for_stopped_session(
         status=SessionStatus.STOPPED.value, now=now, target_json=target.to_json(),
     )
     tmp_db.update_session_background_recovery(session.session_id, False)
-    # Simulate a queue that already outlived the stop (queue_nonempty=True is
-    # what makes a fresh submit to a STOPPED session take the queue+kick path
-    # rather than submit_prompt's own immediate auto-resume).
+    # Rule 1: submitting to a STOPPED session is rejected and leaves background recovery dormant.
     tmp_db.enqueue_prompt(session.session_id, "earlier", now)
 
-    result, kick_session = await manager._submit_or_queue_prompt_locked(
-        session, "hello",
-    )
+    with pytest.raises(ValueError, match="session_stopped:"):
+        await manager._submit_or_queue_prompt_locked(
+            session, "hello",
+        )
 
-    assert result["queued"] is True
-    assert kick_session is session
-    assert session.background_recovery_enabled is True
-    assert _db_row(tmp_db, session.session_id)["background_recovery_enabled"] == 1
+    assert session.background_recovery_enabled is False
+    assert _db_row(tmp_db, session.session_id)["background_recovery_enabled"] == 0
 
 
 def test_ensure_columns_backfills_background_recovery_for_stopped_rows(
@@ -3910,11 +3907,13 @@ async def test_stopped_container_relay_failure_prevents_prompt_admission(
     run_prompt = AsyncMock()
     monkeypatch.setattr(manager, "_run_prompt", run_prompt)
 
+    with pytest.raises(ValueError, match="session_stopped:"):
+        await manager.submit_prompt(session.session_id, "do work")
     with pytest.raises(
         CredentialRelayReadinessError,
         match="could not be proved",
     ):
-        await manager.submit_prompt(session.session_id, "do work")
+        await manager.resume_session(session.session_id)
 
     assert session.status is SessionStatus.STOPPED
     assert session.turn_count == 0
@@ -3950,12 +3949,14 @@ class TestSubmitPrompt:
         self, session_manager: SessionManager, spawn_target: SpawnTarget, _patch_spawn: MagicMock,
         _patch_acp: MagicMock
     ) -> None:
-        """STOPPED sessions with an ACP session ID auto-resume on submit."""
+        """Rule 1: STOPPED sessions reject sends until the caller explicitly resumes them."""
         session = await session_manager.start_session(spawn_target)
         session.acp_session_id = "test-acp-id"
         session.status = SessionStatus.STOPPED
         session.client = None
-        # submit_prompt should auto-resume then deliver the prompt
+        with pytest.raises(ValueError, match="session_stopped:"):
+            await session_manager.submit_prompt(session.session_id, "Hello")
+        await session_manager.resume_session(session.session_id)
         turn = await session_manager.submit_prompt(session.session_id, "Hello")
         assert isinstance(turn, int)
         assert session.status == SessionStatus.RUNNING

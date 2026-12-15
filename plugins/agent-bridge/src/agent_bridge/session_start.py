@@ -896,6 +896,8 @@ class _SessionStartMixin:
                     )
                 if current() is not None:
                     self._set_background_recovery_enabled(session, True)
+            if self._db.count_pending_prompts(session_id) > 0:
+                await self._drain_pending_prompts(session)
         except asyncio.CancelledError:
             self._mark_session_failed(session, trigger="start_cancelled")
             await _cleanup_failed_process_launch()

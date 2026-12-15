@@ -306,7 +306,14 @@ async def test_round5_interrupt_fences_recovery_and_connect_and_implicit_resume_
         await facade.stop_session("s-r5", cancel_turn=False, reap_host=False)
         inspect_client.turn_in_flight = True
 
-        # R5 #2: Implicit resume via submit_prompt MUST adopt (NOT load_session) and raise AdoptedTurnBusyError!
+        # Rule 1 + R5 #2: submit_prompt on a STOPPED session requires explicit resume;
+        # explicit resume_session MUST adopt (NOT load_session) the surviving Host, and
+        # subsequent submit_prompt raises AdoptedTurnBusyError!
+        from agent_bridge.session_prompts import SessionStoppedError
+
+        with pytest.raises(SessionStoppedError):
+            await facade.submit_prompt("s-r5", "must-not-load-over-live-turn")
+        await facade.resume_session("s-r5")
         with pytest.raises(AdoptedTurnBusyError):
             await facade.submit_prompt("s-r5", "must-not-load-over-live-turn")
         latest_client = created_clients[-1]
@@ -318,7 +325,11 @@ async def test_round5_interrupt_fences_recovery_and_connect_and_implicit_resume_
         await facade.stop_session("s-r5", cancel_turn=True, reap_host=False)
         assert True in latest_client.cancel_calls
 
-        # R5 #2b: Implicit resume via submit_or_queue_prompt while Host is still busy adopts and queues!
+        # Rule 1 + R5 #2b: submit_or_queue_prompt on STOPPED requires explicit resume;
+        # after explicit resume_session while Host is still busy, it adopts and queues!
+        with pytest.raises(SessionStoppedError):
+            await facade.submit_or_queue_prompt("s-r5", "queued-behind-survivor")
+        await facade.resume_session("s-r5")
         queued = await facade.submit_or_queue_prompt("s-r5", "queued-behind-survivor")
         assert queued["queued"] is True
         latest_client = created_clients[-1]

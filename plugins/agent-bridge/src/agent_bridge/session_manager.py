@@ -930,12 +930,10 @@ class Session:
 
     def public_state(self) -> tuple[SessionStatus, bool, str | None]:
         """Return a consistent status, at-rest, and liveness projection."""
+        if self.status == SessionStatus.STOPPING or self._stop_settling or getattr(self, "_stopping_count", 0) > 0:
+            return (SessionStatus.STOPPING, False, None)
         at_rest = self.is_at_rest()
-        return (
-            SessionStatus.IDLE if at_rest else self.status,
-            at_rest,
-            None if at_rest else self.liveness_state(),
-        )
+        return (SessionStatus.IDLE if at_rest else self.status, at_rest, None if at_rest else self.liveness_state())
 
 
 from .session_core import _SessionCoreMixin

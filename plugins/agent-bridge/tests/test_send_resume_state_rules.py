@@ -1,0 +1,411 @@
+"""Focused tests for Rules 1 & 2: state-gated sends and queued resume while stopping."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import AsyncMock
+
+import httpx
+import pytest
+from fastapi import FastAPI
+
+from agent_bridge import hosting_policy
+from agent_bridge.core_v2.engine import SessionEngine
+from agent_bridge.core_v2.facade import CoreV2SessionFacade
+from agent_bridge.core_v2.reconciler import ConnectedHost, RegistrationReconciler
+from agent_bridge.core_v2.session_view import SessionRegistryStore
+from agent_bridge.core_v2.transports import HostRegistration, VenueCapabilities
+from agent_bridge.db import Database
+from agent_bridge.routes.sessions import router as sessions_router
+from agent_bridge.session_manager import SessionManager
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.transport import SpawnTarget
+
+
+class _GatedTunnel:
+    def __init__(self, port: int) -> None:
+        self.local_host = "127.0.0.1"
+        self.local_port = port
+
+    async def close(self) -> None:
+        return None
+
+
+class _GatedTransport:
+    def __init__(self) -> None:
+        self.venue_id = "local"
+        self.capabilities = VenueCapabilities()
+        self.registrations: dict[str, HostRegistration] = {}
+        self.launch_calls = 0
+        self.stop_calls = 0
+        self.launch_entered: asyncio.Event | None = None
+        self.launch_gate: asyncio.Event | None = None
+        self.stop_entered: asyncio.Event | None = None
+        self.stop_gate: asyncio.Event | None = None
+
+    async def list_registrations(self, session_id: str | None = None) -> list[HostRegistration]:
+        if session_id is not None:
+            reg = self.registrations.get(session_id)
+            return [reg] if reg is not None else []
+        return list(self.registrations.values())
+
+    async def open_tunnel(self, reg: HostRegistration) -> _GatedTunnel:
+        return _GatedTunnel(reg.remote_port)
+
+    async def launch(
+        self,
+        *,
+        session_id: str,
+        launch_id: str,
+        secret_hex: str,
+        env: Mapping[str, str] | None = None,
+    ) -> HostRegistration:
+        self.launch_calls += 1
+        if self.launch_entered is not None:
+            self.launch_entered.set()
+        if self.launch_gate is not None:
+            await self.launch_gate.wait()
+        reg = HostRegistration(
+            session_id=session_id,
+            launch_id=launch_id,
+            remote_port=42000 + self.launch_calls,
+            host_pid=52000 + self.launch_calls,
+        )
+        self.registrations[session_id] = reg
+        return reg
+
+    async def stop_host(self, reg: HostRegistration, *, secret_hex: str = "") -> bool:
+        self.stop_calls += 1
+        if self.stop_entered is not None:
+            self.stop_entered.set()
+        if self.stop_gate is not None:
+            await self.stop_gate.wait()
+        self.registrations.pop(reg.session_id, None)
+        return True
+
+    async def is_target_awake(self) -> bool:
+        return True
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _GatedDriver:
+    def __init__(self, connected: ConnectedHost, registry: SessionRegistryStore) -> None:
+        self.connected = connected
+        self._registry = registry
+        self.prompts: list[str] = []
+        self.last_acked = 0
+        self.acp_sid = f"acp-{connected.registration.session_id}"
+        self.turn_entered: asyncio.Event | None = None
+        self.turn_gate: asyncio.Event | None = None
+
+    async def connect(self, *, adopt: bool = False) -> str:
+        self._registry.update_acp_session_id(self.connected.registration.session_id, self.acp_sid)
+        return self.acp_sid
+
+    async def run_turn(self, prompt: str, *, dedup_key: str | None = None) -> dict[str, Any]:
+        self.prompts.append(prompt)
+        if self.turn_entered is not None:
+            self.turn_entered.set()
+        if self.turn_gate is not None:
+            await self.turn_gate.wait()
+        self.last_acked += 1
+        return {"stop_reason": "end_turn", "acp_session_id": self.acp_sid, "text": f"ok:{prompt}"}
+
+    async def interrupt(self) -> None:
+        return None
+
+    async def close(self) -> None:
+        return None
+
+
+async def _fake_attach(host: str, port: int, reg: HostRegistration, target: Any) -> Any:
+    raw = SimpleNamespace(detach=AsyncMock(), aclose=AsyncMock(), close=AsyncMock())
+    hello = SimpleNamespace(last_seq=0, child_alive=True, child_exit_code=None, child_pid=reg.host_pid)
+    return SimpleNamespace(client=raw, hello=hello, generation="gen-1")
+
+
+async def _build_v2_app(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[FastAPI, CoreV2SessionFacade, _GatedTransport, list[_GatedDriver]]:
+    from agent_bridge.core_v2 import facade as facade_mod, transport_builder as tb_mod
+
+    monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock())
+    monkeypatch.setattr(hosting_policy, "require_path_hosting", lambda *_a, **_kw: None)
+    monkeypatch.setattr(tb_mod, "supports_core_v2_target", lambda *_a, **_kw: True)
+    monkeypatch.setattr(facade_mod, "supports_core_v2_target", lambda *_a, **_kw: True)
+
+    db = Database(tmp_path / "sessions.db")
+    legacy = SessionManager(db)
+    registry = SessionRegistryStore(tmp_path / "v2.db")
+    transport = _GatedTransport()
+    drivers: list[_GatedDriver] = []
+
+    def _make_driver(conn: ConnectedHost) -> _GatedDriver:
+        drv = _GatedDriver(conn, registry)
+        drivers.append(drv)
+        return drv
+
+    engine = SessionEngine(
+        tmp_path / "ops.db",
+        reconciler=RegistrationReconciler(attach_fn=_fake_attach),
+        driver_factory=_make_driver,
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=legacy,
+        engine=engine,
+        registry=registry,
+        transport_factory=lambda _sid, _meta: transport,
+        enabled=True,
+    )
+    app = FastAPI()
+    app.state.session_manager = facade
+    app.state.db = db
+    app.state.ready = True
+    app.include_router(sessions_router)
+    return app, facade, transport, drivers
+
+
+@pytest.mark.asyncio
+async def test_core_v2_rule1_and_rule2_full_state_matrix(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, facade, transport, drivers = await _build_v2_app(tmp_path, monkeypatch)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://bridge",
+        ) as client:
+            # 1. Start session and verify STARTED (IDLE + RUNNING) accepts & queues.
+            view = await facade.start_session(
+                SpawnTarget(type="local", cwd=str(tmp_path)), session_id="v2-rules"
+            )
+            sid = view.session_id
+            assert view.status is SessionStatus.IDLE
+
+            # Block first turn so the session stays RUNNING while a second send queues.
+            drivers[-1].turn_entered = asyncio.Event()
+            drivers[-1].turn_gate = asyncio.Event()
+            r1 = await client.post(
+                f"/api/v1/sessions/{sid}/messages",
+                json={"prompt": "first", "idempotency_key": "k-1"},
+            )
+            assert r1.status_code == 202 and r1.json()["queued"] is True
+            await asyncio.wait_for(drivers[-1].turn_entered.wait(), timeout=2.0)
+
+            r2 = await client.post(
+                f"/api/v1/sessions/{sid}/messages",
+                json={"prompt": "second-while-running", "idempotency_key": "k-2"},
+            )
+            assert r2.status_code == 202 and r2.json()["queued"] is True
+            drivers[-1].turn_gate.set()
+            for _ in range(100):
+                if "second-while-running" in drivers[-1].prompts:
+                    break
+                await asyncio.sleep(0.02)
+            assert drivers[-1].prompts == ["first", "second-while-running"]
+
+            # 2. Gate stop_host so the session stays STOPPING.
+            transport.stop_entered = asyncio.Event()
+            transport.stop_gate = asyncio.Event()
+            stop_task = asyncio.create_task(facade.stop_session(sid, reap_host=True))
+            await asyncio.wait_for(transport.stop_entered.wait(), timeout=2.0)
+
+            # GET status reports STOPPING.
+            st = await client.get(f"/api/v1/sessions/{sid}")
+            assert st.status_code == 200 and st.json()["status"] == "stopping"
+
+            # Rule 1 (STOPPING): both /messages and /turns reject with 409 session_stopping.
+            r_stopping_msg = await client.post(
+                f"/api/v1/sessions/{sid}/messages",
+                json={"prompt": "nope-stopping", "idempotency_key": "k-stopping"},
+            )
+            assert r_stopping_msg.status_code == 409
+            assert r_stopping_msg.json()["detail"]["code"] == "session_stopping"
+            assert r_stopping_msg.json()["detail"]["requires_resume"] is True
+
+            r_stopping_turn = await client.post(
+                f"/api/v1/sessions/{sid}/turns",
+                json={"prompt": "nope-stopping-turn", "queue": True},
+            )
+            assert r_stopping_turn.status_code == 409
+            assert "session_stopping:" in str(r_stopping_turn.json()["detail"])
+
+            # Rule 2 (Resume while STOPPING): queues & coalesces resume, returns 202.
+            transport.launch_entered = asyncio.Event()
+            transport.launch_gate = asyncio.Event()
+            launches_before = transport.launch_calls
+
+            r_res1 = await client.post(f"/api/v1/sessions/{sid}/resume")
+            r_res2 = await client.post(f"/api/v1/sessions/{sid}/resume")
+            assert r_res1.status_code == 202 and r_res1.json()["resume_queued"] is True
+            assert r_res1.json()["status"] == "stopping"
+            assert r_res2.status_code == 202 and r_res2.json()["resume_queued"] is True
+
+            # Release stop -> queued resume begins automatically and enters STARTING.
+            transport.stop_gate.set()
+            await stop_task
+            await asyncio.wait_for(transport.launch_entered.wait(), timeout=2.0)
+
+            st_starting = await client.get(f"/api/v1/sessions/{sid}")
+            assert st_starting.status_code == 200 and st_starting.json()["status"] == "starting"
+
+            # Rule 1 (STARTING): both /messages and /turns accept, queue, and report queued status!
+            r_start_msg = await client.post(
+                f"/api/v1/sessions/{sid}/messages",
+                json={"prompt": "queued-during-starting-msg", "idempotency_key": "k-start-msg"},
+            )
+            assert r_start_msg.status_code == 202 and r_start_msg.json()["queued"] is True
+
+            r_start_turn = await client.post(
+                f"/api/v1/sessions/{sid}/turns",
+                json={"prompt": "queued-during-starting-turn", "queue": False},
+            )
+            assert r_start_turn.status_code == 202
+            assert r_start_turn.json()["queued"] is True
+            assert r_start_turn.json()["status"] == "starting"
+
+            # Release launch -> transitions to IDLE and drains both queued prompts!
+            transport.launch_gate.set()
+            for _ in range(150):
+                if (
+                    len(drivers) >= 2
+                    and "queued-during-starting-msg" in drivers[-1].prompts
+                    and "queued-during-starting-turn" in drivers[-1].prompts
+                ):
+                    break
+                await asyncio.sleep(0.02)
+            assert transport.launch_calls == launches_before + 1  # coalesced into 1 resume!
+            assert "queued-during-starting-msg" in drivers[-1].prompts
+            assert "queued-during-starting-turn" in drivers[-1].prompts
+
+            # 3. Stop cleanly (no queued resume) and verify Rule 1 (STOPPED) rejects.
+            transport.stop_entered = None
+            transport.stop_gate = None
+            transport.launch_entered = None
+            transport.launch_gate = None
+            await facade.stop_session(sid, reap_host=True)
+
+            r_stopped_msg = await client.post(
+                f"/api/v1/sessions/{sid}/messages",
+                json={"prompt": "nope-stopped", "idempotency_key": "k-stopped"},
+            )
+            assert r_stopped_msg.status_code == 409
+            assert r_stopped_msg.json()["detail"]["code"] == "session_stopped"
+            assert r_stopped_msg.json()["detail"]["requires_resume"] is True
+
+            r_stopped_turn = await client.post(
+                f"/api/v1/sessions/{sid}/turns",
+                json={"prompt": "nope-stopped-turn", "queue": True},
+            )
+            assert r_stopped_turn.status_code == 409
+            assert "session_stopped:" in str(r_stopped_turn.json()["detail"])
+
+            # Duplicate replay of earlier accepted message still returns 202 duplicate=True.
+            r_dup = await client.post(
+                f"/api/v1/sessions/{sid}/messages",
+                json={"prompt": "first", "idempotency_key": "k-1"},
+            )
+            assert r_dup.status_code == 202 and r_dup.json()["duplicate"] is True
+    finally:
+        await facade.shutdown_core_v2()
+        facade._legacy.db.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_rule2_resume_while_stopping_queues_and_recovers(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
+
+    db = Database(tmp_path / "legacy.db")
+    mgr = SessionManager(db)
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    from agent_bridge.session_manager import Session
+
+    session = Session("leg-1", "leg-1", target)
+    session.status = SessionStatus.IDLE
+    session.acp_session_id = "acp-leg-1"
+    stop_entered = asyncio.Event()
+    stop_gate = asyncio.Event()
+
+    async def slow_shutdown() -> None:
+        stop_entered.set()
+        await stop_gate.wait()
+
+    client = MagicMock()
+    client.is_running = True
+    client.has_active_background_tasks = False
+    client._prompt_in_flight = False
+    client.shutdown = AsyncMock(side_effect=slow_shutdown)
+    client.cancel_prompt = AsyncMock()
+    session.client = client
+    mgr._sessions["leg-1"] = session
+    db.create_session(
+        session_id="leg-1",
+        name="leg-1",
+        agent_name=None,
+        caller_id=None,
+        target_dir=str(tmp_path),
+        target_type="local",
+        status="idle",
+        now=1.0,
+        target_json=target.to_json(),
+        acp_session_id="acp-leg-1",
+    )
+
+    resumed_called = asyncio.Event()
+
+    async def fake_resume_admitted(*_a: Any, **_kw: Any) -> Session:
+        session.status = SessionStatus.IDLE
+        fresh = MagicMock()
+        fresh.is_running = True
+        session.client = fresh
+        resumed_called.set()
+        return session
+
+    monkeypatch.setattr(hosting_policy, "require_session_hosting", AsyncMock(return_value=MagicMock()))
+    monkeypatch.setattr(mgr, "_resume_session_admitted", fake_resume_admitted)
+
+    app = FastAPI()
+    app.state.session_manager = mgr
+    app.state.db = db
+    app.include_router(sessions_router)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://bridge",
+        ) as http_client:
+            stop_task = asyncio.create_task(mgr.stop_session("leg-1"))
+            await asyncio.wait_for(stop_entered.wait(), timeout=2.0)
+
+            # Send rejected with 409 session_stopping while stopping.
+            r_msg = await http_client.post(
+                "/api/v1/sessions/leg-1/messages",
+                json={"prompt": "too early", "idempotency_key": "k-leg-1"},
+            )
+            assert r_msg.status_code == 409
+            assert r_msg.json()["detail"]["code"] == "session_stopping"
+
+            # Resume while stopping queues and returns 202.
+            r_res = await http_client.post("/api/v1/sessions/leg-1/resume")
+            assert r_res.status_code == 202
+            assert r_res.json()["status"] == "stopping"
+            assert r_res.json()["resume_queued"] is True
+
+            # Release stop -> queued resume runs after stop completes!
+            stop_gate.set()
+            await stop_task
+            await asyncio.wait_for(resumed_called.wait(), timeout=2.0)
+            assert session.status is SessionStatus.IDLE
+    finally:
+        db.close()

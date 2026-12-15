@@ -353,6 +353,17 @@ def test_selected_managed_send_queues_before_native_turn_admission(
         "--json", "send", "workspace-a", "work", "--bridge", "--no-wait",
         "--idempotency-key", "original",
     ]
+    if fault == "stopped":
+        with pytest.raises(SystemExit) as exc:
+            cli.main(argv)
+        assert exc.value.code != 0
+        result = json.loads(capsys.readouterr().out)
+        assert result["outcome"] == "refused_conflict"
+        assert result["reason"] == "session_stopped"
+        session_manager.resume_session.assert_not_awaited()
+        session_manager.handoff_session.assert_not_awaited()
+        assert tmp_db.execute_read("SELECT * FROM pending_prompts") == []
+        return
     cli.main(argv)
     result = json.loads(capsys.readouterr().out)
     assert result["session_id"] == "bridge-a" and result["native_session_id"] == "native-a"
