@@ -753,10 +753,7 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
         **cast(_DiagnosticOptions, {"diagnostics": True} if step.name == "agent-worktrees" else {}),
     )
     status = execute(step.argv)
-    if (
-        step.source is None and step.fallback_argv
-        and status.startswith("installer exited") and not published_target
-    ):
+    if step.source is None and step.fallback_argv and status.startswith("installer exited") and not published_target:
         output.info(f"Module '{step.name}' update failed (not installed?), trying install...")
         status = execute(step.fallback_argv)
         return "OK (installed)" if status == "OK" else status.replace(
