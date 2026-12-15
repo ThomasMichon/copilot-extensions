@@ -693,9 +693,8 @@ class CoreV2SessionFacade(
                 getattr(client, "adopted_hosted_turn", False)
             )
             await actor.interrupt(force=force_adopted)
-            from .adopted_reconcile import clear_adopted_turn_mark
-
-            clear_adopted_turn_mark(self, sid, client=client)
+            if force_adopted:
+                await self._is_adopted_turn_live(sid, actor)
             snap = actor.snapshot()
             self._sync_record(snap)
             return self._view_from_record(self._require_record(sid), snapshot=snap)

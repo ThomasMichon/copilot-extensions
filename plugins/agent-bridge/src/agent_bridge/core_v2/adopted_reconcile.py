@@ -162,12 +162,18 @@ async def inspect_adopted_hosts_due(facade: CoreV2SessionFacade) -> list[str]:
     - Runs all due Host probes concurrently within ``adopted_turn.INSPECT_BUDGET_S``.
     - Returns session IDs whose Host confirmed the adopted turn has ended.
     """
-    probes: dict[asyncio.Task[bool | None], tuple[str, Any, Any]] = {}
+    probes: dict[asyncio.Task[bool | None], tuple[str, Any, Any, Any, Any]] = {}
     for sid in sorted(_adopted_candidate_ids(facade)):
         rec = facade._registry.get(sid)
         actor = facade._engine.get_actor(sid)
         driver = getattr(actor, "driver", None) if actor is not None else None
         client = getattr(driver, "acp_client", None) if driver is not None else None
+        if (
+            facade._turn_lock_for(sid).locked()
+            or facade._is_stopping(sid, actor=actor)
+            or facade._is_starting(sid, actor=actor)
+        ):
+            continue
         if rec is None or rec.state is SessionState.STOPPED:
             clear_adopted_turn_mark(facade, sid, client=client)
             continue
@@ -176,17 +182,13 @@ async def inspect_adopted_hosts_due(facade: CoreV2SessionFacade) -> list[str]:
         if actor.snapshot().state is SessionState.STOPPED:
             clear_adopted_turn_mark(facade, sid, client=client)
             continue
-        if (
-            facade._turn_lock_for(sid).locked()
-            or facade._is_stopping(sid, actor=actor)
-            or facade._is_starting(sid, actor=actor)
-        ):
-            continue
         holder = _backoff_holder(facade, sid, client)
         if adopted_turn.backed_off(holder):
             continue
         probes[asyncio.ensure_future(probe_adopted_turn_state(facade, sid, actor))] = (
             sid,
+            actor,
+            driver,
             client,
             holder,
         )
@@ -201,7 +203,7 @@ async def inspect_adopted_hosts_due(facade: CoreV2SessionFacade) -> list[str]:
         await asyncio.wait(pending, timeout=adopted_turn._CANCEL_GRACE_S)
 
     settled: list[str] = []
-    for task, (sid, client, holder) in probes.items():
+    for task, (sid, actor, driver, client, holder) in probes.items():
         if task in done and not task.cancelled():
             try:
                 state = task.result()
@@ -209,6 +211,16 @@ async def inspect_adopted_hosts_due(facade: CoreV2SessionFacade) -> list[str]:
                 state = None
         else:
             state = None
+        # Discard stale probe results if the session's actor/driver changed or a
+        # lifecycle transition began while the probe was in flight.
+        cur_actor = facade._engine.get_actor(sid)
+        if (
+            cur_actor is not actor
+            or getattr(cur_actor, "driver", None) is not driver
+            or facade._is_starting(sid, actor=cur_actor)
+            or facade._is_stopping(sid, actor=cur_actor)
+        ):
+            continue
         adopted_turn.record_turn_state(holder, state)
         if state is False:
             clear_adopted_turn_mark(facade, sid, client=client)

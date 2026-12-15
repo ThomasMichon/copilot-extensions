@@ -312,9 +312,16 @@ async def test_interrupt_and_resume_adopted_turn_status_projection(
         assert await facade.reattach_session_hosts() == 1
         assert facade.get_session("v2-int-adopt").status is SessionStatus.RUNNING
 
-        # Interrupting an adopted turn clears the mark immediately -> IDLE.
-        interrupted = await facade.interrupt_turn("v2-int-adopt")
-        assert interrupted.status is SessionStatus.IDLE
+        # Interrupt forwards cancellation without waiting; while Host still reports
+        # turn_in_flight=True, adopted marks stay live (RUNNING) until settled.
+        interrupted_busy = await facade.interrupt_turn("v2-int-adopt")
+        assert interrupted_busy.status is SessionStatus.RUNNING
+        assert "v2-int-adopt" in facade._adopted_hosts
+
+        # Once Host reports turn_in_flight=False, interrupt/heartbeat clears marks -> IDLE.
+        host.turn_in_flight = False
+        interrupted_idle = await facade.interrupt_turn("v2-int-adopt")
+        assert interrupted_idle.status is SessionStatus.IDLE
         assert "v2-int-adopt" not in facade._adopted_hosts
 
         # Detach without reaping while Host is idle -> resume reattaches and settles to IDLE.
@@ -328,5 +335,120 @@ async def test_interrupt_and_resume_adopted_turn_status_projection(
         await facade.stop_session("v2-int-adopt", force=True, reap_host=False)
         resumed_busy = await facade.resume_session("v2-int-adopt")
         assert resumed_busy.status is SessionStatus.RUNNING
+    finally:
+        await facade.shutdown_core_v2()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_skips_starting_resume_and_discards_stale_probe_after_driver_swap(
+    tmp_path: Path,
+) -> None:
+    """Lifecycle races: heartbeat during resume must not clear marks, and stale probes must not clear a replacement driver."""
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _GatedHost(_InspectableHost):
+        async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+            self.inspect_calls += 1
+            if self.inspect_calls == 2:
+                probe_started.set()
+                await release_probe.wait()
+            return {
+                "state": "responsive",
+                "snapshot": {
+                    "turn_in_flight": self.turn_in_flight,
+                    "turn_tracking_reliable": self.turn_tracking_reliable,
+                },
+            }
+
+    host = _GatedHost(turn_in_flight=True, turn_tracking_reliable=True)
+    facade, _transport, _sent = _build_facade(tmp_path, host, sid="v2-race-adopt")
+    try:
+        # 1. Heartbeat during resume (record still STOPPED while _starting_scope is active)
+        # must NOT strip adopted marks.
+        assert await facade.reattach_session_hosts() == 1
+        rec = facade._require_record("v2-race-adopt")
+        facade._registry.upsert(
+            session_id=rec.session_id,
+            venue_id=rec.venue_id,
+            secret_hex=rec.secret_hex,
+            cwd=rec.cwd,
+            state=SessionState.STOPPED,
+            launch_id=rec.launch_id,
+            acp_session_id=rec.acp_session_id,
+            metadata=rec.metadata,
+        )
+        with facade._starting_scope("v2-race-adopt"):
+            await facade.refresh_host_reapable()
+            assert "v2-race-adopt" in facade._adopted_hosts
+        facade._registry.upsert(
+            session_id=rec.session_id,
+            venue_id=rec.venue_id,
+            secret_hex=rec.secret_hex,
+            cwd=rec.cwd,
+            state=SessionState.IDLE,
+            launch_id=rec.launch_id,
+            acp_session_id=rec.acp_session_id,
+            metadata=rec.metadata,
+        )
+
+        # 2. If driver is replaced while a heartbeat probe is awaiting an old idle reply,
+        # the stale idle result must NOT clear the replacement's _adopted_hosts entry.
+        host.turn_in_flight = False
+        hb_task = asyncio.create_task(facade.refresh_host_reapable())
+        await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+
+        actor = facade._engine.get_actor("v2-race-adopt")
+        assert actor is not None
+        replacement_driver = types.SimpleNamespace(
+            _connected=None,
+            acp_client=types.SimpleNamespace(adopted_hosted_turn=True),
+        )
+        orig_driver = actor._driver
+        actor._driver = replacement_driver
+        release_probe.set()
+        await hb_task
+        assert "v2-race-adopt" in facade._adopted_hosts
+        assert replacement_driver.acp_client.adopted_hosted_turn is True
+        actor._driver = orig_driver
+    finally:
+        await facade.shutdown_core_v2()
+
+
+@pytest.mark.asyncio
+async def test_stop_completing_during_resume_adopted_inspection_does_not_reenable_recovery(
+    tmp_path: Path,
+) -> None:
+    """If stop_session completes during resume's adopted-turn probe, resume must fence before _sync_record."""
+    from agent_bridge.core_v2.actor_types import SessionStoppedError
+
+    probe_entered = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _SlowResumeHost(_InspectableHost):
+        async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+            self.inspect_calls += 1
+            probe_entered.set()
+            await release_probe.wait()
+            return {
+                "state": "responsive",
+                "snapshot": {"turn_in_flight": False, "turn_tracking_reliable": True},
+            }
+
+    host = _SlowResumeHost(turn_in_flight=False, turn_tracking_reliable=True)
+    facade, _transport, _sent = _build_facade(tmp_path, host, sid="v2-stop-race")
+    try:
+        await facade.stop_session("v2-stop-race", force=True, reap_host=False, allow_background_recovery=False)
+        resume_task = asyncio.create_task(facade.resume_session("v2-stop-race", drain=False))
+        await asyncio.wait_for(probe_entered.wait(), timeout=2.0)
+        # Concurrent stop completes while resume is awaiting _is_adopted_turn_live().
+        await facade.stop_session("v2-stop-race", force=True, reap_host=True, allow_background_recovery=False)
+        release_probe.set()
+        with pytest.raises(SessionStoppedError):
+            await resume_task
+        rec = facade._registry.get("v2-stop-race")
+        assert rec is not None
+        assert rec.state is SessionState.STOPPED
+        assert rec.background_recovery_enabled is False
     finally:
         await facade.shutdown_core_v2()
