@@ -26,7 +26,7 @@ with routing.routing_lock(root, deadline=time.monotonic() + 5):
 """
 
 
-def test_native_process_contention_preserves_readers_and_publication(tmp_path: Path):
+def test_native_process_contention_preserves_readers_and_publication(tmp_path: Path) -> None:
     old = routing.publish_active(tmp_path, bind="127.0.0.1", port=61001)
     before = routing.routing_table_path(tmp_path).read_bytes()
     environment = dict(os.environ)
@@ -38,7 +38,7 @@ def test_native_process_contention_preserves_readers_and_publication(tmp_path: P
         [sys.executable, "-c", _HOLDER, str(tmp_path)],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
         env=environment,
-        creationflags=subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
     )
     try:
         ready = tmp_path / "holder-ready"
@@ -48,7 +48,8 @@ def test_native_process_contention_preserves_readers_and_publication(tmp_path: P
             assert time.monotonic() < deadline, "native routing holder did not acquire"
             time.sleep(0.01)
 
-        assert routing.read_table(tmp_path, strict=True)["active"] == old.to_dict()
+        table = routing.read_table(tmp_path, strict=True)
+        assert table is not None and table["active"] == old.to_dict()
         started = time.monotonic()
         with pytest.raises(routing.RoutingLockTimeout):
             routing.publish_active(
@@ -68,18 +69,16 @@ def test_native_process_contention_preserves_readers_and_publication(tmp_path: P
         )
         assert current.generation == old.generation + 1
         assert routing.read_active_endpoint(tmp_path, verify_listener=False) == current
-        assert routing.read_table(tmp_path, strict=True)["previous"] == old.to_dict()
+        table = routing.read_table(tmp_path, strict=True)
+        assert table is not None and table["previous"] == old.to_dict()
     finally:
         if child.poll() is None:
-            try:
-                child.communicate(b"x", timeout=5)
-            except subprocess.TimeoutExpired:
-                child.kill()
-                child.communicate(timeout=5)
+            child.kill()
+        child.communicate(timeout=5)
         assert child.poll() is not None
 
 
-def test_native_lock_bad_path_is_not_contention(tmp_path: Path):
+def test_native_lock_bad_path_is_not_contention(tmp_path: Path) -> None:
     (tmp_path / "active.lock").mkdir()
     started = time.monotonic()
     with pytest.raises(OSError) as caught:
