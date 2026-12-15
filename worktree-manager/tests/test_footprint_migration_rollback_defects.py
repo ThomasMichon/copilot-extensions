@@ -2569,18 +2569,26 @@ def test_e36_hosted_session_cache_reuses_invalidates_and_backs_off(
     assert env_calls == 1  # env itself is still cached within TTL; verdict backoff doubled to 2.0s
 
 
-def test_e36_live_process_environment_observation_reads_child_initial_environment() -> None:
-    """E36: read_process_context reads a live child's exec-time environment and start time."""
+def test_e36_live_process_environment_observation_reads_child_initial_environment(
+    tmp_path: Path,
+) -> None:
+    """E36/E36b: read_process_context reads a live child's exec-time env, start time, and CWD."""
     import subprocess
 
     from worktree_manager import footprint_migration_hosted as hosted_mod
 
     if os.name != "nt" and not sys.platform.startswith("linux"):
         pytest.skip("native process environment reader is Windows/Linux only")
+    child_cwd = tmp_path / "live-child-cwd"
+    child_cwd.mkdir(parents=True, exist_ok=True)
     before_ns = time.time_ns() - 60_000_000_000
     child_env = {**os.environ, "AGENT_MCP_HOME_E36_TEST": "observed-live"}
     child = subprocess.Popen(
-        [sys.executable, "-c", "import sys; sys.stdout.write('ready\\n'); sys.stdout.flush(); sys.stdin.read()"],
+        [
+            sys.executable, "-c",
+            "import os, sys; sys.stdout.write(f'{os.getpid()}\\n'); sys.stdout.flush(); sys.stdin.read()",
+        ],
+        cwd=str(child_cwd),
         env=child_env,
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
@@ -2589,13 +2597,15 @@ def test_e36_live_process_environment_observation_reads_child_initial_environmen
     )
     try:
         assert child.stdout is not None
-        assert child.stdout.readline().strip() == "ready"
+        real_pid = int(child.stdout.readline().strip())
         ctx = hosted_mod.read_process_context(
-            ProcessInfo(child.pid, os.getpid(), sys.executable, "python"),
+            ProcessInfo(real_pid, child.pid if real_pid != child.pid else os.getpid(), sys.executable, "python"),
         )
         assert ctx is not None
-        env, started_ns = ctx
+        env, started_ns, observed_cwd = ctx
         assert env.get("AGENT_MCP_HOME_E36_TEST") == "observed-live"
+        assert observed_cwd is not None
+        assert observed_cwd.resolve() == child_cwd.resolve()
         after_ns = time.time_ns() + 60_000_000_000
         assert before_ns <= started_ns <= after_ns
     finally:
@@ -2610,3 +2620,268 @@ def test_e36_live_process_environment_observation_reads_child_initial_environmen
             except subprocess.TimeoutExpired:
                 child.kill()
                 child.wait(timeout=5)
+
+
+def test_e36b_relative_config_resolves_against_process_cwd_and_fails_closed(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """E36b: relative --config paths resolve via verified process CWD with full fail-closed checks."""
+    from _footprint_migration_fixtures import link_directory
+    from worktree_manager import footprint_migration_hosted as hosted_mod
+
+    dispatch_profile(home)
+    mcp_root = home / ".agent-mcp"
+    (mcp_root / "overrides").mkdir(parents=True, exist_ok=True)
+    mcp_win_py = str(mcp_root / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "python.exe")
+    base_env = {"HOME": str(home), "USERPROFILE": str(home)}
+
+    # Workspace A: realistic stateless .mcp.json config with http server + command auth + idle_timeout: 0.
+    ws_stateless = home / "workspaces" / "repo-a"
+    rel_cfg = ".ai/example/server.mcp.yaml"
+    stateless_file = ws_stateless / ".ai" / "example" / "server.mcp.yaml"
+    write(
+        stateless_file,
+        'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n'
+        'auth:\n  kind: command\n  command: ["${python}", "-I", "${config_dir}/../../tools/runner.py"]\n'
+        "idle_timeout: 0\n",
+    )
+
+    # Workspace B: same relative path, but stateful FileBackend storage under ~/.agent-mcp/storage.
+    ws_stateful = home / "workspaces" / "repo-b"
+    write(
+        ws_stateful / ".ai" / "example" / "server.mcp.yaml",
+        'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n'
+        "decorators:\n  - type: storage\n",
+    )
+
+    # Workspace C: relative legacy .github/agents/demo.json shadowed by stateful canonical config.
+    ws_canonical = home / "workspaces" / "repo-c"
+    write(
+        ws_canonical / ".github" / "agents" / "demo.json",
+        '{"server": {"type": "http", "url": "https://example.invalid/mcp"}}\n',
+    )
+    write(
+        ws_canonical / ".copilot-extensions" / "agent-mcp" / "agents" / "demo.json",
+        '{"server": {"type": "http", "url": "https://example.invalid/mcp"}, '
+        '"decorators": [{"type": "storage"}]}\n',
+    )
+
+    # Workspace D: symlinked CWD with '../sibling/server.mcp.yaml' — must resolve '..' from real target.
+    real_parent = home / "real-tree"
+    real_leaf = real_parent / "sub"
+    real_leaf.mkdir(parents=True, exist_ok=True)
+    write(
+        real_parent / "sibling" / "server.mcp.yaml",
+        'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n'
+        "decorators:\n  - type: storage\n",
+    )
+    lexical_parent = home / "lexical-tree"
+    lexical_parent.mkdir(parents=True, exist_ok=True)
+    write(
+        lexical_parent / "sibling" / "server.mcp.yaml",
+        'server:\n  type: http\n  url: "https://example.invalid/mcp/"\n',
+    )
+    linked_cwd = lexical_parent / "link-leaf"
+    link_directory(linked_cwd, real_leaf)
+
+    steady_start_ns = time.time_ns() + 10_000_000_000
+    pre_edit_start_ns = stateless_file.stat().st_mtime_ns - 10_000_000_000
+    contexts: dict[int, hosted_mod.ProcessContext | None] = {
+        36001: (base_env, steady_start_ns, ws_stateless),
+        36002: (base_env, steady_start_ns, None),  # missing CWD -> fail closed
+        36003: (base_env, steady_start_ns, home / "nonexistent-cwd"),  # non-dir CWD -> fail closed
+        36004: (base_env, steady_start_ns, Path("relative/cwd")),  # relative CWD -> fail closed
+        36005: (base_env, steady_start_ns, ws_stateful),  # FileBackend under migrated root -> fail closed
+        36006: (base_env, pre_edit_start_ns, ws_stateless),  # modified after startup -> fail closed
+        36007: (base_env, steady_start_ns, ws_canonical),  # canonical shadows legacy -> fail closed
+        36008: (base_env, steady_start_ns, linked_cwd),  # '../sibling' resolves via real CWD -> stateful -> fail closed
+        36009: (base_env, steady_start_ns, ws_stateless),  # ~otheruser or drive/root-relative -> fail closed
+    }
+    monkeypatch.setattr(hosted_mod, "read_process_context", lambda proc: contexts.get(proc.pid))
+
+    stateless_proc = ProcessInfo(
+        pid=36001, parent=1, exe=mcp_win_py,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{rel_cfg}"',
+    )
+    stateful_same_rel = ProcessInfo(
+        pid=36005, parent=1, exe=mcp_win_py,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{rel_cfg}"',
+    )
+
+    # Shared HostedSessionCache isolates identical relative --config strings across distinct CWDs.
+    shared_cache = hosted_mod.HostedSessionCache()
+    assert services.hosted_session(stateless_proc, home=home, cache=shared_cache) is True
+    assert services.classify(stateless_proc, home=home, cache=shared_cache)["class"] == "hosted-session"
+    assert services.hosted_session(stateful_same_rel, home=home, cache=shared_cache) is False
+
+    # Fail-closed negative cases.
+    for pid, target in (
+        (36002, rel_cfg),
+        (36003, rel_cfg),
+        (36004, rel_cfg),
+        (36006, rel_cfg),
+        (36007, ".github/agents/demo.json"),
+        (36008, "../sibling/server.mcp.yaml"),
+        (36009, "~otheruser/server.mcp.yaml"),
+        (36009, r"\root-relative\server.mcp.yaml"),
+    ):
+        proc = ProcessInfo(
+            pid=pid, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{target}"',
+        )
+        assert services.hosted_session(proc, home=home) is False, (pid, target)
+    if os.name == "nt":
+        drive_rel = ProcessInfo(
+            pid=36009, parent=1, exe=mcp_win_py,
+            cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "C:relative\\server.mcp.yaml"',
+        )
+        assert services.hosted_session(drive_rel, home=home) is False
+
+    # End-to-end apply succeeds with a Windows uv venv trampoline parent (whose CWD moved to %TEMP%)
+    # plus its real Python child (with CWD = ws_stateless) both running.
+    temp_cwd = home / "trampoline-temp"
+    temp_cwd.mkdir(parents=True, exist_ok=True)
+    trampoline_parent = ProcessInfo(
+        pid=36010, parent=1, exe=mcp_win_py, started=100,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{rel_cfg}"',
+    )
+    real_child = ProcessInfo(
+        pid=36011, parent=36010, exe=str(home / "uv-python" / "python.exe"), started=105,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{rel_cfg}"',
+    )
+    stateful_trampoline = ProcessInfo(
+        pid=36012, parent=1, exe=mcp_win_py, started=100,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{rel_cfg}"',
+    )
+    stateful_child = ProcessInfo(
+        pid=36013, parent=36012, exe=str(home / "uv-python" / "python.exe"), started=105,
+        cmdline=f'"{mcp_win_py}" -m agent_mcp "bridge" "--config" "{rel_cfg}"',
+    )
+    contexts[36010] = (base_env, steady_start_ns, temp_cwd)
+    contexts[36011] = (base_env, steady_start_ns, ws_stateless)
+    contexts[36012] = (base_env, steady_start_ns, temp_cwd)
+    contexts[36013] = (base_env, steady_start_ns, ws_stateful)
+
+    from worktree_manager import footprint_migration_processes as processes
+
+    tramp_census = processes.census(
+        [mcp_root],
+        enumerator=lambda: [trampoline_parent, real_child, stateful_trampoline, stateful_child],
+        self_pid=99999,
+        hosted=hosted_mod.HostedSessionCache().matcher(home, [mcp_root]),
+    )
+    tramp_excluded = {proc.pid: reason for reason, proc in tramp_census.excluded}
+    assert tramp_excluded[36011] == "hosted-session"
+    assert tramp_excluded[36010] == "hosted-session"
+    assert {proc.pid for proc in tramp_census.holders} == {36012, 36013}
+
+    ok_world = World(home)
+    ok_world.running["live-rel-trampoline"] = trampoline_parent
+    ok_world.running["live-rel-mcp"] = real_child
+    applied = run(
+        migration.apply, home,
+        ok_world.steps(FakeFootprints(home, DISPATCH)),
+        enumerator=ok_world.enumerate,
+    )
+    assert applied["outcome"] == "applied", applied
+    assert {"live-rel-trampoline", "live-rel-mcp"} <= set(ok_world.running)
+
+    # Rollback to legacy first isn't needed: test stateful block in an isolated fresh home.
+    blocked_home = home / "blocked-rel-home"
+    dispatch_profile(blocked_home)
+    (blocked_home / ".agent-mcp" / "overrides").mkdir(parents=True, exist_ok=True)
+    blocked_py = str(blocked_home / ".agent-mcp" / "versions" / "0.5.0-dev1" / ".venv" / "Scripts" / "python.exe")
+    blocked_proc = ProcessInfo(
+        pid=36005, parent=1, exe=blocked_py,
+        cmdline=f'"{blocked_py}" -m agent_mcp "bridge" "--config" "{rel_cfg}"',
+    )
+    blocked_world = World(blocked_home)
+    blocked_world.running["stateful-rel-mcp"] = blocked_proc
+    blocked = run(
+        migration.apply, blocked_home,
+        blocked_world.steps(FakeFootprints(blocked_home, DISPATCH)),
+        enumerator=blocked_world.enumerate,
+    )
+    assert blocked["outcome"] == "stopped-before-copy", blocked
+
+
+def test_e36b_windows_peb_cwd_and_linux_proc_cwd_parsing(tmp_path: Path) -> None:
+    """E36b: unit-test Windows PEB CurrentDirectory.DosPath decoding and Linux /proc/<pid>/cwd."""
+    from worktree_manager import footprint_migration_process_env as proc_env
+
+    # Windows PEB CurrentDirectory.DosPath UTF-16LE decoding.
+    def _enc(text: str) -> bytes:
+        return text.encode("utf-16-le")
+
+    normal = _enc("C:\\work\\repo\\")
+    assert proc_env._decode_windows_cwd(normal, length=len(normal), maximum=520) == "C:\\work\\repo"
+    drive_root = _enc("C:\\")
+    assert proc_env._decode_windows_cwd(drive_root, length=len(drive_root), maximum=16) == "C:\\"
+    ext_drive = _enc("\\\\?\\C:\\work\\repo\\")
+    assert proc_env._decode_windows_cwd(ext_drive, length=len(ext_drive), maximum=520) == "C:\\work\\repo"
+    ext_unc = _enc("\\\\?\\UNC\\srv\\share\\dir\\")
+    assert proc_env._decode_windows_cwd(ext_unc, length=len(ext_unc), maximum=520) == "\\\\srv\\share\\dir"
+
+    # Malformed / bounded / non-absolute Windows PEB CWD cases must return None.
+    assert proc_env._decode_windows_cwd(b"", length=0, maximum=16) is None
+    assert proc_env._decode_windows_cwd(normal, length=len(normal) - 1, maximum=520) is None  # odd length
+    assert proc_env._decode_windows_cwd(normal, length=len(normal), maximum=len(normal) - 2) is None  # len > max
+    assert proc_env._decode_windows_cwd(normal, length=65538, maximum=65540) is None  # > _MAX_CWD_BYTES
+    assert proc_env._decode_windows_cwd(b"\x00\xd8", length=2, maximum=4) is None  # invalid UTF-16 surrogate
+    nul_embedded = _enc("C:\\work\x00\\repo")
+    assert proc_env._decode_windows_cwd(nul_embedded, length=len(nul_embedded), maximum=64) is None
+    for bad in ("relative\\dir", "C:drive-relative", "\\root-relative"):
+        raw = _enc(bad)
+        assert proc_env._decode_windows_cwd(raw, length=len(raw), maximum=64) is None, bad
+
+    # Linux /proc/<pid> stat + environ + cwd observation (including deleted CWD and PID-reuse guard).
+    proc_root = tmp_path / "proc"
+    pid_dir = proc_root / "4242"
+    pid_dir.mkdir(parents=True)
+    (proc_root / "stat").write_text("cpu 0 0 0 0\nbtime 1700000000\n", encoding="utf-8")
+    # stat fields after "(comm) ": state(0) ppid(1) ... starttime(19)
+    fields = ["S", "1"] + ["0"] * 17 + ["500", "0"]
+    (pid_dir / "stat").write_text(f"4242 (python) {' '.join(fields)}\n", encoding="utf-8")
+    (pid_dir / "environ").write_bytes(b"HOME=/home/example\0AGENT_MCP_HOME=/home/example/.agent-mcp\0")
+
+    ctx = proc_env._read_linux_process_context(
+        4242, expected_start=500, proc_root=proc_root, ticks_per_second=100,
+        readlink=lambda _p: "/home/example/repo",
+    )
+    assert ctx is not None
+    env, start_ns, cwd = ctx
+    assert env == {"HOME": "/home/example", "AGENT_MCP_HOME": "/home/example/.agent-mcp"}
+    assert start_ns == (1700000000 * 100 + 500) * 10_000_000
+    assert cwd == Path("/home/example/repo")
+
+    # Deleted or relative /proc/<pid>/cwd yields cwd=None without discarding valid env/start_ns.
+    for bad_link in ("/home/example/repo (deleted)", "relative/path", ""):
+        def _return_bad(_p: Path, _val: str = bad_link) -> str:
+            return _val
+
+        ctx_bad = proc_env._read_linux_process_context(
+            4242, expected_start=500, proc_root=proc_root, ticks_per_second=100,
+            readlink=_return_bad,
+        )
+        assert ctx_bad is not None and ctx_bad[2] is None, bad_link
+
+    # Unreadable cwd symlink yields cwd=None while keeping env/start_ns.
+    def _raise_oserror(_p: Path) -> str:
+        raise PermissionError("denied")
+
+    ctx_perm = proc_env._read_linux_process_context(
+        4242, expected_start=500, proc_root=proc_root, ticks_per_second=100,
+        readlink=_raise_oserror,
+    )
+    assert ctx_perm is not None and ctx_perm[2] is None
+
+    # PID reuse between initial stat read and post-read verification fails closed (returns None).
+    def _mutate_stat_on_readlink(_p: Path) -> str:
+        mutated = ["S", "1"] + ["0"] * 17 + ["999", "0"]
+        (pid_dir / "stat").write_text(f"4242 (python) {' '.join(mutated)}\n", encoding="utf-8")
+        return "/home/example/repo"
+
+    assert proc_env._read_linux_process_context(
+        4242, expected_start=500, proc_root=proc_root, ticks_per_second=100,
+        readlink=_mutate_stat_on_readlink,
+    ) is None
