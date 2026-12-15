@@ -551,7 +551,26 @@ def _classify_fragment(
                     ),
                     claims,
                 )
-            lookup_text = str(ssh_profile.resolve_builtin_module(source_text))
+            try:
+                lookup_text = str(ssh_profile.resolve_builtin_module(source_text))
+            except RuntimeError as exc:
+                if _same_document(previous, current):
+                    finding = _finding(
+                        path,
+                        "entry-indeterminate",
+                        status="indeterminate",
+                        target=source_text,
+                        detail=f"{role} source could not be resolved: {exc}",
+                    )
+                    return EntryDecision.advisory(current, finding), claims
+                return (
+                    _indeterminate(
+                        path,
+                        target=source_text,
+                        detail=f"{role} source could not be resolved: {exc}",
+                    ),
+                    claims,
+                )
         source, reason, detail = _source_file(lookup_text)
         if reason == "entry-indeterminate":
             if _same_document(previous, current):

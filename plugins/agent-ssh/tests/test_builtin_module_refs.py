@@ -241,3 +241,206 @@ def test_builtin_module_ref_mismatch_and_traversal_fail_closed(
     )
     assert report2.entries == {}
     assert report2.findings[0].reason == "invalid-entry"
+
+
+def test_external_provider_module_succeeds_without_active_agent_ssh_payload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ext_root = tmp_path / "external-provider"
+    ext_module_dir = ext_root / "transports" / "custom"
+    ext_module_dir.mkdir(parents=True)
+    ext_module_path = ext_module_dir / "module.yaml"
+    module_data: dict[str, Any] = {
+        "module": "custom",
+        "kind": "transport",
+        "proxy_command": "custom-proxy {hostname}",
+        "produces": {"ssh_profile": True, "keyed_by": "machine-name"},
+        "inbound_ports": "none",
+    }
+    ext_module_path.write_text(yaml.safe_dump(module_data), encoding="utf-8")
+    registry_path = tmp_path / "custom-registry.yaml"
+    registry_path.write_text(
+        yaml.safe_dump(
+            {
+                "transport": "custom",
+                "topology": "per-machine",
+                "machines": [{"name": "ext-box", "hostname": "ext.example"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    from agent_ssh import host_restore
+
+    def _missing_payload() -> Path:
+        raise RuntimeError("cannot resolve the active agent-ssh payload")
+
+    monkeypatch.setattr(host_restore, "payload_root", _missing_payload)
+    monkeypatch.setattr(ssh_profile, "openssh_syntax_error", _no_syntax_error)
+
+    config_d = tmp_path / "config.d"
+    ssh_config = tmp_path / "config"
+    rc = main(
+        [
+            "emit-profile",
+            str(registry_path),
+            "--module",
+            str(ext_module_path),
+            "--config-d",
+            str(config_d),
+            "--ssh-config",
+            str(ssh_config),
+        ]
+    )
+    assert rc == 0
+    fragment = config_d / "50-agent-ssh-custom.conf"
+    assert json.dumps(str(ext_module_path.resolve(strict=True))) in fragment.read_text(
+        encoding="utf-8"
+    )
+
+
+def test_unresolvable_payload_yields_per_entry_indeterminate_without_crashing_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry_path, _, module_data = _wsl_fixture(tmp_path)
+    snap = _make_snapshot(tmp_path, "0.1.0-dev1", "wsl", module_data)
+    ext_module_path = tmp_path / "ext-module.yaml"
+    ext_module_path.write_text(
+        yaml.safe_dump(
+            {
+                "module": "custom",
+                "kind": "transport",
+                "proxy_command": "custom-proxy {hostname}",
+                "produces": {"ssh_profile": True, "keyed_by": "machine-name"},
+                "inbound_ports": "none",
+            }
+        ),
+        encoding="utf-8",
+    )
+    ext_registry_path = tmp_path / "ext-registry.yaml"
+    ext_registry_path.write_text(
+        yaml.safe_dump(
+            {
+                "transport": "custom",
+                "topology": "per-machine",
+                "machines": [{"name": "ext-box", "hostname": "ext.example"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    config_d = tmp_path / "config.d"
+    ssh_config = tmp_path / "config"
+    monkeypatch.setattr(ssh_profile, "openssh_syntax_error", _no_syntax_error)
+    monkeypatch.setenv("AGENT_SSH_PAYLOAD_ROOT", str(snap))
+
+    assert (
+        main(
+            [
+                "emit-profile",
+                str(registry_path),
+                "--module",
+                "builtin:wsl",
+                "--config-d",
+                str(config_d),
+                "--ssh-config",
+                str(ssh_config),
+            ]
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "emit-profile",
+                str(ext_registry_path),
+                "--module",
+                str(ext_module_path),
+                "--config-d",
+                str(config_d),
+                "--ssh-config",
+                str(ssh_config),
+            ]
+        )
+        == 0
+    )
+
+    baseline = fragment_registry.scan_fragment_registry(
+        config_d,
+        syntax_check=_no_syntax_error,
+    )
+    assert len(baseline.entries) == 2
+
+    from agent_ssh import host_restore
+
+    def _missing_payload() -> Path:
+        raise RuntimeError("cannot resolve the active agent-ssh payload")
+
+    monkeypatch.setattr(host_restore, "payload_root", _missing_payload)
+
+    # Fresh scan: builtin fragment is indeterminate, external fragment still active.
+    fresh = fragment_registry.scan_fragment_registry(
+        config_d,
+        syntax_check=_no_syntax_error,
+    )
+    assert list(fresh.entries) == [str(config_d / "50-agent-ssh-custom.conf")]
+    assert fresh.permits_probe("ext-box") is True
+    assert fresh.permits_probe("local-wsl") is False
+    assert any(
+        f.reason == "entry-indeterminate" and f.target == "builtin:wsl"
+        for f in fresh.findings
+    )
+
+    # Stateful scan with unchanged previous entries retains the last-known fragment.
+    retained = fragment_registry.scan_fragment_registry(
+        config_d,
+        previous=baseline.entries,
+        syntax_check=_no_syntax_error,
+    )
+    assert str(config_d / "50-agent-ssh-wsl.conf") in retained.entries
+    assert str(config_d / "50-agent-ssh-custom.conf") in retained.entries
+    assert any(
+        f.reason == "entry-indeterminate" and f.target == "builtin:wsl"
+        for f in retained.findings
+    )
+
+
+def test_compatibility_ssh_profile_main_supports_builtin_module_refs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    registry_path, _, module_data = _wsl_fixture(tmp_path)
+    snap = _make_snapshot(tmp_path, "0.1.0-dev1", "wsl", module_data)
+    config_d = tmp_path / "config.d"
+    ssh_config = tmp_path / "config"
+    monkeypatch.setenv("AGENT_SSH_PAYLOAD_ROOT", str(snap))
+    monkeypatch.setattr(ssh_profile, "openssh_syntax_error", _no_syntax_error)
+
+    rc_print = ssh_profile.main(
+        [
+            str(registry_path),
+            "--module",
+            "builtin:wsl",
+            "--print",
+        ]
+    )
+    assert rc_print == 0
+    printed = capsys.readouterr().out
+    assert '"module":"builtin:wsl"' in printed
+
+    rc_write = ssh_profile.main(
+        [
+            str(registry_path),
+            "--module",
+            "builtin:wsl",
+            "--config-d",
+            str(config_d),
+            "--ssh-config",
+            str(ssh_config),
+        ]
+    )
+    assert rc_write == 0
+    assert (config_d / "50-agent-ssh-wsl.conf").read_text(encoding="utf-8") == printed

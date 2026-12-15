@@ -366,7 +366,7 @@ def _is_agent_ssh_builtin_module_path(
         return os.path.normcase(str(owner_root.resolve())) == os.path.normcase(
             str(active_root.resolve())
         )
-    except OSError:
+    except (OSError, RuntimeError):
         return False
 
 
@@ -811,7 +811,12 @@ def main(argv: list[str] | None = None) -> int:
         description="Emit an agent-ssh managed SSH fragment from a transport module + machine registry.",
     )
     ap.add_argument("config", type=Path, help="Normalized machine registry (YAML/JSON).")
-    ap.add_argument("--module", type=Path, required=True, help="Transport module.yaml (the recipe).")
+    ap.add_argument(
+        "--module",
+        type=str,
+        required=True,
+        help="Transport module.yaml path or durable builtin:<transport> ref.",
+    )
     ap.add_argument("--config-d", type=Path, default=None, help="Override ~/.ssh/config.d.")
     ap.add_argument("--ssh-config", type=Path, default=None, help="Override ~/.ssh/config.")
     ap.add_argument("--print", action="store_true", help="Print the fragment; do not write.")
@@ -822,10 +827,11 @@ def main(argv: list[str] | None = None) -> int:
         print("[FAIL] targeted predecessor checks apply only to targeted writes", file=sys.stderr)
         return 2
     try:
+        module_file, stamped_module = resolve_module_arg(args.module)
         cfg = load_file(args.config)
-        module = load_file(args.module)
+        module = load_file(module_file)
         validate_profile_inputs(cfg, module, require_transport_match=True)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
         print(f"[FAIL] invalid profile sources: {exc}", file=sys.stderr)
         return 2
     assert isinstance(cfg, dict)
@@ -838,7 +844,7 @@ def main(argv: list[str] | None = None) -> int:
                     cfg,
                     module,
                     registry_path=args.config.resolve(strict=True),
-                    module_path=args.module.resolve(strict=True),
+                    module_path=stamped_module,
                 )
             )
             return 0
@@ -849,7 +855,7 @@ def main(argv: list[str] | None = None) -> int:
             config_d=args.config_d,
             ssh_config=args.ssh_config,
             registry_path=args.config.resolve(strict=True),
-            module_path=args.module.resolve(strict=True),
+            module_path=stamped_module,
             target=args.target,
             previous_registry=args.previous_registry,
         )
