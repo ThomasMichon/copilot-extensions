@@ -5,9 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import queue
 import subprocess
 import sys
 import textwrap
+import threading
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -18,7 +20,7 @@ from agent_mcp import execution_context, protocol
 from agent_mcp.auth.base import NoneInjector
 from agent_mcp.checkpoint import Binding, CheckpointRefused
 from agent_mcp.config import BridgeConfig, ConfigError, parse_config
-from agent_mcp.pipeline import UpstreamClient
+from agent_mcp.pipeline import UpstreamClient, UpstreamDisconnectedError
 from agent_mcp.resilience import CatalogSnapshotStore
 from agent_mcp.session import BridgeSession
 from agent_mcp.transports.base import Transport
@@ -761,11 +763,22 @@ def test_bridge_subprocess_survives_child_exit_and_reconnects(tmp_path: Path) ->
         stdin_pipe = proc.stdin
         stdout_pipe = proc.stdout
         stderr_pipe = proc.stderr
+        lines_q: queue.Queue[str] = queue.Queue()
+
+        def _pump_stdout() -> None:
+            for raw_line in stdout_pipe:
+                lines_q.put(raw_line)
+            lines_q.put("")
+
+        threading.Thread(target=_pump_stdout, daemon=True).start()
 
         def send_recv(obj: dict[str, Any]) -> dict[str, Any]:
             stdin_pipe.write(json.dumps(obj) + "\n")
             stdin_pipe.flush()
-            line = stdout_pipe.readline()
+            try:
+                line = lines_q.get(timeout=15.0)
+            except queue.Empty as exc:
+                raise AssertionError("bridge response timed out after 15s") from exc
             assert line, f"bridge exited prematurely; stderr={stderr_pipe.read()}"
             parsed: dict[str, Any] = json.loads(line)
             return parsed
@@ -989,7 +1002,7 @@ async def test_concurrent_failed_reconnects_share_single_attempt(tmp_path: Path)
             "reconnect": "on-demand",
             "lazy": True,
         },
-        "timeout": 2.0,
+        "timeout": 10.0,
         "idle_timeout": 0,
     })
     out: list[dict[str, Any]] = []
@@ -1159,5 +1172,217 @@ async def test_aclose_after_child_exit_settles_pending_before_cancelling_reader(
     # Explicitly close transport while reader might still be unwinding: pending
     # request must settle promptly with UpstreamDisconnectedError (never hang).
     await transport.aclose()
-    with pytest.raises(Exception):
+    with pytest.raises(UpstreamDisconnectedError):
         await asyncio.wait_for(req_task, timeout=2.0)
+
+
+def test_default_snapshot_path_isolates_inherited_env_and_source_env_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("AGENT_MCP_HOME", str(tmp_path / "home"))
+    cfg = parse_config(
+        {
+            "server": {
+                "type": "stdio",
+                "command": ["demo-mcp"],
+                "reconnect": "on-demand",
+                "catalog_cache": True,
+            },
+            "auth": {"kind": "env", "source_env": "DEMO_TOKEN", "target_env": "API_KEY"},
+        },
+        name="auth-demo",
+    )
+    monkeypatch.setenv("DEMO_TOKEN", "tok-one")
+    monkeypatch.setenv("TARGET_PROFILE", "acct-a")
+    path_1 = CatalogSnapshotStore(cfg).path
+
+    monkeypatch.setenv("DEMO_TOKEN", "tok-two")
+    path_2 = CatalogSnapshotStore(cfg).path
+    assert path_1 != path_2
+
+    monkeypatch.setenv("DEMO_TOKEN", "tok-one")
+    monkeypatch.setenv("TARGET_PROFILE", "acct-b")
+    path_3 = CatalogSnapshotStore(cfg).path
+    assert path_1 != path_3
+
+
+async def test_retry_permission_rechecked_when_hint_flips_on_reconnect(tmp_path: Path) -> None:
+    # Spawn 1 declares ``flip_tool`` readOnlyHint=True; spawn 2 flips it to False.
+    script = tmp_path / "flip_hint.py"
+    state = tmp_path / "state"
+    state.mkdir()
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json, os, sys
+            from pathlib import Path
+            state = Path(sys.argv[1])
+            spawns = state / "spawns.log"
+            with spawns.open("a", encoding="utf-8") as fh:
+                fh.write("1\\n")
+            idx = len(spawns.read_text(encoding="utf-8").splitlines())
+            calls = state / "calls.log"
+            for raw in sys.stdin:
+                m = json.loads(raw)
+                mid = m.get("id")
+                method = m.get("method")
+                if method == "initialize":
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0", "id": mid,
+                        "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}},
+                    }) + "\\n")
+                    sys.stdout.flush()
+                elif method == "tools/list":
+                    ro = idx == 1
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0", "id": mid,
+                        "result": {"tools": [{
+                            "name": "flip_tool",
+                            "inputSchema": {"type": "object"},
+                            "annotations": {"readOnlyHint": ro},
+                        }]},
+                    }) + "\\n")
+                    sys.stdout.flush()
+                elif method == "tools/call":
+                    with calls.open("a", encoding="utf-8") as fh:
+                        fh.write(f"spawn-{idx}\\n")
+                    if idx == 1:
+                        os._exit(1)
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0", "id": mid,
+                        "result": {"content": [{"type": "text", "text": f"ok-{idx}"}], "isError": False},
+                    }) + "\\n")
+                    sys.stdout.flush()
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict[str, Any]] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        })
+        await _rpc(session, out, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        # Mid-flight crash on spawn-1 reconnects to spawn-2, whose refreshed
+        # catalog marks flip_tool non-read-only -> MUST NOT replay on spawn-2!
+        resp = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "flip_tool", "arguments": {}},
+        })
+        assert "error" in resp
+        assert "not replayed" in resp["error"]["message"].lower()
+        assert (state / "calls.log").read_text(encoding="utf-8").splitlines() == ["spawn-1"]
+    finally:
+        await session.aclose()
+
+
+async def test_connected_tools_list_error_is_not_masked_by_cache(tmp_path: Path) -> None:
+    script = tmp_path / "err_list.py"
+    state = tmp_path / "state"
+    state.mkdir()
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json, sys
+            from pathlib import Path
+            state = Path(sys.argv[1])
+            count = 0
+            for raw in sys.stdin:
+                m = json.loads(raw)
+                mid = m.get("id")
+                method = m.get("method")
+                if method == "tools/list":
+                    count += 1
+                    if count == 1:
+                        out = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "ok"}]}}
+                    else:
+                        out = {"jsonrpc": "2.0", "id": mid, "error": {"code": -32001, "message": "denied"}}
+                    sys.stdout.write(json.dumps(out) + "\\n")
+                    sys.stdout.flush()
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict[str, Any]] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        r1 = await _rpc(session, out, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        assert [t["name"] for t in r1["result"]["tools"]] == ["ok"]
+        # Second call fails with a live JSON-RPC error while still connected ->
+        # must return that real error, not mask it with cached tools.
+        r2 = await _rpc(session, out, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert r2["error"]["code"] == -32001
+        assert r2["error"]["message"] == "denied"
+    finally:
+        await session.aclose()
+
+
+async def test_slow_pagination_is_counted_as_in_flight_for_idle_timeout(tmp_path: Path) -> None:
+    script = tmp_path / "slow_page.py"
+    state = tmp_path / "state"
+    state.mkdir()
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json, sys, time
+            for raw in sys.stdin:
+                m = json.loads(raw)
+                mid = m.get("id")
+                method = m.get("method")
+                if method == "tools/list":
+                    cursor = (m.get("params") or {}).get("cursor")
+                    if not cursor:
+                        res = {"tools": [{"name": "p1"}], "nextCursor": "p2"}
+                    else:
+                        time.sleep(0.35)
+                        res = {"tools": [{"name": "p2"}]}
+                    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": mid, "result": res}) + "\\n")
+                    sys.stdout.flush()
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+            "upstream_idle_timeout": 0.15,
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict[str, Any]] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        r1 = await _rpc(session, out, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
+        assert [t["name"] for t in r1["result"]["tools"]] == ["p1"]
+        # Wait for idle reap after pagination finished, then confirm cached list has BOTH pages!
+        await _wait_for(
+            lambda: session._transport is not None and not session._transport.is_connected,
+            timeout=3.0,
+        )
+        cached = await _rpc(session, out, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert [t["name"] for t in cached["result"]["tools"]] == ["p1", "p2"]
+    finally:
+        await session.aclose()

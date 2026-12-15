@@ -182,20 +182,19 @@ class StdioTransport(Transport):
                 pass
 
     async def aclose(self) -> None:
-        was_unexpected_exit = (
-            not self._closing
-            and not self._disconnect_emitted
-            and self._proc is not None
-            and (not self._connected or self._proc.returncode is not None)
-        )
         proc = self._proc
+        should_emit = proc is not None and not self._disconnect_emitted
+        already_exited = proc is not None and (not self._connected or proc.returncode is not None)
         self._closing = True
         self._connected = False
-        if was_unexpected_exit and proc is not None:
+        if should_emit and proc is not None:
             self._disconnect_emitted = True
-            await self._emit_disconnect(
+            reason = (
                 f"upstream stdio exited (returncode={proc.returncode})"
+                if already_exited
+                else "upstream stdio closed"
             )
+            await self._emit_disconnect(reason)
         reader = self._reader_task
         reaper = self._reaper
         self._reader_task = None

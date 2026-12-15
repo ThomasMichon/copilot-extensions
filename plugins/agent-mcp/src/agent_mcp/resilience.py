@@ -96,20 +96,33 @@ def _sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def _has_dynamic_auth(cfg: BridgeConfig) -> bool:
+    """Whether any configured auth injector mints credentials dynamically."""
+    return any(a.normalized_kind not in {"none", "env"} for a in cfg.auths)
+
+
 def _default_snapshot_path(cfg: BridgeConfig) -> Path:
     """Derive a secret-safe opaque cache path bound to effective launch context."""
+    from . import execution_context
+
+    effective_env = execution_context.semantic_environment(cfg)
+    effective_env.update(cfg.server.env)
     env_hashes = [
-        [k, _sha256_text(v)] for k, v in sorted(cfg.server.env.items())
+        [k, _sha256_text(v)] for k, v in sorted(effective_env.items())
     ]
     auth_shapes = [
         {
             "kind": a.normalized_kind,
             "target_env": a.target_env or "",
             "source_env": a.source_env or "",
+            "source_env_hash": (
+                _sha256_text(os.environ.get(a.source_env, "")) if a.source_env else ""
+            ),
             "resource": a.resource or "",
             "scope": a.scope or "",
             "tenant": a.tenant or "",
             "command": list(a.command),
+            "request": sorted(a.request.items()),
             "parse": a.parse,
             "field_name": a.field_name or "",
             "cache_key": a.cache.key or "",
@@ -287,9 +300,15 @@ class ResilientStdioCore:
         self._cached_init_result: dict[str, Any] | None = None
         self._cached_tools_result: dict[str, Any] | None = None
         self._tool_annotations: dict[str, dict[str, Any]] = {}
-        self._store: CatalogSnapshotStore | None = (
-            CatalogSnapshotStore(cfg) if cfg.server.catalog_cache.enabled else None
-        )
+        self._store: CatalogSnapshotStore | None = None
+        if cfg.server.catalog_cache.enabled:
+            if _has_dynamic_auth(cfg) and not cfg.server.catalog_cache.path:
+                log.debug(
+                    "skipping automatic persisted catalog cache for dynamic auth "
+                    "without explicit catalog_cache.path"
+                )
+            else:
+                self._store = CatalogSnapshotStore(cfg)
 
     @property
     def _reconnect_enabled(self) -> bool:
@@ -651,13 +670,26 @@ class ResilientStdioCore:
                 protocol_meta=protocol_meta,
             )
         )
-        task.add_done_callback(lambda t: t.exception() if not t.cancelled() else None)
-        self._connect_task = task
-        try:
-            await asyncio.shield(task)
-        finally:
-            if self._connect_task is task:
+
+        def _on_connect_done(done_task: asyncio.Task[None]) -> None:
+            if self._connect_task is done_task:
                 self._connect_task = None
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_on_connect_done)
+        self._connect_task = task
+        await asyncio.shield(task)
+
+    def _cached_init_compatible(self, client_params: dict[str, Any] | None) -> bool:
+        """Whether ``_cached_init_result`` matches the client's requested protocol."""
+        if self._cached_init_result is None:
+            return False
+        req_ver = client_params.get("protocolVersion") if isinstance(client_params, dict) else None
+        cached_ver = self._cached_init_result.get("protocolVersion")
+        if isinstance(req_ver, str) and req_ver and isinstance(cached_ver, str) and cached_ver:
+            return req_ver == cached_ver
+        return True
 
     async def _handle_initialize(self, msg: dict[str, Any]) -> dict[str, Any]:
         params = msg.get("params")
@@ -666,6 +698,7 @@ class ResilientStdioCore:
         if (
             self.cfg.server.lazy
             and not self._is_connected()
+            and self._cached_init_compatible(self._client_init_params)
             and self._cached_init_result is not None
         ):
             return result_response(msg, copy.deepcopy(self._cached_init_result))
@@ -701,12 +734,16 @@ class ResilientStdioCore:
                 return resp
             return error_response(msg, "invalid initialize reply")
         except Exception as exc:
-            if self._reconnect_enabled and self._cached_init_result is not None:
-                log.warning(
-                    "upstream initialize failed (%s); serving cached initialize result",
-                    exc,
-                )
-                return result_response(msg, copy.deepcopy(self._cached_init_result))
+            if self._reconnect_enabled and self._cached_init_compatible(
+                self._client_init_params
+            ):
+                cached = self._cached_init_result
+                if cached is not None:
+                    log.warning(
+                        "upstream initialize failed (%s); serving cached initialize result",
+                        exc,
+                    )
+                    return result_response(msg, copy.deepcopy(cached))
             return error_response(msg, f"upstream initialize failed: {exc}")
 
     async def _handle_tools_list(self, msg: dict[str, Any]) -> dict[str, Any]:
@@ -723,18 +760,25 @@ class ResilientStdioCore:
                 if not res.get("nextCursor"):
                     await self._update_tools_cache(res, emit_if_changed=False)
                 else:
-                    merged = await self._fetch_complete_catalog(
-                        first_page=res, protocol_meta=meta
-                    )
+                    self._in_flight += 1
+                    self._cancel_idle_timer()
+                    try:
+                        merged = await self._fetch_complete_catalog(
+                            first_page=res, protocol_meta=meta
+                        )
+                    finally:
+                        self._in_flight -= 1
+                        if self._in_flight == 0:
+                            self._arm_idle_timer()
                     if merged is not None:
                         await self._update_tools_cache(merged, emit_if_changed=False)
             return resp
-        if not cursor and self._cached_tools_result is not None:
+        if not cursor and not self._is_connected() and self._cached_tools_result is not None:
             return result_response(msg, copy.deepcopy(self._cached_tools_result))
         return resp
 
     async def _dispatch_upstream(
-        self, msg: dict[str, Any], *, allow_midflight_retry: bool
+        self, msg: dict[str, Any], *, allow_midflight_retry: bool | None = None
     ) -> dict[str, Any]:
         meta = _extract_protocol_meta(msg)
         needs_connect = not self._is_connected() or (
@@ -757,7 +801,15 @@ class ResilientStdioCore:
                     return resp
                 return error_response(msg, "empty upstream reply")
             except UpstreamDisconnectedError as exc:
-                if attempt == 0 and allow_midflight_retry and self._reconnect_enabled:
+                # Re-evaluate retry eligibility against the latest refreshed
+                # tool annotations so a tool newly marked non-read-only on
+                # reconnect is never replayed from stale pre-refresh state.
+                can_retry = (
+                    allow_midflight_retry
+                    if allow_midflight_retry is not None
+                    else self._is_retryable_request(msg)
+                )
+                if attempt == 0 and can_retry and self._reconnect_enabled:
                     log.info(
                         "upstream disconnected mid-flight; "
                         "reconnecting and retrying read-only call"
@@ -769,8 +821,18 @@ class ResilientStdioCore:
                             msg,
                             f"upstream reconnect failed after mid-flight disconnect: {rexc}",
                         )
+                    # Re-check retry permission against the newly refreshed
+                    # catalog before replaying (explicit allowlists still win).
+                    if allow_midflight_retry is None and not self._is_retryable_request(msg):
+                        tool = _tool_call_name(msg)
+                        return error_response(
+                            msg,
+                            f"upstream disconnected mid-flight while executing '{tool or ''}'; "
+                            "request was not replayed because it is no longer marked read-only "
+                            f"after reconnect ({exc})",
+                        )
                     continue
-                if not allow_midflight_retry:
+                if not can_retry:
                     tool = _tool_call_name(msg)
                     if tool:
                         return error_response(
@@ -827,18 +889,20 @@ class ResilientStdioCore:
                 log.debug("dropping notification '%s' while upstream is disconnected", method)
             return None
 
-        return await self._dispatch_upstream(
-            msg, allow_midflight_retry=self._is_retryable_request(msg)
-        )
+        return await self._dispatch_upstream(msg)
 
     async def aclose(self) -> None:
-        """Cancel idle-reap and connect tasks before transport teardown."""
+        """Stop timers and let in-flight teardown settle cleanly."""
         self._closing = True
         self._cancel_idle_timer()
-        for task in (self._idle_reap_task, self._connect_task):
-            if task is not None and not task.done():
-                task.cancel()
-                with contextlib.suppress(asyncio.CancelledError, Exception):
-                    await task
+        # Let an already-running idle-reap finish its transport teardown rather
+        # than cancelling it mid-cleanup (which could interrupt reaper.close).
+        if self._idle_reap_task is not None and not self._idle_reap_task.done():
+            with contextlib.suppress(TimeoutError, asyncio.TimeoutError, Exception):
+                await asyncio.wait_for(asyncio.shield(self._idle_reap_task), timeout=5.0)
+        if self._connect_task is not None and not self._connect_task.done():
+            self._connect_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await self._connect_task
         self._idle_reap_task = None
         self._connect_task = None
