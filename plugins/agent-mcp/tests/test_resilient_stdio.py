@@ -1121,13 +1121,13 @@ async def test_paginated_catalog_caches_all_pages_and_preserves_modern_meta(
     session = BridgeSession(cfg, out.append)
     await session.start()
     try:
-        # Initial paginated tools/list populates the complete multi-page snapshot.
+        # Initial paginated tools/list prefetches remaining pages and returns the merged catalog.
         p1 = await _rpc(session, out, {
             "jsonrpc": "2.0", "id": 1, "method": "tools/list",
             "params": {"_meta": modern_meta},
         })
-        assert [t["name"] for t in p1["result"]["tools"]] == ["page1_tool"]
-        assert p1["result"]["nextCursor"] == "p2"
+        assert [t["name"] for t in p1["result"]["tools"]] == ["page1_tool", "page2_ro"]
+        assert "nextCursor" not in p1["result"]
 
         # Drop child -> disconnected tools/list serves BOTH pages from cache without spawning!
         await _rpc(session, out, {
@@ -1376,7 +1376,7 @@ async def test_slow_pagination_is_counted_as_in_flight_for_idle_timeout(tmp_path
     await session.start()
     try:
         r1 = await _rpc(session, out, {"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}})
-        assert [t["name"] for t in r1["result"]["tools"]] == ["p1"]
+        assert [t["name"] for t in r1["result"]["tools"]] == ["p1", "p2"]
         # Wait for idle reap after pagination finished, then confirm cached list has BOTH pages!
         await _wait_for(
             lambda: session._transport is not None and not session._transport.is_connected,
@@ -1556,3 +1556,17 @@ async def test_server_request_ids_are_generation_scoped_across_reconnect(tmp_pat
         assert got == [{"jsonrpc": "2.0", "id": 1, "result": {"live": True}}]
     finally:
         await session.aclose()
+
+
+def test_invalid_utf8_snapshot_is_treated_as_cache_miss(tmp_path: Path) -> None:
+    bad_path = tmp_path / "corrupt.json"
+    bad_path.write_bytes(b"\xff\xfe\x00not-utf8")
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": ["demo-mcp"],
+            "reconnect": "on-demand",
+            "catalog_cache": {"enabled": True, "path": str(bad_path)},
+        },
+    })
+    assert CatalogSnapshotStore(cfg).load() == (None, None, None)

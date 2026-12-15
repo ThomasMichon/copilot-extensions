@@ -53,21 +53,6 @@ from .pipeline import (
 from .resilience_config import (
     RECONNECT_MODES as RECONNECT_MODES,
 )
-from .resilience_config import (
-    CatalogCacheSpec as CatalogCacheSpec,
-)
-from .resilience_config import (
-    parse_catalog_cache as parse_catalog_cache,
-)
-from .resilience_config import (
-    parse_retry_read_only_tools as parse_retry_read_only_tools,
-)
-from .resilience_config import (
-    parse_upstream_idle_timeout as parse_upstream_idle_timeout,
-)
-from .resilience_config import (
-    validate_stdio_resilience as validate_stdio_resilience,
-)
 from .transports.base import Transport
 
 if TYPE_CHECKING:
@@ -173,38 +158,53 @@ class CatalogSnapshotStore:
             self.path = _default_snapshot_path(cfg)
         self.ttl = cfg.server.catalog_cache.ttl
 
-    def load(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
-        """Return ``(initialize_result, tools_result)`` if valid and unexpired."""
+    def load(self) -> tuple[dict[str, Any] | None, dict[str, Any] | None, float | None]:
+        """Return ``(initialize_result, tools_result, tools_updated_at)`` if valid."""
         try:
             raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
-            return None, None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return None, None, None
         if not isinstance(raw, dict) or raw.get("schema_version") != _SNAPSHOT_SCHEMA_VERSION:
-            return None, None
+            return None, None, None
         updated_at = raw.get("updated_at")
         if not isinstance(updated_at, (int, float)) or not math.isfinite(updated_at):
-            return None, None
-        if self.ttl > 0 and (time.time() - float(updated_at)) > self.ttl:
-            return None, None
+            return None, None, None
+        now = time.time()
         init_res = raw.get("initialize_result")
-        if not isinstance(init_res, dict):
+        expired_init = self.ttl > 0 and (now - float(updated_at)) > self.ttl
+        if not isinstance(init_res, dict) or expired_init:
             init_res = None
+        raw_tools_ts = raw.get("tools_updated_at", updated_at)
+        tools_ts = (
+            float(raw_tools_ts)
+            if isinstance(raw_tools_ts, (int, float)) and math.isfinite(raw_tools_ts)
+            else None
+        )
         tools_res = raw.get("tools_result")
-        if not _valid_tools_result(tools_res):
+        if (
+            not _valid_tools_result(tools_res)
+            or tools_ts is None
+            or (self.ttl > 0 and (now - tools_ts) > self.ttl)
+        ):
             tools_res = None
-        return init_res, tools_res
+            tools_ts = None
+        return init_res, tools_res, tools_ts
 
     def save(
         self,
         initialize_result: dict[str, Any] | None,
         tools_result: dict[str, Any] | None,
+        *,
+        tools_updated_at: float | None = None,
     ) -> None:
         """Atomically persist the latest cached snapshot (best-effort)."""
         if initialize_result is None and tools_result is None:
             return
+        now = time.time()
         payload = {
             "schema_version": _SNAPSHOT_SCHEMA_VERSION,
-            "updated_at": time.time(),
+            "updated_at": now,
+            "tools_updated_at": tools_updated_at if tools_updated_at is not None else now,
             "initialize_result": initialize_result,
             "tools_result": tools_result,
         }
@@ -307,6 +307,7 @@ class ResilientStdioCore:
         # Cached initialize + tools/list responses and epoch-bound readOnlyHint index.
         self._cached_init_result: dict[str, Any] | None = None
         self._cached_tools_result: dict[str, Any] | None = None
+        self._tools_updated_at: float | None = None
         self._tool_annotations: dict[str, dict[str, Any]] = {}
         self._annotations_epoch = -1
         self._store: CatalogSnapshotStore | None = None
@@ -321,11 +322,30 @@ class ResilientStdioCore:
 
     async def _on_unsolicited_from_upstream(self, msg: dict[str, Any]) -> None:
         out = msg
+        method = msg.get("method")
         if "method" in msg and msg.get("id") is not None:
             self._server_request_seq += 1
             wrapped_id = f"amcp-srv-{self._epoch}-{self._server_request_seq}"
             self._server_request_map[wrapped_id] = (self._epoch, msg["id"])
+            self._cancel_idle_timer()
             out = {**msg, "id": wrapped_id}
+        elif method == "notifications/cancelled":
+            params = msg.get("params")
+            if isinstance(params, dict) and "requestId" in params:
+                orig_id = params["requestId"]
+                match = next(
+                    (
+                        wid
+                        for wid, (ep, oid) in self._server_request_map.items()
+                        if ep == self._epoch and oid == orig_id
+                    ),
+                    None,
+                )
+                if match is not None:
+                    self._server_request_map.pop(match, None)
+                    out = {**msg, "params": {**params, "requestId": match}}
+                    if not self._server_request_map and self._in_flight == 0:
+                        self._arm_idle_timer()
         res = self._emit_to_client(out)
         if res is not None:
             await res
@@ -345,17 +365,20 @@ class ResilientStdioCore:
             self._idle_handle.cancel()
             self._idle_handle = None
 
+    def _has_active_work(self) -> bool:
+        return self._in_flight > 0 or bool(self._server_request_map)
+
     def _arm_idle_timer(self) -> None:
         self._cancel_idle_timer()
         timeout = self.cfg.server.upstream_idle_timeout
-        if timeout <= 0 or self._closing or not self._is_connected() or self._in_flight > 0:
+        if timeout <= 0 or self._closing or not self._is_connected() or self._has_active_work():
             return
         loop = asyncio.get_running_loop()
         expected_epoch = self._epoch
 
         def _trigger() -> None:
             self._idle_handle = None
-            if self._closing or self._in_flight > 0 or self._epoch != expected_epoch:
+            if self._closing or self._has_active_work() or self._epoch != expected_epoch:
                 return
             self._idle_reap_task = asyncio.create_task(self._reap_idle_upstream(expected_epoch))
 
@@ -366,7 +389,7 @@ class ResilientStdioCore:
         async with self._connect_lock:
             if (
                 self._closing
-                or self._in_flight > 0
+                or self._has_active_work()
                 or self._epoch != expected_epoch
                 or not self._is_connected()
             ):
@@ -399,7 +422,11 @@ class ResilientStdioCore:
 
     def _persist_snapshot(self) -> None:
         if self._store is not None:
-            self._store.save(self._cached_init_result, self._cached_tools_result)
+            self._store.save(
+                self._cached_init_result,
+                self._cached_tools_result,
+                tools_updated_at=self._tools_updated_at,
+            )
 
     async def _update_tools_cache(
         self, tools_result: dict[str, Any], *, emit_if_changed: bool
@@ -410,6 +437,7 @@ class ResilientStdioCore:
         new_copy = copy.deepcopy(tools_result)
         new_json = _normalized_tools_json(new_copy)
         self._cached_tools_result = new_copy
+        self._tools_updated_at = time.time()
         self._index_tool_annotations(new_copy)
         self._annotations_epoch = self._epoch
         self._persist_snapshot()
@@ -442,11 +470,12 @@ class ResilientStdioCore:
     async def start(self) -> None:
         """Load persisted cache (if configured) and optionally start upstream."""
         if self._store is not None:
-            init_res, tools_res = self._store.load()
+            init_res, tools_res, tools_ts = self._store.load()
             self._cached_init_result = init_res
             if isinstance(init_res, dict) and isinstance(init_res.get("protocolVersion"), str):
                 self._negotiated_protocol_version = init_res["protocolVersion"]
             self._cached_tools_result = tools_res
+            self._tools_updated_at = tools_ts
             self._index_tool_annotations(tools_res)
 
         if self.cfg.server.lazy:
@@ -796,6 +825,7 @@ class ResilientStdioCore:
                             self._arm_idle_timer()
                     if merged is not None:
                         await self._update_tools_cache(merged, emit_if_changed=False)
+                        return result_response(msg, copy.deepcopy(merged))
             return resp
         if not cursor and not self._is_connected() and self._cached_tools_result is not None:
             return result_response(msg, copy.deepcopy(self._cached_tools_result))
@@ -929,6 +959,9 @@ class ResilientStdioCore:
                     UpstreamDisconnectedError, OSError, RuntimeError, TimeoutError
                 ):
                     await self._send_bounded(forward_msg)
+                    self._touch_activity()
+                if not self._has_active_work():
+                    self._arm_idle_timer()
             else:
                 log.debug("dropping notification '%s' while upstream is disconnected", method)
             return None
