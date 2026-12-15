@@ -87,3 +87,126 @@ def test_application_footprint_discovers_local_agents_from_suite_registry(
 
     _deny(repo)
     assert discover_local_agents() == {}
+
+
+def test_application_footprint_provider_discovery_uses_migrated_registry_and_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    import os
+    import platform
+    import subprocess
+    import time
+
+    from agent_bridge import cold_store_sources, provider_sources
+    from agent_bridge.cold_store_sources import scan_cold_store_registry
+    from agent_bridge.provider_sources import scan_provider_registry
+
+    home = tmp_path / "home"
+    suite = home / ".copilot-extensions"
+    app_root = suite / "apps" / "agent-bridge"
+    registry = suite / "registry"
+    legacy = home / ".agent-worktrees"
+    copilot_home = home / ".copilot"
+    plugin_root = copilot_home / "installed-plugins" / "example-market" / "example-provider"
+    project_root = tmp_path / "project-checkout"
+
+    for directory in (
+        app_root / "providers.d",
+        app_root / "cold-store-providers.d",
+        registry,
+        legacy,
+        plugin_root / "references",
+        plugin_root / "bin",
+        project_root / ".github" / "copilot",
+    ):
+        directory.mkdir(parents=True, exist_ok=True)
+
+    remote = "https://example.com/org/demo.git"
+    subprocess.run(["git", "init", "-q", str(project_root)], check=True)
+    subprocess.run(["git", "-C", str(project_root), "remote", "add", "origin", remote], check=True)
+
+    (copilot_home / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {}}), encoding="utf-8",
+    )
+    source = "example-provider@example-market"
+    (plugin_root / "plugin.json").write_text(
+        json.dumps({"name": "example-provider", "version": "0.1.0"}), encoding="utf-8",
+    )
+    shim = plugin_root / "bin" / ("example-provider.cmd" if os.name == "nt" else "example-provider")
+    shim.write_text("@echo off\r\n" if os.name == "nt" else "#!/bin/sh\nexit 0\n", encoding="utf-8")
+    if os.name != "nt":
+        shim.chmod(0o755)
+    (plugin_root / "references" / "bridge-provider.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": source,
+            "namespace": "example",
+            "restricted": False,
+            "description": "migrated-bridge",
+        }),
+        encoding="utf-8",
+    )
+    (plugin_root / "references" / "cold-store-provider.json").write_text(
+        json.dumps({
+            "schema_version": 1,
+            "plugin": source,
+            "capability": "session-fetch",
+            "description": "migrated-cold-store",
+        }),
+        encoding="utf-8",
+    )
+    (project_root / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {source: True}}),
+        encoding="utf-8",
+    )
+    plat = (
+        "windows" if platform.system() == "Windows"
+        else ("wsl" if os.environ.get("WSL_DISTRO_NAME") else "linux")
+    )
+    (legacy / "projects.yaml").write_text("projects: {}\n", encoding="utf-8")
+    (legacy / "repos.yaml").write_text("repos: {}\n", encoding="utf-8")
+    projects_yaml = registry / "projects.yaml"
+    projects_yaml.write_text(
+        f"projects:\n  demo:\n    anchor: {project_root}\n", encoding="utf-8",
+    )
+    (registry / "repos.yaml").write_text(
+        f"repos:\n  demo:\n    remote: {remote}\n    {plat}: {project_root}\n    class: worktree\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(Path, "home", lambda: home)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
+    monkeypatch.setenv("COPILOT_HOME", str(copilot_home))
+    monkeypatch.delenv("AGENT_HOME", raising=False)
+    monkeypatch.delenv("AGENT_WORKTREES_HOME", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_PROVIDERS_DIR", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_COLD_STORE_PROVIDERS_DIR", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setenv("AGENT_BRIDGE_INSTALL_DIR", str(app_root))
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(app_root))
+    monkeypatch.setenv("AGENT_BRIDGE_DISCOVERY_CACHE_TTL_S", "60")
+    provider_sources.clear_provider_discovery_cache()
+    cold_store_sources.clear_cold_store_discovery_cache()
+
+    try:
+        providers = scan_provider_registry(use_cache=True)
+        assert "example" in providers.manifests
+        assert scan_provider_registry(use_cache=True) is providers
+        cold_stores = scan_cold_store_registry(use_cache=True)
+        assert "session-fetch" in cold_stores.manifests
+        assert scan_cold_store_registry(use_cache=True) is cold_stores
+
+        # Editing <suite>/registry/projects.yaml must invalidate the cache for both readers.
+        projects_yaml.write_text("projects: {}\n", encoding="utf-8")
+        future = time.time() + 5.0
+        os.utime(projects_yaml, (future, future))
+
+        providers_after = scan_provider_registry(use_cache=True)
+        assert "example" not in providers_after.manifests
+        cold_stores_after = scan_cold_store_registry(use_cache=True)
+        assert "session-fetch" not in cold_stores_after.manifests
+    finally:
+        provider_sources.clear_provider_discovery_cache()
+        cold_store_sources.clear_cold_store_discovery_cache()

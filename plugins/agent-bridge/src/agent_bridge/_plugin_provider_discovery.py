@@ -8,12 +8,13 @@ bounded by a thread-safe TTL + mtime fingerprint cache.
 
 from __future__ import annotations
 
+import inspect
 import json
 import os
 import stat
 import threading
 import time
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, TypeVar
@@ -68,6 +69,27 @@ def _stat_token(path: Path) -> tuple[str, bool, int, int]:
     return (str(path), True, info.st_mtime_ns, info.st_size)
 
 
+def selected_worktrees_registry_dir() -> Path:
+    """The Worktrees registry root shared by activation discovery and cache invalidation."""
+    wt_home = os.environ.get("AGENT_WORKTREES_HOME")
+    if wt_home:
+        return Path(wt_home).expanduser()
+    if os.environ.get("AGENT_HOME"):
+        return Path(os.environ["AGENT_HOME"]).expanduser() / ".agent-worktrees"
+    from .install_paths import worktrees_registry_dir
+
+    return worktrees_registry_dir()
+
+
+def resolve_selected_active_plugins(
+    resolver: Callable[..., ActivationReport],
+) -> ActivationReport:
+    """Invoke ``resolver`` against the same selected registry root watched by the cache."""
+    if "worktrees_home" in inspect.signature(resolver).parameters:
+        return resolver(worktrees_home=selected_worktrees_registry_dir())
+    return resolver()
+
+
 def _base_watch_paths(registry_dir: Path) -> list[Path]:
     paths: list[Path] = [registry_dir]
     try:
@@ -82,15 +104,7 @@ def _base_watch_paths(registry_dir: Path) -> list[Path]:
     ).expanduser()
     paths.append(copilot_home / "settings.json")
     paths.append(copilot_home / "installed-plugins")
-    wt_home = os.environ.get("AGENT_WORKTREES_HOME")
-    if wt_home:
-        reg_dir = Path(wt_home).expanduser()
-    elif os.environ.get("AGENT_HOME"):
-        reg_dir = Path(os.environ["AGENT_HOME"]).expanduser() / ".agent-worktrees"
-    else:
-        from .install_paths import worktrees_registry_dir
-
-        reg_dir = worktrees_registry_dir()
+    reg_dir = selected_worktrees_registry_dir()
     paths.append(reg_dir / "repos.yaml")
     paths.append(reg_dir / "projects.yaml")
     return paths
