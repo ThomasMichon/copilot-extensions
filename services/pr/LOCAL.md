@@ -196,6 +196,14 @@ protected by the active registration. `events --after SEQUENCE` can page within
 an already-admitted delivery position; ACK is cumulative through the selected
 delivered event. Independent registrations retain independent positions.
 
+`query` and `subscribe` also accept optional `exclude_authors` (CLI
+`--exclude-author <login>`, repeatable, up to 64 unique forge logins) to exclude
+PRs with a known matching author case-insensitively. Unknown-author PRs remain
+visible rather than being silently dropped. On `subscribe`, the canonical sorted
+list is part of the immutable original request intent and filters both the
+returned baseline page and subsequent PR events while keeping repository-wide
+coverage events intact.
+
 `follow` is a finite repeated cache event read, not a series of terminal waits
 or forge pollers. `--ack` explicitly chooses ACK after successful output; without
 it, events remain unacknowledged for original-ID replay. Output is not proof of

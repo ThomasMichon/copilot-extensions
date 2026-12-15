@@ -624,7 +624,7 @@ def _cmd_self_update_run(args: argparse.Namespace) -> int:
                 machine,
                 accepted_machines=identity.accepted,
             )
-            if args.tier == _self_update_state.SWEEP_TIER
+            if args.tier in (_self_update_state.SWEEP_TIER, _self_update_state.SSH_TIER)
             else None
         ),
     )

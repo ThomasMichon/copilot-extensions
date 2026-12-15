@@ -7,6 +7,7 @@ from typing import Any, cast
 
 from . import charter_metadata, config as cfg
 from . import git_ops, output, profile_assignment, python_cache_diagnostics, sessions, startup_policy, tracking, worktree_identity
+from . import worktree_git_facts
 
 
 def _core() -> Any:
@@ -353,7 +354,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 default_branch=repo.default_branch,
                 active_paths=active_paths,
             )
-            info = _core()._apply_tracking_override(rec, info)
+            info = worktree_git_facts.apply_tracking_override(rec, info)
             result_entry = _core()._worktree_to_dict(
                 rec,
                 state_info=info,

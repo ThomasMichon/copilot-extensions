@@ -256,6 +256,9 @@ class _FacadeResumeMixin:
                     if client is not None:
                         with contextlib.suppress(Exception):
                             client.adopted_hosted_turn = True
+                if newly_reattached:
+                    await facade._is_adopted_turn_live(sid, actor)
+                    self._check_resume_stop_fence(sid, fence_seq)
                 facade._sync_record(
                     actor.snapshot(),
                     acp_session_id=acp_sid,

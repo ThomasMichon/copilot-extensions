@@ -8,7 +8,10 @@ import uuid
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, TypeVar
 
-from .repository_contract import MAX_EVENTS, MAX_PULLS, RepositoryBackpressure, RepositoryIdentity, endpoint_matches
+from .repository_contract import (
+    MAX_EVENTS, MAX_PULLS, RepositoryBackpressure, RepositoryIdentity,
+    endpoint_matches, normalize_exclude_authors,
+)
 from .watch_contract import PRSnapshot
 from .watch_replay import ObservationTarget
 
@@ -86,17 +89,30 @@ def _active(state: dict[str, Any], now: int) -> list[dict[str, Any]]:
     )]
 
 
+def _registration_protects(row: dict[str, Any], event: dict[str, Any], now: int) -> bool:
+    if row["target"] != event["target"] or row["acknowledged"] >= event["sequence"]:
+        return False
+    if not (
+        not row["cancelled"] and row["expires_at"] > now
+        or event["sequence"] <= row.get("delivered", row["acknowledged"])
+    ):
+        return False
+    req = row.get("request")
+    raw_excluded = req.get("exclude_authors") if isinstance(req, dict) else None
+    if isinstance(raw_excluded, list) and raw_excluded:
+        from .repository_subscriptions import _event_excluded
+        if _event_excluded(event, frozenset(raw_excluded)):
+            return False
+    return True
+
+
 def _event(
     state: dict[str, Any], target: str, number: int | None, kind: str,
     facts: dict[str, Any] | None, now: int,
 ) -> str:
     if len(state["events"]) == MAX_EVENTS:
         first = state["events"][0]
-        if any(row["target"] == first["target"] and row["acknowledged"] < first["sequence"] and (
-                   not row["cancelled"] and row["expires_at"] > now
-                   or first["sequence"] <= row.get("delivered", row["acknowledged"])
-               )
-               for row in _active(state, now)):
+        if any(_registration_protects(row, first, now) for row in _active(state, now)):
             raise RepositoryBackpressure("repository event backpressure; unresolved delivery retained")
         state["events"].pop(0)
     event_id = uuid.uuid4().hex
@@ -117,12 +133,7 @@ def _trim_bytes(state: dict[str, Any], now: int, first_new: int, version: int) -
         if removed == len(events):
             raise RepositoryBackpressure("current facts exceed the reserved payload capacity")
         first = events[removed]
-        protected = any(
-            row["target"] == first["target"] and row["acknowledged"] < first["sequence"]
-            and (not row["cancelled"] and row["expires_at"] > now
-                 or first["sequence"] <= row.get("delivered", row["acknowledged"]))
-            for row in active
-        )
+        protected = any(_registration_protects(row, first, now) for row in active)
         if protected or first["sequence"] >= first_new:
             raise RepositoryBackpressure("unsettled or newly published events exceed capacity")
         amount = len(json.dumps(first, allow_nan=False).encode()) + (
@@ -388,14 +399,18 @@ class RepositoryProjection:
 
     def query(
         self, key: str, *, after: int = 0, limit: int = 16, number: int | None = None,
-        **authority: Any,
+        exclude_authors: list[str] | None = None, **authority: Any,
     ) -> dict[str, Any]:
         """Read a bounded current-state page without triggering provider acquisition."""
         if key not in self.identities or type(after) is not int or after < 0 or (
             type(limit) is not int or not 1 <= limit <= 16
         ) or number is not None and (type(number) is not int or number < 1):
             raise ValueError("invalid bounded repository query")
+        excluded = normalize_exclude_authors(exclude_authors, self.identities[key].provider)
         def query(state: dict[str, Any]) -> dict[str, Any]:
             from .repository_subscriptions import _page
-            return _page(state, self.identities[key], after, limit, number, int(self.store.clock()))
+            return _page(
+                state, self.identities[key], after, limit, number, int(self.store.clock()),
+                exclude_authors=excluded,
+            )
         return self._transaction(query, **authority)

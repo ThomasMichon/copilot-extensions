@@ -459,7 +459,7 @@ def cleanup_disposition(
     if v.category == "conversation-only" and not include_conversations:
         return CleanupDisposition(False, "conversation", v.reason)
 
-    # Safety invariant (mirrors _apply_tracking_override in __main__.py): any
+    # Safety invariant (mirrors worktree_git_facts.apply_tracking_override): any
     # uncommitted content must never be treated as cleanable via the raw
     # rec.status == "finalized" shortcut below. A worktree finalized earlier
     # and modified afterward still carries a tracking status of "finalized",

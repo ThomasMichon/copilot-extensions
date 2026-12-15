@@ -30,6 +30,7 @@ from ._predicate import validate_predicate
 from .config_routing import RoutingSpec as RoutingSpec, _deep_merge, _parse_routing
 from .home import default_home_dir
 from .repository_bridges import select_repository_bridge
+from .resilience_config import CatalogCacheSpec, parse_stdio_resilience, validate_stdio_resilience
 
 # Transport kinds (mirror MCP server-launch ``type`` values, plus ``cli`` --
 # the local CLI->MCP responder that has no upstream MCP at all).
@@ -182,6 +183,12 @@ class ServerSpec:
     # direct-terminate; ``tree`` reaps launcher grandchildren; ``none`` leaves a
     # self-managed upstream daemon alone.
     reap: str = "child"
+    # stdio resilience (opt-in; default preserves existing single-process lifecycle)
+    reconnect: str = "none"
+    lazy: bool = False
+    upstream_idle_timeout: float = 0.0
+    catalog_cache: CatalogCacheSpec = field(default_factory=CatalogCacheSpec)
+    retry_read_only_tools: list[str] = field(default_factory=list)
     # cli (CLI->MCP responder): a set of tool sidecar files to expose as MCP
     # tools, and an optional list of execution scopes this host is allowed to
     # run. A sidecar whose ``mcp.scope`` is set and not in ``scopes`` is neither
@@ -202,6 +209,14 @@ class ServerSpec:
         if self.npm:
             return " ".join(["npm:" + self.npm, *self.npm_args])
         return "(unconfigured)"
+
+    @property
+    def uses_resilient_stdio(self) -> bool:
+        """Whether any opt-in stdio reconnect/caching/idle-reap feature is active."""
+        return self.type == "stdio" and (
+            self.reconnect != "none" or self.lazy or self.upstream_idle_timeout > 0
+            or self.catalog_cache.enabled or bool(self.retry_read_only_tools)
+        )
 
     @property
     def protocol_is_auto(self) -> bool:
@@ -732,6 +747,7 @@ def parse_config(data: dict[str, Any], *, name: str | None = None,
         npm=npm,
         npm_args=npm_args,
         reap=str(raw_server.get("reap", "child")),
+        **parse_stdio_resilience(raw_server),
         tools_from=[str(p) for p in (raw_server.get("tools_from") or [])],
         scopes=[str(s) for s in (raw_server.get("scopes") or [])],
     )
@@ -870,6 +886,7 @@ def validate_config(cfg: BridgeConfig) -> list[str]:
         errors.append(
             f"server.reap is only meaningful for transport 'stdio' (got '{s.type}')"
         )
+    errors.extend(validate_stdio_resilience(s))
 
     # ``server.url_secrets`` -- ``${name}`` placeholders in the URL resolved at
     # spawn from these sources. Only meaningful for http, and the placeholders

@@ -49,7 +49,9 @@ from .self_update_lock import (
     _iso_utc,
     _utc_now,
 )
+from .self_update_ssh import converge_ssh_driver, has_ssh_topology
 from .self_update_state import (
+    SSH_TIER,
     TIER_SPECS,
     WATCHDOG_TIER,
     lock_path,
@@ -478,6 +480,7 @@ def run_tier(
     worktree_lister: Callable[[], list[dict[str, Any]]] = default_worktree_lister,
     mesh_refresher: Callable[[], StepResult] | None = None,
     host_healer: Callable[[], StepResult] | None = None,
+    ssh_converger: Callable[[], StepResult] | None = None,
     home: Path | None = None,
 ) -> RunResult:
     if tier not in TIER_SPECS:
@@ -546,6 +549,24 @@ def run_tier(
                     status="error",
                     opted_in=True,
                     detail=mesh_step.detail,
+                    lock_reclaimed=lock.reclaimed,
+                    attempted_at=attempted_at,
+                    steps=steps,
+                )
+        elif tier == SSH_TIER:
+            converger = ssh_converger or (
+                lambda: converge_ssh_driver(
+                    discovered_repos=discovered_repos, machine=machine, runner=runner,
+                )
+            )
+            ssh_step = converger()
+            steps = [ssh_step]
+            if ssh_step.status in {"error", "deferred"}:
+                return RunResult(
+                    tier=tier,
+                    status=ssh_step.status,
+                    opted_in=True,
+                    detail=ssh_step.detail,
                     lock_reclaimed=lock.reclaimed,
                     attempted_at=attempted_at,
                     steps=steps,
@@ -625,6 +646,24 @@ def run_tier(
                     attempted_at=attempted_at,
                     steps=steps,
                 )
+            if ssh_converger is not None or has_ssh_topology(repositories):
+                converger = ssh_converger or (
+                    lambda: converge_ssh_driver(
+                        discovered_repos=repositories, machine=machine, runner=runner,
+                    )
+                )
+                ssh_step = converger()
+                steps.append(ssh_step)
+                if ssh_step.status in {"error", "deferred"}:
+                    return RunResult(
+                        tier=tier,
+                        status=ssh_step.status,
+                        opted_in=True,
+                        detail=ssh_step.detail,
+                        lock_reclaimed=lock.reclaimed,
+                        attempted_at=attempted_at,
+                        steps=steps,
+                    )
         success_at = _iso_utc(_utc_now())
         status = write_status(home, tier, success=success_at)
         return RunResult(

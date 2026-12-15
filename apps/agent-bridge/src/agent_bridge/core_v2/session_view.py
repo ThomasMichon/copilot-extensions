@@ -192,21 +192,21 @@ def build_session_view(
     stopping: bool = False,
     starting: bool = False,
     resume_queued: bool = False,
+    adopted_turn: bool = False,
 ) -> CoreV2SessionView:
     """Build a ``CoreV2SessionView`` from durable record + optional live actor snapshot."""
     meta = record.metadata
     state = snapshot.state if snapshot is not None else record.state
     is_stopping = stopping or (snapshot is not None and snapshot.stopping)
     is_starting = not is_stopping and (starting or (snapshot is not None and snapshot.starting))
-    # Expand-phase rollout: expose ``stopping=True`` additively while keeping
-    # ``status`` in the backward-compatible legacy vocabulary (``idle`` while
-    # stopping) so older independently deployed supervisors never treat a
-    # stopping session as lost and detach it.
-    status = (
-        SessionStatus.IDLE
-        if is_stopping
-        else (SessionStatus.STARTING if is_starting else STATE_TO_STATUS[state])
-    )
+    if is_stopping:
+        status = SessionStatus.IDLE
+    elif is_starting:
+        status = SessionStatus.STARTING
+    elif adopted_turn and state in (SessionState.IDLE, SessionState.DISCONNECTED):
+        status = SessionStatus.RUNNING
+    else:
+        status = STATE_TO_STATUS[state]
     queued = (snapshot.queued_prompts if snapshot is not None else 0) + max(0, pending_queue_count)
     def _s(k: str) -> str | None:
         return v if isinstance(v := meta.get(k), str) and v else None

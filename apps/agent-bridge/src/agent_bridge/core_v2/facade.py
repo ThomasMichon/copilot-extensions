@@ -303,6 +303,8 @@ class CoreV2SessionFacade(
             raw_pid = getattr(hello, "child_pid", None)
             if isinstance(raw_pid, int) and raw_pid > 0:
                 pid = raw_pid
+        from .adopted_reconcile import has_unsettled_adopted_turn
+
         view = build_session_view(
             record,
             snapshot=snap,
@@ -316,6 +318,7 @@ class CoreV2SessionFacade(
             stopping=self._is_stopping(record.session_id, actor=actor),
             starting=self._is_starting(record.session_id, actor=actor),
             resume_queued=self._has_queued_resume(record.session_id),
+            adopted_turn=has_unsettled_adopted_turn(self, record.session_id, client=client),
         )
         if (cached := self._usage_cache.get(record.session_id)) is not None:
             for key in ("context_size", "context_used", "usage_model", "last_usage_at"):
@@ -690,6 +693,8 @@ class CoreV2SessionFacade(
                 getattr(client, "adopted_hosted_turn", False)
             )
             await actor.interrupt(force=force_adopted)
+            if force_adopted:
+                await self._is_adopted_turn_live(sid, actor)
             snap = actor.snapshot()
             self._sync_record(snap)
             return self._view_from_record(self._require_record(sid), snapshot=snap)

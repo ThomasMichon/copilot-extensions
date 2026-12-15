@@ -6,104 +6,121 @@ import argparse
 import atexit
 import dataclasses
 from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, cast
 
-from . import git_ops, reciprocal_presentation, resolve_machine_cli, sessions, tracking
+from machine_transport import default_shell_for_env_name as _default_shell_for_env_name
+from machine_transport import resolve_ssh_target as _resolve_ssh_target
+from machine_transport import wrap_remote_command as _wrap_remote_command
+
+from . import git_ops, reciprocal_presentation, sessions, tracking
 from . import config as cfg
+from . import worktree_git_facts
 from .picker import ItemKind, MenuItem, pick
 
+if TYPE_CHECKING:
+    from . import monitor_roots
 
-def _core():
+
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
 
 
-def _age_str(*args, **kwargs):
-    return _core()._age_str(*args, **kwargs)
+def _age_str(*args: Any, **kwargs: Any) -> str:
+    return str(_core()._age_str(*args, **kwargs))
 
 
-def _activity_age_str(*args, **kwargs):
-    return _core()._activity_age_str(*args, **kwargs)
+def _activity_age_str(*args: Any, **kwargs: Any) -> str | None:
+    return cast("str | None", _core()._activity_age_str(*args, **kwargs))
 
 
-def _apply_tracking_override(*args, **kwargs):
-    return _core()._apply_tracking_override(*args, **kwargs)
+def _build_active_paths(*args: Any, **kwargs: Any) -> set[str]:
+    return cast("set[str]", _core()._build_active_paths(*args, **kwargs))
 
 
-def _build_active_paths(*args, **kwargs):
-    return _core()._build_active_paths(*args, **kwargs)
+def _controller_findings(*args: Any, **kwargs: Any) -> list[dict[str, object]]:
+    return cast("list[dict[str, object]]", _core()._controller_findings(*args, **kwargs))
 
 
-def _controller_findings(*args, **kwargs):
-    return _core()._controller_findings(*args, **kwargs)
+def _emit_plan(*args: Any, **kwargs: Any) -> None:
+    _core()._emit_plan(*args, **kwargs)
 
 
-def _emit_plan(*args, **kwargs):
-    return _core()._emit_plan(*args, **kwargs)
+def _epoch_or_zero(*args: Any, **kwargs: Any) -> float:
+    return float(_core()._epoch_or_zero(*args, **kwargs))
 
 
-def _epoch_or_zero(*args, **kwargs):
-    return _core()._epoch_or_zero(*args, **kwargs)
-
-
-def _ensure_status_monitor(*args, **kwargs):
+def _ensure_status_monitor(*args: Any, **kwargs: Any) -> Any:
     return _core()._ensure_status_monitor(*args, **kwargs)
 
 
-def _exec_worktree_manager(*args, **kwargs):
-    return _core()._exec_worktree_manager(*args, **kwargs)
+def _exec_worktree_manager(*args: Any, **kwargs: Any) -> int:
+    return int(_core()._exec_worktree_manager(*args, **kwargs))
 
 
-def _heal_stale_anchor_if_self_missing(*args, **kwargs):
-    return _core()._heal_stale_anchor_if_self_missing(*args, **kwargs)
+def _heal_stale_anchor_if_self_missing(*args: Any, **kwargs: Any) -> cfg.Config:
+    return cast(cfg.Config, _core()._heal_stale_anchor_if_self_missing(*args, **kwargs))
 
 
-def _load_remote_machines(*args, **kwargs):
-    return _core()._load_remote_machines(*args, **kwargs)
+def _load_remote_machines(
+    *args: Any, **kwargs: Any
+) -> list[tuple[cfg.MachineEntry, list[cfg.SSHEnvironment]]]:
+    return cast(
+        "list[tuple[cfg.MachineEntry, list[cfg.SSHEnvironment]]]",
+        _core()._load_remote_machines(*args, **kwargs),
+    )
 
 
-def _picker_profile_choice(*args, **kwargs):
-    return _core()._picker_profile_choice(*args, **kwargs)
+def _picker_profile_choice(
+    *args: Any, **kwargs: Any
+) -> tuple[cfg.CopilotProfile, cfg.CopilotProfile | None]:
+    return cast(
+        "tuple[cfg.CopilotProfile, cfg.CopilotProfile | None]",
+        _core()._picker_profile_choice(*args, **kwargs),
+    )
 
 
-def _resolve_base_repo(*args, **kwargs):
-    return _core()._resolve_base_repo(*args, **kwargs)
+def _resolve_base_repo(*args: Any, **kwargs: Any) -> int:
+    return int(_core()._resolve_base_repo(*args, **kwargs))
 
 
-def _resolve_new(*args, **kwargs):
-    return _core()._resolve_new(*args, **kwargs)
+def _resolve_new(*args: Any, **kwargs: Any) -> int:
+    return int(_core()._resolve_new(*args, **kwargs))
 
 
-def _resolve_resume(*args, **kwargs):
-    return _core()._resolve_resume(*args, **kwargs)
+def _resolve_resume(*args: Any, **kwargs: Any) -> int:
+    return int(_core()._resolve_resume(*args, **kwargs))
 
 
-def _resolve_ssh_alias(*args, **kwargs):
-    return _core()._resolve_ssh_alias(*args, **kwargs)
+def _resolve_ssh_alias(*args: Any, **kwargs: Any) -> str:
+    return str(_core()._resolve_ssh_alias(*args, **kwargs))
 
 
 # Called directly (not routed through _core()/__main__'s rebind surface):
 # both are new, pure, stateless helpers with no mockable side effects the
 # existing _core() indirection pattern is for, and __main__.py is already at
 # its grandfathered module-size ceiling.
-_resolve_ssh_target = resolve_machine_cli._resolve_ssh_target
-_wrap_remote_command = resolve_machine_cli._wrap_remote_command
+# (imported above, directly from machine_transport, so they're real
+# public names rather than attribute access on another module's
+# private/compatibility re-exports)
 
 
-def _run_system_menu(*args, **kwargs):
-    return _core()._run_system_menu(*args, **kwargs)
+def _run_system_menu(*args: Any, **kwargs: Any) -> int | None:
+    return cast("int | None", _core()._run_system_menu(*args, **kwargs))
 
 
-def _status_monitor_enabled(*args, **kwargs):
-    return _core()._status_monitor_enabled(*args, **kwargs)
+def _status_monitor_enabled(*args: Any, **kwargs: Any) -> bool:
+    return bool(_core()._status_monitor_enabled(*args, **kwargs))
 
 
-def _sync_status_tag(*args, **kwargs):
-    return _core()._sync_status_tag(*args, **kwargs)
+def _sync_status_tag(*args: Any, **kwargs: Any) -> str:
+    return str(_core()._sync_status_tag(*args, **kwargs))
 
 
-def _usable_worktree_manager(*args, **kwargs):
-    return _core()._usable_worktree_manager(*args, **kwargs)
+def _usable_worktree_manager(*args: Any, **kwargs: Any) -> tuple[str, ...] | None:
+    return cast("tuple[str, ...] | None", _core()._usable_worktree_manager(*args, **kwargs))
 
 
 @dataclasses.dataclass(slots=True)
@@ -138,7 +155,7 @@ def _run_picker_housekeeping() -> None:
             )
 
 
-def _run_new_picker(config: cfg.Config | None, args) -> int:
+def _run_new_picker(config: cfg.Config | None, args: argparse.Namespace) -> int:
     """Compatibility shim after the bundled picker retired."""
     mgr = _usable_worktree_manager()
     project = None
@@ -148,10 +165,10 @@ def _run_new_picker(config: cfg.Config | None, args) -> int:
         project = None
     if mgr:
         return _exec_worktree_manager(mgr, project)
-    return _core().cmd_manager_install_trigger(project)
+    return int(_core().cmd_manager_install_trigger(project))
 
 
-def _start_picker_monitor_root():
+def _start_picker_monitor_root() -> "monitor_roots.PickerHeartbeat | None":
     """Register either Picker implementation as a resident liveness root."""
     if not _status_monitor_enabled():
         return None
@@ -222,7 +239,7 @@ def _run_machine_menu(config: cfg.Config) -> int | None:
     if result.selected < 0:
         return None
 
-    value = machine_items[result.selected].value
+    value = cast(int, machine_items[result.selected].value)
     if value == -1:
         return None
 
@@ -234,7 +251,7 @@ def _run_machine_menu(config: cfg.Config) -> int | None:
             "action": "remote",
             "ssh_alias": ssh_env.alias,
             "remote_command": _wrap_remote_command(
-                resolve_machine_cli._default_shell_for_env_name(ssh_env.name, ssh_env.shell),
+                _default_shell_for_env_name(ssh_env.name, ssh_env.shell),
                 project,
             ),
             "machine": entry.key,
@@ -308,7 +325,7 @@ def run_legacy_picker(context: ResolvePickerContext) -> int:
                 default_branch=repo.default_branch,
                 active_paths=active_paths,
             )
-            info = _apply_tracking_override(record, info)
+            info = worktree_git_facts.apply_tracking_override(record, info)
             classified.append((record, info))
 
         active_wts: list[tuple[tracking.WorktreeRecord, git_ops.WorktreeStateInfo]] = []
@@ -531,7 +548,7 @@ def run_legacy_picker(context: ResolvePickerContext) -> int:
             assignment_armed=assignment_armed,
             profile_idx=result.profile_idx,
         )
-        action, value = menu_items[result.selected].value
+        action, value = cast("tuple[str, Any]", menu_items[result.selected].value)
 
         if action == "system":
             rc = _run_system_menu(config, args)

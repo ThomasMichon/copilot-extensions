@@ -171,6 +171,8 @@ def run_master_command(
                     req["after"] = args.after
                 if args.limit is not None:
                     req["limit"] = args.limit
+            if args.exclude_author:
+                req["exclude_authors"] = list(args.exclude_author)
             return _emit(args, client.query(args.target, req))
         if sub == "worklists":
             req = {"role": args.role, "max_age_seconds": args.max_age_seconds}
@@ -182,6 +184,8 @@ def run_master_command(
                 req["limit"] = args.limit
             if args.cursor:
                 req["cursor"] = args.cursor
+            if args.exclude_author:
+                req["exclude_authors"] = list(args.exclude_author)
             return _emit(args, client.worklists(args.target, req))
         if sub == "next-actions":
             req = {"reviewer": args.reviewer, "max_age_seconds": args.max_age_seconds}
@@ -191,12 +195,38 @@ def run_master_command(
                 req["limit"] = args.limit
             if args.cursor:
                 req["cursor"] = args.cursor
+            if args.exclude_author:
+                req["exclude_authors"] = list(args.exclude_author)
             return _emit(args, client.next_actions(args.target, req))
         if sub == "audit":
             req = {"number": args.number, "max_age_seconds": args.max_age_seconds}
             if args.reviewer:
                 req["reviewer"] = args.reviewer
             return _emit(args, client.audit(args.target, req))
+        if sub == "subscribe":
+            req = {"request_id": args.request_id, "ttl": args.ttl}
+            if args.after is not None:
+                req["after"] = args.after
+            if args.exclude_author:
+                req["exclude_authors"] = list(args.exclude_author)
+            return _emit(args, client.subscribe(args.target, req))
+        if sub == "inspect-request":
+            return _emit(args, client.inspect_request(args.target, {"request_id": args.request_id}))
+        if sub == "inspect":
+            return _emit(args, client.inspect(args.target, {"registration_id": args.registration_id}))
+        if sub == "events":
+            req = {"registration_id": args.registration_id}
+            if args.after is not None:
+                req["after"] = args.after
+            if args.limit is not None:
+                req["limit"] = args.limit
+            return _emit(args, client.events(args.target, req))
+        if sub == "acknowledge":
+            return _emit(args, client.acknowledge(
+                args.target, {"registration_id": args.registration_id, "event_id": args.event_id},
+            ))
+        if sub == "cancel":
+            return _emit(args, client.cancel(args.target, {"registration_id": args.registration_id}))
         if sub == "emit-reviewer":
             from .master_emitter import (
                 ReviewerEmitterConfig,
@@ -273,6 +303,10 @@ def add_parser(subparsers: Any) -> None:
     query.add_argument("--number", type=int, default=None, help="single PR number")
     query.add_argument("--after", type=int, default=None, help="pagination cursor PR number")
     query.add_argument("--limit", type=int, default=None, help="maximum PR entries per page")
+    query.add_argument(
+        "--exclude-author", action="append", default=None,
+        help="exclude PRs authored by this forge login (repeatable)",
+    )
     query.add_argument("--master-config", default=None, help=cfg_help)
     query.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     query.set_defaults(handler=_cmd_master)
@@ -287,6 +321,10 @@ def add_parser(subparsers: Any) -> None:
     worklists.add_argument("--limit", type=int, default=None, help="maximum items per page")
     worklists.add_argument("--cursor", default=None, help="projection cursor for pagination")
     worklists.add_argument("--max-age-seconds", type=int, default=1800)
+    worklists.add_argument(
+        "--exclude-author", action="append", default=None,
+        help="exclude PRs authored by this forge login (repeatable)",
+    )
     worklists.add_argument("--master-config", default=None, help=cfg_help)
     worklists.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     worklists.set_defaults(handler=_cmd_master)
@@ -300,6 +338,10 @@ def add_parser(subparsers: Any) -> None:
     next_actions.add_argument("--limit", type=int, default=None, help="maximum actions per page")
     next_actions.add_argument("--cursor", default=None, help="projection cursor for pagination")
     next_actions.add_argument("--max-age-seconds", type=int, default=1800)
+    next_actions.add_argument(
+        "--exclude-author", action="append", default=None,
+        help="exclude PRs authored by this forge login (repeatable)",
+    )
     next_actions.add_argument("--master-config", default=None, help=cfg_help)
     next_actions.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     next_actions.set_defaults(handler=_cmd_master)
@@ -314,6 +356,69 @@ def add_parser(subparsers: Any) -> None:
     audit.add_argument("--master-config", default=None, help=cfg_help)
     audit.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     audit.set_defaults(handler=_cmd_master)
+
+    subscribe = master_sub.add_parser(
+        "subscribe", help="create or reconcile a continuing subscription on the upstream master",
+    )
+    subscribe.add_argument("--target", required=True, help="configured master target slug")
+    subscribe.add_argument("--request-id", required=True, help="idempotent original request ID")
+    subscribe.add_argument("--ttl", type=int, default=3600, help="subscription TTL in seconds")
+    subscribe.add_argument("--after", type=int, default=None, help="optional resume cursor")
+    subscribe.add_argument(
+        "--exclude-author", action="append", default=None,
+        help="exclude PRs authored by this forge login (repeatable)",
+    )
+    subscribe.add_argument("--master-config", default=None, help=cfg_help)
+    subscribe.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    subscribe.set_defaults(handler=_cmd_master)
+
+    inspect_req = master_sub.add_parser(
+        "inspect-request", help="inspect an original subscription request by request ID",
+    )
+    inspect_req.add_argument("--target", required=True, help="configured master target slug")
+    inspect_req.add_argument("--request-id", required=True, help="original subscription request ID")
+    inspect_req.add_argument("--master-config", default=None, help=cfg_help)
+    inspect_req.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    inspect_req.set_defaults(handler=_cmd_master)
+
+    inspect_sub = master_sub.add_parser(
+        "inspect", help="inspect a continuing subscription by registration ID",
+    )
+    inspect_sub.add_argument("--target", required=True, help="configured master target slug")
+    inspect_sub.add_argument("--registration-id", required=True, help="subscription registration ID")
+    inspect_sub.add_argument("--master-config", default=None, help=cfg_help)
+    inspect_sub.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    inspect_sub.set_defaults(handler=_cmd_master)
+
+    events_sub = master_sub.add_parser(
+        "events", help="read pending events for a continuing subscription",
+    )
+    events_sub.add_argument("--target", required=True, help="configured master target slug")
+    events_sub.add_argument("--registration-id", required=True, help="subscription registration ID")
+    events_sub.add_argument("--after", type=int, default=None, help="optional admitted event cursor")
+    events_sub.add_argument("--limit", type=int, default=None, help="maximum events per page")
+    events_sub.add_argument("--master-config", default=None, help=cfg_help)
+    events_sub.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    events_sub.set_defaults(handler=_cmd_master)
+
+    ack_sub = master_sub.add_parser(
+        "acknowledge", help="acknowledge a delivered subscription event",
+    )
+    ack_sub.add_argument("--target", required=True, help="configured master target slug")
+    ack_sub.add_argument("--registration-id", required=True, help="subscription registration ID")
+    ack_sub.add_argument("--event-id", required=True, help="delivered event ID to acknowledge")
+    ack_sub.add_argument("--master-config", default=None, help=cfg_help)
+    ack_sub.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    ack_sub.set_defaults(handler=_cmd_master)
+
+    cancel_sub = master_sub.add_parser(
+        "cancel", help="cancel a continuing subscription",
+    )
+    cancel_sub.add_argument("--target", required=True, help="configured master target slug")
+    cancel_sub.add_argument("--registration-id", required=True, help="subscription registration ID")
+    cancel_sub.add_argument("--master-config", default=None, help=cfg_help)
+    cancel_sub.add_argument("--json", action="store_true", help="emit machine-readable JSON")
+    cancel_sub.set_defaults(handler=_cmd_master)
 
     emit_rev = master_sub.add_parser(
         "emit-reviewer",

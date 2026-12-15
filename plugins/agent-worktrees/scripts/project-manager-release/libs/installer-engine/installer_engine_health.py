@@ -5,7 +5,7 @@ from collections.abc import Callable
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import subprocess
 
 from installer_dependency_policy import DependencyPolicyError, _native_retained_path
@@ -99,12 +99,87 @@ def application_uv_selection(application: Path) -> bool:
         return stream.read(len(prefix)) == prefix
 
 
+def _strip_windows_extended_prefix(raw: str) -> str:
+    cleaned = raw.strip()
+    lower = cleaned.lower()
+    if lower.startswith("\\\\?\\unc\\") or lower.startswith("//?/unc/"):
+        return "\\\\" + cleaned[8:]
+    if lower.startswith("\\\\?\\") or lower.startswith("//?/"):
+        return cleaned[4:]
+    return cleaned
+
+
+def _windows_volume_root(raw: str, *, cwd: str) -> str:
+    cleaned = _strip_windows_extended_prefix(raw)
+    if not cleaned:
+        return ""
+    if cleaned.startswith(("\\\\", "//")):
+        parts = [part for part in cleaned[2:].replace("/", "\\").split("\\") if part]
+        return f"\\\\{parts[0].lower()}\\{parts[1].lower()}" if len(parts) >= 2 else ""
+    if len(cleaned) >= 2 and cleaned[1] == ":" and cleaned[0].isalpha():
+        return f"{cleaned[0].lower()}:"
+    return _windows_volume_root(cwd, cwd="") if cwd else ""
+
+
+def _slot_fallback_uv_cache(target: Path | PureWindowsPath | str) -> str | None:
+    resolved = PureWindowsPath(_strip_windows_extended_prefix(str(target)))
+    for ancestor in (resolved, *resolved.parents):
+        if ancestor.name == "versions" and ancestor.parent != ancestor:
+            return str(ancestor.parent / "cache" / "uv")
+    return None
+
+
+def clamp_same_volume_uv_cache(
+    env: dict[str, str],
+    target: Path | PureWindowsPath | str,
+    *,
+    fallback_cache: Path | PureWindowsPath | str | None = None,
+    is_windows: bool | None = None,
+    cwd: str | None = None,
+) -> dict[str, str]:
+    """Keep UV_CACHE_DIR on target's Windows volume so uv hardlinks succeed."""
+    windows = (os.name == "nt") if is_windows is None else is_windows
+    if not windows or "UV_CACHE_DIR" not in env:
+        return env
+    raw_cache = env.get("UV_CACHE_DIR", "")
+    base_cwd = os.getcwd() if cwd is None else cwd
+    target_root = _windows_volume_root(str(target), cwd=base_cwd)
+    if not target_root:
+        return env
+    cache_root = _windows_volume_root(raw_cache, cwd=base_cwd) if raw_cache.strip() else ""
+    if cache_root and cache_root == target_root:
+        return env
+    updated = dict(env)
+    chosen = str(fallback_cache) if fallback_cache is not None else _slot_fallback_uv_cache(target)
+    if chosen is not None and _windows_volume_root(chosen, cwd=base_cwd) == target_root:
+        updated["UV_CACHE_DIR"] = chosen
+    else:
+        updated.pop("UV_CACHE_DIR", None)
+    return updated
+
+
+def resolve_uv_working_directory(base: Path | PureWindowsPath | str, env: dict[str, str]) -> str:
+    """Resolve UV_WORKING_DIR against base (matching installer_dependency_arguments)."""
+    raw_base = _strip_windows_extended_prefix(str(base))
+    directory = env.get("UV_WORKING_DIR")
+    if not directory:
+        return raw_base
+    if os.name == "nt" or _windows_volume_root(raw_base, cwd=""):
+        return str(PureWindowsPath(raw_base) / _strip_windows_extended_prefix(directory))
+    return str((Path(raw_base).resolve() / directory).resolve())
+
+
 def application_staging_environment(
-    application: Path, uv: Path, base_python: Path,
+    application: Path,
+    uv: Path,
+    base_python: Path,
+    *,
+    slot: Path | None = None,
+    cwd: Path | str | None = None,
 ) -> dict[str, str]:
     """Keep marked UV selection separate from ordinary legacy PATH lookup."""
     exact_uv = os.name != "nt" and application_uv_selection(application)
-    return {
+    env = {
         **os.environ,
         **(
             {"COPILOT_INSTALLER_UV": str(uv)} if exact_uv else
@@ -112,6 +187,10 @@ def application_staging_environment(
         ),
         "UV_PYTHON": str(base_python), "UV_PYTHON_DOWNLOADS": "never", "UV_OFFLINE": "1",
     }
+    return clamp_same_volume_uv_cache(
+        env, slot if slot is not None else application,
+        cwd=str(cwd) if cwd is not None else None,
+    )
 
 
 def verify_installed_inputs(

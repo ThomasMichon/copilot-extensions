@@ -35,10 +35,6 @@ def _core_helper(name: str, local: _F) -> _F:
     return local
 
 
-def _apply_tracking_override(*args: Any, **kwargs: Any) -> Any:
-    return _core()._apply_tracking_override(*args, **kwargs)
-
-
 def _build_active_paths(*args: Any, **kwargs: Any) -> set[str]:
     return cast(set[str], _core()._build_active_paths(*args, **kwargs))
 

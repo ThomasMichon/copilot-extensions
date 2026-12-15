@@ -69,6 +69,11 @@ call; a running bridge retains its parsed snapshot.
 | `server.npm` | Optional package string; `args` become package arguments when no command. |
 | `server.env` | Optional string-valued map, default empty. |
 | `server.reap` | `child` default, `tree`, `none`; nondefault valid only for stdio. Native process custody still governs actual cleanup. |
+| `server.reconnect` | `none` (default) or `on-demand` (stdio only, non-routed bridges). Keeps the client-facing bridge alive when the stdio child exits, serves `ping` and cached `tools/list` while disconnected, and respawns + replays `initialize` / `notifications/initialized` on the next live request (verifying `protocolVersion` compatibility). |
+| `server.lazy` | Boolean, default `false` (stdio only). Defers spawning the stdio child until the first request that requires a live upstream. |
+| `server.upstream_idle_timeout` | Finite non-negative seconds, default `0` (disabled; stdio only, requires `server.reconnect: on-demand`). Reaps an idle stdio child when no requests are in flight while keeping the client-facing bridge alive. |
+| `server.catalog_cache` | Boolean (`false` default) or object `{enabled, path, ttl}` (stdio only; `ttl` defaults to `86400`s, `0` disables expiry). Persists `initialize` and `tools/list` snapshots on disk so cold starts or offline periods serve the last known catalog; refreshes on reconnect and emits `notifications/tools/list_changed` when the tool list changes. |
+| `server.retry_read_only_tools` | Optional list of tool-name glob patterns (stdio only, default empty). Tools matching these patterns—or advertising MCP `annotations.readOnlyHint: true`—are retried once after a mid-flight disconnect; mutating and unannotated tools return a JSON-RPC error without replaying. |
 | `server.tools_from`, `server.scopes` | String lists, default empty; nonempty sidecar sources required for CLI. Empty scopes means no scope filtering, not new execution privilege. |
 | `server.url_secrets` | Optional map of placeholder names to auth-source objects, HTTP only; URL placeholders and sources must correspond exactly. |
 | `headers` | Optional string map, default empty; never publish credential values. |
