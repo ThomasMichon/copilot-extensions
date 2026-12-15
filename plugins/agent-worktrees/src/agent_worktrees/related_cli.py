@@ -188,6 +188,26 @@ def _related_config_source_anchors(
     return resolve(base_anchor, installed_anchors=installed_anchors)
 
 
+def _requested_source_anchors(rest: list[str], anchor: str) -> list[str]:
+    """Source anchors for ``anchor``; an explicit ``--repo`` scopes plugin contributions to it.
+
+    A caller naming the anchor (agent-bridge's layered view) keeps only the
+    contributions of plugins active for that checkout, so its own disable
+    overrides exclude a globally enabled contributor.
+    """
+    from . import related
+
+    anchors = _related_config_source_anchors(anchor)
+    contributed = related._PluginContributionAnchor
+    if not _related_opt(rest, "--repo") or not any(isinstance(a, contributed) for a in anchors):
+        return anchors
+    active = {
+        related._anchor_key(a)
+        for a in related.installed_plugin_related_anchors(project_root=Path(anchor))
+    }
+    return [a for a in anchors if not isinstance(a, contributed) or related._anchor_key(a) in active]
+
+
 def _related_lookup_anchors(
     rest: list[str],
     anchor: str,
@@ -195,7 +215,7 @@ def _related_lookup_anchors(
 ) -> tuple[list[str], bool]:
     from . import related
 
-    anchors = _related_config_source_anchors(anchor)
+    anchors = _requested_source_anchors(rest, anchor)
     if _related_opt(rest, "--repo"):
         return anchors, False
     if related.get_related_grafted(cast("list[str | Path]", anchors), name) is not None:
@@ -459,7 +479,7 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
 
     if sub == "list":
         role = _related_opt(rest, "--role")
-        anchors = _related_config_source_anchors(anchor)
+        anchors = _requested_source_anchors(rest, anchor)
         selected = related.read_related_grafted(cast("list[str | Path]", anchors))
         entries = sorted(selected.related.values(), key=lambda entry: entry.name)
         if role:

@@ -36,3 +36,48 @@ def test_related_list_json_carries_layered_plugins(
     rows = {row["name"]: row for row in json.loads(capfd.readouterr().out)["related"]}
     assert rows["product"]["plugins"] == [selected]
     assert rows["bare"]["plugins"] == []
+
+
+def _contributor(home: Path, name: str, repo: str) -> Path:
+    """A directory-marketplace plugin in ``home`` that ships a ``related.yaml``."""
+    market = home / ".copilot" / ".ai"
+    (market / ".claude-plugin").mkdir(parents=True, exist_ok=True)
+    (market / ".claude-plugin" / "marketplace.json").write_text(
+        json.dumps({"name": "local", "plugins": [{"name": name, "source": f"./{name}"}]}), encoding="utf-8",
+    )
+    plugin = market / name
+    (plugin / ".claude-plugin").mkdir(parents=True)
+    (plugin / ".claude-plugin" / "plugin.json").write_text(json.dumps({"name": name}), encoding="utf-8")
+    related.write_related(plugin, RelatedConfig(related={repo: RelatedEntry(name=repo, plugins=[
+        {"source": "dev-locally@synthetic", "enable": True},
+    ])}))
+    (home / ".copilot" / "settings.json").write_text(json.dumps({
+        "extraKnownMarketplaces": {"local": {"source": {"source": "directory", "path": "./.ai"}}},
+        "enabledPlugins": {f"{name}@local": True},
+    }), encoding="utf-8")
+    return plugin.resolve()
+
+
+def test_related_list_repo_excludes_contributor_disabled_by_anchor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    """A globally enabled contributor that ``--repo``'s checkout disables is not read."""
+    monkeypatch.delenv(related.INSTALLED_PLUGINS_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    contributor = _contributor(tmp_path, "contributor-harness", "product")
+    anchor = tmp_path / "anchor"
+    (anchor / ".github" / "copilot").mkdir(parents=True)
+    (anchor / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {"contributor-harness@local": False}}), encoding="utf-8",
+    )
+    sources = [related._PluginContributionAnchor(str(contributor), "contributor-harness"), str(anchor)]
+    monkeypatch.setattr(cli, "_related_config_source_anchors", lambda _anchor: sources)
+    monkeypatch.setattr(config, "active_project", lambda: "consumer")
+    monkeypatch.setattr(repos, "read_registry", lambda: repos.ReposRegistry(repos={}))
+
+    assert related.installed_plugin_related_anchors() == [str(contributor)]
+    assert cli.cmd_related_dispatch(["list", "--json", "--repo", str(anchor)]) == 0
+    assert json.loads(capfd.readouterr().out)["related"] == []
+    assert cli.cmd_related_dispatch(["list", "--json"]) == 0
+    assert [row["name"] for row in json.loads(capfd.readouterr().out)["related"]] == ["product"]
