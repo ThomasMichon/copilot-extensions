@@ -466,9 +466,9 @@ def test_scan_budget_exhaustion_still_processes_candidates_and_advances_cursor(
     def advancing_clock() -> float:
         value = mono[0]
         scan_calls[0] += 1
-        # Jump straight past the 50% scan budget on the 3rd clock check, then
-        # advance gently during cleanup so processing proves forward progress.
-        mono[0] += 1.5 if scan_calls[0] in (2, 3) else 0.02
+        # Jump straight past the 35% scan budget (1.4s) on the 3rd clock check
+        # while staying within the 70% classify budget (2.8s).
+        mono[0] += 1.5 if scan_calls[0] == 3 else 0.02
         return value
 
     monkeypatch.setattr(store, "_monotonic_clock", advancing_clock)
@@ -508,3 +508,96 @@ def test_reconcile_lock_cursor_advances_past_preserved_prefix_to_remove_aged_orp
     store.reconcile(root, 2, 5)
     assert not aged_orphan.exists()
     assert all(r.record_path.with_suffix(".lock").exists() for r in preserved)
+
+
+def test_live_finite_workers_do_not_evict_recent_finished_resident(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+
+    finished_resident = _seed_record(
+        root, runtime, 1, state="finished", pid="4001", birth="dead-res", updated=now - 120,
+    )
+    live_workers = [
+        _seed_record(
+            root, runtime, 10 + i, state="running", pid=str(5000 + i),
+            birth=f"live-fw-{i}", updated=now - 10 + i, lifecycle="finite-worker",
+        )
+        for i in range(2)
+    ]
+
+    def probe(pid: int, _birth: str) -> str:
+        return "matching" if pid >= 5000 else "dead"
+
+    monkeypatch.setattr(store, "identity_state", probe)
+
+    result = prune_finished_instances(
+        registry_root=root,
+        max_retained_finished=2,
+        finished_ttl_seconds=3600.0,
+        batch_limit=64,
+        max_seconds=5.0,
+    )
+
+    assert result.settled == 0
+    assert result.live_skipped == 2
+    assert finished_resident.record_path.exists()
+    assert all(w.record_path.exists() for w in live_workers)
+
+
+def test_classification_budget_exhaustion_still_reclaims_queued_targets(
+    instance_env: tuple[Path, Path], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, runtime = instance_env
+    now = 1_700_000_000.0
+    monkeypatch.setattr(store, "_wall_clock", lambda: now)
+    monkeypatch.setattr(store, "identity_state", lambda *_a: "dead")
+
+    records = [
+        _seed_record(root, runtime, i + 1, state="finished", updated=now - 7200)
+        for i in range(5)
+    ]
+
+    mono = [100.0]
+    original_read = store._read
+    read_count = [0]
+
+    def slow_read(path: Path) -> dict[str, str]:
+        read_count[0] += 1
+        if read_count[0] == 2:
+            # Exhaust the 70% classification budget after reading 2 records,
+            # leaving the 30% cleanup reserve intact.
+            mono[0] = 102.9
+        return original_read(path)
+
+    monkeypatch.setattr(store, "_monotonic_clock", lambda: mono[0])
+    monkeypatch.setattr(store, "_read", slow_read)
+
+    result = prune_finished_instances(
+        registry_root=root,
+        max_retained_finished=0,
+        finished_ttl_seconds=3600.0,
+        batch_limit=64,
+        max_seconds=4.0,
+    )
+
+    assert result.hit_limit is True
+    assert result.settled >= 2
+    assert sum(1 for r in records if not r.record_path.exists()) >= 2
+
+
+def test_cli_rejects_dry_run_for_reconcile(tmp_path: Path) -> None:
+    import subprocess
+
+    result = subprocess.run(
+        [
+            sys.executable, "-m", "agent_procutil.daemon_instances",
+            "reconcile", "--terminate", "--dry-run", "--registry-root", str(tmp_path),
+        ],
+        capture_output=True, text=True, timeout=15,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+    )
+    assert result.returncode == 2
+    assert "--dry-run" in result.stderr

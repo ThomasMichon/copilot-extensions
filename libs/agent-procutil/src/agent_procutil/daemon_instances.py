@@ -402,6 +402,8 @@ if __name__ == "__main__":
     parser.add_argument("--finished-ttl-seconds", type=float, default=3600.0)
     parser.add_argument("-n", "--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.dry_run and args.command != "prune":
+        parser.error("--dry-run/-n is only supported with the 'prune' command")
     if args.command == "inspect":
         print(json.dumps(inspect_instances(args.registry_root)))
     elif args.command == "prune":

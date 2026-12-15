@@ -447,17 +447,18 @@ def _declared_disposable_artifacts(record: dict[str, str]) -> list[str]:
     ]
 
 
-def _preview_record_status(record: dict[str, str]) -> str:
-    """Read-only status classification for dry-run previews."""
-    from ._daemon_instance_identity import identity_state
+def _preview_record_status(store: _PruneStore, record: dict[str, str]) -> str:
+    """Read-only status classification for cap accounting and dry-run previews."""
+    from ._daemon_instance_identity import identity_state as default_identity_state
 
+    probe = getattr(store, "identity_state", default_identity_state)
     if "pid" not in record or "birth" not in record:
         return "held"
     try:
         pid = int(record["pid"])
     except ValueError:
         return "held"
-    state = identity_state(pid, record["birth"])
+    state = probe(pid, record["birth"])
     if state == "matching":
         return "live"
     if state != "dead":
@@ -468,7 +469,7 @@ def _preview_record_status(record: dict[str, str]) -> str:
         if not supervisor_birth:
             return "held"
         try:
-            sup_state = identity_state(int(supervisor_pid), supervisor_birth)
+            sup_state = probe(int(supervisor_pid), supervisor_birth)
         except ValueError:
             return "held"
         if sup_state == "matching":
@@ -534,10 +535,12 @@ def prune_finished_instances(
     deadline = started + float(max_seconds)
 
     def run_pass() -> InstancePruneResult:
-        # Reserve half of the pass budget for processing so scan-budget
-        # exhaustion still settles already-discovered candidates and advances
-        # the cursor across passes.
-        scan_deadline = started + float(max_seconds) * 0.5
+        # Partition pass time into discovery (35%), classification reads (35%),
+        # and reserved cleanup/settlement (30%) so scan or read exhaustion never
+        # starves cleanup of already-queued candidates.
+        total_budget = float(max_seconds)
+        scan_deadline = started + total_budget * 0.35
+        classify_deadline = started + total_budget * 0.70
         cursor = _read_prune_cursor(store, registry, "instances", runtime_root)
         stems, corrupt_skipped, scan_hit_limit = _select_bounded_stems(
             store, registry, suffix=".instance", cursor=cursor,
@@ -559,8 +562,7 @@ def prune_finished_instances(
                 retained_map[prev_stem] = prev_ts
 
         for stem in stems:
-            remaining = deadline - store._monotonic_clock()
-            if remaining <= 0:
+            if classify_deadline - store._monotonic_clock() <= 0:
                 hit_limit = True
                 break
             inspected += 1
@@ -613,6 +615,19 @@ def prune_finished_instances(
                 retained_map.pop(stem, None)
                 continue
 
+            # Exclude live and indeterminate records BEFORE cap accounting so
+            # running finite-workers or still-exiting residents never inflate
+            # finished-record eviction.
+            status = _preview_record_status(store, record)
+            if status == "live":
+                live_skipped += 1
+                retained_map.pop(stem, None)
+                continue
+            if status != "settled":
+                held_skipped += 1
+                retained_map.pop(stem, None)
+                continue
+
             updated_ts = _record_updated(record, info.st_mtime_ns)
             age = max(0.0, now - updated_ts)
             if expired_disposable or age >= finished_ttl:
@@ -622,9 +637,9 @@ def prune_finished_instances(
                 retained_map[stem] = updated_ts
                 batch_recent_records[stem] = record
 
-        # Cap eviction considers ONLY eligible finished records across bounded
-        # passes, independent of traversal order and unaffected by running,
-        # protected, corrupt, or out-of-scope records.
+        # Cap eviction considers ONLY confirmed-dead eligible finished records
+        # across bounded passes, independent of traversal order and unaffected
+        # by live, protected, corrupt, or out-of-scope records.
         excess_targets: list[tuple[str, dict[str, str]]] = []
         if len(retained_map) > max_retained_finished:
             ordered_retained = sorted(retained_map.items(), key=lambda item: (item[1], item[0]))
@@ -637,25 +652,24 @@ def prune_finished_instances(
                     except (OSError, ValueError, UnicodeError):
                         retained_map.pop(stem, None)
                         continue
+                    if _preview_record_status(store, cached_record) != "settled":
+                        retained_map.pop(stem, None)
+                        continue
                 excess_targets.append((stem, cached_record))
 
         would_settle: list[str] = []
         would_remove_artifacts: list[str] = []
+        cleanup_exhausted = False
         try:
             for stem, record in (*expired_targets, *excess_targets):
                 remaining = deadline - store._monotonic_clock()
                 if remaining <= 0:
                     hit_limit = True
+                    cleanup_exhausted = True
                     break
                 if dry_run:
-                    preview = _preview_record_status(record)
-                    if preview == "settled":
-                        would_settle.append(stem)
-                        would_remove_artifacts.extend(_declared_disposable_artifacts(record))
-                    elif preview == "live":
-                        live_skipped += 1
-                    else:
-                        held_skipped += 1
+                    would_settle.append(stem)
+                    would_remove_artifacts.extend(_declared_disposable_artifacts(record))
                     continue
                 outcome = store.cleanup(
                     DaemonInstanceReceipt(stem, registry),
@@ -678,7 +692,7 @@ def prune_finished_instances(
                     retained_map.pop(stem, None)
         finally:
             if not dry_run:
-                if visited is not None and visited != cursor:
+                if visited is not None and visited != cursor and not cleanup_exhausted:
                     _write_prune_cursor(
                         store, registry, "instances", visited, runtime_root, deadline=deadline,
                     )
