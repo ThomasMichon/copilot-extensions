@@ -10,6 +10,7 @@ from pathlib import Path
 from . import config as cfg
 from . import output
 from . import git_ops, obligations, prune, tracking
+from . import worktree_git_facts
 
 
 def _core():
@@ -77,7 +78,7 @@ def cmd_fleet_audit(args: argparse.Namespace) -> int:
             info = git_ops.classify_worktree(
                 rec.worktree_path, rec.branch, fetch=False,
             )
-            info = _core()._apply_tracking_override(rec, info)
+            info = worktree_git_facts.apply_tracking_override(rec, info)
         else:
             info = git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED)
         disp = prune.cleanup_disposition(rec, info)

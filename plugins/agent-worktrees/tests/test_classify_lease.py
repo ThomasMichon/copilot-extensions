@@ -9,7 +9,7 @@ import types
 
 from single_instance_lease import SingleInstance
 
-from agent_worktrees import git_ops, tracking
+from agent_worktrees import git_ops, tracking, worktree_git_facts
 
 
 def _rec(path, *, worktree_id="wt-lease", status="active", git_state=None,
@@ -52,7 +52,7 @@ class TestClassifyRecordsLeaseWiring:
             m.git_ops, "classify_worktree",
             lambda *a, **k: git_ops.WorktreeStateInfo(state=raw_state),
         )
-        monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+        monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
         return m
 
     def test_uncontended_call_classifies_live_and_releases(

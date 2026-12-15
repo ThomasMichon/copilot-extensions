@@ -7,7 +7,7 @@ import types
 from pr_test_helpers import _git
 
 from agent_worktrees import config as cfg
-from agent_worktrees import git_ops, pr_ops, tracking
+from agent_worktrees import git_ops, pr_ops, tracking, worktree_git_facts
 
 
 class TestSetPRAndStatus:
@@ -515,7 +515,7 @@ class TestClassifyRecordsConvo:
             m.git_ops, "classify_worktree",
             lambda *a, **k: git_ops.WorktreeStateInfo(state=raw_state),
         )
-        monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+        monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
         return m
 
     def _rec(self, path):

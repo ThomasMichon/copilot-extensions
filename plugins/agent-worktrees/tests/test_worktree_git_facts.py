@@ -228,7 +228,7 @@ def test_finalized_attached_shell_cannot_hide_dirty_checkout(
     assert not info.fetch_failed
 
 
-def test_batch_preserves_root_tracking_override_compatibility(
+def test_batch_preserves_tracking_override_compatibility(
     monkeypatch: pytest.MonkeyPatch, git_facts_context: GitFactsContext,
 ) -> None:
     _project, record, repo, _path = git_facts_context
@@ -237,7 +237,7 @@ def test_batch_preserves_root_tracking_override_compatibility(
         lambda *args, **kwargs: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.UNUSED),
     )
     monkeypatch.setattr(
-        cli, "_apply_tracking_override",
+        worktree_git_facts, "apply_tracking_override",
         lambda rec, info: dataclasses.replace(info, state=git_ops.WorktreeState.WIP),
     )
     assert cli._classify_one_record(

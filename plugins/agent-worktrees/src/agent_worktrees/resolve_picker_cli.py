@@ -9,6 +9,7 @@ from pathlib import Path
 
 from . import git_ops, reciprocal_presentation, resolve_machine_cli, sessions, tracking
 from . import config as cfg
+from . import worktree_git_facts
 from .picker import ItemKind, MenuItem, pick
 
 
@@ -24,10 +25,6 @@ def _age_str(*args, **kwargs):
 
 def _activity_age_str(*args, **kwargs):
     return _core()._activity_age_str(*args, **kwargs)
-
-
-def _apply_tracking_override(*args, **kwargs):
-    return _core()._apply_tracking_override(*args, **kwargs)
 
 
 def _build_active_paths(*args, **kwargs):
@@ -308,7 +305,7 @@ def run_legacy_picker(context: ResolvePickerContext) -> int:
                 default_branch=repo.default_branch,
                 active_paths=active_paths,
             )
-            info = _apply_tracking_override(record, info)
+            info = worktree_git_facts.apply_tracking_override(record, info)
             classified.append((record, info))
 
         active_wts: list[tuple[tracking.WorktreeRecord, git_ops.WorktreeStateInfo]] = []

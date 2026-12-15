@@ -9,7 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from agent_worktrees import __main__ as m
-from agent_worktrees import git_ops, sessions, tracking
+from agent_worktrees import git_ops, sessions, tracking, worktree_git_facts
 from agent_worktrees.picker_support import derive
 
 
@@ -55,7 +55,7 @@ def _wire(monkeypatch, target, *, state, turns, rec=None):
             info, fetch_requested=fetch,
         ),
     )
-    monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
     ctx = sessions.SessionContext()
     if turns:
         ctx.turn_count[sessions._normalize_path(target)] = turns
@@ -105,7 +105,7 @@ def test_unknown_observation_cannot_reuse_finalized_assertion(monkeypatch):
         raise AssertionError("UNKNOWN must not reobserve or become concrete")
 
     monkeypatch.setattr(finalized_checkout, "matches", forbidden)
-    monkeypatch.setattr(m, "_apply_tracking_override", forbidden)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", forbidden)
     assert "FINAL" not in m._render_status_segment(target, plain=True, no_title=True)
     value = m._status_segment_json(target)
     assert value["state"] == "unknown"
@@ -177,7 +177,7 @@ def test_fetch_requested_but_failed_still_renders_merged_not_final(monkeypatch, 
     monkeypatch.setattr(m, "_detect_upstream_branch", lambda *a, **k: "master")
     monkeypatch.setattr(m, "_find_record_for_path", lambda _p: rec)
     monkeypatch.setattr(m.git_ops, "classify_worktree", lambda *a, **k: info)
-    monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
     monkeypatch.setattr(m.sessions, "scan_sessions_fast", lambda recs: sessions.SessionContext())
     ns = argparse.Namespace(path=target, fetch=True, plain=True, no_title=True)
     rc = m.cmd_status_segment(ns)
@@ -590,7 +590,7 @@ def _wire_persist(monkeypatch, target, *, rec, summary):
     monkeypatch.setattr(m, "_detect_upstream_branch", lambda *a, **k: "master")
     monkeypatch.setattr(m, "_find_record_for_path", lambda _p: rec)
     monkeypatch.setattr(m.git_ops, "classify_worktree", lambda *a, **k: info)
-    monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
     ctx = sessions.SessionContext()
     if summary is not None:
         ctx.latest_summary[sessions._normalize_path(target)] = summary

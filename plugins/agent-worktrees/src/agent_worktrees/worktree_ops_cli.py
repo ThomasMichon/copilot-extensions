@@ -39,6 +39,7 @@ from . import (
 )
 from . import managed_worktree_guard as remove_guard
 from . import execution_spaces
+from . import worktree_git_facts
 
 if TYPE_CHECKING:
     from . import tracking_claims as claim_api
@@ -57,10 +58,6 @@ def _core_helper(name: str, local: Callable[..., Any]) -> Callable[..., Any]:
     if callable(candidate) and candidate is not local:
         return cast(Callable[..., Any], candidate)
     return local
-
-
-def _apply_tracking_override(*args: Any, **kwargs: Any) -> git_ops.WorktreeStateInfo:
-    return cast(git_ops.WorktreeStateInfo, _core()._apply_tracking_override(*args, **kwargs))
 
 
 def _build_active_paths(*args: Any, **kwargs: Any) -> set[str]:
@@ -908,7 +905,7 @@ def _sync_one_record(
         default_branch=repo.default_branch,
         active_paths=active_paths,
     )
-    info = _apply_tracking_override(rec, info)
+    info = worktree_git_facts.apply_tracking_override(rec, info)
     if info.state == git_ops.WorktreeState.ACTIVE:
         return {
             "worktree_id": rec.worktree_id,

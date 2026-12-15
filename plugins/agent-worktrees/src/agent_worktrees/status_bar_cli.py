@@ -22,6 +22,7 @@ from . import (
 from . import tracking_claims, tracking_session_registry
 from . import output
 from . import worktree_identity
+from . import worktree_git_facts
 from . import segment_render_observation
 from .git_state_types import _GitProbeOptions
 from machine_transport import MachineEntry
@@ -98,12 +99,6 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     p.add_argument(
         "--plain", action="store_true", help="Plain text without tmux #[style] directives"
     )
-
-
-def _apply_tracking_override(
-    record: tracking.WorktreeRecord, info: git_ops.WorktreeStateInfo,
-) -> git_ops.WorktreeStateInfo:
-    return _core_helper("_apply_tracking_override", _apply_tracking_override)(record, info)
 
 
 def _sync_status_tag(info: git_ops.WorktreeStateInfo) -> str:
@@ -590,7 +585,7 @@ def _render_status_segment(
     if rec is not None and (
         info.state != git_ops.WorktreeState.UNKNOWN or not git_ops._windows_observation()
     ):
-        info = _apply_tracking_override(rec, info)
+        info = worktree_git_facts.apply_tracking_override(rec, info)
 
     # Session activity: scan once and reuse for both the turn-count
     # refinement and the title.  An UNUSED worktree (no commits) that held
@@ -742,7 +737,7 @@ def _status_segment_json(
     if rec is not None and (
         info.state != git_ops.WorktreeState.UNKNOWN or not git_ops._windows_observation()
     ):
-        info = _apply_tracking_override(rec, info)
+        info = worktree_git_facts.apply_tracking_override(rec, info)
 
     turns = 0
     if rec is not None:

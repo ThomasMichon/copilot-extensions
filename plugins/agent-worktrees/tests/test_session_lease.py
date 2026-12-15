@@ -23,6 +23,7 @@ from agent_worktrees import git_ops, local_cache_worker, output, prune, reclaim
 from agent_worktrees import config as cfg
 from agent_worktrees import retirement_safety, session_lease, sessions, sweep, tracking
 from agent_worktrees import tracking_claims
+from agent_worktrees import worktree_git_facts
 
 
 @pytest.fixture
@@ -452,7 +453,7 @@ def _revalidation_env(
     norm = sessions._normalize_path(rec.worktree_path)
     monkeypatch.setattr(execution_spaces, "require_cleanup_identity", lambda r, a: None)
     monkeypatch.setattr(m, "_hosted_session_blocks_cleanup", lambda r: False)
-    monkeypatch.setattr(m, "_apply_tracking_override", lambda r, info: info)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, info: info)
     panes = {sessions.mux_session_name(rec.worktree_id)} if pane else set()
     monkeypatch.setattr(sessions, "_list_mux_sessions", lambda: panes)
     monkeypatch.setattr(reclaim, "live_bridge_worktrees", lambda: set())
@@ -716,7 +717,7 @@ def test_gc_apply_removes_finalized_managed_worktree_with_expired_self_session_c
         lambda *a, **k: git_ops.WorktreeStateInfo(state=git_ops.WorktreeState.COMPLETED),
     )
     monkeypatch.setattr(git_ops, "current_branch", lambda _p: "worktree/wt")
-    monkeypatch.setattr(m, "_apply_tracking_override", lambda *a, **k: a[1])
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda *a, **k: a[1])
     monkeypatch.setattr(m, "_build_active_paths", lambda *a, **k: set())
     monkeypatch.setattr(reap_cli, "_iso_epoch", lambda *a, **k: 0.0)
     monkeypatch.setattr(sessions, "_list_mux_sessions", lambda *a, **k: {})

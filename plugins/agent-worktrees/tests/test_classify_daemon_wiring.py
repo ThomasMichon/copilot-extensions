@@ -16,7 +16,7 @@ import types
 
 import pytest
 
-from agent_worktrees import classify_daemon, git_ops, locks as _locks, tracking
+from agent_worktrees import classify_daemon, git_ops, locks as _locks, tracking, worktree_git_facts
 
 
 def _rec(path, *, worktree_id="wt1", status="active"):
@@ -46,7 +46,7 @@ def _wire_common_classify_internals(monkeypatch, m, *, state=git_ops.WorktreeSta
         m.git_ops, "classify_worktree",
         lambda *a, **k: git_ops.WorktreeStateInfo(state=state),
     )
-    monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+    monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
 
 
 def _fake_load_config(*, path=None, project=None, **_kw):
@@ -142,7 +142,7 @@ class TestClassifyDaemonComputeIsolated:
         monkeypatch.setattr(m.cfg, "project_dir", lambda name=None: tmp_path / name)
         monkeypatch.setattr(m.cfg, "load_config", _fake_load_config)
         monkeypatch.setattr(m, "_build_active_paths", lambda *a, **k: set())
-        monkeypatch.setattr(m, "_apply_tracking_override", lambda r, i: i)
+        monkeypatch.setattr(worktree_git_facts, "apply_tracking_override", lambda r, i: i)
 
         def _classify_worktree(path, branch, **kwargs):
             # Return a state derived from the *actual path passed in* -- if
