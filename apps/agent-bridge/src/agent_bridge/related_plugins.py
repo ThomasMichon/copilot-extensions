@@ -9,15 +9,21 @@ file shipped by a plugin active for the anchor only fills repos it omits.
 This is distinct from a CodeSpace's own ``codespacePlugins`` (owned by
 agent-codespaces).
 
-Kept **dependency-free of agent-worktrees** (which is not installed in the
-bridge daemon venv): a minimal, guarded YAML read of the same committed files.
-Every function fails safe -- any error yields an empty result, never an
-exception into the dispatch path.
+agent-worktrees is not importable from the bridge daemon venv. The legacy
+lane is a minimal, guarded YAML read of the committed files. The layered lane
+(:func:`declared_related_plugins`, used by container and local Dev Box
+preparation) first asks the agent-worktrees CLI for its grafted
+``related list --json`` view, so plugin-contributed, canonical and
+machine/knowledge layers are honored with agent-worktrees' own precedence.
+Unavailable or unreadable sources fail safe to an empty result. A declared
+``allow_missing`` that is not a boolean raises ``ValueError`` so a malformed
+selection is refused rather than silently dropped.
 """
 
 from __future__ import annotations
 
 import itertools
+import json
 import logging
 import os
 import sys
@@ -334,25 +340,131 @@ def related_plugins_for_repo(
         doc_roots, _unique(plugin for scope in scopes for plugin in _plugin_roots(scope)),
     ))
     for data in documents:
-        if not data:
+        refs = _document_plugins(data, targets, target)
+        if refs is not None:
+            return refs
+    return []
+
+
+def _document_plugins(
+    data: dict[str, Any] | None, targets: set[str], target: str,
+) -> list[PluginRef] | None:
+    """The first matching entry's plugins in one ``related.yaml`` document; ``None`` without a match."""
+    related = data.get("related") if data else None
+    if not isinstance(related, dict):
+        return None
+    for key, entry in related.items():
+        # A bare ``name:`` entry declares the repo with no plugins.
+        if entry is None:
+            entry = {}
+        elif not isinstance(entry, dict):
             continue
-        related = data.get("related")
-        if not isinstance(related, dict):
+        # YAML may deserialize an unquoted key as a non-string (int,
+        # bool, etc.) -- a real registry key is always a string, so
+        # skip a non-string key entirely rather than coercing it (which
+        # could create an unintended match, e.g. a repo literally named
+        # "42" matching an int key 42) while still avoiding the .lower()
+        # crash that would otherwise drop every later entry's plugins.
+        if isinstance(key, str) and key.lower() in targets:
+            return _parse_plugin_items(entry.get("plugins"))
+        if any(r.lower() == target for r in _entry_repos(entry)):
+            return _parse_plugin_items(entry.get("plugins"))
+    return None
+
+
+_LAYERED_TIMEOUT_SECONDS = 60
+
+
+def _read_layered_related(anchor: Path) -> list[dict[str, Any]] | None:
+    """Grafted related entries for ``anchor`` from ``agent-worktrees related list``.
+
+    ``None`` when the owner CLI is unavailable, refuses, times out, or returns
+    no entry list. The owner's whole command tree is bounded, so a child that
+    keeps the output pipes open cannot outlive the timeout.
+    """
+    try:
+        from .provider_process import run_captured
+        from .session_lifecycle_cli import _agent_worktrees_environment, _agent_worktrees_launch_prefix
+
+        prefix = _agent_worktrees_launch_prefix()
+        if not prefix:
+            return None
+        proc = run_captured(
+            [*prefix, "related", "list", "--json", "--repo", str(anchor)],
+            _LAYERED_TIMEOUT_SECONDS, errors="replace", env=_agent_worktrees_environment(),
+        )
+        if proc.returncode:
+            log.warning("Layered related view unavailable (exit %s)", proc.returncode)
+            return None
+        rows = json.loads(proc.stdout).get("related")
+    except Exception as exc:
+        log.warning("Layered related view unavailable: %s", type(exc).__name__)
+        return None
+    return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else None
+
+
+def _layered_entry(rows: list[dict[str, Any]], target: str) -> dict[str, Any] | None:
+    """The entry named ``target``, else the first whose venue repo is ``target``."""
+    for row in rows:
+        name = row.get("name")
+        if isinstance(name, str) and name.lower() == target:
+            return row
+    return next((row for row in rows if any(r.lower() == target for r in _entry_repos(row))), None)
+
+
+def _supported_view(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
+    """``rows`` when the owner's view publishes ``plugins`` for every entry."""
+    return rows if rows and all("plugins" in row for row in rows) else None
+
+
+def declared_related_plugins(repo: str | None, anchors: Iterable[Path] | None = None) -> list[PluginRef]:
+    """Related-repo plugins for ``repo`` from each anchor's layered view, in order.
+
+    A view that publishes ``plugins`` is authoritative for its anchor: the
+    matching entry's selection is returned even when empty, and a view with no
+    matching entry moves on to the next anchor. An anchor whose owner is
+    unavailable or predates the ``plugins`` field uses its committed
+    ``related.yaml``. Views that all miss the repo leave only documents they do
+    not cover (a topology's external ``machines_yaml`` directory) to decide.
+    When no layered view is available this is exactly
+    :func:`related_plugins_for_repo`. ``[]`` when nothing matches.
+    """
+    anchors = None if anchors is None else list(anchors)
+    selection = layered_related_selection(repo, anchors)
+    return selection if selection is not None else related_plugins_for_repo(repo, anchors=anchors)
+
+
+def layered_related_selection(
+    repo: str | None, anchors: Iterable[Path] | None = None,
+) -> list[PluginRef] | None:
+    """The selection a layered view decides for ``repo``; ``None`` leaves it to the committed lane.
+
+    Anchors are read one at a time, and later anchors are not queried once one
+    decides the selection.
+    """
+    if not repo:
+        return None
+    target = repo.strip().lower()
+    layered = False
+    roots = _planning(anchors)[0]
+    for anchor in roots:
+        rows = _supported_view(_read_layered_related(anchor))
+        if rows is None:
+            refs = _document_plugins(_load_yaml(anchor / _RELATED_REL), {target}, target)
+            if refs is not None:
+                return refs if layered else None
             continue
-        for key, entry in related.items():
-            # A bare ``name:`` entry declares the repo with no plugins.
-            if entry is None:
-                entry = {}
-            elif not isinstance(entry, dict):
-                continue
-            # YAML may deserialize an unquoted key as a non-string (int,
-            # bool, etc.) -- a real registry key is always a string, so
-            # skip a non-string key entirely rather than coercing it (which
-            # could create an unintended match, e.g. a repo literally named
-            # "42" matching an int key 42) while still avoiding the .lower()
-            # crash that would otherwise drop every later entry's plugins.
-            if isinstance(key, str) and key.lower() in targets:
-                return _parse_plugin_items(entry.get("plugins"))
-            if any(r.lower() == target for r in _entry_repos(entry)):
-                return _parse_plugin_items(entry.get("plugins"))
+        layered = True
+        entry = _layered_entry(rows, target)
+        if entry is not None:
+            return _parse_plugin_items(entry["plugins"])
+    if not layered:
+        return None
+    # The views are authoritative for their anchors' own layers, so a miss
+    # consults only external topology documents, never the anchors' files.
+    external = {_path_key(anchor): docs for anchor, docs in _topologies()}
+    for document in _unique(doc for root in roots for doc in external.get(_path_key(root), ())):
+        refs = _document_plugins(_load_yaml(document / _RELATED_REL), {target}, target)
+        if refs is not None:
+            return refs
     return []

@@ -13,10 +13,11 @@ import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from plugin_activation import write_json_object_atomic
 
+from .managed_integrity import _tree_digest
 from .managed_runtime import (
     RECEIPT_NAME,
     ManagedRuntimeError,
@@ -36,7 +37,6 @@ from .managed_runtime import (
     _RootLock,
     _runtime_dir,
     _safe_directory,
-    _tree_digest,
     _walk_error,
     managed_runtime_root,
 )
@@ -50,7 +50,7 @@ if TYPE_CHECKING:
 
 def process_identity_domain() -> str:
     """Identify the OS PID authority, never a supervisor's configurable host alias."""
-    if os.name == "nt":
+    if sys.platform == "win32":
         import winreg
 
         with winreg.OpenKey(
@@ -98,6 +98,7 @@ class CleanupResult:
     deleted: tuple[Path, ...]
     preserved: tuple[Path, ...]
     stale_leases: int
+    swept_debris: tuple[Path, ...] = ()
 
 
 def _digest(value: object) -> bool:
@@ -157,8 +158,12 @@ def _cell_owner(root: Path, cell: Path) -> Path:
 
 
 def _inspect_cell(
-    root: Path, cell: Path, authority: dict | None = None, *, deadline: float | None = None
-) -> dict:
+    root: Path,
+    cell: Path,
+    authority: dict[str, Any] | None = None,
+    *,
+    deadline: float | None = None,
+) -> dict[str, Any]:
     _cell_owner(root, cell)
     receipt = _read_metadata(root, cell / RECEIPT_NAME)
     schema = receipt.get("schema_version")
@@ -341,7 +346,7 @@ class ManagedRuntimeRetention(SelectionWithdrawal):
         self.group_exists = group_exists or _process_group_exists
         self.clock = clock
 
-    def _scope(self, receipt_dir: Path, registration_id: str) -> dict:
+    def _scope(self, receipt_dir: Path, registration_id: str) -> dict[str, Any]:
         domain = self.domain_source()
         if not _digest(domain) or not registration_id:
             raise ManagedRuntimeError("managed lease supervisor authority is unavailable")
@@ -351,7 +356,7 @@ class ManagedRuntimeRetention(SelectionWithdrawal):
             "registration_id": registration_id,
         }
 
-    def _reference(self, snapshot: ManagedLaunchSnapshot) -> dict:
+    def _reference(self, snapshot: ManagedLaunchSnapshot) -> dict[str, Any]:
         from .companion import _command_digest
 
         resolution = snapshot.resolution()
@@ -389,11 +394,11 @@ class ManagedRuntimeRetention(SelectionWithdrawal):
             "cells": cells,
         }
 
-    def _path(self, kind: str, identity: dict) -> Path:
+    def _path(self, kind: str, identity: dict[str, Any]) -> Path:
         parent = _safe_directory(self.root, ".retention", kind)
         return parent / f"{_canonical_digest(identity)}.json"
 
-    def _write(self, path: Path, record: dict) -> None:
+    def _write(self, path: Path, record: dict[str, Any]) -> None:
         _assert_safe_descendant(self.root, path, description="managed retention record")
         write_json_object_atomic(path, record)
 
@@ -438,7 +443,7 @@ class ManagedRuntimeRetention(SelectionWithdrawal):
 
     def _check_record(
         self, path: Path, kind: str, *, check_references: bool = True, deadline: float | None = None
-    ) -> tuple[dict, set[Path]]:
+    ) -> tuple[dict[str, Any], set[Path]]:
         record = _read_metadata(self.root, path)
         keys = (
             {"schema_version", "root", "scope", "selected", "rollback"}
@@ -609,7 +614,7 @@ class ManagedRuntimeRetention(SelectionWithdrawal):
         with self.withdraw_selection(registration_id, receipt_dir):
             pass
 
-    def _stale(self, record: dict, domain: str) -> bool:
+    def _stale(self, record: dict[str, Any], domain: str) -> bool:
         holder = record["holder"]
         if holder["domain"] != domain:
             return False
@@ -626,7 +631,7 @@ class ManagedRuntimeRetention(SelectionWithdrawal):
             )
         return True
 
-    def _launch_state(self, scope: dict) -> tuple[set[Path], set[Path]]:
+    def _launch_state(self, scope: dict[str, Any]) -> tuple[set[Path], set[Path]]:
         from .companion import ManagedLaunchSnapshot, companion_receipt_path
 
         receipt_dir = Path(scope["receipt_dir"])
@@ -842,8 +847,8 @@ class ManagedRuntimeRetention(SelectionWithdrawal):
         if not _digest(domain):
             raise ManagedRuntimeError("managed cleanup process authority is unavailable")
         protected: set[Path] = set()
-        stale: list[tuple[Path, str, dict]] = []
-        scopes: dict[str, dict] = {}
+        stale: list[tuple[Path, str, dict[str, Any]]] = []
+        scopes: dict[str, dict[str, Any]] = {}
         selected_scopes: set[str] = set()
         for kind in ("leases", "selections"):
             parent = root / ".retention" / kind
@@ -996,4 +1001,7 @@ class ManagedRuntimeRetention(SelectionWithdrawal):
                     continue
                 deleted.append(cell)
                 _remove_deletion_staging(root, staging)
-        return CleanupResult(tuple(deleted), tuple(sorted(protected)), removed_stale)
+        from .managed_retention_sweep import sweep_managed_debris
+
+        swept = sweep_managed_debris(root, clock=self.clock)
+        return CleanupResult(tuple(deleted), tuple(sorted(protected)), removed_stale, swept)

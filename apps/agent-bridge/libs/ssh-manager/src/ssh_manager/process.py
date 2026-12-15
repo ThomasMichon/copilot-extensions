@@ -28,7 +28,7 @@ PROCESS_CLEANUP_TIMEOUT = _TASKKILL_TIMEOUT + TERMINATE_GRACE + _KILL_WAIT
 class _ProcessCleanup:
     process: asyncio.subprocess.Process
     close: Callable[[], Awaitable[None]]
-    task: asyncio.Task[None] | None = None
+    task: asyncio.Future[None] | None = None
     redact: bool = False
 
 
@@ -43,6 +43,11 @@ def close_process_job(process: asyncio.subprocess.Process) -> bool:
         return False
     job.close()
     return True
+
+
+def take_process_job(process: asyncio.subprocess.Process) -> JobHandle | None:
+    """Transfer the original Job from ambient cleanup to an explicit retiring owner."""
+    return _OWNER_JOBS.pop(id(process), None)
 
 
 def redirected_ssh_env(
@@ -92,28 +97,40 @@ async def run_process_cleanup(
     entry = _CLEANUPS.get(id(process))
     if entry is None:
         return
-    if entry.task is None:
+    if entry.task is None or (
+        entry.task.done() and (entry.task.cancelled() or entry.task.exception() is not None)
+    ):
         entry.task = asyncio.ensure_future(
             redacted_body(
                 True, "process cleanup", lambda: _invoke_cleanup(entry.close),
                 passthrough=(TimeoutError, asyncio.TimeoutError),
             ) if entry.redact else entry.close()
         )
+    task = entry.task
     stage = "process cleanup"
     try:
         if not entry.redact:
             if timeout is None:
-                await asyncio.shield(entry.task)
+                await asyncio.shield(task)
             else:
-                await asyncio.wait_for(asyncio.shield(entry.task), timeout=timeout)
+                await asyncio.wait_for(asyncio.shield(task), timeout=timeout)
         elif timeout is None:
-            await await_task(True, stage, entry.task, log, passthrough=(TimeoutError,))
+            await await_task(True, stage, task, log, passthrough=(TimeoutError,))
         else:
-            await _await_redacted_bounded(stage, entry.task, timeout)
+            await _await_redacted_bounded(stage, task, timeout)
     except (TimeoutError, asyncio.TimeoutError):
-        pass
-    finally:
-        if entry.task.done() and _CLEANUPS.get(id(process)) is entry:
+        if timeout is None or (
+            task.done() and not task.cancelled() and task.exception() is not None
+        ):
+            raise
+    else:
+        if (
+            entry.task is task
+            and task.done()
+            and not task.cancelled()
+            and task.exception() is None
+            and _CLEANUPS.get(id(process)) is entry
+        ):
             del _CLEANUPS[id(process)]
 
 
@@ -122,7 +139,7 @@ async def _invoke_cleanup(close: Callable[[], Awaitable[None]]) -> None:
     await close()
 
 
-async def _await_redacted_bounded(stage: str, task: asyncio.Task[None], timeout: float) -> None:
+async def _await_redacted_bounded(stage: str, task: asyncio.Future[None], timeout: float) -> None:
     """Bounded, value-free wait on a redacted cleanup that it never cancels."""
     try:
         done, _ = await asyncio.wait({task}, timeout=timeout)

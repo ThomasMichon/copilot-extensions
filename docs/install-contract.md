@@ -36,6 +36,40 @@ retain pending conversion/qualification. Current native installers, generated
 adoption for this boundary; this documentation does not change their code or
 weaken their independent safety and durable-state contracts.
 
+### Automatic disposable-debris reclamation
+
+Whole-footprint retirement of superseded legacy `~/.agent-*` installations
+remains an explicit, dry-runnable maintenance action (`footprint` / `cleanup`).
+Separately, normal `agent-dispatch` retention (`ManagedRuntimeRetention.cleanup()`)
+and successful non-context-bound `worktree-manager update` runs perform bounded,
+fail-closed, non-fatal reclamation of strictly disposable runtime/installer
+debris:
+
+- Abandoned `managed-runtimes` / `mr` `.deleting`, `.staging`, and `.failed`
+  residue tracked by bucket-entry observation time (persistent
+  `.materialize-*.lock` files are never unlinked).
+- Superseded Manager `runtime-sources` / `manager-source` preparation caches
+  outside active `.construction-leases` and past the preparation window
+  (persistent `*-leases` directories are never removed).
+- Orphaned retired `snapshots/<version>` directories revalidated and detached
+  under `versioned_runtime` construction/retention/publication ownership.
+- Moved-aside `.venv.legacy-*` / `venv.legacy-*` / `current.legacy-*`
+  directories with no live process consumer or launcher reference.
+- Unreferenced legacy `managed-runtimes` schema-v2 cells (on `selector=new`,
+  preserving `.retention/selections`, live/foreign/process-group leases, local
+  launch receipts, and cross-domain transition-group snapshots) and retired
+  legacy `agent-index/engine` slots (honoring `versioned_runtime` canonical
+  references, selectors, `dev`, and newest-complete-slot fallback).
+- Unreferenced vendored `tool/` directories only when an external `uv` is on
+  `PATH`, the directory holds solely vendored `uv`/`uvx` binaries, and no
+  launcher, service script, engine launcher, or shim backup references it.
+
+Every pass refuses symlinks and Windows reparse points/junctions, enforces
+entry-count and monotonic wall-clock budgets across scanning and removal, keeps
+shared locks free of directory walks and recursive deletes, preserves protected
+SSH carriers and durable user state, and surfaces deferred filesystem errors
+without failing updates.
+
 Manager's separate `worktree-manager-install` frontdoor consumes an already
 prepared explicit application set, copies whole version slots, stages the
 complete selected dependency closure and then invokes full setup in dependency
