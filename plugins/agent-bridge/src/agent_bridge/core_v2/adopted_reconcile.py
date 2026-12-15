@@ -152,17 +152,30 @@ async def probe_adopted_turn_state(
     return None
 
 
-async def inspect_adopted_hosts_due(facade: CoreV2SessionFacade) -> list[str]:
+async def inspect_adopted_hosts_due(
+    facade: CoreV2SessionFacade,
+    *,
+    budget_seconds: float | None = None,
+) -> list[str]:
     """Inspect every due adopted ``core_v2`` Host concurrently under one budget.
 
     Mirrors :func:`agent_bridge.adopted_turn.inspect_due` for ``core_v2``:
-    - Clears stale marks on missing or ``STOPPED`` sessions.
+    - Clears stale marks on missing or ``STOPPED`` sessions (only when idle of lifecycle locks).
     - Skips sessions currently holding their turn lock, starting, stopping, or
       inside an inspection backoff window.
-    - Runs all due Host probes concurrently within ``adopted_turn.INSPECT_BUDGET_S``.
+    - Runs all due Host probes concurrently within ``min(INSPECT_BUDGET_S, budget_seconds)``.
+    - Cancels and drains all probe tasks before propagating cancellation.
     - Returns session IDs whose Host confirmed the adopted turn has ended.
     """
-    probes: dict[asyncio.Task[bool | None], tuple[str, Any, Any, Any, Any]] = {}
+    eff_budget = (
+        adopted_turn.INSPECT_BUDGET_S
+        if budget_seconds is None
+        else min(adopted_turn.INSPECT_BUDGET_S, float(budget_seconds))
+    )
+    if eff_budget <= 0.0:
+        return []
+
+    probes: dict[asyncio.Task[bool | None], tuple[str, Any, Any, Any, Any, int]] = {}
     for sid in sorted(_adopted_candidate_ids(facade)):
         rec = facade._registry.get(sid)
         actor = facade._engine.get_actor(sid)
@@ -185,25 +198,41 @@ async def inspect_adopted_hosts_due(facade: CoreV2SessionFacade) -> list[str]:
         holder = _backoff_holder(facade, sid, client)
         if adopted_turn.backed_off(holder):
             continue
+        stop_seq = facade._stop_seqs().get(sid, 0)
         probes[asyncio.ensure_future(probe_adopted_turn_state(facade, sid, actor))] = (
             sid,
             actor,
             driver,
             client,
             holder,
+            stop_seq,
         )
 
     if not probes:
         return []
 
-    done, pending = await asyncio.wait(probes, timeout=adopted_turn.INSPECT_BUDGET_S)
+    try:
+        done, pending = await asyncio.wait(probes, timeout=eff_budget)
+    except BaseException:
+        unfinished = [t for t in probes if not t.done()]
+        for task in unfinished:
+            task.cancel()
+        if unfinished:
+            with contextlib.suppress(BaseException):
+                await asyncio.wait(unfinished, timeout=adopted_turn._CANCEL_GRACE_S)
+        for task in probes:
+            if task.done() and not task.cancelled():
+                with contextlib.suppress(BaseException):
+                    task.exception()
+        raise
+
     for task in pending:
         task.cancel()
     if pending:
         await asyncio.wait(pending, timeout=adopted_turn._CANCEL_GRACE_S)
 
     settled: list[str] = []
-    for task, (sid, actor, driver, client, holder) in probes.items():
+    for task, (sid, actor, driver, client, holder, stop_seq) in probes.items():
         if task in done and not task.cancelled():
             try:
                 state = task.result()
@@ -211,12 +240,14 @@ async def inspect_adopted_hosts_due(facade: CoreV2SessionFacade) -> list[str]:
                 state = None
         else:
             state = None
-        # Discard stale probe results if the session's actor/driver changed or a
-        # lifecycle transition began while the probe was in flight.
+        # Discard stale probe results if the session's actor/driver/stop generation
+        # changed or a lifecycle transition began while the probe was in flight.
         cur_actor = facade._engine.get_actor(sid)
+        cur_driver = getattr(cur_actor, "driver", None) if cur_actor is not None else None
         if (
             cur_actor is not actor
-            or getattr(cur_actor, "driver", None) is not driver
+            or cur_driver is not driver
+            or facade._stop_seqs().get(sid, 0) != stop_seq
             or facade._is_starting(sid, actor=cur_actor)
             or facade._is_stopping(sid, actor=cur_actor)
         ):

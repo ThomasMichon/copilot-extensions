@@ -452,3 +452,106 @@ async def test_stop_completing_during_resume_adopted_inspection_does_not_reenabl
         assert rec.background_recovery_enabled is False
     finally:
         await facade.shutdown_core_v2()
+
+
+@pytest.mark.asyncio
+async def test_stale_resume_probe_does_not_clear_second_resume_adopted_mark(
+    tmp_path: Path,
+) -> None:
+    """If stop + second resume replaces the driver while an old resume probe awaits idle, keep the replacement's mark."""
+    from agent_bridge.core_v2.actor_types import SessionStoppedError
+
+    first_probe_entered = asyncio.Event()
+    release_first_probe = asyncio.Event()
+
+    class _TwoResumeHost(_InspectableHost):
+        async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+            self.inspect_calls += 1
+            if self.inspect_calls == 1:
+                first_probe_entered.set()
+                await release_first_probe.wait()
+                return {
+                    "state": "responsive",
+                    "snapshot": {"turn_in_flight": False, "turn_tracking_reliable": True},
+                }
+            # Second resume observes a busy Host.
+            return {
+                "state": "responsive",
+                "snapshot": {"turn_in_flight": True, "turn_tracking_reliable": True},
+            }
+
+    host = _TwoResumeHost(turn_in_flight=True, turn_tracking_reliable=True)
+    facade, _transport, _sent = _build_facade(tmp_path, host, sid="v2-second-resume")
+    try:
+        await facade.stop_session("v2-second-resume", force=True, reap_host=False)
+        first_resume = asyncio.create_task(facade.resume_session("v2-second-resume", drain=False))
+        await asyncio.wait_for(first_probe_entered.wait(), timeout=2.0)
+
+        # Concurrent stop + second resume completes with a busy replacement driver.
+        await facade.stop_session("v2-second-resume", force=True, reap_host=False)
+        second_view = await facade.resume_session("v2-second-resume", drain=False)
+        assert second_view.status is SessionStatus.RUNNING
+        assert "v2-second-resume" in facade._adopted_hosts
+
+        # First resume's stale idle probe returns: must NOT clear the replacement's _adopted_hosts entry!
+        release_first_probe.set()
+        with pytest.raises(SessionStoppedError):
+            await first_resume
+        assert "v2-second-resume" in facade._adopted_hosts
+        assert facade.get_session("v2-second-resume").status is SessionStatus.RUNNING
+    finally:
+        await facade.shutdown_core_v2()
+
+
+@pytest.mark.asyncio
+async def test_reattach_respects_exhausted_deadline_and_cancels_probes_on_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exhausted recovery timeout defers inspection to heartbeat; cancelling inspection cancels probes."""
+    from agent_bridge.core_v2 import facade_ops
+
+    probe_started = asyncio.Event()
+    probe_cancelled = asyncio.Event()
+
+    class _BlockingHost(_InspectableHost):
+        async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+            self.inspect_calls += 1
+            probe_started.set()
+            try:
+                await asyncio.sleep(30.0)
+            except asyncio.CancelledError:
+                probe_cancelled.set()
+                raise
+            return {"state": "responsive", "snapshot": {"turn_in_flight": False, "turn_tracking_reliable": True}}
+
+    host = _BlockingHost(turn_in_flight=True, turn_tracking_reliable=True)
+    facade, _transport, _sent = _build_facade(tmp_path, host, sid="v2-budget-cancel")
+    try:
+        # Advance facade_ops clock past deadline once attachment finishes so
+        # remaining_budget == 0.0 and inspection is deferred to the heartbeat.
+        clock = [100.0]
+        monkeypatch.setattr(facade_ops.time, "monotonic", lambda: clock[0])
+        orig_attach = facade._engine._reconciler._attach_fn
+
+        async def _slow_attach(*a: Any, **kw: Any) -> Any:
+            res = await orig_attach(*a, **kw)
+            clock[0] += 10.0
+            return res
+
+        facade._engine._reconciler._attach_fn = _slow_attach
+        reattached = await facade.reattach_session_hosts(remote_recovery_timeout=1.0)
+        assert reattached == 1
+        assert host.inspect_calls == 0
+        assert "v2-budget-cancel" in facade._adopted_hosts
+        assert facade.get_session("v2-budget-cancel").status is SessionStatus.RUNNING
+
+        # Cancelling an in-flight heartbeat inspection cancels and cleans up probe tasks.
+        hb = asyncio.create_task(facade.refresh_host_reapable())
+        await asyncio.wait_for(probe_started.wait(), timeout=2.0)
+        hb.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await hb
+        await asyncio.wait_for(probe_cancelled.wait(), timeout=2.0)
+    finally:
+        await facade.shutdown_core_v2()

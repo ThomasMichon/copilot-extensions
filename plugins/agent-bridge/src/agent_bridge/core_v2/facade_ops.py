@@ -273,11 +273,22 @@ class _FacadeOpsMixin:
         if actor.snapshot().state is SessionState.STOPPED:
             clear_adopted_turn_mark(facade, session_id)
             return False
+        stop_seq = facade._stop_seqs().get(session_id, 0)
         client = getattr(driver, "acp_client", None) if driver is not None else None
         if not has_unsettled_adopted_turn(facade, session_id, client=client):
             return False
 
         state = await probe_adopted_turn_state(facade, session_id, actor)
+        cur_actor = facade._engine.get_actor(session_id)
+        cur_driver = getattr(cur_actor, "driver", None) if cur_actor is not None else None
+        cur_client = getattr(cur_driver, "acp_client", None) if cur_driver is not None else None
+        if (
+            cur_actor is not actor
+            or cur_driver is not driver
+            or cur_client is not client
+            or facade._stop_seqs().get(session_id, 0) != stop_seq
+        ):
+            return True
         if state is False:
             clear_adopted_turn_mark(facade, session_id, client=client)
             return False
@@ -590,11 +601,15 @@ class _FacadeOpsMixin:
             )
             reattached += sum(1 for item in outcomes if item is True)
             if reattached > 0:
-                from .adopted_reconcile import inspect_adopted_hosts_due
+                remaining_budget = max(0.0, deadline - time.monotonic())
+                if remaining_budget > 0.0:
+                    from .adopted_reconcile import inspect_adopted_hosts_due
 
-                for settled_sid in await inspect_adopted_hosts_due(facade):
-                    facade._schedule_pending_drain(settled_sid)
-                    facade._schedule_managed_message_drain(settled_sid)
+                    for settled_sid in await inspect_adopted_hosts_due(
+                        facade, budget_seconds=remaining_budget,
+                    ):
+                        facade._schedule_pending_drain(settled_sid)
+                        facade._schedule_managed_message_drain(settled_sid)
 
         legacy_reattach = getattr(facade._legacy, "reattach_session_hosts", None)
         if callable(legacy_reattach):
