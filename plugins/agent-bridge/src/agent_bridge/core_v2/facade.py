@@ -795,7 +795,7 @@ class CoreV2SessionFacade(
             if allow_background_recovery is None
             else bool(allow_background_recovery)
         )
-        with self._stopping_scope(sid):
+        with self._stopping_scope(sid, dedup_key=dedup_key):
             if not reap_host:
                 if (
                     cancel_turn

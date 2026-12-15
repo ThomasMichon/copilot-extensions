@@ -1046,6 +1046,7 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
                     exc_info=True,
                 )
 
+    await cancel_all_queued_resumes(mgr)
     release_own_host_claims(mgr)
 
     # Shutdown: disconnect SSH master connections (after sessions are stopped)

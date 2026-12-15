@@ -85,13 +85,40 @@ class _FacadeResumeMixin:
         task = self._queued_resume_tasks().get(session_id)
         return task is not None and not task.done()
 
+    def _active_stop_keys(self) -> dict[str, dict[str, int]]:
+        facade = cast("CoreV2SessionFacade", self)
+        return cast(
+            "dict[str, dict[str, int]]",
+            facade.__dict__.setdefault("_active_stop_key_counts", {}),
+        )
+
+    def _last_stop_keys(self) -> dict[str, str]:
+        facade = cast("CoreV2SessionFacade", self)
+        return cast(
+            "dict[str, str]",
+            facade.__dict__.setdefault("_last_stop_key_map", {}),
+        )
+
     @contextlib.contextmanager
-    def _stopping_scope(self, session_id: str) -> Iterator[None]:
+    def _stopping_scope(self, session_id: str, *, dedup_key: str | None = None) -> Iterator[None]:
         counts = self._stopping_counts()
         seqs = self._stop_seqs()
         events = self._stop_done_events()
+        active_keys = self._active_stop_keys().setdefault(session_id, {})
+        last_keys = self._last_stop_keys()
+        is_replay = (
+            dedup_key is not None
+            and (dedup_key in active_keys or last_keys.get(session_id) == dedup_key)
+        )
         counts[session_id] = counts.get(session_id, 0) + 1
-        seqs[session_id] = seqs.get(session_id, 0) + 1
+        if not is_replay:
+            seqs[session_id] = seqs.get(session_id, 0) + 1
+            if dedup_key is not None:
+                last_keys[session_id] = dedup_key
+            else:
+                last_keys.pop(session_id, None)
+        if dedup_key is not None:
+            active_keys[dedup_key] = active_keys.get(dedup_key, 0) + 1
         ev = events.get(session_id)
         if ev is None:
             ev = asyncio.Event()
@@ -100,6 +127,12 @@ class _FacadeResumeMixin:
         try:
             yield
         finally:
+            if dedup_key is not None:
+                krem = active_keys.get(dedup_key, 1) - 1
+                if krem <= 0:
+                    active_keys.pop(dedup_key, None)
+                else:
+                    active_keys[dedup_key] = krem
             rem = counts.get(session_id, 1) - 1
             if rem <= 0:
                 counts.pop(session_id, None)

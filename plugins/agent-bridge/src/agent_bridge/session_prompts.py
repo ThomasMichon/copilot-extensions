@@ -60,6 +60,19 @@ class SessionStoppingError(ValueError):
     code = SESSION_STOPPING
 
 
+def _require_not_stopped_or_stopping(session: Session) -> None:
+    """Reject STOPPING or STOPPED sessions (safe to re-run after an await)."""
+    sid = session.session_id
+    if is_session_stopping(session):
+        raise SessionStoppingError(
+            f"{SessionStoppingError.code}: Session {sid} is stopping; resume it first"
+        )
+    if cast(SessionStatus, session.status) is SessionStatus.STOPPED:
+        raise SessionStoppedError(
+            f"{SessionStoppedError.code}: Session {sid} is stopped; resume it first"
+        )
+
+
 class SessionNotRunningError(ValueError):
     """A ``no_resume`` prompt reached a session whose client isn't running (a
     crash, not a stop): nothing can take the notice, but the session still needs
@@ -159,14 +172,7 @@ class _SessionPromptMixin:
         if prompt_fenced(self, session_id):
             raise ValueError("exact_stop_requires_resume: Exact stop requires explicit resume")
         assert_prompt_allowed(self._db, session_id, delivery_id)
-        if is_session_stopping(session):
-            raise SessionStoppingError(
-                f"{SessionStoppingError.code}: Session {session_id} is stopping; resume it first"
-            )
-        if session.status == SessionStatus.STOPPED:
-            raise SessionStoppedError(
-                f"{SessionStoppedError.code}: Session {session_id} is stopped; resume it first"
-            )
+        _require_not_stopped_or_stopping(session)
         if session.status != SessionStatus.IDLE:
             raise ValueError(f"Session {session_id} is {session.status.value}, not idle")
         require_admissible(session, epoch)
@@ -174,6 +180,7 @@ class _SessionPromptMixin:
         # first (below), and the recovered Host's turn is checked after that.
         if self._client_running(session) and await self._hosted_turn_live(session):
             raise AdoptedTurnBusyError(f"Session {session_id} is running, not idle")
+        _require_not_stopped_or_stopping(session)
         require_admissible(session, epoch)
         native_owner = session._native_turn_transport
         if native_owner is not None:
@@ -413,14 +420,7 @@ class _SessionPromptMixin:
         # A turn a reattached Host still runs is live, though no local task
         # owns it. A disconnected client's Host is checked after its recovery.
         adopted_live = self._client_running(session) and await self._hosted_turn_live(session)
-        if is_session_stopping(session):
-            raise SessionStoppingError(
-                f"{SessionStoppingError.code}: Session {session_id} is stopping; resume it first"
-            )
-        if session.status == SessionStatus.STOPPED:
-            raise SessionStoppedError(
-                f"{SessionStoppedError.code}: Session {session_id} is stopped; resume it first"
-            )
+        _require_not_stopped_or_stopping(session)
         if (not no_resume and admissible(session, epoch) and not adopted_live
                 and session.status == SessionStatus.IDLE
                 and self._is_over_critical(session)
