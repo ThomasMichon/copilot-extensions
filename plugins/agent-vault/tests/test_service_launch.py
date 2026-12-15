@@ -59,24 +59,23 @@ def test_start_service_launches_through_spawn_service(
     monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]], windows: bool,
 ) -> None:
     monkeypatch.setattr(cli, "IS_WINDOWS", windows)
-    assert cli.start_service(4242) is True
+    assert cli.start_service(0) is True
     # Always in the foreground: spawn_daemon already detached it, and POSIX's
     # self-daemonize would move it to HOME with its output on /dev/null.
-    assert recorded_spawns == [["--tcp-port", "4242", "--foreground"]]
+    assert recorded_spawns == [["--tcp-port", "0", "--foreground"]]
 
 
-@pytest.mark.parametrize("configured_port,source,explicit,expected", [
-    (19999, "default", None, 0),
-    (19999, "global", None, 0),
-    (19999, "repo", None, 0),
-    (4242, "env", None, 4242),
-    (4242, "repo", None, 4242),
-    (19999, "default", 4343, 4343),
-    (19999, "default", 0, 0),
+@pytest.mark.parametrize("configured_port,source,explicit", [
+    (19999, "default", None),
+    (19999, "global", None),
+    (19999, "repo", None),
+    (4242, "env", None),
+    (4242, "repo", None),
+    (19999, "default", 0),
 ])
-def test_daemon_bind_default_does_not_change_client_context(
+def test_daemon_bind_default_always_uses_dynamic_loopback_port(
     monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]],
-    configured_port: int, source: str, explicit: int | None, expected: int,
+    configured_port: int, source: str, explicit: int | None,
 ) -> None:
     from types import SimpleNamespace
 
@@ -86,12 +85,25 @@ def test_daemon_bind_default_does_not_change_client_context(
         lambda: SimpleNamespace(port=configured_port, sources={"port": source}),
     )
     assert cli.start_service(explicit)
-    assert recorded_spawns == [["--tcp-port", str(expected), "--foreground"]]
+    assert recorded_spawns == [["--tcp-port", "0", "--foreground"]]
 
 
-@pytest.mark.parametrize("value", ["-1", "65536", "1.5", " 0", "０", ""])
+@pytest.mark.parametrize("static_port", [1, 4242, 19999])
+def test_static_port_args_refuse_before_launch(
+    recorded_spawns: list[list[str]], static_port: int,
+) -> None:
+    with pytest.raises(ValueError, match="Static TCP ports are not supported"):
+        cli.start_service(static_port)
+    with pytest.raises(ValueError, match="Static TCP ports are not supported"):
+        cli.ensure_service(static_port)
+    assert recorded_spawns == []
+
+
+@pytest.mark.parametrize("value", ["-1", "1", "4343", "19999", "65536", "1.5", " 0", "０", ""])
+@pytest.mark.parametrize("explicit_port", [None, 0])
 def test_invalid_daemon_bind_default_refuses_before_launch(
-    monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]], value: str,
+    monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]],
+    value: str, explicit_port: int | None,
 ) -> None:
     from types import SimpleNamespace
 
@@ -101,8 +113,32 @@ def test_invalid_daemon_bind_default_refuses_before_launch(
         lambda: SimpleNamespace(port=19999, sources={"port": "default"}),
     )
     with pytest.raises(ValueError, match="AGENT_VAULT_BIND_PORT"):
-        cli.start_service()
+        cli.start_service(explicit_port)
     assert recorded_spawns == []
+
+
+def test_invocation_contract_distinguishes_dynamic_loopback_only_capability() -> None:
+    from agent_vault.invocation import invocation_contract
+
+    capabilities = set(invocation_contract()["capabilities"])
+    assert "dynamic-loopback-only-v1" in capabilities
+    assert "daemon-bind-default-v1" in capabilities
+    # Older runtimes advertising only daemon-bind-default-v1 must not qualify.
+    legacy_capabilities = {"daemon-bind-default-v1"}
+    assert "dynamic-loopback-only-v1" not in legacy_capabilities
+
+
+def test_parse_service_arguments_rejects_static_tcp_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_vault import service_arguments
+
+    monkeypatch.setattr("sys.argv", ["agent-vault-service", "--tcp-port", "0"])
+    assert service_arguments.parse_service_arguments().tcp_port == 0
+    monkeypatch.setattr("sys.argv", ["agent-vault-service", "--tcp-port", "19999"])
+    with pytest.raises(SystemExit) as exc:
+        service_arguments.parse_service_arguments()
+    assert exc.value.code == 2
 
 
 def test_start_service_waits_for_credential_work_admission(
@@ -117,9 +153,9 @@ def test_start_service_waits_for_credential_work_admission(
         return response
 
     monkeypatch.setattr(cli, "send_command", ping)
-    assert cli.start_service(4242)
+    assert cli.start_service(0)
     assert len(seen) == 2
-    assert recorded_spawns == [["--tcp-port", "4242", "--foreground"]]
+    assert recorded_spawns == [["--tcp-port", "0", "--foreground"]]
 
 
 @pytest.mark.parametrize("eventually_ready", (True, False))
@@ -133,7 +169,7 @@ def test_ensure_waits_for_transition_without_spawning_a_duplicate(
         return {"ok": True, "accepting_work": eventually_ready and len(calls) >= 3}
 
     monkeypatch.setattr(cli, "send_command", ping)
-    assert cli.ensure_service(4242) is eventually_ready
+    assert cli.ensure_service(0) is eventually_ready
     assert len(calls) == (3 if eventually_ready else 21)
     assert recorded_spawns == []
 
