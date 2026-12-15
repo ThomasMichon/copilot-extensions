@@ -198,6 +198,134 @@ def test_selected_but_unready_application_waits_without_duplicate_launch(
     assert state.launches == []
 
 
+def test_default_source_start_timeout_survives_cold_windows_venv_startup(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A newly built venv taking >30s (e.g. 40s) succeeds under the default timeout."""
+    _, state, core, source_start = runtime
+    assert 90.0 <= source_start.DEFAULT_SOURCE_START_TIMEOUT_S < 180.0
+    now = [0.0]
+    state.ready = False
+
+    def slow_launch(argv: list[str], **options: Any) -> SimpleNamespace:
+        state.launches.append((argv, options))
+        state.endpoint = Endpoint(
+            bind="127.0.0.1", port=int(argv[-1]), pid=21, generation=2,
+            version=GENERATION, process_start_time="21",
+        )
+        return SimpleNamespace(pid=21, poll=lambda: None)
+
+    def advance(_seconds: float) -> None:
+        now[0] += 10.0
+        if now[0] >= 40.0:
+            state.ready = True
+
+    core._launch_bridge_daemon = slow_launch
+    monkeypatch.setattr(source_start, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=advance,
+    ))
+    assert source_start.start_selected_source()
+    assert now[0] == 40.0
+
+
+def test_source_start_fails_fast_when_spawned_child_exits_early(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, state, core, source_start = runtime
+    state.ready = False
+
+    def crashing_launch(argv: list[str], **options: Any) -> SimpleNamespace:
+        state.launches.append((argv, options))
+        return SimpleNamespace(pid=22, poll=lambda: 1)
+
+    core._launch_bridge_daemon = crashing_launch
+    monkeypatch.setattr(source_start, "time", SimpleNamespace(
+        monotonic=lambda: 0.0,
+        sleep=lambda _: pytest.fail("must fail fast when child exits instead of sleeping"),
+    ))
+    assert not source_start.start_selected_source()
+    err = capsys.readouterr().err
+    assert "exited before becoming ready" in err
+    assert "pid=22" in err and "exit_code=1" in err
+
+
+def test_source_start_timeout_emits_diagnostic_on_stderr(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, state, core, source_start = runtime
+    state.ready = False
+    now = [0.0]
+
+    def hung_launch(argv: list[str], **options: Any) -> SimpleNamespace:
+        state.launches.append((argv, options))
+        return SimpleNamespace(pid=23, poll=lambda: None)
+
+    def advance(_seconds: float) -> None:
+        now[0] += 1.0
+
+    core._launch_bridge_daemon = hung_launch
+    monkeypatch.setattr(source_start, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=advance,
+    ))
+    assert not source_start.start_selected_source(timeout=2.0)
+    err = capsys.readouterr().err
+    assert "did not become ready within 2.0s" in err
+    assert "pid=23" in err and "child_exit_code=None" in err
+
+
+def test_source_start_renews_ensure_lock_across_overlapping_start_past_30s(
+    runtime: Runtime, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Overlapping callers arriving past 30s cannot steal the ensure lock and launch a duplicate."""
+    import os
+    import time as real_time
+    from agent_bridge.service_process_cli import _acquire_ensure_lock, _release_ensure_lock
+
+    _, state, core, source_start = runtime
+    configuration = Path(core._INSTALL_DIR)
+    lock = configuration / "ensure.lock"
+    monkeypatch.setattr(main, "_ENSURE_LOCK", str(lock))
+    core._ENSURE_LOCK = str(lock)
+    core._acquire_ensure_lock = _acquire_ensure_lock
+    core._release_ensure_lock = _release_ensure_lock
+    now = [0.0]
+    state.ready = False
+    overlap_checked = [False]
+
+    def slow_launch(argv: list[str], **options: Any) -> SimpleNamespace:
+        state.launches.append((argv, options))
+        state.endpoint = Endpoint(
+            bind="127.0.0.1", port=int(argv[-1]), pid=24, generation=2,
+            version=GENERATION, process_start_time="24",
+        )
+        return SimpleNamespace(pid=24, poll=lambda: None)
+
+    def advance(_seconds: float) -> None:
+        now[0] += 10.0
+        if now[0] == 20.0:
+            # Backdate mtime past _ENSURE_BACKOFF_S (30s) before the next renewal tick.
+            stale = real_time.time() - (main._ENSURE_BACKOFF_S + 5.0)
+            os.utime(lock, (stale, stale))
+        elif now[0] == 30.0:
+            # The tick at t=20s renewed the lock; an overlapping caller arriving past 30s
+            # must see a live lock and must not launch a second daemon.
+            assert _acquire_ensure_lock() is None
+            assert not source_start.start_selected_source(timeout=0)
+            assert len(state.launches) == 1
+            overlap_checked[0] = True
+        elif now[0] >= 40.0:
+            state.ready = True
+
+    core._launch_bridge_daemon = slow_launch
+    monkeypatch.setattr(source_start, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=advance,
+    ))
+    assert source_start.start_selected_source()
+    assert overlap_checked[0] is True
+    assert len(state.launches) == 1
+    assert not lock.exists()
+
+
 def test_displaced_or_forwarded_selection_cannot_start_local_application(runtime: Runtime) -> None:
     root, state, core, source_start = runtime
     core._active_endpoint_is_forward = lambda: True
