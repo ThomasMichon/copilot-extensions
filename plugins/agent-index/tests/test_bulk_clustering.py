@@ -255,9 +255,22 @@ def test_pool_item_centroids_bounds_pending_buffer_for_mixed_and_scattered_items
     assert len(code_pooled) == 10
 
     prose_peak: list[int] = []
-    prose_pooled = store._vector_tables["prose"].pool_item_centroids(
+    prose_vt = store._vector_tables["prose"]
+    real_table = prose_vt._get_or_create_table()
+    search_calls = 0
+    real_search = real_table.search
+
+    def counted_search(*args: Any, **kwargs: Any) -> Any:
+        nonlocal search_calls
+        search_calls += 1
+        return real_search(*args, **kwargs)
+
+    real_table.search = counted_search
+    prose_pooled = prose_vt.pool_item_centroids(
         chunk_to_item, strict=True, max_pending_vectors=4, _peak_observer=prose_peak,
     )
+    # Strictly 1 chunk_id-only count scan + 1 vector scan (never quadratic!).
+    assert search_calls == 2
     assert prose_peak[0] <= 4
     assert len(prose_pooled) == 10
 
@@ -266,3 +279,46 @@ def test_pool_item_centroids_bounds_pending_buffer_for_mixed_and_scattered_items
         assert ref is not None
         assert np.array_equal(code_pooled[idx], ref.centroids["code"])
         assert np.array_equal(prose_pooled[idx], ref.centroids["prose"])
+
+
+def test_pool_item_centroids_enforces_hard_cap_on_oversized_single_item(
+    tmp_path: Path,
+) -> None:
+    """A single item with more chunks than max_pending_vectors never exceeds the RAM cap."""
+    config = IndexConfig(
+        data_dir=tmp_path / "data",
+        model_profiles={
+            "small": ModelProfile("small", "fixture-model", dim=4, table_name="vectors_small"),
+        },
+        cluster_enabled=True,
+    )
+    config.ensure_dirs()
+    store = MultiModelStore(config.lance_dir)
+    for profile in config.model_profiles.values():
+        store.register_model(profile)
+
+    rng = np.random.default_rng(7)
+    chunks = [
+        Chunk(f"line-{i}", "giant.md", "text", "markdown", i * 5 + 1, i * 5 + 5, "git:big")
+        for i in range(12)
+    ]
+    vecs = rng.normal(0.0, 1.0, size=(12, 4)).astype(np.float32)
+    # Insert out of line order to also verify canonical line-order reduction.
+    perm = [11, 0, 9, 2, 7, 4, 5, 6, 3, 8, 1, 10]
+    store.upsert("small", [chunks[i] for i in perm], vecs[perm])
+
+    grouped = store.content_store.all_item_chunk_meta(strict=True)
+    keys = sorted(grouped)
+    chunk_to_item: dict[str, tuple[int, int, float]] = {}
+    for idx, key in enumerate(keys):
+        for pos, (cid, _chash, lstart, lend) in enumerate(grouped[key]):
+            chunk_to_item[cid] = (idx, pos, float(max(lend - lstart + 1, 1)))
+
+    peak: list[int] = []
+    pooled = store._vector_tables["small"].pool_item_centroids(
+        chunk_to_item, strict=True, max_pending_vectors=3, _peak_observer=peak,
+    )
+    assert peak[0] <= 3
+    ref = store.item_representation("git:big", "giant.md", strict=True)
+    assert ref is not None
+    assert np.allclose(pooled[0], ref.centroids["small"], atol=1e-6)
