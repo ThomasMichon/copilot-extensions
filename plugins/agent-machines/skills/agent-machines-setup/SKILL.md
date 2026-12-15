@@ -51,23 +51,29 @@ description: >
 
 ## Install / update the runtime
 
-`agent-machines` is a runtime CLI (a venv plus a `~/.local/bin/agent-machines` <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
-binstub; on Windows the executable shim is `agent-machines.cmd`). The
-session-start hook reconciles the runtime only; it never runs machine-state
-`restore`. To (re)deploy the runtime from the source folder after a payload
-update:
+`agent-machines` is a runtime CLI (no daemon, no `sessionStart` hook) with a
+`~/.local/bin/agent-machines` binstub (on Windows, `.ps1` primary + `.cmd`
+fallback). <!-- marketplace-isolation: allow deployed-runtime-diagnostics -->
+
+- **Managed new-footprint host (`~/.copilot-extensions/apps/agent-machines/`):**
+  deployed and updated from a promoted footprint via
+  `install/new-footprint/bootstrap.{sh,ps1}` and `<repo> update` /
+  `worktree-manager update` (never from a raw `dev` checkout). Existing legacy
+  hosts migrate via `worktree-manager footprint migrate`.
+- **Legacy / standalone host (`~/.agent-machines/`):** to (re)deploy the
+  runtime explicitly from an installed payload or promoted source folder:
 
 ```
-# from the plugin's source dir (marketplace install path or a local checkout)
 scripts\init.ps1         # Windows
 scripts/init.sh          # Linux / WSL / macOS
 ```
 
+Reconciling the runtime never runs machine-state `restore` automatically.
+
 Verify:
 
 ```
-agent-machines version                    # inside an agent session
-<management-binstub-path> version            # outside a session
+agent-machines version                    # inside or outside an agent session
 ```
 
 ## Author a requirement package
@@ -245,8 +251,9 @@ Run `agent-machines validate` after authoring to catch conflicts.
 > where that config lives, in order:
 >
 > 1. **A bound knowledge/control repo**, if one is registered (check
->    `~/.agent-worktrees/config.yaml` / a project's own `config.yaml` for
->    `knowledge_repo`, or ask the operator). Author the package there, under
+>    `~/.copilot-extensions/registry/config.yaml` on the new footprint, or
+>    legacy `~/.agent-worktrees/config.yaml` / a project's own `config.yaml`,
+>    for `knowledge_repo`, or ask the operator). Author the package there, under
 >    its own `.copilot-extensions/agent-machines/all/` (fleet-wide) or
 >    `machines/<machine>/` (this machine only) -- see *Author a requirement
 >    package*.

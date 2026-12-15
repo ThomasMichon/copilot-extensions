@@ -19,6 +19,27 @@ plugins. It is the one piece that must work *before* the plugins do.
 > [#1165](https://github.com/ThomasMichon/copilot-extensions/issues/1165) and
 > [#1174](https://github.com/ThomasMichon/copilot-extensions/issues/1174).
 
+## Footprint and bootstrap paths
+
+- **New application footprint (primary, `~/.copilot-extensions/apps/worktree-manager/`):**
+  fresh machines onboard via `install/new-footprint/bootstrap.{sh,ps1}`
+  ([New-footprint machine onboarding](../docs/new-footprint-bootstrap.md); requires
+  Git and `uv` on `PATH`), installing from a **promoted footprint** (promoted
+  `main` release or opted-in constant-target local promoted footprint via
+  `tools/local_promoted_footprint.py`). Manager configuration lives in
+  `~/.copilot-extensions/apps/worktree-manager/config.toml` and the suite
+  registry lives in `~/.copilot-extensions/registry/`.
+- **Migrating an existing legacy machine:** run
+  `worktree-manager footprint migrate` ([Footprint migration runbook](../docs/footprint-migration.md))
+  to switch from `~/.<app>/` to `~/.copilot-extensions/apps/<app>/` without
+  stopping SSH or active Copilot sessions (supports `--rollback`).
+- **Legacy footprint compatibility (`~/.worktree-manager/`):**
+  `worktree-manager/bootstrap.{sh,ps1}` remains intact and functional for
+  machines where `~/.copilot-extensions/install-footprint` is unset or `legacy`.
+- **Zero-install verification:** from a local `copilot-extensions` checkout
+  root, run `python3 tools/runtime_smoke_test.py` (locally or with
+  `--ssh <alias>`) to verify CLI aliases, services, Picker TUI, and launch plans.
+
 ## Bare entry and first-run diagnostics
 
 The [automatic-update provider primitives](docs/automatic-update-provider.md)
