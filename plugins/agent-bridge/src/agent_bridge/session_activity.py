@@ -251,6 +251,12 @@ def _is_stop_agent_tool(tool_title: str, raw_input: Any) -> bool:
     )
 
 
+_REPLAY_TERMINAL_TOOL_STATUSES = frozenset({
+    "completed", "complete", "success", "succeeded",
+    "failed", "error", "cancelled", "canceled",
+})
+
+
 class SessionActivityTracker:
     """Tracks in-process async work observed from settled ACP tool outputs.
 
@@ -326,7 +332,7 @@ class SessionActivityTracker:
                         prev_t, prev_in = starts.get(tc_id, ("", None))
                         eff_t = upd_title if isinstance(upd_title, str) and upd_title else prev_t
                         eff_in = upd_raw_in if upd_raw_in is not None else prev_in
-                        if st in {"completed", "failed", "error", "cancelled", "canceled"}:
+                        if st in _REPLAY_TERMINAL_TOOL_STATUSES:
                             starts.pop(tc_id, None)
                             raw_content = data.get("content")
                             content_list = [str(c) for c in raw_content] if isinstance(raw_content, list) else None

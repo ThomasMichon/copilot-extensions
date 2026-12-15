@@ -1224,6 +1224,16 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     assert replayed.active_schedules == ["77"]
     assert replayed.active_background_shells == ["sh-cross"]
 
+    # Replay recognizes all live terminal status aliases (complete, success, succeeded).
+    ev_aliases = EventLog()
+    for idx, alias in enumerate(("complete", "success", "succeeded")):
+        tc_id = f"alias-{idx}"
+        ev_aliases.append("tool_call_start", {"tool_call_id": tc_id, "title": "view", "raw_input": {"path": "x"}})
+        ev_aliases.append("tool_call_update", {"tool_call_id": tc_id, "status": alias, "content": [], "raw_output": "ok"})
+    c_alias = AcpClient()
+    restore_client_activity_from_event_log(c_alias, ev_aliases)
+    assert c_alias._activity.pending_tool_starts == {}
+
     # 3. Unresolved local _pending_permission_future and remote _remote_answers permission block quiescence.
     loop = _asyncio.get_running_loop()
     sess = Session(session_id="perm-s1", name="perm-s1", target=SpawnTarget(type="local", cwd=str(tmp_path)))
