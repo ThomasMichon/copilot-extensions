@@ -373,3 +373,69 @@ def test_deploy_lease_dry_run_project_routing_handoff_and_prune_guards(
     assert newer.lease_id != ""
     assert path_a.is_file()
 
+
+def test_standing_override_protection_nested_prune_windows_argv_and_interleaving(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import _deploy_lease_ops as ops
+    from plugin_resolve import write_promoted_footprint_lease
+
+    # 1. Windows CommandLineToArgvW parsing strips outer quotes on executable & args cleanly.
+    parsed = ops.split_command_line(
+        '"C:\\Program Files\\Suite\\suite.exe" update --flag "value with spaces" "a \\"quoted\\" arg"',
+        windows=True,
+    )
+    assert parsed == [
+        "C:\\Program Files\\Suite\\suite.exe",
+        "update",
+        "--flag",
+        "value with spaces",
+        'a "quoted" arg',
+    ]
+
+    _setup_worktrees(tmp_path, monkeypatch)
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+    standing = _make_footprint(suite_root / "worktree-footprints" / "standing-slot", commit="1" * 40)
+    other = _make_footprint(suite_root / "worktree-footprints" / "other-slot", commit="2" * 40)
+    nested = _make_footprint(suite_root / "worktree-footprints" / "group" / "nested-wt", commit="3" * 40)
+    (suite_root / PROMOTED_OVERRIDE_FILE_NAME).write_text(
+        json.dumps({"schema": "copilot-extensions.promoted-footprint-override", "version": 1, "path": str(standing)}),
+        encoding="utf-8",
+    )
+
+    # 2. Acquire refuses --staging-dir resolving to the standing override.
+    rc, err_same = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(standing), "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc == 1 and "standing override" in err_same["error"]
+
+    # 3. Pruning refuses standing override even when a newer active lease points elsewhere.
+    write_promoted_footprint_lease(
+        path=other, owner_ref="host-a/demo-repo/wt-b", worktree_id="wt-b", ttl_seconds=600.0, root=suite_root,
+    )
+    prune_standing = deploy_lease._safe_prune_staging_dir(standing, suite_root)
+    assert prune_standing["pruned"] is False and prune_standing["reason"] == "selected_as_standing_override"
+    assert standing.is_dir()
+
+    # 4. Pruning refuses nested staging directories below worktree-footprints/.
+    prune_nested = deploy_lease._safe_prune_staging_dir(nested, suite_root)
+    assert prune_nested["pruned"] is False and prune_nested["reason"] == "nested_staging_path_unsupported"
+    assert nested.is_dir()
+
+    # 5. Interleaving: if staging disappears before acquire enters promoted_lease_lock,
+    #    acquire fails cleanly and never publishes a dangling lease.
+    vanish = _make_footprint(suite_root / "worktree-footprints" / "vanish-slot", commit="4" * 40)
+    assert deploy_lease._safe_prune_staging_dir(vanish, suite_root)["pruned"] is True
+    rc_vanish, res_vanish = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(vanish), "--force", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc_vanish == 1 and "does not exist" in res_vanish["error"]
+    current = read_promoted_footprint_lease(suite_root)
+    assert current is not None and current.path.resolve() == other.resolve()
+
+

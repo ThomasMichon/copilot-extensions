@@ -350,6 +350,12 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
         if raw_staging
         else default_promoted_staging_dir(wt_id, root=suite_root)
     )
+    standing_root = _ops.read_standing_override_path(suite_root)
+    if standing_root is not None and staging_dir.resolve(strict=False) == standing_root:
+        raise DeployLeaseError(
+            f"Staging directory {staging_dir} resolves to the host's standing override; "
+            "use an isolated alternate folder so release/expiry restores the standing source"
+        )
     reason = getattr(args, "reason", None)
     force = bool(getattr(args, "force", False))
     dry_run = bool(getattr(args, "dry_run", False))
@@ -435,15 +441,12 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
             uv=getattr(args, "uv", None),
         )
 
-    validated = resolve_promoted_marketplace_override(explicit=staging_dir)
-    if validated is None:
-        raise DeployLeaseError(f"Staging directory {staging_dir} is not a valid promoted footprint")
-    if source_commit is None:
-        source_commit = validated.source_commit
-
     displaced_prior: PromotedFootprintLease | None = None
     expired_self_lease_id: str | None = None
     prior_for_rollback: PromotedFootprintLease | None = None
+    # Validate staging_dir AND publish the lease inside the same promoted_lease_lock critical
+    # section so a concurrent `release --prune-staging` cannot delete staging_dir between
+    # validation and lease publication.
     with promoted_lease_lock(suite_root):
         prior = read_promoted_footprint_lease(suite_root)
         prior_for_rollback = prior
@@ -453,6 +456,11 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
                 f"Deploy lease is already held by {prior.owner_ref} "
                 f"(lease_id={prior.lease_id}, expires {prior.expires_at}); pass --force to take over"
             )
+        validated = resolve_promoted_marketplace_override(explicit=staging_dir)
+        if validated is None:
+            raise DeployLeaseError(f"Staging directory {staging_dir} is not a valid promoted footprint")
+        if source_commit is None:
+            source_commit = validated.source_commit
         if prior is not None and same_owner and prior.is_expired():
             expired_self_lease_id = prior.lease_id
         if prior is not None and not same_owner:

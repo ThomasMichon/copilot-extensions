@@ -162,13 +162,12 @@ def read_active_lease_path(
     return candidate
 
 
-def read_override_config_path(
-    config_root: Path,
+def read_override_config_file(
+    path: Path,
     *,
     error_type: type[ValueError],
 ) -> Path | None:
-    """Read ``<config_root>/promoted-footprint-override.json``; return ``None`` if absent."""
-    path = config_root / OVERRIDE_FILE_NAME
+    """Read an override JSON file at ``path``; return ``None`` if absent (before symlink checks)."""
     try:
         metadata = path.stat(follow_symlinks=False)
     except FileNotFoundError:

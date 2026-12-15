@@ -9,19 +9,91 @@ from pathlib import Path
 import secrets
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from typing import Any
 
+import agent_procutil
 from plugin_resolve import (
+    PROMOTED_OVERRIDE_ENV,
+    PROMOTED_OVERRIDE_FILE_NAME,
     PROMOTED_WORKTREE_FOOTPRINTS_DIR,
     active_promoted_footprint_lease,
-    configured_promoted_footprint_root,
     promoted_lease_lock,
 )
 
 from . import promoted_footprint_overlay as pfo
+
+
+def split_command_line(command: str, *, windows: bool | None = None) -> list[str]:
+    """Split a CLI command string, handling Windows quoted paths and ``\"`` escapes cleanly."""
+    is_win = (sys.platform == "win32") if windows is None else windows
+    if not is_win:
+        return shlex.split(command, posix=True)
+    # Standard Windows CommandLineToArgvW / MSVC CRT argv parsing rules.
+    args: list[str] = []
+    i = 0
+    n = len(command)
+    while i < n:
+        while i < n and command[i] in " \t\r\n":
+            i += 1
+        if i >= n:
+            break
+        buf: list[str] = []
+        in_quotes = False
+        while i < n:
+            ch = command[i]
+            if not in_quotes and ch in " \t\r\n":
+                break
+            if ch == "\\":
+                slashes = 0
+                while i < n and command[i] == "\\":
+                    slashes += 1
+                    i += 1
+                if i < n and command[i] == '"':
+                    buf.append("\\" * (slashes // 2))
+                    if slashes % 2 == 1:
+                        buf.append('"')
+                        i += 1
+                    else:
+                        in_quotes = not in_quotes
+                        i += 1
+                else:
+                    buf.append("\\" * slashes)
+            elif ch == '"':
+                if in_quotes and i + 1 < n and command[i + 1] == '"':
+                    buf.append('"')
+                    i += 2
+                else:
+                    in_quotes = not in_quotes
+                    i += 1
+            else:
+                buf.append(ch)
+                i += 1
+        args.append("".join(buf))
+    return args
+
+
+def read_standing_override_path(suite_root: Path) -> Path | None:
+    """Read ``<suite_root>/promoted-footprint-override.json`` directly, ignoring leases/env."""
+    cfg_file = suite_root / PROMOTED_OVERRIDE_FILE_NAME
+    try:
+        info = cfg_file.stat(follow_symlinks=False)
+    except OSError:
+        return None
+    if stat.S_ISLNK(info.st_mode) or not stat.S_ISREG(info.st_mode) or info.st_size > 65536:
+        return None
+    try:
+        parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    raw = parsed.get("path") if isinstance(parsed, dict) else None
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    candidate = Path(raw.strip()).expanduser()
+    return candidate.resolve(strict=False) if candidate.is_absolute() else None
 
 
 def resolve_git_head(checkout: Path, error_type: type[RuntimeError]) -> str:
@@ -30,12 +102,13 @@ def resolve_git_head(checkout: Path, error_type: type[RuntimeError]) -> str:
         capture_output=True,
         text=True,
         check=False,
+        **agent_procutil.no_window_kwargs(),
     )
     if proc.returncode != 0 or not proc.stdout.strip():
         raise error_type(
             f"Cannot resolve HEAD commit in source checkout {checkout}: {proc.stderr.strip()}"
         )
-    return proc.stdout.strip()
+    return str(proc.stdout).strip()
 
 
 def resolve_producer_checkout(
@@ -101,7 +174,13 @@ def run_local_promotion(
         uv=uv,
         error_type=error_type,
     )
-    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        check=False,
+        **agent_procutil.no_window_kwargs(),
+    )
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
         raise error_type(f"Local promotion into {staging_dir} failed: {detail[:600]}")
@@ -121,10 +200,16 @@ def run_update_and_overlays(
 ) -> dict[str, Any]:
     result: dict[str, Any] = {}
     if update_cmd:
-        argv = shlex.split(update_cmd, posix=(sys.platform != "win32"))
+        argv = split_command_line(update_cmd)
         if not argv:
             raise error_type("--update-cmd must be non-empty")
-        proc = subprocess.run(argv, capture_output=True, text=True, check=False)
+        proc = subprocess.run(
+            argv,
+            capture_output=True,
+            text=True,
+            check=False,
+            **agent_procutil.no_window_kwargs(),
+        )
         result["update"] = {
             "command": argv,
             "returncode": proc.returncode,
@@ -201,6 +286,12 @@ def safe_prune_staging_dir(
             "reason": "outside_worktree_footprints_root",
             "path": str(staging_dir),
         }
+    if resolved_target.parent != allowed_parent:
+        return {
+            "pruned": False,
+            "reason": "nested_staging_path_unsupported",
+            "path": str(resolved_target),
+        }
     modules = (load_footprint_liveness_modules if loader is None else loader)()
     if modules is None:
         return {
@@ -216,9 +307,16 @@ def safe_prune_staging_dir(
         active_lease = active_promoted_footprint_lease(suite_root)
         if active_lease is not None and active_lease.path.resolve(strict=False) == resolved_target:
             return {"pruned": False, "reason": "reacquired_by_active_lease", "path": str(resolved_target)}
-        effective_root = configured_promoted_footprint_root(root=suite_root)
-        if effective_root is not None and effective_root.resolve(strict=False) == resolved_target:
+        standing_root = read_standing_override_path(suite_root)
+        if standing_root is not None and standing_root == resolved_target:
             return {"pruned": False, "reason": "selected_as_standing_override", "path": str(resolved_target)}
+        raw_env = os.environ.get(PROMOTED_OVERRIDE_ENV, "").strip()
+        if raw_env:
+            try:
+                if Path(raw_env).expanduser().resolve(strict=False) == resolved_target:
+                    return {"pruned": False, "reason": "selected_by_env_override", "path": str(resolved_target)}
+            except OSError:
+                pass
 
         deadline = time.monotonic() + 10.0
         try:
@@ -231,22 +329,23 @@ def safe_prune_staging_dir(
                 )
                 if resolved_target.name in held_staging:
                     return {"pruned": False, "reason": "referenced_by_live_process", "path": str(resolved_target)}
+                # For legacy generation-backed layouts, delegate reclamation to prune_inactive_entries
+                # so per-generation reader locks (.lease), Dekker .reclaiming markers, and session
+                # leases are honored; refuse root deletion if any generation remains.
                 gen_root = resolved_target / "generations"
                 if gen_root.is_dir():
-                    gen_names = frozenset(
-                        entry.name
-                        for entry in gen_root.iterdir()
-                        if entry.is_dir() and not entry.name.startswith(".")
+                    fs_mod.prune_inactive_entries(
+                        resolved_target,
+                        active_generation=None,
+                        retain_retired_seconds=0.0,
+                        deadline=deadline,
                     )
-                    if gen_names:
-                        held_gens = lv_mod.live_process_generations(
-                            resolved_target, gen_names, deadline=deadline,
-                        )
-                        if held_gens:
-                            return {"pruned": False, "reason": "generation_referenced_by_live_process", "path": str(resolved_target)}
-                        for gen_name in sorted(gen_names):
-                            if lv_mod.has_live_session_leases(resolved_target, gen_name, deadline=deadline):
-                                return {"pruned": False, "reason": "generation_held_by_session_lease", "path": str(resolved_target)}
+                    if gen_root.exists():
+                        return {
+                            "pruned": False,
+                            "reason": "legacy_generations_still_held",
+                            "path": str(resolved_target),
+                        }
                 reclaim_path = resolved_target.parent / f".{resolved_target.name}.reclaiming-{secrets.token_hex(4)}"
                 os.replace(str(resolved_target), str(reclaim_path))
         except Exception as exc:

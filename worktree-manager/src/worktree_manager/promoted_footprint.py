@@ -930,7 +930,34 @@ def parse_promoted_footprint_path(raw: str | Path, *, source: str = "promoted-fo
 
 
 def _read_override_config(path: Path) -> Path | None:
-    return _lease.read_override_config_path(path.parent, error_type=PromotedFootprintError)
+    return _lease.read_override_config_file(path, error_type=PromotedFootprintError)
+
+
+def resolve_promoted_footprint_override_path(
+    *,
+    explicit: str | Path | None = None,
+    root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+) -> Path | None:
+    """Resolve the configured override/lease target path without validating its directory contents.
+
+    Precedence: explicit CLI path > ``COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT`` env var
+    > active unexpired ``<root>/promoted-footprint-lease.json``
+    > ``<root>/promoted-footprint-override.json`` (default ``~/.copilot-extensions``).
+    """
+    if explicit is not None:
+        return parse_promoted_footprint_path(explicit, source="--promoted-footprint")
+    environ = os.environ if env is None else env
+    raw_env = environ.get(OVERRIDE_ENV)
+    if raw_env is not None and raw_env != "":
+        return parse_promoted_footprint_path(raw_env, source=OVERRIDE_ENV)
+    config_root = default_override_root() if root is None else Path(root)
+    candidate = _lease.read_active_lease_path(config_root, error_type=PromotedFootprintError)
+    if candidate is not None:
+        return candidate
+    return _lease.read_override_config_file(
+        config_root / OVERRIDE_FILE_NAME, error_type=PromotedFootprintError,
+    )
 
 
 def resolve_promoted_footprint_override(
@@ -940,28 +967,9 @@ def resolve_promoted_footprint_override(
     env: Mapping[str, str] | None = None,
     deadline: float | None = None,
 ) -> tuple[Path, dict[str, Any]] | None:
-    """Resolve and validate a machine-local promoted-footprint folder override.
-
-    Precedence: explicit CLI path > ``COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT`` env var
-    > active unexpired ``<root>/promoted-footprint-lease.json``
-    > ``<root>/promoted-footprint-override.json`` (default ``~/.copilot-extensions``).
-    Returns ``None`` when no override is configured; fails closed on any malformed,
-    missing, linked, or unvalidated override target.
-    """
+    """Resolve and validate a machine-local promoted-footprint folder override."""
     _remaining(deadline)
-    candidate: Path | None = None
-    if explicit is not None:
-        candidate = parse_promoted_footprint_path(explicit, source="--promoted-footprint")
-    else:
-        environ = os.environ if env is None else env
-        raw_env = environ.get(OVERRIDE_ENV)
-        if raw_env is not None and raw_env != "":
-            candidate = parse_promoted_footprint_path(raw_env, source=OVERRIDE_ENV)
-        else:
-            config_root = default_override_root() if root is None else Path(root)
-            candidate = _lease.read_active_lease_path(config_root, error_type=PromotedFootprintError)
-            if candidate is None:
-                candidate = _lease.read_override_config_path(config_root, error_type=PromotedFootprintError)
+    candidate = resolve_promoted_footprint_override_path(explicit=explicit, root=root, env=env)
     if candidate is None:
         return None
     metadata = validate_promoted_directory(candidate, deadline=deadline)

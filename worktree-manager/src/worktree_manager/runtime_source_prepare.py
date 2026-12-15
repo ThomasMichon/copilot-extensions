@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import agent_procutil
 
-from . import _promoted_footprint_lease, promoted_footprint
+from . import promoted_footprint
 from .runtime_application_inputs import prepare_application_inputs as prepare_application_inputs
 
 
@@ -236,56 +236,41 @@ def _load_local_promoted_fs(tool: Path) -> Any | None:
 def resolve_leased_promoted_override(
     tool: Path | None, *, root: Path | None = None, deadline: float,
 ) -> Iterator[tuple[Path, dict[str, Any], Path] | None]:
-    """Acquire the shared footprint lease BEFORE validating a configured promoted override."""
+    """Acquire the shared footprint lease BEFORE validating the selected promoted override."""
     from contextlib import ExitStack
 
-    raw_path: Path | None = None
-    raw_env = os.environ.get(promoted_footprint.OVERRIDE_ENV)
-    if raw_env is not None and raw_env != "":
-        try:
-            raw_path = promoted_footprint.parse_promoted_footprint_path(
-                raw_env, source=promoted_footprint.OVERRIDE_ENV,
-            )
-        except promoted_footprint.PromotedFootprintError:
-            raw_path = None
-    else:
-        cfg_root = promoted_footprint.default_override_root() if root is None else Path(root)
-        try:
-            raw_path = _promoted_footprint_lease.read_active_lease_path(
-                cfg_root, error_type=promoted_footprint.PromotedFootprintError,
-            )
-        except (OSError, promoted_footprint.PromotedFootprintError):
-            raw_path = None
-        if raw_path is None:
-            cfg_file = cfg_root / promoted_footprint.OVERRIDE_FILE_NAME
-            if os.path.lexists(cfg_file) and not cfg_file.is_symlink() and cfg_file.is_file():
-                try:
-                    parsed = json.loads(cfg_file.read_text(encoding="utf-8"))
-                    if isinstance(parsed, dict) and isinstance(parsed.get("path"), str):
-                        raw_path = promoted_footprint.parse_promoted_footprint_path(
-                            parsed["path"], source=promoted_footprint.OVERRIDE_FILE_NAME,
-                        )
-                except (OSError, ValueError, promoted_footprint.PromotedFootprintError):
-                    raw_path = None
-
+    module = _load_local_promoted_fs(tool) if tool is not None else None
     with ExitStack() as stack:
-        module = _load_local_promoted_fs(tool) if tool is not None else None
-        locked_root: Path | None = None
-        if raw_path is not None and module is not None and hasattr(module, "hold_footprint_lease"):
-            stack.enter_context(module.hold_footprint_lease(raw_path, exclusive=False, deadline=deadline))
-            locked_root = raw_path.resolve(strict=False)
-        override = promoted_footprint.resolve_promoted_footprint_override(root=root, deadline=deadline)
-        if override is None:
-            yield None
-            return
-        folder, metadata = override
-        if (
-            module is not None
-            and hasattr(module, "hold_footprint_lease")
-            and (locked_root is None or folder.resolve(strict=False) != locked_root)
-        ):
-            stack.enter_context(module.hold_footprint_lease(folder, exclusive=False, deadline=deadline))
-            metadata = promoted_footprint.validate_promoted_directory(folder, deadline=deadline)
+        folder: Path | None = None
+        for _attempt in range(3):
+            candidate = promoted_footprint.resolve_promoted_footprint_override_path(root=root)
+            if candidate is None:
+                yield None
+                return
+            attempt_stack = ExitStack()
+            try:
+                if module is not None and hasattr(module, "hold_footprint_lease"):
+                    attempt_stack.enter_context(
+                        module.hold_footprint_lease(candidate, exclusive=False, deadline=deadline)
+                    )
+                rechecked = promoted_footprint.resolve_promoted_footprint_override_path(root=root)
+                if rechecked is None:
+                    attempt_stack.close()
+                    yield None
+                    return
+                if rechecked.resolve(strict=False) == candidate.resolve(strict=False):
+                    stack.enter_context(attempt_stack)
+                    folder = candidate
+                    break
+                attempt_stack.close()
+            except Exception:
+                attempt_stack.close()
+                raise
+        if folder is None:
+            raise promoted_footprint.PromotedFootprintError(
+                "Promoted-footprint override target kept changing during lease acquisition"
+            )
+        metadata = promoted_footprint.validate_promoted_directory(folder, deadline=deadline)
         target = promoted_footprint.promoted_generation_root(folder, metadata)
         manifest = metadata.get("manifest")
         generation_dir = manifest.get("generation_dir") if isinstance(manifest, dict) else None

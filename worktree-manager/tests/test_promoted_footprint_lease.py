@@ -224,3 +224,41 @@ def test_runtime_source_prepare_locks_active_worktree_lease_footprint(
     assert leased.resolve() in locked_paths
     assert standing.resolve() not in locked_paths
 
+    # Lease expiry between candidate pick and recheck: MUST lock standing BEFORE validating it.
+    events: list[tuple[str, Path]] = []
+    real_validate = pf.validate_promoted_directory
+
+    def _recording_validate(directory: Path, *, deadline: float | None = None) -> dict[str, object]:
+        events.append(("validate", Path(directory).resolve()))
+        return real_validate(directory, deadline=deadline)
+
+    class _ExpirySimFS:
+        @staticmethod
+        @contextmanager
+        def hold_footprint_lease(
+            path: Path, *, exclusive: bool = False, deadline: float | None = None,
+        ) -> Iterator[Path]:
+            events.append(("lock", path.resolve()))
+            if path.resolve() == leased.resolve():
+                # Simulate lease expiring while first lock is acquired.
+                (cfg_root / LEASE_FILE_NAME).unlink(missing_ok=True)
+            yield path
+
+        @staticmethod
+        @contextmanager
+        def hold_generation_lease(
+            folder: Path, generation_dir: str, *, deadline: float | None = None,
+        ) -> Iterator[Path]:
+            yield folder / generation_dir
+
+    monkeypatch.setattr(rsp, "_load_local_promoted_fs", lambda _tool: _ExpirySimFS)
+    monkeypatch.setattr(pf, "validate_promoted_directory", _recording_validate)
+    with rsp.resolve_leased_promoted_override(Path("/fake/tool"), root=cfg_root, deadline=1e12) as res2:
+        assert res2 is not None
+        assert res2[0].resolve() == standing.resolve()
+    # Standing footprint was locked BEFORE validate_promoted_directory was ever called on it!
+    first_standing_lock = next(i for i, e in enumerate(events) if e == ("lock", standing.resolve()))
+    first_standing_validate = next(i for i, e in enumerate(events) if e == ("validate", standing.resolve()))
+    assert first_standing_lock < first_standing_validate
+
+
