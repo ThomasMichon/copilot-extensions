@@ -561,7 +561,7 @@ def _get_declarations(
         for item in declarations
     }
     if len(identities) != 1 and key == _PROMOTED_MARKETPLACE_KEY:
-        footprint_root, allowed_dirs, durable_root = _promoted_overlay_context(
+        raw_root, footprint_root, allowed_dirs, durable_root = _promoted_overlay_context(
             environment, durable_home,
         )
         if allowed_dirs:
@@ -569,7 +569,7 @@ def _get_declarations(
                 item
                 for item in declarations
                 if not _is_verified_promoted_overlay(
-                    item, footprint_root, allowed_dirs, durable_root,
+                    item, raw_root, footprint_root, allowed_dirs, durable_root,
                 )
             ]
             filtered_identities = {

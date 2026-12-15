@@ -1572,14 +1572,18 @@ _safe_promoted_rel_dir_matches() {
 }
 
 _raw_path_unlinked_to_root() {
-    local raw_path="$1" footprint_root="$2" cursor parent
+    local raw_path="$1" raw_root="$2" footprint_root="$3" cursor parent norm_raw norm_canon
     [[ -n "$raw_path" && "$raw_path" == /* ]] || return 1
     [[ "$raw_path" != */../* && "$raw_path" != */.. ]] || return 1
     cursor="${raw_path%/}"
     [[ -n "$cursor" ]] || cursor="/"
+    norm_raw="${raw_root%/}"
+    [[ -n "$norm_raw" ]] || norm_raw="/"
+    norm_canon="${footprint_root%/}"
+    [[ -n "$norm_canon" ]] || norm_canon="/"
     while true; do
         [[ ! -L "$cursor" && ! -e "$cursor/.changefiles" && ! -L "$cursor/.changefiles" ]] || return 1
-        if paths_equal "$cursor" "$footprint_root"; then
+        if [[ "$cursor" == "$norm_raw" || "$cursor" == "$norm_canon" ]]; then
             return 0
         fi
         dirname_into parent "$cursor" || return 1
@@ -1604,8 +1608,9 @@ is_verified_promoted_overlay_dir() {
         fi
         [[ "$raw_root" == /* && "$raw_root" != */../* && "$raw_root" != */.. && ! -L "$raw_root" && -d "$raw_root" ]] || exit 1
         [[ ! -e "$raw_root/.changefiles" && ! -L "$raw_root/.changefiles" ]] || exit 1
+        [[ ! -e "$raw_root/.local-promotion-in-progress.json" && ! -L "$raw_root/.local-promotion-in-progress.json" ]] || exit 1
         canonical_path_into footprint_root "$raw_root" || exit 1
-        _raw_path_unlinked_to_root "$raw_declared" "$footprint_root" || exit 1
+        _raw_path_unlinked_to_root "$raw_declared" "$raw_root" "$footprint_root" || exit 1
         manifest_path="$footprint_root/promoted-footprint.json"
         pipeline_path="$footprint_root/.github/release-pipeline-state.json"
         if [[ -e "$manifest_path" && ! -L "$manifest_path" ]]; then

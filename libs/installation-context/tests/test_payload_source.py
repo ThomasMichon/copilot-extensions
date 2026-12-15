@@ -741,3 +741,63 @@ def test_changefiles_in_marketplace_or_linked_github_parent_fail_closed(
             project_root=p_project,
             environment={"HOME": str(p_home), "USERPROFILE": str(p_home)},
         )
+
+
+def test_in_progress_marker_and_ancestor_alias_fail_closed(
+    tmp_path: Path, context_module: _PayloadModule,
+) -> None:
+    # Interrupted promotion marker (.local-promotion-in-progress.json) must fail closed.
+    copilot, payload, project, _durable, footprint, env = _setup_promoted_overlay_case(
+        tmp_path / "in-progress",
+    )
+    (footprint / ".local-promotion-in-progress.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot,
+            project_root=project,
+            environment=env,
+        )
+
+    # Ancestor symlink/junction (/alias/local-promoted-footprint/marketplace) must fail closed.
+    copilot2, payload2, project2, durable2, _footprint2, env2 = _setup_promoted_overlay_case(
+        tmp_path / "ancestor-alias",
+    )
+    alias_parent = tmp_path / "durable-alias"
+    linked = False
+    try:
+        alias_parent.symlink_to(durable2, target_is_directory=True)
+        linked = True
+    except OSError:
+        if os.name == "nt":
+            import subprocess
+
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(alias_parent), str(durable2)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            linked = proc.returncode == 0
+    if not linked:
+        pytest.skip("symlinks and junctions unavailable in test environment")
+    aliased_mp = alias_parent / "local-promoted-footprint" / "marketplace"
+    _write_json(
+        project2 / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": aliased_mp.as_posix()},
+                }
+            }
+        },
+    )
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload2,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot2,
+            project_root=project2,
+            environment=env2,
+        )

@@ -308,7 +308,7 @@ def _safe_promoted_rel_dir(root: Path, value: Any) -> Path | None:
 def _promoted_overlay_context(
     environment: Mapping[str, str] | None,
     durable_home: str | os.PathLike[str] | None,
-) -> tuple[Path | None, tuple[Path, ...], Path | None]:
+) -> tuple[Path | None, Path | None, tuple[Path, ...], Path | None]:
     env = os.environ if environment is None else environment
     home_text = env.get("HOME") or (env.get("USERPROFILE") if os.name == "nt" else None)
     home = Path(home_text) if home_text else Path.home()
@@ -322,10 +322,10 @@ def _promoted_overlay_context(
     raw_text = env.get(_PROMOTED_OVERRIDE_ENV, "").strip()
     if not raw_text:
         if resolved_durable is None:
-            return None, (), None
+            return None, None, (), None
         override_file = resolved_durable / _PROMOTED_OVERRIDE_FILE
         if not override_file.is_file() or _is_link_or_junction(override_file):
-            return None, (), resolved_durable
+            return None, None, (), resolved_durable
         try:
             doc = read_json(override_file)
             if (
@@ -334,24 +334,25 @@ def _promoted_overlay_context(
                 or type(_property(doc, "version")) is not int
                 or _property(doc, "version") != 1
             ):
-                return None, (), resolved_durable
+                return None, None, (), resolved_durable
             raw_text = _string_property(doc, "path").strip()
         except (InstallationContextError, OSError, ValueError):
-            return None, (), resolved_durable
+            return None, None, (), resolved_durable
     if not raw_text:
-        return None, (), resolved_durable
+        return None, None, (), resolved_durable
 
     raw_root = Path(raw_text).expanduser()
     if (
         not _path_is_fully_qualified(raw_root) or ".." in raw_root.parts
         or _is_link_or_junction(raw_root) or not raw_root.is_dir()
         or os.path.lexists(raw_root / ".changefiles")
+        or os.path.lexists(raw_root / ".local-promotion-in-progress.json")
     ):
-        return None, (), resolved_durable
+        return None, None, (), resolved_durable
     try:
         footprint_root = canonical_path(raw_root, must_exist=True)
     except (InstallationContextError, OSError, ValueError):
-        return None, (), resolved_durable
+        return None, None, (), resolved_durable
 
     allowed: list[Path] = []
     manifest_path = footprint_root / _PROMOTED_MANIFEST_FILE
@@ -403,21 +404,31 @@ def _promoted_overlay_context(
             ):
                 allowed.append(footprint_root)
     except (InstallationContextError, OSError, ValueError):
-        return None, (), resolved_durable
+        return None, None, (), resolved_durable
 
     if not allowed:
-        return None, (), resolved_durable
-    return footprint_root, tuple(allowed), resolved_durable
+        return None, None, (), resolved_durable
+    return raw_root, footprint_root, tuple(allowed), resolved_durable
 
 
-def _raw_path_unlinked_to_root(raw_path: Path, footprint_root: Path) -> bool:
+def _lexical_path_key(path: Path) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(path))))
+
+
+def _raw_path_unlinked_to_root(
+    raw_path: Path, raw_footprint_root: Path, footprint_root: Path,
+) -> bool:
     if ".." in raw_path.parts:
         return False
+    target_keys = {
+        _lexical_path_key(raw_footprint_root),
+        _lexical_path_key(footprint_root),
+    }
     cursor = Path(os.path.abspath(str(raw_path)))
     while True:
         if _is_link_or_junction(cursor) or os.path.lexists(cursor / ".changefiles"):
             return False
-        if paths_equal(cursor, footprint_root):
+        if _lexical_path_key(cursor) in target_keys:
             return True
         if cursor.parent == cursor:
             return False
@@ -426,11 +437,12 @@ def _raw_path_unlinked_to_root(raw_path: Path, footprint_root: Path) -> bool:
 
 def _is_verified_promoted_overlay(
     item: Mapping[str, Any],
+    raw_footprint_root: Path | None,
     footprint_root: Path | None,
     allowed_dirs: tuple[Path, ...],
     durable_root: Path | None,
 ) -> bool:
-    if not item.get("isProjectCopilotLocal") or footprint_root is None:
+    if not item.get("isProjectCopilotLocal") or footprint_root is None or raw_footprint_root is None:
         return False
     source = item["source"]
     if (
@@ -441,7 +453,7 @@ def _is_verified_promoted_overlay(
         return False
     raw_declared = item.get("rawDeclaredPath")
     if not isinstance(raw_declared, Path) or not _raw_path_unlinked_to_root(
-        raw_declared, footprint_root,
+        raw_declared, raw_footprint_root, footprint_root,
     ):
         return False
     declared_dir = Path(source.canonical[10:])
