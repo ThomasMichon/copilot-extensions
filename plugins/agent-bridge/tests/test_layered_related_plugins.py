@@ -77,6 +77,20 @@ def test_unmatched_layered_view_continues_to_next_anchor(
     assert seen == [first, second]
 
 
+def test_unmatched_layered_views_defer_to_external_topology_documents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """No view names the repo, so an external ``machines_yaml`` document still decides."""
+    anchor, external = tmp_path / "anchor", tmp_path / "external"
+    _write_related(anchor, "related: {}\n")
+    _write_related(external, _LEGACY)
+    _serve(monkeypatch, {anchor: [{"name": "unrelated", "plugins": []}]})
+    monkeypatch.setattr(rp, "_topologies", lambda: [(anchor, [external])])
+    monkeypatch.setattr(rp, "_plugin_roots", lambda scope: [])
+    assert rp.layered_related_selection("product", [anchor]) is None
+    assert rp.declared_related_plugins("product", [anchor]) == [PluginRef("legacy@synthetic")]
+
+
 @pytest.mark.parametrize("rows", [None, [], [{"name": "product", "locus": {}}]])
 def test_legacy_file_used_per_anchor_without_layered_plugins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rows: list[dict[str, Any]] | None,

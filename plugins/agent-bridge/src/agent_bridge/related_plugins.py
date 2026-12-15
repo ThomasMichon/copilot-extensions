@@ -424,8 +424,9 @@ def declared_related_plugins(repo: str | None, anchors: Iterable[Path] | None = 
     matching entry's selection is returned even when empty, and a view with no
     matching entry moves on to the next anchor. An anchor whose owner is
     unavailable or predates the ``plugins`` field uses its committed
-    ``related.yaml``; when no layered view decides the selection this is exactly
-    :func:`related_plugins_for_repo`. ``[]`` when nothing matches.
+    ``related.yaml``. When no layered view decides the selection this is exactly
+    :func:`related_plugins_for_repo`, so documents outside the views (an
+    external ``machines_yaml`` directory) still count. ``[]`` when nothing matches.
     """
     anchors = None if anchors is None else list(anchors)
     selection = layered_related_selection(repo, anchors)
@@ -455,4 +456,4 @@ def layered_related_selection(
         entry = _layered_entry(rows, target)
         if entry is not None:
             return _parse_plugin_items(entry["plugins"])
-    return [] if layered else None
+    return None
