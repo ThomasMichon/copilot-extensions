@@ -177,3 +177,65 @@ def test_author_ranking_uses_shared_aging_and_preserves_each_actor_next_item(tmp
     )
     assert [row["pr"] for row in _items(result)] == [7, 8]
     assert [group["next_action"]["pr"] for group in result["actors"]] == [7, 8]
+
+
+def test_exclude_authors_filters_maintainer_worklists_and_next_actions_fail_closed(
+    tmp_path: Path,
+) -> None:
+    selected = setup(tmp_path)
+    observe(selected, number=7, members=(7, 8, 9, 10), author="Contributor-A", draft=True)
+    observe(selected, number=8, members=(7, 8, 9, 10), author="Maintainer-B", mergeable=False)
+    observe(selected, number=9, members=(7, 8, 9, 10), author="reviewer", mergeable=False)
+    observe(selected, number=10, members=(7, 8, 9, 10), author="")
+
+    author_wl = request(
+        selected, "worklists", role="author",
+        exclude_authors=["maintainer-b", "REVIEWER"],
+    )
+    assert [row["pr"] for row in _items(author_wl)] == [7, 10]
+    assert author_wl["counts"] == {"actionable": 1, "waiting": 0, "unavailable": 1, "none": 0}
+    assert author_wl["next_action"]["pr"] == 7
+
+    reviewer_wl = request(
+        selected, "worklists", role="reviewer", reviewer="reviewer",
+        exclude_authors=["MAINTAINER-B"],
+    )
+    assert [row["pr"] for row in _items(reviewer_wl)] == [7, 9, 10]
+    assert reviewer_wl["counts"] == {"actionable": 0, "waiting": 1, "unavailable": 1, "none": 1}
+
+    next_all = request(selected, "next-actions", reviewer="reviewer")
+    next_filtered = request(
+        selected, "next-actions", reviewer="reviewer", exclude_authors=["maintainer-b"],
+    )
+    assert [row["pr"] for row in next_all["next_actions"]] == [8]
+    assert next_filtered["next_actions"] == []
+    assert next_filtered["cursor"] != next_all["cursor"]
+
+    with pytest.raises(ValueError, match="page changed"):
+        request(
+            selected, "worklists", role="author", after=1, cursor=author_wl["cursor"],
+            exclude_authors=["maintainer-b"],
+        )
+    with pytest.raises(ValueError, match="duplicate excluded author"):
+        request(
+            selected, "worklists", role="author",
+            exclude_authors=["maintainer-b", "MAINTAINER-B"],
+        )
+    with pytest.raises(ValueError, match="invalid excluded author"):
+        request(selected, "worklists", role="author", exclude_authors=["bad login"])
+
+
+def test_exclude_authors_omits_known_excluded_author_before_availability_checks(
+    tmp_path: Path,
+) -> None:
+    selected = setup(tmp_path)
+    observe(selected, number=7, members=(7, 8), author="Maintainer-B", base_sha="")
+    observe(selected, number=8, members=(7, 8), author="")
+
+    unfiltered = request(selected, "next-actions", reviewer="reviewer")
+    assert {item["pr"] for item in unfiltered["unavailable"]} == {7, 8}
+
+    filtered = request(
+        selected, "next-actions", reviewer="reviewer", exclude_authors=["maintainer-b"],
+    )
+    assert filtered["unavailable"] == [{"pr": 8, "reason": "author-unavailable"}]

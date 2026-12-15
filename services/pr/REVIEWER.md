@@ -110,7 +110,12 @@ agent-pull-requests-service worklists --socket /data/pr-cache/local.sock --names
 
 `POST /v1/repositories/TARGET/worklists` requires `role` (`author` or
 `reviewer`). The reviewer role requires an explicit `reviewer`; the author
-role rejects it. A scope is the admitted repository identity, including its
+role rejects it. Both `worklists` and `next-actions` accept optional
+`exclude_authors` (CLI `--exclude-author <login>`, repeatable, up to 64 unique
+forge logins) to exclude PRs whose known author matches case-insensitively (for
+example, excluding other maintainers in a maintainer-role view); unknown-author
+PRs stay `unavailable`, and the canonical exclusion list participates in the
+projection `cursor`. A scope is the admitted repository identity, including its
 provider, endpoint, account and namespace, not all repositories or all
 possible reviewers. No registration, task assignment or execution authority
 is created.
