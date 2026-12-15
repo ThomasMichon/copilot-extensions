@@ -3508,3 +3508,108 @@ def test_existing_launcher_is_not_partially_overwritten(tmp_path: Path) -> None:
         write_slot_binstubs(tmp_path, "fixture-app", "fixture_app")
     assert (tmp_path / "install.cmd").read_text(encoding="utf-8") == "retained"
     assert not (tmp_path / "fixture-app.ps1").exists()
+
+
+def test_slot_binstubs_override_cross_drive_uv_cache_dir_and_preserve_same_drive(tmp_path: Path) -> None:
+    """New-footprint launchers enforce same-drive UV_CACHE_DIR so --link-mode hardlink succeeds."""
+    if os.name != "nt":
+        pytest.skip("Windows drive-root hardlink guard test")
+    host = shutil.which("pwsh") or shutil.which("powershell")
+    assert host is not None
+
+    app_root = tmp_path / "fixture-app"
+    slot = app_root / "versions" / "1.0.0"
+    (slot / ".venv" / "Scripts").mkdir(parents=True)
+    for name in ("uv.lock", ".venv/pyvenv.cfg", ".venv/Scripts/python.exe"):
+        (slot / name).write_text("", encoding="utf-8")
+    binstubs = slot_binstubs("fixture-app", "fixture_app")
+    for filename in ("fixture-app.ps1", "fixture-app.cmd", "install.ps1", "install.cmd", "install.sh"):
+        (slot / filename).write_text(binstubs[filename], encoding="utf-8", newline="")
+
+    fake = tmp_path / "bin"
+    fake.mkdir()
+    (fake / "fake_uv.py").write_text(
+        "import json, os, sys\n"
+        "print(json.dumps({'uv_cache_dir': os.environ.get('UV_CACHE_DIR', ''), 'args': sys.argv[1:]}))\n",
+        encoding="utf-8",
+    )
+    (fake / "uv.cmd").write_text(f'@"{sys.executable}" "%~dp0fake_uv.py" %*\r\n', encoding="utf-8", newline="")
+
+    expected_app_cache = str(app_root / "cache" / "uv")
+    slot_drive = os.path.splitdrive(str(slot))[0].upper()
+    other_drive = "Q:" if slot_drive != "Q:" else "Z:"
+    cross_drive_cache = f"{other_drive}\\.tools\\uv-cache"
+    same_drive_cache = str(tmp_path / "custom-same-drive-cache")
+
+    base_env = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""))
+
+    def run_ps1(entry: Path, uv_cache: str | None) -> dict[str, Any]:
+        env = dict(base_env)
+        if uv_cache is None:
+            env.pop("UV_CACHE_DIR", None)
+        else:
+            env["UV_CACHE_DIR"] = uv_cache
+        res = subprocess.run(
+            [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-File", str(entry), "--stage"],
+            cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", timeout=60, creationflags=vars(subprocess)["CREATE_NO_WINDOW"],
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        lines = [line for line in res.stdout.splitlines() if line.startswith("{")]
+        assert len(lines) == 1, res.stdout + res.stderr
+        return json.loads(lines[0])
+
+    def run_cmd(entry: Path, uv_cache: str | None) -> dict[str, Any]:
+        env = dict(base_env)
+        if uv_cache is None:
+            env.pop("UV_CACHE_DIR", None)
+        else:
+            env["UV_CACHE_DIR"] = uv_cache
+        res = subprocess.run(
+            ["cmd.exe", "/d", "/c", str(entry), "--stage"],
+            cwd=tmp_path, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", timeout=60, creationflags=vars(subprocess)["CREATE_NO_WINDOW"],
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        lines = [line for line in res.stdout.splitlines() if line.startswith("{")]
+        assert len(lines) == 1, res.stdout + res.stderr
+        return json.loads(lines[0])
+
+    for entry, runner in (
+        (slot / "install.ps1", run_ps1),
+        (slot / "fixture-app.ps1", run_ps1),
+        (slot / "install.cmd", run_cmd),
+        (slot / "fixture-app.cmd", run_cmd),
+    ):
+        # Unset -> app-local same-drive cache
+        unset = runner(entry, None)
+        assert os.path.normcase(unset["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
+        assert "--link-mode" in unset["args"] and "hardlink" in unset["args"]
+
+        # Cross-drive ambient UV_CACHE_DIR -> overridden to app-local same-drive cache
+        cross = runner(entry, cross_drive_cache)
+        assert os.path.normcase(cross["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
+
+        # Same-drive explicit UV_CACHE_DIR -> preserved
+        same = runner(entry, same_drive_cache)
+        assert os.path.normcase(same["uv_cache_dir"]) == os.path.normcase(same_drive_cache)
+
+    # Extended-length cross-drive path in .ps1 -> overridden to app-local same-drive cache
+    ext_cross = run_ps1(slot / "install.ps1", f"\\\\?\\{cross_drive_cache}")
+    assert os.path.normcase(ext_cross["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
+
+    # POSIX / Git Bash .sh launcher also guards cross-drive Windows paths when cygpath is present
+    sh = shutil.which("sh") or shutil.which("bash")
+    if sh and shutil.which("cygpath"):
+        sh_env = dict(base_env, UV_CACHE_DIR=cross_drive_cache)
+        sh_env["COPILOT_INSTALLER_UV"] = str(fake / "uv.cmd")
+        res = subprocess.run(
+            [sh, str(slot / "install.sh"), "--stage"],
+            cwd=tmp_path, env=sh_env, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            encoding="utf-8", timeout=60, creationflags=vars(subprocess)["CREATE_NO_WINDOW"],
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        lines = [line for line in res.stdout.splitlines() if line.startswith("{")]
+        assert len(lines) == 1, res.stdout + res.stderr
+        sh_facts = json.loads(lines[0])
+        assert os.path.normcase(sh_facts["uv_cache_dir"]) == os.path.normcase(expected_app_cache)

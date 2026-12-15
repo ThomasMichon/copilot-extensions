@@ -169,8 +169,10 @@ def slot_binstubs(
             "foreach ($key in @(" + ",".join("'" + key + "'" for key in _CLEAR) + ")) {\n"
             '    Remove-Item "Env:$key" -ErrorAction SilentlyContinue\n'
             "}\n"
-            "if (-not $env:UV_CACHE_DIR) {\n"
-            "    $root = Split-Path -Parent (Split-Path -Parent $slot)\n"
+            "$root = Split-Path -Parent (Split-Path -Parent $slot)\n"
+            "$slotDrive = [IO.Path]::GetPathRoot(($slot -replace '^\\\\\\\\\\?\\\\', ''))\n"
+            "$cacheDrive = if ($env:UV_CACHE_DIR) { try { [IO.Path]::GetPathRoot(($env:UV_CACHE_DIR -replace '^\\\\\\\\\\?\\\\', '')) } catch { '' } } else { '' }\n"
+            "if (-not $env:UV_CACHE_DIR -or ($slotDrive -match '^[A-Za-z]:' -and $cacheDrive -match '^[A-Za-z]:' -and ($cacheDrive -ine $slotDrive))) {\n"
             "    $env:UV_CACHE_DIR = Join-Path $root 'cache\\uv'\n"
             "}\n"
             "$forwarded = @($args)\n"
@@ -194,8 +196,16 @@ def slot_binstubs(
             "@echo off\r\nsetlocal EnableExtensions DisableDelayedExpansion\r\n"
             'for %%I in ("%~dp0.") do set "SLOT=%%~fI"\r\n'
             + "".join(f'set "{key}="\r\n' for key in _CLEAR)
-            + 'if not defined UV_CACHE_DIR for %%I in ("%SLOT%\\..\\..") do '
-            'set "UV_CACHE_DIR=%%~fI\\cache\\uv"\r\n'
+            + 'for %%I in ("%SLOT%\\..\\..") do set "_APP_ROOT=%%~fI"\r\n'
+            'for %%B in ("%SLOT%") do set "_SLOT_DRV=%%~dB"\r\n'
+            'set "_UV_DRV="\r\n'
+            'if defined UV_CACHE_DIR for %%A in ("%UV_CACHE_DIR%") do set "_UV_DRV=%%~dA"\r\n'
+            'if not defined UV_CACHE_DIR set "UV_CACHE_DIR=%_APP_ROOT%\\cache\\uv"\r\n'
+            'if defined _UV_DRV if defined _SLOT_DRV if /I not "%_UV_DRV%"=="%_SLOT_DRV%" '
+            'set "UV_CACHE_DIR=%_APP_ROOT%\\cache\\uv"\r\n'
+            'set "_APP_ROOT="\r\n'
+            'set "_SLOT_DRV="\r\n'
+            'set "_UV_DRV="\r\n'
             + cmd_removal + cmd_prepare
             + f'uv {selected_flags} --project "%SLOT%" python {cmd_target} %*\r\n'
             + "exit /b %errorlevel%\r\n"
@@ -211,14 +221,24 @@ def slot_binstubs(
             +
             'slot=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit\n'
             "unset " + " ".join(_CLEAR) + "\n"
+            'root=$(CDPATH= cd -- "$slot/../.." && pwd) || exit\n'
             'if [ -z "${UV_CACHE_DIR:-}" ]; then\n'
-            '    root=$(CDPATH= cd -- "$slot/../.." && pwd) || exit\n'
             '    UV_CACHE_DIR="$root/cache/uv"\n'
             "fi\n"
             + sh_preflight +
             "if command -v cygpath >/dev/null 2>&1; then\n"
             '    slot=$(cygpath -w "$slot") || exit\n'
             '    UV_CACHE_DIR=$(cygpath -w "$UV_CACHE_DIR") || exit\n'
+            '    _s="${slot#\\\\\\\\?\\\\}"\n'
+            '    _c="${UV_CACHE_DIR#\\\\\\\\?\\\\}"\n'
+            '    case "$_s:$_c" in\n'
+            '        [A-Za-z]:*:[A-Za-z]:*)\n'
+            '            case "${_s%%:*}:${_c%%:*}" in\n'
+            '                [Aa]:[Aa]|[Bb]:[Bb]|[Cc]:[Cc]|[Dd]:[Dd]|[Ee]:[Ee]|[Ff]:[Ff]|[Gg]:[Gg]|[Hh]:[Hh]|[Ii]:[Ii]|[Jj]:[Jj]|[Kk]:[Kk]|[Ll]:[Ll]|[Mm]:[Mm]|[Nn]:[Nn]|[Oo]:[Oo]|[Pp]:[Pp]|[Qq]:[Qq]|[Rr]:[Rr]|[Ss]:[Ss]|[Tt]:[Tt]|[Uu]:[Uu]|[Vv]:[Vv]|[Ww]:[Ww]|[Xx]:[Xx]|[Yy]:[Yy]|[Zz]:[Zz]) ;;\n'
+            '                *) UV_CACHE_DIR=$(cygpath -w "$root/cache/uv") || exit ;;\n'
+            '            esac\n'
+            '            ;;\n'
+            '    esac\n'
             "fi\n"
             "export UV_CACHE_DIR\n"
             + sh_removal + sh_prepare
