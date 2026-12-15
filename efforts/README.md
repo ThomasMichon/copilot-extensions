@@ -8,6 +8,10 @@ that pattern to this repository.
 
 ## Active effort index
 
+The [Native ADO Worker Credentials](active/native-ado-worker-credentials/README.md)
+plan addresses #16470 through the existing credential owner and native publication
+path, with immutable worker policy and separate rollout authorization.
+
 The [Committed Project Controllers](active/committed-project-controllers/README.md)
 proposal covers only pinned source execution for an opted-in bare-anchor
 controller under #10377. It preserves existing update custody and fail-closed
