@@ -58,7 +58,7 @@ def validate_state(value: Any) -> dict[str, Any]:
         raise Refused("invalid-audit")
     for event in audit:
         ev = fields(event, ("operation", "request_id", "fingerprint", "caller", "reason"))
-        if ev["operation"] not in ("request", "approve", "recovery"):
+        if ev["operation"] not in ("request", "approve", "recovery", "auto-admit"):
             raise Refused("invalid-audit")
         if (
             not isinstance(ev["fingerprint"], str)
@@ -132,8 +132,11 @@ class Enrollment:
         state: StateOwner,
         request_public_key: str,
         recovery_public_key: str,
+        *,
+        declared_members: frozenset[str] | None = None,
     ) -> None:
         self.state = state
+        self.declared_members = declared_members
         binder = getattr(state, "bind_authorities", None)
         if callable(binder):
             binder(request_public_key, recovery_public_key)
@@ -232,6 +235,13 @@ class Enrollment:
         if row["peer"] in state["peers"]:
             return self._result(row, "active")
         if role == "request":
+            if self.declared_members is not None:
+                if row["peer"]["machine"] not in self.declared_members:
+                    raise Refused("machine-not-declared-in-registry")
+                state["pending"] = [p for p in state["pending"] if p != row]
+                state["peers"] = roster(state["peers"] + [row["peer"]])
+                self._audit(state, "auto-admit", row, principal, "declared-in-machines-registry")
+                return self._result(row, "active")
             if row not in state["pending"]:
                 if len(state["pending"]) >= MAX_PEERS:
                     raise Refused("pending-capacity")
