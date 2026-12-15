@@ -44,7 +44,9 @@ SHUTDOWN_DEADLINE_S = 20.0
 X_WRITE_BOUND_S = 2.0
 DRAIN_POLL_S = 0.05
 # How often a subreaper Host reaps orphans that exited during its lifetime.
-ORPHAN_REAP_INTERVAL_S = 5.0
+# Keep well below native_capture.sh's 5s process-group settlement deadline:
+# an unreaped zombie keeps ``kill -0 -- -$pgid`` succeeding until reaped.
+ORPHAN_REAP_INTERVAL_S = 0.2
 
 _PR_SET_CHILD_SUBREAPER = 36
 _PR_GET_CHILD_SUBREAPER = 37
