@@ -224,6 +224,11 @@ def _linux_in_foreign_container(
     return False
 
 
+def _linux_self_in_container(proc_root: Path) -> bool:
+    """Classify ``/proc/self`` with the same cgroup, NSpid, and runtime-daemon rules as scanned PIDs."""
+    return _linux_in_foreign_container(proc_root / "self", False)
+
+
 def _unescape_mountinfo_path(raw: str) -> str:
     return (
         raw.replace("\\040", " ")
@@ -389,12 +394,7 @@ def build_foreign_pid_namespace_index(
     except OSError:
         return (True, {})
 
-    self_in_container = False
-    try:
-        self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace")
-        self_in_container = _cgroup_indicates_container(self_cgroup)
-    except OSError:
-        pass
+    self_in_container = _linux_self_in_container(proc_root)
 
     inconclusive = False
     ns_index: dict[str, dict[int, int]] = {}
@@ -479,12 +479,7 @@ def linux_process_generations(
     incomplete = False
     del self_pid
     my_uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
-    self_in_container = False
-    try:
-        self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace")
-        self_in_container = _cgroup_indicates_container(self_cgroup)
-    except OSError:
-        pass
+    self_in_container = _linux_self_in_container(proc_root)
     footprint_mount: tuple[str, str] | None = None
     footprint_mount_loaded = False
 

@@ -2230,6 +2230,16 @@ def test_host_containerd_and_podman_services_do_not_fail_closed(
         output, candidates, proc_root=fake_proc, uid=1001,
     ) == candidates
 
+    # 5. Caller itself inside that Podman `--cgroups=disabled --cgroupns=host` container under `podman-demo.service`:
+    #    sibling root-owned unreadable processes in the same container are NOT treated as foreign containers.
+    (fake_proc / "self" / "cgroup").write_text("0::/system.slice/podman-demo.service\n", encoding="utf-8")
+    (fake_proc / "self" / "status").write_text("Name:\tpython3\nUid:\t1001\t1001\t1001\t1001\nNSpid:\t42\n", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == frozenset()
+    inconclusive_self, _ns_index_self = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_self is False
+
 
 
 
