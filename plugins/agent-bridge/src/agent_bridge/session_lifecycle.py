@@ -477,7 +477,7 @@ class _SessionLifecycleMixin:
 
         may_run_turn = session.background_recovery_enabled or _pending_retry
         # A conditional reaping stop writes its stop intent only once it holds the lock.
-        defer_stop_intent = exact or (reap_host and not force and not _automatic_reap)
+        defer_stop_intent = exact or if_quiescent or (reap_host and not force and not _automatic_reap)
         stop_token: str | None = None
         if not allow_background_recovery and not defer_stop_intent and not _pending_retry:
             stop_token = self._db.request_cold_recovery_stop(session_id)
@@ -486,7 +486,7 @@ class _SessionLifecycleMixin:
         # Resume takes lifecycle before Codespace ownership; owned SSH startup is disjoint.
         async with contextlib.AsyncExitStack() as locks:
             try:
-                if exact:
+                if exact or (if_quiescent and not force and not _automatic_reap):
                     await before_deadline(locks.enter_async_context(session._turn_start_lock))
                 locks.enter_context(stopping_scope(session))  # register before lifecycle lock wait
                 fence = locks.enter_context(teardown_fence(session, defer_send=True))
@@ -500,7 +500,7 @@ class _SessionLifecycleMixin:
             if defer_stop_intent:
                 if not force:
                     from .session_activity import assert_not_busy_for_stop
-                    assert_not_busy_for_stop(session, self, if_quiescent=if_quiescent, exact=exact)
+                    assert_not_busy_for_stop(session, self, if_quiescent=if_quiescent, exact=exact, own_stopping_count=1)
                 if exact or (not allow_background_recovery and not _pending_retry):
                     stop_token = self._db.request_cold_recovery_stop(session_id, exact_stop=exact)
                     session.background_recovery_enabled = False

@@ -70,8 +70,9 @@ def clear_adopted_turn_mark(
     *,
     client: Any = None,
 ) -> None:
-    """Clear the adopted-turn mark and any per-session inspect backoff."""
+    """Clear the adopted-turn and reattach-pending marks plus any inspect backoff."""
     facade._adopted_hosts.discard(session_id)
+    facade._reattach_pending.discard(session_id)
     backoffs: dict[str, Any] | None = facade.__dict__.get("_adopted_inspect_backoffs")
     if isinstance(backoffs, dict):
         backoffs.pop(session_id, None)
@@ -83,7 +84,7 @@ def clear_adopted_turn_mark(
 
 
 def _adopted_candidate_ids(facade: CoreV2SessionFacade) -> set[str]:
-    candidates = set(facade._adopted_hosts)
+    candidates = set(facade._adopted_hosts) | set(facade._reattach_pending)
     actors = getattr(facade._engine, "_actors", None)
     if isinstance(actors, dict):
         for sid, actor in list(actors.items()):
@@ -202,7 +203,33 @@ async def inspect_adopted_hosts_due(
     if eff_budget <= 0.0:
         return []
 
-    probes: dict[asyncio.Task[bool | None], tuple[str, Any, Any, Any, Any, int]] = {}
+    async def _retry_reattach_pending(sid: str, rec: Any) -> bool | None:
+        try:
+            eff_actor = await facade._ensure_actor_for_record(rec)
+            snap = await eff_actor.try_reattach(passive=True)
+            if snap is not None:
+                facade._adopted_hosts.add(sid)
+                facade._reattach_pending.discard(sid)
+                acp_sid = await facade._connect_driver_if_supported(
+                    eff_actor, adopt=bool(rec.acp_session_id),
+                )
+                drv = eff_actor.driver
+                cli = getattr(drv, "acp_client", None) if drv is not None else None
+                if cli is not None:
+                    with contextlib.suppress(Exception):
+                        cli.adopted_hosted_turn = True
+                    from agent_bridge.session_activity import restore_client_activity_from_event_log
+                    restore_client_activity_from_event_log(cli, facade._event_log_for(sid))
+                facade._sync_record(eff_actor.snapshot(), acp_session_id=acp_sid)
+                return await probe_adopted_turn_state(facade, sid, eff_actor)
+            if eff_actor.snapshot().state is SessionState.STOPPED:
+                facade._sync_record(eff_actor.snapshot())
+                return False
+        except Exception:
+            return None
+        return None
+
+    probes: dict[asyncio.Task[bool | None], tuple[str, Any, Any, Any, Any, int, bool]] = {}
     for sid in sorted(_adopted_candidate_ids(facade)):
         rec = facade._registry.get(sid)
         actor = facade._engine.get_actor(sid)
@@ -216,6 +243,15 @@ async def inspect_adopted_hosts_due(
             continue
         if rec is None:
             clear_adopted_turn_mark(facade, sid, client=client)
+            continue
+        if sid in facade._reattach_pending and (actor is None or driver is None):
+            holder = _backoff_holder(facade, sid, client)
+            if adopted_turn.backed_off(holder):
+                continue
+            stop_seq = facade._stop_seqs().get(sid, 0)
+            probes[asyncio.ensure_future(_retry_reattach_pending(sid, rec))] = (
+                sid, actor, driver, client, holder, stop_seq, True,
+            )
             continue
         if actor is None:
             if rec.state is SessionState.STOPPED:
@@ -235,6 +271,7 @@ async def inspect_adopted_hosts_due(
             client,
             holder,
             stop_seq,
+            False,
         )
 
     if not probes:
@@ -261,7 +298,7 @@ async def inspect_adopted_hosts_due(
         await asyncio.wait(pending, timeout=adopted_turn._CANCEL_GRACE_S)
 
     settled: list[str] = []
-    for task, (sid, actor, driver, client, holder, stop_seq) in probes.items():
+    for task, (sid, actor, driver, client, holder, stop_seq, is_reattach_retry) in probes.items():
         if task in done and not task.cancelled():
             try:
                 state = task.result()
@@ -273,9 +310,9 @@ async def inspect_adopted_hosts_due(
         # changed or a lifecycle transition began while the probe was in flight.
         cur_actor = facade._engine.get_actor(sid)
         cur_driver = getattr(cur_actor, "driver", None) if cur_actor is not None else None
+        cur_client = getattr(cur_driver, "acp_client", None) if cur_driver is not None else None
         if (
-            cur_actor is not actor
-            or cur_driver is not driver
+            (not is_reattach_retry and (cur_actor is not actor or cur_driver is not driver))
             or facade._stop_seqs().get(sid, 0) != stop_seq
             or facade._is_starting(sid, actor=cur_actor)
             or facade._is_stopping(sid, actor=cur_actor)
@@ -283,8 +320,9 @@ async def inspect_adopted_hosts_due(
             continue
         adopted_turn.record_turn_state(holder, state)
         if state is False:
-            clear_adopted_turn_mark(facade, sid, client=client)
-            facade._sync_record(actor.snapshot())
+            clear_adopted_turn_mark(facade, sid, client=cur_client or client)
+            if cur_actor is not None:
+                facade._sync_record(cur_actor.snapshot())
             settled.append(sid)
     return settled
 

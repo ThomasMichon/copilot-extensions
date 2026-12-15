@@ -332,8 +332,13 @@ class CoreV2SessionFacade(
 
     def _on_actor_reconnected(self, session_id: str) -> None:
         self._adopted_hosts.add(session_id)
+        self._reattach_pending.discard(session_id)
         actor = self._engine.get_actor(session_id)
         if actor is not None:
+            client = getattr(actor.driver, "acp_client", None) if actor.driver is not None else None
+            if client is not None:
+                from agent_bridge.session_activity import restore_client_activity_from_event_log
+                restore_client_activity_from_event_log(client, self._event_log_for(session_id))
             self._sync_record(actor.snapshot())
         self._schedule_pending_drain(session_id)
         self._schedule_managed_message_drain(session_id)

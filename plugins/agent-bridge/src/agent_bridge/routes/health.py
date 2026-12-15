@@ -145,6 +145,7 @@ async def health(request: Request, probe: str | None = None) -> dict[str, Any]:
             "retained_inbox_long_poll": 1,
             "native_consumption_inbox": 1,
             "versioned_messages": 1,
+            "quiescent_stop": 1,
             LIVE_MESSAGE_INSPECTION_CAPABILITY: LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
             **(
                 {"directory_keyed_creation": 1}

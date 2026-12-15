@@ -239,6 +239,9 @@ class _FacadeOpsMixin:
             if client is not None:
                 with contextlib.suppress(Exception):
                     client.adopted_hosted_turn = True
+                from agent_bridge.session_activity import restore_client_activity_from_event_log
+                restore_client_activity_from_event_log(client, facade._event_log_for(session_id))
+        facade._reattach_pending.discard(session_id)
         return True
 
     async def _is_adopted_turn_live(
@@ -594,8 +597,12 @@ class _FacadeOpsMixin:
                         timeout=remaining,
                     )
                     if snap is None:
+                        if actor.snapshot().state is SessionState.STOPPED:
+                            facade._reattach_pending.discard(sid)
+                            facade._adopted_hosts.discard(sid)
                         raise RuntimeError("v2 reattach not attached")
                     facade._adopted_hosts.add(sid)
+                    facade._reattach_pending.discard(sid)
                     acp_sid: str | None = None
                     rem_connect = deadline - _monotonic()
                     if rem_connect > 0.0:
@@ -612,6 +619,8 @@ class _FacadeOpsMixin:
                     if client is not None:
                         with contextlib.suppress(Exception):
                             client.adopted_hosted_turn = True
+                        from agent_bridge.session_activity import restore_client_activity_from_event_log
+                        restore_client_activity_from_event_log(client, facade._event_log_for(sid))
                     facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
                 facade._reconcile_pending_receipt_turns(sid)
                 facade._schedule_pending_drain(sid)
@@ -620,30 +629,24 @@ class _FacadeOpsMixin:
             except Exception as exc:
                 log.debug("v2 reattach failed for %s: %s", sid, exc)
                 return False
-            finally:
-                facade._reattach_pending.discard(sid)
 
         reattached = 0
-        try:
-            if budget > 0.0 and eligible:
-                outcomes = await asyncio.gather(
-                    *(_reattach_one(rec) for rec in eligible),
-                    return_exceptions=True,
-                )
-                reattached += sum(1 for item in outcomes if item is True)
-                if reattached > 0:
-                    remaining_budget = max(0.0, deadline - _monotonic())
-                    if remaining_budget > 0.0:
-                        from .adopted_reconcile import inspect_adopted_hosts_due
+        if budget > 0.0 and eligible:
+            outcomes = await asyncio.gather(
+                *(_reattach_one(rec) for rec in eligible),
+                return_exceptions=True,
+            )
+            reattached += sum(1 for item in outcomes if item is True)
+            if reattached > 0:
+                remaining_budget = max(0.0, deadline - _monotonic())
+                if remaining_budget > 0.0:
+                    from .adopted_reconcile import inspect_adopted_hosts_due
 
-                        for settled_sid in await inspect_adopted_hosts_due(
-                            facade, budget_seconds=remaining_budget,
-                        ):
-                            facade._schedule_pending_drain(settled_sid)
-                            facade._schedule_managed_message_drain(settled_sid)
-        finally:
-            for rec in eligible:
-                facade._reattach_pending.discard(rec.session_id)
+                    for settled_sid in await inspect_adopted_hosts_due(
+                        facade, budget_seconds=remaining_budget,
+                    ):
+                        facade._schedule_pending_drain(settled_sid)
+                        facade._schedule_managed_message_drain(settled_sid)
 
         legacy_reattach = getattr(facade._legacy, "reattach_session_hosts", None)
         if callable(legacy_reattach):

@@ -325,6 +325,13 @@ def test_acp_client_tracks_background_shells_and_schedules() -> None:
     )
     assert client.active_background_shells == ["sh-42"]
 
+    # Failed stop_bash / stop_powershell MUST preserve the shell obligation.
+    _emit_settled_tool(
+        client, tool_call_id="tc-sh-stop-fail", title="stop_bash",
+        raw_input={"shellId": "sh-42"}, output_text="error stopping shell", status="failed",
+    )
+    assert client.active_background_shells == ["sh-42"]
+
     # Completing sh-42 clears it.
     _emit_settled_tool(
         client,
@@ -336,18 +343,26 @@ def test_acp_client_tracks_background_shells_and_schedules() -> None:
     assert client.active_background_shells == []
     assert client.has_active_background_tasks is False
 
-    # Native schedule armed via manage_schedule -> active_schedules non-empty.
+    # Native schedule armed via manage_schedule (including Python dict raw_output!).
     _emit_settled_tool(
         client,
-        tool_call_id="tc-sched-1",
+        tool_call_id="tc-sched-dict",
         title="manage_schedule",
         raw_input={"action": "create", "interval": "5m", "prompt": "check CI"},
-        output_text='{"id": 7, "status": "created"}',
+        output_text="",
     )
-    assert client.active_schedules == ["7"]
+    client._handle_session_update(ToolCallStart(
+        session_update="tool_call", tool_call_id="tc-sched-1", title="manage_schedule",
+        kind="other", status="pending", raw_input={"action": "create", "interval": "5m", "prompt": "check CI"},
+    ))
+    client._handle_session_update(ToolCallProgress(
+        session_update="tool_call_update", tool_call_id="tc-sched-1", status="completed",
+        raw_output={"id": 7, "status": "created"},
+    ))
+    assert "7" in client.active_schedules
     assert client.has_active_background_tasks is True
 
-    # Stopping schedule 7 clears it.
+    # Stopping schedule 7 clears it cleanly (not stranded under tool_call_id).
     _emit_settled_tool(
         client,
         tool_call_id="tc-sched-stop",
@@ -355,15 +370,30 @@ def test_acp_client_tracks_background_shells_and_schedules() -> None:
         raw_input={"action": "stop", "id": 7},
         output_text='{"id": 7, "status": "stopped"}',
     )
+    assert "7" not in client.active_schedules
+    # Clean up tc-sched-dict fallback via list -> no active schedules.
+    _emit_settled_tool(
+        client, tool_call_id="tc-sched-list", title="manage_schedule",
+        raw_input={"action": "list"}, output_text="No active schedules",
+    )
     assert client.active_schedules == []
     assert client.has_active_background_tasks is False
 
-    # stop_agent clears tracked background sub-agent.
+    # Failed stop_agent MUST preserve the background sub-agent; succeeded stop_agent clears it.
     _emit_settled_tool(
         client,
         tool_call_id="tc-sub-1",
         title="task",
         output_text="Agent started in background with agent_id: worker-9.",
+    )
+    assert client.active_background_tasks == ["worker-9"]
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-sub-stop-fail",
+        title="stop_agent",
+        raw_input={"agent_id": "worker-9"},
+        output_text="permission denied",
+        status="failed",
     )
     assert client.active_background_tasks == ["worker-9"]
     _emit_settled_tool(
@@ -463,4 +493,120 @@ async def test_turn_idle_session_with_shell_schedule_or_subscription_is_not_quie
         info = (await http.get(f"/api/v1/sessions/{sid}")).json()
         assert info["quiescent"] is True
         assert (await http.post(f"/api/v1/sessions/{sid}/stop?force=false&reap_host=true&if_quiescent=true")).status_code == 204
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_inconclusive_reattach_timeout_keeps_idle_record_non_quiescent_until_resolved(
+    tmp_path: Path,
+) -> None:
+    """Timed-out or unreachable reattach on an IDLE-on-disk record must stay reattach_pending."""
+    from agent_bridge.core_v2.transports import TransportUnavailableError
+
+    sid = "v2-timeout-reattach"
+    reg = SessionRegistryStore(tmp_path / "reg.db")
+    _seed_record(reg, tmp_path, sid, state=SessionState.IDLE, bg_recovery=True)
+    host = _InspectableHost(turn_in_flight=False, turn_tracking_reliable=True)
+
+    class _FlakyTransport(_Transport):
+        fail_discovery: bool = True
+
+        async def list_registrations(self, session_id: str) -> list[HostRegistration]:
+            if self.fail_discovery:
+                raise TransportUnavailableError("remote venue unreachable")
+            return await super().list_registrations(session_id)
+
+    transport = _FlakyTransport(live_regs=[HostRegistration(sid, _LAUNCH_A, 52000, 4242, 10, _BOOT_ID)])
+    facade = _make_facade(tmp_path, reg, host, transport)
+    facade.mark_startup_reattach_pending()
+
+    app = FastAPI()
+    app.include_router(sessions_route.router)
+    app.state.session_manager = facade
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge.local"
+    ) as http:
+        assert await facade.reattach_session_hosts(remote_recovery_timeout=0.5) == 0
+        # Still non-quiescent after inconclusive startup reattach!
+        info = (await http.get(f"/api/v1/sessions/{sid}")).json()
+        assert info["status"] == "running"
+        assert info["reattach_pending"] is True
+        assert info["quiescent"] is False
+        assert (
+            await http.post(f"/api/v1/sessions/{sid}/stop?force=false&reap_host=true&if_quiescent=true")
+        ).status_code == 409
+
+        # Once the venue recovers, heartbeat rediscovery attaches and settles cleanly.
+        transport.fail_discovery = False
+        settled = await inspect_adopted_hosts_due(facade, budget_seconds=2.0)
+        assert settled == [sid]
+        after = (await http.get(f"/api/v1/sessions/{sid}")).json()
+        assert after["status"] == "idle"
+        assert after["reattach_pending"] is False
+        assert after["quiescent"] is True
+
+
+@pytest.mark.asyncio
+async def test_reattach_restores_acknowledged_shells_and_schedules_on_fresh_client(
+    tmp_path: Path,
+) -> None:
+    """Reattaching a fresh ACP client must restore durable EventLog shell/schedule obligations."""
+    sid = "v2-restart-activity"
+    db = Database(tmp_path / "sessions.db")
+    reg = SessionRegistryStore(tmp_path / "reg.db")
+    _seed_record(reg, tmp_path, sid, state=SessionState.IDLE, bg_recovery=True)
+    host = _InspectableHost(turn_in_flight=False, turn_tracking_reliable=True)
+    transport = _Transport(live_regs=[HostRegistration(sid, _LAUNCH_A, 52000, 4242, 10, _BOOT_ID)])
+
+    # Gen 1 records shell + schedule launches in durable EventLog.
+    gen1 = _make_facade(tmp_path, reg, host, transport, db=db)
+    ev_log = gen1._event_log_for(sid)
+    ev_log.append("background_shell_started", {"shell_id": "sh-survive", "tool_call_id": "t1"})
+    ev_log.append("schedule_started", {"schedule_id": "9", "tool_call_id": "t2"})
+    db.flush()
+
+    # Gen 2 reattaches with a brand-new AcpClient against the surviving Host (foreground idle).
+    fresh_client = AcpClient()
+    gen2 = _make_facade(tmp_path, reg, host, transport, db=db, acp_client=fresh_client)
+    assert await gen2.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+
+    app = FastAPI()
+    app.include_router(sessions_route.router)
+    app.state.session_manager = gen2
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://bridge.local"
+    ) as http:
+        info = (await http.get(f"/api/v1/sessions/{sid}")).json()
+        assert info["status"] == "idle"
+        assert info["quiescent"] is False
+        assert info["active_background_shells"] == ["sh-survive"]
+        assert info["active_schedules"] == ["9"]
+        assert (
+            await http.post(f"/api/v1/sessions/{sid}/stop?force=false&reap_host=true&if_quiescent=true")
+        ).status_code == 409
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_session_conditional_stop_succeeds_when_quiescent(tmp_path: Path) -> None:
+    """Legacy stop_session(if_quiescent=True) must not reject its own stopping_scope marker."""
+    from agent_bridge.events import EventLog
+    from agent_bridge.session_manager import Session, SessionManager
+    from agent_bridge.transport import SpawnTarget
+
+    db = Database(tmp_path / "legacy.db")
+    mgr = SessionManager(db, defer_rehydrate=True)
+    sid = "legacy-q-1"
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    db.create_session(sid, sid, None, str(tmp_path), "local", "idle", 100.0, target_json=target.to_json())
+    sess = Session(session_id=sid, name=sid, target=target)
+    sess.event_log = EventLog.from_db(db, sid)
+    sess.status = SessionStatus.IDLE
+    sess.created_at = 100.0
+    mgr._sessions[sid] = sess
+
+    await mgr.stop_session(sid, force=False, reap_host=True, if_quiescent=True)
+    assert sess.status == SessionStatus.STOPPED
     db.close()

@@ -56,7 +56,7 @@ BG_SHELL_INACTIVE_STATUSES = frozenset({
 # -- Native scheduled prompt (manage_schedule) detection ---------------------
 
 _SCHEDULE_ID_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r'"id"\s*:\s*(\d+)'),
+    re.compile(r"""['"]id['"]\s*:\s*(\d+)"""),
     re.compile(r"\bschedule\s+(?:id\s*[:=#]?\s*|#)(\d+)\b", re.IGNORECASE),
     re.compile(r"\bid\s*[:=#]\s*(\d+)\b", re.IGNORECASE),
 )
@@ -66,13 +66,14 @@ _NO_ACTIVE_SCHEDULES_RE = re.compile(
 )
 
 
-def _extract_schedule_id(text: str, raw_input: Any) -> str | None:
-    if isinstance(raw_input, Mapping):
-        raw_id = raw_input.get("id")
-        if isinstance(raw_id, int) and not isinstance(raw_id, bool):
-            return str(raw_id)
-        if isinstance(raw_id, str) and raw_id.strip():
-            return raw_id.strip()
+def _extract_schedule_id(text: str, raw_input: Any, raw_output: Any = None) -> str | None:
+    for container in (raw_input, raw_output):
+        if isinstance(container, Mapping):
+            raw_id = container.get("id")
+            if isinstance(raw_id, int) and not isinstance(raw_id, bool):
+                return str(raw_id)
+            if isinstance(raw_id, str) and raw_id.strip():
+                return raw_id.strip()
     for pat in _SCHEDULE_ID_RES:
         m = pat.search(text)
         if m:
@@ -133,6 +134,52 @@ class SessionActivityTracker:
         self.background_shells.clear()
         self.active_schedules.clear()
 
+    def restore_from_events(self, events: Any) -> None:
+        """Rebuild in-process async activity from durable EventLog entries after reattach.
+
+        Resets on ``host_child_exit`` or terminal ``stopped``/``ended`` state
+        transitions (which terminate any previous Copilot child and its
+        in-process obligations) so only obligations belonging to the surviving
+        child are restored.
+        """
+        self.clear()
+        for ev in events or ():
+            kind = getattr(ev, "event", None)
+            data = getattr(ev, "data", None)
+            if not isinstance(kind, str) or not isinstance(data, Mapping):
+                continue
+            if kind == "host_child_exit" or (
+                kind == "session_state_changed"
+                and str(data.get("status") or "").lower() in {"stopped", "ended", "failed"}
+            ):
+                self.clear()
+            elif kind == "background_task_started":
+                aid = data.get("agent_id")
+                if isinstance(aid, str) and aid:
+                    self.background_tasks[aid] = str(data.get("tool_call_id") or "")
+            elif kind == "background_task_finished":
+                aid = data.get("agent_id")
+                if isinstance(aid, str):
+                    self.background_tasks.pop(aid, None)
+            elif kind == "background_shell_started":
+                sh_id = data.get("shell_id")
+                if isinstance(sh_id, str) and sh_id:
+                    self.background_shells[sh_id] = str(data.get("tool_call_id") or "")
+            elif kind == "background_shell_finished":
+                sh_id = data.get("shell_id")
+                if isinstance(sh_id, str):
+                    self.background_shells.pop(sh_id, None)
+            elif kind == "schedule_started":
+                sc_id = data.get("schedule_id")
+                if isinstance(sc_id, str) and sc_id:
+                    self.active_schedules[sc_id] = str(data.get("tool_call_id") or "")
+            elif kind == "schedule_stopped":
+                sc_id = data.get("schedule_id")
+                if sc_id is None:
+                    self.active_schedules.clear()
+                elif isinstance(sc_id, str):
+                    self.active_schedules.pop(sc_id, None)
+
     @property
     def active_background_tasks(self) -> list[str]:
         return sorted(self.background_tasks)
@@ -161,9 +208,11 @@ class SessionActivityTracker:
     ) -> None:
         text = background_task_text(content, raw_output)
         failed = bool(tool_status and tool_status.lower() in {"failed", "error"})
-        self._scan_subagents(tool_call_id, text, tool_title=tool_title, raw_input=raw_input)
+        self._scan_subagents(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
         self._scan_shells(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
-        self._scan_schedules(tool_call_id, text, tool_title=tool_title, raw_input=raw_input, failed=failed)
+        self._scan_schedules(
+            tool_call_id, text, tool_title=tool_title, raw_input=raw_input, raw_output=raw_output, failed=failed,
+        )
 
     def _scan_subagents(
         self,
@@ -172,8 +221,9 @@ class SessionActivityTracker:
         *,
         tool_title: str,
         raw_input: Any,
+        failed: bool,
     ) -> None:
-        if _is_stop_agent_tool(tool_title, raw_input) and isinstance(raw_input, Mapping):
+        if not failed and _is_stop_agent_tool(tool_title, raw_input) and isinstance(raw_input, Mapping):
             stopped_id = raw_input.get("agent_id")
             if isinstance(stopped_id, str) and self.background_tasks.pop(stopped_id, None) is not None:
                 log.info("background sub-agent stopped: %s", stopped_id)
@@ -183,7 +233,7 @@ class SessionActivityTracker:
                     "active_background_tasks": self.active_background_tasks,
                 })
                 return
-        if not text:
+        if failed or not text:
             return
         launched = False
         for match in BG_TASK_LAUNCH_RE.finditer(text):
@@ -224,7 +274,7 @@ class SessionActivityTracker:
         raw_input: Any,
         failed: bool,
     ) -> None:
-        if _is_stop_shell_tool(tool_title, raw_input) and isinstance(raw_input, Mapping):
+        if not failed and _is_stop_shell_tool(tool_title, raw_input) and isinstance(raw_input, Mapping):
             stopped_id = raw_input.get("shellId")
             if isinstance(stopped_id, str) and self.background_shells.pop(stopped_id, None) is not None:
                 log.info("background shell stopped: %s", stopped_id)
@@ -234,7 +284,7 @@ class SessionActivityTracker:
                     "active_background_shells": self.active_background_shells,
                 })
                 return
-        if not text:
+        if failed or not text:
             return
         detached = isinstance(raw_input, Mapping) and raw_input.get("detach") is True
         launched = False
@@ -278,6 +328,7 @@ class SessionActivityTracker:
         *,
         tool_title: str,
         raw_input: Any,
+        raw_output: Any = None,
         failed: bool,
     ) -> None:
         if not _is_schedule_tool(tool_title, raw_input):
@@ -288,7 +339,7 @@ class SessionActivityTracker:
             else ""
         )
         if action in {"create", "wakeup"} and not failed:
-            sched_id = _extract_schedule_id(text, raw_input) or tool_call_id
+            sched_id = _extract_schedule_id(text, raw_input, raw_output) or tool_call_id
             if sched_id not in self.active_schedules:
                 self.active_schedules[sched_id] = tool_call_id
                 log.info("native schedule armed: %s", sched_id)
@@ -298,7 +349,7 @@ class SessionActivityTracker:
                     "active_schedules": self.active_schedule_ids,
                 })
         elif action == "stop" and not failed:
-            stop_id = _extract_schedule_id(text, raw_input)
+            stop_id = _extract_schedule_id(text, raw_input, raw_output)
             if stop_id is not None and self.active_schedules.pop(stop_id, None) is not None:
                 log.info("native schedule stopped: %s", stop_id)
                 self._emit("schedule_stopped", {
@@ -404,17 +455,32 @@ def _resolve_db(manager: Any) -> Any:
     return getattr(manager, "db", None)
 
 
+def restore_client_activity_from_event_log(client: Any, event_log: Any) -> None:
+    """Restore in-process activity maps onto a freshly reattached ACP client."""
+    tracker = getattr(client, "_activity", None)
+    restore_fn = getattr(tracker, "restore_from_events", None)
+    get_events = getattr(event_log, "get_events", None)
+    if callable(restore_fn) and callable(get_events):
+        try:
+            restore_fn(get_events(0))
+        except Exception:
+            log.debug("Failed restoring client activity from EventLog", exc_info=True)
+
+
 def evaluate_session_quiescence(
     session: Any,
     manager: Any = None,
+    *,
+    own_stopping_count: int = 0,
 ) -> SessionQuiescence:
     """Evaluate whether ``session`` is genuinely quiescent (safe to park or idle-reap)."""
     status, _at_rest, _liveness = session.public_state()
+    stopping_count = int(getattr(session, "_stopping_count", 0) or 0)
     is_stopping = bool(
-        getattr(session, "stopping", False)
+        (getattr(session, "stopping", False) and own_stopping_count == 0)
         or getattr(session, "status", None) == SessionStatus.STOPPING
         or getattr(session, "_stop_settling", False)
-        or getattr(session, "_stopping_count", 0) > 0
+        or stopping_count > own_stopping_count
     )
     sid = str(getattr(session, "session_id", "") or "")
     acp_sid = getattr(session, "acp_session_id", None)
@@ -510,11 +576,12 @@ def assert_not_busy_for_stop(
     *,
     if_quiescent: bool = False,
     exact: bool = False,
+    own_stopping_count: int = 0,
 ) -> None:
     """Raise ``SessionBusyError`` if ``session`` holds active async obligations (or is non-quiescent)."""
     from .session_manager import SessionBusyError
 
-    q = evaluate_session_quiescence(session, manager)
+    q = evaluate_session_quiescence(session, manager, own_stopping_count=own_stopping_count)
     busy_items = q.async_busy_items()
     if busy_items or (if_quiescent and not q.quiescent):
         if not exact:

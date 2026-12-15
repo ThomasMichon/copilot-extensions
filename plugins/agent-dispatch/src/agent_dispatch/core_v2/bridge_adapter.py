@@ -17,7 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -93,6 +93,7 @@ class _CachedConnection:
     remote_directory_creation_supported: bool = False
     directory_replay_supported: bool = False
     managed_messages_supported: bool = False
+    quiescent_stop_supported: bool | None = None
 
 
 def resolve_bridge_config_dir(
@@ -429,18 +430,11 @@ class HttpKeyedBridgeClient:
             isinstance(caps, dict) and caps.get("directory_keyed_creation_replay") == 1
         )
         managed_msg_ok = isinstance(caps, dict) and caps.get("durable_managed_messages") == 1
-        updated_conn = _CachedConnection(
-            base_url=conn.base_url,
-            token=conn.token,
-            config_dir=conn.config_dir,
-            auth_mtime_ns=conn.auth_mtime_ns,
-            endpoint_mtime_ns=conn.endpoint_mtime_ns,
-            expires_at=conn.expires_at,
-            creation_supported=True,
-            directory_creation_supported=dir_ok,
-            remote_directory_creation_supported=remote_dir_ok,
-            directory_replay_supported=replay_ok,
-            managed_messages_supported=managed_msg_ok,
+        quiescent_stop_ok = isinstance(caps, dict) and caps.get("quiescent_stop") == 1
+        updated_conn = replace(
+            conn, creation_supported=True, directory_creation_supported=dir_ok,
+            remote_directory_creation_supported=remote_dir_ok, directory_replay_supported=replay_ok,
+            managed_messages_supported=managed_msg_ok, quiescent_stop_supported=quiescent_stop_ok,
         )
         with self._conn_lock:
             if self._cached_conn is conn:
@@ -734,11 +728,26 @@ class HttpKeyedBridgeClient:
             settle_404_on_discovered=True,
         )
 
+    def _supports_quiescent_stop(self) -> bool:
+        """Query ``/health`` once per cached connection to confirm ``quiescent_stop == 1``."""
+        conn = self._connection()
+        if conn.quiescent_stop_supported is not None:
+            return conn.quiescent_stop_supported
+        _code, health = self._request_json("GET", "/health")
+        caps = health.get("capabilities") if isinstance(health, dict) else None
+        supported = isinstance(caps, dict) and caps.get("quiescent_stop") == 1
+        with self._conn_lock:
+            if self._cached_conn is conn:
+                self._cached_conn = replace(conn, quiescent_stop_supported=supported)
+        return supported
+
     def park_session(
         self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False,
     ) -> None:
-        """Non-forced stop preserving native conversation; raises ``BridgeSessionBusyError`` on 409."""
+        """Non-forced stop preserving native conversation; raises ``BridgeSessionBusyError`` on 409/unsupported."""
         _ = dedup_key
+        if if_quiescent and not self._supports_quiescent_stop():
+            raise BridgeSessionBusyError(f"agent-bridge lacks quiescent_stop; skipping park of {bridge_session_id!r}")
         quoted = urllib.parse.quote(bridge_session_id, safe="")
         query = "force=false&reap_host=true&if_quiescent=true" if if_quiescent else "force=false&reap_host=true"
         code, body = self._request_json(
@@ -823,20 +832,11 @@ class HttpKeyedBridgeClient:
             )
         caps = health.get("capabilities")
         managed_msg_ok = isinstance(caps, dict) and caps.get("durable_managed_messages") == 1
+        quiescent_stop_ok = isinstance(caps, dict) and caps.get("quiescent_stop") == 1
         with self._conn_lock:
             if self._cached_conn is conn:
-                self._cached_conn = _CachedConnection(
-                    base_url=conn.base_url,
-                    token=conn.token,
-                    config_dir=conn.config_dir,
-                    auth_mtime_ns=conn.auth_mtime_ns,
-                    endpoint_mtime_ns=conn.endpoint_mtime_ns,
-                    expires_at=conn.expires_at,
-                    creation_supported=conn.creation_supported,
-                    directory_creation_supported=conn.directory_creation_supported,
-                    remote_directory_creation_supported=conn.remote_directory_creation_supported,
-                    directory_replay_supported=conn.directory_replay_supported,
-                    managed_messages_supported=managed_msg_ok,
+                self._cached_conn = replace(
+                    conn, managed_messages_supported=managed_msg_ok, quiescent_stop_supported=quiescent_stop_ok,
                 )
         if not managed_msg_ok:
             raise BridgeAdapterError(

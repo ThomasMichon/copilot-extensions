@@ -77,6 +77,8 @@ def test_http_client_parses_quiescence_fields_and_raises_busy_on_409() -> None:
 
     def fake_opener(req: Any, timeout: float) -> _FakeHttpResponse:
         recorded.append((req.get_method(), req.full_url))
+        if req.get_method() == "GET" and req.full_url.endswith("/health"):
+            return _FakeHttpResponse(200, json.dumps({"capabilities": {"quiescent_stop": 1}}).encode())
         if req.get_method() == "GET" and req.full_url.endswith("/sessions/v2-s1"):
             return _FakeHttpResponse(
                 200,
@@ -129,6 +131,24 @@ def test_http_client_parses_quiescence_fields_and_raises_busy_on_409() -> None:
         "POST",
         "http://127.0.0.1:45865/api/v1/sessions/v2-s1/stop?force=false&reap_host=true&if_quiescent=true",
     )
+
+
+def test_http_client_skips_conditional_park_against_older_bridge_without_quiescent_stop() -> None:
+    """Mixed-version safety: Dispatch refuses conditional park when Bridge lacks quiescent_stop."""
+    recorded: list[tuple[str, str]] = []
+
+    def older_bridge_opener(req: Any, timeout: float) -> _FakeHttpResponse:
+        recorded.append((req.get_method(), req.full_url))
+        if req.get_method() == "GET" and req.full_url.endswith("/health"):
+            return _FakeHttpResponse(200, json.dumps({"capabilities": {"durable_managed_messages": 1}}).encode())
+        raise AssertionError(f"must not issue stop on older Bridge: {req.get_method()} {req.full_url}")
+
+    client = HttpKeyedBridgeClient(
+        base_url="http://127.0.0.1:45865", token="tok", http_opener=older_bridge_opener,
+    )
+    with pytest.raises(BridgeSessionBusyError, match="quiescent_stop"):
+        client.park_session("v2-s1", dedup_key="park-old", if_quiescent=True)
+    assert recorded == [("GET", "http://127.0.0.1:45865/health")]
 
 
 @pytest.mark.parametrize(
