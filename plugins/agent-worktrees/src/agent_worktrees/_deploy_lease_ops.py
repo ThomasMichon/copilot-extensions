@@ -1,87 +1,25 @@
-"""Promotion, update/overlay, and cross-platform staging-prune helpers for ``deploy_lease``."""
+"""Promotion, complete-footprint validation, and overlay helpers for ``deploy_lease``."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
 import os
 from pathlib import Path
-import re
-import secrets
-import shlex
-import shutil
 import stat
 import subprocess
 import sys
-import time
 from typing import Any
 
 import agent_procutil
 from plugin_resolve import (
     PROMOTED_OVERRIDE_ENV,
     PROMOTED_OVERRIDE_FILE_NAME,
-    PROMOTED_WORKTREE_FOOTPRINTS_DIR,
-    PromotedFootprintLease,
     PromotedMarketplaceOverride,
-    active_promoted_footprint_lease,
-    promoted_lease_lock,
-    read_promoted_footprint_lease,
     resolve_promoted_marketplace_override,
 )
 from plugin_resolve.promoted_override import hold_promoted_footprint_read_lease
 
 from . import promoted_footprint_overlay as pfo
-
-_SAFE_STAGING_BASENAME_RE = re.compile(r"[A-Za-z0-9._-]+")
-
-
-def split_command_line(command: str, *, windows: bool | None = None) -> list[str]:
-    """Split a CLI command string, handling Windows quoted paths and ``\"`` escapes cleanly."""
-    is_win = (sys.platform == "win32") if windows is None else windows
-    if not is_win:
-        return shlex.split(command, posix=True)
-    # Standard Windows CommandLineToArgvW / MSVC CRT argv parsing rules.
-    args: list[str] = []
-    i = 0
-    n = len(command)
-    while i < n:
-        while i < n and command[i] in " \t\r\n":
-            i += 1
-        if i >= n:
-            break
-        buf: list[str] = []
-        in_quotes = False
-        while i < n:
-            ch = command[i]
-            if not in_quotes and ch in " \t\r\n":
-                break
-            if ch == "\\":
-                slashes = 0
-                while i < n and command[i] == "\\":
-                    slashes += 1
-                    i += 1
-                if i < n and command[i] == '"':
-                    buf.append("\\" * (slashes // 2))
-                    if slashes % 2 == 1:
-                        buf.append('"')
-                        i += 1
-                    else:
-                        in_quotes = not in_quotes
-                        i += 1
-                else:
-                    buf.append("\\" * slashes)
-            elif ch == '"':
-                if in_quotes and i + 1 < n and command[i + 1] == '"':
-                    buf.append('"')
-                    i += 2
-                else:
-                    in_quotes = not in_quotes
-                    i += 1
-            else:
-                buf.append(ch)
-                i += 1
-        args.append("".join(buf))
-    return args
 
 
 def read_standing_override_path(suite_root: Path) -> Path | None:
@@ -175,8 +113,7 @@ def publish_staged_build(
 
     Never overwrites or deletes an existing directory in place: each promotion
     publishes into a fresh immutable slot so active sessions, legacy generation
-    readers, and rollback targets remain completely untouched until retired via
-    retention-aware cleanup.
+    readers, and rollback targets remain completely untouched.
     """
     if source_checkout is not None and paths_overlap(staging_dir, source_checkout):
         raise error_type(
@@ -215,9 +152,14 @@ def resolve_git_head(checkout: Path, error_type: type[RuntimeError]) -> str:
 def resolve_producer_checkout(
     explicit: str | None, worktree_path: str | None, error_type: type[RuntimeError],
 ) -> Path:
+    if explicit is not None:
+        resolved = Path(explicit).expanduser().resolve()
+        if (resolved / "tools" / "local_promoted_footprint.py").is_file():
+            return resolved
+        raise error_type(
+            f"Explicit --source-checkout does not contain tools/local_promoted_footprint.py: {resolved}"
+        )
     candidates: list[Path] = []
-    if explicit:
-        candidates.append(Path(explicit).expanduser().resolve())
     if worktree_path:
         candidates.append(Path(worktree_path).expanduser().resolve())
     candidates.append(Path.cwd().resolve())
@@ -292,192 +234,23 @@ def run_local_promotion(
         return {"raw": proc.stdout.strip()}
 
 
-def run_update_and_overlays(
-    *,
-    update_cmd: str | None,
+def refresh_overlays_for_suite(
     suite_root: Path,
-    refresh_overlays: bool = True,
-    expected_lease: PromotedFootprintLease | None = None,
-    clear_override_env: bool = False,
+    *,
     error_type: type[RuntimeError] = RuntimeError,
 ) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    base_env = os.environ.copy()
-    if expected_lease is not None or clear_override_env:
-        base_env.pop(PROMOTED_OVERRIDE_ENV, None)
-
-    if update_cmd:
-        sub_env = dict(base_env)
-        if expected_lease is not None:
-            with promoted_lease_lock(suite_root):
-                current = read_promoted_footprint_lease(suite_root)
-            if current != expected_lease or current.is_expired():
-                raise error_type(
-                    f"Deploy lease {expected_lease.lease_id} was superseded or expired before update could start"
-                )
-            # Transport the verified current leased footprint through COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT
-            # so pre-lease Manager binaries converge onto the active leased target.
-            sub_env[PROMOTED_OVERRIDE_ENV] = str(current.path)
-        argv = split_command_line(update_cmd)
-        if not argv:
-            raise error_type("--update-cmd must be non-empty")
-        proc = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            check=False,
-            env=sub_env,
-            **agent_procutil.no_window_kwargs(),
-        )
-        result["update"] = {
-            "command": argv,
-            "returncode": proc.returncode,
-            "stdout_tail": proc.stdout[-500:] if proc.stdout else "",
-            "stderr_tail": proc.stderr[-500:] if proc.stderr else "",
-        }
-        if proc.returncode != 0:
-            raise error_type(
-                f"Update command {' '.join(argv)} failed (exit {proc.returncode}): "
-                f"{(proc.stderr or proc.stdout).strip()[-400:]}"
-            )
-    if refresh_overlays:
-        # Resolve overlays against the live suite_root state (without a stale cached env override).
-        report = pfo.refresh_managed_overlays(suite_root=suite_root, env=base_env)
-        result["overlays"] = {
+    """Refresh managed overlays against the live ``suite_root`` lease/override state."""
+    clean_env = {k: v for k, v in os.environ.items() if k != PROMOTED_OVERRIDE_ENV}
+    report = pfo.refresh_managed_overlays(suite_root=suite_root, env=clean_env)
+    result = {
+        "overlays": {
             "override_active": report.get("override_active"),
             "marketplace_dir": report.get("marketplace_dir"),
             "processed": report.get("processed"),
             "changed": report.get("changed"),
             "errors": report.get("errors"),
         }
-        if report.get("errors"):
-            raise error_type(f"Overlay refresh reported {len(report['errors'])} error(s)")
+    }
+    if report.get("errors"):
+        raise error_type(f"Overlay refresh reported {len(report['errors'])} error(s)")
     return result
-
-
-def load_footprint_liveness_modules() -> tuple[Any, Any] | None:
-    """Load packaged, wheel-resource, or source ``_local_promoted_footprint_{fs,liveness}`` modules."""
-    here = Path(__file__).resolve()
-    candidates = [
-        here.parent / "_runtime_assets" / "scripts" / "project-manager-release" / "tools",
-        here.parents[2] / "scripts" / "project-manager-release" / "tools",
-        here.parents[4] / "tools",
-    ]
-    for tools_dir in candidates:
-        fs_path = tools_dir / "_local_promoted_footprint_fs.py"
-        lv_path = tools_dir / "_local_promoted_footprint_liveness.py"
-        if not (fs_path.is_file() and lv_path.is_file()):
-            continue
-        tools_str = str(tools_dir)
-        if tools_str not in sys.path:
-            sys.path.insert(0, tools_str)
-        try:
-            lv_spec = importlib.util.spec_from_file_location("_local_promoted_footprint_liveness", lv_path)
-            fs_spec = importlib.util.spec_from_file_location("_local_promoted_footprint_fs", fs_path)
-            if lv_spec is None or lv_spec.loader is None or fs_spec is None or fs_spec.loader is None:
-                continue
-            lv_mod = sys.modules.get("_local_promoted_footprint_liveness")
-            if lv_mod is None:
-                lv_mod = importlib.util.module_from_spec(lv_spec)
-                sys.modules["_local_promoted_footprint_liveness"] = lv_mod
-                lv_spec.loader.exec_module(lv_mod)
-            fs_mod = sys.modules.get("_local_promoted_footprint_fs")
-            if fs_mod is None:
-                fs_mod = importlib.util.module_from_spec(fs_spec)
-                sys.modules["_local_promoted_footprint_fs"] = fs_mod
-                fs_spec.loader.exec_module(fs_mod)
-            return fs_mod, lv_mod
-        except Exception:
-            continue
-    return None
-
-
-def safe_prune_staging_dir(
-    staging_dir: Path,
-    suite_root: Path,
-    *,
-    loader: Any = None,
-) -> dict[str, Any]:
-    """Coordinate with acquisition/readers and remove ``staging_dir`` only when provably idle."""
-    allowed_parent = (suite_root / PROMOTED_WORKTREE_FOOTPRINTS_DIR).resolve()
-    resolved_target = staging_dir.resolve()
-    if resolved_target == allowed_parent or not resolved_target.is_relative_to(allowed_parent):
-        return {
-            "pruned": False,
-            "reason": "outside_worktree_footprints_root",
-            "path": str(staging_dir),
-        }
-    if resolved_target.parent != allowed_parent:
-        return {
-            "pruned": False,
-            "reason": "nested_staging_path_unsupported",
-            "path": str(resolved_target),
-        }
-    if _SAFE_STAGING_BASENAME_RE.fullmatch(resolved_target.name) is None:
-        return {
-            "pruned": False,
-            "reason": "unsafe_staging_basename_for_liveness_scan",
-            "path": str(resolved_target),
-        }
-    modules = (load_footprint_liveness_modules if loader is None else loader)()
-    if modules is None:
-        return {
-            "pruned": False,
-            "reason": "liveness_protection_unavailable",
-            "path": str(resolved_target),
-        }
-    fs_mod, lv_mod = modules
-    reclaim_path: Path | None = None
-    with promoted_lease_lock(suite_root):
-        if not resolved_target.exists():
-            return {"pruned": False, "reason": "already_absent", "path": str(resolved_target)}
-        active_lease = active_promoted_footprint_lease(suite_root)
-        if active_lease is not None and paths_overlap(active_lease.path, resolved_target):
-            return {"pruned": False, "reason": "reacquired_by_active_lease", "path": str(resolved_target)}
-        standing_root = read_standing_override_path(suite_root)
-        if standing_root is not None and paths_overlap(standing_root, resolved_target):
-            return {"pruned": False, "reason": "selected_as_standing_override", "path": str(resolved_target)}
-        raw_env = os.environ.get(PROMOTED_OVERRIDE_ENV, "").strip()
-        if raw_env:
-            try:
-                if paths_overlap(Path(raw_env).expanduser(), resolved_target):
-                    return {"pruned": False, "reason": "selected_by_env_override", "path": str(resolved_target)}
-            except OSError:
-                pass
-
-        deadline = time.monotonic() + 10.0
-        try:
-            with fs_mod.hold_footprint_lease(resolved_target, exclusive=True, deadline=time.monotonic() + 1.0):
-                held_staging = lv_mod.live_process_generations(
-                    suite_root,
-                    frozenset({resolved_target.name}),
-                    generations_dir=PROMOTED_WORKTREE_FOOTPRINTS_DIR,
-                    deadline=deadline,
-                )
-                if resolved_target.name in held_staging:
-                    return {"pruned": False, "reason": "referenced_by_live_process", "path": str(resolved_target)}
-                # For legacy generation-backed layouts, delegate reclamation to prune_inactive_entries
-                # so per-generation reader locks (.lease), Dekker .reclaiming markers, and session
-                # leases are honored; refuse root deletion if any generation remains.
-                gen_root = resolved_target / "generations"
-                if gen_root.is_dir():
-                    fs_mod.prune_inactive_entries(
-                        resolved_target,
-                        active_generation=None,
-                        retain_retired_seconds=0.0,
-                        deadline=deadline,
-                    )
-                    if gen_root.exists():
-                        return {
-                            "pruned": False,
-                            "reason": "legacy_generations_still_held",
-                            "path": str(resolved_target),
-                        }
-                reclaim_path = resolved_target.parent / f".{resolved_target.name}.reclaiming-{secrets.token_hex(4)}"
-                os.replace(str(resolved_target), str(reclaim_path))
-        except Exception as exc:
-            return {"pruned": False, "reason": f"footprint_busy_or_locked: {exc}", "path": str(resolved_target)}
-
-    if reclaim_path is not None and reclaim_path.exists():
-        shutil.rmtree(reclaim_path)
-    return {"pruned": True, "path": str(resolved_target)}

@@ -510,9 +510,9 @@ def write_session_lease(
     return final_path
 
 
-def _generation_prefixes_bytes(output: Path, *, generations_dir: str = GENERATIONS_DIR) -> tuple[bytes, ...]:
+def _generation_prefixes_bytes(output: Path) -> tuple[bytes, ...]:
     candidates: list[str] = []
-    gen_dir = output / generations_dir
+    gen_dir = output / GENERATIONS_DIR
     for raw in (str(gen_dir), str(gen_dir.resolve())):
         trimmed = raw.rstrip("/\\")
         for sep in ("/", os.sep):
@@ -562,7 +562,6 @@ def _linux_process_generations(
     output: Path,
     candidates: frozenset[str],
     *,
-    generations_dir: str = GENERATIONS_DIR,
     proc_root: Path = Path("/proc"),
     self_pid: int | None = None,
     uid: int | None = None,
@@ -571,8 +570,8 @@ def _linux_process_generations(
     return _linux.linux_process_generations(
         output,
         candidates,
-        prefixes=_generation_prefixes_bytes(output, generations_dir=generations_dir),
-        generations_dir=generations_dir,
+        prefixes=_generation_prefixes_bytes(output),
+        generations_dir=GENERATIONS_DIR,
         proc_root=proc_root,
         self_pid=self_pid,
         uid=uid,
@@ -585,7 +584,6 @@ def _darwin_process_generations(
     output: Path,
     candidates: frozenset[str],
     *,
-    generations_dir: str = GENERATIONS_DIR,
     uid: int | None = None,
     deadline: float | None = None,
 ) -> frozenset[str]:
@@ -594,7 +592,7 @@ def _darwin_process_generations(
     Conservatively retains ``candidates`` whenever absence of live references cannot be proven
     or ``deadline`` expires.
     """
-    prefixes = _generation_prefixes_bytes(output, generations_dir=generations_dir)
+    prefixes = _generation_prefixes_bytes(output)
     candidates_bytes = {os.fsencode(name): name for name in candidates}
     found: set[str] = set()
     target_uid = os.getuid() if uid is None and hasattr(os, "getuid") else uid
@@ -645,7 +643,6 @@ def _windows_process_generations(
     output: Path,
     candidates: frozenset[str],
     *,
-    generations_dir: str = GENERATIONS_DIR,
     self_pid: int | None = None,
     deadline: float | None = None,
     list_processes: Any = None,
@@ -654,7 +651,7 @@ def _windows_process_generations(
     return _winproc.windows_process_generations(
         output,
         candidates,
-        generations_dir=generations_dir,
+        generations_dir=GENERATIONS_DIR,
         self_pid=self_pid,
         deadline=deadline,
         list_processes=list_processes,
@@ -666,7 +663,6 @@ def live_process_generations(
     output: Path,
     candidates: frozenset[str],
     *,
-    generations_dir: str = GENERATIONS_DIR,
     proc_root: Path = Path("/proc"),
     deadline: float | None = None,
 ) -> frozenset[str]:
@@ -676,15 +672,9 @@ def live_process_generations(
     if deadline is not None and time.monotonic() >= deadline:
         return candidates
     if sys.platform == "win32":
-        return _windows_process_generations(
-            output, candidates, generations_dir=generations_dir, deadline=deadline,
-        )
+        return _windows_process_generations(output, candidates, deadline=deadline)
     if proc_root.is_dir():
-        return _linux_process_generations(
-            output, candidates, generations_dir=generations_dir, proc_root=proc_root, deadline=deadline,
-        )
+        return _linux_process_generations(output, candidates, proc_root=proc_root, deadline=deadline)
     if sys.platform == "darwin":
-        return _darwin_process_generations(
-            output, candidates, generations_dir=generations_dir, deadline=deadline,
-        )
+        return _darwin_process_generations(output, candidates, deadline=deadline)
     return candidates

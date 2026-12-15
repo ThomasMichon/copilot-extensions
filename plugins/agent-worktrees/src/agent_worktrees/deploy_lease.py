@@ -7,11 +7,11 @@ an outbound ``deploy-lease`` worktree claim:
 - ``agent-worktrees deploy-lease status [--json]``
 - ``agent-worktrees deploy-lease acquire [--staging-dir PATH] [--ttl-hours H]
   [--promote] [--source-checkout PATH] [--commit SHA] [--source-policy P]
-  [--allow-dirty-worktree] [--update] [--update-cmd CMD] [--reason TEXT]
-  [--force] [--json]``
-- ``agent-worktrees deploy-lease renew [--ttl-hours H] [--reason TEXT] [--force] [--json]``
-- ``agent-worktrees deploy-lease release [--reconverge] [--update-cmd CMD]
-  [--prune-staging] [--force] [--json]``
+  [--refresh-overlays] [--reason TEXT] [--force] [-n|--dry-run] [--json]``
+- ``agent-worktrees deploy-lease renew [--ttl-hours H] [--reason TEXT]
+  [--force] [-n|--dry-run] [--json]``
+- ``agent-worktrees deploy-lease release [--refresh-overlays] [--force]
+  [-n|--dry-run] [--json]``
 
 The lease lives in ``~/.copilot-extensions/promoted-footprint-lease.json``,
 leaving the host's standing ``promoted-footprint-override.json`` untouched.
@@ -75,8 +75,8 @@ def _resolve_suite_root(args: argparse.Namespace) -> Path:
 
 def _resolve_worktree_context(
     args: argparse.Namespace,
-) -> tuple[str, Path, tracking.WorktreeRecord, str]:
-    """Return ``(worktree_id, record_path, record, qualified_owner_ref)``."""
+) -> tuple[cfg.Config, str, Path, tracking.WorktreeRecord, str]:
+    """Return ``(config, worktree_id, record_path, record, qualified_owner_ref)``."""
     config = cfg.load_config()
     explicit = getattr(args, "worktree", None)
     wt_id = worktree_identity._infer_worktree_id(explicit, config)
@@ -91,7 +91,7 @@ def _resolve_worktree_context(
         record.repo,
         record.worktree_id,
     )
-    return wt_id, rec_path, record, owner_ref
+    return config, wt_id, rec_path, record, owner_ref
 
 
 def _owner_matches(lease: PromotedFootprintLease, owner_ref: str, worktree_id: str) -> bool:
@@ -300,30 +300,8 @@ def _run_local_promotion(
     )
 
 
-def _run_update_and_overlays(
-    *,
-    update_cmd: str | None,
-    suite_root: Path,
-    refresh_overlays: bool = True,
-    expected_lease: PromotedFootprintLease | None = None,
-    clear_override_env: bool = False,
-) -> dict[str, Any]:
-    return _ops.run_update_and_overlays(
-        update_cmd=update_cmd,
-        suite_root=suite_root,
-        refresh_overlays=refresh_overlays,
-        expected_lease=expected_lease,
-        clear_override_env=clear_override_env,
-        error_type=DeployLeaseError,
-    )
-
-
-def _load_footprint_liveness_modules() -> tuple[Any, Any] | None:
-    return _ops.load_footprint_liveness_modules()
-
-
-def _safe_prune_staging_dir(staging_dir: Path, suite_root: Path) -> dict[str, Any]:
-    return _ops.safe_prune_staging_dir(staging_dir, suite_root, loader=_load_footprint_liveness_modules)
+def _refresh_overlays(suite_root: Path) -> dict[str, Any]:
+    return _ops.refresh_overlays_for_suite(suite_root, error_type=DeployLeaseError)
 
 
 def _status_payload(suite_root: Path, *, now: float | None = None) -> dict[str, Any]:
@@ -393,7 +371,12 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
     )
     validate_promoted_lease_ttl(ttl_seconds)
 
-    wt_id, rec_path, record, owner_ref = _resolve_worktree_context(args)
+    config, wt_id, rec_path, record, owner_ref = _resolve_worktree_context(args)
+    readiness_rc = claims_cli._require_coordination_readiness(
+        config, json_out=bool(getattr(args, "json", False)),
+    )
+    if readiness_rc is not None:
+        return readiness_rc
     reason = getattr(args, "reason", None)
     force = bool(getattr(args, "force", False))
     dry_run = bool(getattr(args, "dry_run", False))
@@ -454,10 +437,6 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
             uv=getattr(args, "uv", None),
         )
 
-    update_cmd = getattr(args, "update_cmd", None)
-    if getattr(args, "update", False) and not update_cmd:
-        update_cmd = f"{record.repo} update" if shutil.which(record.repo) else "worktree-manager update"
-
     if dry_run:
         if not do_promote:
             validated_pre = _ops.validate_complete_promoted_footprint(staging_dir, error_type=DeployLeaseError)
@@ -484,8 +463,7 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
                 else None
             ),
             "planned_promote_cmd": planned_promote_cmd,
-            "planned_update_cmd": update_cmd,
-            "planned_refresh_overlays": bool(update_cmd or getattr(args, "refresh_overlays", False)),
+            "planned_refresh_overlays": bool(getattr(args, "refresh_overlays", False)),
         }
         if getattr(args, "json", False):
             print(json.dumps(plan, sort_keys=True))
@@ -591,13 +569,8 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
         _release_specific_claim_refs(wt_id, rec_path, [claim_ref_for_lease(expired_self_lease_id)])
 
     post_update: dict[str, Any] = {}
-    if update_cmd or getattr(args, "refresh_overlays", False):
-        post_update = _run_update_and_overlays(
-            update_cmd=update_cmd,
-            suite_root=suite_root,
-            refresh_overlays=True,
-            expected_lease=lease,
-        )
+    if getattr(args, "refresh_overlays", False):
+        post_update = _refresh_overlays(suite_root)
 
     payload: dict[str, Any] = {
         "ok": True,
@@ -630,7 +603,7 @@ def _cmd_renew(args: argparse.Namespace) -> int:
     )
     validate_promoted_lease_ttl(ttl_seconds)
 
-    wt_id, rec_path, record, owner_ref = _resolve_worktree_context(args)
+    _config, wt_id, rec_path, record, owner_ref = _resolve_worktree_context(args)
     force = bool(getattr(args, "force", False))
     dry_run = bool(getattr(args, "dry_run", False))
     reason = getattr(args, "reason", None)
@@ -738,13 +711,9 @@ def _cmd_renew(args: argparse.Namespace) -> int:
 
 def _cmd_release(args: argparse.Namespace) -> int:
     suite_root = _resolve_suite_root(args)
-    wt_id, rec_path, record, owner_ref = _resolve_worktree_context(args)
+    _config, wt_id, rec_path, _record, owner_ref = _resolve_worktree_context(args)
     force = bool(getattr(args, "force", False))
     dry_run = bool(getattr(args, "dry_run", False))
-
-    update_cmd = getattr(args, "update_cmd", None)
-    if getattr(args, "reconverge", False) and not update_cmd:
-        update_cmd = f"{record.repo} update" if shutil.which(record.repo) else "worktree-manager update"
 
     # Snapshot caller's existing live deploy-lease claim refs BEFORE unlinking so a concurrent
     # acquisition by another session of this worktree after the lock drops is never wiped.
@@ -768,9 +737,7 @@ def _cmd_release(args: argparse.Namespace) -> int:
             "would_release_claims": (
                 sorted(set(snapshotted_claims) | ({claim_ref_for_lease(prior.lease_id)} if (prior is not None and _owner_matches(prior, owner_ref, wt_id)) else set()))
             ),
-            "planned_update_cmd": update_cmd,
-            "planned_refresh_overlays": bool(update_cmd or getattr(args, "reconverge", False)),
-            "planned_prune_staging": str(prior.path) if (getattr(args, "prune_staging", False) and prior is not None) else None,
+            "planned_refresh_overlays": bool(getattr(args, "refresh_overlays", False)),
             "standing_fallback": _standing_fallback_summary(suite_root),
         }
         if getattr(args, "json", False):
@@ -809,17 +776,8 @@ def _cmd_release(args: argparse.Namespace) -> int:
         released_claims.extend(_best_effort_release_displaced_claim(released_lease))
 
     post_reconverge: dict[str, Any] = {}
-    if update_cmd or getattr(args, "reconverge", False):
-        post_reconverge = _run_update_and_overlays(
-            update_cmd=update_cmd,
-            suite_root=suite_root,
-            refresh_overlays=True,
-            clear_override_env=True,
-        )
-
-    prune_info: dict[str, Any] | None = None
-    if getattr(args, "prune_staging", False) and released_lease is not None:
-        prune_info = _safe_prune_staging_dir(released_lease.path, suite_root)
+    if getattr(args, "refresh_overlays", False):
+        post_reconverge = _refresh_overlays(suite_root)
 
     payload: dict[str, Any] = {
         "ok": True,
@@ -828,7 +786,6 @@ def _cmd_release(args: argparse.Namespace) -> int:
         "released_claims": released_claims,
         "standing_fallback": _standing_fallback_summary(suite_root),
         **({"lease": released_lease.to_dict()} if released_lease is not None else {}),
-        **({"staging_prune": prune_info} if prune_info is not None else {}),
         **post_reconverge,
     }
     if getattr(args, "json", False):
@@ -865,9 +822,9 @@ def add_parsers(sub: Any) -> None:
         help=f"Lease duration in hours (default: {PROMOTED_DEFAULT_LEASE_TTL_SECONDS / 3600:g}, max: {PROMOTED_MAX_LEASE_TTL_SECONDS / 3600:g})",
     )
     p_acq.add_argument("--reason", default=None, help="Short reason for taking local deployment control")
-    p_acq.add_argument("--promote", action="store_true", help="Run local_promoted_footprint.py into staging-dir before acquiring")
+    p_acq.add_argument("--promote", action="store_true", help="Run local_promoted_footprint.py into a fresh staging slot before acquiring")
     p_acq.add_argument("--source-checkout", default=None, help="copilot-extensions checkout to promote from (implies --promote)")
-    p_acq.add_argument("--commit", default=None, help="Commit SHA to promote (default: source checkout HEAD)")
+    p_acq.add_argument("--commit", default=None, help="Commit SHA to promote (only valid with --promote/--source-checkout)")
     p_acq.add_argument(
         "--source-policy",
         choices=("governed", "seasoned-public"),
@@ -875,8 +832,6 @@ def add_parsers(sub: Any) -> None:
         help="Toolchain source policy passed to local_promoted_footprint.py",
     )
     p_acq.add_argument("--uv", default=None, help="Optional uv executable path for local promotion")
-    p_acq.add_argument("--update", action="store_true", help="Run `<project> update` + refresh overlays after acquiring")
-    p_acq.add_argument("--update-cmd", default=None, help="Explicit update command to run after acquiring")
     p_acq.add_argument("--refresh-overlays", action="store_true", help="Refresh promoted marketplace overlays after acquiring")
     p_acq.add_argument("--force", action="store_true", help="Take over an active lease held by another worktree")
     p_acq.add_argument("-n", "--dry-run", action="store_true", help="Report planned actions without modifying files or claims")
@@ -894,9 +849,7 @@ def add_parsers(sub: Any) -> None:
 
     p_rel = sub_cmd.add_parser("release", help="Release the temporary deploy lease and settle this worktree's claim")
     p_rel.add_argument("--worktree", default=None, help="Owning worktree id (default: infer from cwd)")
-    p_rel.add_argument("--reconverge", action="store_true", help="Run `<project> update` + refresh overlays to restore standing source")
-    p_rel.add_argument("--update-cmd", default=None, help="Explicit update command to run after releasing")
-    p_rel.add_argument("--prune-staging", action="store_true", help="Remove unreferenced staging folder under worktree-footprints/")
+    p_rel.add_argument("--refresh-overlays", action="store_true", help="Refresh/retire promoted marketplace overlays onto standing source")
     p_rel.add_argument("--force", action="store_true", help="Release an active lease held by another worktree")
     p_rel.add_argument("-n", "--dry-run", action="store_true", help="Report planned release without modifying files or claims")
     p_rel.add_argument("--suite-root", default=None, help=argparse.SUPPRESS)

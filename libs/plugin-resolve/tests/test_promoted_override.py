@@ -424,3 +424,35 @@ def test_resolve_leased_promoted_marketplace_override_rechecks_on_expiry(
     assert first_standing_lock < first_standing_validate
 
 
+def test_write_promoted_footprint_lease_handles_partial_os_write(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    from plugin_resolve import (
+        read_promoted_footprint_lease,
+        write_promoted_footprint_lease,
+    )
+
+    cfg_root = tmp_path / "suite"
+    cfg_root.mkdir()
+    leased = _make_footprint(tmp_path / "leased")
+    real_write = os.write
+    chunks: list[int] = []
+
+    def _chunked_write(fd: int, data: bytes | memoryview) -> int:
+        buf = bytes(data)
+        piece = buf[:7] if len(buf) > 7 else buf
+        written = real_write(fd, piece)
+        chunks.append(written)
+        return written
+
+    monkeypatch.setattr(os, "write", _chunked_write)
+    written = write_promoted_footprint_lease(
+        path=leased, owner_ref="host/repo/wt-1", worktree_id="wt-1", ttl_seconds=600.0, root=cfg_root,
+    )
+    assert len(chunks) > 5
+    reloaded = read_promoted_footprint_lease(cfg_root)
+    assert reloaded == written
+
+
+

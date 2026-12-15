@@ -133,6 +133,7 @@ def _setup_worktrees(
         raise AssertionError(f"unexpected verb {verb}")
 
     monkeypatch.setattr(claims_cli, "_dispatch_claim", fake_dispatch)
+    monkeypatch.setattr(claims_cli, "_require_coordination_readiness", lambda _cfg, *, json_out: None)
     monkeypatch.setattr(claims_owner, "find_claim_owners", lambda *_a, **_kw: [])
     return tracking_dir, path_a, path_b
 
@@ -218,14 +219,13 @@ def test_deploy_lease_lifecycle_claims_exclusivity_and_finalize_gate(
     assert rc == 0 and ren["lease"]["lease_id"] == lease_id
     assert ren["lease"].get("renewed_at") is not None
 
-    # 6. Release by wt-a removes lease, settles claim, unblocks finalize, leaves standing intact, prunes staging.
+    # 6. Release by wt-a removes lease, settles claim, unblocks finalize, leaves standing & staging intact.
     rc, rel = _run_cli(
-        ["release", "--worktree", "wt-a", "--prune-staging", "--suite-root", str(suite_root), "--json"],
+        ["release", "--worktree", "wt-a", "--suite-root", str(suite_root), "--json"],
         capsys,
     )
     assert rc == 0 and rel["lease_removed"] is True
-    assert rel["staging_prune"]["pruned"] is True
-    assert not staging.exists()
+    assert staging.is_dir()
     assert read_promoted_footprint_lease(suite_root) is None
     assert (suite_root / PROMOTED_OVERRIDE_FILE_NAME).is_file()
 
@@ -263,17 +263,7 @@ def test_deploy_lease_rolls_back_lease_file_if_claim_journaling_fails(
     assert not (suite_root / PROMOTED_LEASE_FILE_NAME).exists()
 
 
-def test_safe_prune_refuses_directory_outside_worktree_footprints(tmp_path: Path) -> None:
-    suite_root = tmp_path / "suite"
-    suite_root.mkdir()
-    outside = _make_footprint(tmp_path / "keep-me")
-    res = deploy_lease._safe_prune_staging_dir(outside, suite_root)
-    assert res["pruned"] is False
-    assert res["reason"] == "outside_worktree_footprints_root"
-    assert outside.is_dir()
-
-
-def test_deploy_lease_dry_run_project_routing_handoff_and_prune_guards(
+def test_deploy_lease_dry_run_project_routing_handoff_and_readiness_gate(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -293,6 +283,22 @@ def test_deploy_lease_dry_run_project_routing_handoff_and_prune_guards(
     suite_root = tmp_path / "suite"
     suite_root.mkdir()
     staging = _make_footprint(suite_root / "worktree-footprints" / "wt-a", commit="2" * 40)
+
+    # Coordination readiness rejection on acquire stops all side effects with exit 3.
+    def _reject_readiness(_cfg: Any, *, json_out: bool) -> int:
+        if json_out:
+            print(json.dumps({"error": "knowledge repo unbound", "code": "coordination_not_ready"}))
+        return 3
+
+    monkeypatch.setattr(claims_cli, "_require_coordination_readiness", _reject_readiness)
+    rc_unready, res_unready = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc_unready == 3 and res_unready["code"] == "coordination_not_ready"
+    assert not (suite_root / PROMOTED_LEASE_FILE_NAME).exists()
+    assert not tracking.load_record(path_a).resources
+    monkeypatch.setattr(claims_cli, "_require_coordination_readiness", lambda _cfg, *, json_out: None)
 
     # Dry-run acquire does not create lease file or claim.
     rc, plan_acq = _run_cli(
@@ -329,11 +335,12 @@ def test_deploy_lease_dry_run_project_routing_handoff_and_prune_guards(
         capsys,
     )
     assert rc == 1 and "wt-b frozen" in fail_ren["error"]
-    assert displaced_calls == []  # wt-a's claim was NOT settled before wt-b's claim succeeded
+    assert displaced_calls == []
     restored = read_promoted_footprint_lease(suite_root)
     assert restored is not None and restored.lease_id == lease_a_id and restored.worktree_id == "wt-a"
 
-    # Forced renew by wt-b succeeding mints a new lease_id and settles wt-a's claim afterward.
+    # Renew & release remain available even if coordination readiness is unavailable.
+    monkeypatch.setattr(claims_cli, "_require_coordination_readiness", _reject_readiness)
     monkeypatch.setattr(claims_cli, "_dispatch_claim", real_dispatch)
     rc, ok_ren = _run_cli(
         ["renew", "--worktree", "wt-b", "--force", "--ttl-hours", "2", "--suite-root", str(suite_root), "--json"],
@@ -345,19 +352,11 @@ def test_deploy_lease_dry_run_project_routing_handoff_and_prune_guards(
 
     # Dry-run release leaves lease intact.
     rc, plan_rel = _run_cli(
-        ["release", "--worktree", "wt-b", "--prune-staging", "-n", "--suite-root", str(suite_root), "--json"],
+        ["release", "--worktree", "wt-b", "-n", "--suite-root", str(suite_root), "--json"],
         capsys,
     )
     assert rc == 0 and plan_rel["dry_run"] is True
     assert (suite_root / PROMOTED_LEASE_FILE_NAME).is_file()
-
-    # Pruning refuses when staging is actively leased (reacquired) or when liveness modules are unavailable.
-    prune_active = deploy_lease._safe_prune_staging_dir(staging, suite_root)
-    assert prune_active["pruned"] is False and prune_active["reason"] == "reacquired_by_active_lease"
-
-    monkeypatch.setattr(deploy_lease, "_load_footprint_liveness_modules", lambda: None)
-    prune_unavail = deploy_lease._safe_prune_staging_dir(staging, suite_root)
-    assert prune_unavail["pruned"] is False and prune_unavail["reason"] == "liveness_protection_unavailable"
 
     # Revision-guarded rollback does NOT overwrite a newer lease written by another caller.
     newer = write_promoted_footprint_lease(
@@ -376,90 +375,56 @@ def test_deploy_lease_dry_run_project_routing_handoff_and_prune_guards(
     assert path_a.is_file()
 
 
-def test_standing_override_protection_nested_prune_windows_argv_and_interleaving(
+def test_standing_override_protection_explicit_source_checkout_and_complete_footprint(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     from agent_worktrees import _deploy_lease_ops as ops
-    from plugin_resolve import write_promoted_footprint_lease
-
-    # 1. Windows CommandLineToArgvW parsing strips outer quotes on executable & args cleanly.
-    parsed = ops.split_command_line(
-        '"C:\\Program Files\\Suite\\suite.exe" update --flag "value with spaces" "a \\"quoted\\" arg"',
-        windows=True,
-    )
-    assert parsed == [
-        "C:\\Program Files\\Suite\\suite.exe",
-        "update",
-        "--flag",
-        "value with spaces",
-        'a "quoted" arg',
-    ]
 
     _setup_worktrees(tmp_path, monkeypatch)
     suite_root = tmp_path / "suite"
     suite_root.mkdir()
     standing = _make_footprint(suite_root / "worktree-footprints" / "standing-slot", commit="1" * 40)
-    other = _make_footprint(suite_root / "worktree-footprints" / "other-slot", commit="2" * 40)
-    nested = _make_footprint(suite_root / "worktree-footprints" / "group" / "nested-wt", commit="3" * 40)
     (suite_root / PROMOTED_OVERRIDE_FILE_NAME).write_text(
         json.dumps({"schema": "copilot-extensions.promoted-footprint-override", "version": 1, "path": str(standing)}),
         encoding="utf-8",
     )
 
-    # 2. Acquire refuses --staging-dir resolving to the standing override.
+    # 1. Acquire refuses --staging-dir overlapping the standing override.
     rc, err_same = _run_cli(
         ["acquire", "--worktree", "wt-a", "--staging-dir", str(standing), "--suite-root", str(suite_root), "--json"],
         capsys,
     )
     assert rc == 1 and "standing override" in err_same["error"]
 
-    # 3. Pruning refuses standing override even when a newer active lease points elsewhere.
-    write_promoted_footprint_lease(
-        path=other, owner_ref="host-a/demo-repo/wt-b", worktree_id="wt-b", ttl_seconds=600.0, root=suite_root,
-    )
-    prune_standing = deploy_lease._safe_prune_staging_dir(standing, suite_root)
-    assert prune_standing["pruned"] is False and prune_standing["reason"] == "selected_as_standing_override"
-    assert standing.is_dir()
+    # 2. Invalid explicit --source-checkout MUST fail rather than falling back to worktree/cwd.
+    valid_fallback = tmp_path / "valid-fallback"
+    (valid_fallback / "tools").mkdir(parents=True)
+    (valid_fallback / "tools" / "local_promoted_footprint.py").write_text("# valid\n", encoding="utf-8")
+    invalid_explicit = tmp_path / "not-a-producer-checkout"
+    invalid_explicit.mkdir()
+    with pytest.raises(RuntimeError, match="Explicit --source-checkout"):
+        ops.resolve_producer_checkout(str(invalid_explicit), str(valid_fallback), RuntimeError)
 
-    # 4. Pruning refuses nested staging directories below worktree-footprints/.
-    prune_nested = deploy_lease._safe_prune_staging_dir(nested, suite_root)
-    assert prune_nested["pruned"] is False and prune_nested["reason"] == "nested_staging_path_unsupported"
-    assert nested.is_dir()
-
-    # 5. Interleaving: if staging disappears before acquire enters promoted_lease_lock,
-    #    acquire fails cleanly and never publishes a dangling lease.
-    vanish = _make_footprint(suite_root / "worktree-footprints" / "vanish-slot", commit="4" * 40)
-    assert deploy_lease._safe_prune_staging_dir(vanish, suite_root)["pruned"] is True
-    rc_vanish, res_vanish = _run_cli(
-        ["acquire", "--worktree", "wt-a", "--staging-dir", str(vanish), "--force", "--suite-root", str(suite_root), "--json"],
-        capsys,
-    )
-    assert rc_vanish == 1 and "does not exist" in res_vanish["error"]
-    current = read_promoted_footprint_lease(suite_root)
-    assert current is not None and current.path.resolve() == other.resolve()
-
-    # 6. Marketplace-only footprint (missing wheels_dir / apps/) MUST be rejected before acquisition.
+    # 3. Marketplace-only footprint (missing wheels_dir / apps/) MUST be rejected before acquisition.
     mp_only = _make_footprint(
         suite_root / "worktree-footprints" / "mp-only", commit="5" * 40, include_apps_and_wheels=False,
     )
     rc_mp, res_mp = _run_cli(
-        ["acquire", "--worktree", "wt-a", "--staging-dir", str(mp_only), "--force", "--suite-root", str(suite_root), "--json"],
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(mp_only), "--suite-root", str(suite_root), "--json"],
         capsys,
     )
     assert rc_mp == 1 and "wheels_dir" in res_mp["error"]
 
-    # 7. Pruning refuses a staging directory containing a selected descendant footprint (standing/lease/env).
-    parent_slot = suite_root / "worktree-footprints" / "parent-slot"
-    descendant_standing = _make_footprint(parent_slot / "nested-standing", commit="6" * 40)
-    (suite_root / PROMOTED_OVERRIDE_FILE_NAME).write_text(
-        json.dumps({"schema": "copilot-extensions.promoted-footprint-override", "version": 1, "path": str(descendant_standing)}),
-        encoding="utf-8",
-    )
-    prune_desc = deploy_lease._safe_prune_staging_dir(parent_slot, suite_root)
-    assert prune_desc["pruned"] is False and prune_desc["reason"] == "selected_as_standing_override"
-    assert descendant_standing.is_dir()
+    # 4. Non-promotion --commit is rejected (both normal and --dry-run).
+    valid_slot = _make_footprint(suite_root / "worktree-footprints" / "valid-slot", commit="2" * 40)
+    for extra in ([], ["--dry-run"]):
+        rc_c, res_c = _run_cli(
+            ["acquire", "--worktree", "wt-a", "--staging-dir", str(valid_slot), "--commit", "9" * 40, *extra, "--suite-root", str(suite_root), "--json"],
+            capsys,
+        )
+        assert rc_c == 1 and "--commit" in res_c["error"]
 
 
 def test_post_journal_recheck_strict_release_isolated_promote_and_overlay_retirement(
@@ -591,7 +556,6 @@ def test_safe_replace_rollback_directory_and_mixed_version_update_env(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    import sys
     from agent_worktrees import _deploy_lease_ops as ops, promoted_footprint_overlay as pfo
     from plugin_resolve import PROMOTED_OVERRIDE_ENV
 
@@ -655,9 +619,9 @@ def test_safe_replace_rollback_directory_and_mixed_version_update_env(
     after_rb = read_promoted_footprint_lease(suite_root)
     assert after_rb is not None and after_rb.lease_id == lease_a_id and after_rb.path.resolve() == staging.resolve()
 
-    # 3. Mixed-version Manager + live overlay env + stale-lease rejection + spaced basename + --commit guard:
+    # 3. Live overlay refresh strips inherited COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT,
+    #    and same-ID newer revision during post-journal recheck preserves the shared claim.
     monkeypatch.setattr(claims_cli, "_dispatch_claim", real_dispatch)
-    env_dump = tmp_path / "seen-env.txt"
     seen_overlay_envs: list[str | None] = []
 
     def _record_overlay(**kw: Any) -> dict[str, Any]:
@@ -665,56 +629,21 @@ def test_safe_replace_rollback_directory_and_mixed_version_update_env(
         return {"override_active": False, "marketplace_dir": None, "processed": 0, "changed": 0, "errors": []}
 
     monkeypatch.setattr(pfo, "refresh_managed_overlays", _record_overlay)
-    cmd_str = f'"{sys.executable}" -c "import os; open({str(env_dump)!r}, \'w\').write(os.environ.get({PROMOTED_OVERRIDE_ENV!r}, \'\'))"'
-    active_lease = read_promoted_footprint_lease(suite_root)
-    assert active_lease is not None
-    res_upd = ops.run_update_and_overlays(
-        update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=True, expected_lease=active_lease,
-    )
-    assert res_upd["update"]["returncode"] == 0
-    assert Path(env_dump.read_text(encoding="utf-8")).resolve() == staging.resolve()
-    # Overlay refresh uses live suite_root state without pinning a cached env override.
+    monkeypatch.setenv(PROMOTED_OVERRIDE_ENV, str(staging))
+    ops.refresh_overlays_for_suite(suite_root)
     assert seen_overlay_envs[-1] is None
 
-    # Stale lease revision before update MUST fail instead of forcing the superseded path.
+    active_lease = read_promoted_footprint_lease(suite_root)
+    assert active_lease is not None
     from plugin_resolve import write_promoted_footprint_lease
     other_slot = _make_footprint(suite_root / "worktree-footprints" / "wt-a-v2", commit="3" * 40)
     write_promoted_footprint_lease(
         path=other_slot, owner_ref="host-a/demo-repo/wt-a", worktree_id="wt-a",
         ttl_seconds=600.0, root=suite_root, lease_id=active_lease.lease_id, acquired_at=active_lease.acquired_at,
     )
-    with pytest.raises(RuntimeError, match="superseded or expired"):
-        ops.run_update_and_overlays(
-            update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=False, expected_lease=active_lease,
-        )
-
-    # Same-ID newer revision during post-journal recheck MUST keep the shared claim active while failing the stale caller.
     with pytest.raises(deploy_lease.DeployLeaseError, match="newer revision"):
         deploy_lease._confirm_lease_still_owned_after_journal(
             suite_root, wt_id="wt-a", rec_path=tmp_path / "tracking" / "wt-a.yaml", published=active_lease,
         )
     assert any(c.ref == f"deploy-lease:{active_lease.lease_id}" and c.is_unsettled for c in tracking.load_record(tmp_path / "tracking" / "wt-a.yaml").resources)
-
-    # clear_override_env strips inherited env for BOTH update and overlay refresh.
-    monkeypatch.setenv(PROMOTED_OVERRIDE_ENV, str(staging))
-    res_clr = ops.run_update_and_overlays(
-        update_cmd=cmd_str, suite_root=suite_root, refresh_overlays=True, clear_override_env=True,
-    )
-    assert res_clr["update"]["returncode"] == 0
-    assert env_dump.read_text(encoding="utf-8") == ""
-    assert seen_overlay_envs[-1] is None
-
-    # Spaced staging basename is refused by safe_prune_staging_dir.
-    spaced = _make_footprint(suite_root / "worktree-footprints" / "fix preview", commit="4" * 40)
-    prune_spaced = deploy_lease._safe_prune_staging_dir(spaced, suite_root)
-    assert prune_spaced["pruned"] is False and prune_spaced["reason"] == "unsafe_staging_basename_for_liveness_scan"
-    assert spaced.is_dir()
-
-    # Non-promotion --commit is rejected (both normal and --dry-run).
-    for extra in ([], ["--dry-run"]):
-        rc_c, res_c = _run_cli(
-            ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--commit", "9" * 40, *extra, "--suite-root", str(suite_root), "--json"],
-            capsys,
-        )
-        assert rc_c == 1 and "--commit" in res_c["error"]
 

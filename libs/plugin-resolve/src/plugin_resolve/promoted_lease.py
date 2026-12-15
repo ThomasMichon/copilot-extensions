@@ -410,7 +410,12 @@ def _atomic_write_lease_file(base: Path, validated: PromotedFootprintLease) -> P
     fd = os.open(str(temp_path), flags, 0o600)
     try:
         try:
-            os.write(fd, raw_bytes)
+            view = memoryview(raw_bytes)
+            while view:
+                written = os.write(fd, view)
+                if written <= 0:
+                    raise OSError(f"Short write persisting {LEASE_FILE_NAME}")
+                view = view[written:]
             os.fsync(fd)
         finally:
             os.close(fd)
