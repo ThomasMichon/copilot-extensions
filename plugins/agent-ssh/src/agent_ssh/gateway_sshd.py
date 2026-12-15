@@ -494,7 +494,16 @@ def start(
     if selected_shell is not None:
         validated = _absolute(windows_command_init.validate_shell(selected_shell))
         _executable(validated)
-        extra_args = ["-o", "ForceCommand=" + windows_command_init.force_command(validated)]
+        sibling_sftp = Path(config["sshd"]).with_name("sftp-server.exe")
+        sftp_server: Path | None = None
+        if os.path.lexists(sibling_sftp):
+            sftp_server = _absolute(windows_command_init.validate_sftp_server(sibling_sftp))
+            _executable(sftp_server)
+        extra_args = [
+            "-o",
+            "ForceCommand="
+            + windows_command_init.force_command(validated, sftp_server=sftp_server),
+        ]
     _check_endpoint(config)
     options = {} if preparation is None else {"preparation": preparation}
     target = prepare(config, **options) if update is None else prepare_update(config, update, **options)

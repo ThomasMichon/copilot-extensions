@@ -24,16 +24,32 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path, PureWindowsPath
 
 _DESCRIPTOR_STATE = "c28fc6f98a2c44abbbd89d6a3037d0d9_posix_fd_state"
+_UNSAFE_CMD_CHARS = '"%!'
+
+
+def _validate_runtime_path(path: str | Path, label: str) -> str:
+    text = str(path)
+    if not text or any(ord(char) < 32 or char in _UNSAFE_CMD_CHARS for char in text):
+        raise ValueError(f"Windows command initializer requires a safe literal {label} path")
+    pure = PureWindowsPath(text)
+    if not ntpath.isabs(text) or not pure.drive:
+        raise ValueError(f"Windows command initializer requires an absolute {label} path")
+    return text
 
 
 def validate_shell(shell: str | Path) -> str:
     """Require a literal absolute Windows ``cmd.exe`` path with safe characters."""
-    text = str(shell)
-    if not text or any(ord(char) < 32 or char in '"%' for char in text):
-        raise ValueError("Windows command initializer requires a literal cmd.exe path")
-    pure = PureWindowsPath(text)
-    if not ntpath.isabs(text) or not pure.drive or pure.name.casefold() != "cmd.exe":
+    text = _validate_runtime_path(shell, "cmd.exe")
+    if PureWindowsPath(text).name.casefold() != "cmd.exe":
         raise ValueError("Windows command initializer requires an absolute native cmd.exe path")
+    return text
+
+
+def validate_sftp_server(sftp_server: str | Path) -> str:
+    """Require a literal absolute Windows ``sftp-server.exe`` path."""
+    text = _validate_runtime_path(sftp_server, "sftp-server.exe")
+    if PureWindowsPath(text).name.casefold() != "sftp-server.exe":
+        raise ValueError("Windows command initializer requires an absolute native sftp-server.exe")
     return text
 
 
@@ -92,35 +108,67 @@ def force_command(
     *,
     executable: Path | None = None,
     helper: Path | None = None,
+    sftp_server: Path | str | None = None,
 ) -> str:
-    """Build the OpenSSH ``ForceCommand`` string for this runtime slot."""
-    validated = validate_shell(shell)
+    """Build a ``cmd.exe``-safe OpenSSH ``ForceCommand`` string for this runtime slot.
+
+    Unconditionally double-quotes every path token so Win32-OpenSSH's
+    ``cmd.exe /c "<ForceCommand>"`` invocation preserves paths containing shell
+    metacharacters such as ``&``.
+    """
+    validated_shell = validate_shell(shell)
     python = Path(sys.executable) if executable is None else Path(executable)
     if python.name.casefold() == "pythonw.exe":
         python = python.with_name("python.exe")
     script = Path(__file__).absolute() if helper is None else Path(helper).absolute()
+    validated_python = _validate_runtime_path(python, "python")
+    validated_script = _validate_runtime_path(script, "initializer")
     if not python.is_file() or not script.is_file():
         raise OSError("Native Windows command initializer runtime is unavailable")
-    return subprocess.list2cmdline([
-        str(python), "-I", str(script), "--shell", validated,
-    ])
+    parts = [
+        f'"{validated_python}"', "-I", f'"{validated_script}"',
+        "--shell", f'"{validated_shell}"',
+    ]
+    if sftp_server is not None:
+        validated_sftp = validate_sftp_server(sftp_server)
+        if not Path(validated_sftp).is_file():
+            raise OSError("Selected native sftp-server.exe is unavailable")
+        parts.extend(["--sftp-server", f'"{validated_sftp}"'])
+    return " ".join(parts)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shell", required=True)
+    parser.add_argument("--sftp-server", default=None)
     args = parser.parse_args(argv)
     try:
         if os.name != "nt":
             raise ValueError("Windows command initializer requires Windows")
-        validated = validate_shell(args.shell)
-        if not Path(validated).is_file():
+        validated_shell = validate_shell(args.shell)
+        if not Path(validated_shell).is_file():
             raise OSError("Selected native cmd.exe is unavailable")
+        original = os.environ.get("SSH_ORIGINAL_COMMAND")
+        target: str | list[str]
+        if original == "internal-sftp":
+            if args.sftp_server is None:
+                raise OSError("SFTP subsystem requested without an admitted sftp-server.exe")
+            validated_sftp = validate_sftp_server(args.sftp_server)
+            if not Path(validated_sftp).is_file():
+                raise OSError("Selected native sftp-server.exe is unavailable")
+            target = [validated_sftp]
+        else:
+            target = command_line(validated_shell, original)
         environment = command_environment(os.environ, _user_path())
-        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        # Stdlib-only ForceCommand shim runs via python -I without site-packages.
+        creationflags = getattr(
+            subprocess,
+            "CREATE_NO_WINDOW",  # headless-guard: allow stdlib -I shim without agent-procutil
+            0,
+        )
         # Inherit the actual handles; no decoding, relay buffering or new pipes.
         with subprocess.Popen(  # noqa: S603
-            command_line(validated, os.environ.get("SSH_ORIGINAL_COMMAND")),
+            target,
             env=environment,
             stdin=sys.stdin,
             stdout=sys.stdout,
