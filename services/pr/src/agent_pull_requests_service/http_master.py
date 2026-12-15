@@ -45,6 +45,18 @@ DEFAULT_READ_DEADLINE_SECONDS = 25.0
 DEFAULT_HEADER_TIMEOUT_SECONDS = 5.0
 DEFAULT_AUTH_HEADER = "Authorization"
 FEDERATED_READS = frozenset({"query", "audit", "worklists", "next-actions"})
+FEDERATED_SUBSCRIPTIONS = frozenset(
+    {"subscribe", "inspect-request", "inspect", "events", "acknowledge", "cancel"}
+)
+FEDERATED_OPERATIONS = FEDERATED_READS | FEDERATED_SUBSCRIPTIONS
+_STRUCTURED_PROTOCOL_ERRORS: dict[str, int] = {
+    "invalid_repository_request": 400,
+    "repository_registration_not_found": 404,
+    "repository_request_conflict": 409,
+    "repository_history_gap": 410,
+    "repository_request_expired": 410,
+    "repository_response_limit": 413,
+}
 _TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 
 
@@ -176,27 +188,34 @@ def _derive_capabilities(
 ) -> dict[str, Any]:
     cap_fn = getattr(reader, "capabilities", None)
     if callable(cap_fn):
-        return dict(cap_fn())
-    sample = reader.request("query", {"limit": 1})
-    identity = sample.get("identity") if isinstance(sample, dict) else None
-    if not isinstance(identity, dict):
-        identity = {
+        derived = dict(cap_fn())
+    else:
+        sample = reader.request("query", {"limit": 1})
+        identity = sample.get("identity") if isinstance(sample, dict) else None
+        if not isinstance(identity, dict):
+            identity = {
+                "namespace": namespace,
+                "provider": "unknown",
+                "endpoint": "",
+                "account": "",
+                "repo": target,
+            }
+        repo_key = hashlib.sha256(
+            json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
+        derived = {
+            "protocol": REPOSITORY_PROTOCOL,
             "namespace": namespace,
-            "provider": "unknown",
-            "endpoint": "",
-            "account": "",
-            "repo": target,
+            "repository_key": repo_key,
+            "target": target,
+            "identity": identity,
         }
-    repo_key = hashlib.sha256(
-        json.dumps(identity, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return {
-        "protocol": REPOSITORY_PROTOCOL,
-        "namespace": namespace,
-        "repository_key": repo_key,
-        "target": target,
-        "identity": identity,
-    }
+    if derived.get("continuing") is not False and "subscriptions" not in derived:
+        derived["subscriptions"] = {
+            "protocol": REPOSITORY_PROTOCOL,
+            "operations": sorted(FEDERATED_SUBSCRIPTIONS),
+        }
+    return derived
 
 
 class _DeadlineReader:
@@ -569,7 +588,7 @@ class HttpMasterServer:
                 if target not in owner.config.targets:
                     self._send_json(403, {"error": "repository_scope_refused"})
                     return
-                if operation not in FEDERATED_READS and operation != "webhook-ping":
+                if operation not in FEDERATED_OPERATIONS and operation != "webhook-ping":
                     self._send_json(405, {"error": "repository_operation_refused"})
                     return
                 try:
@@ -679,7 +698,14 @@ class HttpMasterServer:
                             "result": result,
                         },
                     )
-                except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                except ValueError as exc:
+                    err_code = str(exc)
+                    mapped = _STRUCTURED_PROTOCOL_ERRORS.get(err_code)
+                    if mapped is not None:
+                        self._send_json(mapped, {"error": err_code})
+                    else:
+                        self._send_json(503, {"error": "pr_master_read_unavailable"})
+                except (OSError, TypeError, KeyError, AttributeError):
                     self._send_json(503, {"error": "pr_master_read_unavailable"})
 
         return Handler
