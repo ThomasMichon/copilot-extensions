@@ -22,6 +22,7 @@ from ..auth.base import AuthInjector
 from ..config import BridgeConfig
 
 MessageHandler = Callable[[dict[str, Any]], Awaitable[None] | None]
+DisconnectHandler = Callable[[str], Awaitable[None] | None]
 
 
 class AdmissionTimeoutError(TimeoutError):
@@ -35,15 +36,32 @@ class Transport(abc.ABC):
         self.cfg = cfg
         self.injector = injector
         self._emit: MessageHandler | None = None
+        self._disconnect: DisconnectHandler | None = None
+
+    @property
+    def is_connected(self) -> bool:
+        """Whether the upstream connection is currently live (True for stateless)."""
+        return True
 
     def on_message(self, handler: MessageHandler) -> None:
         """Register the callback for server->client messages."""
         self._emit = handler
 
+    def on_disconnect(self, handler: DisconnectHandler) -> None:
+        """Register the callback invoked when a stateful upstream disconnects."""
+        self._disconnect = handler
+
     async def _emit_message(self, msg: dict[str, Any]) -> None:
         if self._emit is None:
             return
         result = self._emit(msg)
+        if result is not None:
+            await result
+
+    async def _emit_disconnect(self, reason: str) -> None:
+        if self._disconnect is None:
+            return
+        result = self._disconnect(reason)
         if result is not None:
             await result
 

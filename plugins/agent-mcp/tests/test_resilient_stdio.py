@@ -1,0 +1,785 @@
+"""Tests for resilient on-demand stdio upstream reconnect and catalog caching."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import sys
+import textwrap
+from pathlib import Path
+
+import pytest
+
+from agent_mcp import execution_context
+from agent_mcp.auth.base import NoneInjector
+from agent_mcp.checkpoint import Binding, CheckpointRefused
+from agent_mcp.config import ConfigError, parse_config
+from agent_mcp.pipeline import UpstreamClient
+from agent_mcp.session import BridgeSession
+from agent_mcp.transports.stdio import StdioTransport
+
+# A configurable synthetic stdio MCP server driven by a state directory:
+# - appends its PID to ``spawns.log`` on every start
+# - records every JSON-RPC method it receives to ``events-<spawn_idx>.jsonl``
+# - reads ``mode.json`` (optional) to simulate:
+#     * ``fail_on_start``: exit immediately with code 2 before serving
+#     * ``crash_once_on_tool``: exit mid-flight on the first call to that tool
+#       (marking ``crashed-<tool>.flag`` so the next spawn succeeds)
+#     * ``extra_tools``: extra tool dicts appended to ``tools/list``
+_SYNTHETIC_SERVER = textwrap.dedent(
+    """
+    import json, os, sys
+    from pathlib import Path
+
+    state_dir = Path(sys.argv[1])
+    state_dir.mkdir(parents=True, exist_ok=True)
+    spawns_log = state_dir / "spawns.log"
+    with spawns_log.open("a", encoding="utf-8") as fh:
+        fh.write(f"{os.getpid()}\\n")
+    spawn_idx = len(spawns_log.read_text(encoding="utf-8").splitlines())
+    events_file = state_dir / f"events-{spawn_idx}.jsonl"
+
+    def read_mode():
+        p = state_dir / "mode.json"
+        if not p.exists():
+            return {}
+        return json.loads(p.read_text(encoding="utf-8"))
+
+    mode = read_mode()
+    if mode.get("fail_on_start"):
+        sys.exit(2)
+
+    BASE_TOOLS = [
+        {
+            "name": "ro_annotated",
+            "description": "Read-only tool declared via MCP annotation",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": True},
+        },
+        {
+            "name": "ro_allowlisted",
+            "description": "Read-only tool matched via retry_read_only_tools",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+        {
+            "name": "mutate_item",
+            "description": "Mutating tool that must never replay mid-flight",
+            "inputSchema": {"type": "object", "properties": {}},
+            "annotations": {"readOnlyHint": False},
+        },
+        {
+            "name": "self_exit",
+            "description": "Exits cleanly right after replying (simulates idle drop)",
+            "inputSchema": {"type": "object", "properties": {}},
+        },
+    ]
+
+    def reply(obj):
+        sys.stdout.write(json.dumps(obj) + "\\n")
+        sys.stdout.flush()
+
+    for raw in sys.stdin:
+        raw = raw.strip()
+        if not raw:
+            continue
+        msg = json.loads(raw)
+        with events_file.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(msg) + "\\n")
+
+        mid = msg.get("id")
+        method = msg.get("method")
+        if method == "initialize":
+            reply({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "protocolVersion": (msg.get("params") or {}).get(
+                        "protocolVersion", "2025-06-18"
+                    ),
+                    "capabilities": {"tools": {"listChanged": True}},
+                    "serverInfo": {"name": "synthetic-mcp", "version": f"spawn-{spawn_idx}"},
+                },
+            })
+        elif method == "notifications/initialized":
+            continue
+        elif method == "ping":
+            reply({"jsonrpc": "2.0", "id": mid, "result": {}})
+        elif method == "tools/list":
+            extra = read_mode().get("extra_tools") or []
+            reply({"jsonrpc": "2.0", "id": mid, "result": {"tools": BASE_TOOLS + extra}})
+        elif method == "tools/call":
+            name = (msg.get("params") or {}).get("name", "")
+            calls_log = state_dir / f"calls-{name}.log"
+            with calls_log.open("a", encoding="utf-8") as fh:
+                fh.write(f"spawn-{spawn_idx}\\n")
+
+            cur_mode = read_mode()
+            crash_target = cur_mode.get("crash_once_on_tool")
+            crash_flag = state_dir / f"crashed-{name}.flag"
+            if crash_target == name and not crash_flag.exists():
+                crash_flag.write_text("1", encoding="utf-8")
+                os._exit(1)
+
+            if name == "self_exit":
+                reply({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "content": [{"type": "text", "text": f"bye-from-{spawn_idx}"}],
+                        "isError": False,
+                    },
+                })
+                sys.exit(0)
+
+            reply({
+                "jsonrpc": "2.0",
+                "id": mid,
+                "result": {
+                    "content": [{"type": "text", "text": f"{name}:spawn-{spawn_idx}"}],
+                    "isError": False,
+                },
+            })
+        elif mid is not None:
+            reply({"jsonrpc": "2.0", "id": mid, "result": {}})
+    """
+)
+
+
+def _write_server(tmp_path: Path) -> tuple[Path, Path]:
+    script = tmp_path / "synthetic_mcp.py"
+    script.write_text(_SYNTHETIC_SERVER, encoding="utf-8")
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    return script, state
+
+
+def _spawn_count(state: Path) -> int:
+    p = state / "spawns.log"
+    if not p.exists():
+        return 0
+    return len([line for line in p.read_text(encoding="utf-8").splitlines() if line.strip()])
+
+
+def _events(state: Path, spawn_idx: int) -> list[dict]:
+    p = state / f"events-{spawn_idx}.jsonl"
+    if not p.exists():
+        return []
+    return [json.loads(line) for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def _calls(state: Path, tool_name: str) -> list[str]:
+    p = state / f"calls-{tool_name}.log"
+    if not p.exists():
+        return []
+    return [line for line in p.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+async def _wait_for(predicate, *, timeout: float = 5.0) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not predicate():
+        if asyncio.get_running_loop().time() >= deadline:
+            raise AssertionError("timed out waiting for condition")
+        await asyncio.sleep(0.02)
+
+
+async def _rpc(session: BridgeSession, out: list[dict], msg: dict) -> dict:
+    before = len(out)
+    task = session.submit(msg)
+    await asyncio.wait_for(task, timeout=10.0)
+    mid = msg.get("id")
+    for item in out[before:]:
+        if item.get("id") == mid:
+            return item
+    raise AssertionError(f"no response for id={mid}; got {out[before:]!r}")
+
+
+# ---------------------------------------------------------------------------
+# Config parsing and validation
+# ---------------------------------------------------------------------------
+
+
+def test_resilience_config_defaults_preserve_existing_behavior():
+    cfg = parse_config({
+        "server": {"type": "stdio", "command": [sys.executable, "-c", "pass"]},
+        "auth": {"kind": "none"},
+    })
+    assert cfg.server.reconnect == "none"
+    assert cfg.server.lazy is False
+    assert cfg.server.upstream_idle_timeout == 0.0
+    assert cfg.server.catalog_cache.enabled is False
+    assert cfg.server.retry_read_only_tools == []
+    assert cfg.server.uses_resilient_stdio is False
+
+
+def test_resilience_config_parses_all_options_and_validates():
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, "-c", "pass"],
+            "reconnect": "on-demand",
+            "lazy": True,
+            "upstream_idle_timeout": 300,
+            "catalog_cache": {"enabled": True, "path": "/tmp/cat.json", "ttl": 3600},
+            "retry_read_only_tools": ["search_*", "status"],
+        },
+    })
+    assert cfg.server.reconnect == "on-demand"
+    assert cfg.server.lazy is True
+    assert cfg.server.upstream_idle_timeout == 300.0
+    assert cfg.server.catalog_cache.enabled is True
+    assert cfg.server.catalog_cache.path == "/tmp/cat.json"
+    assert cfg.server.catalog_cache.ttl == 3600.0
+    assert cfg.server.retry_read_only_tools == ["search_*", "status"]
+    assert cfg.server.uses_resilient_stdio is True
+
+    # Boolean shorthand for catalog_cache is accepted.
+    cfg_bool = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, "-c", "pass"],
+            "reconnect": "on-demand",
+            "catalog_cache": True,
+        },
+    })
+    assert cfg_bool.server.catalog_cache.enabled is True
+
+
+@pytest.mark.parametrize(
+    "server_block,match",
+    [
+        ({"type": "stdio", "command": ["x"], "reconnect": "always"}, "server.reconnect"),
+        ({"type": "http", "url": "https://example.invalid", "reconnect": "on-demand"}, "stdio"),
+        ({"type": "http", "url": "https://example.invalid", "lazy": True}, "stdio"),
+        ({"type": "stdio", "command": ["x"], "upstream_idle_timeout": -5}, "upstream_idle_timeout"),
+        (
+            {"type": "stdio", "command": ["x"], "upstream_idle_timeout": 60},
+            "reconnect",
+        ),
+        (
+            {"type": "stdio", "command": ["x"], "catalog_cache": {"enabled": True, "ttl": -1}},
+            "catalog_cache.ttl",
+        ),
+    ],
+)
+def test_resilience_config_rejects_invalid_combinations(server_block, match):
+    with pytest.raises(ConfigError, match=match):
+        parse_config({"server": server_block})
+
+
+# ---------------------------------------------------------------------------
+# Dead-child EOF signaling in StdioTransport + UpstreamClient
+# ---------------------------------------------------------------------------
+
+
+async def test_stdio_transport_signals_disconnect_and_fails_pending_futures():
+    # Child exits immediately upon reading a line without sending a reply.
+    child = "import sys\nsys.stdin.readline()\nsys.exit(7)\n"
+    cfg = parse_config({
+        "server": {"type": "stdio", "command": [sys.executable, "-c", child]},
+        "auth": {"kind": "none"},
+    })
+    transport = StdioTransport(cfg, NoneInjector())
+    disconnects: list[str] = []
+    client = UpstreamClient(transport)
+    client.on_disconnect(lambda reason: disconnects.append(reason))
+
+    await transport.start()
+    try:
+        resp = await asyncio.wait_for(
+            client.request({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {}}),
+            timeout=5.0,
+        )
+        assert resp is not None
+        assert "error" in resp
+        assert "disconnected" in resp["error"]["message"].lower()
+        assert transport.is_connected is False
+        assert len(disconnects) == 1
+        assert "7" in disconnects[0]
+    finally:
+        await transport.aclose()
+
+
+# ---------------------------------------------------------------------------
+# On-demand reconnect, local caching, and handshake replay
+# ---------------------------------------------------------------------------
+
+
+async def test_idle_drop_serves_cached_tools_and_reconnects_on_next_call(tmp_path):
+    script, state = _write_server(tmp_path)
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+            "reap": "tree",
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        init_resp = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18", "clientInfo": {"name": "test"}},
+        })
+        assert init_resp["result"]["serverInfo"]["version"] == "spawn-1"
+        await session.submit({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        list_resp = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {},
+        })
+        names = [t["name"] for t in list_resp["result"]["tools"]]
+        assert "ro_annotated" in names
+
+        # Trigger child exit (simulates SSH tunnel drop while idle).
+        bye_resp = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "self_exit", "arguments": {}},
+        })
+        assert bye_resp["result"]["content"][0]["text"] == "bye-from-1"
+        await _wait_for(lambda: session._transport is not None and not session._transport.is_connected)
+        assert _spawn_count(state) == 1
+
+        # While disconnected: ping and tools/list MUST succeed locally without spawning.
+        ping_resp = await _rpc(session, out, {"jsonrpc": "2.0", "id": 4, "method": "ping"})
+        assert ping_resp == {"jsonrpc": "2.0", "id": 4, "result": {}}
+
+        cached_list = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {},
+        })
+        assert [t["name"] for t in cached_list["result"]["tools"]] == names
+        assert _spawn_count(state) == 1
+
+        # Next real tool call transparently respawns, replays handshake, and succeeds.
+        call_resp = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        assert call_resp["result"]["content"][0]["text"] == "ro_annotated:spawn-2"
+        assert _spawn_count(state) == 2
+
+        spawn2_methods = [e.get("method") for e in _events(state, 2)]
+        assert spawn2_methods[:2] == ["initialize", "notifications/initialized"]
+        assert "tools/call" in spawn2_methods
+    finally:
+        await session.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Idempotency-gated mid-flight retry
+# ---------------------------------------------------------------------------
+
+
+async def test_midflight_crash_retries_read_only_tools_but_never_mutating(tmp_path):
+    script, state = _write_server(tmp_path)
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+            "retry_read_only_tools": ["ro_allow*"],
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        await _rpc(session, out, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        await session.submit({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        await _rpc(session, out, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+
+        # 1. Tool annotated readOnlyHint=True crashes mid-flight -> retries once and succeeds.
+        (state / "mode.json").write_text(
+            json.dumps({"crash_once_on_tool": "ro_annotated"}), encoding="utf-8"
+        )
+        r1 = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        assert r1["result"]["content"][0]["text"] == "ro_annotated:spawn-2"
+        assert _calls(state, "ro_annotated") == ["spawn-1", "spawn-2"]
+
+        # 2. Allowlisted read-only tool crashes mid-flight -> retries once and succeeds.
+        (state / "mode.json").write_text(
+            json.dumps({"crash_once_on_tool": "ro_allowlisted"}), encoding="utf-8"
+        )
+        r2 = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "ro_allowlisted", "arguments": {}},
+        })
+        assert r2["result"]["content"][0]["text"] == "ro_allowlisted:spawn-3"
+        assert _calls(state, "ro_allowlisted") == ["spawn-2", "spawn-3"]
+
+        # 3. Mutating tool crashes mid-flight -> returns error WITHOUT replaying!
+        (state / "mode.json").write_text(
+            json.dumps({"crash_once_on_tool": "mutate_item"}), encoding="utf-8"
+        )
+        r3 = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "mutate_item", "arguments": {}},
+        })
+        assert "error" in r3
+        assert "not replayed" in r3["error"]["message"].lower()
+        assert _calls(state, "mutate_item") == ["spawn-3"]
+
+        # Session remains alive: a subsequent explicit call reconnects and runs cleanly.
+        (state / "mode.json").write_text(json.dumps({}), encoding="utf-8")
+        r4 = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "mutate_item", "arguments": {}},
+        })
+        assert r4["result"]["content"][0]["text"] == "mutate_item:spawn-4"
+        assert _calls(state, "mutate_item") == ["spawn-3", "spawn-4"]
+    finally:
+        await session.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Failed reconnect returns error without terminating bridge; recovers later
+# ---------------------------------------------------------------------------
+
+
+async def test_failed_reconnect_keeps_bridge_alive_and_recovers(tmp_path):
+    script, state = _write_server(tmp_path)
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+        },
+        "timeout": 3.0,
+        "idle_timeout": 0,
+    })
+    out: list[dict] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        await _rpc(session, out, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        await session.submit({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        await _rpc(session, out, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+
+        # Drop child, then make subsequent spawns fail immediately (offline).
+        await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "self_exit", "arguments": {}},
+        })
+        await _wait_for(lambda: session._transport is not None and not session._transport.is_connected)
+        (state / "mode.json").write_text(json.dumps({"fail_on_start": True}), encoding="utf-8")
+
+        # Call fails with a JSON-RPC error, bridge stays alive.
+        err = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        assert "error" in err
+
+        # Cached tools/list and ping still work while offline.
+        cached = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 5, "method": "tools/list", "params": {},
+        })
+        assert any(t["name"] == "ro_annotated" for t in cached["result"]["tools"])
+
+        # Upstream comes back online -> next call succeeds.
+        (state / "mode.json").write_text(json.dumps({}), encoding="utf-8")
+        ok = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        assert ok["result"]["content"][0]["text"].startswith("ro_annotated:spawn-")
+    finally:
+        await session.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Concurrent requests while disconnected coalesce onto one reconnect
+# ---------------------------------------------------------------------------
+
+
+async def test_concurrent_calls_while_disconnected_coalesce_one_spawn(tmp_path):
+    script, state = _write_server(tmp_path)
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+            "lazy": True,
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        await asyncio.sleep(0.15)
+        assert _spawn_count(state) == 0
+        t1 = session.submit({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        t2 = session.submit({
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {"name": "ro_allowlisted", "arguments": {}},
+        })
+        await asyncio.wait_for(asyncio.gather(t1, t2), timeout=10.0)
+        by_id = {m["id"]: m for m in out if "id" in m}
+        assert by_id[10]["result"]["content"][0]["text"] == "ro_annotated:spawn-1"
+        assert by_id[11]["result"]["content"][0]["text"] == "ro_allowlisted:spawn-1"
+        assert _spawn_count(state) == 1
+    finally:
+        await session.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Upstream idle teardown (keeps bridge alive)
+# ---------------------------------------------------------------------------
+
+
+async def test_upstream_idle_timeout_reaps_child_and_respawns_on_call(tmp_path):
+    script, state = _write_server(tmp_path)
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+            "reap": "tree",
+            "upstream_idle_timeout": 0.25,
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        await _rpc(session, out, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        await session.submit({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        await _rpc(session, out, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert _spawn_count(state) == 1
+        assert session._transport.is_connected is True
+
+        # Wait for upstream idle reap.
+        await _wait_for(lambda: not session._transport.is_connected, timeout=3.0)
+
+        # Cached ping + tools/list do not respawn the upstream.
+        assert (await _rpc(session, out, {"jsonrpc": "2.0", "id": 3, "method": "ping"}))["result"] == {}
+        list_resp = await _rpc(session, out, {"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}})
+        assert any(t["name"] == "ro_annotated" for t in list_resp["result"]["tools"])
+        assert _spawn_count(state) == 1
+
+        # Next real tool call respawns cleanly.
+        call_resp = await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        assert call_resp["result"]["content"][0]["text"] == "ro_annotated:spawn-2"
+        assert _spawn_count(state) == 2
+    finally:
+        await session.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Persisted catalog cache + notifications/tools/list_changed on refresh
+# ---------------------------------------------------------------------------
+
+
+async def test_persisted_catalog_cache_cold_start_and_list_changed_notification(tmp_path):
+    script, state = _write_server(tmp_path)
+    cache_path = tmp_path / "catalog-cache.json"
+
+    def _make_cfg(*, lazy: bool) -> object:
+        return parse_config({
+            "server": {
+                "type": "stdio",
+                "command": [sys.executable, str(script), str(state)],
+                "reconnect": "on-demand",
+                "lazy": lazy,
+                "catalog_cache": {"enabled": True, "path": str(cache_path), "ttl": 3600},
+            },
+            "idle_timeout": 0,
+        })
+
+    # Session 1 warms the persisted catalog snapshot.
+    out1: list[dict] = []
+    s1 = BridgeSession(_make_cfg(lazy=False), out1.append)
+    await s1.start()
+    try:
+        await _rpc(s1, out1, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        await s1.submit({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        await _rpc(s1, out1, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+    finally:
+        await s1.aclose()
+    assert cache_path.is_file()
+    assert _spawn_count(state) == 1
+
+    # Session 2 starts cold with upstream offline -> initialize & tools/list serve from disk cache!
+    (state / "mode.json").write_text(json.dumps({"fail_on_start": True}), encoding="utf-8")
+    out2: list[dict] = []
+    s2 = BridgeSession(_make_cfg(lazy=True), out2.append)
+    await s2.start()
+    try:
+        init2 = await _rpc(s2, out2, {
+            "jsonrpc": "2.0", "id": 10, "method": "initialize",
+            "params": {"protocolVersion": "2025-06-18"},
+        })
+        assert init2["result"]["serverInfo"]["name"] == "synthetic-mcp"
+        await s2.submit({"jsonrpc": "2.0", "method": "notifications/initialized"})
+
+        list2 = await _rpc(s2, out2, {
+            "jsonrpc": "2.0", "id": 11, "method": "tools/list", "params": {},
+        })
+        assert any(t["name"] == "ro_annotated" for t in list2["result"]["tools"])
+        assert _spawn_count(state) == 1  # zero new spawns while serving persisted cache
+
+        # Upstream returns online with a new tool added -> reconnect emits list_changed.
+        (state / "mode.json").write_text(json.dumps({
+            "extra_tools": [
+                {
+                    "name": "brand_new_tool",
+                    "description": "Added while offline",
+                    "inputSchema": {"type": "object", "properties": {}},
+                }
+            ]
+        }), encoding="utf-8")
+        call2 = await _rpc(s2, out2, {
+            "jsonrpc": "2.0", "id": 12, "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        assert call2["result"]["content"][0]["text"] == "ro_annotated:spawn-2"
+
+        list_changed = [m for m in out2 if m.get("method") == "notifications/tools/list_changed"]
+        assert len(list_changed) == 1
+
+        # Fresh tools/list now includes the new tool.
+        list3 = await _rpc(s2, out2, {
+            "jsonrpc": "2.0", "id": 13, "method": "tools/list", "params": {},
+        })
+        assert any(t["name"] == "brand_new_tool" for t in list3["result"]["tools"])
+    finally:
+        await s2.aclose()
+
+
+async def test_cached_tools_list_preserves_decorator_filtering(tmp_path):
+    script, state = _write_server(tmp_path)
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+        },
+        "tools": {"allow": ["ro_*", "self_exit"]},
+        "idle_timeout": 0,
+    })
+    out: list[dict] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        await _rpc(session, out, {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        await session.submit({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        live = await _rpc(session, out, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        live_names = [t["name"] for t in live["result"]["tools"]]
+        assert "mutate_item" not in live_names
+        assert "ro_annotated" in live_names
+
+        await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "self_exit", "arguments": {}},
+        })
+        await _wait_for(lambda: session._transport is not None and not session._transport.is_connected)
+
+        cached = await _rpc(session, out, {"jsonrpc": "2.0", "id": 4, "method": "tools/list", "params": {}})
+        assert [t["name"] for t in cached["result"]["tools"]] == live_names
+        assert _spawn_count(state) == 1
+    finally:
+        await session.aclose()
+
+
+# ---------------------------------------------------------------------------
+# Custody/checkpoint boundary safety
+# ---------------------------------------------------------------------------
+
+
+def test_resilient_stdio_refuses_shared_execution_context(tmp_path):
+    script, state = _write_server(tmp_path)
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+        },
+    })
+    binding = Binding.issue()
+    with pytest.raises(CheckpointRefused):
+        binding.identity(cfg)
+    with pytest.raises(execution_context.SharingUnavailable):
+        execution_context._identity(cfg, binding.key)
+
+
+# ---------------------------------------------------------------------------
+# End-to-end real subprocess bridge test
+# ---------------------------------------------------------------------------
+
+
+def test_bridge_subprocess_survives_child_exit_and_reconnects(tmp_path):
+    script, state = _write_server(tmp_path)
+    cfg_path = tmp_path / "resilient.yaml"
+    cfg_path.write_text(json.dumps({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+            "reap": "tree",
+        },
+        "idle_timeout": 0,
+    }), encoding="utf-8")
+
+    env = dict(os.environ, AGENT_MCP_NO_MULTIPLEX="1")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "agent_mcp", "--log-level", "error",
+         "bridge", "--config", str(cfg_path)],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, env=env,
+    )
+    try:
+        def send_recv(obj: dict) -> dict:
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(json.dumps(obj) + "\n")
+            proc.stdin.flush()
+            line = proc.stdout.readline()
+            assert line, f"bridge exited prematurely; stderr={proc.stderr.read()}"
+            return json.loads(line)
+
+        r_init = send_recv({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+        assert r_init["result"]["serverInfo"]["version"] == "spawn-1"
+        proc.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
+        proc.stdin.flush()
+
+        r_list = send_recv({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+        assert any(t["name"] == "ro_annotated" for t in r_list["result"]["tools"])
+
+        # Child exits after answering self_exit.
+        r_bye = send_recv({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "self_exit", "arguments": {}},
+        })
+        assert r_bye["result"]["content"][0]["text"] == "bye-from-1"
+
+        # Wait briefly for child EOF to propagate; bridge must remain alive.
+        assert proc.poll() is None
+        r_ping = send_recv({"jsonrpc": "2.0", "id": 4, "method": "ping"})
+        assert r_ping == {"jsonrpc": "2.0", "id": 4, "result": {}}
+
+        r_after = send_recv({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": {"name": "ro_annotated", "arguments": {}},
+        })
+        assert r_after["result"]["content"][0]["text"] == "ro_annotated:spawn-2"
+
+        proc.stdin.close()
+        assert proc.wait(timeout=10) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)

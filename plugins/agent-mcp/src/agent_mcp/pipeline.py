@@ -54,24 +54,61 @@ def result_response(request: dict, result: Any) -> dict:
     return {"jsonrpc": "2.0", "id": request.get("id"), "result": result}
 
 
+class UpstreamDisconnectedError(ConnectionError):
+    """Raised when a stateful upstream disconnects while a request is in flight."""
+
+
 class UpstreamClient:
     """Request/response client over a streaming transport (correlates by id)."""
 
-    def __init__(self, transport: Transport) -> None:
+    def __init__(
+        self, transport: Transport, *, raise_on_disconnect: bool = False
+    ) -> None:
         self.transport = transport
         self._pending: dict[Any, asyncio.Future] = {}
         self._counter = 0
         self._unsolicited: Callable[[dict], Awaitable[None] | None] | None = None
+        self._disconnect_cb: Callable[[str], Awaitable[None] | None] | None = None
+        self._raise_on_disconnect = raise_on_disconnect
         transport.on_message(self._on_upstream)
+        transport.on_disconnect(self._on_upstream_disconnect)
 
     def on_unsolicited(self, handler: Callable[[dict], Awaitable[None] | None]) -> None:
         """Register the sink for server-initiated / uncorrelated messages."""
         self._unsolicited = handler
 
+    def on_disconnect(self, handler: Callable[[str], Awaitable[None] | None]) -> None:
+        """Register a callback invoked when the underlying transport disconnects."""
+        self._disconnect_cb = handler
+
     def new_id(self) -> str:
         """A fresh internal request id that will not collide with client ids."""
         self._counter += 1
         return f"amcp-{self._counter}"
+
+    def cancel_pending(self, mid: Any) -> None:
+        """Drop a timed-out or cancelled correlation entry."""
+        self._pending.pop(mid, None)
+
+    async def _on_upstream_disconnect(self, reason: str) -> None:
+        for mid, fut in list(self._pending.items()):
+            if not fut.done():
+                if self._raise_on_disconnect:
+                    fut.set_exception(UpstreamDisconnectedError(reason))
+                else:
+                    fut.set_result({
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "error": {
+                            "code": -32603,
+                            "message": f"upstream disconnected: {reason}",
+                        },
+                    })
+        self._pending.clear()
+        if self._disconnect_cb is not None:
+            res = self._disconnect_cb(reason)
+            if res is not None:
+                await res
 
     async def _on_upstream(self, msg: dict) -> None:
         mid = msg.get("id")
@@ -93,7 +130,12 @@ class UpstreamClient:
         if is_notification(msg) or "method" not in msg:
             # Notification, or a client->server response to a server request:
             # fire-and-forget, no reply is expected.
-            await self.transport.send(msg)
+            try:
+                await self.transport.send(msg)
+            except (OSError, RuntimeError, ConnectionError) as exc:
+                if self._raise_on_disconnect:
+                    raise UpstreamDisconnectedError(f"upstream send failed: {exc}") from exc
+                raise
             return None
 
         mid = msg["id"]
@@ -104,6 +146,10 @@ class UpstreamClient:
             await self.transport.send(msg)
         except Exception as exc:  # surface as a JSON-RPC error
             self._pending.pop(mid, None)
+            if self._raise_on_disconnect and isinstance(
+                exc, (OSError, RuntimeError, ConnectionError)
+            ):
+                raise UpstreamDisconnectedError(f"upstream send failed: {exc}") from exc
             log.error("upstream send failed: %s", exc)
             return error_response(msg, f"upstream send failed: {exc}")
         return await fut

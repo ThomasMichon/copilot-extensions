@@ -77,10 +77,13 @@ def semantic_environment(cfg, *, trace_bookkeeping=False):
 
 
 def _identity(cfg, key: str, *, trace_bookkeeping=False) -> str:
-    # Dynamic acquisition and routed/CLI execution need stronger per-target
-    # custody than this first-slice equivalence check provides.
-    if cfg.routing is not None or cfg.server.type != "stdio" or any(
-        auth.normalized_kind not in {"none", "env"} for auth in cfg.auths
+    # Dynamic acquisition, resilient reconnectable stdio, and routed/CLI execution
+    # need direct execution rather than retained-pipe shared custody.
+    if (
+        cfg.routing is not None
+        or cfg.server.type != "stdio"
+        or cfg.server.uses_resilient_stdio
+        or any(auth.normalized_kind not in {"none", "env"} for auth in cfg.auths)
     ):
         raise SharingUnavailable("execution context requires current direct execution")
     # No raw context crosses IPC or enters a checkpoint, argv, or log.

@@ -11,6 +11,7 @@ This is the "bridge wrapper around another MCP" case: e.g. wrap a third-party
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import logging
 
@@ -39,10 +40,23 @@ class StdioTransport(Transport):
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task | None = None
         self._reaper: TreeReaper | None = None
+        self._connected = False
+        self._closing = False
+
+    @property
+    def is_connected(self) -> bool:
+        return (
+            self._connected
+            and self._proc is not None
+            and self._proc.returncode is None
+            and self._proc.stdin is not None
+            and not self._proc.stdin.is_closing()
+        )
 
     async def start(self) -> None:
         from ..execution_context import inherited_environment
 
+        self._closing = False
         env = inherited_environment(self.cfg)
         env.update(self.cfg.server.env)
         env.update(await self.injector.child_env())
@@ -64,67 +78,87 @@ class StdioTransport(Transport):
         # assigned right after spawn (below). Default ``child`` / ``none`` add
         # nothing here.
         spawn_extra: dict = {}
+        reaper: TreeReaper | None = None
         if self.cfg.server.reap == "tree":
-            self._reaper = TreeReaper()
-            spawn_extra = self._reaper.spawn_kwargs()
-        self._proc = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.PIPE,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=None,  # inherit -- child diagnostics go to our stderr
-            env=env,
-            limit=_STREAM_LIMIT,  # raise the 64 KiB default so large lines survive
-            # Windows: spawn the upstream with no console window (a bridge spawns
-            # one upstream per session; without this each flashes a cmd/python
-            # window). No-op on POSIX.
-            creationflags=no_window_creationflags(),
-            **spawn_extra,
-        )
-        if self._reaper is not None:
-            # Bind the child (and its future descendants) to a kill-on-close job
-            # (Windows) / record its process group (POSIX) for teardown.
-            self._reaper.track(self._proc.pid)
+            reaper = TreeReaper()
+            spawn_extra = reaper.spawn_kwargs()
+        try:
+            self._proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=None,  # inherit -- child diagnostics go to our stderr
+                env=env,
+                limit=_STREAM_LIMIT,  # raise the 64 KiB default so large lines survive
+                # Windows: spawn the upstream with no console window (a bridge spawns
+                # one upstream per session; without this each flashes a cmd/python
+                # window). No-op on POSIX.
+                creationflags=no_window_creationflags(),
+                **spawn_extra,
+            )
+            if reaper is not None:
+                # Bind the child (and its future descendants) to a kill-on-close job
+                # (Windows) / record its process group (POSIX) for teardown.
+                reaper.track(self._proc.pid)
+        except BaseException:
+            if reaper is not None:
+                reaper.close()
+            raise
+        self._reaper = reaper
+        self._connected = True
         self._reader_task = asyncio.create_task(self._pump_stdout())
 
     async def _pump_stdout(self) -> None:
-        if self._proc is None or self._proc.stdout is None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
             return
-        while True:
-            try:
-                line = await self._proc.stdout.readline()
-            except asyncio.LimitOverrunError as exc:
-                # A single line exceeded _STREAM_LIMIT. Don't die silently -- log
-                # loudly so the dropped response is diagnosable, and skip past the
-                # oversized frame rather than spinning on it.
-                log.error(
-                    "upstream line exceeded stream limit (%d bytes); dropping frame: %s",
-                    _STREAM_LIMIT,
-                    exc,
-                )
+        try:
+            while True:
                 try:
-                    await self._proc.stdout.readexactly(exc.consumed)
-                except Exception:
+                    line = await proc.stdout.readline()
+                except asyncio.LimitOverrunError as exc:
+                    # A single line exceeded _STREAM_LIMIT. Don't die silently -- log
+                    # loudly so the dropped response is diagnosable, and skip past the
+                    # oversized frame rather than spinning on it.
+                    log.error(
+                        "upstream line exceeded stream limit (%d bytes); dropping frame: %s",
+                        _STREAM_LIMIT,
+                        exc,
+                    )
+                    try:
+                        await proc.stdout.readexactly(exc.consumed)
+                    except Exception:
+                        break
+                    continue
+                except ValueError as exc:
+                    # e.g. "Separator is not found, and chunk exceed the limit"
+                    log.error("upstream stdout read failed: %s", exc)
                     break
-                continue
-            except ValueError as exc:
-                # e.g. "Separator is not found, and chunk exceed the limit"
-                log.error("upstream stdout read failed: %s", exc)
-                break
-            if not line:
-                break
-            text = line.decode("utf-8", errors="replace").strip()
-            if not text:
-                continue
-            try:
-                obj = json.loads(text)
-            except json.JSONDecodeError:
-                log.warning("non-JSON line from upstream child: %s", text[:200])
-                continue
-            await self._emit_message(obj)
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").strip()
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except json.JSONDecodeError:
+                    log.warning("non-JSON line from upstream child: %s", text[:200])
+                    continue
+                await self._emit_message(obj)
+        finally:
+            if self._proc is proc:
+                self._connected = False
+                if not self._closing:
+                    if proc.returncode is None:
+                        with contextlib.suppress(TimeoutError, asyncio.TimeoutError, OSError):
+                            await asyncio.wait_for(proc.wait(), timeout=1.0)
+                    reason = f"upstream stdio exited (returncode={proc.returncode})"
+                    log.info("%s", reason)
+                    await self._emit_disconnect(reason)
 
     async def send(self, msg: dict) -> None:
-        if self._proc is None or self._proc.stdin is None:
-            raise RuntimeError("stdio transport not started")
+        if not self.is_connected or self._proc is None or self._proc.stdin is None:
+            raise RuntimeError("stdio transport not connected")
         data = (json.dumps(msg) + "\n").encode("utf-8")
         self._proc.stdin.write(data)
         await self._proc.stdin.drain()
@@ -132,6 +166,7 @@ class StdioTransport(Transport):
     async def end_input(self) -> None:
         # Propagate client stdin EOF to the child so it can finish, then let any
         # buffered server output drain via the reader task before we close.
+        self._closing = True
         if self._proc and self._proc.stdin and not self._proc.stdin.is_closing():
             self._proc.stdin.close()
         if self._reader_task:
@@ -141,8 +176,22 @@ class StdioTransport(Transport):
                 pass
 
     async def aclose(self) -> None:
-        if self._reader_task and not self._reader_task.done():
-            self._reader_task.cancel()
+        self._closing = True
+        self._connected = False
+        reader = self._reader_task
+        proc = self._proc
+        reaper = self._reaper
+        self._reader_task = None
+        self._proc = None
+        self._reaper = None
+
+        if reader and not reader.done():
+            reader.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await reader
+        if proc and proc.stdin and not proc.stdin.is_closing():
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
         # Reap mode governs how the upstream is torn down:
         #   ``none`` -- leave it alone (a self-managed singleton daemon, e.g.
         #               Agency's -- killing it would reap a shared process);
@@ -152,10 +201,15 @@ class StdioTransport(Transport):
         reap = self.cfg.server.reap
         if reap == "none":
             return
-        if self._reaper is not None:  # reap == "tree"
-            self._reaper.close()
-        if self._proc and self._proc.returncode is None:
+        if reaper is not None:  # reap == "tree"
+            reaper.close()
+        if proc and proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.terminate()
             try:
-                self._proc.terminate()
-            except ProcessLookupError:
-                pass
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except (TimeoutError, asyncio.TimeoutError):
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+                with contextlib.suppress(TimeoutError, asyncio.TimeoutError, ProcessLookupError):
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
