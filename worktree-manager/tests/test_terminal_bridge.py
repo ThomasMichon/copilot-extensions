@@ -2709,34 +2709,63 @@ def test_watch_title_cache_skips_idle_terminal_list_polling_and_lua_throttles_fi
     assert res_ready["ok"] is True
     assert ready_opened == ["remote-ready-33cc"]
 
-    # Background auto-open must restore the operator's previously active pane so newly
-    # spawned background tabs never hijack focus to the rightmost tab.
+    # Background auto-open restores the unambiguous active pane for the opened tab's window
+    # (reading nested rec["result"]["window_id"] across two windows), and skips focus restoration
+    # when multiple tabs in the same window report is_active=True (WezTerm per-tab semantics).
     focus_calls: list[int] = []
-    focus_panes = [
+    two_window_panes = [
         {"pane_id": 10, "tab_id": 10, "window_id": 0, "is_active": True, "worktree_id": "steady-rivet-11aa", "tab_title": entry_a["tab_title"]},
-        {"pane_id": 11, "tab_id": 11, "window_id": 0, "is_active": False, "worktree_id": "other-wt-44dd", "tab_title": "[dev/win] other-wt-44dd"},
+        {"pane_id": 20, "tab_id": 20, "window_id": 1, "is_active": True, "worktree_id": "other-wt-44dd", "tab_title": "[dev/win] other-wt-44dd"},
     ]
 
-    def _focus_term_caller(payload: dict[str, Any]) -> dict[str, Any]:
+    def _two_window_caller(payload: dict[str, Any]) -> dict[str, Any]:
         if payload["op"] == "list":
-            return {"ok": True, "panes": focus_panes}
+            return {"ok": True, "panes": two_window_panes}
         if payload["op"] == "open":
-            return {"ok": True, "pane_id": 12, "window_id": 0}
+            return {"ok": True, "pane_id": 22, "window_id": 1}
         if payload["op"] == "focus":
             focus_calls.append(int(payload["pane_id"]))
             return {"ok": True}
         return {"ok": True}
 
-    opened_focus = terminal_bridge_cache._sync_auto_open_tabs(
+    opened_two_win = terminal_bridge_cache._sync_auto_open_tabs(
         "demo-proj",
         {"ok": True, "entries": [entry_a, entry_b]},
         include_remote=False,
-        terminal_caller=_focus_term_caller,
+        terminal_caller=_two_window_caller,
         last_open_targets={},
         user_closed_targets={},
     )
-    assert opened_focus == 1
-    assert focus_calls == [10]
+    assert opened_two_win == 1
+    assert focus_calls == [20]
+
+    # Ambiguous multi-tab is_active=True in the same window must NOT call focus.
+    ambig_focus_calls: list[int] = []
+    ambig_panes = [
+        {"pane_id": 10, "tab_id": 10, "window_id": 0, "is_active": True, "worktree_id": "steady-rivet-11aa", "tab_title": entry_a["tab_title"]},
+        {"pane_id": 11, "tab_id": 11, "window_id": 0, "is_active": True, "worktree_id": "other-wt-44dd", "tab_title": "[dev/win] other-wt-44dd"},
+    ]
+
+    def _ambig_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": ambig_panes}
+        if payload["op"] == "open":
+            return {"ok": True, "pane_id": 12, "window_id": 0}
+        if payload["op"] == "focus":
+            ambig_focus_calls.append(int(payload["pane_id"]))
+            return {"ok": True}
+        return {"ok": True}
+
+    opened_ambig = terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj",
+        {"ok": True, "entries": [entry_a, entry_b]},
+        include_remote=False,
+        terminal_caller=_ambig_caller,
+        last_open_targets={},
+        user_closed_targets={},
+    )
+    assert opened_ambig == 1
+    assert ambig_focus_calls == []
 
     # Lua skips JSON re-parse on unchanged raw cache and throttles FINAL-tab scans per window
     # (covering newly opened FINAL tabs and multiple windows without unthrottled tab-switch scans).

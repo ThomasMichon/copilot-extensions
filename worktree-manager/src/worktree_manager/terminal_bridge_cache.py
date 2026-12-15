@@ -663,17 +663,24 @@ def _sync_auto_open_tabs(
     opened_count = 0
     newly_opened: dict[tuple[str, str], bool] = {}
     if filtered_open or plan.update_titles:
-        active_pane_by_window: dict[int | None, int] = {}
-        fallback_active_pane: int | None = None
+        active_candidates_by_window: dict[int | None, list[int]] = {}
+        all_active_panes: list[int] = []
         if filtered_open:
             for pane in panes:
                 if pane.get("is_active") is True and type(pane.get("pane_id")) is int:
                     pid = pane["pane_id"]
                     raw_wid = pane.get("window_id")
                     wid = raw_wid if type(raw_wid) is int else None
-                    active_pane_by_window.setdefault(wid, pid)
-                    if fallback_active_pane is None:
-                        fallback_active_pane = pid
+                    active_candidates_by_window.setdefault(wid, []).append(pid)
+                    all_active_panes.append(pid)
+        # Only restore focus for a window when exactly one pane/tab reports is_active=True
+        # (WezTerm cli list marks each tab's active pane is_active=True, which is ambiguous across tabs).
+        active_pane_by_window: dict[int | None, int] = {
+            wid: pids[0]
+            for wid, pids in active_candidates_by_window.items()
+            if len(pids) == 1
+        }
+        unique_fallback_pane: int | None = all_active_panes[0] if len(all_active_panes) == 1 else None
         filtered_plan = terminal_bridge.TabReconcilePlan(
             open_background_mux=filtered_open,
             open_parked_recovery=(),
@@ -701,7 +708,12 @@ def _sync_auto_open_tabs(
             for rec in raw_applied:
                 if isinstance(rec, Mapping) and rec.get("action") == "background-mux":
                     opened_count += 1
-                    raw_rec_wid = rec.get("window_id")
+                    nested_res = rec.get("result")
+                    raw_rec_wid = (
+                        nested_res.get("window_id")
+                        if isinstance(nested_res, Mapping) and nested_res.get("window_id") is not None
+                        else rec.get("window_id")
+                    )
                     affected_windows.add(raw_rec_wid if type(raw_rec_wid) is int else None)
                     wt_opened = str(rec.get("worktree_id") or "").strip()
                     origin_opened = str(rec.get("origin_env_id") or "").strip().lower()
@@ -712,12 +724,16 @@ def _sync_auto_open_tabs(
             isinstance(err, Mapping) and err.get("action") == "background-mux"
             for err in raw_errors
         )
-        if filtered_open and fallback_active_pane is not None and (opened_count > 0 or open_errored):
+        if filtered_open and (opened_count > 0 or open_errored):
             if open_errored and not affected_windows:
                 affected_windows.add(None)
             restored: set[int] = set()
             for wid in affected_windows:
-                restore_pid = active_pane_by_window.get(wid, fallback_active_pane)
+                restore_pid = (
+                    active_pane_by_window.get(wid)
+                    if wid is not None
+                    else unique_fallback_pane
+                )
                 if restore_pid is not None and restore_pid not in restored:
                     restored.add(restore_pid)
                     try:
