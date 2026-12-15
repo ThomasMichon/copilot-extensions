@@ -49,9 +49,12 @@ Pure controls retain default command bytes and reject unknown source, while
 both native engines prove registered policy delivery, all ten boundaries and
 post-close reporting. Separate early-script-error controls prove closure
 without delaying or retrying an original child.
-The pure emitter reads the real pre-tool script as an explicitly admitted
-source-data witness; neighboring or arbitrary PowerShell scripts remain
-unadmitted, and no unit actor permission is added.
+The pure emitter checks live in `plugins/agent-worktrees/tests/test_native_rpc_fixture.py`
+(selected by `prepared-membership-native.yml`, outside Main promotion units)
+and read `plugins/agent-worktrees/scripts/pre-tool-hook.ps1` directly from the
+plugin tree without adding `pre-tool-hook.ps1` to
+`tools/promotion_unit_contract.py`'s `BUILD_SOURCE_DATA` or granting unit actor
+permissions.
 Truncation and reporter errors fail the original
 success check explicitly. Outside opt-in retained diagnostics, a child killed
 before flushing loses its buffered internal phases; earlier entry/dispatch
@@ -168,15 +171,18 @@ Normal fixture output and buffers,
 production code, clocks, assertions, order and termination remain unchanged.
 The existing Windows lane runs slow-marker, overflow and LF/CRLF source
 contracts only after the original packets, with optional observers disabled.
-Its late RPC controls run on the light alias-policy worker in normal and full
-diagnostic profiles; full diagnostics place timeout-cleanup controls there too.
-Sender-only diagnostics retain those controls on the cell worker because that
-profile does not start the write matrix. The existing routing guard verifies
-one effective placement per profile, identical control commands/environment
-and unchanged worker and 10/30/300-second runner and 10-minute job limits.
-Those real native controls stay outside required unit-only CI. Pure numeric
-clock decoding has nineteen positively admitted cases; the real PowerShell source
-is a native-contract input, not an exemption from unit-source admission.
+Its late RPC controls (including `tests/test_native_rpc_fixture.py`) run on
+`prepared-write-windows-core` after `Qualify native writes (write-name-policy)`
+in normal and full diagnostic profiles; full diagnostics place timeout-cleanup
+controls there too.
+Sender-only diagnostics retain those controls on `prepared-membership-windows`
+because that profile does not start the write jobs. The existing routing guard
+verifies one effective placement per profile, identical control
+commands/environment and unchanged worker and 10/30/300-second runner and
+20-/15-minute Windows job limits.
+Those controls stay in `plugins/agent-worktrees/tests/` outside required
+Main promotion unit CI, so `pre-tool-hook.ps1` is not added to
+`tools/promotion_unit_contract.py`'s `BUILD_SOURCE_DATA`.
 
 ## Focused original sender observation
 
@@ -243,8 +249,11 @@ The existing original-call boundary requires a PowerShell list argv with
 stamping and other setup calls remain unwrapped and cannot consume the
 code-sample claim. This target-class selection does not replace the backend's
 native process/thread identity checks.
-The original
-fifteen-job topology, selectors, calls, order and deadlines stay unchanged.
+The consolidated
+five-job topology (`prepared-write-windows-core`,
+`prepared-write-windows-fallback`, `prepared-write-windows-patch`,
+`prepared-membership-windows`, and `prepared-membership-linux`), selectors,
+calls, order and deadlines stay unchanged.
 An atomic runner-owned directory claim is shared across each Windows job's
 pytest steps. Only an eligible child can take it, after the eight-second delay;
 at most one original child per worker receives one attempt. Missing claim
@@ -413,18 +422,24 @@ fixture and unchanged ten-second owner bound are feasibility evidence, not a
 reproduction or a qualification of any original native failure.
 
 The manual `prepared-membership-native.yml` `full_native_diagnostics` input
-keeps the original fifteen-job topology, selectors and test identities.
-Normal and full-diagnostic lanes partition the original 161-case cell packet
-by complete file groups: `test_managed_session.py` and
-`test_pre_tool_bounded_reads.py` stay on the cell worker, while the selected
-`test_post_tool_shell.py` group runs on the existing `write-name-policy` worker
-after its original packet and before later controls. Each group retains its
-original case order, setup, assertions, iterations and deadlines. The moved
-group inherits the same full-observation job environment and runs after an
-intentional diagnostic failure unless cancelled. No worker or deadline is
-added; the sender-only diagnostic packet retains its original three-file order.
-The workflow-placement regression guards this split, inherited environment
-and unchanged 30-second test, 300-second runner and ten-minute job bounds.
+keeps the five-job topology (`prepared-write-windows-core`,
+`prepared-write-windows-fallback`, `prepared-write-windows-patch`,
+`prepared-membership-windows`, and `prepared-membership-linux`), selectors and
+test identities.
+Normal and full-diagnostic lanes keep `test_managed_session.py` and
+`test_post_tool_shell.py` together on `prepared-membership-windows` (no
+post-tool group is relocated to `write-name-policy`). The phase-free,
+timeout-cleanup (full diagnostics only), bounded RPC phase reporting (including
+`test_native_rpc_fixture.py`), and bounded notification diagnostic controls run
+on `prepared-write-windows-core` after `Qualify native writes (write-name-policy)`
+with diagnostic env flags cleared. Each original packet retains its case order,
+setup, assertions, iterations and deadlines; the sender-only diagnostic packet
+retains the same two-file `test_managed_session.py` + `test_post_tool_shell.py`
+selection prefixed only by `test_hook_packet_receiver_diagnostics.py`.
+The workflow-placement regression guards this routing, inherited full-observation
+environment, and unchanged 30-second test, 300-second runner, and 20-minute
+(`prepared-write-windows-core`) / 15-minute (`prepared-membership-windows`) job
+bounds.
 An explicit `PYTEST_PLUGINS` entry loads the source-only
 diagnostic bootstrap on Windows; runtime packages and
 `conftest.py` are unchanged. The bootstrap removes its own environment entry
