@@ -1454,3 +1454,181 @@ def test_ordinary_directory_marketplace_and_full_update_engine_acquisition_heali
     )
     assert rc_engine == 0
     assert observed_at_acquire == [(footprint_a / "marketplace").resolve()]
+
+
+def test_source_kind_edit_mid_run_checkout_switch_and_distinct_retained_generation_isolated_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Covers directory->local edit, mid-run B->C checkout switch, and separate isolated dirs per retained generation."""
+    from agent_worktrees import _promoted_payload
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    monkeypatch.setattr(pfo, "_ensure_git_ignored", lambda _checkout: None)
+
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "fp-a",
+        plugins={"agent-dispatch": {"version": "0.28.1-dev1", "runtimeScope": "universal"}},
+    )
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "fp-b",
+        plugins={"agent-dispatch": {"version": "0.28.2-dev1", "runtimeScope": "universal"}},
+    )
+    footprint_c = _make_promoted_footprint(
+        tmp_path / "fp-c",
+        plugins={"agent-dispatch": {"version": "0.28.3-dev1", "runtimeScope": "universal"}},
+    )
+
+    # 1. Ledger-stamped B entry whose source kind is edited from "directory" -> "local", then machine switches to A:
+    #    both acquisition and planning preserve B (do NOT mistake edited "local" entry for ledger-owned).
+    _write_override_file(home, footprint_b)
+    edited_repo = tmp_path / "edited-repo"
+    (edited_repo / ".git" / "info").mkdir(parents=True)
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home) as ov_b:
+        assert ov_b is not None
+        pfo.sync_checkout_overlay(edited_repo, override=ov_b, ensure_trust=False)
+    _write_json(
+        edited_repo / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "local", "path": (footprint_b / "marketplace").as_posix()}
+                }
+            }
+        },
+    )
+    _write_override_file(home, footprint_a)
+    step_edited = update_runtime_plan.plan_registered(
+        "agent-dispatch", "linux", force=False, gate_context=edited_repo
+    )
+    assert step_edited.payload == (footprint_b / "marketplace" / "plugins" / "agent-dispatch").resolve()
+    assert step_edited.target_version == "0.28.2-dev1"
+
+    # 2. Invocation checkout switches B -> C mid-run after dispatch_update opens scope:
+    #    acquisition, engine lookup, and planning ALL stay on leased B!
+    switch_repo = tmp_path / "switch-repo"
+    (switch_repo / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        switch_repo / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": (footprint_b / "marketplace").as_posix()}
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: switch_repo)
+
+    def _standalone_switch() -> int:
+        # Mutate switch_repo from B -> C after dispatch_update already leased B.
+        _write_json(
+            switch_repo / ".github" / "copilot" / "settings.local.json",
+            {
+                "extraKnownMarketplaces": {
+                    "copilot-extensions": {
+                        "source": {"source": "directory", "path": (footprint_c / "marketplace").as_posix()}
+                    }
+                }
+            },
+        )
+        with pfo.promoted_acquisition_contexts([switch_repo], fallback_resolver=lambda: None) as ctx_map:
+            acq_dir = ctx_map[switch_repo]
+            assert acq_dir is not None and acq_dir != switch_repo
+            acq_cfg = json.loads(
+                (acq_dir / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8")
+            )
+            assert Path(
+                acq_cfg["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"]
+            ).resolve() == (footprint_b / "marketplace").resolve()
+        step_after = update_runtime_plan.plan_registered(
+            "agent-dispatch", "linux", force=False, gate_context=switch_repo
+        )
+        assert step_after.payload == (footprint_b / "marketplace" / "plugins" / "agent-dispatch").resolve()
+        assert step_after.target_version == "0.28.2-dev1"
+        return 0
+
+    rc_sw = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_switch
+    )
+    assert rc_sw == 0
+
+    # 3. Two repos pinning different retained generations (gen-1 vs gen-2) of the SAME footprint root
+    #    requiring isolated fallback directories must receive DISTINCT isolated dirs without overwriting each other!
+    gen_root = tmp_path / "multi-gen"
+    _make_promoted_footprint(
+        gen_root,
+        plugins={"agent-dispatch": {"version": "0.28.1-dev1", "runtimeScope": "universal"}},
+        marketplace_rel="generations/gen-1/marketplace",
+    )
+    _make_promoted_footprint(
+        gen_root,
+        plugins={"agent-dispatch": {"version": "0.28.2-dev1", "runtimeScope": "universal"}},
+        marketplace_rel="generations/gen-2/marketplace",
+    )
+    _write_override_file(home, footprint_a)
+    repo_g1 = tmp_path / "repo-g1"
+    repo_g2 = tmp_path / "repo-g2"
+    (repo_g1 / ".git" / "info").mkdir(parents=True)
+    (repo_g2 / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        repo_g1 / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (gen_root / "generations" / "gen-1" / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    _write_json(
+        repo_g2 / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {
+                        "source": "directory",
+                        "path": (gen_root / "generations" / "gen-2" / "marketplace").as_posix(),
+                    }
+                }
+            }
+        },
+    )
+    from plugin_resolve import read_repo_settings as orig_read
+
+    read_count = 0
+
+    def _fail_after_lease(repo_dir: Path) -> object:
+        nonlocal read_count
+        read_count += 1
+        if read_count > 2:
+            raise OSError("force isolated fallback")
+        return orig_read(repo_dir)
+
+    monkeypatch.setattr(_promoted_payload, "read_repo_settings", _fail_after_lease)
+    with pfo.promoted_acquisition_contexts([repo_g1, repo_g2], fallback_resolver=lambda: None) as ctx_map:
+        iso1 = ctx_map[repo_g1]
+        iso2 = ctx_map[repo_g2]
+        assert iso1 is not None and iso2 is not None and iso1 != iso2
+        p1 = Path(
+            json.loads((iso1 / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))[
+                "extraKnownMarketplaces"
+            ]["copilot-extensions"]["source"]["path"]
+        ).resolve()
+        p2 = Path(
+            json.loads((iso2 / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))[
+                "extraKnownMarketplaces"
+            ]["copilot-extensions"]["source"]["path"]
+        ).resolve()
+        assert p1 == (gen_root / "generations" / "gen-1" / "marketplace").resolve()
+        assert p2 == (gen_root / "generations" / "gen-2" / "marketplace").resolve()

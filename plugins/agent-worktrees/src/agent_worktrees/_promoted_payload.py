@@ -93,9 +93,10 @@ def _same_env_and_homes(left: _ScopeKey, right: _ScopeKey) -> bool:
 
 
 def _is_ledger_owned_overlay(
-    repo_dir: Path, local_mp: Path, *, suite_root: Path
+    repo_dir: Path, current_entry: object, *, suite_root: Path
 ) -> bool:
-    """Return True when ``local_mp`` matches a ledger-owned stamp (not an operator edit)."""
+    """Return True when ``current_entry`` matches a ledger-owned stamp (not an operator edit)."""
+    from . import knowledge_overlay as overlay
     from . import promoted_footprint_overlay as pfo
 
     try:
@@ -104,19 +105,9 @@ def _is_ledger_owned_overlay(
         entry = entries.get(pfo._normalize_key(settings_path))
     except (OSError, ValueError, pfo.PromotedFootprintOverlayError):
         return False
-    if not isinstance(entry, dict):
+    if not isinstance(entry, dict) or entry.get("marketplace") != PROMOTED_MARKETPLACE_NAME:
         return False
-    value = entry.get("value")
-    source = value.get("source") if isinstance(value, dict) else None
-    recorded = source.get("path") if isinstance(source, dict) else None
-    if not isinstance(recorded, str) or not recorded:
-        return False
-    recorded_path = Path(recorded).expanduser()
-    if not recorded_path.is_absolute():
-        recorded_path = (repo_dir / recorded_path).resolve(strict=False)
-    return _lexical_path(recorded_path) == _lexical_path(local_mp) or _same_path(
-        recorded_path, local_mp
-    )
+    return bool(overlay.same_json_value(current_entry, entry.get("value")))
 
 
 def _external_repo_marketplace(
@@ -137,7 +128,8 @@ def _external_repo_marketplace(
             return None
     except OSError:
         pass
-    if _is_ledger_owned_overlay(repo_dir, local_mp, suite_root=suite_root):
+    current_entry = repo_settings.marketplaces.get(PROMOTED_MARKETPLACE_NAME)
+    if _is_ledger_owned_overlay(repo_dir, current_entry, suite_root=suite_root):
         return None
     from . import promoted_footprint_overlay as pfo
 
@@ -370,7 +362,8 @@ def promoted_marketplace_scope(
             global_override = machine_override
         override = machine_override
         if override is not None and repo_dir is not None:
-            recorded = acquired_map.get(_lexical_path(repo_dir))
+            repo_key = _lexical_path(repo_dir)
+            recorded = acquired_map.get(repo_key)
             if recorded is not None:
                 override = recorded
             else:
@@ -381,6 +374,7 @@ def promoted_marketplace_scope(
                     lease_stack=lease_stack,
                     externals=externals,
                 )
+                acquired_map[repo_key] = override
         token = _ACTIVE_SCOPE.set(
             _ScopeEntry(
                 key=key,
@@ -447,14 +441,24 @@ def lease_acquisition_targets(
     ):
         candidates.append(fallback)
     for target in dict.fromkeys(candidates):
-        resolved = _lease_repo_override(
-            target,
-            machine_override=machine_override,
-            suite_root=suite_root,
-            lease_stack=lease_stack,
-            externals=externals,
+        target_key = _lexical_path(target)
+        prior = (
+            entry.acquired_overrides.get(target_key)
+            if entry is not None and entry.leases is not None
+            else None
         )
-        target_overrides[_lexical_path(target)] = resolved
+        resolved = (
+            prior
+            if prior is not None
+            else _lease_repo_override(
+                target,
+                machine_override=machine_override,
+                suite_root=suite_root,
+                lease_stack=lease_stack,
+                externals=externals,
+            )
+        )
+        target_overrides[target_key] = resolved
     return target_overrides
 
 
@@ -481,13 +485,13 @@ def materialize_leased_context(
         if effective_target is not None
         else machine_override
     )
-    root_key = _lexical_path(target_override.footprint_root)
-    iso_path = iso_by_root.get(root_key)
+    iso_key = _lexical_path(target_override.marketplace_dir)
+    iso_path = iso_by_root.get(iso_key)
     if iso_path is None:
         iso_path = Path(
             stack.enter_context(tempfile.TemporaryDirectory(prefix="ce-promoted-acq-"))
         )
-        iso_by_root[root_key] = iso_path
+        iso_by_root[iso_key] = iso_path
     if target_override is not machine_override and effective_target is not None:
         try:
             repo_settings = read_repo_settings(effective_target)
@@ -498,6 +502,24 @@ def materialize_leased_context(
                 return effective_target
         except (OSError, ValueError):
             pass
+        # Checkout no longer matches its leased selection (or settings were unreadable):
+        # materialize an isolated directory pinned to target_override without mutating checkout.
+        settings_file = iso_path / ".github" / "copilot" / "settings.local.json"
+        settings_file.parent.mkdir(parents=True, exist_ok=True)
+        settings_file.write_text(
+            json.dumps(
+                {
+                    "extraKnownMarketplaces": {
+                        PROMOTED_MARKETPLACE_NAME: target_override.marketplace_definition()
+                    }
+                },
+                indent=2,
+                sort_keys=True,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        return iso_path
     return materialize_fn(
         raw_ctx, override=target_override, fallback=fallback, isolated_dir=iso_path,
     )
