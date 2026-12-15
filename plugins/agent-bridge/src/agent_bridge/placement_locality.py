@@ -738,6 +738,8 @@ async def enforce_anchor_policy_async(
     from .placement_admission import enforce_anchor_policy
 
     if getattr(req, "anchor_direct", False):
+        raw_sessions = getattr(mgr, "_sessions", None)
+        snapshot = tuple(raw_sessions.values()) if isinstance(raw_sessions, Mapping) else None
         return await asyncio.to_thread(
             enforce_anchor_policy,
             req,
@@ -746,6 +748,7 @@ async def enforce_anchor_policy_async(
             mgr,
             agent_name=agent_name,
             head_cache=head_cache,
+            session_snapshot=snapshot,
         )
     return enforce_anchor_policy(
         req, target, resolver, mgr, agent_name=agent_name, head_cache=head_cache,

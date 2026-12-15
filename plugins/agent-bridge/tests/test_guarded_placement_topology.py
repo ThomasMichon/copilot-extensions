@@ -1219,6 +1219,88 @@ def test_v2_end_persists_shadow_deletion_before_removing_registry_and_reconciles
         client.__exit__(None, None, None)
 
 
+@pytest.mark.asyncio
+async def test_enforce_anchor_policy_async_snapshots_sessions_across_concurrent_mutation(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Concurrent _sessions mutation during get_session() must not raise RuntimeError on worker or direct calls."""
+    import types
+
+    from agent_bridge.placement_locality import enforce_anchor_policy_async
+    from agent_bridge.session_manager import Session
+    from agent_bridge.session_start_models import StartSessionRequest
+    from agent_bridge.session_status import SessionStatus
+    from agent_bridge.worktree_head import HeadInfo
+
+    anchor_dir = tmp_path / "anchor-snapshot-repo"
+    anchor_dir.mkdir()
+    mgr = SessionManager(tmp_db)
+    pred_target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    pred_sid = "pred-superseded-1"
+    tmp_db.create_session(
+        pred_sid, pred_sid, "example", str(anchor_dir),
+        "local", "idle", time.time(), target_json=pred_target.to_json(),
+    )
+    tmp_db.execute_write(
+        "UPDATE sessions SET status='stopped', successor_id='succ-ended-1' WHERE id=?",
+        (pred_sid,),
+    )
+    pred_sess = Session(session_id=pred_sid, name=pred_sid, target=pred_target)
+    pred_sess.status = SessionStatus.STOPPED
+    mgr._sessions[pred_sid] = pred_sess
+    unrelated_target = SpawnTarget(type="local", cwd=str(tmp_path / "other"), explicit_cwd=True)
+
+    real_get_session = tmp_db.get_session
+    counter = {"n": 0}
+
+    def _mutating_get_session(sid: str) -> dict[str, Any] | None:
+        if sid == pred_sid:
+            counter["n"] += 1
+            extra_id = f"unrelated-{counter['n']}"
+            extra_sess = Session(session_id=extra_id, name=extra_id, target=unrelated_target)
+            extra_sess.status = SessionStatus.IDLE
+            mgr._sessions[extra_id] = extra_sess
+        return real_get_session(sid)
+
+    monkeypatch.setattr(tmp_db, "get_session", _mutating_get_session)
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(active=False, occupied=False, tracked=True),
+    )
+
+    resolver = types.SimpleNamespace(
+        agents={
+            "example": types.SimpleNamespace(
+                cwd=str(anchor_dir), repo="example", project="example",
+                supports_worktrees=True, codespace=None, host=None, ssh=None,
+            )
+        },
+        canonical_agent_name=lambda name: name if name == "example" else None,
+    )
+    req = StartSessionRequest(
+        agent="example",
+        target_dir=str(anchor_dir),
+        anchor_direct=True,
+        anchor_break_glass="direct-anchor",
+    )
+    new_target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    allow_add, out_dir = await enforce_anchor_policy_async(req, new_target, resolver, mgr)
+    assert allow_add is False
+    assert out_dir == norm_path(str(anchor_dir))
+    assert counter["n"] >= 1
+
+    # Direct sync check_placement_before_start also iterates a snapshot safely.
+    check_placement_before_start(mgr, new_target, placement_anchor_dir=str(anchor_dir))
+    assert counter["n"] >= 2
+
+
+
 def test_v2_handoff_end_successor_allows_new_key_and_avoids_repeated_dir_key_probes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:

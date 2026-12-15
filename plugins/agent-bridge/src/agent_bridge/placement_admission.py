@@ -698,6 +698,7 @@ def check_placement_before_start(
     resolved_dir: str | None = None,
     head_cache: dict[str, Any] | None = None,
     defer_head_check: bool = False,
+    session_snapshot: tuple[Any, ...] | None = None,
 ) -> dict[str, set[str]]:
     """Fail fast before local plugin preparation or spawn side effects."""
     if target.type != "local":
@@ -742,7 +743,8 @@ def check_placement_before_start(
     target_keys = explicit_keys | anchor_keys
     sess_overrides = prepare_managed_session_canonical_dirs(manager.db, target_keys=target_keys)
     if not allow_additional_anchor:
-        for existing in manager._sessions.values():
+        sessions = session_snapshot if session_snapshot is not None else tuple(manager._sessions.values())
+        for existing in sessions:
             ex_status = existing.status.value
             ex_active = ex_status in _ACTIVE_SESSION_STATUSES
             if (
@@ -862,6 +864,7 @@ def enforce_anchor_policy(
     *,
     agent_name: str | None = None,
     head_cache: dict[str, Any] | None = None,
+    session_snapshot: tuple[Any, ...] | None = None,
 ) -> tuple[bool, str | None]:
     """Enforce default worktree allocation and explicit scoped break-glass for anchor roots.
 
@@ -979,5 +982,6 @@ def enforce_anchor_policy(
         placement_anchor_dir=anchor_dir,
         allow_additional_anchor=allow_additional,
         head_cache=head_cache,
+        session_snapshot=session_snapshot,
     )
     return allow_additional, anchor_dir
