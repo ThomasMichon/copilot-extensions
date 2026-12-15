@@ -1,9 +1,0 @@
-{
-  "comment": "Add an unwired permission-aware root Scheduled Task presence query",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

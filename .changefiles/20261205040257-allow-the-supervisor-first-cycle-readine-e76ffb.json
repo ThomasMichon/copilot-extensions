@@ -1,9 +1,0 @@
-{
-  "comment": "Allow the supervisor first-cycle readiness check to complete after launch.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "patch"
-    }
-  ]
-}

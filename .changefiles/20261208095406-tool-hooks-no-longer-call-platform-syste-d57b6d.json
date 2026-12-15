@@ -1,9 +1,0 @@
-{
-  "comment": "hook_client.py no longer calls platform.system() during managed-session admission. On Windows that call runs a WMI query (~95 ms) on every sessionStart; the hook now checks sys.platform.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

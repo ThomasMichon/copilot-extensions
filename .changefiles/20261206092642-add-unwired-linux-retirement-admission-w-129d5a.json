@@ -1,9 +1,0 @@
-{
-  "comment": "Tighten scheduler observation identity, reuse captured Linux definition proofs and retain explicit native reload freshness without claiming Linux retirement admission.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

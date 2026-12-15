@@ -1,9 +1,0 @@
-{
-  "comment": "Groundwork for hosting command transports under a local Session Host (not yet used by any launch): command, sudo-wrapped and elevated-relay targets are prepared without spawning, and a hosted transport's index record is always stopped through its Host rather than force-killed, after its retiring marker has been committed.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

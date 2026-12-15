@@ -1,9 +1,0 @@
-{
-  "comment": "Retain fixed Dispatch recipe admission in all update-driver consumers.",
-  "changes": [
-    {
-      "plugin": "agent-index",
-      "type": "patch"
-    }
-  ]
-}

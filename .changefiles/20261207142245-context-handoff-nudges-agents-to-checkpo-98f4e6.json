@@ -1,9 +1,0 @@
-{
-  "comment": "Context handoff nudges agents to checkpoint and call new_context when a multi-model phase nears its own prompt window, since the host may defer compaction during that phase.",
-  "changes": [
-    {
-      "plugin": "context-handoff",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Azure DevOps PR threads: match system comments as type 3 and accept comments with no type as informational (#15660)",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

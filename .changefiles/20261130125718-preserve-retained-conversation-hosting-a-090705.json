@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve retained conversation hosting with compatible current inbox admission",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

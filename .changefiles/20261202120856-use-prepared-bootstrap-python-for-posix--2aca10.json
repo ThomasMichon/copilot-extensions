@@ -1,9 +1,0 @@
-{
-  "comment": "Use prepared bootstrap Python for POSIX installer routing readers",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

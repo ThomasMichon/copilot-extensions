@@ -1,9 +1,0 @@
-{
-  "comment": "agent-bridge list, show and potential-targets now accept --project/-p after the verb as well as before it, matching the scope error's advice. Their help documents the scope options and how to discover project names; cross-project text output shows each row's project, and an empty project-scoped list prints a hint to retry with --all-projects or --fleet.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Links into testing documentation point at the docs/testing pages.",
-  "changes": [
-    {
-      "plugin": "agent-containers",
-      "type": "dev"
-    }
-  ]
-}

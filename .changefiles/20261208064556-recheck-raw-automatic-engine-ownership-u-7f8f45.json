@@ -1,9 +1,0 @@
-{
-  "comment": "Recheck raw automatic engine ownership under borrowed executor custody and expose selected-runtime support through existing inventory.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

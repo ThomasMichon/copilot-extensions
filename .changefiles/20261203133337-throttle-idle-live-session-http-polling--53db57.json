@@ -1,9 +1,0 @@
-{
-  "comment": "Throttle idle live-session HTTP polling and share cached /health capability checks",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

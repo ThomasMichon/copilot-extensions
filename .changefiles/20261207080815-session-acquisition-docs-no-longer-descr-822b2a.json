@@ -1,9 +1,0 @@
-{
-  "comment": "Session-acquisition docs no longer describe enrolling cases in the retired promotion unit manifest.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

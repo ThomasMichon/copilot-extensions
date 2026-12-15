@@ -1,9 +1,0 @@
-{
-  "comment": "Consume copilot-driver-core bridge extension idle polling throttle and shared /health cache",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

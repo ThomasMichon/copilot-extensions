@@ -1,9 +1,0 @@
-{
-  "comment": "Negotiate versioned selected-Manager automatic-update receiver support without wiring update callers",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

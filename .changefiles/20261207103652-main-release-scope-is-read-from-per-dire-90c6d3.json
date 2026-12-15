@@ -1,9 +1,0 @@
-{
-  "comment": "Main release scope is read from per-directory .promotionignore files, held to the JSON policy that installed readers load.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

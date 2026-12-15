@@ -1,9 +1,0 @@
-{
-  "comment": "Add inert read-only Manager generation recognition and stale-selection refusal",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

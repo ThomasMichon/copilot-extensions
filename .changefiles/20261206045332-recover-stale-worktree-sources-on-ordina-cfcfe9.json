@@ -1,9 +1,0 @@
-{
-  "comment": "Recover stale worktree sources on ordinary agent-bridge listings",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

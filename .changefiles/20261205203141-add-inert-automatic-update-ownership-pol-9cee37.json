@@ -1,9 +1,0 @@
-{
-  "comment": "Add inert automatic-update ownership policy and shared transaction guard",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

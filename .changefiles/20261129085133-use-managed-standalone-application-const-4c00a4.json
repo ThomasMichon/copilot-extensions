@@ -1,9 +1,0 @@
-{
-  "comment": "Use managed standalone application construction and canonical dependency-feed discovery without ambient Python or pip fallbacks",
-  "changes": [
-    {
-      "plugin": "agent-ssh",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Return the anchor launch plan for interactive resolve --base instead of opening the Picker",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

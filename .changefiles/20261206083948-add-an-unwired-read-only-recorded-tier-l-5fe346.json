@@ -1,9 +1,0 @@
-{
-  "comment": "Add an unwired, read-only recorded tier-lock PID observer with guarded file snapshots and conservative process error handling.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

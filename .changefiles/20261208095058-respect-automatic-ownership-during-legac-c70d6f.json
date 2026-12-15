@@ -1,9 +1,0 @@
-{
-  "comment": "Respect automatic ownership during legacy fleet scheduling and preserve partial scheduler outcomes",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

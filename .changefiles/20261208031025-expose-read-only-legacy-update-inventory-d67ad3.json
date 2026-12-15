@@ -1,9 +1,0 @@
-{
-  "comment": "Expose read-only legacy update inventory using non-loading Linux scheduler observations; preserve explicit unknowns on unqualified platforms.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

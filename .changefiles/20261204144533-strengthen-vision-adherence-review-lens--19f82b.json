@@ -1,9 +1,0 @@
-{
-  "comment": "Strengthen vision adherence review lens against performance-destroying safety theater",
-  "changes": [
-    {
-      "plugin": "copilot-extensions-maintainer",
-      "type": "patch"
-    }
-  ]
-}

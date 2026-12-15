@@ -1,9 +1,0 @@
-{
-  "comment": "Preserve optional cutover settings and report pending readiness on stderr.",
-  "changes": [
-    {
-      "plugin": "agent-dispatch",
-      "type": "dev"
-    }
-  ]
-}

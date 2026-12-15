@@ -1,9 +1,0 @@
-{
-  "comment": "Stopping a CodeSpace or container Session Host now asks that launch's own Host to terminate its process tree and then verifies the result read-only. The bridge no longer sends signals to far-side processes, and a launch, recovery or explicit stop that cannot prove the launch gone keeps the Host record and refuses a relaunch.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

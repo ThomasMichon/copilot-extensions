@@ -1,9 +1,0 @@
-{
-  "comment": "Treat empty engine port values as unset.",
-  "changes": [
-    {
-      "plugin": "agent-index",
-      "type": "patch"
-    }
-  ]
-}

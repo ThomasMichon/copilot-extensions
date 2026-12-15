@@ -1,9 +1,0 @@
-{
-  "comment": "Add opt-in real Manager read-only compatibility observations using a private prepared runtime.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

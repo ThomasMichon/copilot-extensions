@@ -1,9 +1,0 @@
-{
-  "comment": "Add negotiated hosted query selectors and opt-in stored metadata without changing baseline reads",
-  "changes": [
-    {
-      "plugin": "agent-index",
-      "type": "patch"
-    }
-  ]
-}

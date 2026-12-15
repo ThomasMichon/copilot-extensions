@@ -1,9 +1,0 @@
-{
-  "comment": "Refuse snapshot batch queries before admission when too little cycle budget remains to settle",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Compile an unwired present-task guard from complete Windows scheduler evidence without JSON date coercion",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

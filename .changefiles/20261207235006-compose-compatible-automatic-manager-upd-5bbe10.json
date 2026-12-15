@@ -1,9 +1,0 @@
-{
-  "comment": "Compose compatible automatic Manager update execution with selected-runtime negotiation and no replay after uncertain outcomes",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

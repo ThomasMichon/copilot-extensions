@@ -1,9 +1,0 @@
-{
-  "comment": "Fix new-footprint bootstrap on fresh hosts: resolve 8.3 short temp names in driver.py and avoid a leading space in GIT_CONFIG_PARAMETERS in bootstrap.sh.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

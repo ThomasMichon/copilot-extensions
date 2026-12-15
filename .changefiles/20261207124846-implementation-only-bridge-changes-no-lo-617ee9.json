@@ -1,9 +1,0 @@
-{
-  "comment": "Implementation-only Bridge changes no longer refresh contract registry source fingerprints; a stale fingerprint triggers a separate evidence refresh.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "dev"
-    }
-  ]
-}

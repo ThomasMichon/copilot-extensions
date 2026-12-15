@@ -1,9 +1,0 @@
-{
-  "comment": "acp-connect bounds each WebSocket handshake attempt (connect, TLS and upgrade answer) and retries a sessions_loading refusal only when its whole response body was received.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

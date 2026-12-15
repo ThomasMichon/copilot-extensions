@@ -1,9 +1,0 @@
-{
-  "comment": "Release publication retains commit-bound (derived) unit evidence within the derived packet's 384 MiB per-file bound instead of refusing it at the listed packet's 192 MiB bound.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}

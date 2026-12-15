@@ -1,9 +1,0 @@
-{
-  "comment": "Match system-only vote threads by Azure DevOps comment type 3, not 2 (#15660)",
-  "changes": [
-    {
-      "plugin": "agent-pull-requests",
-      "type": "patch"
-    }
-  ]
-}

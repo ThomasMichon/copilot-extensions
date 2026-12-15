@@ -1,9 +1,0 @@
-{
-  "comment": "Add unwired systemd Service-control and kill-policy property comparison",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Recognize current Manager application slots in the unwired automatic-update compatibility reader.",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Keep agent-remote-driver session-host fixtures on Main, let Bridge prepare without its test tree, and guard the installed Bridge plugin size.",
-  "changes": [
-    {
-      "plugin": "agent-bridge",
-      "type": "patch"
-    }
-  ]
-}

@@ -1,9 +1,0 @@
-{
-  "comment": "Route reconciled Linux fleet timers through opted-in compatible Manager dispatch and retain guarded action migration",
-  "changes": [
-    {
-      "plugin": "agent-machines",
-      "type": "patch"
-    }
-  ]
-}

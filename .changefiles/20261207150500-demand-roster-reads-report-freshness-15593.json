@@ -1,9 +1,0 @@
-{
-  "comment": "Demand current-roster reads report the resident's refresh age and bound, so consumers such as Bridge judge freshness against the resident's cadence instead of a fixed 30-second limit.",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

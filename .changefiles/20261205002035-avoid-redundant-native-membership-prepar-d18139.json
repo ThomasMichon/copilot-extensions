@@ -1,9 +1,0 @@
-{
-  "comment": "Avoid redundant native membership preparation for shell events evaluated by resident policy",
-  "changes": [
-    {
-      "plugin": "agent-worktrees",
-      "type": "patch"
-    }
-  ]
-}

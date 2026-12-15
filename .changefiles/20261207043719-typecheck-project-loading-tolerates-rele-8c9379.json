@@ -1,9 +1,0 @@
-{
-  "comment": "Typecheck project loading tolerates release-scope-omitted import roots in promoted trees.",
-  "changes": [
-    {
-      "plugin": "worktree-manager",
-      "type": "patch"
-    }
-  ]
-}
