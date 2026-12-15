@@ -321,4 +321,57 @@ def test_pool_item_centroids_enforces_hard_cap_on_oversized_single_item(
     assert peak[0] <= 3
     ref = store.item_representation("git:big", "giant.md", strict=True)
     assert ref is not None
-    assert np.allclose(pooled[0], ref.centroids["small"], atol=1e-6)
+    assert np.array_equal(pooled[0], ref.centroids["small"])
+
+
+def test_pool_item_centroids_oversized_spill_preserves_cancellation_order(
+    tmp_path: Path,
+) -> None:
+    """Spill-slice boundaries do not alter float32 cancellation order vs pool_vectors."""
+    config = IndexConfig(
+        data_dir=tmp_path / "data",
+        model_profiles={
+            "small": ModelProfile("small", "fixture-model", dim=2, table_name="vectors_small"),
+        },
+        cluster_enabled=True,
+    )
+    config.ensure_dirs()
+    store = MultiModelStore(config.lance_dir)
+    for profile in config.model_profiles.values():
+        store.register_model(profile)
+
+    # With cap=4 and unit weights: [1,0], 3 zero rows, then [-1,0], [1e-8,1], [0,-1]
+    # straddles the slice boundary at index 4. Sequential row summation yields [1,0];
+    # summing slice 1 independently before adding slice 0 collapses to [0,0].
+    vecs = np.array(
+        [
+            [1.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [0.0, 0.0],
+            [-1.0, 0.0],
+            [1e-8, 1.0],
+            [0.0, -1.0],
+        ],
+        dtype=np.float32,
+    )
+    chunks = [
+        Chunk(f"c-{i}", "cancel.md", "text", "markdown", i + 1, i + 1, "git:cancel")
+        for i in range(len(vecs))
+    ]
+    store.upsert("small", list(reversed(chunks)), vecs[::-1])
+
+    grouped = store.content_store.all_item_chunk_meta(strict=True)
+    chunk_to_item = {
+        cid: (0, pos, float(max(lend - lstart + 1, 1)))
+        for pos, (cid, _chash, lstart, lend) in enumerate(grouped[("git:cancel", "cancel.md")])
+    }
+    peak: list[int] = []
+    pooled = store._vector_tables["small"].pool_item_centroids(
+        chunk_to_item, strict=True, max_pending_vectors=4, _peak_observer=peak,
+    )
+    assert peak[0] <= 4
+    ref = store.item_representation("git:cancel", "cancel.md", strict=True)
+    assert ref is not None
+    assert np.array_equal(pooled[0], ref.centroids["small"])
+    assert np.allclose(pooled[0], np.array([1.0, 0.0], dtype=np.float32))

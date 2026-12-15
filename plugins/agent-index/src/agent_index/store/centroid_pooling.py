@@ -201,14 +201,20 @@ class _BoundedPooler:
             mat, weights = self._read_chunk(fh, ordered)
             return pool_vectors(mat, weights)
 
-        # Oversized item (> max_pending_vectors): reduce in canonical line
-        # order in fixed slices <= cap so RAM never exceeds max_pending_vectors.
+        # Oversized item (> max_pending_vectors): reduce row-by-row in canonical
+        # line order across fixed slices <= cap so float32 accumulation order
+        # matches NumPy's sequential axis=0 reduction in pool_vectors() while
+        # peak RAM never exceeds max_pending_vectors.
         raw_weights = np.clip(
             np.asarray([w for w, _off in ordered], dtype=np.float32), 0.0, None,
         )
         use_uniform = not bool(np.any(raw_weights > 0))
+        w_total = (
+            np.ones(len(ordered), dtype=np.float32).sum()
+            if use_uniform
+            else raw_weights.sum()
+        )
         vec_sum = np.zeros(self._dim, dtype=np.float32)
-        w_total = np.float32(0.0)
         for start in range(0, len(ordered), self._cap):
             end = min(start + self._cap, len(ordered))
             mat, chunk_w = self._read_chunk(fh, ordered[start:end])
@@ -216,12 +222,13 @@ class _BoundedPooler:
                 chunk_w = np.ones(end - start, dtype=np.float32)
             else:
                 chunk_w = np.clip(chunk_w, 0.0, None)
-            vec_sum = (vec_sum + (mat * chunk_w[:, None]).sum(axis=0)).astype(np.float32)
-            w_total = np.float32(w_total + chunk_w.sum())
-        centroid = (vec_sum / w_total).astype(np.float32)
+            weighted = mat * chunk_w[:, None]
+            for i in range(end - start):
+                vec_sum += weighted[i]
+        centroid: np.ndarray[Any, Any] = (vec_sum / w_total).astype(np.float32)
         norm = float(np.linalg.norm(centroid))
         if norm > 0:
-            centroid = centroid / norm
+            centroid = (centroid / norm).astype(np.float32, copy=False)
         return centroid
 
 
