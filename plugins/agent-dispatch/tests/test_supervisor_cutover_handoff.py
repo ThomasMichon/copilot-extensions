@@ -609,46 +609,64 @@ def test_retire_superseded_predecessor_refuses_mismatched_or_unknown_child_ident
         assert cleaned == [child_id]
 
 
-@pytest.mark.parametrize("state", ["reserved", "starting"])
-def test_settle_orphaned_registration_children_does_not_wedge_on_stale_prebind_reservation(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, state: str,
+def test_settle_orphaned_registration_children_closes_prebind_reservation_against_late_admission(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
-    """A dead launcher leaving a PID-less pre-bind reservation must not wedge
-    successor admission indefinitely even when generic cleanup retains the record."""
+    """A dead launcher leaving a PID-less pre-bind reservation must be atomically
+    closed against late child admission before reporting settlement, and a child
+    that bound its PID before the lock was acquired must be retired."""
     from agent_dispatch import supervisor_source
-    from agent_procutil import _daemon_instance_identity, daemon_instances
+    from agent_procutil import _daemon_instance_identity, _daemon_instance_records, _daemon_instance_store
+    from agent_procutil.daemon_instances import TEST_CONTEXT_ENV, DaemonInstanceSpec, reserve_instance
 
+    monkeypatch.delenv(TEST_CONTEXT_ENV, raising=False)
     registry = tmp_path / "registry"
-    reservation_id = "1" * 32
-    stopped: list[tuple[int, str, bool]] = []
-    cleaned: list[str] = []
-    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [{
-        "instance_id": reservation_id,
-        "service": "agent-dispatch-registration",
-        "state": state,
-        "runtime_root": str(tmp_path),
-        "launcher_pid": "700",
-        "launcher_birth": "old-birth",
-        "pid": "",
-        "birth": "",
-    }])
+    spec = DaemonInstanceSpec(
+        "agent-dispatch-registration", tmp_path, Path(__file__).resolve(),
+        registry_root=registry,
+    )
+    receipt = reserve_instance(spec, environment={})
+    # Rewrite launcher identity to a dead predecessor PID so orphan recovery selects it.
+    with _daemon_instance_store._locked(receipt, wait_seconds=1) as path:
+        record = _daemon_instance_store._read(path)
+        record.update(launcher_pid="700", launcher_birth="old-birth")
+        _daemon_instance_store._write(path, record)
+
     monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda _pid, _birth: "dead")
+    admission = type("_A", (), {"root": tmp_path, "record": {"registry_root": str(registry)}})()
+    assert supervisor_source._settle_orphaned_registration_children(admission) is True
+
+    # A late child created before the predecessor died must now be refused admission.
+    late_child = _daemon_instance_records.ProcessIdentity(pid=801, birth="late-child-birth")
+    with pytest.raises(ValueError, match="admission refused"):
+        _daemon_instance_records.admit_for_process(receipt, late_child)
+
+    # Second scenario: child binds/admits its PID right before _close_prebind_reservation locks.
+    receipt2 = reserve_instance(spec, environment={})
+    with _daemon_instance_store._locked(receipt2, wait_seconds=1) as path:
+        record2 = _daemon_instance_store._read(path)
+        record2.update(launcher_pid="700", launcher_birth="old-birth", state="bound", pid="802", birth="bound-birth")
+        _daemon_instance_store._write(path, record2)
+    stopped: list[tuple[int, str, bool]] = []
+    monkeypatch.setattr(
+        _daemon_instance_identity, "identity_state",
+        lambda pid, _birth: "matching" if pid == 802 else "dead",
+    )
 
     def fake_stop(pid: int, birth: str, timeout: float = 5.0, *, graceful: bool = False) -> bool:
         stopped.append((pid, birth, graceful))
         return True
 
-    def fake_cleanup(receipt: Any, *, terminate: bool = False) -> Any:
-        assert terminate is False
-        cleaned.append(receipt.instance_id)
-        return type("_R", (), {"status": "held"})()
-
     monkeypatch.setattr(_daemon_instance_identity, "stop_identity", fake_stop)
-    monkeypatch.setattr(daemon_instances, "cleanup_instance", fake_cleanup)
-    admission = type("_A", (), {"root": tmp_path, "record": {"registry_root": str(registry)}})()
-    assert supervisor_source._settle_orphaned_registration_children(admission) is True
-    assert stopped == []
-    assert cleaned == [reservation_id]
+    stale_snapshot = {
+        "instance_id": receipt2.instance_id,
+        "service": "agent-dispatch-registration",
+        "state": "reserved",
+        "pid": "",
+        "birth": "",
+    }
+    assert supervisor_source._settle_registration_child_row(registry, stale_snapshot) is True
+    assert stopped == [(802, "bound-birth", True)]
 
 
 @pytest.mark.parametrize("after_stop", ["dead", "reused", "matching", "unknown"])
