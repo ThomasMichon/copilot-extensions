@@ -53,6 +53,8 @@ def _print_human_report(kpdb: Path, report: dict[str, Any]) -> None:
                 )
         if row.get("archived_to"):
             print(f"    archived: {row['archived_to']}")
+        if row.get("recovery_path"):
+            print(f"    unmerged recovery copy: {row['recovery_path']}")
         if row.get("archive_error"):
             print(f"    archive issue: {row['archive_error']}")
 
@@ -60,11 +62,21 @@ def _print_human_report(kpdb: Path, report: dict[str, Any]) -> None:
 def cmd_vault_backup(args: Any) -> int:
     try:
         kpdb = _resolve_kpdb(args)
-        backup = kdbx_merge.snapshot_backup(
-            kpdb,
-            backup_dir=Path(args.backup_dir) if args.backup_dir else None,
-            keep=args.keep,
-        )
+        backup_dir = Path(args.backup_dir) if args.backup_dir else None
+        if getattr(args, "dry_run", False):
+            plan = kdbx_merge.plan_snapshot_backup(kpdb, backup_dir=backup_dir, keep=args.keep)
+            if args.json:
+                print(json.dumps(plan, indent=2))
+            else:
+                prune = plan["would_prune"]
+                print(
+                    f"[DRY-RUN] Would snapshot {kpdb} into {plan['backup_dir']} "
+                    f"(keep={plan['keep']}, prune={len(prune)} snapshot(s))"
+                )
+                for stale in prune:
+                    print(f"  - would prune: {stale}")
+            return 0
+        backup = kdbx_merge.snapshot_backup(kpdb, backup_dir=backup_dir, keep=args.keep)
     except (OSError, ValueError, PermissionError) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
@@ -127,6 +139,12 @@ def register(vault_sub: Any) -> None:
         type=int,
         default=kdbx_merge.DEFAULT_BACKUP_KEEP,
         help="Number of snapshots to retain",
+    )
+    bp.add_argument(
+        "-n",
+        "--dry-run",
+        action="store_true",
+        help="Preview planned snapshot and retention pruning without modifying files",
     )
     bp.add_argument("--json", action="store_true", help="Emit JSON output")
     bp.set_defaults(func=cmd_vault_backup)

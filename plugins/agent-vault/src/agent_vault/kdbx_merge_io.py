@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import hashlib
 import itertools
@@ -9,14 +10,17 @@ import os
 import re
 import stat
 import sys
+import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 from . import config
+from .identity_key import IdentityKeyError
+from .identity_key_lock import database_creation_lock
 from .ssh_key_files import WindowsSecurity, _ordinary, _require
 
 DEFAULT_BACKUP_KEEP = 10
@@ -245,46 +249,130 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _snapshot_pattern(source: Path, src_id: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"^{re.escape(source.stem)}\.{src_id}\.\d{{8}}T\d{{6}}\.\d{{6}}Z-\d+-[0-9a-f]{{8}}\.kdbx\.bak$"
+    )
+
+
+def _list_existing_snapshots(
+    dest_dir: Path, source: Path, src_id: str, *, exclude: Path | None = None,
+) -> list[Path]:
+    if not is_ordinary_dir(dest_dir):
+        return []
+    pattern = _snapshot_pattern(source, src_id)
+    found: list[tuple[int, str, Path]] = []
+    for entry in dest_dir.iterdir():
+        if exclude is not None and entry == exclude:
+            continue
+        if not pattern.fullmatch(entry.name) or not is_ordinary_file(entry):
+            continue
+        try:
+            mtime_ns = entry.lstat().st_mtime_ns
+        except OSError:
+            continue
+        found.append((mtime_ns, entry.name, entry))
+    found.sort(key=lambda item: (item[0], item[1]))
+    return [entry for _, _, entry in found]
+
+
+def plan_snapshot_backup(
+    kpdb: Path,
+    *,
+    backup_dir: Path | None = None,
+    keep: int = DEFAULT_BACKUP_KEEP,
+) -> dict[str, Any]:
+    """Side-effect-free preview of ``snapshot_backup`` and retention pruning."""
+    source = kpdb.expanduser()
+    if not is_ordinary_file(source):
+        raise ValueError(f"KeePass database must be an ordinary file: {source}")
+    dest_dir = Path(os.path.abspath((backup_dir or default_backup_dir()).expanduser()))
+    if os.path.lexists(dest_dir):
+        _require(dest_dir, _windows_security(), directory=True)
+    src_id = source_identity_id(source)
+    existing = _list_existing_snapshots(dest_dir, source, src_id)
+    to_prune: list[Path] = []
+    if keep > 0:
+        keep_others = max(keep - 1, 0)
+        to_prune = existing if keep_others == 0 else existing[:-keep_others]
+    return {
+        "dry_run": True,
+        "target": str(source),
+        "backup_dir": str(dest_dir),
+        "keep": keep,
+        "existing_snapshots": len(existing),
+        "would_prune": [str(p) for p in to_prune],
+    }
+
+
 def snapshot_backup(
     kpdb: Path,
     *,
     backup_dir: Path | None = None,
     keep: int = DEFAULT_BACKUP_KEEP,
+    _lock_acquired: bool = False,
 ) -> Path:
     """Atomically copy *kpdb* into *backup_dir* and retain the newest *keep* snapshots."""
     source = kpdb.expanduser()
     if not is_ordinary_file(source):
         raise ValueError(f"KeePass database must be an ordinary file: {source}")
-    dest_dir = ensure_private_dir(backup_dir or default_backup_dir())
 
-    src_id = source_identity_id(source)
+    lock_cm = (
+        contextlib.nullcontext()
+        if _lock_acquired
+        else database_creation_lock(str(source), time.monotonic() + 30.0)
+    )
+    try:
+        with lock_cm:
+            dest_dir = ensure_private_dir(backup_dir or default_backup_dir())
+            src_id = source_identity_id(source)
+            stamp = _utc_now().strftime("%Y%m%dT%H%M%S.%fZ")
+            seq = next(_SNAPSHOT_SEQ)
+            nonce = uuid.uuid4().hex[:8]
+            dest = dest_dir / f"{source.stem}.{src_id}.{stamp}-{seq:04d}-{nonce}.kdbx.bak"
+            write_private_file_from(source, dest)
+
+            if keep > 0:
+                others = _list_existing_snapshots(dest_dir, source, src_id, exclude=dest)
+                keep_others = max(keep - 1, 0)
+                to_prune = others if keep_others == 0 else others[:-keep_others]
+                for stale in to_prune:
+                    stale.unlink(missing_ok=True)
+            return dest
+    except IdentityKeyError as exc:
+        raise OSError(f"cannot acquire backup lock for {source}: {exc}") from exc
+
+
+def _preserve_unmerged_claim(
+    claim: Path, live_conflict: Path, dest_dir: Path,
+) -> tuple[Path | None, str]:
+    """Restore *claim* to *live_conflict* without clobbering a recreated live file."""
+    if not os.path.lexists(live_conflict):
+        try:
+            os.replace(claim, live_conflict)
+            return (
+                None,
+                "live conflict file changed before removal; restored newer revision in place",
+            )
+        except OSError:
+            pass
     stamp = _utc_now().strftime("%Y%m%dT%H%M%S.%fZ")
-    seq = next(_SNAPSHOT_SEQ)
-    nonce = uuid.uuid4().hex[:8]
-    dest = dest_dir / f"{source.stem}.{src_id}.{stamp}-{seq:04d}-{nonce}.kdbx.bak"
-    write_private_file_from(source, dest)
-
-    if keep > 0:
-        pattern = re.compile(
-            rf"^{re.escape(source.stem)}\.{src_id}\.\d{{8}}T\d{{6}}\.\d{{6}}Z-\d+-[0-9a-f]{{8}}\.kdbx\.bak$"
+    nonce = uuid.uuid4().hex[:6]
+    recovery = dest_dir / f"{live_conflict.stem}.unmerged-{stamp}-{nonce}{live_conflict.suffix}"
+    try:
+        write_private_file_from(claim, recovery)
+        claim.unlink(missing_ok=True)
+        return (
+            recovery,
+            "live conflict file changed and could not be restored in place; "
+            f"preserved unmerged revision at {recovery}",
         )
-        others: list[tuple[int, str, Path]] = []
-        for entry in dest_dir.iterdir():
-            if entry == dest:
-                continue
-            if not pattern.fullmatch(entry.name) or not is_ordinary_file(entry):
-                continue
-            try:
-                mtime_ns = entry.lstat().st_mtime_ns
-            except OSError:
-                continue
-            others.append((mtime_ns, entry.name, entry))
-        others.sort(key=lambda item: (item[0], item[1]))
-        keep_others = max(keep - 1, 0)
-        to_prune = others if keep_others == 0 else others[:-keep_others]
-        for _, _, stale in to_prune:
-            stale.unlink(missing_ok=True)
-    return dest
+    except OSError:
+        return (
+            claim,
+            "live conflict file changed and could not be restored in place; "
+            f"preserved unmerged revision at {claim}",
+        )
 
 
 def archive_verified_conflict(
@@ -294,8 +382,11 @@ def archive_verified_conflict(
 ) -> tuple[Path | None, bool, str]:
     """Archive *staged* and remove *live_conflict* only if it still matches *staged*.
 
-    Returns ``(archived_path, live_changed, detail)``. If *live_conflict* changed
-    after staging, *live_conflict* is left untouched for a future reconciliation pass.
+    Returns ``(path, live_changed, detail)``. When ``live_changed`` is False,
+    ``path`` is the archived copy of the merged revision. When ``live_changed``
+    is True, ``path`` is either ``None`` (newer revision remains at
+    *live_conflict*) or an explicit owner-private recovery path holding the
+    unmerged revision when *live_conflict* was recreated or could not be restored.
     """
     dest_dir = ensure_private_dir(archive_dir)
     if not is_ordinary_file(live_conflict):
@@ -315,31 +406,20 @@ def archive_verified_conflict(
 
     # Atomically claim the live file on its own volume so we can verify its exact
     # bytes after detaching it from the synced name; if a sync client raced us,
-    # put the newer revision straight back without data loss.
+    # never overwrite a recreated live file and always preserve the unmerged copy.
     claim_name = f".{live_conflict.name}.archiving-{os.getpid()}-{uuid.uuid4().hex[:6]}"
     claim = live_conflict.with_name(claim_name)
     os.replace(live_conflict, claim)
     try:
         claimed_digest = file_sha256(claim)
         if claimed_digest != staged.sha256:
-            try:
-                if not os.path.lexists(live_conflict):
-                    os.replace(claim, live_conflict)
-            except OSError:
-                pass
             dest.unlink(missing_ok=True)
-            return (
-                None,
-                True,
-                "live conflict file changed before removal; restored newer revision in place",
-            )
+            recovery_path, message = _preserve_unmerged_claim(claim, live_conflict, dest_dir)
+            return recovery_path, True, message
         claim.unlink()
     except OSError:
-        if os.path.lexists(claim) and not os.path.lexists(live_conflict):
-            try:
-                os.replace(claim, live_conflict)
-            except OSError:
-                pass
+        if os.path.lexists(claim):
+            _preserve_unmerged_claim(claim, live_conflict, dest_dir)
         raise
     return dest, False, "archived"
 
@@ -357,6 +437,7 @@ __all__ = [
     "file_sha256",
     "is_ordinary_dir",
     "is_ordinary_file",
+    "plan_snapshot_backup",
     "restore_file_preserving_security",
     "snapshot_backup",
     "source_identity_id",

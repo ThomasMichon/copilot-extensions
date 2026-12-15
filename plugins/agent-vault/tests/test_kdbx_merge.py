@@ -546,3 +546,210 @@ def test_cli_human_output_includes_failure_and_recovery_details(
     assert "post-merge verification failed" in out
     assert "vault.bak" in out
     assert "manual recovery" in out
+
+
+def test_ordinary_backend_mutation_serializes_with_merge_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "vault.kdbx"
+    source = tmp_path / "vault (1).kdbx"
+    target.write_bytes(b"v0-initial")
+    source.write_bytes(b"bad-conflict")
+    backups = tmp_path / "backups"
+
+    entered_edit = threading.Event()
+    release_edit = threading.Event()
+
+    backend = keepassxc.KeePassXCBackend()
+    backend._cli_path = "keepassxc-cli"
+    backend.set_password(str(target), "secret")
+
+    def fake_subproc(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        entered_edit.set()
+        assert release_edit.wait(timeout=5.0)
+        target.write_bytes(b"v1-ordinary-edit")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", fake_subproc)
+
+    edit_out: list[tuple[bool, str]] = []
+    merge_out: list[kdbx_merge.MergeResult] = []
+
+    def failing_merge(
+        argv: list[str], *, stdin: str, timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = stdin, timeout
+        if argv[1] == "merge":
+            target.write_bytes(b"corrupted-by-merge")
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="merge boom")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    t_edit = threading.Thread(
+        target=lambda: edit_out.append(backend.edit_password(str(target), "/entry", "new-pw")),
+    )
+    t_merge = threading.Thread(
+        target=lambda: merge_out.append(
+            kdbx_merge.merge_databases(
+                "keepassxc-cli",
+                target,
+                source,
+                "secret",
+                backup_dir=backups,
+                runner=failing_merge,
+                cache_invalidator=lambda _p: None,
+            )
+        ),
+    )
+
+    t_edit.start()
+    assert entered_edit.wait(timeout=5.0)
+    t_merge.start()
+    threading.Event().wait(0.15)
+    release_edit.set()
+    t_edit.join(timeout=10.0)
+    t_merge.join(timeout=10.0)
+
+    assert edit_out == [(True, "Password updated")]
+    assert merge_out[0].ok is False
+    # Failing merge serialized after edit_password and restored v1, NOT stale v0.
+    assert target.read_bytes() == b"v1-ordinary-edit"
+
+
+def test_reconcile_stops_remaining_conflicts_when_rollback_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    target = tmp_path / "vault.kdbx"
+    c1 = tmp_path / "vault (1).kdbx"
+    c2 = tmp_path / "vault (2).kdbx"
+    target.write_bytes(b"base")
+    c1.write_bytes(b"first")
+    c2.write_bytes(b"second")
+    backups = tmp_path / "backups"
+    archive = tmp_path / "archive"
+
+    def fail_restore(*_a: Any, **_kw: Any) -> None:
+        raise OSError("disk full during restore")
+
+    monkeypatch.setattr(kdbx_merge, "restore_file_preserving_security", fail_restore)
+
+    merge_calls = 0
+
+    def failing_runner(
+        argv: list[str], *, stdin: str, timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        nonlocal merge_calls
+        _ = stdin, timeout
+        if argv[1] == "merge":
+            merge_calls += 1
+            return subprocess.CompletedProcess(argv, 1, stdout="", stderr="merge error")
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    report = kdbx_merge.reconcile_conflicts(
+        "keepassxc-cli",
+        target,
+        "secret",
+        apply=True,
+        backup_dir=backups,
+        archive_dir=archive,
+        runner=failing_runner,
+    )
+    assert report["state"] == "degraded"
+    assert merge_calls == 1
+    assert len(report["results"]) == 1
+    assert report["results"][0]["aborted_remaining"] is True
+    assert "rollback failure" in report["detail"]
+    assert c2.read_bytes() == b"second"
+
+
+def test_archive_preserves_unmerged_claim_when_live_file_recreated(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    live = tmp_path / "vault (1).kdbx"
+    live.write_bytes(b"rev1-merged")
+    staging = tmp_path / "staging"
+    archive = tmp_path / "archive"
+    staged = kdbx_merge_io.stage_immutable_copy(live, staging)
+
+    real_replace = os.replace
+    recreated = False
+
+    def racing_replace(src: Any, dst: Any) -> None:
+        nonlocal recreated
+        real_replace(src, dst)
+        if not recreated and Path(src) == live:
+            recreated = True
+            # Mutate claimed file to simulate newer revision, AND recreate live path.
+            Path(dst).write_bytes(b"rev2-claimed-unmerged")
+            live.write_bytes(b"rev3-recreated-live")
+
+    monkeypatch.setattr(os, "replace", racing_replace)
+
+    recovery_path, changed, detail = kdbx_merge_io.archive_verified_conflict(
+        live, staged, archive,
+    )
+    assert changed is True
+    assert recovery_path is not None
+    assert recovery_path.is_file()
+    assert recovery_path.read_bytes() == b"rev2-claimed-unmerged"
+    assert live.read_bytes() == b"rev3-recreated-live"
+    assert str(recovery_path) in detail
+
+
+def test_merge_databases_invokes_cache_invalidator_only_on_verified_success(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / "vault.kdbx"
+    source = tmp_path / "vault (1).kdbx"
+    target.write_bytes(b"base")
+    source.write_bytes(b"delta")
+    backups = tmp_path / "backups"
+    invalidated: list[Path] = []
+
+    def ok_runner(
+        argv: list[str], *, stdin: str, timeout: float,
+    ) -> subprocess.CompletedProcess[str]:
+        _ = stdin, timeout
+        if argv[1] == "merge":
+            target.write_bytes(b"merged")
+        return subprocess.CompletedProcess(argv, 0, stdout="ok\n", stderr="")
+
+    res = kdbx_merge.merge_databases(
+        "keepassxc-cli",
+        target,
+        source,
+        "secret",
+        backup_dir=backups,
+        runner=ok_runner,
+        cache_invalidator=invalidated.append,
+    )
+    assert res.ok is True
+    assert invalidated == [target]
+
+
+def test_cli_backup_dry_run_previews_pruning_without_mutating_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    target = tmp_path / "vault.kdbx"
+    target.write_bytes(b"db-bytes")
+    backups = tmp_path / "backups"
+    snap1 = kdbx_merge.snapshot_backup(target, backup_dir=backups, keep=5)
+    snap2 = kdbx_merge.snapshot_backup(target, backup_dir=backups, keep=5)
+
+    args = argparse.Namespace(
+        kpdb=str(target),
+        backup_dir=str(backups),
+        keep=1,
+        dry_run=True,
+        json=True,
+    )
+    rc = vault_merge_cli.cmd_vault_backup(args)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+    assert set(payload["would_prune"]) == {str(snap1), str(snap2)}
+    # Nothing created or deleted on dry-run.
+    assert snap1.is_file()
+    assert snap2.is_file()
+    assert len(list(backups.glob("*.kdbx.bak"))) == 2

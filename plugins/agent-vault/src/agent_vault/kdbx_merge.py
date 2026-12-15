@@ -39,6 +39,7 @@ from .kdbx_merge_io import (
     default_backup_dir,
     is_ordinary_dir,
     is_ordinary_file,
+    plan_snapshot_backup,
     restore_file_preserving_security,
     snapshot_backup,
     stage_immutable_copy,
@@ -148,6 +149,28 @@ def _default_runner(
     )
 
 
+def _default_invalidate_caches(target: Path) -> None:
+    """Clear local persistent cache and ask any running daemon to invalidate *target*."""
+    try:
+        from .cache import get_cache
+
+        get_cache().clear()
+    except Exception:  # noqa: S110
+        pass
+    try:
+        from . import cli, config
+
+        context = config.resolve_context()
+        cli.send_command(
+            {"action": "lock", "kpdb": str(target), "reason": "kdbx-merge"},
+            timeout=3.0,
+            require_endpoint=True,
+            _context=context,
+        )
+    except Exception:  # noqa: S110
+        pass
+
+
 def merge_databases(
     cli_path: str,
     target_kpdb: Path,
@@ -158,12 +181,13 @@ def merge_databases(
     backup_dir: Path | None = None,
     timeout: float = 30.0,
     runner: Callable[..., subprocess.CompletedProcess[str]] = _default_runner,
+    cache_invalidator: Callable[[Path], None] | None = None,
     _display_source: Path | None = None,
 ) -> MergeResult:
     """Safely merge *source_kpdb* into *target_kpdb* using ``keepassxc-cli merge``.
 
-    Serializes snapshot, merge, verification, and rollback under the per-target
-    writer lease shared with other local ``agent-vault`` database mutations.
+    Serializes snapshot, merge, verification, cache invalidation, and rollback
+    under the per-target writer lease shared with local ``agent-vault`` writers.
     """
     target = target_kpdb.expanduser()
     source = source_kpdb.expanduser()
@@ -195,6 +219,7 @@ def merge_databases(
         )
 
     deadline = time.monotonic() + max(timeout, 5.0)
+    invalidate = cache_invalidator or _default_invalidate_caches
     try:
         with database_creation_lock(str(target), deadline):
             return _merge_locked(
@@ -207,6 +232,7 @@ def merge_databases(
                 backup_dir=backup_dir,
                 timeout=timeout,
                 runner=runner,
+                cache_invalidator=invalidate,
             )
     except (IdentityKeyError, OSError) as exc:
         return MergeResult(
@@ -225,10 +251,11 @@ def _merge_locked(
     backup_dir: Path | None,
     timeout: float,
     runner: Callable[..., subprocess.CompletedProcess[str]],
+    cache_invalidator: Callable[[Path], None],
 ) -> MergeResult:
     try:
         saved_security = capture_target_security(target)
-        backup = snapshot_backup(target, backup_dir=backup_dir)
+        backup = snapshot_backup(target, backup_dir=backup_dir, _lock_acquired=True)
     except (OSError, ValueError, PermissionError) as exc:
         return MergeResult(
             False, str(target), reported_source, detail=f"pre-merge backup failed: {exc}",
@@ -280,6 +307,8 @@ def _merge_locked(
         out_text = (verified.stderr or verified.stdout).strip()
         detail = out_text or "post-merge ls verification failed"
         return _restore(f"post-merge verification failed: {detail}")
+
+    cache_invalidator(target)
 
     return MergeResult(
         ok=True,
@@ -436,6 +465,7 @@ def reconcile_conflicts(
     staging_root = (backup_dir or default_backup_dir()).expanduser()
     results: list[dict[str, Any]] = []
     any_degraded = False
+    abort_detail: str | None = None
     for conflict in merged_queue:
         try:
             staged = stage_immutable_copy(conflict, staging_root)
@@ -473,16 +503,26 @@ def reconcile_conflicts(
                         row["archived"] = False
                         row["conflict_changed"] = True
                         row["archive_error"] = archive_detail
+                        if archived is not None:
+                            row["recovery_path"] = str(archived)
                     else:
                         row["archived"] = True
                         row["archived_to"] = str(archived)
             else:
                 any_degraded = True
+                if res.backup_path and not res.restored_from_backup:
+                    row["aborted_remaining"] = True
+                    abort_detail = (
+                        "stopped after backup rollback failure to protect target database "
+                        "and backup"
+                    )
+                    results.append(row)
+                    break
             results.append(row)
         finally:
             staged.staged_path.unlink(missing_ok=True)
 
-    return {
+    payload: dict[str, Any] = {
         "schema": SCHEMA,
         "version": 1,
         "state": "degraded" if any_degraded else "merged",
@@ -492,6 +532,9 @@ def reconcile_conflicts(
         "ambiguous_candidates": [str(p) for p in remaining_ambiguous],
         "results": results,
     }
+    if abort_detail is not None:
+        payload["detail"] = abort_detail
+    return payload
 
 
 __all__ = [
@@ -503,6 +546,7 @@ __all__ = [
     "detect_ambiguous_siblings",
     "detect_conflict_copies",
     "merge_databases",
+    "plan_snapshot_backup",
     "reconcile_conflicts",
     "snapshot_backup",
 ]
