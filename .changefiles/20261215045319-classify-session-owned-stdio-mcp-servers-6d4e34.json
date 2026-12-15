@@ -1,0 +1,9 @@
+{
+  "comment": "Classify session-owned stdio MCP servers (agent-mcp bridge/forward, agent-index mcp) as hosted sessions during footprint migration (E36)",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

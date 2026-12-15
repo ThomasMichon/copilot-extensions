@@ -25,7 +25,14 @@ from typing import Any
 
 from .footprint_migration_copy import write_json_private, write_private
 from .footprint_migration_lifecycle import configuration_prefix
-from .footprint_migration_processes import ProcessInfo, _Launch, _launch, _stem, _unwrap_uv_run
+from .footprint_migration_processes import (
+    ProcessInfo,
+    _Launch,
+    _launch,
+    _stem,
+    _unwrap_shell_script,
+    _unwrap_uv_run,
+)
 from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS, suite_root
 
 SNAPSHOT_SCHEMA = "copilot-extensions.footprint-migration-launchers"
@@ -165,6 +172,26 @@ def _shell_script(launch: _Launch) -> str | None:
 
 
 _HOSTED_MODULES = frozenset({"agent_worktrees.normalized_backend"})
+# Session-owned stdio MCP servers launched out of pinned ``versions/<v>`` slots
+# that read config or talk over HTTP without writing migrated durable state
+# (only excluded caches and runtime markers). ``agent-mcp serve`` is a shared
+# resident daemon with no stop/start CLI verbs (only same-root ``cutover``), so
+# it is deliberately neither in SERVICES nor listed here.
+_HOSTED_STDIO_SERVERS: dict[str, tuple[frozenset[str], str, frozenset[str], frozenset[str]]] = {
+    "agent-mcp": (
+        frozenset({"agent_mcp", "agent_mcp.__main__"}),
+        "/agent_mcp/__main__.py",
+        frozenset({"bridge", "forward"}),
+        frozenset({"--log-level"}),
+    ),
+    "agent-index": (
+        frozenset({"agent_index", "agent_index.__main__"}),
+        "/agent_index/__main__.py",
+        frozenset({"mcp"}),
+        frozenset(),
+    ),
+}
+_SHELL_LAUNCHER_SUFFIXES = ("", ".ps1", ".sh")
 
 
 def _hosted_program(path: str) -> bool:
@@ -183,15 +210,68 @@ def _hosted_module(launch: _Launch) -> bool:
     return False
 
 
+def _leading_verb(args: Sequence[str], valued_options: frozenset[str]) -> str | None:
+    """Return the subcommand token after known pre-verb options, or ``None``."""
+    index = 0
+    while index < len(args):
+        token = args[index]
+        if token == "--":
+            return None
+        name, has_eq, _ = token.partition("=")
+        if has_eq:
+            if name not in valued_options:
+                return None
+            index += 1
+            continue
+        if token in valued_options:
+            if index + 1 >= len(args):
+                return None
+            index += 2
+            continue
+        if token.startswith("-"):
+            return None
+        return token
+    return None
+
+
+def _hosted_stdio_server(launch: _Launch) -> bool:
+    """Whether ``launch`` directly executes a Copilot-session-owned stdio MCP server."""
+    if launch.module is not None:
+        for modules, _suffix, verbs, valued in _HOSTED_STDIO_SERVERS.values():
+            if launch.module in modules:
+                return _leading_verb(launch.args, valued) in verbs
+        return False
+    if launch.script is not None:
+        normalized = launch.script.replace("\\", "/").casefold()
+        name = normalized.rsplit("/", 1)[-1]
+        for launcher_name, (_modules, suffix, verbs, valued) in _HOSTED_STDIO_SERVERS.items():
+            if name in (launcher_name, f"{launcher_name}-script.py") or normalized.endswith(suffix):
+                return _leading_verb(launch.args, valued) in verbs
+        return False
+    argv0_name = launch.argv0.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+    for launcher_name, (_modules, _suffix, verbs, valued) in _HOSTED_STDIO_SERVERS.items():
+        if any(argv0_name == launcher_name + ext for ext in LAUNCHER_SUFFIXES):
+            return _leading_verb(launch.args, valued) in verbs
+    script, trailing = _unwrap_shell_script(launch)
+    if script is not None:
+        script_name = script.replace("\\", "/").rsplit("/", 1)[-1].casefold()
+        for launcher_name, (_modules, _suffix, verbs, valued) in _HOSTED_STDIO_SERVERS.items():
+            if any(script_name == launcher_name + ext for ext in _SHELL_LAUNCHER_SUFFIXES):
+                return _leading_verb(trailing, valued) in verbs
+    return False
+
+
 def hosted_session(process: ProcessInfo) -> bool:
     """Whether ``process`` belongs to a hosted Copilot session's launch chain.
 
     The multiplexer server, the pane and launch-command shells, the session-host
-    archive, the ``agent_worktrees.normalized_backend`` session wrapper and the
-    Copilot CLI end only with the session. Only the program the process runs
-    counts (its image, invoked path, script or module; the Copilot CLI by the
-    name its command line invokes, since a self-updated CLI runs from a renamed
-    image), never its arguments: ``agent-worktrees run -- psmux ...`` or
+    archive, the ``agent_worktrees.normalized_backend`` session wrapper,
+    session-owned stdio MCP servers (``agent-mcp bridge``/``forward`` and
+    ``agent-index mcp``), and the Copilot CLI end only with the session. Only
+    the program the process runs counts (its image, invoked path, script or
+    module; the Copilot CLI by the name its command line invokes, since a
+    self-updated CLI runs from a renamed image), never its arguments:
+    ``agent-worktrees run -- psmux ...`` or
     ``agent-worktrees run -- ... normalized_backend`` is a state writer. The
     session's hooks and commands resolve the selected footprint per call, so
     the migration follows them rather than waiting for them.
@@ -201,7 +281,7 @@ def hosted_session(process: ProcessInfo) -> bool:
         unwrapped = _unwrap_uv_run(launch)
         if unwrapped is not None:
             launch = unwrapped
-        if not launch.inline and _hosted_module(launch):
+        if not launch.inline and (_hosted_module(launch) or _hosted_stdio_server(launch)):
             return True
     programs = [process.exe]
     if launch is not None and not launch.inline:
