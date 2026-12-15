@@ -59,8 +59,18 @@ def _fields(name: str, document: dict[str, Any], repo_root: str = "") -> list[di
     ]
 
 
-def _template_defaults(fragment: dict[str, Any]) -> dict[str, Any]:
+def _template_defaults(fragment: dict[str, Any], *, name: str = "") -> dict[str, Any]:
     from .registrar_recipes import deep_merge
+    if name == "pr-reviewer":
+        return dict(deep_merge(fragment, {
+            "repo": "",
+            "task_label": "",
+            "pr_service": {
+                "target": "",
+                "reviewer": "",
+                "interval_seconds": 60,
+            },
+        }))
     if fragment["kind"] == "repository-issue-loop":
         return dict(deep_merge(fragment, {
             "repo": "", "source": "", "task_label": "", "cadence_seconds": 3600,
@@ -270,6 +280,8 @@ def builtin_template_rows() -> list[dict[str, Any]]:
             + ("Requires repository root, repo, source, task_label, cadence_seconds, forge "
                "identity, reservation and any referenced evaluator/worker identity dependencies."
                if kind == "repository-issue-loop" else
+               "Requires repo, task_label, pr_service (target, reviewer) and pool body inputs."
+               if name == "pr-reviewer" else
                "Requires complete emitter discovery/evaluator policy and pool inputs."
                if kind == "reviewer-loop" else
                "Choose watched labels, placement/filter, capacity and worker body.")
@@ -287,7 +299,7 @@ def builtin_template_rows() -> list[dict[str, Any]]:
             "enabled": "not-instantiated", "activity": "not-applicable",
             "editable": "false", "instantiable": "true", "prerequisites": prerequisite,
             "dependency_status": "inputs-required", "dependency_errors": [],
-            "revision": digest(fragment), "fields": _fields("", _template_defaults(fragment)),
+            "revision": digest(fragment), "fields": _fields("", _template_defaults(fragment, name=name)),
             "kind": kind, "components": [], "components_basis": "template",
         }, f"Template: {name}\n\n{prerequisite}\n\nValidation refuses missing inputs/dependencies "
            "before saving or publishing. The template/source remains unchanged.")

@@ -361,9 +361,13 @@ def test_global_pr_reviewer_recipe_expands_gitea_charter_declaration(
 
 
 def test_workers_catalog_enumerates_pr_reviewer_template_and_routing(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_dispatch import workers_catalog
+    from agent_dispatch import worker_instances, workers_catalog
+
+    monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "install"))
+    monkeypatch.setenv("AGENT_DISPATCH_REGISTRAR_DIR", str(tmp_path / "registrar"))
+    monkeypatch.setenv("AGENT_DISPATCH_OVERRIDES", str(tmp_path / "overrides.json"))
 
     rows = workers_catalog.builtin_template_rows()
     by_name = {row["name"]: row for row in rows}
@@ -374,28 +378,31 @@ def test_workers_catalog_enumerates_pr_reviewer_template_and_routing(
     assert pr_row["title"] == workers_catalog.TEMPLATE_METADATA["pr-reviewer"][0]
     assert pr_row["description"] == workers_catalog.TEMPLATE_METADATA["pr-reviewer"][1]
 
-    yaml_file = tmp_path / "catalog-gitea-reviewer.yaml"
-    yaml_file.write_text(
-        "\n".join(
-            [
-                "extends: global:pr-reviewer",
-                "name: catalog-gitea-reviewer",
-                "repo: gitea.example.test/owner/project",
-                "task_label: pr-review:project",
-                "pr_service:",
-                "  target: project",
-                "  reviewer: reviewer-bot",
-                "pool:",
-                "  body:",
-                "    type: headless",
-                "    charter: example-review-plugin:custom-dispatch-reviewer",
-            ]
-        ),
-        encoding="utf-8",
+    # Populate directly from the catalog's default declaration JSON and save it!
+    default_decl = json.loads(pr_row["fields"][1]["default"])
+    assert "emitter" not in default_decl
+    assert "evaluator" not in default_decl
+    assert "pr_service" in default_decl
+    default_decl["repo"] = "gitea.example.test/owner/project"
+    default_decl["task_label"] = "pr-review:project"
+    default_decl["pr_service"]["target"] = "project"
+    default_decl["pr_service"]["reviewer"] = "reviewer-bot"
+    default_decl["pool"]["body"]["charter"] = "example-review-plugin:custom-dispatch-reviewer"
+    receipt = worker_instances.save_instance(
+        pr_row["id"],
+        pr_row["revision"],
+        {"name": "catalog-saved-pr-reviewer", "declaration": default_decl, "repo_root": ""},
     )
-    decls = read_declaration_file_set(yaml_file)
-    emitter_decl = next(d for d in decls if d.kind == RegistrationKind.EMITTER)
-    scopes, labels = workers_catalog._declared_routing(emitter_decl)
+    assert receipt["persisted"] is True
+    _, saved_decls = worker_instances.validate_configuration(
+        "catalog-saved-pr-reviewer", default_decl, "",
+    )
+    saved_emitter = next(d for d in saved_decls if d.kind == RegistrationKind.EMITTER)
+    saved_eval = next(d for d in saved_decls if d.kind == RegistrationKind.EVALUATOR)
+    assert "command" not in saved_emitter.spec
+    assert saved_emitter.spec["pr_service_reviewer"]["target"] == "project"
+    assert isinstance(load_evaluator(saved_eval.spec["evaluator_spec"]), PRServiceReviewerEvaluator)
+    scopes, labels = workers_catalog._declared_routing(saved_emitter)
     assert scopes == ["gitea.example.test/owner/project"]
     assert labels == ["pr-review:project"]
 
