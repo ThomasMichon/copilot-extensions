@@ -541,13 +541,27 @@ def _split_command_args(proc: ProcessInfo) -> tuple[tuple[str, ...], bool]:
     return tuple(parts[1:]), False
 
 
+def _extract_inline_relative_paths(command_text: str) -> tuple[str, ...]:
+    """Extract relative path-like operands from an inline shell command string."""
+    found: list[str] = []
+    for raw in command_text.replace(";", " ").replace("&", " ").replace("|", " ").split():
+        tok = raw.strip("\"'()[]{}")
+        if not tok or tok.startswith(("-", "/", "\\", "http://", "https://")):
+            continue
+        if len(tok) >= 2 and tok[1] == ":":
+            continue
+        if "/" in tok or "\\" in tok:
+            found.append(tok)
+    return tuple(found)
+
+
 def _shell_relative_script_args(proc: ProcessInfo) -> tuple[tuple[str, ...], bool]:
     """Return ``(relative_script_args, unparseable)`` for a shell interpreter."""
     args, failed = _split_command_args(proc)
     if failed:
         return (), True
     take_next_file = False
-    for token in args:
+    for idx, token in enumerate(args):
         folded = token.casefold()
         if take_next_file:
             take_next_file = False
@@ -558,8 +572,11 @@ def _shell_relative_script_args(proc: ProcessInfo) -> tuple[tuple[str, ...], boo
             ):
                 return (), False
             return (token,), False
-        if folded in ("-c", "-command", "/c", "/k", "-encodedcommand", "-enc"):
-            return (), False
+        if folded in ("-encodedcommand", "-enc"):
+            return (), True
+        if folded in ("-c", "-command", "/c", "/k"):
+            inline_text = " ".join(args[idx + 1 :])
+            return _extract_inline_relative_paths(inline_text), False
         if folded in ("-f", "-file"):
             take_next_file = True
             continue
@@ -699,9 +716,13 @@ def _has_live_process_referencing_path(target: Path, state: _RunState) -> bool:
         if proc.pid == my_pid:
             own_paths = [
                 proc.exe or "",
+                proc.cmdline or "",
+                *(proc.argv or ()),
                 sys.executable,
                 sys.prefix,
                 sys.base_prefix,
+                *sys.argv,
+                *sys.path,
                 *(os.environ.get(k, "") for k in ("VIRTUAL_ENV", "PYTHONHOME", "PYTHONPATH")),
             ]
             try:

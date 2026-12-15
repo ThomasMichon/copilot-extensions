@@ -52,7 +52,12 @@ class _ProtectionSnapshot:
 
 
 def _cell_key(path: Path | str) -> str:
-    return os.path.normcase(os.path.abspath(str(path)))
+    raw = str(path)
+    if raw.startswith(("\\\\?\\UNC\\", "//?/UNC/")):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith(("\\\\?\\", "//?/")):
+        raw = raw[4:]
+    return os.path.normcase(os.path.abspath(raw))
 
 
 def _stat_signature(path: Path) -> _StatTuple | None:

@@ -2114,11 +2114,39 @@ def test_attached_python_flags_and_relative_shell_scripts_protect_snapshots(
         snap, make_state([win_ps], meta={906: (str(app_root), {})})
     )
 
-    # Self-process censused executable protects a moved copied-interpreter venv.
+    # Self-process censused executable and cmdline protect moved venvs and explicit snapshot paths.
     self_moved = proc_info(os.getpid(), 1, str(snap / "bin" / "python"), None)
     assert legacy_runtime_prune_refs._has_live_process_referencing_path(
         snap, make_state([self_moved])
     )
+    self_cmdline = proc_info(os.getpid(), 1, "/usr/bin/python3", f"/usr/bin/python3 {snap}/worker.py")
+    assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+        snap, make_state([self_cmdline])
+    )
+
+    # Inline shell commands (-c, /c, -Command) resolve relative path operands against CWD
+    # and fail closed when CWD is unavailable.
+    bash_inline = proc_info(
+        907, 1, "/bin/bash", "/bin/bash -c 'source snapshots/0.1.0/worker.sh; wait'",
+        0, ("/bin/bash", "-c", "source snapshots/0.1.0/worker.sh; wait"),
+    )
+    cmd_inline = proc_info(
+        908, 1, r"C:\Windows\System32\cmd.exe", r'cmd.exe /c snapshots\0.1.0\worker.sh',
+    )
+    pwsh_inline = proc_info(
+        909, 1, r"C:\Program Files\PowerShell\7\pwsh.exe",
+        r'"C:\Program Files\PowerShell\7\pwsh.exe" -Command "& .\snapshots\0.1.0\worker.sh"',
+    )
+    for p in (bash_inline, cmd_inline, pwsh_inline):
+        assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+            snap, make_state([p], meta={p.pid: (str(app_root), {})})
+        )
+        assert legacy_runtime_prune_refs._has_live_process_referencing_path(
+            snap, make_state([p])
+        )
+        assert not legacy_runtime_prune_refs._has_live_process_referencing_path(
+            snap, make_state([p], meta={p.pid: (str(tmp_path / "other"), {})})
+        )
 
 
 def test_engine_prune_respects_parent_install_lock_and_dot_env_fingerprint(
@@ -2181,3 +2209,52 @@ def test_engine_prune_respects_parent_install_lock_and_dot_env_fingerprint(
             and entry["reason"] == "active-install-lock"
             for entry in summary.skipped
         )
+
+
+def test_extended_windows_path_in_dispatch_receipt_protects_cell(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    now = 1_800_000_000.0
+    old = now - 7200.0
+    mr = home / ".agent-dispatch" / "managed-runtimes"
+    owner = "b" * 16
+    cell = mr / "c" / owner / ("2" * 40)
+    cell.mkdir(parents=True)
+    (cell / ".agent-dispatch-managed-runtime.json").write_text(
+        json.dumps({"schema_version": 2, "runtime_id": "2" * 40}), encoding="utf-8"
+    )
+    _backdate(cell, old)
+
+    # Record a selection receipt using a Windows extended-length path prefix, plus an
+    # unreferenced sibling cell to confirm only the prefixed cell is protected.
+    other_cell = mr / "c" / owner / ("3" * 40)
+    other_cell.mkdir(parents=True)
+    (other_cell / ".agent-dispatch-managed-runtime.json").write_text(
+        json.dumps({"schema_version": 2, "runtime_id": "3" * 40}), encoding="utf-8"
+    )
+    _backdate(other_cell, old)
+
+    prefixed = "\\\\?\\" + os.path.abspath(str(cell))
+    assert legacy_runtime_prune_managed._cell_key(prefixed) == legacy_runtime_prune_managed._cell_key(cell)
+    sel_dir = mr / ".retention" / "selections"
+    sel_dir.mkdir(parents=True)
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir()
+    (sel_dir / f"{owner}.json").write_text(
+        json.dumps(
+            {
+                "scope": {"receipt_dir": str(receipt_dir), "domain": "other-domain"},
+                "selected": {"cells": [{"cell": prefixed}]},
+                "rollback": None,
+            }
+        ),
+        encoding="utf-8",
+    )
+    summary = prune_disposable_legacy_runtimes(
+        home, selector="new", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
+    )
+    assert cell.exists()
+    assert not other_cell.exists()
+    assert any(
+        entry["path"] == str(cell) and entry["reason"] == "protected-managed-cell"
+        for entry in summary.skipped
+    )
