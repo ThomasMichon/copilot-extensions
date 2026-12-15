@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -75,6 +76,37 @@ def test_compute_signature_ignores_relative_excluded_roots(tmp_path: Path) -> No
     (node_modules / "new.js").write_text("new", encoding="utf-8")
     after = compute_signature(sess, excluded_roots=(rel_root,))
     assert before == after
+
+
+def test_compute_signature_prunes_excluded_directories_without_opening_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``compute_signature`` must prune excluded directories in-place so
+    ``os.walk`` never opens or descends into excluded detritus subtrees."""
+    import os
+
+    sess = _make_session(tmp_path, "abc-123")
+    excluded = sess / "files" / "proj" / "node_modules"
+    nested = excluded / "deep" / "pkg"
+    nested.mkdir(parents=True)
+    (nested / "index.js").write_text("x", encoding="utf-8")
+
+    visited: list[Path] = []
+    real_walk = os.walk
+
+    def spy_walk(
+        top: str | os.PathLike[str],
+    ) -> Iterator[tuple[str, list[str], list[str]]]:
+        for dirpath, dirnames, filenames in real_walk(top):
+            visited.append(Path(dirpath))
+            yield dirpath, dirnames, filenames
+
+    monkeypatch.setattr(os, "walk", spy_walk)
+    compute_signature(sess, excluded_roots=(Path("files/proj/node_modules"),))
+
+    assert sess in visited
+    assert excluded not in visited
+    assert nested not in visited
 
 
 def test_change_tracker_ignores_churn_inside_detected_detritus(tmp_path: Path) -> None:
