@@ -300,8 +300,9 @@ def has_canonical_lock(store: _PruneStore, registry: Path) -> bool:
 
 def _try_unlink_orphan_lock(
     store: _PruneStore, lock_path: Path, instance_path: Path, settled_path: Path,
+    *, dry_run: bool = False,
 ) -> bool:
-    """Remove an aged, uncontended orphan ``<id>.lock`` once its instance is gone."""
+    """Remove (or probe for ``dry_run``) an aged, uncontended orphan ``<id>.lock``."""
     try:
         before = store._plain(lock_path)
     except OSError:
@@ -331,6 +332,8 @@ def _try_unlink_orphan_lock(
             locked = True
         if instance_path.exists() or settled_path.exists():
             return False
+        if dry_run:
+            return os.path.samestat(before, store._plain(lock_path))
         if sys.platform != "win32":
             if os.path.samestat(before, store._plain(lock_path)):
                 lock_path.unlink()
@@ -350,7 +353,7 @@ def _try_unlink_orphan_lock(
             os.close(fd)
         except OSError:
             pass
-    if sys.platform == "win32":
+    if not dry_run and sys.platform == "win32":
         if instance_path.exists() or settled_path.exists():
             return False
         try:
@@ -409,7 +412,10 @@ def prune_orphan_locks_bounded(
             if now - (info.st_mtime_ns / 1e9) < grace_seconds:
                 continue
             if dry_run:
-                would_remove.append(lock_path.name)
+                if _try_unlink_orphan_lock(
+                    store, lock_path, instance_path, settled_path, dry_run=True,
+                ):
+                    would_remove.append(lock_path.name)
             elif _try_unlink_orphan_lock(store, lock_path, instance_path, settled_path):
                 removed += 1
     finally:

@@ -395,20 +395,25 @@ def test_prune_dry_run_previews_records_locks_and_artifacts_without_mutation(
     aged_orphan = root / f"{3:032x}.lock"
     aged_orphan.write_bytes(b"")
     os.utime(aged_orphan, (now - 1000, now - 1000))
+    contended_orphan = root / f"{4:032x}.lock"
+    contended_orphan.write_bytes(b"")
+    os.utime(contended_orphan, (now - 1000, now - 1000))
 
-    preview = prune_finished_instances(
-        registry_root=root,
-        max_retained_finished=10,
-        finished_ttl_seconds=3600.0,
-        orphan_lock_grace_seconds=300.0,
-        dry_run=True,
-    )
+    with store._file_lock(contended_orphan):
+        preview = prune_finished_instances(
+            registry_root=root,
+            max_retained_finished=10,
+            finished_ttl_seconds=3600.0,
+            orphan_lock_grace_seconds=300.0,
+            dry_run=True,
+        )
 
     assert preview.dry_run is True
     assert preview.settled == 0
     assert preview.locks_removed == 0
     assert set(preview.would_settle) == {expired.instance_id, disposable.instance_id}
     assert preview.would_remove_locks == (aged_orphan.name,)
+    assert contended_orphan.name not in preview.would_remove_locks
     assert preview.would_remove_artifacts == (str(artifact),)
     # Nothing was mutated or created during dry-run.
     assert expired.record_path.exists()
