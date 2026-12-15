@@ -529,6 +529,10 @@ class _FacadePromptsMixin:
                     )
                 if facade._is_starting(sid, actor=actor):
                     raise ValueError(f"Session {sid} is starting, not idle")
+                if snap.state is SessionState.STOPPED:
+                    raise SessionStoppedError(
+                        f"{SessionStoppedError.code}: Session {sid} is stopped; resume it first"
+                    )
                 if sid in facade._handoffs_in_progress:
                     raise ValueError(f"Session {sid} handoff is in progress")
                 if snap.state is SessionState.RUNNING or facade._has_active_turn_task(sid):
@@ -539,10 +543,6 @@ class _FacadePromptsMixin:
                     raise AdoptedTurnBusyError(f"Session {sid} is running, not idle")
                 if facade._registry.count_pending_prompts(sid) > 0:
                     raise ValueError(f"Session {sid} has queued prompts, not idle")
-                if snap.state is SessionState.STOPPED:
-                    raise SessionStoppedError(
-                        f"{SessionStoppedError.code}: Session {sid} is stopped; resume it first"
-                    )
                 if no_resume and (snap.state is SessionState.DISCONNECTED or actor.driver is None):
                     raise SessionNotRunningError(
                         f"{SessionNotRunningError.code}: Session {sid} has no running client"

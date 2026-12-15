@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from .session_status import SessionStatus
@@ -14,6 +15,16 @@ if TYPE_CHECKING:
     from .session_manager import Session, SessionManager
 
 log = logging.getLogger("agent-bridge.queued-resume")
+
+
+@dataclass
+class _LegacyResumeIntent:
+    """Mutable latest queued-resume intent so a newer Resume refreshes target_seq."""
+
+    target_seq: int
+    permission_callback: Any | None = None
+    drain: bool = True
+    allow_recreate: bool = False
 
 
 def record_launch_refused(session: Any, exc: Any) -> None:
@@ -77,12 +88,21 @@ def _queued_map(manager: Any) -> dict[str, asyncio.Task[Any]]:
     return tasks
 
 
+def _intent_map(manager: Any) -> dict[str, _LegacyResumeIntent]:
+    intents = getattr(manager, "_queued_resume_intents", None)
+    if not isinstance(intents, dict):
+        intents = {}
+        setattr(manager, "_queued_resume_intents", intents)
+    return intents
+
+
 def has_queued_resume(manager: SessionManager, session_id: str) -> bool:
     task = _queued_map(manager).get(session_id)
     return task is not None and not task.done()
 
 
 def cancel_queued_resume(manager: SessionManager, session_id: str) -> None:
+    _intent_map(manager).pop(session_id, None)
     task = _queued_map(manager).pop(session_id, None)
     if task is not None and not task.done():
         task.cancel()
@@ -99,11 +119,27 @@ def queue_resume_after_stop(
     """Queue (or coalesce) a resume to run as soon as ``session``'s active stop finishes."""
     sid = session.session_id
     tasks = _queued_map(manager)
+    intents = _intent_map(manager)
+    target_seq = int(getattr(session, "_stop_seq", 0))
+    intent = intents.get(sid)
+    if intent is None:
+        intent = _LegacyResumeIntent(
+            target_seq=target_seq,
+            permission_callback=permission_callback,
+            drain=drain,
+            allow_recreate=allow_recreate,
+        )
+        intents[sid] = intent
+    else:
+        intent.target_seq = target_seq
+        if permission_callback is not None:
+            intent.permission_callback = permission_callback
+        intent.drain = intent.drain or drain
+        intent.allow_recreate = intent.allow_recreate or allow_recreate
     existing = tasks.get(sid)
     if existing is None or existing.done():
-        target_seq = int(getattr(session, "_stop_seq", 0))
 
-        async def _run() -> None:
+        async def _run(active_intent: _LegacyResumeIntent) -> None:
             current = asyncio.current_task()
             try:
                 await wait_stop_settled(session)
@@ -111,15 +147,15 @@ def queue_resume_after_stop(
                     return
                 if manager._sessions.get(sid) is not session:
                     return
-                if int(getattr(session, "_stop_seq", 0)) != target_seq:
+                if int(getattr(session, "_stop_seq", 0)) != active_intent.target_seq:
                     return
                 if session.status != SessionStatus.STOPPED:
                     return
                 await manager.resume_session(
                     sid,
-                    permission_callback,
-                    drain=drain,
-                    allow_recreate=allow_recreate,
+                    active_intent.permission_callback,
+                    drain=active_intent.drain,
+                    allow_recreate=active_intent.allow_recreate,
                 )
             except asyncio.CancelledError:
                 raise
@@ -128,10 +164,12 @@ def queue_resume_after_stop(
             finally:
                 if tasks.get(sid) is current:
                     tasks.pop(sid, None)
+                if intents.get(sid) is active_intent:
+                    intents.pop(sid, None)
                 if getattr(session, "resume_queued", False) and not has_queued_resume(manager, sid):
                     setattr(session, "resume_queued", False)
 
-        task = asyncio.create_task(_run())
+        task = asyncio.create_task(_run(intent))
         tasks[sid] = task
     setattr(session, "resume_queued", True)
     return session
@@ -199,6 +237,10 @@ def maybe_queue_resume_after_stop(
         and acquisition_launch is None
         and not owner_native_resume
     ):
+        if manager.is_draining:
+            from .session_manager import DaemonDrainingError
+
+            raise DaemonDrainingError("session")
         return queue_resume_after_stop(
             manager,
             session,

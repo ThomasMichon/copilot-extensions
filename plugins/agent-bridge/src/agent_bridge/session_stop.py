@@ -164,12 +164,12 @@ def _cooperate(
     try:
         submitted = client.submit_stop_notice(session_id, STOP_NOTICE)
     except BridgeClientError as exc:
+        if exc.status == 409 and str(exc.detail).startswith(SESSION_STOPPED):
+            return None
         if exc.status == 409 and (
-            str(exc.detail).startswith(SESSION_STOPPED)
+            str(exc.detail).startswith(SESSION_NOT_RUNNING)
             or str(exc.detail).startswith(SESSION_STOPPING)
         ):
-            return None
-        if exc.status == 409 and str(exc.detail).startswith(SESSION_NOT_RUNNING):
             result["acknowledged"] = False  # nothing can take the notice; the provider stop still runs
             return session_id
         if exc.status != 404:

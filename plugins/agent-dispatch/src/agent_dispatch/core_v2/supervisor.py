@@ -58,7 +58,7 @@ from .supervisor_types import (
 
 log = logging.getLogger("agent-dispatch.core-v2.supervisor")
 
-_LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected"})
+_LIVE_SESSION_STATES = frozenset({"created", "starting", "idle", "running", "disconnected", "stopping"})
 _STARTING_SESSION_STATES = frozenset({"created", "starting"})
 _TERMINAL_BRIDGE_STATES = frozenset({"ended", "failed"})
 

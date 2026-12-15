@@ -299,3 +299,61 @@ def test_supervisor_proactive_stopping_state_queues_resume_and_waits_before_send
         assert bridge.events.index("status:starting") < bridge.events.index(f"send:{bridge.delivered_keys[0]}")
     finally:
         store.close()
+
+
+def test_supervisor_started_task_in_stopping_state_retains_attachment_and_delivers_steer(
+    tmp_path: Path,
+) -> None:
+    store = TaskStoreV2(tmp_path / "tasks.db")
+    try:
+        # Probe returns "stopping" on a STARTED task with a pending steer.
+        # Supervisor MUST retain the attachment (not detach as lost), queue resume,
+        # wait until accepting ("starting"), and deliver the steer cleanly.
+        bridge = _ReactiveBridgeFake(
+            initial_send_error_state="",
+            states_after_resume=["stopping", "stopping", "stopped", "starting"],
+        )
+
+        def _queued_resume(
+            bridge_session_id: str,
+            *,
+            allow_already_active: bool = False,
+        ) -> BridgeSessionRef:
+            bridge.events.append(f"resume:queued:{allow_already_active}")
+            return BridgeSessionRef(
+                session_id=bridge_session_id,
+                resume_queued=True,
+                state="stopping",
+            )
+
+        bridge.resume_session = _queued_resume  # type: ignore[method-assign]
+
+        sup = SupervisorV2(
+            store=store,
+            bridge=bridge,
+            supervisor_id="sup-1",
+            repo="owner/repo",
+            max_concurrent=2,
+            auto_suspend_on_idle=False,
+        )
+        sup._sleep_fn = lambda _s: None  # type: ignore[attr-defined]
+        sup._resume_ready_poll_seconds = 0.0  # type: ignore[attr-defined]
+
+        created = store.create_task(repo="owner/repo", prompt="initial")
+        sup.run_cycle(now=100.0)
+        bridge.events.clear()
+        store.post_inbox(
+            created.task.id, kind="steer", sender="op", body="steer while stopping", now=101.0
+        )
+
+        report = sup.run_cycle(now=102.0)
+
+        assert report.requeued_lost_sessions == []
+        assert report.delivered_steers == [created.task.id]
+        assert report.errors == []
+        assert len(bridge.delivered_keys) == 1
+        att = store.active_attachment(created.task.id)
+        assert att is not None and att.bridge_session_id == "bs-1"
+        assert store.peek_unconsumed_inbox(created.task.id) == []
+    finally:
+        store.close()

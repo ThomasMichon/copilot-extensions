@@ -409,3 +409,191 @@ async def test_legacy_rule2_resume_while_stopping_queues_and_recovers(
             assert session.status is SessionStatus.IDLE
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_core_v2_stopped_with_retained_backlog_returns_session_stopped(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, facade, _transport, _drivers = await _build_v2_app(tmp_path, monkeypatch)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://bridge",
+        ) as client:
+            view = await facade.start_session(
+                SpawnTarget(type="local", cwd=str(tmp_path)), session_id="v2-backlog-stop"
+            )
+            sid = view.session_id
+            facade._registry.enqueue_pending_prompt(sid, "retained-prompt", caller_id="c1")
+            await facade.stop_session(sid, reap_host=True)
+
+            r_turn = await client.post(
+                f"/api/v1/sessions/{sid}/turns",
+                json={"prompt": "direct-after-stop", "queue": False},
+            )
+            assert r_turn.status_code == 409
+            assert "session_stopped:" in str(r_turn.json()["detail"])
+    finally:
+        await facade.shutdown_core_v2()
+        facade._legacy.db.close()
+
+
+@pytest.mark.asyncio
+async def test_core_v2_queued_resume_stop_a_resume_a_stop_b_and_resume_b(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, facade, transport, _drivers = await _build_v2_app(tmp_path, monkeypatch)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://bridge",
+        ) as client:
+            view = await facade.start_session(
+                SpawnTarget(type="local", cwd=str(tmp_path)), session_id="v2-seq"
+            )
+            sid = view.session_id
+
+            # Sequence 1: Stop A -> Resume A -> Stop B (no Resume B) => newer stop cancels Resume A.
+            transport.stop_entered = asyncio.Event()
+            transport.stop_gate = asyncio.Event()
+            stop_a = asyncio.create_task(facade.stop_session(sid, reap_host=True))
+            await asyncio.wait_for(transport.stop_entered.wait(), timeout=2.0)
+
+            launches_before = transport.launch_calls
+            r_res_a = await client.post(f"/api/v1/sessions/{sid}/resume")
+            assert r_res_a.status_code == 202 and r_res_a.json()["resume_queued"] is True
+
+            # Start overlapping Stop B before Stop A settles, with NO subsequent Resume B.
+            stop_b = asyncio.create_task(facade.stop_session(sid, reap_host=True))
+            await asyncio.sleep(0)
+            transport.stop_gate.set()
+            await asyncio.gather(stop_a, stop_b)
+            await asyncio.sleep(0.05)
+            assert transport.launch_calls == launches_before
+            st_after_cancel = await client.get(f"/api/v1/sessions/{sid}")
+            assert st_after_cancel.json()["status"] == "stopped"
+
+            # Sequence 2: Stop A -> Resume A -> Stop B -> Resume B => refreshes intent and resumes once!
+            await facade.resume_session(sid)
+            transport.stop_entered = asyncio.Event()
+            transport.stop_gate = asyncio.Event()
+            stop_a2 = asyncio.create_task(facade.stop_session(sid, reap_host=True))
+            await asyncio.wait_for(transport.stop_entered.wait(), timeout=2.0)
+
+            launches_before_2 = transport.launch_calls
+            assert (await client.post(f"/api/v1/sessions/{sid}/resume")).status_code == 202
+            stop_b2 = asyncio.create_task(facade.stop_session(sid, reap_host=True))
+            await asyncio.sleep(0)
+            r_res_b = await client.post(f"/api/v1/sessions/{sid}/resume")
+            assert r_res_b.status_code == 202 and r_res_b.json()["resume_queued"] is True
+
+            transport.stop_gate.set()
+            await asyncio.gather(stop_a2, stop_b2)
+            for _ in range(100):
+                if transport.launch_calls == launches_before_2 + 1:
+                    st_live = await client.get(f"/api/v1/sessions/{sid}")
+                    if st_live.json()["status"] == "idle":
+                        break
+                await asyncio.sleep(0.02)
+            assert transport.launch_calls == launches_before_2 + 1
+            assert (await client.get(f"/api/v1/sessions/{sid}")).json()["status"] == "idle"
+    finally:
+        await facade.shutdown_core_v2()
+        facade._legacy.db.close()
+
+
+@pytest.mark.asyncio
+async def test_legacy_resume_while_stopping_rejects_draining_with_503(
+    tmp_path: Path,
+) -> None:
+    from unittest.mock import MagicMock
+    from agent_bridge.session_manager import Session
+
+    db = Database(tmp_path / "legacy-drain.db")
+    mgr = SessionManager(db)
+    target = SpawnTarget(type="local", cwd=str(tmp_path))
+    session = Session("leg-drain", "leg-drain", target)
+    session.status = SessionStatus.IDLE
+    session.acp_session_id = "acp-leg-drain"
+    stop_entered = asyncio.Event()
+    stop_gate = asyncio.Event()
+
+    async def slow_shutdown() -> None:
+        stop_entered.set()
+        await stop_gate.wait()
+
+    client = MagicMock()
+    client.is_running = True
+    client.has_active_background_tasks = False
+    client._prompt_in_flight = False
+    client.shutdown = AsyncMock(side_effect=slow_shutdown)
+    client.cancel_prompt = AsyncMock()
+    session.client = client
+    mgr._sessions["leg-drain"] = session
+    db.create_session(
+        session_id="leg-drain",
+        name="leg-drain",
+        agent_name=None,
+        caller_id=None,
+        target_dir=str(tmp_path),
+        target_type="local",
+        status="idle",
+        now=1.0,
+        target_json=target.to_json(),
+        acp_session_id="acp-leg-drain",
+    )
+    app = FastAPI()
+    app.state.session_manager = mgr
+    app.state.db = db
+    app.include_router(sessions_router)
+
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://bridge",
+        ) as http_client:
+            stop_task = asyncio.create_task(mgr.stop_session("leg-drain"))
+            await asyncio.wait_for(stop_entered.wait(), timeout=2.0)
+            mgr._draining = True
+            r_res = await http_client.post("/api/v1/sessions/leg-drain/resume")
+            assert r_res.status_code == 503
+            stop_gate.set()
+            await stop_task
+    finally:
+        db.close()
+
+
+def test_cooperative_stop_continues_provider_stop_on_session_stopping() -> None:
+    from agent_bridge.client import BridgeClientError
+    from agent_bridge.session_stop import SESSION_STOPPING, run_stop
+
+    class _Client:
+        def __init__(self) -> None:
+            self.stopped_calls: list[tuple[str, bool, bool]] = []
+            self._stopped = False
+
+        def daemon_supports(self, _ver: int) -> bool:
+            return True
+
+        def get_session(self, sid: str) -> dict[str, Any]:
+            return {
+                "session_id": sid,
+                "status": "stopped" if self._stopped else "idle",
+                "turn_count": 1,
+            }
+
+        def submit_stop_notice(self, sid: str, _prompt: str) -> dict[str, Any]:
+            raise BridgeClientError(409, f"{SESSION_STOPPING}: Session {sid} is stopping")
+
+        def stop_session(self, sid: str, *, force: bool = False, reap_host: bool = False) -> None:
+            self.stopped_calls.append((sid, force, reap_host))
+            self._stopped = True
+
+    c = _Client()
+    res = run_stop(c, "s-1", grace=5.0, reap_host=True, sleep=lambda _s: None)
+    assert res["outcome"] == "stopped"
+    assert res["acknowledged"] is False
+    assert c.stopped_calls == [("s-1", False, True)]

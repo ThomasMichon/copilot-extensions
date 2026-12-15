@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from agent_bridge.session_status import SessionStatus
@@ -16,6 +17,15 @@ if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
 
 log = logging.getLogger("agent-bridge.core-v2.resume")
+
+
+@dataclass
+class _QueuedResumeIntent:
+    """Mutable latest queued-resume intent so a newer Resume refreshes target_seq."""
+
+    target_seq: int
+    permission_callback: Any | None = None
+    drain: bool = True
 
 
 class _FacadeResumeMixin:
@@ -124,7 +134,15 @@ class _FacadeResumeMixin:
                 continue
             await asyncio.sleep(0.01)
 
+    def _queued_resume_intents(self) -> dict[str, _QueuedResumeIntent]:
+        facade = cast("CoreV2SessionFacade", self)
+        return cast(
+            "dict[str, _QueuedResumeIntent]",
+            facade.__dict__.setdefault("_queued_resume_intent_map", {}),
+        )
+
     def _cancel_queued_resume(self, session_id: str) -> None:
+        self._queued_resume_intents().pop(session_id, None)
         task = self._queued_resume_tasks().pop(session_id, None)
         if task is not None and not task.done():
             task.cancel()
@@ -210,11 +228,25 @@ class _FacadeResumeMixin:
     ) -> Any:
         facade = cast("CoreV2SessionFacade", self)
         tasks = self._queued_resume_tasks()
+        intents = self._queued_resume_intents()
+        target_seq = self._stop_seqs().get(sid, 0)
+        intent = intents.get(sid)
+        if intent is None:
+            intent = _QueuedResumeIntent(
+                target_seq=target_seq,
+                permission_callback=permission_callback,
+                drain=drain,
+            )
+            intents[sid] = intent
+        else:
+            intent.target_seq = target_seq
+            if permission_callback is not None:
+                intent.permission_callback = permission_callback
+            intent.drain = intent.drain or drain
         existing = tasks.get(sid)
         if existing is None or existing.done():
-            target_seq = self._stop_seqs().get(sid, 0)
 
-            async def _run() -> None:
+            async def _run(active_intent: _QueuedResumeIntent) -> None:
                 current = asyncio.current_task()
                 try:
                     await self._wait_stop_settled(sid)
@@ -222,12 +254,12 @@ class _FacadeResumeMixin:
                         return
                     if facade._registry.get(sid) is None:
                         return
-                    if self._stop_seqs().get(sid, 0) != target_seq:
+                    if self._stop_seqs().get(sid, 0) != active_intent.target_seq:
                         return
                     await self._execute_resume_v2(
                         sid,
-                        permission_callback=permission_callback,
-                        drain=drain,
+                        permission_callback=active_intent.permission_callback,
+                        drain=active_intent.drain,
                     )
                 except asyncio.CancelledError:
                     raise
@@ -236,8 +268,10 @@ class _FacadeResumeMixin:
                 finally:
                     if tasks.get(sid) is current:
                         tasks.pop(sid, None)
+                    if intents.get(sid) is active_intent:
+                        intents.pop(sid, None)
 
-            task: asyncio.Task[Any] = asyncio.create_task(_run())
+            task: asyncio.Task[Any] = asyncio.create_task(_run(intent))
             tasks[sid] = task
             facade._drain_tasks.add(task)
             task.add_done_callback(facade._drain_tasks.discard)
