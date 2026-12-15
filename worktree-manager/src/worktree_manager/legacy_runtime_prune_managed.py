@@ -66,22 +66,29 @@ def _stat_signature(path: Path) -> _StatTuple | None:
 
 
 def _fingerprints_unchanged(
-    snapshot: _ProtectionSnapshot, *, exclude_lock: Path | None = None
+    snapshot: _ProtectionSnapshot,
+    state: _RunState,
+    *,
+    exclude_lock: Path | None = None,
 ) -> bool:
-    """O(1) revalidation under ``.materialize.lock`` without directory walks."""
+    """Deadline-aware O(1) revalidation under locks without directory walks."""
     excluded = _cell_key(exclude_lock) if exclude_lock is not None else None
-    for path, expected in snapshot.fingerprints:
+    for idx, (path, expected) in enumerate(snapshot.fingerprints):
+        if idx % 16 == 0 and state.expired():
+            return False
         try:
             if _stat_signature(path) != expected:
                 return False
         except OSError:
             return False
-    for lock_path in snapshot.scoped_locks:
+    for idx, lock_path in enumerate(snapshot.scoped_locks):
+        if idx % 16 == 0 and state.expired():
+            return False
         if excluded is not None and _cell_key(lock_path) == excluded:
             continue
         if _is_file_locked(lock_path):
             return False
-    return True
+    return not state.expired()
 
 
 def _read_bounded_json_dict(path: Path) -> dict[str, Any] | None:
@@ -244,6 +251,8 @@ def _collect_protection_snapshot(
     try:
         for entry in _iter_scandir_bounded(mr_root, state):
             if _SCOPED_LOCK_RE.fullmatch(entry.name):
+                if len(scoped_locks) >= _MAX_FINGERPRINT_PATHS:
+                    return None
                 scoped_locks.append(Path(entry.path))
         if state.budget_exhausted:
             return None
@@ -569,7 +578,9 @@ def _prune_legacy_managed_cells(mr_root: Path, state: _RunState) -> None:
                             return
                         if state.expired():
                             return
-                        if not _fingerprints_unchanged(snapshot, exclude_lock=scope_lock):
+                        if not _fingerprints_unchanged(
+                            snapshot, state, exclude_lock=scope_lock
+                        ):
                             state.skip(mr_root, "retention-metadata-changed")
                             return
                         try:
@@ -694,16 +705,27 @@ def _prune_managed_runtime_root(
                         return
                     scoped_before: tuple[Path, ...] = ()
                     if needs_no_scoped:
+                        found_locks: list[Path] = []
                         try:
-                            scoped_before = tuple(
-                                Path(entry.path)
-                                for entry in _iter_scandir_bounded(mr_root, state)
-                                if _SCOPED_LOCK_RE.fullmatch(entry.name)
-                            )
+                            for entry in _iter_scandir_bounded(mr_root, state):
+                                if _SCOPED_LOCK_RE.fullmatch(entry.name):
+                                    if len(found_locks) >= _MAX_FINGERPRINT_PATHS:
+                                        state.skip(candidate, "scoped-lock-cap-exceeded")
+                                        found_locks = []
+                                        break
+                                    found_locks.append(Path(entry.path))
+                            else:
+                                scoped_before = tuple(found_locks)
                         except OSError:
                             continue
                         if state.budget_exhausted:
                             return
+                        if len(found_locks) == 0 and any(
+                            s.get("path") == str(candidate)
+                            and s.get("reason") == "scoped-lock-cap-exceeded"
+                            for s in state.skipped[-1:]
+                        ):
+                            continue
                     detached: Path | None = None
                     with _try_hold_file_lock(mr_root / ".materialize.lock", create=True) as held:
                         if not held:
@@ -711,11 +733,19 @@ def _prune_managed_runtime_root(
                             return
                         if state.expired():
                             return
-                        if needs_no_scoped and any(
-                            _is_file_locked(lock_path) for lock_path in scoped_before
-                        ):
-                            state.skip(candidate, "active-materialize-lock")
-                            break
+                        if needs_no_scoped:
+                            busy = False
+                            for lock_idx, lock_path in enumerate(scoped_before):
+                                if lock_idx % 16 == 0 and state.expired():
+                                    return
+                                if _is_file_locked(lock_path):
+                                    busy = True
+                                    break
+                            if state.expired():
+                                return
+                            if busy:
+                                state.skip(candidate, "active-materialize-lock")
+                                break
                         if not _is_contained_ordinary(mr_root, candidate) or classify(candidate) != "directory":
                             observed.pop(key, None)
                             observed_dirty = True

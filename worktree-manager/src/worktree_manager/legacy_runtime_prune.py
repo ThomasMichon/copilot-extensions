@@ -61,6 +61,7 @@ from .legacy_runtime_prune_refs import (
     _is_candidate_in_use,
     _launcher_fingerprint,
     _prune_unused_tool_dir,
+    _revalidate_launcher_fingerprint,
 )
 from .runtime_identity import running_payload_dir, runtime_scripts
 from .self_install_runtime import load_runtime_installer
@@ -210,9 +211,10 @@ def _prune_orphaned_snapshots(app_root: Path, state: _RunState) -> None:
                 app_root / "dev-claim.json",
             )
             before_fp = _stat_fingerprint(fp_paths)
-            before_launchers = _launcher_fingerprint(app_root, state.home)
+            before_launchers = _launcher_fingerprint(app_root, state.home, state)
             if before_fp is None or before_launchers is None:
-                state.skip(candidate, "unverifiable-fingerprint")
+                if not state.budget_exhausted:
+                    state.skip(candidate, "unverifiable-fingerprint")
                 continue
             pre_protected = _protected_snapshot_names(app_root, state)
             if pre_protected is None or name.casefold() in pre_protected:
@@ -257,14 +259,13 @@ def _prune_orphaned_snapshots(app_root: Path, state: _RunState) -> None:
                 if not _is_contained_ordinary(app_root, candidate) or classify(candidate) != "directory":
                     continue
                 after_fp = _stat_fingerprint(fp_paths)
-                after_launchers = _launcher_fingerprint(app_root, state.home)
                 if (
                     after_fp is None
-                    or after_launchers is None
                     or after_fp != before_fp
-                    or after_launchers != before_launchers
+                    or not _revalidate_launcher_fingerprint(before_launchers, state)
                 ):
-                    state.skip(candidate, "state-changed-before-lock")
+                    if not state.budget_exhausted:
+                        state.skip(candidate, "state-changed-before-lock")
                     continue
                 if not os.path.lexists(pruning_dir):
                     pruning_dir.mkdir(exist_ok=True)
@@ -479,7 +480,13 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
                 f"{engine_root.name}/{legacy_name}",
                 f"{engine_root.name}\\{legacy_name}",
             )
-            in_use = _is_candidate_in_use(launcher_root, legacy_venv, legacy_needles, state)
+            in_use = _is_candidate_in_use(
+                launcher_root,
+                legacy_venv,
+                legacy_needles,
+                state,
+                preversioned_venv_name=legacy_name,
+            )
             if in_use is not None:
                 if not state.budget_exhausted:
                     state.skip(legacy_venv, in_use)
@@ -545,9 +552,10 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
                 engine_root / ".reference-transaction-leases",
             )
             before_fp = _stat_fingerprint(fp_paths)
-            before_launchers = _launcher_fingerprint(launcher_root, state.home)
+            before_launchers = _launcher_fingerprint(launcher_root, state.home, state)
             if before_fp is None or before_launchers is None:
-                state.skip(candidate, "unverifiable-fingerprint")
+                if not state.budget_exhausted:
+                    state.skip(candidate, "unverifiable-fingerprint")
                 continue
             if _index_engine_has_live_process(engine_root, state):
                 state.skip(engine_root, "live-engine-process")
@@ -592,14 +600,13 @@ def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
                     state.skip(candidate, "active-reference-transaction")
                     continue
                 after_fp = _stat_fingerprint(fp_paths)
-                after_launchers = _launcher_fingerprint(launcher_root, state.home)
                 if (
                     after_fp is None
-                    or after_launchers is None
                     or after_fp != before_fp
-                    or after_launchers != before_launchers
+                    or not _revalidate_launcher_fingerprint(before_launchers, state)
                 ):
-                    state.skip(candidate, "state-changed-before-lock")
+                    if not state.budget_exhausted:
+                        state.skip(candidate, "state-changed-before-lock")
                     continue
                 if not os.path.lexists(pruning_dir):
                     pruning_dir.mkdir(exist_ok=True)

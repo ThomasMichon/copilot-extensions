@@ -1939,17 +1939,17 @@ def test_in_place_launcher_rewrite_before_lock_defers_snapshot_prune(
     wrapper = local_bin / "tool.sh"
     wrapper.write_text("#!/bin/sh\necho unrelated\n", encoding="utf-8")
 
-    calls = {"count": 0}
-    real_lfp = legacy_runtime_prune_refs._launcher_fingerprint
+    real_reval = legacy_runtime_prune_refs._revalidate_launcher_fingerprint
 
-    def mutating_lfp(root: Path, h: Path) -> tuple[object, ...] | None:
-        calls["count"] += 1
-        if calls["count"] == 2:
-            # In-place rewrite (parent directory mtime stays unchanged).
-            wrapper.write_text(f"#!/bin/sh\nexec python '{snap}/payload.py'\n", encoding="utf-8")
-        return real_lfp(root, h)
+    def mutating_reval(
+        before: legacy_runtime_prune_refs._LauncherFingerprint,
+        st: legacy_runtime_prune_io._RunState,
+    ) -> bool:
+        # In-place rewrite right before locked revalidation (parent dir mtime unchanged).
+        wrapper.write_text(f"#!/bin/sh\nexec python '{snap}/payload.py'\n", encoding="utf-8")
+        return real_reval(before, st)
 
-    monkeypatch.setattr(legacy_runtime_prune, "_launcher_fingerprint", mutating_lfp)
+    monkeypatch.setattr(legacy_runtime_prune, "_revalidate_launcher_fingerprint", mutating_reval)
     summary = prune_disposable_legacy_runtimes(
         home, selector="legacy", clock=lambda: now, uv_on_path=lambda: None, process_enumerator=lambda: []
     )
@@ -1994,3 +1994,45 @@ def test_legacy_cell_detach_holds_owner_and_root_locks_during_os_replace(
     )
     assert not cell.exists()
     assert observed_locks == [(True, True)]
+
+
+def test_engine_preversioned_venv_protected_by_var_relative_and_join_path_launchers(
+    tmp_path: Path,
+) -> None:
+    now = 1_800_000_000.0
+    old = now - 3600.0
+
+    for idx, (script_name, content) in enumerate(
+        (
+            ("engine.sh", '#!/usr/bin/env bash\nexec "$ENGINE_HOME/.venv/bin/python" -m srv\n'),
+            ("engine.ps1", '$py = Join-Path (Join-Path $PSScriptRoot ".venv") "Scripts\\python.exe"\n'),
+        )
+    ):
+        home = tmp_path / f"h{idx}"
+        engine_root = home / ".agent-index" / "engine"
+        active_slot = engine_root / "versions" / "1.0.0"
+        (active_slot / ".venv" / "bin").mkdir(parents=True)
+        (active_slot / ".venv" / "bin" / "python").write_text("", encoding="utf-8")
+        (active_slot / ".install-complete.json").write_text(
+            json.dumps({"version": "1.0.0", "completed_at": "2026-01-01T00:00:00Z", "pid": 1}),
+            encoding="utf-8",
+        )
+        (engine_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
+        pre_venv = engine_root / ".venv"
+        (pre_venv / "bin").mkdir(parents=True)
+        (pre_venv / "bin" / "python").write_text("", encoding="utf-8")
+        _backdate(pre_venv, old)
+        (engine_root / script_name).write_text(content, encoding="utf-8")
+
+        summary = prune_disposable_legacy_runtimes(
+            home,
+            selector="legacy",
+            clock=lambda: now,
+            uv_on_path=lambda: None,
+            process_enumerator=lambda: [],
+        )
+        assert pre_venv.exists()
+        assert any(
+            entry["path"] == str(pre_venv) and entry["reason"] == "referenced-by-launcher"
+            for entry in summary.skipped
+        )

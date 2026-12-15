@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import stat
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 
 from .footprint_migration_copy import classify, indirect
@@ -678,27 +680,48 @@ def _launcher_scan_dirs(app_root: Path, home: Path) -> tuple[Path, ...]:
     )
 
 
-def _launcher_fingerprint(app_root: Path, home: Path) -> tuple[object, ...] | None:
-    """Bounded metadata fingerprint of launcher directories and every inspected file/link.
+_LauncherStat = tuple[int, int, int, int]
 
-    Captures directory stats plus per-file metadata so in-place launcher rewrites
-    (which leave parent directory mtime unchanged) are caught on lock revalidation.
-    """
-    parts: list[object] = []
+
+@dataclass(frozen=True)
+class _LauncherFingerprint:
+    """Pre-collected launcher directory and file metadata for O(1) locked revalidation."""
+
+    top_dirs: tuple[tuple[Path, _LauncherStat | None, tuple[str, ...]], ...]
+    sub_dirs: tuple[tuple[Path, _LauncherStat | None], ...]
+    files: tuple[tuple[Path, _LauncherStat], ...]
+
+
+def _lstat_sig(path: Path) -> _LauncherStat | None:
+    st = path.lstat()
+    return (st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _launcher_fingerprint(
+    app_root: Path, home: Path, state: _RunState
+) -> _LauncherFingerprint | None:
+    """Deadline-aware capture of launcher directory and file metadata (run outside locks)."""
     top_level = {app_root, app_root / "engine"}
+    top_dirs: list[tuple[Path, _LauncherStat | None, tuple[str, ...]]] = []
+    sub_dirs: list[tuple[Path, _LauncherStat | None]] = []
+    files: list[tuple[Path, _LauncherStat]] = []
     for directory in _launcher_scan_dirs(app_root, home):
-        if not os.path.lexists(directory):
-            parts.append(None)
-            continue
+        if state.expired():
+            return None
         is_top = directory in top_level
+        if not os.path.lexists(directory):
+            if is_top:
+                top_dirs.append((directory, None, ()))
+            else:
+                sub_dirs.append((directory, None))
+            continue
         try:
-            dir_sig: tuple[int, int, int, int] | None = None
-            if not is_top:
-                dst = directory.lstat()
-                dir_sig = (dst.st_mode, dst.st_ino, dst.st_size, dst.st_mtime_ns)
-            entries: list[tuple[str, int, int, int, int]] = []
+            dir_sig = _lstat_sig(directory)
+            names: list[str] = []
             with os.scandir(directory) as listing:
                 for count, entry in enumerate(listing):
+                    if count % 16 == 0 and state.expired():
+                        return None
                     if count >= 512:
                         return None
                     if is_top and entry.name.startswith("."):
@@ -709,13 +732,108 @@ def _launcher_fingerprint(app_root: Path, home: Path) -> tuple[object, ...] | No
                         continue
                     if is_top and not is_link and not entry.name.casefold().endswith(_LAUNCHER_SUFFIXES):
                         continue
-                    st = entry.stat(follow_symlinks=False)
-                    entries.append((entry.name, st.st_mode, st.st_ino, st.st_size, st.st_mtime_ns))
-            entries.sort()
-            parts.append((dir_sig, tuple(entries)))
+                    sig = _lstat_sig(path)
+                    if sig is not None:
+                        files.append((path, sig))
+                    if is_top:
+                        names.append(entry.name)
+            if is_top:
+                top_dirs.append((directory, dir_sig, tuple(sorted(names))))
+            else:
+                sub_dirs.append((directory, dir_sig))
         except OSError:
             return None
-    return tuple(parts)
+    return _LauncherFingerprint(
+        top_dirs=tuple(top_dirs),
+        sub_dirs=tuple(sub_dirs),
+        files=tuple(files),
+    )
+
+
+def _revalidate_launcher_fingerprint(
+    before: _LauncherFingerprint, state: _RunState
+) -> bool:
+    """Deadline-aware locked revalidation of pre-collected launcher metadata (no subdir walks)."""
+    for idx, (directory, expected) in enumerate(before.sub_dirs):
+        if idx % 16 == 0 and state.expired():
+            return False
+        try:
+            actual = _lstat_sig(directory)
+        except FileNotFoundError:
+            actual = None
+        except OSError:
+            return False
+        if actual != expected:
+            return False
+    for directory, expected_dir_sig, expected_names in before.top_dirs:
+        if state.expired():
+            return False
+        try:
+            actual_dir_sig = _lstat_sig(directory)
+        except FileNotFoundError:
+            actual_dir_sig = None
+        except OSError:
+            return False
+        if actual_dir_sig == expected_dir_sig:
+            continue
+        # Only rescan a top-level root when its own directory mtime changed (e.g.
+        # first-run creation of dot-prefixed lease dirs), honoring the deadline.
+        if actual_dir_sig is None:
+            return False
+        try:
+            current_names: list[str] = []
+            with os.scandir(directory) as listing:
+                for count, entry in enumerate(listing):
+                    if count % 16 == 0 and state.expired():
+                        return False
+                    if count >= 512:
+                        return False
+                    if entry.name.startswith("."):
+                        continue
+                    path = Path(entry.path)
+                    is_link = indirect(path)
+                    if not is_link and not entry.is_file(follow_symlinks=False):
+                        continue
+                    if not is_link and not entry.name.casefold().endswith(_LAUNCHER_SUFFIXES):
+                        continue
+                    current_names.append(entry.name)
+            if tuple(sorted(current_names)) != expected_names:
+                return False
+        except OSError:
+            return False
+    for idx, (path, expected_sig) in enumerate(before.files):
+        if idx % 16 == 0 and state.expired():
+            return False
+        try:
+            if _lstat_sig(path) != expected_sig:
+                return False
+        except OSError:
+            return False
+    return not state.expired()
+
+
+def _script_references_preversioned_venv(text: str, venv_name: str) -> bool:
+    """Detect variable-relative, relative, or PowerShell Join-Path references to ``venv_name``."""
+    escaped = re.escape(venv_name.casefold())
+    # Match non-versioned "<var-or-rel>/.venv/bin/python" or "...\.venv\Scripts\python.exe"
+    # and PowerShell "Join-Path ... '.venv'" / 'Join-Path ... ".venv"' on non-comment lines.
+    rel_exec_re = re.compile(
+        rf"(?:^|[\s\"'(=])(?:[^\s\"'(=]*?[/\\])?{escaped}[/\\](?:bin|scripts)[/\\]python"
+    )
+    join_path_re = re.compile(
+        rf"\bjoin-path\b[^\r\n]*['\"]{escaped}(?:[/\\][^\r\n'\"]*)?['\"]"
+    )
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or line.startswith("::") or line.startswith("rem "):
+            continue
+        if "versions/" in line or "versions\\" in line:
+            # Skip canonical versioned-slot resolver loops like "$_rt_root/versions/$1/.venv".
+            if re.search(rf"versions[/\\][^\s\"']+[/\\]{escaped}\b", line):
+                continue
+        if rel_exec_re.search(line) or join_path_re.search(line):
+            return True
+    return False
 
 
 def _path_referenced_by_launchers(
@@ -723,6 +841,8 @@ def _path_referenced_by_launchers(
     target: Path,
     extra_needles: tuple[str, ...],
     state: _RunState,
+    *,
+    preversioned_venv_name: str | None = None,
 ) -> bool:
     """Fail-closed check for launchers/scripts referencing ``target`` (including symlinked ones)."""
     needles = (
@@ -765,6 +885,10 @@ def _path_referenced_by_launchers(
                     return True
                 if any(needle in text for needle in needles):
                     return True
+                if preversioned_venv_name and _script_references_preversioned_venv(
+                    text, preversioned_venv_name
+                ):
+                    return True
             if state.budget_exhausted:
                 return True
         except OSError:
@@ -777,11 +901,19 @@ def _is_candidate_in_use(
     candidate: Path,
     extra_needles: tuple[str, ...],
     state: _RunState,
+    *,
+    preversioned_venv_name: str | None = None,
 ) -> str | None:
     """Return a skip reason if ``candidate`` is referenced by a live process or launcher."""
     if _has_live_process_referencing_path(candidate, state):
         return "active-process-consumer"
-    if _path_referenced_by_launchers(app_root, candidate, extra_needles, state):
+    if _path_referenced_by_launchers(
+        app_root,
+        candidate,
+        extra_needles,
+        state,
+        preversioned_venv_name=preversioned_venv_name,
+    ):
         return "referenced-by-launcher"
     return None
 
