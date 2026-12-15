@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 from repository_policy import AgentHostingError
 
 from agent_remote_driver.session_preferences import client_preferences
+from .queued_resume import maybe_queue_resume_after_stop as _maybe_queue_resume_after_stop, record_launch_refused as _record_launch_refused, require_queued_resume_stop_seq as _require_queued_resume_stop_seq
 from .retained_metadata_import import MetadataImport
 from .cold_outages import admitted_recovery, guarded_resume, recovery_admission
 from .launch_activity import tracked as _launch_tracked
@@ -53,17 +54,6 @@ def _core() -> Any:
     from . import session_manager as core
 
     return core
-
-
-def _record_launch_refused(session: Any, exc: Any) -> None:
-    """The typed event for a host launch-policy refusal of a respawn, and the
-    durable stop it causes (``session_state_changed``, the authority attention
-    waits and other subscribers settle ``stopped`` on)."""
-    if session.event_log:
-        session.event_log.append("launch_refused", {"codespace": exc.codespace, "reason": exc.reason})
-        session.event_log.append("session_state_changed", {
-            "status": SessionStatus.STOPPED.value, "reason": "launch_refused",
-        })
 
 
 class _SessionResumeMixin:
@@ -209,6 +199,12 @@ class _SessionResumeMixin:
 
         from .acquisition_launch_owner import require_resume_owner
         require_resume_owner(self, session, acquisition_launch, drain=drain, allow_recreate=allow_recreate)
+        if (queued := _maybe_queue_resume_after_stop(
+            self, session, permission_callback=permission_callback, drain=drain, allow_recreate=allow_recreate,
+            owner_native_resume=owner_native_resume, acquisition_launch=acquisition_launch,
+            recovery_operation=recovery_operation,
+        )) is not None:
+            return queued
         from .hosting_policy import require_session_hosting
 
         with recovery_admission(self, session_id):
@@ -249,6 +245,7 @@ class _SessionResumeMixin:
             from .remote_acp_sessions import connect_remote_session
             from .remote_relationships import owned
             if owned(session):
+                _require_queued_resume_stop_seq(session)
                 resumed = await connect_remote_session(
                     self, session.agent_name.removeprefix("remote-acp:"),
                     cwd=session.target.cwd or "/", remote_session_id=session.acp_session_id,
@@ -259,6 +256,7 @@ class _SessionResumeMixin:
                 return resumed
             async with session._lifecycle_lock:
                 require_resume_epoch(session)
+                _require_queued_resume_stop_seq(session)
                 if session.status != SessionStatus.STOPPED or not session.acp_session_id:
                     raise ValueError("Remote resume requires a stopped durable session")
                 resumed = await connect_remote_session(
@@ -272,6 +270,7 @@ class _SessionResumeMixin:
 
         async with lifecycle_lock(session._lifecycle_lock):
             require_resume_epoch(session)
+            _require_queued_resume_stop_seq(session)
             if recovery_operation is not None:
                 recovery_operation.require_current()
             await require_session_hosting(self, session, operation="resume", fence=hosting_fence)

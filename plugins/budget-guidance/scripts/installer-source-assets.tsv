@@ -22,6 +22,7 @@ copy	libs/agent-procutil/src/agent_procutil/_daemon_instance_io.py	libs/agent-pr
 copy	libs/agent-procutil/src/agent_procutil/_daemon_instance_linux.py	libs/agent-procutil/src/agent_procutil/_daemon_instance_linux.py
 copy	libs/agent-procutil/src/agent_procutil/_daemon_instance_native.py	libs/agent-procutil/src/agent_procutil/_daemon_instance_native.py
 copy	libs/agent-procutil/src/agent_procutil/_daemon_instance_owner.py	libs/agent-procutil/src/agent_procutil/_daemon_instance_owner.py
+copy	libs/agent-procutil/src/agent_procutil/_daemon_instance_prune.py	libs/agent-procutil/src/agent_procutil/_daemon_instance_prune.py
 copy	libs/agent-procutil/src/agent_procutil/_daemon_instance_reconcile.py	libs/agent-procutil/src/agent_procutil/_daemon_instance_reconcile.py
 copy	libs/agent-procutil/src/agent_procutil/_daemon_instance_records.py	libs/agent-procutil/src/agent_procutil/_daemon_instance_records.py
 copy	libs/agent-procutil/src/agent_procutil/_daemon_instance_shell.py	libs/agent-procutil/src/agent_procutil/_daemon_instance_shell.py
@@ -145,6 +146,7 @@ copy	libs/agent-procutil/tests/test_daemon_instance_cost.py	libs/agent-procutil/
 copy	libs/agent-procutil/tests/test_daemon_instance_linux_unit.py	libs/agent-procutil/tests/test_daemon_instance_linux_unit.py
 copy	libs/agent-procutil/tests/test_daemon_instance_native_bootstrap.py	libs/agent-procutil/tests/test_daemon_instance_native_bootstrap.py
 copy	libs/agent-procutil/tests/test_daemon_instance_powershell.py	libs/agent-procutil/tests/test_daemon_instance_powershell.py
+copy	libs/agent-procutil/tests/test_daemon_instance_prune.py	libs/agent-procutil/tests/test_daemon_instance_prune.py
 copy	libs/agent-procutil/tests/test_daemon_instance_records.py	libs/agent-procutil/tests/test_daemon_instance_records.py
 copy	libs/agent-procutil/tests/test_daemon_instance_shell.py	libs/agent-procutil/tests/test_daemon_instance_shell.py
 copy	libs/agent-procutil/tests/test_daemon_instance_shell_windows.py	libs/agent-procutil/tests/test_daemon_instance_shell_windows.py

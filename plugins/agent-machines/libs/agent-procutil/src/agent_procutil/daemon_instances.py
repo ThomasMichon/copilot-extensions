@@ -14,7 +14,10 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
+
+if TYPE_CHECKING:
+    from ._daemon_instance_prune import InstancePruneResult
 
 Purpose = Literal["production", "unattended-test", "interactive-test"]
 _EntryPoint = TypeVar("_EntryPoint", bound=Callable[..., Any])
@@ -109,6 +112,17 @@ def default_registry_root() -> Path:
     from ._daemon_instance_store import registry_root
 
     return registry_root()
+
+
+def admitted_registry_root() -> Path | None:
+    """Return this process's admitted daemon registry root, if currently admitted."""
+    from . import _daemon_instance_store as store
+
+    with store._local_lock:
+        admitted = store._admitted
+        if admitted is not None and admitted[0] == os.getpid():
+            return admitted[1].registry_root
+    return None
 
 
 def reserve_instance(
@@ -271,6 +285,34 @@ def reconcile_instances(
     return reconcile(registry_root, limit, max_seconds, terminate=terminate, runtime_root=runtime_root)
 
 
+def prune_finished_instances(
+    *,
+    registry_root: Path | None = None,
+    max_retained_finished: int = 128,
+    finished_ttl_seconds: float = 3600.0,
+    orphan_lock_grace_seconds: float = 300.0,
+    batch_limit: int = 256,
+    max_seconds: float = 2.0,
+    runtime_root: Path | None = None,
+    dry_run: bool = False,
+) -> InstancePruneResult:
+    """Bounded, fail-safe GC for finished instance records and aged orphan locks."""
+    from . import _daemon_instance_store as store
+    from ._daemon_instance_prune import prune_finished_instances as _prune
+
+    return _prune(
+        store,
+        registry_root,
+        max_retained_finished=max_retained_finished,
+        finished_ttl_seconds=finished_ttl_seconds,
+        orphan_lock_grace_seconds=orphan_lock_grace_seconds,
+        batch_limit=batch_limit,
+        max_seconds=max_seconds,
+        runtime_root=runtime_root,
+        dry_run=dry_run,
+    )
+
+
 def daemon_entrypoint(
     service: str, *, source: str | os.PathLike[str] | None,
     runtime_root: str | os.PathLike[str] | Callable[..., str | os.PathLike[str] | None] | None = None,
@@ -361,15 +403,30 @@ if __name__ == "__main__":
     import json
 
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("reconcile", "inspect"))
+    parser.add_argument("command", choices=("reconcile", "inspect", "prune"))
     parser.add_argument("--registry-root", type=Path)
     parser.add_argument("--limit", type=int, default=128)
     parser.add_argument("--max-seconds", type=float, default=5)
     parser.add_argument("--runtime-root", type=Path)
     parser.add_argument("--terminate", action="store_true")
+    parser.add_argument("--max-retained-finished", type=int, default=128)
+    parser.add_argument("--finished-ttl-seconds", type=float, default=3600.0)
+    parser.add_argument("-n", "--dry-run", action="store_true")
     args = parser.parse_args()
+    if args.dry_run and args.command != "prune":
+        parser.error("--dry-run/-n is only supported with the 'prune' command")
     if args.command == "inspect":
         print(json.dumps(inspect_instances(args.registry_root)))
+    elif args.command == "prune":
+        print(json.dumps(dataclasses.asdict(prune_finished_instances(
+            registry_root=args.registry_root,
+            max_retained_finished=args.max_retained_finished,
+            finished_ttl_seconds=args.finished_ttl_seconds,
+            batch_limit=args.limit,
+            max_seconds=args.max_seconds,
+            runtime_root=args.runtime_root,
+            dry_run=args.dry_run,
+        ))))
     else:
         print(json.dumps([
             dataclasses.asdict(result) for result in reconcile_instances(

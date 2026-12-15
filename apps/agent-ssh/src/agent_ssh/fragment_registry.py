@@ -267,6 +267,20 @@ def _indeterminate(
     )
 
 
+def _indeterminate_or_retain(
+    path: Path | str,
+    previous: ManagedFragment | None,
+    current: ManagedFragment,
+    *,
+    target: str | None = None,
+    detail: str | None = None,
+) -> EntryDecision[ManagedFragment]:
+    if _same_document(previous, current):
+        finding = _finding(path, "entry-indeterminate", status="indeterminate", target=target, detail=detail)
+        return EntryDecision.advisory(current, finding)
+    return _indeterminate(path, target=target, detail=detail)
+
+
 def _parse_metadata(line: str) -> FragmentMetadata:
     if not line.startswith(ssh_profile.METADATA_PREFIX):
         raise ValueError("missing schema-v1 metadata")
@@ -284,6 +298,8 @@ def _parse_metadata(line: str) -> FragmentMetadata:
         raise ValueError("metadata registry path is required")
     if not isinstance(module, str) or not module:
         raise ValueError("metadata module path is required")
+    if module.startswith(ssh_profile.BUILTIN_MODULE_PREFIX):
+        ssh_profile.parse_builtin_module_ref(module)
     return FragmentMetadata(
         transport=transport,
         registry=registry,
@@ -533,35 +549,31 @@ def _classify_fragment(
         ("registry", metadata.registry),
         ("module", metadata.module),
     ):
-        source, reason, detail = _source_file(source_text)
-        if reason == "entry-indeterminate":
-            if _same_document(previous, current):
-                finding = _finding(
-                    path,
-                    "entry-indeterminate",
-                    status="indeterminate",
-                    target=source_text,
-                    detail=f"{role} source could not be inspected: {detail}",
+        lookup_text = source_text
+        if role == "module" and source_text.startswith(ssh_profile.BUILTIN_MODULE_PREFIX):
+            builtin_name = ssh_profile.parse_builtin_module_ref(source_text)
+            if builtin_name != transport:
+                return (
+                    _inactive(
+                        path,
+                        "identity-mismatch",
+                        target=source_text,
+                        detail=(
+                            f"built-in module reference {source_text!r} does not "
+                            f"match fragment transport {transport!r}"
+                        ),
+                    ),
+                    claims,
                 )
-                return EntryDecision.advisory(current, finding), claims
-            return (
-                _indeterminate(
-                    path,
-                    target=source_text,
-                    detail=f"{role} source could not be inspected: {detail}",
-                ),
-                claims,
-            )
+            try:
+                lookup_text = str(ssh_profile.resolve_builtin_module(source_text))
+            except RuntimeError as exc:
+                return _indeterminate_or_retain(path, previous, current, target=source_text, detail=f"{role} source could not be resolved: {exc}"), claims
+        source, reason, detail = _source_file(lookup_text)
+        if reason == "entry-indeterminate":
+            return _indeterminate_or_retain(path, previous, current, target=source_text, detail=f"{role} source could not be inspected: {detail}"), claims
         if reason is not None:
-            return (
-                _inactive(
-                    path,
-                    reason,
-                    target=source_text,
-                    detail=f"{role} source is invalid: {detail}",
-                ),
-                claims,
-            )
+            return _inactive(path, reason, target=source_text, detail=f"{role} source is invalid: {detail}"), claims
         assert source is not None
         sources[role] = source
 
@@ -570,16 +582,7 @@ def _classify_fragment(
         module_text = _read_text(sources["module"])
     except OSError as exc:
         target = str(getattr(exc, "filename", "") or metadata.registry)
-        if _same_document(previous, current):
-            finding = _finding(
-                path,
-                "entry-indeterminate",
-                status="indeterminate",
-                target=target,
-                detail=str(exc),
-            )
-            return EntryDecision.advisory(current, finding), claims
-        return _indeterminate(path, target=target, detail=str(exc)), claims
+        return _indeterminate_or_retain(path, previous, current, target=target, detail=str(exc)), claims
     except UnicodeError as exc:
         return (
             _inactive(
@@ -625,11 +628,17 @@ def _classify_fragment(
         )
 
     try:
+        rendered_module_ref: Path | str = (
+            metadata.module
+            if metadata.module.startswith(ssh_profile.BUILTIN_MODULE_PREFIX)
+            else sources["module"]
+        )
         expected = ssh_profile.render_fragment(
             registry,
             module,
             registry_path=sources["registry"],
-            module_path=sources["module"],
+            module_path=rendered_module_ref,
+            normalize_module=False,
         )
     except (KeyError, TypeError, ValueError) as exc:
         return (

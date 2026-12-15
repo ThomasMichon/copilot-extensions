@@ -930,6 +930,9 @@ class _FacadeOpsMixin:
         facade = cast("CoreV2SessionFacade", self)
         facade._closed = True
         errors: list[BaseException] = []
+        from agent_bridge.queued_resume import cancel_all_queued_resumes
+
+        await cancel_all_queued_resumes(facade._legacy)
         for drain_task in list(facade._drain_tasks):
             if not drain_task.done():
                 drain_task.cancel()

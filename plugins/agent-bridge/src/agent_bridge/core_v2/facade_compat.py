@@ -537,14 +537,14 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if db is None:
             raise RuntimeError("legacy database unavailable for managed message persistence")
         facade._ensure_db_session_row(db, record, sid)
-        fence_counts: dict[str, int] = facade.__dict__.setdefault("_exact_end_fence_counts", {})
         receipt = accept(
             db,
             sid,
             req,
-            reject_new=(lambda: fence_counts.get(sid, 0) > 0),
+            reject_reason=lambda: facade._managed_message_reject_reason(sid),
+            allow_starting=facade._is_starting(sid),
         )
-        if not receipt.get("duplicate"):
+        if not receipt.get("duplicate") and not facade._is_starting(sid):
             if background_tasks is not None and hasattr(background_tasks, "add_task"):
                 background_tasks.add_task(facade._wake_managed_message_drain, sid)
             else:
@@ -605,6 +605,8 @@ class _FacadeCompatMixin(_FacadeNativeCompatMixin):
         if record is None or record.state is SessionState.STOPPED:
             return
         sid = record.session_id
+        if facade._is_stopping(sid) or facade._is_starting(sid):
+            return
         db = facade._legacy_db()
         if db is None:
             return

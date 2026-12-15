@@ -15,10 +15,18 @@ from agent_procutil import no_window_flags
 from .agent_registry_common import (
     AgentConfig,
     AgentRegistryLoadError,
-    _PROJECTS_YAML_DEFAULT,
     parse_worktree_capability,
 )
+from .install_paths import worktrees_registry_dir
 from .topology import MachineConfig, SshEnvironment
+
+
+def _projects_yaml_path() -> Path:
+    override = os.environ.get("AGENT_WORKTREES_PROJECTS_YAML")
+    if override:
+        return Path(override).expanduser()
+    return worktrees_registry_dir() / "projects.yaml"
+
 
 if TYPE_CHECKING:
     from .agent_registry_resolver import AgentResolver
@@ -110,9 +118,7 @@ def discover_local_agents() -> dict[str, AgentConfig]:
         log.debug("pyyaml not available -- skipping local agent discovery")
         return {}
 
-    projects_path = Path(
-        os.environ.get("AGENT_WORKTREES_PROJECTS_YAML", _PROJECTS_YAML_DEFAULT)
-    ).expanduser()
+    projects_path = _projects_yaml_path()
     if not projects_path.exists():
         log.debug("projects.yaml not found at %s -- no local agents", projects_path)
         return {}
@@ -185,9 +191,7 @@ def load_elevated_projects() -> set[str]:
     except ImportError:
         return set()
 
-    projects_path = Path(
-        os.environ.get("AGENT_WORKTREES_PROJECTS_YAML", _PROJECTS_YAML_DEFAULT)
-    ).expanduser()
+    projects_path = _projects_yaml_path()
     if not projects_path.exists():
         return set()
     try:

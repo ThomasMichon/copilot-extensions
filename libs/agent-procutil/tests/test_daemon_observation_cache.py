@@ -189,3 +189,25 @@ def test_repeated_scans_larger_than_cache_reuse_existing_entries(
         rows = observe_instances(root, cache=cache)
         assert [row["instance_id"] for row in rows] == [path.stem for path in records]
         assert len(reads) == expected_reads
+
+
+def test_unselected_finished_flood_does_not_evict_kept_running_records(
+    registry: tuple[Path, list[Path]],
+) -> None:
+    root, reads = registry
+    running = [_record(root, number, "running") for number in range(1, 3)]
+    for number in range(10, 30):
+        _record(root, number, "finished")
+
+    def keep(record: dict[str, str]) -> bool:
+        return record["state"] != "finished"
+
+    cache = InspectionCache(max_entries=5)
+    first = observe_instances(root, keep=keep, cache=cache)
+    assert [row["instance_id"] for row in first] == [p.stem for p in running]
+
+    reads.clear()
+    second = observe_instances(root, keep=keep, cache=cache)
+    assert [row["instance_id"] for row in second] == [p.stem for p in running]
+    # Running records stay pinned in cache instead of being evicted by finished flood.
+    assert all(path not in reads for path in running)

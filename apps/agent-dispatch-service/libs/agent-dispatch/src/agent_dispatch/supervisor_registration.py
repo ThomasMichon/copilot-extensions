@@ -596,6 +596,19 @@ class Launcher(Protocol):
     def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle: ...
 
 
+def settle_exited_registration_instance(proc: object) -> None:
+    """Best-effort settle the instance record of an already-exited registration child."""
+    receipt = getattr(proc, "instance_receipt", None)
+    if receipt is None:
+        return
+    from agent_procutil.daemon_instances import cleanup_instance
+
+    try:
+        cleanup_instance(receipt, terminate=False)
+    except Exception:
+        pass
+
+
 class SubprocessLauncher:
     """Run argv as a windowless child, lexically pinning its supplied cwd."""
 

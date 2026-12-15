@@ -37,12 +37,20 @@ gate, machines, and option maps) and rejects source/runtime contract drift
 before publishing. Transport-specific schemas may extend the normalized record,
 but must preserve these base constraints.
 
-`emit-profile` stamps the canonical absolute registry and module paths into the
-fragment. Those files are the current transport/topology authority and must
-remain durable after emission. Operational commands compare the fragment with a
-fresh render from those sources; a confirmed missing, changed, malformed, or
+`emit-profile` stamps the canonical absolute registry path and durable module
+reference into the fragment (`builtin:<transport>` for in-box `agent-ssh`
+transports so fragments survive versioned snapshot pruning, and canonical
+absolute paths for external transport modules). Existing pre-change fragments
+stamped with literal absolute paths to in-box modules remain valid after
+upgrade until re-emitted. Because OpenSSH ignores `# agent-ssh-metadata`
+comments, live SSH connections are unaffected across upgrades and rollbacks;
+if a shared `~/.ssh/config.d` must also be audited by a pre-change `agent-ssh`
+reader or rolled back to one, re-run `emit-profile` on that older runtime to
+re-stamp absolute module paths. Operational commands compare the fragment with
+a fresh render from those sources; a confirmed missing, changed, malformed, or
 identity-mismatched source withdraws that managed alias from agent-ssh
-diagnostics. Source or registry I/O uncertainty retains only an unchanged
+diagnostics. Source or registry I/O uncertainty (including an unresolvable
+active payload for a `builtin:<transport>` reference) retains only an unchanged
 last-known fragment in a stateful process and never activates a fresh one.
 
 For `per-machine` registries, `emit-profile --target <alias>` takes a

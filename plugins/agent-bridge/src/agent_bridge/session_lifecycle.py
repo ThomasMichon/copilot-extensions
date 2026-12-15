@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any, cast
 
 from . import pending_stop, queued_recovery
+from .queued_resume import cancel_queued_resume, stopping_scope
 from .adopted_turn import hosted_turn_state as _hosted_turn_state
 from .adopted_turn import is_adopted, record_turn_state, turn_live
 from .interleave_points import checkpoint
@@ -487,7 +488,7 @@ class _SessionLifecycleMixin:
             try:
                 if exact:
                     await before_deadline(locks.enter_async_context(session._turn_start_lock))
-                # Fenced before the lifecycle wait; an admitted prompt drops on commit.
+                locks.enter_context(stopping_scope(session))  # register before lifecycle lock wait
                 fence = locks.enter_context(teardown_fence(session, defer_send=True))
                 await checkpoint("stop.fenced", session_id=session_id)
                 await before_deadline(locks.enter_async_context(session._lifecycle_lock))
@@ -763,10 +764,10 @@ class _SessionLifecycleMixin:
 
         if not force and session.has_active_background_tasks:
             raise SessionBusyError(session_id, session.active_background_tasks)
-
         from .remote_relationships import owned, end as end_relationship
         if owned(session):
             await end_relationship(self, session)
+            cancel_queued_resume(self, session_id)
             return
         # The whole end holds the session's launch lock (reusing an
         # end_session caller's hold), so no launch is indexed for it here
@@ -839,6 +840,7 @@ class _SessionLifecycleMixin:
         # commit compares it with durable state, so another bridge's launch is never reaped.
         rec = self._host_index.get(session_id) if self._host_index is not None else None
         fence.commit()
+        cancel_queued_resume(self, session_id)
         await self._quiesce_session(session, preserve_workspace=preserve_workspace)
         # Ending always retires its credential-relay supervisors (left running, they re-wake
         # a stopped CodeSpace). Under the launch lock they are this launch's.

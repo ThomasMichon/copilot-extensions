@@ -12,10 +12,12 @@ from .models import InboxEntryV2, TaskRecordV2
 
 @dataclass(frozen=True)
 class BridgeSessionRef:
-    """Handle returned by ``agent-bridge`` after keyed session creation/ensure."""
+    """Handle returned by ``agent-bridge`` after keyed session creation/ensure/resume."""
 
     session_id: str
     worktree_id: str | None = None
+    resume_queued: bool = False
+    state: str | None = None
 
 
 @dataclass(frozen=True)

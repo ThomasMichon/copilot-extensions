@@ -66,6 +66,25 @@ def uses_legacy_install_dir(path: Path | None = None) -> bool:
     return normalized_path(candidate) == normalized_path(legacy_install_dir())
 
 
+def uses_application_install_dir(path: Path | None = None) -> bool:
+    """Whether ``path`` resolves to a standalone application-footprint root."""
+    candidate = (install_dir() if path is None else path).expanduser()
+    return (
+        candidate.is_absolute()
+        and candidate.name == "agent-bridge"
+        and candidate.parent.name == "apps"
+        and candidate.parent.parent != candidate.parent
+    )
+
+
+def worktrees_registry_dir(path: Path | None = None) -> Path:
+    """The Worktrees registry directory paired with this installation."""
+    candidate = (install_dir() if path is None else path).expanduser()
+    if uses_application_install_dir(candidate):
+        return candidate.parent.parent / "registry"
+    return Path.home() / ".agent-worktrees"  # marketplace-isolation: allow registry
+
+
 def installation_suffix(path: Path | None = None) -> str:
     """Stable short suffix for non-legacy install roots, empty for legacy."""
     candidate = install_dir() if path is None else path
