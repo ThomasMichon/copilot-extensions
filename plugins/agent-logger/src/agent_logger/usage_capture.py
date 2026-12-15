@@ -20,9 +20,10 @@ from agent_logger.usage_sqlite import (
 from agent_logger.usage_transcript import read_transcript_usage
 
 # Enumeration ceiling for session-state directories. Long-lived workstations
-# can accumulate >10k live sessions before cold compaction runs; per-pass work
-# remains strictly bounded by CAPTURE_BATCH_SIZE, MAX_CAPTURE_BYTES, and
-# capture_order rotation.
+# can accumulate >10k live sessions before cold compaction runs. SQLite reads
+# execute in CAPTURE_BATCH_SIZE batches (up to ceil(MAX_SESSIONS / 32) queries
+# before recursive row/time-limit splitting); MAX_CAPTURE_BYTES bounds
+# transcript bytes read per pass and capture_order rotates the starting session.
 MAX_SESSIONS = 100_000
 CAPTURE_BATCH_SIZE = 32
 MAX_CAPTURE_BYTES = 256 * 1024 * 1024

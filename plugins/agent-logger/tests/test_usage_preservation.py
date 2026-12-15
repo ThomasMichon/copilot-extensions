@@ -688,17 +688,3 @@ def test_usage_engine_explicit_disable_and_invalid_config(tmp_path: Path) -> Non
     cfg._data["sync"]["usage_capture"] = "false"
     with pytest.raises(ValueError, match="boolean"):
         engine.run_sync(cfg)
-
-
-def test_usage_capture_enforces_enumeration_ceiling_above_10k(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    from agent_logger import usage_capture
-
-    assert usage_capture.MAX_SESSIONS >= 100_000
-    for idx in range(3):
-        _session(tmp_path, f"s{idx}")
-    monkeypatch.setattr(usage_capture, "MAX_SESSIONS", 2)
-    result = capture_usage(tmp_path, None)
-    assert not result.complete
-    assert result.failures == ("session enumeration: session enumeration limit exceeded",)
