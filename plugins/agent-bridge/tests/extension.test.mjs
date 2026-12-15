@@ -147,15 +147,15 @@ test("activateBridgeExtension registers against migrated app-footprint daemon de
     assert.equal(reg.auth, "Bearer migrated-app-tok");
     assert.equal(received.legacy.length, 0, "must not register against stale legacy daemon");
 
-    // Terminate and await the fixture subprocess before tearing down servers so no
-    // surviving timers or exit handlers can run outside the fixture environment.
-    child.kill();
+    // Force-terminate and await the fixture subprocess before tearing down servers so
+    // POSIX SIGTERM handlers cannot keep the runner alive or run outside the fixture env.
+    child.kill("SIGKILL");
     await childExit;
     child = null;
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) {
       const exitWait = new Promise((resolve) => child.once("exit", resolve));
-      child.kill();
+      child.kill("SIGKILL");
       await exitWait;
     }
     await new Promise((r) => legacySrv.server.close(r));

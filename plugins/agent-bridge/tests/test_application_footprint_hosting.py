@@ -198,6 +198,18 @@ def test_application_footprint_provider_discovery_uses_migrated_registry_and_cac
         assert "session-fetch" in cold_stores.manifests
         assert scan_cold_store_registry(use_cache=True) is cold_stores
 
+        # Same-home AGENT_HOME still uses <suite>/registry on an app-footprint install.
+        monkeypatch.setenv("AGENT_HOME", str(home))
+        provider_sources.clear_provider_discovery_cache()
+        cold_store_sources.clear_cold_store_discovery_cache()
+        assert "example" in scan_provider_registry(use_cache=True).manifests
+        assert "session-fetch" in scan_cold_store_registry(use_cache=True).manifests
+
+        # Only a foreign AGENT_HOME acts as a sandbox override.
+        monkeypatch.setenv("AGENT_HOME", str(tmp_path / "sandbox-home"))
+        assert "example" not in scan_provider_registry(use_cache=True).manifests
+        monkeypatch.setenv("AGENT_HOME", str(home))
+
         # Editing <suite>/registry/projects.yaml must invalidate the cache for both readers.
         projects_yaml.write_text("projects: {}\n", encoding="utf-8")
         future = time.time() + 5.0

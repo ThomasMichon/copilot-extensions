@@ -71,13 +71,16 @@ def _stat_token(path: Path) -> tuple[str, bool, int, int]:
 
 def selected_worktrees_registry_dir() -> Path:
     """The Worktrees registry root shared by activation discovery and cache invalidation."""
-    wt_home = os.environ.get("AGENT_WORKTREES_HOME")
+    from .install_paths import normalized_path, worktrees_registry_dir
+
+    wt_home = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
     if wt_home:
         return Path(wt_home).expanduser()
-    if os.environ.get("AGENT_HOME"):
-        return Path(os.environ["AGENT_HOME"]).expanduser() / ".agent-worktrees"
-    from .install_paths import worktrees_registry_dir
-
+    agent_home = os.environ.get("AGENT_HOME", "").strip()
+    if agent_home:
+        agent_home_path = Path(agent_home).expanduser()
+        if normalized_path(agent_home_path) != normalized_path(Path.home()):
+            return agent_home_path / ".agent-worktrees"
     return worktrees_registry_dir()
 
 
