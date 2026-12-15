@@ -611,6 +611,17 @@ def test_exclude_authors_filters_query_baseline_and_events_and_enforces_immutabl
     })
     assert same["subscription"]["registration_id"] == reg_id
 
+    # GitHub [bot] suffix accepts uppercase variants and canonicalizes to lowercase.
+    bot_sub = execute(selected, "reader", "subscribe", {
+        "request_id": "bot-sub", "ttl": 3600,
+        "exclude_authors": ["DEPENDABOT[BOT]"],
+    })
+    assert bot_sub["subscription"]["request"]["exclude_authors"] == ["dependabot[bot]"]
+    assert execute(selected, "reader", "subscribe", {
+        "request_id": "bot-sub", "ttl": 3600,
+        "exclude_authors": ["dependabot[bot]"],
+    })["subscription"]["registration_id"] == bot_sub["subscription"]["registration_id"]
+
     # Changed exclude_authors under the same request_id conflicts.
     with pytest.raises(RepositoryRequestConflict):
         execute(selected, "reader", "subscribe", {

@@ -100,6 +100,19 @@ def test_local_client_refuses_exclude_authors_when_peer_omits_capability(
     assert calls == [("GET", "capabilities")]
 
 
+def test_async_client_freezes_and_detaches_exclude_authors_list() -> None:
+    from agent_pull_requests_service.async_local_client import _freeze_request
+
+    authors = ["Maintainer-B", "dependabot[BOT]"]
+    frozen = _freeze_request({"exclude_authors": authors, "limit": 10})
+    authors.append("mutated-later")
+    assert frozen == {"exclude_authors": ["Maintainer-B", "dependabot[BOT]"], "limit": 10}
+    with pytest.raises(LocalClientError):
+        _freeze_request({"exclude_authors": ["a"] * 65})
+    with pytest.raises(LocalClientError):
+        _freeze_request({"other_list": ["a"]})
+
+
 @pytest.mark.skipif(sys.platform != "linux", reason="Linux local transport")
 @pytest.mark.parametrize("phase", ["capabilities", "events", "acknowledge"])
 def test_original_deadline_bounds_every_actual_local_http_phase(tmp_path: Path, phase: str) -> None:

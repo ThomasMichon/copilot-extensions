@@ -26,7 +26,7 @@ def normalize_exclude_authors(value: object, provider: str) -> tuple[str, ...]:
         return ()
     if not isinstance(value, list) or len(value) > MAX_EXCLUDE_AUTHORS:
         raise ValueError("exclude_authors must be a bounded list of actor logins")
-    suffix = r"(?:\[bot\])?" if provider == "github" else ""
+    suffix = r"(?:\[[Bb][Oo][Tt]\])?" if provider == "github" else ""
     pattern = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*" + suffix)
     seen: set[str] = set()
     for item in value:
