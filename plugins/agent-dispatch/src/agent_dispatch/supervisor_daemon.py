@@ -73,7 +73,7 @@ from .registrations import RegistrationKind
 from .supervisor_lifecycle import Invocation, daemon_audit
 from .supervisor_reconcile import BoundedReconciliation
 from .supervisor_cycle_reconcile import SupervisorCycleReconciliation
-from .supervisor_native_lifecycle import NativeOwnershipUnconfirmed, native_restart_unit, request_native_restart
+from .supervisor_native_lifecycle import NativeOwnershipUnconfirmed, native_restart_unit as native_restart_unit, request_native_restart
 from .supervisor_registration import (  # noqa: F401 -- re-exported below
     DesiredRegistrationSet,
     Launcher,
@@ -84,7 +84,7 @@ from .supervisor_registration import (  # noqa: F401 -- re-exported below
     SubprocessLauncher, UnsupportedKind, settle_exited_registration_instance,
     _SELF_UPDATE_DEFAULT_COOLDOWN_S,
     _SELF_UPDATE_DEFAULT_POLL_S,
-    _is_connection_error,
+    _is_connection_error, _is_coordinator_demoted,
     _lane_flags,
     _runtime_equivalence_fingerprint,
     _self_update_settings,
@@ -1958,6 +1958,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     with contextlib.suppress(Exception):
                         close()
                 return False
+        self._self_update_last_check = float("-inf")
         log.info("re-resolved coordinator endpoint after a connection failure")
         return True
 
@@ -2016,7 +2017,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     if self._maybe_self_update():
                         self.self_update_triggered = True
                         break
-                    self.sleep(self.poll_interval)
+                    self.sleep(min(self.poll_interval, 1.0))
                     continue
                 from .diagnostic_logs import maintain_file_logging
                 maintain_file_logging()
@@ -2073,9 +2074,6 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     if on_cycle is not None:
                         on_cycle(summary)
                     cycle_finished = True
-                    if self._maybe_self_update():
-                        self.self_update_triggered = True
-                        break
                 except KeyboardInterrupt:
                     break
                 except CompanionIndeterminate:
@@ -2086,10 +2084,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                         try:
                             on_cycle_failure(cycle_id)
                         except Exception as failure_error:
-                            log.error(
-                                "supervisor cycle failure status could not be published (%s)",
-                                type(failure_error).__name__,
-                            )
+                            log.error("supervisor cycle failure status could not be published (%s)", type(failure_error).__name__)
                     log.warning("supervisor reconcile cycle is indeterminate")
                 except Exception as exc:  # pragma: no cover -- never die on a blip
                     if (
@@ -2104,16 +2099,19 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                                 type(failure_error).__name__,
                             )
                     log.exception("supervisor reconcile cycle failed")
-                    # A connection-level failure most likely means the coordinator
-                    # restarted onto a new ephemeral port; re-resolve its endpoint
-                    # so the next tick reconnects instead of wedging forever.
-                    if _is_connection_error(exc):
+                    if _is_connection_error(exc) or _is_coordinator_demoted(exc):
                         self._reconnect()
+                from .supervisor_source import try_self_update, wait_or_handoff
+                if try_self_update(self):
+                    self.self_update_triggered = True
+                    break
                 if once:
                     break
                 try:
                     interval = min(self.poll_interval, 5.0) if self.pool_publication_enabled else self.poll_interval
-                    self.sleep(interval)
+                    if wait_or_handoff(self, interval):
+                        self.self_update_triggered = True
+                        break
                 except KeyboardInterrupt:
                     break
         finally:
