@@ -195,7 +195,7 @@ def test_source_start_captures_service_environment_once_before_both_services(tmp
         return 0
 
     monkeypatch.setattr(coordinator_cli, "_cmd_cutover", coordinator)
-    monkeypatch.setattr(source_start, "ensure_supervisor", lambda _root, *, plan, **_kwargs: calls.append(plan.env))
+    monkeypatch.setattr(source_start, "ensure_supervisor", lambda _root, *, plan: calls.append(plan.env))
     assert source_start.command(argparse.Namespace(json=True)) == 0
     assert calls == ["production", "production"]
     assert "AGENT_DISPATCH_ENV" not in os.environ

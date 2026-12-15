@@ -619,32 +619,9 @@ def supervisor_plan(
     )
 
 
-def _unconfirmed_readiness_detail(
-    *,
-    elapsed: float,
-    lock: Path,
-    status: dict[str, Any] | None,
-    child: Any,
-    read_prepared_pid: Callable[[], int | None],
-) -> str:
-    from .single_instance import is_locked, read_holder_pid
-
-    locked = is_locked(lock)
-    holder_pid = read_holder_pid(lock) if locked else None
-    status_version = status.get("runtime_version") if isinstance(status, dict) else None
-    cycle_state = status.get("cycle_state") if isinstance(status, dict) else None
-    try:
-        prepared_pid = read_prepared_pid()
-    except Exception:
-        prepared_pid = None
-    candidate_pid = getattr(child, "pid", None) if child is not None else None
-    candidate_exit = child.poll() if child is not None else None
-    return (
-        f"elapsed={elapsed:.1f}s, locked={locked}, holder_pid={holder_pid}, "
-        f"status_version={status_version}, cycle_state={cycle_state}, "
-        f"prepared_pid={prepared_pid}, candidate_pid={candidate_pid}, "
-        f"candidate_exit={candidate_exit}"
-    )
+_SUPERVISOR_READINESS_TIMEOUT_S = 60.0
+_SUPERVISOR_WARM_HANDOFF_GRACE_S = 45.0
+_SUPERVISOR_FALLBACK_TAKEOVER_WINDOW_S = 15.0
 
 
 def ensure_supervisor(
@@ -657,7 +634,13 @@ def ensure_supervisor(
     from .supervisor_status_io import (
         completed_cycle_ready, first_cycle_pending, read_status, runtime_status_path,
     )
-    from .supervisor_source import effective_settings, read_prepared, spawn_candidate
+    from .supervisor_source import (
+        effective_settings,
+        read_prepared,
+        retire_superseded_predecessor,
+        spawn_candidate,
+        unconfirmed_readiness_detail,
+    )
     from .client_authority import supervisor_authority_target, target_cli_args
 
     if plan is _UNPLANNED:
@@ -729,38 +712,58 @@ def ensure_supervisor(
     )
     effective_settings_for = cast(Callable[[argparse.Namespace], dict[str, Any]], effective_settings)
     expected_settings = effective_settings_for(args)
-    criteria = (
-        {"expected": {"settings": expected_settings, "profile_binding": binding.preparation()}}
-        if binding is not None else {}
+    expected_criteria: dict[str, Any] | None = (
+        {"settings": expected_settings, "profile_binding": binding.preparation()}
+        if binding is not None else None
     )
     child = None
-    prepared = read_prepared(root, __version__, scope, authority=authority, **criteria)
+    spawned = False
+    prepared = read_prepared(root, __version__, scope, authority=authority, expected=expected_criteria)
     if prepared is not None and prepared.get("settings") != expected_settings:
         raise RuntimeError("selected supervisor effective settings do not match startup plan")
-    should_spawn = False
-    if prepared is None:
-        if not is_locked(lock):
-            should_spawn = True
-        else:
-            initial_status, initial_error = read_status(runtime_status_path(scope))
-            if (
-                initial_error is None
-                and isinstance(initial_status, dict)
-                and isinstance(initial_status.get("runtime_version"), str)
-                and initial_status.get("runtime_version") != __version__
-            ):
-                should_spawn = True
-    if should_spawn:
-        spawn_candidate_for = cast(Callable[..., Any], spawn_candidate)
+    spawn_candidate_for = cast(Callable[..., Any], spawn_candidate)
+
+    def _maybe_spawn_candidate(observed_status: dict[str, Any] | None) -> None:
+        nonlocal child, spawned
+        if spawned:
+            return
+        warranted = not is_locked(lock) or (
+            isinstance(observed_status, dict)
+            and isinstance(observed_status.get("runtime_version"), str)
+            and observed_status.get("runtime_version") != __version__
+        )
+        if not warranted:
+            return
+        existing = read_prepared(root, __version__, scope, authority=authority, expected=expected_criteria)
+        if existing is not None:
+            if existing.get("settings") != expected_settings:
+                raise RuntimeError("selected supervisor effective settings do not match startup plan")
+            return
         child = spawn_candidate_for(
             sys.executable, argv, root=root, version=__version__,
             **({"profile_binding": binding.environment()} if binding is not None else {}),
         )
+        spawned = True
+
+    if prepared is None:
+        if not is_locked(lock):
+            child = spawn_candidate_for(
+                sys.executable, argv, root=root, version=__version__,
+                **({"profile_binding": binding.environment()} if binding is not None else {}),
+            )
+            spawned = True
+        else:
+            initial_status, initial_error = read_status(runtime_status_path(scope))
+            if initial_error is None:
+                _maybe_spawn_candidate(initial_status)
     started = time.monotonic()
-    deadline = started + 60.0
+    warm_deadline = started + _SUPERVISOR_WARM_HANDOFF_GRACE_S
+    deadline = started + _SUPERVISOR_READINESS_TIMEOUT_S
+    fallback_attempted = False
+    fallback_retired = False
 
     def _current_prepared_pid() -> int | None:
-        candidate = read_prepared(root, __version__, scope, authority=authority, **criteria)
+        candidate = read_prepared(root, __version__, scope, authority=authority, expected=expected_criteria)
         candidate_gen = candidate.get("generation") if isinstance(candidate, dict) else None
         candidate_pid = candidate_gen.get("pid") if isinstance(candidate_gen, dict) else None
         return candidate_pid if type(candidate_pid) is int else None
@@ -777,11 +780,14 @@ def ensure_supervisor(
                 time.sleep(0.1)
                 continue
             raise RuntimeError(f"supervisor readiness observation is unavailable: {error}")
+        if not spawned:
+            _maybe_spawn_candidate(status)
         if status is None:
             if time.monotonic() >= deadline:
-                detail = _unconfirmed_readiness_detail(
+                detail = unconfirmed_readiness_detail(
                     elapsed=time.monotonic() - started, lock=lock, status=None,
                     child=child, read_prepared_pid=_current_prepared_pid,
+                    fallback_attempted=fallback_attempted, fallback_retired=fallback_retired,
                 )
                 raise RuntimeError(
                     f"selected supervisor native application readiness remains unconfirmed ({detail})"
@@ -802,7 +808,7 @@ def ensure_supervisor(
                 pending = pending_on_timeout and first_cycle_pending(status)
                 if ready or (time.monotonic() >= deadline and pending):
                     prepared = read_prepared(
-                        root, __version__, scope, authority=authority, pid=pid, **criteria,
+                        root, __version__, scope, authority=authority, pid=pid, expected=expected_criteria,
                     )
                     if prepared is not None and prepared["generation"]["pid"] == pid:
                         if prepared.get("settings") != expected_settings:
@@ -823,27 +829,36 @@ def ensure_supervisor(
                         "Source supervisor's first cycle failed before readiness was confirmed"
                     )
             elif (
-                time.monotonic() >= deadline
-                and pending_on_timeout
+                pending_on_timeout
+                and not fallback_attempted
+                and time.monotonic() >= warm_deadline
+                and isinstance(status.get("runtime_version"), str)
                 and status.get("runtime_version") != __version__
+                and isinstance(pid, int) and pid > 0
                 and birth and generation.get("start_token") == birth
                 and is_locked(lock) and read_holder_pid(lock) == pid
             ):
                 ready_candidate = read_prepared(
-                    root, __version__, scope, authority=authority, exclude_pid=pid, **criteria,
+                    root, __version__, scope, authority=authority, exclude_pid=pid, expected=expected_criteria,
                 )
                 if ready_candidate is not None:
                     if ready_candidate.get("settings") != expected_settings:
                         raise RuntimeError("selected supervisor effective settings do not match startup plan")
-                    print(
-                        "WARNING: The selected supervisor is prepared and waiting for the previous generation to release its lock.",
-                        file=sys.stderr,
+                    fallback_attempted = True
+                    fallback_retired = retire_superseded_predecessor(
+                        root, scope, status["runtime_version"], pid, birth,
                     )
-                    return {"status": "handoff-pending", "pid": ready_candidate["generation"]["pid"]}
+                    if fallback_retired:
+                        deadline = max(
+                            deadline,
+                            time.monotonic() + _SUPERVISOR_FALLBACK_TAKEOVER_WINDOW_S,
+                        )
+                        continue
         if time.monotonic() >= deadline:
-            detail = _unconfirmed_readiness_detail(
+            detail = unconfirmed_readiness_detail(
                 elapsed=time.monotonic() - started, lock=lock, status=status,
                 child=child, read_prepared_pid=_current_prepared_pid,
+                fallback_attempted=fallback_attempted, fallback_retired=fallback_retired,
             )
             raise RuntimeError(
                 f"selected supervisor native application readiness remains unconfirmed ({detail})"

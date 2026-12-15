@@ -228,7 +228,7 @@ def test_source_start_pending_requires_a_current_running_first_cycle(
             )
 
 
-@pytest.mark.parametrize("status_state", ["older-version", "io-error"])
+@pytest.mark.parametrize("status_state", ["older-version", "recovered-after-io-error", "io-error"])
 def test_ensure_supervisor_proactively_spawns_only_for_confirmed_older_lock_holder(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status_state: str,
 ) -> None:
@@ -252,52 +252,69 @@ def test_ensure_supervisor_proactively_spawns_only_for_confirmed_older_lock_hold
     monkeypatch.setattr(supervisor_source, "spawn_candidate", fake_spawn)
     clock = [0.0]
 
-    def sleep(_duration: float) -> None:
-        clock[0] = 60.0
+    def sleep(duration: float) -> None:
+        clock[0] += duration if clock[0] < 1.0 else 60.0
 
     monkeypatch.setattr(
         source_start, "time",
         SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep),
     )
-    if status_state == "older-version":
-        monkeypatch.setattr(supervisor_status_io, "read_status", lambda _path: ({
+    reads = [0]
+
+    def read_status(_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+        reads[0] += 1
+        if status_state == "io-error":
+            return None, "status-read-unavailable"
+        if status_state == "recovered-after-io-error" and reads[0] <= 2:
+            return None, "status-read-unavailable"
+        return {
             "generation": {"pid": 700, "start_token": "old-birth"},
             "runtime_version": "0.1.0-old",
             "cycle_state": "failed",
-        }, None))
-        with pytest.raises(RuntimeError, match=r"native application readiness remains unconfirmed") as exc:
-            source_start.ensure_supervisor(tmp_path, plan=plan)
-        assert spawned == ["spawned"]
-        text = str(exc.value)
-        assert "elapsed=60.0s" in text
-        assert "holder_pid=700" in text
-        assert "status_version=0.1.0-old" in text
-        assert "candidate_pid=701" in text
-    else:
-        monkeypatch.setattr(
-            supervisor_status_io, "read_status", lambda _path: (None, "status-read-unavailable"),
-        )
+        }, None
+
+    monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
+    if status_state == "io-error":
         with pytest.raises(RuntimeError, match="status-read-unavailable"):
             source_start.ensure_supervisor(tmp_path, plan=plan)
         assert spawned == []
+    else:
+        with pytest.raises(RuntimeError, match=r"native application readiness remains unconfirmed") as exc:
+            source_start.ensure_supervisor(tmp_path, plan=plan)
+        # Must spawn once even when initial status reads were unavailable, never duplicating.
+        assert spawned == ["spawned"]
+        text = str(exc.value)
+        assert "holder_pid=700" in text
+        assert "status_version=0.1.0-old" in text
+        assert "candidate_pid=701" in text
 
 
-@pytest.mark.parametrize("allow_pending", [True, False])
-def test_ensure_supervisor_pending_accepts_prepared_candidate_behind_live_predecessor(
+@pytest.mark.parametrize("outcome", ["takeover-ready", "retire-refused", "strict-no-retire"])
+def test_ensure_supervisor_non_cooperating_predecessor_uses_bounded_identity_fallback(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    allow_pending: bool,
+    outcome: str,
 ) -> None:
+    """When a predecessor never withdraws (e.g. AGENT_DISPATCH_SUPERVISOR_SELF_UPDATE=0),
+    ensure_supervisor never reports false success: under pending_on_timeout=True it
+    performs bounded identity-scoped fallback retirement once the incoming candidate is
+    prepared and confirms actual incoming activation, or fails closed if retirement fails."""
     from agent_dispatch import companion, config, single_instance, source_start, supervisor_source
     from agent_dispatch import supervisor_status_io
+    from agent_dispatch import __version__
 
     plan = _configured_plan(monkeypatch, tmp_path)
     settings: dict[str, Any] = {"fixture": "settings"}
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
     monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
     monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
-    monkeypatch.setattr(single_instance, "read_holder_pid", lambda _: 700)
+    retired = [False]
+    retire_calls: list[tuple[str, int, str]] = []
+
+    def holder_pid(_lock: Path) -> int:
+        return 701 if (retired[0] and outcome == "takeover-ready") else 700
+
+    monkeypatch.setattr(single_instance, "read_holder_pid", holder_pid)
     monkeypatch.setattr(
         companion, "process_start_token",
         lambda pid: "old-birth" if pid == 700 else "new-birth",
@@ -306,28 +323,61 @@ def test_ensure_supervisor_pending_accepts_prepared_candidate_behind_live_predec
         supervisor_source, "read_prepared",
         lambda _root, *_a, **_k: {"generation": {"pid": 701}, "settings": settings},
     )
+
+    def fake_retire(
+        _root: Path, _scope: str, old_ver: str, pid: int, token: str,
+    ) -> bool:
+        retire_calls.append((old_ver, pid, token))
+        if outcome == "takeover-ready":
+            retired[0] = True
+            return True
+        return False
+
+    monkeypatch.setattr(supervisor_source, "retire_superseded_predecessor", fake_retire)
     clock = [0.0]
 
     def sleep(_duration: float) -> None:
-        clock[0] = 60.0
+        clock[0] = 45.0 if clock[0] < 45.0 else clock[0] + 15.0
 
     monkeypatch.setattr(
         source_start, "time",
         SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep),
     )
-    monkeypatch.setattr(supervisor_status_io, "read_status", lambda _path: ({
-        "generation": {"pid": 700, "start_token": "old-birth"},
-        "runtime_version": "0.1.0-old",
-        "cycle_state": "completed",
-    }, None))
 
-    if allow_pending:
+    def read_status(_path: Path) -> tuple[dict[str, Any], None]:
+        if retired[0] and outcome == "takeover-ready":
+            return {
+                "generation": {"pid": 701, "start_token": "new-birth"},
+                "runtime_version": __version__,
+                "cycle_id": 1,
+                "cycle_started_at": 1.0,
+                "updated_at": 2.0,
+                "cycle_state": "completed",
+                "first_cycle_failed": False,
+            }, None
+        return {
+            "generation": {"pid": 700, "start_token": "old-birth"},
+            "runtime_version": "0.1.0-old",
+            "cycle_state": "completed",
+        }, None
+
+    monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
+
+    if outcome == "takeover-ready":
         assert source_start.ensure_supervisor(
             tmp_path, plan=plan, pending_on_timeout=True,
-        ) == {"status": "handoff-pending", "pid": 701}
-        assert "waiting for the previous generation to release its lock" in capsys.readouterr().err
+        ) == {"status": "ready", "pid": 701}
+        assert retire_calls == [("0.1.0-old", 700, "old-birth")]
+    elif outcome == "retire-refused":
+        with pytest.raises(RuntimeError, match="native application readiness remains unconfirmed") as exc:
+            source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True)
+        assert retire_calls == [("0.1.0-old", 700, "old-birth")]
+        text = str(exc.value)
+        assert "fallback_attempted=True" in text
+        assert "fallback_retired=False" in text
+        assert "holder_pid=700" in text
     else:
         with pytest.raises(RuntimeError, match="native application readiness remains unconfirmed") as exc:
             source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=False)
+        assert retire_calls == []
         assert "prepared_pid=701" in str(exc.value)
-        assert "holder_pid=700" in str(exc.value)

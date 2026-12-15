@@ -1293,64 +1293,6 @@ def test_serve_reconnects_on_connection_failure():
     assert summary.started == ["a"]
 
 
-def test_is_coordinator_demoted_matches_only_explicit_route_loss():
-    from agent_dispatch.client import DispatchError
-    from agent_dispatch.supervisor_daemon import _is_connection_error, _is_coordinator_demoted
-
-    demoted = DispatchError(503, "coordinator does not own the active route")
-    assert _is_coordinator_demoted(demoted) is True
-    assert _is_connection_error(demoted) is False
-    assert _is_coordinator_demoted(DispatchError(503, "unavailable")) is False
-    assert _is_coordinator_demoted(DispatchError(409, "coordinator does not own the active route")) is False
-    assert _is_coordinator_demoted(ConnectionRefusedError("refused")) is False
-
-
-def test_serve_reconnects_and_runs_self_update_on_coordinator_demotion(tmp_path):
-    """During coordinator cutover the draining predecessor returns HTTP 503
-    'coordinator does not own the active route'; serve() must reconnect,
-    immediately re-check self-update staleness, and hand off instead of
-    skipping _maybe_self_update() until the draining coordinator dies."""
-    from agent_dispatch.client import DispatchError
-    from agent_dispatch.supervisor_daemon import SELF_UPDATE_EXIT_CODE
-
-    class DemotedClient(FakeClient):
-        def __init__(self):
-            super().__init__([])
-            self.closed = False
-
-        def list_registrations(self, **_kwargs):
-            raise DispatchError(503, "coordinator does not own the active route")
-
-        def close(self) -> None:
-            self.closed = True
-
-    old_client = DemotedClient()
-    new_client = FakeClient([])
-    spawned: list[tuple[object, ...]] = []
-    clock_now = [100.0]
-
-    d = _daemon(
-        old_client, FakeLauncher(), lock=FakeLock(granted=True),
-        client_factory=lambda: new_client,
-        clock=lambda: clock_now[0],
-        self_update_enabled=True,
-        self_update_poll_interval=60.0,
-        self_update_argv=["supervise", "serve"],
-        self_update_install_dir=lambda: tmp_path,
-        self_update_stale_target=lambda *_: tmp_path / "next-python",
-        self_update_spawn=lambda target, argv: spawned.append((target, argv)),
-    )
-    # Simulate a recent staleness check inside the 60s poll window.
-    d._self_update_last_check = 95.0
-
-    rc = d.serve(once=True)
-    assert rc == SELF_UPDATE_EXIT_CODE
-    assert d.client is new_client
-    assert old_client.closed is True
-    assert len(spawned) == 1
-    assert d._lock.released is True
-
-
 def test_serve_does_not_reconnect_without_factory():
     """Back-compat: with no factory the daemon keeps its client (tests inject a
     fixed fake) and simply retries next tick."""

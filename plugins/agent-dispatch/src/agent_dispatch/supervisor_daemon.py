@@ -73,7 +73,7 @@ from .registrations import RegistrationKind
 from .supervisor_lifecycle import Invocation, daemon_audit
 from .supervisor_reconcile import BoundedReconciliation
 from .supervisor_cycle_reconcile import SupervisorCycleReconciliation
-from .supervisor_native_lifecycle import NativeOwnershipUnconfirmed, native_restart_unit, request_native_restart
+from .supervisor_native_lifecycle import NativeOwnershipUnconfirmed, native_restart_unit as native_restart_unit, request_native_restart
 from .supervisor_registration import (  # noqa: F401 -- re-exported below
     DesiredRegistrationSet,
     Launcher,
