@@ -19,6 +19,10 @@ from zdd.routing import Endpoint
 from .serving_reconcile import ServingReconcileError
 
 log = logging.getLogger("agent-bridge")
+# Fresh Windows .venv slots can take ~35-45s to import FastAPI/uvicorn and
+# publish active.json on cold start; 90s covers cold startup while staying
+# well inside the 180s application start callback budget.
+DEFAULT_SOURCE_START_TIMEOUT_S = 90.0
 
 
 async def complete_source_start(
@@ -141,7 +145,7 @@ def _healthy_selected(
 
 
 def start_selected_source(
-    *, timeout: float = 30.0, selection_root: Path | None = None,
+    *, timeout: float = DEFAULT_SOURCE_START_TIMEOUT_S, selection_root: Path | None = None,
     selection_version: str | None = None,
 ) -> bool:
     from . import __version__
@@ -156,16 +160,37 @@ def start_selected_source(
         return False
     if _healthy_selected(core, __version__):
         return True
-    deadline = time.monotonic() + timeout
+    started = time.monotonic()
+    deadline = started + timeout
 
-    def wait(*, pid: int | None = None, port: int | None = None) -> bool:
+    def wait(*, pid: int | None = None, port: int | None = None, handle: Any = None) -> bool:
+        poll = getattr(handle, "poll", None)
         while time.monotonic() < deadline:
             _check_selection(root, selected)
             if core._active_endpoint_is_forward():
                 return False
             if _healthy_selected(core, __version__, pid=pid, port=port):
                 return True
+            exit_code = poll() if callable(poll) else None
+            if exit_code is not None:
+                if _healthy_selected(core, __version__, pid=pid, port=port):
+                    return True
+                elapsed = max(0.0, time.monotonic() - started)
+                print(
+                    "agent-bridge: selected source generation exited before becoming ready "
+                    f"(pid={pid}, port={port}, exit_code={exit_code}, elapsed={elapsed:.1f}s)",
+                    file=sys.stderr,
+                )
+                return False
             time.sleep(0.25)
+        exit_code = poll() if callable(poll) else None
+        elapsed = max(0.0, time.monotonic() - started)
+        print(
+            "agent-bridge: selected source generation did not become ready within "
+            f"{timeout:.1f}s (pid={pid}, port={port}, elapsed={elapsed:.1f}s, "
+            f"child_exit_code={exit_code})",
+            file=sys.stderr,
+        )
         return False
 
     config_dir()
@@ -189,7 +214,7 @@ def start_selected_source(
             [*core._daemon_launch_argv(), "--port", str(port)],
             display="agent-bridge selected source generation", contained_last_resort=False,
         )
-        return wait(pid=handle.pid, port=port)
+        return wait(pid=handle.pid, port=port, handle=handle)
     finally:
         core._release_ensure_lock(fd)
 
