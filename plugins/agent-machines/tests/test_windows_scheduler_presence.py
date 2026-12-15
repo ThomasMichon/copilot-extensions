@@ -36,8 +36,12 @@ public class TaskPresenceFixture {
     void Fail(string stage) {
         Console.Error.WriteLine(stage);
         if (Stage != stage) return;
-        if (Failure == "managed")
-            throw new FileNotFoundException("controlled managed failure");
+        if (Failure == "marshaled_not_found")
+            throw new FileNotFoundException("controlled COM-marshaled absence");
+        if (Failure == "managed_file")
+            throw new FileNotFoundException("controlled managed file failure", "missing.dll");
+        if (Failure == "managed_io")
+            throw new IOException("controlled managed IO failure");
         throw new COMException("controlled COM failure", Int32.Parse(Failure));
     }
     public void Connect() { Fail("connect"); }
@@ -103,8 +107,11 @@ def run_presence(
     )
 
 
-def test_only_exact_task_file_not_found_reports_absence(powershell: str) -> None:
-    result = run_presence(powershell, stage="task", failure="-2147024894")
+@pytest.mark.parametrize("failure", ["-2147024894", "marshaled_not_found"])
+def test_only_exact_task_file_not_found_reports_absence(
+    powershell: str, failure: str,
+) -> None:
+    result = run_presence(powershell, stage="task", failure=failure)
     assert result.returncode == 0, result.stderr
     assert json.loads(result.stdout) == {
         "present": False, "task_name": "Example task", "task_path": "\\",
@@ -116,8 +123,11 @@ def test_only_exact_task_file_not_found_reports_absence(powershell: str) -> None
 @pytest.mark.parametrize(("stage", "failure"), [
     ("activate", "-2147024894"), ("connect", "-2147024894"),
     ("folder", "-2147024894"), ("path", "-2147024894"),
+    ("connect", "marshaled_not_found"), ("folder", "marshaled_not_found"),
+    ("path", "marshaled_not_found"),
     ("task", "-2147024891"), ("task", "-2147024893"),
-    ("task", "-2147024773"), ("task", "-2147467259"), ("task", "managed"),
+    ("task", "-2147024773"), ("task", "-2147467259"),
+    ("task", "managed_file"), ("task", "managed_io"),
 ])
 def test_other_failures_never_report_absence(
     powershell: str, stage: str, failure: str,

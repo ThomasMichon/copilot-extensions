@@ -100,8 +100,16 @@ try {{
   if ($exception -is [System.Management.Automation.MethodInvocationException]) {{
     $exception = $exception.InnerException
   }}
-  if ($exception -isnot [System.Runtime.InteropServices.COMException] -or
-      $exception.HResult -ne -2147024894) {{
+  $isComNotFound = (
+    $exception -is [System.Runtime.InteropServices.COMException] -and
+    $exception.HResult -eq -2147024894
+  )
+  $isMarshaledNotFound = (
+    $exception -is [System.IO.FileNotFoundException] -and
+    $exception.HResult -eq -2147024894 -and
+    $null -eq $exception.FileName
+  )
+  if (-not ($isComNotFound -or $isMarshaledNotFound)) {{
     throw
   }}
   $absent = $true

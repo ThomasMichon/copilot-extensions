@@ -23,19 +23,27 @@ from pathlib import Path, PureWindowsPath
 from sys import modules as _modules
 from typing import Any, Callable
 
-from .scheduler_retirement import (
-    WINDOWS_MUTATION_MARKER, RetirementPartialMutation, RetirementRefused,
-    require_windows_retirement, run_windows_scheduler_command, windows_definition_owned,
-    windows_mutation_guard_script, windows_mutation_script,
-    windows_retirement_script, windows_task_snapshot,
-)
-from .windows_scheduler_query import windows_scheduler_observation_script
-from .windows_scheduler_registration import windows_registration_script
 from .fleet_update_state import TIER_SPECS as TIER_SPECS, tier_status
 from .linux_scheduler_preflight import read_linux_scheduler_presence
 from .scheduler_retirement import (
-    CommandOutcome, RetirementBusy, SchedulerRunner, TaskConfigWriter, require_registration_policy,
+    WINDOWS_MUTATION_MARKER,
+    CommandOutcome,
+    RetirementBusy,
+    RetirementPartialMutation,
+    RetirementRefused,
+    SchedulerRunner,
+    TaskConfigWriter,
+    require_registration_policy,
+    require_windows_retirement,
+    run_windows_scheduler_command,
+    windows_definition_owned,
+    windows_mutation_guard_script,
+    windows_mutation_script,
+    windows_retirement_script,
+    windows_task_snapshot,
 )
+from .windows_scheduler_query import windows_scheduler_observation_script
+from .windows_scheduler_registration import windows_registration_script
 
 
 @dataclass
