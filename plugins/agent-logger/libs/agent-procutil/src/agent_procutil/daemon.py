@@ -16,9 +16,10 @@ from .daemon_broker import WindowsDaemonProcess
 
 if TYPE_CHECKING:
     from .daemon_instances import DaemonInstanceReceipt, DaemonInstanceSpec
+    _DaemonProcess = subprocess.Popen[Any] | WindowsDaemonProcess
+    _ProcessT = TypeVar("_ProcessT", bound=_DaemonProcess)
 
-_DaemonProcess = subprocess.Popen[Any] | WindowsDaemonProcess
-_ProcessT = TypeVar("_ProcessT", bound=_DaemonProcess)
+_EPHEMERAL_DAEMON_EXCLUDED_ENV = frozenset({"UPDATE_DRIVER_WITNESS"})
 
 
 def spawn_brokered_daemon(
@@ -201,7 +202,11 @@ def _spawn_daemon(
         if same[0] == same[1]:
             err_file = None
 
-    child_env = dict(os.environ if env is None else env)
+    child_env = {
+        key: value
+        for key, value in (os.environ if env is None else env).items()
+        if key.upper() not in _EPHEMERAL_DAEMON_EXCLUDED_ENV
+    }
     if env_overrides:
         child_env.update(env_overrides)
     from .daemon_instances import (
