@@ -167,10 +167,10 @@ async def _retire_probe(
             try:
                 while await stream.read(65536):
                     pass
-            except ConnectionResetError:
+            except OSError:
                 return
 
-    drained = asyncio.gather(drain(process.stdout), drain(process.stderr), process.wait())
+    drained = asyncio.gather(drain(process.stdout), drain(process.stderr))
     retired = False
     reported = False
     while True:
@@ -182,6 +182,7 @@ async def _retire_probe(
                     await terminate_ssh_process_tree(process, grace=0)
                 retired = True
             await run_process_cleanup(process)
+            await process.wait()
             await drained
             return
         except (OSError, ValueError, RuntimeError, TimeoutError, asyncio.TimeoutError):

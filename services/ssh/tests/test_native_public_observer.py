@@ -100,3 +100,49 @@ def test_probe_retirement_retries_original_cleanup_across_timeout_families(
         assert id(child) not in process._CLEANUPS
 
     asyncio.run(exercise())
+
+
+def test_probe_retirement_settles_on_broken_pipe_reader_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pipe-read OSError like BrokenPipeError during probe retirement joins both readers and settles."""
+    from agent_ssh_service.native_receiver import _retire_probe
+    from ssh_manager import process
+
+    stdout_called = False
+    stderr_chunks = [b"tail", b""]
+    stderr_done = False
+
+    class _ErrorStream:
+        async def read(self, _n: int = -1) -> bytes:
+            nonlocal stdout_called
+            stdout_called = True
+            raise BrokenPipeError("broken stdout pipe")
+
+    class _SlowEOFStream:
+        async def read(self, _n: int = -1) -> bytes:
+            nonlocal stderr_done
+            await asyncio.sleep(0)
+            chunk = stderr_chunks.pop(0) if stderr_chunks else b""
+            if not chunk:
+                stderr_done = True
+            return chunk
+
+    async def exercise() -> None:
+        wait = AsyncMock(return_value=0)
+        child = cast(asyncio.subprocess.Process, SimpleNamespace(
+            stdout=_ErrorStream(), stderr=_SlowEOFStream(), wait=wait,
+        ))
+        cleanup = AsyncMock()
+        process.register_process_cleanup(child, cleanup)
+        terminate = AsyncMock()
+        monkeypatch.setattr(process, "terminate_ssh_process_tree", terminate)
+        await asyncio.wait_for(_retire_probe(child, []), timeout=3.0)
+        assert stdout_called
+        assert stderr_done
+        terminate.assert_awaited_once_with(child, grace=0)
+        cleanup.assert_awaited_once()
+        wait.assert_awaited_once()
+        assert id(child) not in process._CLEANUPS
+
+    asyncio.run(exercise())

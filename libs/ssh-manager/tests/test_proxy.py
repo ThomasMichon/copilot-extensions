@@ -921,3 +921,72 @@ async def test_redacted_bounded_cleanup_timeout_retains_registration_for_unbound
     finally:
         release.set()
         _CLEANUPS.pop(id(fake_process), None)
+
+
+@pytest.mark.asyncio
+async def test_proxy_cleanup_settles_on_broken_pipe_reader_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pipe-read OSError like BrokenPipeError during teardown settles cleanup and lets broker.close() finish."""
+    from ssh_manager.process import _CLEANUPS, register_process_cleanup
+
+    stdout_called = False
+    stderr_chunks = [b"tail", b""]
+    stderr_done = asyncio.Event()
+    retired = False
+    waited = False
+    cleaned = False
+
+    class _ErrorStream:
+        async def read(self, _n: int = -1) -> bytes:
+            nonlocal stdout_called
+            stdout_called = True
+            raise BrokenPipeError("broken stdout pipe")
+
+    class _SlowEOFStream:
+        async def read(self, _n: int = -1) -> bytes:
+            await asyncio.sleep(0)
+            chunk = stderr_chunks.pop(0) if stderr_chunks else b""
+            if not chunk:
+                stderr_done.set()
+            return chunk
+
+    class _FakeWriter:
+        def close(self) -> None:
+            pass
+
+        async def wait_closed(self) -> None:
+            pass
+
+    async def _wait() -> int:
+        nonlocal waited
+        waited = True
+        return 0
+
+    child: Any = SimpleNamespace(
+        stdout=_ErrorStream(), stderr=_SlowEOFStream(), wait=_wait, returncode=0,
+    )
+
+    async def _cleanup_cb() -> None:
+        nonlocal cleaned
+        cleaned = True
+
+    register_process_cleanup(child, _cleanup_cb)
+
+    async def _fake_retire(self: Any, proc: Any, job: Any) -> None:
+        nonlocal retired
+        assert proc is child
+        retired = True
+
+    broker = proxy._ProxyBroker(["fake-proxy"], None)
+    monkeypatch.setattr(proxy._ProxyBroker, "_retire_child", _fake_retire)
+    task = asyncio.create_task(
+        broker._cleanup_connection(child, [], cast(asyncio.StreamWriter, _FakeWriter()), None),
+    )
+    broker._cleanups.add(task)
+    task.add_done_callback(broker._cleanup_done)
+    await asyncio.wait_for(broker.close(), timeout=3.0)
+    assert stdout_called
+    assert stderr_done.is_set()
+    assert retired and waited and cleaned
+    assert id(child) not in _CLEANUPS

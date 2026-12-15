@@ -378,7 +378,7 @@ class _ProxyBroker:
                         try:
                             while await stream.read(65536):
                                 pass
-                        except ConnectionResetError:
+                        except OSError:
                             return
 
                 drained = asyncio.gather(
