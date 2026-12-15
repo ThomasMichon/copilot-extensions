@@ -396,12 +396,22 @@ def normalize_module_reference(
     return str(path)
 
 
+def resolve_module_arg(raw_module: Path | str) -> tuple[Path, Path | str]:
+    """Resolve a CLI ``--module`` argument to ``(file_path, stamped_ref)``."""
+    text = str(raw_module)
+    if text.startswith(BUILTIN_MODULE_PREFIX):
+        return resolve_builtin_module(text), text
+    resolved = Path(text).resolve(strict=True)
+    return resolved, resolved
+
+
 def render_fragment(
     cfg: dict[str, Any],
     module: dict[str, Any],
     *,
     registry_path: Path | None = None,
     module_path: Path | str | None = None,
+    normalize_module: bool = True,
 ) -> str:
     validate_profile_inputs(cfg, module)
     raw_name = module["module"]
@@ -412,8 +422,13 @@ def render_fragment(
     if (registry_path is None) != (module_path is None):
         raise ValueError("registry_path and module_path must be provided together")
     if registry_path is not None and module_path is not None:
+        stamped_module = (
+            normalize_module_reference(module_path, transport=name)
+            if normalize_module
+            else str(module_path)
+        )
         metadata = {
-            "module": normalize_module_reference(module_path, transport=name),
+            "module": stamped_module,
             "registry": str(registry_path),
             "schema_version": 1,
             "transport": name,
@@ -574,7 +589,7 @@ def validate_publication_predecessor(
     *,
     target_frag: Path | None,
     registry_path: Path | None = None,
-    module_path: Path | None = None,
+    module_path: Path | str | None = None,
     target: str | None = None,
     previous_registry: Path | None = None,
 ) -> None:
@@ -622,6 +637,7 @@ def validate_publication_predecessor(
             prior_module,
             registry_path=stamped_registry,
             module_path=meta.module,
+            normalize_module=False,
         )
     ):
         raise ValueError("Targeted publication predecessor changed after inspection")

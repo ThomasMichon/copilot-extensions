@@ -204,7 +204,8 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> int | None:
             return 2
         try:
             cfg = ssh_profile.load_file(args.config)
-            mod = ssh_profile.load_file(args.module)
+            resolved_module, stamped_module = ssh_profile.resolve_module_arg(args.module)
+            mod = ssh_profile.load_file(resolved_module)
         except (OSError, ValueError) as exc:
             print(f"[FAIL] invalid profile sources: {exc}", file=sys.stderr)
             return 2
@@ -218,7 +219,6 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> int | None:
         try:
             ssh_profile.validate_profile_inputs(cfg, mod, require_transport_match=True)
             reg_resolved = args.config.resolve(strict=True)
-            mod_resolved = args.module.resolve(strict=True)
             target_frag = ssh_profile.inspect_dry_run_target_fragment(
                 getattr(args, "config_d", None), mod_name
             )
@@ -227,7 +227,7 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> int | None:
                 mod,
                 target_frag=target_frag,
                 registry_path=reg_resolved,
-                module_path=mod_resolved,
+                module_path=stamped_module,
                 target=getattr(args, "target", None),
                 previous_registry=getattr(args, "previous_registry", None),
             )
@@ -235,7 +235,7 @@ def maybe_handle_dry_run(args: argparse.Namespace) -> int | None:
                 cfg,
                 mod,
                 registry_path=reg_resolved,
-                module_path=mod_resolved,
+                module_path=stamped_module,
             )
         except (OSError, KeyError, TypeError, ValueError) as exc:
             print(f"[FAIL] cannot render managed SSH fragment: {exc}", file=sys.stderr)

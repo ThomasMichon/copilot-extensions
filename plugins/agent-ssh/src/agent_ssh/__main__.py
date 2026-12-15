@@ -62,13 +62,7 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
         return 2
     try:
         cfg = ssh_profile.load_file(args.config)
-        raw_module = str(args.module)
-        if raw_module.startswith(ssh_profile.BUILTIN_MODULE_PREFIX):
-            resolved_module = ssh_profile.resolve_builtin_module(raw_module)
-            stamped_module: Path | str = raw_module
-        else:
-            resolved_module = Path(raw_module).resolve(strict=True)
-            stamped_module = resolved_module
+        resolved_module, stamped_module = ssh_profile.resolve_module_arg(args.module)
         module = ssh_profile.load_file(resolved_module)
     except (OSError, ValueError) as exc:
         print(f"[FAIL] invalid profile sources: {exc}", file=sys.stderr)

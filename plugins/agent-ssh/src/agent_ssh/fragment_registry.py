@@ -654,6 +654,7 @@ def _classify_fragment(
             module,
             registry_path=sources["registry"],
             module_path=rendered_module_ref,
+            normalize_module=False,
         )
     except (KeyError, TypeError, ValueError) as exc:
         return (
