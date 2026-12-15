@@ -36,6 +36,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 import _local_promoted_footprint_fs as _fs
 import _local_promoted_footprint_liveness as _liveness
+import _local_promoted_footprint_prune as _prune
 from _local_promoted_footprint_fs import (
     DEFAULT_RETAIN_SECONDS as _DEFAULT_RETAIN_SECONDS,
     INSTALL_SOURCE_NAME as _INSTALL_SOURCE_NAME,
@@ -497,13 +498,23 @@ def _selector_confirms_unpublished(
 
 
 def _discard_staging(staged: Path, *, error: BaseException | None) -> None:
-    if not os.path.lexists(staged):
-        return
     if error is not None and source_preparation_process._cleanup_unconfirmed(error):
-        print(
-            f"Failed local promotion staging retained at {staged} until native cleanup settles",
-            file=sys.stderr,
-        )
+        for item in _find_cleanup_errors(error):
+            try:
+                setattr(item, "_retained_staging_path", staged)
+            except (AttributeError, TypeError):
+                pass
+        if os.path.lexists(staged):
+            print(
+                f"Failed local promotion staging retained at {staged} until native cleanup settles",
+                file=sys.stderr,
+            )
+        else:
+            _prune.release_staging_cleanup_guard(staged)
+        return
+    # Native cleanup is settled (or never unsettled); release guard even if scratch removal fails.
+    _prune.release_staging_cleanup_guard(staged)
+    if not os.path.lexists(staged):
         return
     try:
         info = staged.lstat()
@@ -530,6 +541,7 @@ def promote_local(
     retain_retired_seconds: float = _DEFAULT_RETAIN_SECONDS,
     protect_backups: tuple[Path, ...] = (),
     protected_generations: Iterable[str] | None = None,
+    retain_backups: int = 2,
 ) -> dict[str, Any]:
     """Promote ``commit`` from ``source_checkout`` into a validated constant-target footprint folder."""
     effective_deadline = time.monotonic() + 1800.0 if deadline is None else deadline
@@ -541,6 +553,8 @@ def promote_local(
         or retain_retired_seconds < 0
     ):
         raise LocalPromotionError("retain_retired_seconds must be a finite non-negative number")
+    if type(retain_backups) is not int or retain_backups < 0:
+        raise LocalPromotionError("retain_backups must be a non-negative integer")
     try:
         normalized_protected = _liveness.normalize_protected_generations(protected_generations)
     except ValueError as error:
@@ -608,6 +622,18 @@ def promote_local(
                 deadline=effective_deadline,
             )
             if existing is not None:
+                _fs.prune_inactive_entries(
+                    target, active_generation=None, retain_retired_seconds=retain_retired_seconds,
+                    protected_generations=normalized_protected,
+                    deadline=min(effective_deadline, time.monotonic() + 30.0),
+                )
+                _fs.prune_backups(
+                    target, retain_count=retain_backups,
+                    retain_retired_seconds=retain_retired_seconds, protect=protect_backups,
+                )
+                _prune.prune_sibling_staging_and_temps(
+                    target, retain_retired_seconds=retain_retired_seconds,
+                )
                 return {"action": "unchanged", "output": str(target), "manifest": existing}
 
         resolved_uv = str(uv) if uv is not None else shutil.which("uv")
@@ -619,7 +645,9 @@ def promote_local(
             for component in closure_components
         )
         # Stage outside target so an interrupted or failed build never pollutes target.
+        # Establish the durable cleanup-pending guard before launching any native work.
         staged = target.parent / f".{target.name}.staging-{uuid.uuid4().hex[:12]}"
+        _prune.acquire_staging_cleanup_guard(staged)
         created_target = False
         created_owner_marker = False
         temp_manifest: Path | None = None
@@ -788,8 +816,12 @@ def promote_local(
             )
             _fs.prune_backups(
                 target,
+                retain_count=retain_backups,
                 retain_retired_seconds=retain_retired_seconds,
                 protect=effective_protected,
+            )
+            _prune.prune_sibling_staging_and_temps(
+                target, active_staging=staged.name, retain_retired_seconds=retain_retired_seconds,
             )
             result: dict[str, Any] = {
                 "action": "promoted",
@@ -811,6 +843,8 @@ def promote_local(
             )
             if not retained_in_staged:
                 _discard_staging(staged, error=failure)
+            elif failure is None or not source_preparation_process._cleanup_unconfirmed(failure):
+                _prune.release_staging_cleanup_guard(staged)
 
 
 def restore_local(
@@ -855,83 +889,88 @@ def _settle_cleanup_errors(
 ) -> list[BaseException]:
     """Retry each cleanup owner under its own finite budget; return any still unsettled."""
     still_unsettled: list[BaseException] = []
+    settled_staging: list[Path] = []
+    unsettled_staging: set[Path] = set()
     for item in errors:
+        retained = getattr(item, "_retained_staging_path", None)
         retry = getattr(item, "retry_cleanup", None)
         if not callable(retry):
             still_unsettled.append(item)
+            if isinstance(retained, Path):
+                unsettled_staging.add(retained)
             continue
         try:
             retry(deadline=time.monotonic() + cleanup_seconds)
         except Exception:
             still_unsettled.append(item)
+            if isinstance(retained, Path):
+                unsettled_staging.add(retained)
+        else:
+            if isinstance(retained, Path):
+                settled_staging.append(retained)
+    for retained in dict.fromkeys(settled_staging):
+        if retained not in unsettled_staging:
+            _discard_staging(retained, error=None)
     return still_unsettled
+
+
+prune_local = _prune.prune_local
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--source-checkout", type=Path)
     parser.add_argument("--restore", type=Path, help="Restore --output from a prior constant-target backup")
+    parser.add_argument("--prune-only", action="store_true", help="Prune excess backups, retired generations, and orphaned staging dirs")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--commit", default="HEAD", help="Git commit or ref to promote (default: HEAD)")
     parser.add_argument("--main-seed", help="Main commit/ref for version seeding (default: origin/main or main)")
-    parser.add_argument(
-        "--app", action="append", dest="apps", default=[], metavar="NAME",
-        help="Application to promote (repeatable; default: all declared roster apps at --commit)",
-    )
+    parser.add_argument("--app", action="append", dest="apps", default=[], metavar="NAME", help="Application to promote (repeatable)")
     parser.add_argument("--source-policy", choices=("governed", "seasoned-public"), default="governed")
     parser.add_argument("--min-age-days", type=int, help="Minimum release age for seasoned-public")
     parser.add_argument("--uv", type=Path, help="Explicit path to uv executable")
     parser.add_argument("--timeout", type=float, default=1800.0, help="Wall-time budget in seconds (default: 1800)")
-    parser.add_argument(
-        "--retain-retired-seconds",
-        type=float,
-        default=_DEFAULT_RETAIN_SECONDS,
-        help="Grace window before pruning retired legacy generations or excess rollback backups",
-    )
-    parser.add_argument(
-        "--protect-backup",
-        action="append",
-        dest="protect_backups",
-        type=Path,
-        default=[],
-        metavar="PATH",
-        help="Rollback backup directory to exempt from pruning (repeatable)",
-    )
-    parser.add_argument(
-        "--protect-generation",
-        action="append",
-        dest="protected_generations",
-        default=[],
-        metavar="GEN",
-        help="Retired legacy generation ID or generations/<id> to retain (repeatable)",
-    )
+    parser.add_argument("--retain-retired-seconds", type=float, default=None, help="Grace window before pruning retired generations or excess backups")
+    parser.add_argument("--retain-backups", type=int, default=None, help="Recent unprotected backups to keep (default: 2 for promote; for --prune-only, 0 if --protect-backup else 1)")
+    parser.add_argument("--protect-backup", action="append", dest="protect_backups", type=Path, default=[], metavar="PATH", help="Rollback backup directory to exempt from pruning (repeatable)")
+    parser.add_argument("--protect-generation", action="append", dest="protected_generations", default=[], metavar="GEN", help="Retired legacy generation ID or generations/<id> to retain (repeatable)")
     parser.add_argument("--force", action="store_true", help="Rebuild even when --output already matches")
     args = parser.parse_args(argv)
-    if bool(args.source_checkout) == bool(args.restore):
-        parser.error("Provide exactly one of --source-checkout or --restore")
+    if int(bool(args.source_checkout)) + int(bool(args.restore)) + int(bool(args.prune_only)) != 1:
+        parser.error("Provide exactly one of --source-checkout, --restore, or --prune-only")
     if not math.isfinite(args.timeout) or not 0 < args.timeout <= 7200:
         parser.error("--timeout must be finite seconds in (0, 7200]")
-    if (
-        not math.isfinite(args.retain_retired_seconds)
-        or args.retain_retired_seconds < 0
-    ):
+    if args.retain_retired_seconds is not None and (not math.isfinite(args.retain_retired_seconds) or args.retain_retired_seconds < 0):
         parser.error("--retain-retired-seconds must be a finite non-negative number")
+    if args.retain_backups is not None and args.retain_backups < 0:
+        parser.error("--retain-backups must be a non-negative integer")
     if args.source_policy == "governed" and args.min_age_days is not None:
         parser.error("--min-age-days requires --source-policy seasoned-public")
 
     deadline = time.monotonic() + args.timeout
     try:
         with redirect_stdout(sys.stderr):
-            if args.restore is not None:
+            if args.prune_only:
+                retain_b = args.retain_backups if args.retain_backups is not None else (0 if args.protect_backups else 1)
+                retain_s = 0.0 if args.retain_retired_seconds is None else args.retain_retired_seconds
+                result = prune_local(
+                    args.output,
+                    protected_generations=tuple(args.protected_generations) if args.protected_generations else None,
+                    protect_backups=tuple(args.protect_backups),
+                    retain_backups=retain_b, retain_retired_seconds=retain_s, deadline=deadline,
+                )
+            elif args.restore is not None:
                 result = restore_local(args.output, args.restore, deadline=deadline)
             else:
+                assert args.source_checkout is not None
+                retain_s = _DEFAULT_RETAIN_SECONDS if args.retain_retired_seconds is None else args.retain_retired_seconds
                 result = promote_local(
                     args.source_checkout, args.output, commit=args.commit, main_seed=args.main_seed,
                     apps=tuple(args.apps) if args.apps else None, source_policy=args.source_policy,
                     min_age_days=args.min_age_days, uv=args.uv, deadline=deadline, force=args.force,
-                    retain_retired_seconds=args.retain_retired_seconds,
-                    protect_backups=tuple(args.protect_backups),
+                    retain_retired_seconds=retain_s, protect_backups=tuple(args.protect_backups),
                     protected_generations=tuple(args.protected_generations) if args.protected_generations else None,
+                    retain_backups=2 if args.retain_backups is None else args.retain_backups,
                 )
     except Exception as error:
         cleanup_errors = _find_cleanup_errors(error)
