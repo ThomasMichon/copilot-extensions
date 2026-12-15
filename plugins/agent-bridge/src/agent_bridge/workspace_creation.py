@@ -82,6 +82,7 @@ async def allocate_workspace(
 async def start_request(
     request: StartSessionRequest, manager: SessionManager, target: SpawnTarget, *,
     agent_name: str | None, env: dict[str, str], source: PreferenceSource,
+    placement_anchor_dir: str | None = None, allow_additional_anchor: bool = False,
 ) -> StartSessionResponse | None:
     """Adapt keyed requests without changing the legacy unkeyed start path."""
     if request.creation_key is None:
@@ -127,6 +128,8 @@ async def start_request(
                 caller_owner_ref=request.caller_owner_ref,
                 model=request.model,
                 effort=request.effort,
+                placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor,
             )
         else:
             session, creation = await start(
@@ -146,9 +149,12 @@ async def start_request(
         }) from exc
     except Exception as exc:
         from .local_launch_preparation import LocalLaunchPreparationError
+        from .placement_admission import PlacementAdmissionError
         from .routes._start_refusals import start_refusal
         from .session_manager import DaemonDrainingError
 
+        if isinstance(exc, PlacementAdmissionError):
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
         if isinstance(exc, (DaemonDrainingError, LocalLaunchPreparationError)):
             raise start_refusal(
                 exc, agent_name=agent_name, target_dir=target.cwd,
@@ -233,6 +239,7 @@ async def start(
             "creation_venue_unsupported", "keyed creation requires a local worktree-backed target",
             effect="not_started",
         )
+    project = target.project
     if manager.is_draining:
         raise AcquisitionRefused("creation_draining", "bridge is draining", effect="not_started")
     from .hosting_policy import require_target_hosting
@@ -346,13 +353,14 @@ async def start(
                     ))
                     from .session_manager import DaemonDrainingError
                     from .local_launch_preparation import LocalLaunchPreparationError
+                    from .placement_admission import PlacementAdmissionError
 
                     async def before_launch() -> None:
                         try:
                             await require_target_hosting(target, operation="keyed creation")
                             assert target.project is not None
                             current, current_head = await _workspace(
-                                target.project, worktree_id, expected=saved,
+                                project, worktree_id, expected=saved,
                             )
                             if not _sessionless(manager, current, current_head, worktree_id):
                                 raise AcquisitionRefused("live_holder", "workspace changed during launch preparation")
@@ -380,6 +388,12 @@ async def start(
                         _update(db, digest, state="allocated")
                         raise AcquisitionRefused(
                             "creation_preparation_failed", str(exc), effect="not_started",
+                        ) from exc
+                    except PlacementAdmissionError as exc:
+                        if db.get_session(operation["session_id"]) is None:
+                            _update(db, digest, state="allocated")
+                        raise AcquisitionRefused(
+                            exc.code, exc.message, effect="not_started",
                         ) from exc
                     except AgentHostingError:
                         if db.get_session(operation["session_id"]) is None:

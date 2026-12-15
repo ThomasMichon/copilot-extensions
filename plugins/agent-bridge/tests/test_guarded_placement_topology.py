@@ -1,0 +1,870 @@
+"""Regression tests for Core V2 keyed placement admission, singleton repos, and Git topology changes."""
+
+from __future__ import annotations
+
+import subprocess
+import time
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+import pytest
+
+from agent_bridge.db import Database
+from agent_bridge.models import RetentionConfig
+from agent_bridge.placement_admission import (
+    PlacementAdmissionError,
+    check_placement_before_start,
+    local_machine_key,
+    norm_path,
+    start_placement_kwargs,
+)
+from agent_bridge.session_manager import SessionManager
+from agent_bridge.transport import SpawnTarget
+
+
+@pytest.fixture(autouse=True)
+def _stub_host_worktree_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Prevent any test here from invoking host agent-worktrees cleanup."""
+    monkeypatch.setattr("agent_bridge.session_lifecycle._cleanup_worktree", AsyncMock())
+    monkeypatch.setattr("agent_bridge.session_manager._cleanup_worktree", AsyncMock())
+
+
+def test_keyed_v2_http_creation_enforces_placement_admission_for_distinct_key_and_live_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """On Linux with Core V2 enabled, keyed HTTP creation blocks distinct-key and live-CLI directory conflicts."""
+    from test_core_v2_routes import _make_v2_client
+
+    dir_a = tmp_path / "v2-dir-a"
+    dir_b = tmp_path / "v2-dir-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    client, facade, transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        # 1. Key k1 creates a v2 session in dir_a.
+        req_k1 = {
+            "creation_key": "key-alpha:1",
+            "caller_id": "key-alpha:1",
+            "target_dir": str(dir_a),
+        }
+        r1 = client.post("/api/v1/sessions/workspace-creations", json=req_k1)
+        assert r1.status_code == 200, r1.text
+        sid1 = r1.json()["session_id"]
+        assert sid1.startswith("v2-")
+
+        # Identical creation_key replay succeeds idempotently.
+        r1_replay = client.post("/api/v1/sessions/workspace-creations", json=req_k1)
+        assert r1_replay.status_code == 200, r1_replay.text
+        assert r1_replay.json()["session_id"] == sid1
+        assert r1_replay.json()["creation"]["replayed"] is True
+
+        # 2. Distinct creation_key at the SAME already-assigned dir_a is refused 409 placement_assigned!
+        r2 = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={
+                "creation_key": "key-beta:1",
+                "caller_id": "key-beta:1",
+                "target_dir": str(dir_a),
+            },
+        )
+        assert r2.status_code == 409, r2.text
+        assert r2.json()["detail"]["code"] == "placement_assigned"
+        assert transport.launch_calls == 1
+
+        # 3. Live CLI registered at dir_b blocks keyed v2 HTTP creation at dir_b (409 placement_assigned)!
+        db = facade._legacy_db()
+        assert db is not None
+        assert db.register_live_session(
+            session_id="cli-dir-b",
+            machine=local_machine_key(),
+            cwd=str(dir_b),
+            worktree_id=None,
+            repo="example",
+            branch="main",
+            pid=9701,
+            role="worker",
+            now=time.time(),
+        ) == "live"
+        r3 = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={
+                "creation_key": "key-gamma:1",
+                "caller_id": "key-gamma:1",
+                "target_dir": str(dir_b),
+            },
+        )
+        assert r3.status_code == 409, r3.text
+        assert r3.json()["detail"]["code"] == "placement_assigned"
+        assert transport.launch_calls == 1
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_base_singleton_repo_uses_prepared_local_cwd_for_atomic_admission_and_gc_retention(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Base/singleton repo resolution (worktree_id=None, prepared_local_cwd set) gets atomic admission & GC retention."""
+    singleton_dir = tmp_path / "singleton-repo"
+    singleton_dir.mkdir()
+    now = time.time()
+    old = now - 10 * 86400
+    mgr = SessionManager(tmp_db, retention=RetentionConfig(max_age_hours=168.0, vacuum=False))
+    target = SpawnTarget(type="local", project="singleton-repo", cwd=".", explicit_cwd=False)
+    assert target.uses_worktree_owner is True
+    assert target.worktree_id is None
+
+    kwargs = start_placement_kwargs(
+        mgr,
+        target,
+        prepared_local_cwd=str(singleton_dir),
+        placement_anchor_dir=None,
+        allow_additional_anchor=False,
+        replace_session_id=None,
+    )
+    assert kwargs["placement_explicit_dir"] == norm_path(str(singleton_dir))
+
+    tmp_db.create_session(
+        "singleton-1", "singleton-1", "singleton-repo", str(singleton_dir), "local", "idle", old,
+        target_json=target.to_json(),
+        **kwargs,
+    )
+    # Concurrent create in the same prepared directory is refused atomically.
+    with pytest.raises(PlacementAdmissionError) as dup_blocked:
+        tmp_db.create_session(
+            "singleton-2", "singleton-2", "singleton-repo", str(singleton_dir), "local", "starting", now,
+            target_json=target.to_json(),
+            **kwargs,
+        )
+    assert dup_blocked.value.code == "placement_assigned"
+
+    # Concurrent local CLI registration in the singleton directory is refused while active.
+    assert tmp_db.register_live_session(
+        session_id="cli-singleton", machine=local_machine_key(), cwd=str(singleton_dir),
+        worktree_id=None, repo="singleton-repo", branch="main", pid=9801, role="worker", now=now,
+    ) == "reserved"
+
+    # Stopping the session preserves its durable assignment across GC.
+    tmp_db.update_session_status("singleton-1", "stopped", old)
+    assert "singleton-1" not in tmp_db.gc_eligible_session_ids(["stopped", "ended"], now)
+    assert "singleton-1" not in mgr.gc(now=now)["pruned"]
+
+
+def test_post_start_git_init_at_ancestor_detected_for_managed_and_live_cli_incumbents(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Initializing a Git repo at /project after a managed or live CLI started in /project/src still blocks /project."""
+    now = time.time()
+    host = local_machine_key()
+
+    # 1. Managed bridge started in proj1/src before git init proj1.
+    proj1 = tmp_path / "proj-managed"
+    src1 = proj1 / "src"
+    src1.mkdir(parents=True)
+    tmp_db.create_session(
+        "mgr-sub-1", "mgr-sub-1", None, str(src1), "local", "idle", now,
+        target_json=SpawnTarget(type="local", cwd=str(src1), explicit_cwd=True).to_json(),
+        placement_explicit_dir=norm_path(str(src1)),
+    )
+    subprocess.run(["git", "init", str(proj1)], check=True, capture_output=True)
+    mgr = SessionManager(tmp_db)
+    with pytest.raises(PlacementAdmissionError) as mgr_blocked:
+        check_placement_before_start(
+            mgr, SpawnTarget(type="local", cwd=str(proj1), explicit_cwd=True),
+        )
+    assert mgr_blocked.value.code == "placement_assigned"
+    assert mgr_blocked.value.detail()["existing_session_id"] == "mgr-sub-1"
+
+    # 2. Live CLI registered in proj2/src before git init proj2 (persisted canonical_cwd = proj2/src).
+    proj2 = tmp_path / "proj-cli"
+    src2 = proj2 / "src"
+    src2.mkdir(parents=True)
+    assert tmp_db.register_live_session(
+        session_id="cli-sub-2", machine=host, cwd=str(src2),
+        worktree_id=None, repo=None, branch=None, pid=9902, role="worker", now=now,
+    ) == "live"
+    subprocess.run(["git", "init", str(proj2)], check=True, capture_output=True)
+    with pytest.raises(PlacementAdmissionError) as cli_blocked:
+        check_placement_before_start(
+            mgr, SpawnTarget(type="local", cwd=str(proj2), explicit_cwd=True),
+        )
+    assert cli_blocked.value.code == "placement_assigned"
+    assert cli_blocked.value.detail()["existing_session_id"] == "cli-sub-2"
+
+
+def test_core_v2_resume_restores_placement_reservation_both_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core V2 resume checks live CLI conflicts and restores directory reservation in both orders."""
+    import asyncio
+    from test_core_v2_routes import _make_v2_client
+
+    dir_a = tmp_path / "v2-resume-a"
+    dir_b = tmp_path / "v2-resume-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+
+        # Order A: stop v2 session -> CLI registers -> resume must refuse placement_assigned!
+        ra = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-res-a", "caller_id": "k-res-a", "target_dir": str(dir_a)},
+        )
+        assert ra.status_code == 200, ra.text
+        sid_a = ra.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_a))
+        assert db.register_live_session(
+            session_id="cli-during-v2-stop-a", machine=host, cwd=str(dir_a),
+            worktree_id=None, repo="example", branch="main", pid=9911, role="worker", now=time.time(),
+        ) == "live"
+        with pytest.raises(PlacementAdmissionError) as resume_blocked:
+            asyncio.run(facade.resume_session(sid_a, drain=False))
+        assert resume_blocked.value.code == "placement_assigned"
+
+        # Order B: stop v2 session -> resume succeeds -> subsequent CLI registration is refused reserved!
+        rb = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-res-b", "caller_id": "k-res-b", "target_dir": str(dir_b)},
+        )
+        assert rb.status_code == 200, rb.text
+        sid_b = rb.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_b))
+        asyncio.run(facade.resume_session(sid_b, drain=False))
+        assert db.register_live_session(
+            session_id="cli-after-v2-resume-b", machine=host, cwd=str(dir_b),
+            worktree_id=None, repo="example", branch="main", pid=9912, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_core_v2_keyed_failed_attachment_and_cancellation_retain_reservation_until_end(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Failed attachment or cancellation after Host launch retains placement reservation until explicit end."""
+    import asyncio
+    from typing import Any
+    from test_core_v2_routes import _make_v2_client
+
+    dir_fail = tmp_path / "v2-attach-fail"
+    dir_cancel = tmp_path / "v2-cancel"
+    dir_fail.mkdir()
+    dir_cancel.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+
+        # 1. Host launches, but driver attachment fails -> reservation stays held!
+        async def _fail_connect(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("driver attach boom")
+
+        monkeypatch.setattr(facade, "_connect_driver_if_supported", _fail_connect)
+        with pytest.raises(RuntimeError, match="driver attach boom"):
+            asyncio.run(
+                facade.start_keyed_v2_session(
+                    SpawnTarget(type="local", cwd=str(dir_fail), explicit_cwd=True),
+                    creation_key="k-attach-fail",
+                )
+            )
+        assert db.register_live_session(
+            session_id="cli-after-attach-fail", machine=host, cwd=str(dir_fail),
+            worktree_id=None, repo=None, branch=None, pid=9921, role="worker", now=time.time(),
+        ) == "reserved"
+        with pytest.raises(PlacementAdmissionError) as distinct_blocked:
+            asyncio.run(
+                facade.start_keyed_v2_session(
+                    SpawnTarget(type="local", cwd=str(dir_fail), explicit_cwd=True),
+                    creation_key="k-distinct-after-fail",
+                )
+            )
+        assert distinct_blocked.value.code == "placement_assigned"
+
+        # 2. Cancellation during start also retains reservation (never deleted on uncertain launch).
+        async def _cancel_connect(*_a: Any, **_kw: Any) -> Any:
+            raise asyncio.CancelledError()
+
+        monkeypatch.setattr(facade, "_connect_driver_if_supported", _cancel_connect)
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(
+                facade.start_keyed_v2_session(
+                    SpawnTarget(type="local", cwd=str(dir_cancel), explicit_cwd=True),
+                    creation_key="k-cancel",
+                )
+            )
+        assert db.register_live_session(
+            session_id="cli-after-cancel", machine=host, cwd=str(dir_cancel),
+            worktree_id=None, repo=None, branch=None, pid=9922, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_pre_upgrade_singleton_session_retained_by_gc_admitted_and_resumed_both_orders(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Pre-upgrade singleton/base-repo rows (project set, no worktree_id/explicit_cwd/placement_dir) keep full guards."""
+    from agent_bridge.placement_resume import restore_placement_ownership_for_resume
+
+    dir_a = tmp_path / "legacy-singleton-a"
+    dir_b = tmp_path / "legacy-singleton-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    now = time.time()
+    old = now - 10 * 86400
+    host = local_machine_key()
+
+    # Insert pre-upgrade singleton row: project set, worktree_id=None, explicit_cwd=False, config_json=None.
+    for sid, d in (("leg-sing-a", dir_a), ("leg-sing-b", dir_b)):
+        t = SpawnTarget(type="local", project="singleton-proj", cwd=str(d), explicit_cwd=False)
+        assert t.uses_worktree_owner is True and t.worktree_id is None
+        tmp_db.execute_write(
+            "INSERT INTO sessions "
+            "(id, name, agent_name, target_dir, target_type, target_json, config_json, "
+            "status, created_at, updated_at) "
+            "VALUES (?, ?, 'singleton-proj', ?, 'local', ?, NULL, 'stopped', ?, ?)",
+            (sid, sid, str(d), t.to_json(), old, old),
+        )
+
+    # 1. Retained across GC and restart until explicit end.
+    mgr = SessionManager(tmp_db, retention=RetentionConfig(max_age_hours=168.0, vacuum=False))
+    assert "leg-sing-a" not in tmp_db.gc_eligible_session_ids(["stopped", "ended"], now)
+    assert "leg-sing-a" not in mgr.gc(now=now)["pruned"]
+    restarted = SessionManager(tmp_db, retention=RetentionConfig(max_age_hours=168.0, vacuum=False))
+    assert restarted.get_session("leg-sing-a", exact=True) is not None
+
+    # 2. Blocks new directory-targeted create at dir_a.
+    with pytest.raises(PlacementAdmissionError) as dup_blocked:
+        tmp_db.create_session(
+            "dup-sing", "dup-sing", None, str(dir_a), "local", "starting", now,
+            target_json=SpawnTarget(type="local", cwd=str(dir_a), explicit_cwd=True).to_json(),
+            placement_explicit_dir=norm_path(str(dir_a)),
+        )
+    assert dup_blocked.value.code == "placement_assigned"
+
+    # 3. Resume Order 1: live CLI registered at dir_a blocks resuming leg-sing-a.
+    assert tmp_db.register_live_session(
+        session_id="cli-sing-a", machine=host, cwd=str(dir_a),
+        worktree_id=None, repo="singleton-proj", branch="main", pid=9931, role="worker", now=now,
+    ) == "live"
+    sess_a = restarted.get_session("leg-sing-a", exact=True)
+    assert sess_a is not None
+    with pytest.raises(PlacementAdmissionError) as res_blocked:
+        restore_placement_ownership_for_resume(restarted, sess_a, now=now)
+    assert res_blocked.value.code == "placement_assigned"
+
+    # 4. Resume Order 2: resuming leg-sing-b restores dir reservation and blocks subsequent CLI at dir_b.
+    sess_b = restarted.get_session("leg-sing-b", exact=True)
+    assert sess_b is not None
+    restore_placement_ownership_for_resume(restarted, sess_b, now=now)
+    assert tmp_db.register_live_session(
+        session_id="cli-sing-b", machine=host, cwd=str(dir_b),
+        worktree_id=None, repo="singleton-proj", branch="main", pid=9932, role="worker", now=now,
+    ) == "reserved"
+
+
+def test_core_v2_implicit_send_resume_enforces_placement_both_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Implicit Core V2 prompt-send resume enforces CLI exclusion and restores ownership in both orders."""
+    import asyncio
+    from test_core_v2_routes import _make_v2_client
+
+    dir_a = tmp_path / "v2-send-a"
+    dir_b = tmp_path / "v2-send-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+
+        # Order A: stop -> CLI registers -> submit_prompt refuses placement_assigned!
+        ra = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-send-a", "caller_id": "k-send-a", "target_dir": str(dir_a)},
+        )
+        assert ra.status_code == 200, ra.text
+        sid_a = ra.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_a))
+        assert db.register_live_session(
+            session_id="cli-send-a", machine=host, cwd=str(dir_a),
+            worktree_id=None, repo="example", branch="main", pid=9941, role="worker", now=time.time(),
+        ) == "live"
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            asyncio.run(facade.submit_prompt(sid_a, "hello"))
+        assert blocked.value.code == "placement_assigned"
+
+        # Order B: stop -> submit_or_queue_prompt resumes & restores ownership -> CLI is refused reserved!
+        rb = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-send-b", "caller_id": "k-send-b", "target_dir": str(dir_b)},
+        )
+        assert rb.status_code == 200, rb.text
+        sid_b = rb.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_b))
+        asyncio.run(facade.submit_or_queue_prompt(sid_b, "hello-b"))
+        assert db.register_live_session(
+            session_id="cli-send-b", machine=host, cwd=str(dir_b),
+            worktree_id=None, repo="example", branch="main", pid=9942, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_core_v2_failed_resume_attachment_retains_reservation_when_host_launched(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If actor.ensure() launches a Host during resume and driver attach fails, reservation stays held."""
+    import asyncio
+    from typing import Any
+    from test_core_v2_routes import _make_v2_client
+
+    dir_r = tmp_path / "v2-res-attach-fail"
+    dir_r.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+        r1 = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-res-fail", "caller_id": "k-res-fail", "target_dir": str(dir_r)},
+        )
+        assert r1.status_code == 200, r1.text
+        sid = r1.json()["session_id"]
+        asyncio.run(facade.stop_session(sid))
+
+        async def _fail_attach(*_a: Any, **_kw: Any) -> Any:
+            raise RuntimeError("resume driver attach boom")
+
+        monkeypatch.setattr(facade, "_connect_driver_if_supported", _fail_attach)
+        with pytest.raises(RuntimeError, match="resume driver attach boom"):
+            asyncio.run(facade.resume_session(sid, drain=False))
+
+        # Host was launched by actor.ensure() -> CLI registration MUST stay reserved!
+        assert db.register_live_session(
+            session_id="cli-after-res-fail", machine=host, cwd=str(dir_r),
+            worktree_id=None, repo="example", branch="main", pid=9951, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_core_v2_repeated_prelaunch_hosting_refusal_cleans_up_shadow_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated prelaunch hosting-policy refusals on an existing key leave no stranded STARTING shadow row."""
+    import asyncio
+    from typing import Any
+    from repository_policy import AgentHostingError
+    from test_core_v2_routes import _make_v2_client
+
+    dir_h = tmp_path / "v2-hosting-refused"
+    dir_h.mkdir()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+        refuse_flag = True
+        orig_check = facade._check_hosting_policy
+
+        async def _maybe_refuse(target_or_rec: Any, *, operation: str) -> None:
+            if refuse_flag:
+                raise AgentHostingError("refused by test")
+            await orig_check(target_or_rec, operation=operation)
+
+        monkeypatch.setattr(facade, "_check_hosting_policy", _maybe_refuse)
+        target = SpawnTarget(type="local", cwd=str(dir_h), explicit_cwd=True)
+
+        # First refusal (new key) and second refusal (existing key, no registry record) must both clean up!
+        from agent_bridge.acquisition_contract import AcquisitionRefused
+
+        for _ in range(2):
+            with pytest.raises(AcquisitionRefused):
+                asyncio.run(facade.start_keyed_v2_session(target, creation_key="k-host-refused"))
+
+        # No stranded STARTING shadow row in DB; once hosting clears, a distinct key can create cleanly.
+        assert db.execute_read("SELECT id FROM sessions WHERE target_dir=?", (str(dir_h),)) == []
+        refuse_flag = False
+        sess, _info = asyncio.run(
+            facade.start_keyed_v2_session(target, creation_key="k-host-ok"),
+        )
+        assert sess.session_id.startswith("v2-")
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_post_start_git_init_blocks_directory_only_cli_registration_at_root_and_subdir(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """After a managed bridge starts in /project/src and git init /project runs, CLI at /project or /project/src is reserved."""
+    now = time.time()
+    host = local_machine_key()
+    proj = tmp_path / "proj-cli-after-git-init"
+    src = proj / "src"
+    src.mkdir(parents=True)
+
+    # Managed bridge starts in proj/src BEFORE git init proj (reservation recorded as dir:.../proj/src).
+    tmp_db.create_session(
+        "mgr-pre-git", "mgr-pre-git", None, str(src), "local", "idle", now,
+        target_json=SpawnTarget(type="local", cwd=str(src), explicit_cwd=True).to_json(),
+        placement_explicit_dir=norm_path(str(src)),
+    )
+    subprocess.run(["git", "init", str(proj)], check=True, capture_output=True)
+
+    # Directory-only CLI registration at /project AND at /project/src must both be refused as reserved!
+    assert tmp_db.register_live_session(
+        session_id="cli-at-root", machine=host, cwd=str(proj),
+        worktree_id=None, repo=None, branch=None, pid=9961, role="worker", now=now + 1,
+    ) == "reserved"
+    assert tmp_db.register_live_session(
+        session_id="cli-at-subdir", machine=host, cwd=str(src),
+        worktree_id=None, repo=None, branch=None, pid=9962, role="worker", now=now + 1,
+    ) == "reserved"
+
+    # Once the managed bridge stops, CLI registration is admitted.
+    tmp_db.update_session_status("mgr-pre-git", "stopped", now + 2)
+    tmp_db.release_worktree_ownership(session_id="mgr-pre-git")
+    assert tmp_db.register_live_session(
+        session_id="cli-after-stop", machine=host, cwd=str(proj),
+        worktree_id=None, repo=None, branch=None, pid=9963, role="worker", now=now + 3,
+    ) == "live"
+
+
+def test_resume_blocks_when_descendant_managed_session_shares_newly_initialized_git_root(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Stop A in /project -> start B in /project/src -> git init /project -> resume A is refused."""
+    from agent_bridge.placement_resume import restore_placement_ownership_for_resume
+
+    proj = tmp_path / "proj-res-topo"
+    src = proj / "src"
+    src.mkdir(parents=True)
+    now = time.time()
+
+    # 1. Start A in /project, then stop A and release its ownership.
+    tmp_db.create_session(
+        "sess-a", "sess-a", None, str(proj), "local", "idle", now,
+        target_json=SpawnTarget(type="local", cwd=str(proj), explicit_cwd=True).to_json(),
+        placement_explicit_dir=norm_path(str(proj)),
+    )
+    tmp_db.update_session_status("sess-a", "stopped", now + 1)
+    tmp_db.release_worktree_ownership(session_id="sess-a")
+
+    # 2. Start B in /project/src before git init /project (B holds dir:.../proj/src).
+    tmp_db.create_session(
+        "sess-b", "sess-b", None, str(src), "local", "idle", now + 2,
+        target_json=SpawnTarget(type="local", cwd=str(src), explicit_cwd=True).to_json(),
+        placement_explicit_dir=norm_path(str(src)),
+    )
+
+    # 3. Initialize Git at /project -> A and B now share checkout root /project!
+    subprocess.run(["git", "init", str(proj)], check=True, capture_output=True)
+    mgr = SessionManager(tmp_db)
+    # Keep B active (SessionManager startup rehydration marks mock DB rows without a live PID stopped).
+    tmp_db.update_session_status("sess-b", "idle", now + 2)
+    sess_a = mgr.get_session("sess-a", exact=True)
+    assert sess_a is not None
+    with pytest.raises(PlacementAdmissionError) as blocked:
+        restore_placement_ownership_for_resume(mgr, sess_a, now=now + 3)
+    assert blocked.value.code == "placement_assigned"
+    assert blocked.value.detail()["existing_session_id"] == "sess-b"
+
+
+def test_repeated_heartbeats_above_nested_checkouts_cache_descendant_overlap_scans(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unchanged local heartbeats above independent nested checkouts do not repeat _dir_keys walks."""
+    from agent_bridge import placement_admission as pa
+
+    parent = tmp_path / "workspace-root"
+    child1 = parent / "repo-one"
+    child2 = parent / "repo-two"
+    child1.mkdir(parents=True)
+    child2.mkdir(parents=True)
+    subprocess.run(["git", "init", str(child1)], check=True, capture_output=True)
+    subprocess.run(["git", "init", str(child2)], check=True, capture_output=True)
+    now = time.time()
+    host = pa.local_machine_key()
+
+    # Two active managed bridges in independent nested git checkouts beneath parent.
+    for idx, child in enumerate((child1, child2), start=1):
+        tmp_db.create_session(
+            f"nested-{idx}", f"nested-{idx}", None, str(child), "local", "idle", now,
+            target_json=SpawnTarget(type="local", cwd=str(child), explicit_cwd=True).to_json(),
+            placement_explicit_dir=norm_path(str(child)),
+        )
+
+    dir_key_calls: list[str | None] = []
+    real_dir_keys = pa._dir_keys
+
+    def _counting_dir_keys(raw: str | None) -> frozenset[str]:
+        dir_key_calls.append(raw)
+        return real_dir_keys(raw)
+
+    monkeypatch.setattr(pa, "_dir_keys", _counting_dir_keys)
+
+    # First CLI registration at parent scans the 2 nested checkouts once.
+    assert tmp_db.register_live_session(
+        session_id="cli-parent", machine=host, cwd=str(parent),
+        worktree_id=None, repo=None, branch=None, pid=9971, role="worker", now=now,
+    ) == "live"
+    assert len(dir_key_calls) == 2
+
+    # Repeated unchanged heartbeats within TTL must hit the cache (0 additional _dir_keys walks).
+    for offset in (10.0, 20.0, 30.0, 40.0):
+        assert tmp_db.register_live_session(
+            session_id="cli-parent", machine=host, cwd=str(parent),
+            worktree_id=None, repo=None, branch=None, pid=9971, role="worker", now=now + offset,
+        ) == "live"
+    assert len(dir_key_calls) == 2
+
+
+def test_existing_cli_heartbeat_refreshes_canonical_cwd_after_ancestor_git_init(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """CLI registered in /project/src refreshes canonical_cwd after TTL + git init /project and sees /project lock."""
+    proj = tmp_path / "proj-hb-topo"
+    src = proj / "src"
+    src.mkdir(parents=True)
+    now = time.time()
+    host = local_machine_key()
+
+    # 1. CLI registers in /project/src and managed bridge occupies /project BEFORE git init /project.
+    assert tmp_db.register_live_session(
+        session_id="cli-hb-topo", machine=host, cwd=str(src),
+        worktree_id=None, repo=None, branch=None, pid=9981, role="worker", now=now,
+    ) == "live"
+    tmp_db.create_session(
+        "mgr-root-topo", "mgr-root-topo", None, str(proj), "local", "idle", now + 1,
+        target_json=SpawnTarget(type="local", cwd=str(proj), explicit_cwd=True).to_json(),
+        placement_explicit_dir=norm_path(str(proj)),
+    )
+
+    # 2. Initialize Git at /project -> /project/src now shares checkout root /project!
+    subprocess.run(["git", "init", str(proj)], check=True, capture_output=True)
+
+    # 3. After the 60s TTL expires, an unchanged-cwd heartbeat refreshes canonical_cwd to /project -> reserved!
+    assert tmp_db.register_live_session(
+        session_id="cli-hb-topo", machine=host, cwd=str(src),
+        worktree_id=None, repo=None, branch=None, pid=9981, role="worker", now=now + 65.0,
+    ) == "reserved"
+
+
+def test_primary_and_additional_anchor_can_each_resume_while_other_is_active(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Stopping primary A and resuming A while authorized additional B is active succeeds, and vice versa."""
+    from agent_bridge.placement_resume import restore_placement_ownership_for_resume
+
+    anchor_dir = tmp_path / "anchor-sym-resume"
+    anchor_dir.mkdir()
+    anchor_norm = norm_path(str(anchor_dir))
+    assert anchor_norm is not None
+    now = time.time()
+    target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    tmp_db.create_session(
+        "anchor-primary", "anchor-primary", "example", str(anchor_dir), "local", "idle", now,
+        target_json=target.to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=anchor_norm,
+        allow_additional_anchor=False,
+    )
+    tmp_db.create_session(
+        "anchor-additional", "anchor-additional", "example", str(anchor_dir), "local", "idle", now + 1,
+        target_json=target.to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=anchor_norm,
+        allow_additional_anchor=True,
+    )
+    mgr = SessionManager(tmp_db)
+    sess_a = mgr.get_session("anchor-primary", exact=True)
+    sess_b = mgr.get_session("anchor-additional", exact=True)
+    assert sess_a is not None and sess_b is not None
+
+    # Order 1: stop primary A while additional B is active -> resuming A succeeds!
+    tmp_db.update_session_status("anchor-primary", "stopped", now + 2)
+    tmp_db.release_worktree_ownership(session_id="anchor-primary")
+    tmp_db.update_session_status("anchor-additional", "idle", now + 2)
+    restore_placement_ownership_for_resume(mgr, sess_a, now=now + 3)
+
+    # Order 2: stop additional B while primary A is active -> resuming B succeeds!
+    tmp_db.update_session_status("anchor-primary", "idle", now + 4)
+    tmp_db.update_session_status("anchor-additional", "stopped", now + 4)
+    restore_placement_ownership_for_resume(mgr, sess_b, now=now + 5)
+
+    # Unrelated active holder at the same directory still blocks resuming A!
+    tmp_db.update_session_status("anchor-primary", "stopped", now + 6)
+    tmp_db.release_worktree_ownership(session_id="anchor-primary")
+    tmp_db.execute_write(
+        "INSERT INTO sessions (id, name, target_dir, target_type, target_json, config_json, "
+        "status, created_at, updated_at) VALUES ('unrelated-holder', 'u', ?, 'local', ?, NULL, 'idle', ?, ?)",
+        (str(anchor_dir), SpawnTarget(type="local", cwd=str(anchor_dir), explicit_cwd=True).to_json(), now + 6, now + 6),
+    )
+    with pytest.raises(PlacementAdmissionError) as blocked:
+        restore_placement_ownership_for_resume(mgr, sess_a, now=now + 7)
+    assert blocked.value.code == "placement_assigned"
+    assert blocked.value.detail()["existing_session_id"] == "unrelated-holder"
+
+
+def test_core_v2_resync_enforces_placement_admission_and_restores_ownership_both_orders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Core V2 resync_session checks CLI conflicts and restores directory ownership in both orders."""
+    import asyncio
+    from test_core_v2_routes import _make_v2_client
+
+    dir_a = tmp_path / "v2-resync-a"
+    dir_b = tmp_path / "v2-resync-b"
+    dir_a.mkdir()
+    dir_b.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+
+        # Order A: stop A -> CLI registers in dir_a -> resync_session(A) refuses placement_assigned!
+        ra = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-sync-a", "caller_id": "k-sync-a", "target_dir": str(dir_a)},
+        )
+        assert ra.status_code == 200, ra.text
+        sid_a = ra.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_a))
+        assert db.register_live_session(
+            session_id="cli-resync-a", machine=host, cwd=str(dir_a),
+            worktree_id=None, repo="example", branch="main", pid=9991, role="worker", now=time.time(),
+        ) == "live"
+        with pytest.raises(PlacementAdmissionError) as blocked:
+            asyncio.run(facade.resync_session(sid_a))
+        assert blocked.value.code == "placement_assigned"
+
+        # Order B: stop B -> resync_session(B) succeeds and restores ownership -> CLI is refused reserved!
+        rb = client.post(
+            "/api/v1/sessions/workspace-creations",
+            json={"creation_key": "k-sync-b", "caller_id": "k-sync-b", "target_dir": str(dir_b)},
+        )
+        assert rb.status_code == 200, rb.text
+        sid_b = rb.json()["session_id"]
+        asyncio.run(facade.stop_session(sid_b))
+        asyncio.run(facade.resync_session(sid_b))
+        assert db.register_live_session(
+            session_id="cli-resync-b", machine=host, cwd=str(dir_b),
+            worktree_id=None, repo="example", branch="main", pid=9992, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
+def test_incumbent_cli_heartbeats_succeed_beside_additional_anchor_while_new_cli_refused(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """CLI registration -> additional-anchor creation -> incumbent CLI keeps heartbeating; new CLI refused."""
+    anchor_dir = tmp_path / "anchor-cli-incumbent"
+    anchor_dir.mkdir()
+    anchor_norm = norm_path(str(anchor_dir))
+    assert anchor_norm is not None
+    now = time.time()
+    host = local_machine_key()
+
+    # 1. Incumbent CLI registers at the anchor.
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9993, role="worker", now=now,
+    ) == "live"
+
+    # 2. Additional-anchor bridge is admitted beside the incumbent CLI.
+    tmp_db.create_session(
+        "add-bridge", "add-bridge", "example", str(anchor_dir), "local", "idle", now + 1,
+        target_json=SpawnTarget(
+            type="local", cwd=str(anchor_dir), project="example",
+            worktree_id="example@anchor", explicit_cwd=True,
+        ).to_json(),
+        placement_worktree_id="example@anchor",
+        placement_anchor_dir=anchor_norm,
+        allow_additional_anchor=True,
+    )
+
+    # 3. Incumbent CLI's subsequent heartbeats (both with cwd and ID-only) MUST succeed!
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9993, role="worker", now=now + 30,
+    ) == "live"
+    assert tmp_db.register_live_session(
+        session_id="cli-incumbent", machine=None, cwd=None,
+        worktree_id=None, repo=None, branch=None, pid=9993, role=None, now=now + 60,
+    ) == "live"
+
+    # 4. A brand-new unrelated CLI registration at the same anchor is still refused as reserved!
+    assert tmp_db.register_live_session(
+        session_id="cli-newcomer", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9994, role="worker", now=now + 61,
+    ) == "reserved"
+
+
+def test_expired_cli_heartbeat_with_unconcluded_head_blocks_replacement_while_orphan_permitted(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Expired CLI heartbeat whose native Worktrees head is still active blocks replacement; orphaned head is allowed."""
+    from fastapi import HTTPException
+    from agent_bridge.routes.sessions import _enforce_worktree_head_guard
+    from agent_bridge.worktree_head import HeadInfo
+
+    wt_dir = tmp_path / "wt-expired-cli"
+    wt_dir.mkdir()
+    stale_ts = time.time() - 3600.0
+    host = local_machine_key()
+
+    assert tmp_db.register_live_session(
+        session_id="cli-disconnected-1", machine=host, cwd=str(wt_dir),
+        worktree_id="wt-exp-1", repo="example", branch="main", pid=9995, role="worker", now=stale_ts,
+    ) == "live"
+    tmp_db.execute_write("UPDATE live_sessions SET status='expired' WHERE session_id='cli-disconnected-1'")
+    mgr = SessionManager(tmp_db)
+
+    # 1. Native Worktrees head still points to the disconnected CLI -> BOTH head guard & preflight refuse!
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(
+            active=True, occupied=True, head_session="cli-disconnected-1", state="active", tracked=True,
+        ),
+    )
+    with pytest.raises(HTTPException) as head_blocked:
+        _enforce_worktree_head_guard("wt-exp-1", mgr)
+    assert head_blocked.value.status_code == 409
+
+    with pytest.raises(PlacementAdmissionError) as preflight_blocked:
+        check_placement_before_start(
+            mgr,
+            SpawnTarget(
+                type="local", cwd=str(wt_dir), project="example",
+                worktree_id="wt-exp-1", explicit_cwd=True,
+            ),
+        )
+    assert preflight_blocked.value.code == "placement_assigned"
+    assert preflight_blocked.value.detail()["existing_session_id"] == "cli-disconnected-1"
+
+    # 2. Genuinely orphaned head (unknown to Bridge) is still permitted by the head guard.
+    monkeypatch.setattr(
+        "agent_bridge.worktree_head.resolve_head",
+        lambda _wid: HeadInfo(
+            active=True, occupied=True, head_session="never-known-orphan", state="active", tracked=True,
+        ),
+    )
+    _enforce_worktree_head_guard("wt-exp-1", mgr)
+
+
+
+
+
+

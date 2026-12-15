@@ -469,40 +469,26 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
 # Session states considered "alive"/reusable for caller affinity. Terminal
 # states are excluded -- reusing one would hand back a no-process session.
 def _enforce_worktree_head_guard(
-    worktree_id: str, mgr: SessionManager | None = None,
+    worktree_id: str, mgr: SessionManager | None = None, *, allow_active_anchor: bool = False,
 ) -> None:
-    """Refuse a create into a worktree with an active head or pending handoff.
-
-    Derives the head from agent-worktrees. When occupied, raises
-    ``HTTPException`` 409 enumerating the three deliberate resolutions
-    (reuse / handoff / sunset); the sole take-over mechanism is
-    ``resume ... --force`` (agent-bridge-cold-resume Phase 3). Fails
-    **open**: an untracked worktree or unreadable ground layer yields
-    ``occupied=False``.
-
-    An asserted ``active`` head naming a session id is cross-checked,
-    when ``mgr`` is supplied, against agent-bridge's own live session
-    store: a pointer can go stale (a session ended or never existed
-    here, with no conclude told to the ground layer), leaving a phantom
-    "active" head blocking creation forever. Absent entirely, treat it
-    as unverifiable -- only a known session still blocks.
-    """
+    """Refuse a create into a worktree with an active head or pending handoff."""
     from ..worktree_head import resolve_head
 
     head = resolve_head(worktree_id)
-    if not head.occupied:
+    if not head.occupied and not head.pending_handoff:
         return
-    if head.active and head.head_session and mgr is not None:
-        known_ids = {session.session_id for session in mgr.list_sessions()}
-        if head.head_session not in known_ids:
+    pending = head.pending_handoff
+    if not pending and head.active and allow_active_anchor:
+        return
+    if not pending and head.active and head.head_session and mgr is not None:
+        from ..placement_admission import known_worktree_session_ids
+
+        if head.head_session not in known_worktree_session_ids(mgr, worktree_id):
             log.warning(
-                "worktree %s head guard: asserted head session %s is absent "
-                "from agent-bridge's own session store; treating as stale "
-                "and permitting the create",
+                "worktree %s head guard: asserted head session %s is absent from agent-bridge; permitting create",
                 worktree_id, head.head_session,
             )
             return
-    pending = head.occupied and not head.active
     raise HTTPException(
         status_code=409,
         detail={
@@ -657,15 +643,25 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
     # agent-worktrees; fails open if unreadable. Sibling of
     # `resume_worktree`'s `live_cli_holds_worktree` liveness guard.
     if req.worktree_id and req.creation_key is None:
-        _enforce_worktree_head_guard(req.worktree_id, mgr)
+        from ..singleton_anchor import repo_name_from_anchor_key
+
+        _enforce_worktree_head_guard(
+            req.worktree_id, mgr,
+            allow_active_anchor=bool(
+                req.anchor_direct and req.anchor_break_glass == "additional-anchor"
+                and repo_name_from_anchor_key(req.worktree_id)
+            ),
+        )
 
     if agent_name:
-        # Resolve agent via registry
         if not resolver:
-            raise HTTPException(
-                status_code=500,
-                detail="No agent resolver configured -- topology not loaded",
-            )
+            raise HTTPException(status_code=500, detail="No agent resolver configured -- topology not loaded")
+        from ..placement_admission import PlacementAdmissionError
+        from ..placement_locality import preflight_anchor_target_before_resolve
+        try:
+            await preflight_anchor_target_before_resolve(req, agent_name, resolver)
+        except PlacementAdmissionError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
         try:
             async with container_fleet_context(agent_name, req):
                 target = await resolver.resolve_async(
@@ -679,18 +675,10 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
         except RuntimeError as exc:
-            # A namespace provider (e.g. agent-containers) refused readiness --
-            # "not ready", a stale/mismatched image, a missing fleet config,
-            # etc. This is a real, actionable client-facing condition, not an
-            # unexpected server fault -- previously fell through the bare
-            # `except Exception: raise` below and surfaced as an opaque,
-            # untraceable 500 (#7708).
+            # Provider readiness refusal (e.g. agent-containers not ready, #7708).
             raise HTTPException(status_code=409, detail=str(exc))
         except Exception as exc:
-            # Ambiguous bare name (collision across namespaces): balk with the
-            # enumerated candidates so the caller can disambiguate (#50).
             from ..agent_registry import AmbiguousAgentError
-
             if isinstance(exc, AmbiguousAgentError):
                 raise HTTPException(status_code=409, detail=str(exc))
             raise
@@ -704,6 +692,7 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
         target = SpawnTarget(
             type="local",
             cwd=req.target_dir or ".",
+            explicit_cwd=bool(req.target_dir),
         )
 
     if req.parity_fault:
@@ -721,35 +710,39 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
                 "container or CodeSpace target",
             )
 
-    # Per-session env overrides (e.g. BYOK provider selection) merge onto the
-    # agent's declared env, per-session winning (applied by the transport).
     request_env, source = apply_request_preferences(req, request.app.state, target)
-
+    from ..placement_admission import PlacementAdmissionError, enforce_anchor_policy
     from ..workspace_creation import start_request
-    creation = await start_request(req, mgr, target, agent_name=agent_name, env=request_env, source=source)
+    try:
+        allow_additional_anchor, placement_anchor_dir = enforce_anchor_policy(req, target, resolver, mgr, agent_name=agent_name)
+    except PlacementAdmissionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
+    creation = await start_request(
+        req, mgr, target, agent_name=agent_name, env=request_env, source=source,
+        placement_anchor_dir=placement_anchor_dir, allow_additional_anchor=allow_additional_anchor,
+    )
     if creation is not None:
         return creation
-
     try:
         session = await mgr.start_session(
             target, agent_name=agent_name, caller_id=req.caller_id,
             caller_session_id=req.caller_session_id, mcp_servers=req.mcp_servers,
-            copilot_args=req.copilot_args,
-            env_overrides=request_env or None,
-            caller_owner_ref=req.caller_owner_ref,
-            model=req.model, effort=req.effort,
-            parity_fault=req.parity_fault,
+            copilot_args=req.copilot_args, env_overrides=request_env or None,
+            caller_owner_ref=req.caller_owner_ref, model=req.model, effort=req.effort,
+            parity_fault=req.parity_fault, placement_anchor_dir=placement_anchor_dir,
+            allow_additional_anchor=allow_additional_anchor,
+            placement_guarded=target.type == "local",
         )
+    except PlacementAdmissionError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail()) from exc
     except (DaemonDrainingError, LocalLaunchPreparationError) as exc:
         raise start_refusal(exc, agent_name=agent_name, target_dir=target.cwd, log=log) from exc
     except SessionConflictError as exc:
         raise HTTPException(
             status_code=409,
             detail={
-                "error": "session_conflict",
-                "message": str(exc),
-                "existing_session_id": exc.existing_session_id,
-                "agent_name": exc.agent_name,
+                "error": "session_conflict", "message": str(exc),
+                "existing_session_id": exc.existing_session_id, "agent_name": exc.agent_name,
             },
         )
 

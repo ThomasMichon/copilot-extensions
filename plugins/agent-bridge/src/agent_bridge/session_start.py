@@ -106,32 +106,14 @@ class _SessionStartMixin:
         creation_before_launch: Callable[[], Awaitable[None]] | None = None,
         acquisition_launch: LocalLaunchOwner | None = None,
         dispatch_origin: dict[str, Any] | None = None,
+        placement_anchor_dir: str | None = None,
+        allow_additional_anchor: bool = False,
+        placement_guarded: bool = False,
     ) -> Session:
         """Create and start a new agent session.
 
-        Spawns a copilot --acp --stdio subprocess, initializes the ACP
-        protocol, and creates a new ACP session. The session is ready
-        to receive prompts when this returns.
-
-        Args:
-            target: Where/how to spawn the agent.
-            agent_name: Optional display name for the agent.
-            caller_id: Optional caller identity (e.g. worktree ID) for
-                session affinity.  Sessions with matching (agent_name,
-                caller_id) are reused instead of creating new ones.
-            caller_session_id: Optional id of the Copilot session that
-                created this one; recorded only when it is a safe id.
-            permission_callback: Optional async callback for permission
-                requests. Signature: (session_id, options, tool_call) ->
-                RequestPermissionResponse. If set, auto_approve is disabled.
-            mcp_servers: Optional per-session MCP toolset (ACP server specs)
-                mounted into the ACP session at session/new. None preserves
-                the historic empty toolset.
-            copilot_args: Optional extra ``copilot`` CLI args appended to
-                ``target.copilot_args`` for this session only (e.g. a per-run
-                ``--additional-mcp-config``). None preserves the agent's args.
-            env_overrides: Request-owned environment overrides already merged
-                into ``target.env`` by the route.
+        Spawns a copilot --acp --stdio subprocess, initializes the ACP protocol,
+        and creates a new ACP session ready to receive prompts.
         """
         self = cast("SessionManager", self)
         if self._draining:
@@ -228,10 +210,18 @@ class _SessionStartMixin:
         if session_id in self._sessions:
             raise ValueError("creation session already exists; reconcile its original start")
         prepared_local_launch = None
+        prepared_local_cwd: str | None = None
         if target.type == "local":
-            from .local_launch_preparation import prepare
+            from .placement_admission import check_placement_before_start, start_placement_kwargs
+            from .placement_resume import prepare_local_launch_guarded
             from .venue_plugins import with_controller_origin
 
+            exclude_ids = (replace_session_id,) if replace_session_id else ()
+            check_placement_before_start(
+                self, target, exclude_session_ids=exclude_ids,
+                placement_anchor_dir=placement_anchor_dir, allow_additional_anchor=allow_additional_anchor,
+                agent_name=agent_name,
+            )
             if creation_before_launch is not None and (not creation_session_id or not target.explicit_cwd):
                 raise ValueError("creation preflight requires a keyed exact local target")
             if target.local_plugin_preparation or creation_before_launch is not None:
@@ -239,12 +229,20 @@ class _SessionStartMixin:
                     target, controller_origin,
                     caller_session_id=normalize_caller_session_id(caller_session_id),
                 )
-            prepared_local_launch = await prepare(target, session_id)
+            prepared_local_launch = await prepare_local_launch_guarded(
+                self, target, session_id, exclude_session_ids=exclude_ids,
+                placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor, agent_name=agent_name,
+            )
             if self._draining:
                 raise DaemonDrainingError("session")
             if creation_before_launch is not None:
                 await creation_before_launch()
-            prepared_local_launch.resolve(target, session_id)
+            resolved_local = prepared_local_launch.resolve(target, session_id)
+            prepared_local_cwd = (
+                resolved_local[1] if isinstance(resolved_local, tuple) and len(resolved_local) >= 2
+                else getattr(prepared_local_launch, "cwd", None)
+            )
             if self._draining:
                 raise DaemonDrainingError("session")
         name = _generate_name()
@@ -336,20 +334,23 @@ class _SessionStartMixin:
             })
             if session.mcp_servers or model is not None or effort is not None or dispatch_origin is not None else None
         )
+        placement_args = (
+            start_placement_kwargs(
+                self, target, prepared_local_cwd=prepared_local_cwd,
+                placement_anchor_dir=placement_anchor_dir,
+                allow_additional_anchor=allow_additional_anchor,
+                replace_session_id=replace_session_id,
+            ) if target.type == "local" else {}
+        )
         self._db.create_session(
-            session_id=session_id,
-            name=name,
-            agent_name=agent_name,
-            caller_id=caller_id,
-            caller_session_id=session.caller_session_id,
-            target_dir=target.cwd,
-            target_type=target.type,
-            status=SessionStatus.STARTING.value,
-            now=now,
-            target_json=target.to_json(),
-            config_json=config_json,
+            session_id=session_id, name=name, agent_name=agent_name,
+            caller_id=caller_id, caller_session_id=session.caller_session_id,
+            target_dir=target.cwd, target_type=target.type,
+            status=SessionStatus.STARTING.value, now=now,
+            target_json=target.to_json(), config_json=config_json,
             runtime_admission=acquisition_launch.admission if acquisition_launch is not None else None,
             background_recovery_enabled=session.background_recovery_enabled,
+            **placement_args,
         )
 
         publish(session, status=SessionStatus.STARTING)

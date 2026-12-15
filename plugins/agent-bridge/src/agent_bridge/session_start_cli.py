@@ -304,6 +304,8 @@ def _start_agent_session(
     sender_preference: _SenderPreference | None = None,
     caller_id: str | None = None,
     caller_context: _CallerContext | None = None,
+    anchor_direct: bool = False,
+    anchor_break_glass: str | None = None,
 ) -> str:
     core = _core()
     from .client import BridgeClientError
@@ -372,6 +374,8 @@ def _start_agent_session(
             model=model,
             effort=effort,
             request_timeout=core._startup_request_timeout(),
+            **({"anchor_direct": True, "anchor_break_glass": anchor_break_glass}
+               if anchor_direct or anchor_break_glass is not None else {}),
         )
     except BridgeClientError as exc:
         if _render_head_guard_refusal(exc):
