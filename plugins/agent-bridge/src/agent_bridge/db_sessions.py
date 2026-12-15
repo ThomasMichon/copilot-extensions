@@ -74,7 +74,7 @@ class _SessionsMixin:
         exclude_session_ids: tuple[str, ...] = (),
         local_machine: str | None = None,
         _defer_durable_cli_check: bool = False,
-        _verified_durable: set[tuple[str, str]] | None = None,
+        _verified_durable: set[tuple[str, str, int]] | None = None,
     ) -> None:
         self = cast("Database", self)
         statement = (
@@ -157,10 +157,10 @@ class _SessionsMixin:
                 if canonical_owner_dir and not allow_additional_anchor
                 else None
             )
-            verified_durable: set[tuple[str, str]] = (
+            verified_durable: set[tuple[str, str, int]] = (
                 set(_verified_durable) if _verified_durable is not None else set()
             )
-            unverified_durable: dict[str, set[str]] = {}
+            unverified_durable: dict[str, dict[str, int]] = {}
             head_cache: dict[str, Any] = {}
             exclude_set = {session_id, *exclude_session_ids}
             for _attempt in range(5):
@@ -169,10 +169,18 @@ class _SessionsMixin:
 
                     for wt_k in unverified_durable:
                         head_cache.pop(wt_k, None)
-                    verify_stale_cli_heads(unverified_durable, head_cache=head_cache, db=self)
-                    for wt_k, sids in unverified_durable.items():
-                        for s_id in sids:
-                            verified_durable.add((wt_k, s_id))
+                    stale_sets = {wt_k: set(rev_map.keys()) for wt_k, rev_map in unverified_durable.items()}
+                    obs_revs = {
+                        (wt_k, s_id): rev
+                        for wt_k, rev_map in unverified_durable.items()
+                        for s_id, rev in rev_map.items()
+                    }
+                    verify_stale_cli_heads(
+                        stale_sets, head_cache=head_cache, db=self, observed_revisions=obs_revs,
+                    )
+                    for wt_k, rev_map in unverified_durable.items():
+                        for s_id, rev in rev_map.items():
+                            verified_durable.add((wt_k, s_id, rev))
                     unverified_durable = {}
                     live_overrides = prepare_live_session_canonical_cwds(
                         self,
@@ -205,10 +213,8 @@ class _SessionsMixin:
                         session_canonical_overrides=session_overrides,
                     )
                     if not allow_additional_anchor:
-                        from .placement_locality import (
-                            DurableCliVerificationRequired,
-                            collect_durable_cli_assignments_in_tx,
-                        )
+                        from .db_live_session_aliases import collect_durable_cli_assignments_in_tx
+                        from .placement_locality import DurableCliVerificationRequired
 
                         durable_map = collect_durable_cli_assignments_in_tx(
                             conn,
@@ -220,10 +226,14 @@ class _SessionsMixin:
                             live_canonical_overrides=live_overrides,
                         )
                         pending = {
-                            wt_k: {s_id for s_id in sids if (wt_k, s_id) not in verified_durable}
-                            for wt_k, sids in durable_map.items()
+                            wt_k: {
+                                s_id: rev
+                                for s_id, rev in rev_map.items()
+                                if (wt_k, s_id, rev) not in verified_durable
+                            }
+                            for wt_k, rev_map in durable_map.items()
                         }
-                        pending = {wt_k: sids for wt_k, sids in pending.items() if sids}
+                        pending = {wt_k: rev_map for wt_k, rev_map in pending.items() if rev_map}
                         if pending:
                             unverified_durable = pending
                             retry_needed = True
@@ -639,3 +649,84 @@ class _SessionsMixin:
             except BaseException:
                 conn.rollback()
                 raise
+
+
+def find_anchor_cli_custody_holder_in_tx(
+    conn: Any,
+    *,
+    anchor_keys: frozenset[str],
+    anchor_key: str | None,
+    exclude: set[str],
+    local_machine: str,
+    foreign_machines: frozenset[str],
+    live_canonical_overrides: Any,
+) -> str | None:
+    """Return a local CLI anchor owner ID holding retained ``live_messages`` custody, if any."""
+    from .placement_admission import lexical_path_key
+    from .placement_locality import _is_local_live_row
+
+    cli_ids: set[str] = set()
+    for table in ("live_sessions", "cli_placement_assignments"):
+        try:
+            rows = conn.execute(
+                f"SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue FROM {table}"
+            ).fetchall()
+        except Exception:
+            rows = []
+        for row in rows:
+            sid = row["session_id"]
+            if (
+                not sid
+                or sid in exclude
+                or not _is_local_live_row(dict(row), local_machine, foreign_machines=foreign_machines)
+            ):
+                continue
+            matches_wt = bool(anchor_key and row["worktree_id"] == anchor_key)
+            r_dirs = {
+                d
+                for d in (
+                    lexical_path_key(row["cwd"]),
+                    lexical_path_key(row["canonical_cwd"]),
+                    lexical_path_key(live_canonical_overrides.get(sid)),
+                )
+                if d is not None
+            }
+            if matches_wt or (anchor_keys and bool(r_dirs & anchor_keys)):
+                cli_ids.add(str(sid))
+    if not cli_ids:
+        return None
+    placeholders = ",".join("?" * len(cli_ids))
+    try:
+        alias_rows = conn.execute(
+            f"SELECT alias_session_id, target_session_id FROM live_session_aliases "
+            f"WHERE alias_session_id IN ({placeholders}) OR target_session_id IN ({placeholders})",
+            (*cli_ids, *cli_ids),
+        ).fetchall()
+        for arow in alias_rows:
+            for col in ("alias_session_id", "target_session_id"):
+                val = arow[col]
+                if isinstance(val, str) and val and val not in exclude:
+                    cli_ids.add(val)
+    except Exception:
+        pass
+    msg_cols = {r[1] for r in conn.execute("PRAGMA table_info(live_messages)").fetchall()}
+    clauses = [
+        f"{col} IS NOT NULL"
+        for col in ("runtime_custody_json", "handoff_json", "producer_target_json")
+        if col in msg_cols
+    ]
+    if "disposition_json" in msg_cols:
+        clauses.append(
+            "(disposition_json IS NOT NULL AND json_valid(disposition_json) = 1 "
+            "AND json_extract(disposition_json, '$.state') = 'started')"
+        )
+    if not clauses:
+        return None
+    ph2 = ",".join("?" * len(cli_ids))
+    held = conn.execute(
+        f"SELECT session_id FROM live_messages WHERE session_id IN ({ph2}) "
+        f"AND ({' OR '.join(clauses)}) LIMIT 1",
+        tuple(cli_ids),
+    ).fetchone()
+    return str(held["session_id"]) if held is not None else None
+

@@ -291,7 +291,8 @@ CREATE TABLE IF NOT EXISTS cli_placement_assignments (
     machine TEXT,
     venue TEXT,
     registered_at REAL,
-    updated_at REAL NOT NULL
+    updated_at REAL NOT NULL,
+    revision INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX IF NOT EXISTS idx_cli_placement_assignments_wt
     ON cli_placement_assignments(worktree_id);

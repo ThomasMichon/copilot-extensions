@@ -708,7 +708,8 @@ _CLI_ASSIGNMENTS_DDL = (
     "machine TEXT, "
     "venue TEXT, "
     "registered_at REAL, "
-    "updated_at REAL NOT NULL"
+    "updated_at REAL NOT NULL, "
+    "revision INTEGER NOT NULL DEFAULT 1"
     ")"
 )
 _CLI_ASSIGNMENTS_IDX_DDL = (
@@ -719,6 +720,7 @@ _CLI_ASSIGNMENTS_UPSERT_CONFLICT = (
     "ON CONFLICT(session_id) DO UPDATE SET "
     "worktree_id=excluded.worktree_id, cwd=excluded.cwd, canonical_cwd=excluded.canonical_cwd, "
     "machine=excluded.machine, venue=excluded.venue, updated_at=excluded.updated_at, "
+    "revision=cli_placement_assignments.revision + 1, "
     "registered_at=CASE WHEN ("
     "  (cli_placement_assignments.worktree_id IS NOT NULL "
     "   AND cli_placement_assignments.worktree_id = excluded.worktree_id) "
@@ -738,6 +740,8 @@ def ensure_cli_placement_assignments_table(conn: Any) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(cli_placement_assignments)").fetchall()}
     if "registered_at" not in cols:
         conn.execute("ALTER TABLE cli_placement_assignments ADD COLUMN registered_at REAL")
+    if "revision" not in cols:
+        conn.execute("ALTER TABLE cli_placement_assignments ADD COLUMN revision INTEGER NOT NULL DEFAULT 1")
 
 
 def preserve_cli_assignment_row_in_tx(conn: Any, row: Any) -> None:
@@ -871,5 +875,68 @@ def durable_cli_assignment_session_ids(
         sid = row["session_id"]
         if isinstance(sid, str) and sid:
             out.add(sid)
+    return out
+
+
+def collect_durable_cli_assignments_in_tx(
+    conn: Any,
+    *,
+    worktree_id: str | None,
+    target_keys: frozenset[str],
+    exclude: set[str],
+    local_machine: str,
+    foreign_machines: frozenset[str],
+    live_canonical_overrides: Any,
+) -> dict[str, dict[str, int]]:
+    """Collect matching local ``cli_placement_assignments`` with revisions inside an open SQLite transaction."""
+    from .placement_admission import lexical_path_key
+    from .placement_locality import _is_local_live_row
+
+    out: dict[str, dict[str, int]] = {}
+    if worktree_id:
+        try:
+            wt_rows = conn.execute(
+                "SELECT session_id, machine, venue, revision FROM cli_placement_assignments WHERE worktree_id = ?",
+                (worktree_id,),
+            ).fetchall()
+        except Exception:
+            wt_rows = []
+        for row in wt_rows:
+            sid = row["session_id"]
+            if (
+                sid
+                and sid not in exclude
+                and _is_local_live_row(dict(row), local_machine, foreign_machines=foreign_machines)
+            ):
+                out.setdefault(worktree_id, {})[sid] = int(row["revision"] or 1)
+    if target_keys:
+        try:
+            dir_rows = conn.execute(
+                "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, revision "
+                "FROM cli_placement_assignments WHERE worktree_id IS NOT NULL",
+            ).fetchall()
+        except Exception:
+            dir_rows = []
+        for row in dir_rows:
+            r_wt = row["worktree_id"]
+            sid = row["session_id"]
+            if (
+                not r_wt
+                or not sid
+                or sid in exclude
+                or not _is_local_live_row(dict(row), local_machine, foreign_machines=foreign_machines)
+            ):
+                continue
+            r_dirs = {
+                d
+                for d in (
+                    lexical_path_key(row["cwd"]),
+                    lexical_path_key(row["canonical_cwd"]),
+                    lexical_path_key(live_canonical_overrides.get(sid)),
+                )
+                if d is not None
+            }
+            if r_dirs & target_keys:
+                out.setdefault(r_wt, {})[sid] = int(row["revision"] or 1)
     return out
 

@@ -2029,6 +2029,153 @@ async def test_full_start_offloads_retained_and_late_arriving_durable_cli_head_c
         client.__exit__(None, None, None)
 
 
+def test_additional_anchor_blocked_when_cli_owner_retains_live_messages_custody(
+    tmp_path: Path, tmp_db: Database,
+) -> None:
+    """Additional-anchor creation refuses when a live or deregistered local CLI owner holds live_messages custody."""
+    from agent_bridge.runtime_custody import RuntimeInstallation, RuntimeProducer
+
+    anchor_dir = tmp_path / "anchor-cli-custody"
+    anchor_dir.mkdir()
+    host = local_machine_key()
+    t0 = time.time()
+
+    assert tmp_db.register_live_session(
+        session_id="cli-anchor-custody-1", machine=host, cwd=str(anchor_dir),
+        worktree_id="example@anchor", repo="example", branch="main", pid=9935, role="worker", now=t0,
+    ) == "live"
+    owner = RuntimeInstallation(
+        "installation-cli-cust", "source-cli-cust", str(tmp_db.db_path.parent), str(tmp_db.db_path.absolute()),
+    )
+    epoch = tmp_db.initialize_runtime_epoch(owner)
+    admission = tmp_db.enroll_runtime_producer(
+        owner, epoch.epoch, RuntimeProducer("frontend-cli-cust", 505, "native-birth-cli"),
+    )
+    tmp_db.execute_write(
+        "INSERT INTO live_messages (session_id, sender, body, kind, delivery, created_at, runtime_custody_json) "
+        "VALUES (?, 'peer', 'work', 'prompt', 'queue', ?, ?)",
+        ("cli-anchor-custody-1", t0, admission.document()),
+    )
+    anchor_target = SpawnTarget(
+        type="local", cwd=str(anchor_dir), project="example",
+        worktree_id="example@anchor", explicit_cwd=True,
+    )
+    # Blocked while CLI is live.
+    with pytest.raises(PlacementAdmissionError) as held_live:
+        tmp_db.create_session(
+            "bridge-add-cust-1", "bridge-add-cust-1", "example", str(anchor_dir), "local", "starting", t0 + 1.0,
+            target_json=anchor_target.to_json(), placement_worktree_id="example@anchor",
+            placement_anchor_dir=str(anchor_dir), allow_additional_anchor=True, local_machine=host,
+        )
+    assert held_live.value.code == "anchor_custody_held"
+    assert held_live.value.detail()["existing_session_id"] == "cli-anchor-custody-1"
+
+    # Still blocked after CLI deregisters (only cli_placement_assignments + live_messages remain, no managed row).
+    assert tmp_db.deregister_live_session("cli-anchor-custody-1") is True
+    assert tmp_db.get_live_session("cli-anchor-custody-1") is None
+    with pytest.raises(PlacementAdmissionError) as held_durable:
+        tmp_db.create_session(
+            "bridge-add-cust-2", "bridge-add-cust-2", "example", str(anchor_dir), "local", "starting", t0 + 2.0,
+            target_json=anchor_target.to_json(), placement_worktree_id="example@anchor",
+            placement_anchor_dir=str(anchor_dir), allow_additional_anchor=True, local_machine=host,
+        )
+    assert held_durable.value.code == "anchor_custody_held"
+    assert held_durable.value.detail()["existing_session_id"] == "cli-anchor-custody-1"
+
+
+@pytest.mark.asyncio
+async def test_same_id_cli_resume_during_resolve_head_not_erased_by_stale_head_result(
+    tmp_path: Path, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A same-ID CLI resume+deregister mid-resolve_head increments revision so stale head results neither prune nor admit."""
+    from agent_bridge.placement_locality import create_session_async
+    from agent_bridge.worktree_head import HeadInfo
+
+    wt_dir = tmp_path / "wt-aba-revision"
+    wt_dir.mkdir()
+    host = local_machine_key()
+    t0 = time.time()
+
+    assert tmp_db.register_live_session(
+        session_id="cli-same-id", machine=host, cwd=str(wt_dir),
+        worktree_id="wt-aba-1", repo="example", branch="main", pid=9936, role="worker", now=t0,
+    ) == "live"
+    assert tmp_db.deregister_live_session("cli-same-id") is True
+
+    calls = {"n": 0}
+
+    def _racy_same_id_head(_wid: str) -> HeadInfo:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            # Same native session ID resumes and deregisters while stale head lookup is in flight!
+            assert tmp_db.register_live_session(
+                session_id="cli-same-id", machine=host, cwd=str(wt_dir),
+                worktree_id="wt-aba-1", repo="example", branch="main", pid=9937, role="worker", now=t0 + 5.0,
+            ) == "live"
+            assert tmp_db.deregister_live_session("cli-same-id") is True
+            return HeadInfo(active=False, occupied=False, head_session=None, state=None, tracked=True)
+        return HeadInfo(active=True, occupied=True, head_session="cli-same-id", state="active", tracked=True)
+
+    monkeypatch.setattr("agent_bridge.worktree_head.resolve_head", _racy_same_id_head)
+    target = SpawnTarget(
+        type="local", cwd=str(wt_dir), project="example", worktree_id="wt-aba-1", explicit_cwd=True,
+    )
+    with pytest.raises(PlacementAdmissionError) as blocked:
+        await create_session_async(
+            tmp_db, "sess-aba-1", "sess-aba-1", "example", str(wt_dir), "local", "starting", t0 + 10.0,
+            target_json=target.to_json(), placement_worktree_id="wt-aba-1",
+            placement_explicit_dir=str(wt_dir), local_machine=host,
+        )
+    assert blocked.value.code == "placement_assigned"
+    assert blocked.value.detail()["existing_session_id"] == "cli-same-id"
+    assert calls["n"] == 2
+    assert tmp_db.get_session("sess-aba-1") is None
+    # Refreshed durable assignment row MUST still be present in cli_placement_assignments!
+    rows = tmp_db.execute_read("SELECT revision FROM cli_placement_assignments WHERE session_id='cli-same-id'")
+    assert len(rows) == 1 and int(rows[0]["revision"]) >= 3
+
+
+@pytest.mark.asyncio
+async def test_stopped_v2_restart_keeps_ownership_when_acp_attach_fails_after_actor_ensure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When ACP attachment fails after actor.ensure() starts the host, placement ownership stays held."""
+    from test_core_v2_routes import _make_v2_client
+
+    target_dir = tmp_path / "v2-attach-fail-after-ensure"
+    target_dir.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+        target = SpawnTarget(type="local", cwd=str(target_dir), project="example", explicit_cwd=True)
+        v1 = await facade.start_session(target, agent_name="example", use_core_v2=True)
+        sid = v1.session_id
+        await facade.stop_session(sid)
+        row_stop = db.get_session(sid)
+        assert row_stop is not None and row_stop["status"] == "stopped"
+
+        async def _fail_acp_connect(*_args: Any, **_kwargs: Any) -> str:
+            raise RuntimeError("acp attach failed after host started")
+
+        monkeypatch.setattr(facade, "_connect_driver_if_supported", _fail_acp_connect)
+        with pytest.raises(RuntimeError, match="acp attach failed after host started"):
+            await facade.start_session(target, agent_name="example", session_id=sid, use_core_v2=True)
+
+        # Engine-owned actor is running, so SQLite row stays active and competing CLI is refused!
+        actor = facade._engine.get_actor(sid)
+        assert actor is not None and actor.snapshot().state.value != "stopped"
+        row_after = db.get_session(sid)
+        assert row_after is not None and row_after["status"] != "stopped"
+        assert db.register_live_session(
+            session_id="cli-racer-after-attach-fail", machine=host, cwd=str(target_dir),
+            worktree_id=None, repo="example", branch="main", pid=9938, role="worker", now=time.time(),
+        ) == "reserved"
+    finally:
+        client.__exit__(None, None, None)
+
+
 
 def test_v2_handoff_end_successor_allows_new_key_and_avoids_repeated_dir_key_probes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

@@ -240,6 +240,7 @@ def find_stale_cli_worktree_candidates(
     foreign_hosts: frozenset[str],
     live_overrides: Mapping[str, str],
     now: float | None = None,
+    revisions_out: dict[tuple[str, str], int] | None = None,
 ) -> dict[str, set[str]]:
     """Collect non-fresh or purged local CLI rows whose Worktrees head may still block creation."""
     import time
@@ -267,7 +268,7 @@ def find_stale_cli_worktree_candidates(
                     stale_by_wt.setdefault(worktree_id, set()).add(row["session_id"])
         try:
             durable_wt_rows = db.execute_read(
-                "SELECT session_id, machine, venue FROM cli_placement_assignments "
+                "SELECT session_id, machine, venue, revision FROM cli_placement_assignments "
                 "WHERE worktree_id = ?",
                 (worktree_id,),
             )
@@ -282,6 +283,8 @@ def find_stale_cli_worktree_candidates(
                 and _is_local_live_row(dict(row), local_host, foreign_machines=foreign_hosts)
             ):
                 stale_by_wt.setdefault(worktree_id, set()).add(sid)
+                if revisions_out is not None:
+                    revisions_out[(worktree_id, sid)] = int(row["revision"] or 1)
     if target_keys:
         for row in db.execute_read(
             "SELECT session_id, worktree_id, cwd, canonical_cwd, status, updated_at, pid, machine, venue "
@@ -309,7 +312,7 @@ def find_stale_cli_worktree_candidates(
                 stale_by_wt.setdefault(r_wt, set()).add(row["session_id"])
         try:
             durable_dir_rows = db.execute_read(
-                "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue "
+                "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue, revision "
                 "FROM cli_placement_assignments WHERE worktree_id IS NOT NULL",
             )
         except Exception:
@@ -338,25 +341,29 @@ def find_stale_cli_worktree_candidates(
                     r_dirs.add(resolved_cwd)
             if r_dirs & target_keys:
                 stale_by_wt.setdefault(r_wt, set()).add(sid)
+                if revisions_out is not None:
+                    revisions_out[(r_wt, sid)] = int(row["revision"] or 1)
     return stale_by_wt
 
 
-def _prune_concluded_cli_assignments(db: Any, worktree_id: str, session_ids: list[str]) -> None:
-    """Drop concluded durable CLI assignment rows once Worktrees confirms they are no longer head."""
+def _prune_concluded_cli_assignments(
+    db: Any, worktree_id: str, concluded_revs: Mapping[str, int],
+) -> None:
+    """Drop concluded durable CLI assignment rows only when their observed revision still matches."""
     import contextlib
 
-    if not session_ids or db is None or getattr(db, "_read_only", False):
+    if not concluded_revs or db is None or getattr(db, "_read_only", False):
         return
-    placeholders = ",".join("?" * len(session_ids))
     with contextlib.suppress(Exception):
         conn = db._get_conn()
         with db._write_lock:
-            conn.execute(
-                "DELETE FROM cli_placement_assignments "
-                f"WHERE worktree_id=? AND session_id IN ({placeholders}) "
-                "AND session_id NOT IN (SELECT session_id FROM live_sessions)",
-                (worktree_id, *session_ids),
-            )
+            for sid, obs_rev in concluded_revs.items():
+                conn.execute(
+                    "DELETE FROM cli_placement_assignments "
+                    "WHERE worktree_id=? AND session_id=? AND revision=? "
+                    "AND session_id NOT IN (SELECT session_id FROM live_sessions)",
+                    (worktree_id, sid, obs_rev),
+                )
             conn.commit()
 
 
@@ -365,6 +372,7 @@ def verify_stale_cli_heads(
     *,
     head_cache: dict[str, Any] | None = None,
     db: Any = None,
+    observed_revisions: Mapping[tuple[str, str], int] | None = None,
 ) -> None:
     """Resolve Worktrees heads (reusing ``head_cache``) and refuse pending handoffs or active heads."""
     if not stale_by_wt:
@@ -394,10 +402,14 @@ def verify_stale_cli_heads(
                 worktree_id=check_wt,
                 existing_session_id=active_head,
             )
-        if getattr(head, "tracked", False):
-            concluded = [cid for cid in candidates if cid != active_head]
-            if concluded:
-                _prune_concluded_cli_assignments(db, check_wt, concluded)
+        if getattr(head, "tracked", False) and observed_revisions:
+            concluded_revs = {
+                cid: observed_revisions[(check_wt, cid)]
+                for cid in candidates
+                if cid != active_head and (check_wt, cid) in observed_revisions
+            }
+            if concluded_revs:
+                _prune_concluded_cli_assignments(db, check_wt, concluded_revs)
 
 
 async def verify_stale_cli_heads_async(
@@ -405,6 +417,7 @@ async def verify_stale_cli_heads_async(
     *,
     head_cache: dict[str, Any] | None = None,
     db: Any = None,
+    observed_revisions: Mapping[tuple[str, str], int] | None = None,
 ) -> None:
     """Run Worktrees head checks off the async event loop when uncached subprocess calls are needed."""
     import asyncio
@@ -412,77 +425,17 @@ async def verify_stale_cli_heads_async(
     if not stale_by_wt:
         return
     if head_cache is not None and all(wt in head_cache for wt in stale_by_wt):
-        verify_stale_cli_heads(stale_by_wt, head_cache=head_cache, db=db)
+        verify_stale_cli_heads(stale_by_wt, head_cache=head_cache, db=db, observed_revisions=observed_revisions)
         return
-    await asyncio.to_thread(verify_stale_cli_heads, stale_by_wt, head_cache=head_cache, db=db)
-
-
-def collect_durable_cli_assignments_in_tx(
-    conn: Any,
-    *,
-    worktree_id: str | None,
-    target_keys: frozenset[str],
-    exclude: set[str],
-    local_machine: str,
-    foreign_machines: frozenset[str],
-    live_canonical_overrides: Mapping[str, str],
-) -> dict[str, set[str]]:
-    """Collect matching local ``cli_placement_assignments`` inside an open SQLite transaction (no I/O)."""
-    from .placement_admission import lexical_path_key
-
-    out: dict[str, set[str]] = {}
-    if worktree_id:
-        try:
-            wt_rows = conn.execute(
-                "SELECT session_id, machine, venue FROM cli_placement_assignments WHERE worktree_id = ?",
-                (worktree_id,),
-            ).fetchall()
-        except Exception:
-            wt_rows = []
-        for row in wt_rows:
-            sid = row["session_id"]
-            if (
-                sid
-                and sid not in exclude
-                and _is_local_live_row(dict(row), local_machine, foreign_machines=foreign_machines)
-            ):
-                out.setdefault(worktree_id, set()).add(sid)
-    if target_keys:
-        try:
-            dir_rows = conn.execute(
-                "SELECT session_id, worktree_id, cwd, canonical_cwd, machine, venue "
-                "FROM cli_placement_assignments WHERE worktree_id IS NOT NULL",
-            ).fetchall()
-        except Exception:
-            dir_rows = []
-        for row in dir_rows:
-            r_wt = row["worktree_id"]
-            sid = row["session_id"]
-            if (
-                not r_wt
-                or not sid
-                or sid in exclude
-                or not _is_local_live_row(dict(row), local_machine, foreign_machines=foreign_machines)
-            ):
-                continue
-            r_dirs = {
-                d
-                for d in (
-                    lexical_path_key(row["cwd"]),
-                    lexical_path_key(row["canonical_cwd"]),
-                    lexical_path_key(live_canonical_overrides.get(sid)),
-                )
-                if d is not None
-            }
-            if r_dirs & target_keys:
-                out.setdefault(r_wt, set()).add(sid)
-    return out
+    await asyncio.to_thread(
+        verify_stale_cli_heads, stale_by_wt, head_cache=head_cache, db=db, observed_revisions=observed_revisions,
+    )
 
 
 class DurableCliVerificationRequired(Exception):
     """Internal signal that durable CLI assignments require off-loop head verification."""
 
-    def __init__(self, pending: dict[str, set[str]]) -> None:
+    def __init__(self, pending: dict[str, dict[str, int]]) -> None:
         super().__init__("durable CLI head verification required")
         self.pending = pending
 
@@ -502,7 +455,7 @@ async def create_session_async(db: Any, *args: Any, **kwargs: Any) -> Any:
         supports_defer = False
     if not supports_defer:
         return db.create_session(*args, **kwargs)
-    verified_durable: set[tuple[str, str]] = set()
+    verified_durable: set[tuple[str, str, int]] = set()
     for _attempt in range(5):
         try:
             return db.create_session(
@@ -513,10 +466,14 @@ async def create_session_async(db: Any, *args: Any, **kwargs: Any) -> Any:
             )
         except DurableCliVerificationRequired as exc:
             pending = exc.pending
-            await asyncio.to_thread(verify_stale_cli_heads, pending, head_cache={}, db=db)
-            for wt_k, sids in pending.items():
-                for s_id in sids:
-                    verified_durable.add((wt_k, s_id))
+            stale_sets = {wt_k: set(rev_map.keys()) for wt_k, rev_map in pending.items()}
+            obs_revs = {(wt_k, s_id): rev for wt_k, rev_map in pending.items() for s_id, rev in rev_map.items()}
+            await asyncio.to_thread(
+                verify_stale_cli_heads, stale_sets, head_cache={}, db=db, observed_revisions=obs_revs,
+            )
+            for wt_k, rev_map in pending.items():
+                for s_id, rev in rev_map.items():
+                    verified_durable.add((wt_k, s_id, rev))
     from .placement_admission import PlacementAdmissionError
 
     raise PlacementAdmissionError(
@@ -540,6 +497,7 @@ async def check_placement_before_start_async(
     """Run cheap SQLite placement check, then offload any stale-CLI head queries off the event loop."""
     from .placement_admission import check_placement_before_start
 
+    obs_revs: dict[tuple[str, str], int] = {}
     stale = check_placement_before_start(
         manager,
         target,
@@ -550,9 +508,12 @@ async def check_placement_before_start_async(
         resolved_dir=resolved_dir,
         head_cache=head_cache,
         defer_head_check=True,
+        revisions_out=obs_revs,
     )
     if stale:
-        await verify_stale_cli_heads_async(stale, head_cache=head_cache, db=getattr(manager, "db", None))
+        await verify_stale_cli_heads_async(
+            stale, head_cache=head_cache, db=getattr(manager, "db", None), observed_revisions=obs_revs,
+        )
 
 
 def v2_record_is_superseded_inactive(rec: Any, db: Any) -> bool:
@@ -941,8 +902,12 @@ def finalize_v2_local_placement_reservation(
     if remaining > 0:
         return
     prior_status = reentry_prior.pop(reserved_sid, None)
-    actors = getattr(facade, "_actors", None)
-    actor = actors.get(reserved_sid) if isinstance(actors, Mapping) else None
+    engine = getattr(facade, "_engine", None)
+    get_actor = getattr(engine, "get_actor", None)
+    actor = get_actor(reserved_sid) if callable(get_actor) else None
+    if actor is None:
+        actors = getattr(facade, "_actors", None)
+        actor = actors.get(reserved_sid) if isinstance(actors, Mapping) else None
     has_actor = actor is not None
     is_starting_fn = getattr(facade, "_is_starting", None)
     starting = bool(callable(is_starting_fn) and is_starting_fn(reserved_sid))

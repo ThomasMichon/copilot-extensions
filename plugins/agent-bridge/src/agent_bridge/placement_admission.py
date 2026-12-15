@@ -495,12 +495,10 @@ def assert_placement_free_in_tx(
     )
 
     if require_no_anchor_custody and eff_anchor_keys:
+        anchor_k = worktree_id if worktree_id and repo_name_from_anchor_key(worktree_id) else None
         historical_anchor = _anchor_historical_session_ids(
-            conn,
-            anchor_keys=eff_anchor_keys,
-            anchor_key=worktree_id if worktree_id and repo_name_from_anchor_key(worktree_id) else None,
-            exclude=exclude,
-            session_canonical_overrides=sess_overrides,
+            conn, anchor_keys=eff_anchor_keys, anchor_key=anchor_k,
+            exclude=exclude, session_canonical_overrides=sess_overrides,
         )
         for sid in historical_anchor:
             pred = retained_recovery_predicate or "0"
@@ -515,9 +513,20 @@ def assert_placement_free_in_tx(
                 raise PlacementAdmissionError(
                     "anchor_custody_held",
                     "Retained runtime or recovery custody blocks anchor break-glass creation",
-                    existing_session_id=sid,
-                    worktree_id=worktree_id,
+                    existing_session_id=sid, worktree_id=worktree_id,
                 )
+        from .db_sessions import find_anchor_cli_custody_holder_in_tx
+
+        cli_holder = find_anchor_cli_custody_holder_in_tx(
+            conn, anchor_keys=eff_anchor_keys, anchor_key=anchor_k, exclude=exclude,
+            local_machine=local_host, foreign_machines=foreign_machines, live_canonical_overrides=overrides,
+        )
+        if cli_holder is not None:
+            raise PlacementAdmissionError(
+                "anchor_custody_held",
+                "Retained CLI inbox or handoff custody blocks anchor break-glass creation",
+                existing_session_id=cli_holder, worktree_id=worktree_id,
+            )
 
     if allow_additional_anchor:
         return
@@ -706,6 +715,7 @@ def check_placement_before_start(
     head_cache: dict[str, Any] | None = None,
     defer_head_check: bool = False,
     session_snapshot: tuple[Any, ...] | None = None,
+    revisions_out: dict[tuple[str, str], int] | None = None,
 ) -> dict[str, set[str]]:
     """Fail fast before local plugin preparation or spawn side effects."""
     if target.type != "local":
@@ -848,18 +858,15 @@ def check_placement_before_start(
         return {}
     from .placement_locality import find_stale_cli_worktree_candidates, verify_stale_cli_heads
 
+    obs_revs: dict[tuple[str, str], int] = revisions_out if revisions_out is not None else {}
     stale_by_wt = find_stale_cli_worktree_candidates(
-        manager.db,
-        worktree_id=worktree_id,
-        target_keys=target_keys,
-        exclude=exclude,
-        local_host=local_host,
-        foreign_hosts=foreign_hosts,
-        live_overrides=live_overrides,
+        manager.db, worktree_id=worktree_id, target_keys=target_keys, exclude=exclude,
+        local_host=local_host, foreign_hosts=foreign_hosts, live_overrides=live_overrides,
+        revisions_out=obs_revs,
     )
     if defer_head_check:
         return stale_by_wt
-    verify_stale_cli_heads(stale_by_wt, head_cache=head_cache, db=manager.db)
+    verify_stale_cli_heads(stale_by_wt, head_cache=head_cache, db=manager.db, observed_revisions=obs_revs)
     return {}
 
 
@@ -965,10 +972,7 @@ def enforce_anchor_policy(
 
     target.explicit_cwd = True
     anchor_dir = norm_path(target.cwd)
-    anchor_key = (
-        target.worktree_id
-        or (anchor_session_key(matched_repo) if matched_repo else None)
-    )
+    anchor_key = target.worktree_id or (anchor_session_key(matched_repo) if matched_repo else None)
     if anchor_key:
         cache = head_cache if head_cache is not None else {}
         head = cache.get(anchor_key)
@@ -984,11 +988,8 @@ def enforce_anchor_policy(
 
     allow_additional = break_glass == "additional-anchor"
     check_placement_before_start(
-        mgr,
-        target,
-        placement_anchor_dir=anchor_dir,
+        mgr, target, placement_anchor_dir=anchor_dir,
         allow_additional_anchor=allow_additional,
-        head_cache=head_cache,
-        session_snapshot=session_snapshot,
+        head_cache=head_cache, session_snapshot=session_snapshot,
     )
     return allow_additional, anchor_dir
