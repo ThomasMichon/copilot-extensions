@@ -157,6 +157,10 @@ local function extract_badge(text)
   if not text or #text == 0 then
     return nil
   end
+  local inline = string.match(text, "%[([A-Za-z0-9._~%-]+/[A-Za-z0-9._%-]+)%]")
+  if inline and #inline > 0 then
+    return string.lower(inline)
+  end
   local b = string.match(text, "^%s*%[([^%]]+)%]")
   if b and #b > 0 then
     return string.lower(b)
@@ -283,44 +287,48 @@ local function refresh_live_titles_from_cache(opts)
   end
 end
 
-local function is_canonical_worktree_id(tok)
+local function classify_canonical_worktree_id(tok)
   local base = tok
   if string.sub(base, -2) == "-k" then
     base = string.sub(base, 1, -3)
   end
   if #base == 0 then
-    return false
+    return nil
   end
   -- Timestamped ID: <prefix>-YYYYMMDD-HHMMSS-<4 or 32 hex>
   local ts_hex = string.match(base, "^.+%-%d%d%d%d%d%d%d%d%-%d%d%d%d%d%d%-([0-9a-f]+)$")
   if ts_hex and (#ts_hex == 4 or #ts_hex == 32) then
-    return true
+    return "timestamped"
   end
   -- Codename ID: 1+ hyphen-separated lowercase alphanumeric segments + 4 hex chars
   local prefix, hex4 = string.match(base, "^([a-z0-9][a-z0-9%-]*)%-([0-9a-f][0-9a-f][0-9a-f][0-9a-f])$")
   if prefix and hex4 and not string.find(prefix, "%-%-") and not string.find(prefix, "%-$") then
-    return true
+    return "codename"
   end
-  return false
+  return nil
 end
 
 local function extract_worktree_id(text)
   if not text or #text == 0 then
     return nil
   end
-  -- Skip leading bracketed machine/environment badge (e.g. [node-a-1234/win])
-  local body = string.gsub(text, "^%s*%[[^%]]+%]%s*", "")
+  -- Strip bracketed machine/environment badges anywhere in the title (e.g. [node-a-1234/win])
+  local body = string.gsub(text, "%[[^%]]+%]", " ")
+  local first_codename = nil
   for raw_tok in string.gmatch(body, "%S+") do
     local tok = string.gsub(raw_tok, [==[^[%[%]%(%)%{{%}}<>,;:"'`|]+]==], "")
     tok = string.gsub(tok, [==[[%[%]%(%)%{{%}}<>,;:"'`|]+$]==], "")
     if string.sub(tok, 1, 3) == "wt-" then
       tok = string.sub(tok, 4)
     end
-    if is_canonical_worktree_id(tok) then
+    local kind = classify_canonical_worktree_id(tok)
+    if kind == "timestamped" then
       return tok
+    elseif kind == "codename" and not first_codename then
+      first_codename = tok
     end
   end
-  return nil
+  return first_codename
 end
 
 local function build_tab_title(tab)
@@ -352,10 +360,10 @@ local function build_tab_title(tab)
       return uv.WT_TAB_TITLE
     end
     if uv.WT_ID and #uv.WT_ID > 0 then
-      local tag = (uv.WT_MACHINE and #uv.WT_MACHINE > 0) and ("[" .. uv.WT_MACHINE .. "] ") or ""
+      local tag = (uv.WT_MACHINE and #uv.WT_MACHINE > 0) and (" [" .. uv.WT_MACHINE .. "]") or ""
       local disp = (uv.WT_DISP and #uv.WT_DISP > 0) and (" " .. uv.WT_DISP) or ""
       local pulse = (uv.WT_PULSE == "1") and " \\u{{27F3}}" or ""
-      return tag .. uv.WT_ID .. disp .. pulse
+      return uv.WT_ID .. tag .. disp .. pulse
     end
   end
   if pane and pane.title and #pane.title > 0 then

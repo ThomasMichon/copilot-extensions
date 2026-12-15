@@ -24,6 +24,13 @@ def test_infer_machine_tag_supports_slash_environment_badges() -> None:
     assert terminal_control.infer_machine_tag(tab_title="[host-a/wsl] gentle-fox-1234 ✚") == "host-a/wsl"
     assert terminal_control.infer_machine_tag(tab_title="[node-b/lin] calm-otter-ab12") == "node-b/lin"
     assert terminal_control.infer_worktree_id(tab_title="[host-a/wsl] gentle-fox-1234 ✚") == "gentle-fox-1234"
+    # ID-first tab titles (codename-hex4 and timestamped 4-hex prefix + hex-like codename)
+    assert terminal_control.infer_machine_tag(tab_title="gentle-fox-1234 [host-a/wsl] ✚") == "host-a/wsl"
+    assert terminal_control.infer_worktree_id(tab_title="gentle-fox-1234 [host-a/wsl] ✚") == "gentle-fox-1234"
+    assert terminal_control.infer_machine_tag(tab_title="calm-otter-ab12 [verylon~1a2b/WSL] ✓") == "verylon~1a2b/WSL"
+    ts_title = "6408 quiet-cafe [node-a/win] ✚ ⟳ node-a-win-20261106-173819-6408"
+    assert terminal_control.infer_machine_tag(tab_title=ts_title) == "node-a/win"
+    assert terminal_control.infer_worktree_id(tab_title=ts_title) == "node-a-win-20261106-173819-6408"
 
 
 def test_windows_terminal_driver_escapes_semicolons_and_replays_keyed_opens(

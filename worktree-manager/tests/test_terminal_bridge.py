@@ -25,7 +25,7 @@ def test_format_tab_title_encodes_machine_codename_id_disposition_and_pulse() ->
         live_pulse=True,
         mux_live=True,
     )
-    assert title == f"[dev-box/win] calm-otter-1a2b {terminal_bridge.GLYPH_DIRTY} {terminal_bridge.GLYPH_PULSE}"
+    assert title == f"calm-otter-1a2b [dev-box/win] {terminal_bridge.GLYPH_DIRTY} {terminal_bridge.GLYPH_PULSE}"
 
     wsl_parked = terminal_bridge.format_tab_title(
         machine="dev-box",
@@ -34,7 +34,7 @@ def test_format_tab_title_encodes_machine_codename_id_disposition_and_pulse() ->
         recovery_candidate=True,
         mux_live=False,
     )
-    assert wsl_parked == f"[dev-box/WSL] brisk-fern-22cc {terminal_bridge.GLYPH_PARKED}"
+    assert wsl_parked == f"brisk-fern-22cc [dev-box/WSL] {terminal_bridge.GLYPH_PARKED}"
 
     attn = terminal_bridge.format_tab_title(
         machine="node-b",
@@ -42,7 +42,30 @@ def test_format_tab_title_encodes_machine_codename_id_disposition_and_pulse() ->
         worktree_id="quiet-fox-99ee",
         state="needs_attention",
     )
-    assert attn == f"[node-b/lin] quiet-fox-99ee {terminal_bridge.GLYPH_ATTN}"
+    assert attn == f"quiet-fox-99ee [node-b/lin] {terminal_bridge.GLYPH_ATTN}"
+
+    ts_with_codename = terminal_bridge.format_tab_title(
+        machine="dev-box",
+        env="windows",
+        worktree_id="dev-box-win-20261106-173819-6408",
+        codename="steady-bracket",
+        dirty=True,
+        live_pulse=True,
+        mux_live=True,
+    )
+    assert ts_with_codename == (
+        f"6408 steady-bracket [dev-box/win] {terminal_bridge.GLYPH_DIRTY} {terminal_bridge.GLYPH_PULSE} "
+        "dev-box-win-20261106-173819-6408"
+    )
+    assert terminal_bridge.extract_machine_badge(ts_with_codename) == "dev-box/win"
+
+    ts_no_codename = terminal_bridge.format_tab_title(
+        machine="node-b",
+        env="linux",
+        worktree_id="node-b-linux-20261019-222428-caa1",
+        state="clean",
+    )
+    assert ts_no_codename == f"caa1 [node-b/lin] {terminal_bridge.GLYPH_CLEAN} node-b-linux-20261019-222428-caa1"
 
     long_wt = "extremely-long-codename-" + ("x" * 100) + "-abcd"
     long_title = terminal_bridge.format_tab_title(
@@ -53,6 +76,9 @@ def test_format_tab_title_encodes_machine_codename_id_disposition_and_pulse() ->
         live_pulse=True,
     )
     assert long_wt in long_title
+    assert long_title.startswith(long_wt + " [")
+    assert terminal_bridge.extract_machine_badge(long_title) is not None
+    assert "~" in (terminal_bridge.extract_machine_badge(long_title) or "")
     assert len(long_title) <= 256
     assert "\n" not in long_title
 
@@ -387,7 +413,7 @@ def test_render_wezterm_bridge_lua_and_cli(tmp_path: Path, monkeypatch: pytest.M
                 "worktree_id": "calm-otter-1a2b",
                 "machine": "dev",
                 "env": "windows",
-                "tab_title": "[dev] calm-otter-1a2b",
+                "tab_title": "calm-otter-1a2b [dev/win]",
                 "attach_argv": ["demo-proj", "--worktree-id", "calm-otter-1a2b"],
                 "parked_resume_argv": ["worktree-manager", "terminal", "parked-prompt", "--project", "demo-proj", "--worktree-id", "calm-otter-1a2b"],
                 "mux_live": False,
@@ -763,7 +789,7 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     t_long = terminal_bridge.format_tab_title(machine="dev-box", env="windows", worktree_id=long_id, state="active")
     assert long_id in t_long
 
-    # 2. pane_matches_entry recovers [dev-box/WSL] badge from tab_title when pane.machine is absent
+    # 2. pane_matches_entry recovers [dev-box/WSL] badge from ID-first and legacy tab_title when pane.machine is absent
     wsl_entry = {
         "origin_env_id": "dev-box:wsl", "worktree_id": "calm-otter-1a2b",
         "machine": "dev-box", "env": "wsl", "is_local": False,
@@ -772,14 +798,15 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
         "origin_env_id": "dev-box:windows", "worktree_id": "calm-otter-1a2b",
         "machine": "dev-box", "env": "windows", "is_local": True,
     }
-    wsl_pane = {"pane_id": 11, "worktree_id": "calm-otter-1a2b", "tab_title": "[dev-box/WSL] calm-otter-1a2b ✓"}
-    dup_wts, dup_tags = terminal_bridge._origin_collision_sets([win_entry, wsl_entry])
-    assert terminal_bridge.pane_matches_entry(
-        wsl_pane, wsl_entry, duplicate_wt_ids=dup_wts, duplicate_tags_for_wt=dup_tags, explicit_origin=True,
-    ) is True
-    assert terminal_bridge.pane_matches_entry(
-        wsl_pane, win_entry, duplicate_wt_ids=dup_wts, duplicate_tags_for_wt=dup_tags, explicit_origin=True,
-    ) is False
+    for sample_title in ("calm-otter-1a2b [dev-box/WSL] ✓", "[dev-box/WSL] calm-otter-1a2b ✓"):
+        wsl_pane = {"pane_id": 11, "worktree_id": "calm-otter-1a2b", "tab_title": sample_title}
+        dup_wts, dup_tags = terminal_bridge._origin_collision_sets([win_entry, wsl_entry])
+        assert terminal_bridge.pane_matches_entry(
+            wsl_pane, wsl_entry, duplicate_wt_ids=dup_wts, duplicate_tags_for_wt=dup_tags, explicit_origin=True,
+        ) is True
+        assert terminal_bridge.pane_matches_entry(
+            wsl_pane, win_entry, duplicate_wt_ids=dup_wts, duplicate_tags_for_wt=dup_tags, explicit_origin=True,
+        ) is False
 
     # 3. open_tab_idempotent sends origin-aware operation_key and rediscovers/retries with fresh key on stale-receipt
     seen_ops: list[dict[str, Any]] = []
@@ -797,7 +824,7 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
         origin_env_id="dev-box:wsl",
         worktree_id="calm-otter-1a2b",
         argv=["echo"],
-        tab_title="[dev-box/WSL] calm-otter-1a2b ✓",
+        tab_title="calm-otter-1a2b [dev-box/WSL] ✓",
         terminal_caller=stale_then_ok,
         entry=wsl_entry,
     )
@@ -805,9 +832,9 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     assert [x["op"] for x in seen_ops] == ["open", "list", "open", "set_title"]
     assert seen_ops[0]["operation_key"].startswith("wt-open:")
     assert len(seen_ops[0]["operation_key"]) <= 32
-    assert seen_ops[0]["tab_title"] == "[dev-box/WSL] calm-otter-1a2b"
+    assert seen_ops[0]["tab_title"] == "calm-otter-1a2b [dev-box/WSL]"
     assert seen_ops[2]["operation_key"] != seen_ops[0]["operation_key"]
-    assert seen_ops[3]["title"] == "[dev-box/WSL] calm-otter-1a2b ✓"
+    assert seen_ops[3]["title"] == "calm-otter-1a2b [dev-box/WSL] ✓"
 
     # Changing only disposition/pulse glyph keeps the SAME stable creation title and operation_key,
     # whereas changing argv (e.g. parked vs live) produces a distinct deterministic key.
@@ -984,7 +1011,8 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     assert 'f:read("*a")' in lua
     assert "LIVE_BADGE_TITLES" in lua
     assert "elseif wt_id and LIVE_TITLES[wt_id] then" in lua
-    assert 'string.gsub(text, "^%s*%[[^%]]+%]%s*", "")' in lua
+    assert 'string.gsub(text, "%[[^%]]+%]", " ")' in lua
+    assert 'classify_canonical_worktree_id' in lua
 
     # 9. Shortened hostnames (development-a vs development-b) never collide in badges or provider-shaped pane matching
     tag_a = terminal_bridge.format_machine_tag("development-a", "linux")
@@ -1023,7 +1051,7 @@ def test_review_round4_canonical_titles_badge_recovery_idempotent_open_heartbeat
     id_host_title = terminal_bridge.format_tab_title(
         machine="node-a-1234", env="windows", worktree_id="calm-otter-1a2b", state="dirty",
     )
-    assert id_host_title.startswith("[node-a-1234/win] ")
+    assert id_host_title.startswith("calm-otter-1a2b [node-a-1234/win] ")
     import sys as _sys
     aw_src = Path(__file__).resolve().parents[2] / "plugins" / "agent-worktrees" / "src"
     if aw_src.is_dir():
@@ -1279,7 +1307,7 @@ def test_jump_and_reconcile_degrade_cleanly_on_open_only_drivers(
         if op == "list":
             return {"ok": False, "error": {"code": "unsupported-op", "message": "wt is open-only"}}
         if op == "open":
-            assert payload.get("tab_title") == "[node-a/win] calm-otter-1a2b"
+            assert payload.get("tab_title") == "calm-otter-1a2b [node-a/win]"
             key = str(payload.get("operation_key") or "")
             replayed = key in seen_open_keys
             seen_open_keys.append(key)
@@ -1957,7 +1985,7 @@ def test_final_tab_detection_badges_stale_tabs_and_close_final_safety(
         worktree_id="done-otter-11aa",
         is_final=True,
     )
-    assert final_title == f"[dev-box/win] done-otter-11aa {terminal_bridge.GLYPH_CLEAN} FINAL"
+    assert final_title == f"done-otter-11aa [dev-box/win] {terminal_bridge.GLYPH_CLEAN} FINAL"
 
     entries = [
         {
