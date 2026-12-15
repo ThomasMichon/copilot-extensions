@@ -363,11 +363,13 @@ class SubagentAttribution:
             if agent_id is not None and tool_call_id:
                 self._remember(self.tool_call_agents, tool_call_id, (agent_id, parent))
         elif event_type == "assistant.turn_start":
-            if agent_id is None and parent is None:
+            if agent_id is None and parent is None and not self.native_turn_active:
                 self.native_turn_active = True
+                self._emit("native_turn_started", {})
         elif event_type in {"assistant.turn_end", "session.idle"}:
-            if agent_id is None and parent is None:
+            if agent_id is None and parent is None and self.native_turn_active:
                 self.native_turn_active = False
+                self._emit("native_turn_ended", {"reason": event_type})
         elif event_type == "assistant.message":
             self._close_text_run("message", data.get("content"), agent_id, parent)
         elif event_type == "assistant.reasoning":

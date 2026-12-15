@@ -1416,5 +1416,61 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
         "sessionId": f"acp-{sid_pend}", "type": "session.idle", "data": {},
     })
     assert evaluate_session_quiescence(f_pend.get_session(sid_pend), f_pend).quiescent is True
+
+    # 12. Restart during an active auto-woken native turn (no pending tools) restores native_turn_active!
+    r13_dir = tmp_path / "r13"
+    r13_dir.mkdir()
+    db_13 = Database(r13_dir / "s.db")
+    reg_13 = SessionRegistryStore(r13_dir / "reg.db")
+    sid_nt = "v2-native-turn-restart"
+    _seed_record(reg_13, r13_dir, sid_nt, state=SessionState.IDLE, bg_recovery=True)
+    t_nt = _Transport(live_regs=[HostRegistration(sid_nt, _LAUNCH_A, 52050, 4280, 10, _BOOT_ID)])
+    f_nt1 = _make_facade(r13_dir, reg_13, host, t_nt, db=db_13)
+    f_nt1._event_log_for(sid_nt).append("native_turn_started", {})
+    db_13.flush()
+    c_nt2 = AcpClient()
+    f_nt2 = _make_facade(r13_dir, reg_13, host, t_nt, db=db_13, acp_client=c_nt2)
+    assert await f_nt2.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+    assert c_nt2._subagent_attr.native_turn_active is True
+    q_nt = evaluate_session_quiescence(f_nt2.get_session(sid_nt), f_nt2)
+    assert q_nt.quiescent is False and "out_of_turn_continuation" in q_nt.busy_reasons
+    with pytest.raises(SessionBusyError):
+        await f_nt2.stop_session(sid_nt, force=False, reap_host=True, if_quiescent=True)
+
+    # 13. Ordinary foreground prompt (_prompt_in_flight=True) does NOT block explicit non-forced stop/exact-end!
+    c_nt2._prompt_in_flight = True
+    c_nt2._activity.pending_tool_starts["fg-tc"] = ("bash", {"command": "sleep 5"})
+    await f_nt2.end_session_exact_v2(sid_nt, f"acp-{sid_nt}", if_idle=False)
+    assert t_nt.live_regs == []
+
+    # 14. Stalled adoption handshake in end_session_exact_v2(if_idle=True) obeys _END_TIMEOUT_SECONDS!
+    from agent_bridge import managed_exact_end
+
+    sid_stall = "v2-exact-stall"
+    _seed_record(reg_13, r13_dir, sid_stall, state=SessionState.DISCONNECTED, bg_recovery=True)
+    t_stall = _Transport(live_regs=[HostRegistration(sid_stall, _LAUNCH_A, 52051, 4281, 10, _BOOT_ID)])
+
+    class _StallingConnectDriver(_FakeDriver):
+        async def connect(self, *, adopt: bool = False) -> str:
+            await _asyncio.sleep(30.0)
+            return await super().connect(adopt=adopt)
+
+    eng_st = SessionEngine(
+        r13_dir / "ops_st.db",
+        reconciler=RegistrationReconciler(attach_fn=_att_fn),
+        driver_factory=lambda c: _StallingConnectDriver(c),
+    )
+    f_st = CoreV2SessionFacade(
+        legacy_manager=_LegacyStub(), engine=eng_st, registry=reg_13,
+        transport_factory=lambda _s, _m: t_stall, enabled=True,
+    )
+    orig_timeout = managed_exact_end._END_TIMEOUT_SECONDS
+    managed_exact_end._END_TIMEOUT_SECONDS = 0.2
+    try:
+        with pytest.raises(RuntimeError, match="native_end_unconfirmed"):
+            await f_st.end_session_exact_v2(sid_stall, f"acp-{sid_stall}", if_idle=True)
+    finally:
+        managed_exact_end._END_TIMEOUT_SECONDS = orig_timeout
+    db_13.close()
     db_p.close()
     db.close()

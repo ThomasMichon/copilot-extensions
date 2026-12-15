@@ -493,7 +493,7 @@ def active_async_busy_items(
         scheds = getattr(client, "active_schedules", None)
         if isinstance(scheds, list):
             items.extend(f"schedule:{s}" for s in scheds)
-        if include_in_flight:
+        if include_in_flight and not bool(getattr(client, "_prompt_in_flight", False)):
             items.extend(f"tool:{tid}" for tid in _pending_tool_ids(client))
             if _has_live_continuation(client):
                 items.append("out_of_turn_continuation")

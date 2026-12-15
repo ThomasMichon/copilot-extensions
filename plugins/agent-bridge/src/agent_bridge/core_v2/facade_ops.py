@@ -213,43 +213,26 @@ class _FacadeOpsMixin:
         return []
 
     def _active_async_busy_items(
-        self,
-        session_id: str,
-        actor: SessionActor | None,
-        *,
-        include_in_flight: bool = False,
-        allow_unadopted: bool = False,
+        self, session_id: str, actor: SessionActor | None,
+        *, include_in_flight: bool = False, allow_unadopted: bool = False,
     ) -> list[str]:
         from .adopted_reconcile import active_async_busy_items
-
         return active_async_busy_items(
-            cast("CoreV2SessionFacade", self),
-            session_id,
-            actor,
-            include_in_flight=include_in_flight,
-            allow_unadopted=allow_unadopted,
+            cast("CoreV2SessionFacade", self), session_id, actor,
+            include_in_flight=include_in_flight, allow_unadopted=allow_unadopted,
         )
 
     async def _adopt_if_reattached(
-        self,
-        session_id: str,
-        actor: SessionActor,
-        *,
-        acp_session_id: str | None,
-        allow_stopping: bool = False,
+        self, session_id: str, actor: SessionActor,
+        *, acp_session_id: str | None, allow_stopping: bool = False, timeout: float | None = None,
     ) -> bool:
         """Adopt a surviving reattached Host without issuing ``session/load``."""
         from .adopted_reconcile import complete_reattached_host_adoption
-
-        facade = cast("CoreV2SessionFacade", self)
         if not actor.reattached_host:
             return False
         _acp_sid, adopted_ok = await complete_reattached_host_adoption(
-            facade,
-            session_id,
-            actor,
-            acp_session_id,
-            allow_stopping=allow_stopping,
+            cast("CoreV2SessionFacade", self), session_id, actor, acp_session_id,
+            timeout=timeout, allow_stopping=allow_stopping,
         )
         return adopted_ok
 

@@ -272,6 +272,7 @@ class SessionActivityTracker:
         self.detached_shells: set[str] = set()
         self.active_schedules: dict[str, str] = {}
         self.pending_tool_starts: dict[str, tuple[str, Any]] = {}
+        self.native_turn_active: bool = False
 
     def clear(self) -> None:
         self.background_tasks.clear()
@@ -279,6 +280,7 @@ class SessionActivityTracker:
         self.detached_shells.clear()
         self.active_schedules.clear()
         self.pending_tool_starts.clear()
+        self.native_turn_active = False
 
     def restore_from_events(self, events: Any, *, expected_launch_id: str | None = None) -> None:
         """Rebuild in-process async activity from durable EventLog entries after reattach.
@@ -374,6 +376,10 @@ class SessionActivityTracker:
                         self.active_schedules.clear()
                     elif isinstance(sc_id, str):
                         self.active_schedules.pop(sc_id, None)
+                elif kind == "native_turn_started":
+                    self.native_turn_active = True
+                elif kind in {"native_turn_ended", "turn_complete"}:
+                    self.native_turn_active = False
             if expected_launch_id and active_launch_id and active_launch_id != expected_launch_id:
                 self.clear()
                 starts.clear()
@@ -703,13 +709,15 @@ def _pending_tool_ids(client: Any) -> list[str]:
 
 
 def _has_live_continuation(client: Any) -> bool:
-    if client is None:
+    """True when an out-of-turn / auto-woken native continuation is running (excludes foreground prompt)."""
+    if client is None or bool(getattr(client, "_prompt_in_flight", False)):
         return False
+    tracker = getattr(client, "_activity", None)
     sub_attr = getattr(client, "_subagent_attr", None)
     return bool(
-        getattr(sub_attr, "native_turn_active", False)
+        getattr(tracker, "native_turn_active", False)
+        or getattr(sub_attr, "native_turn_active", False)
         or getattr(client, "_out_of_turn_open", False)
-        or getattr(client, "_prompt_in_flight", False)
     )
 
 
@@ -786,6 +794,9 @@ def restore_client_activity_from_event_log(
     if callable(restore_fn) and callable(get_events):
         try:
             restore_fn(get_events(0), expected_launch_id=launch_id)
+            sub_attr = getattr(client, "_subagent_attr", None)
+            if sub_attr is not None and hasattr(sub_attr, "native_turn_active"):
+                sub_attr.native_turn_active = bool(getattr(tracker, "native_turn_active", False))
         except Exception:
             log.debug("Failed restoring client activity from EventLog", exc_info=True)
 
@@ -854,6 +865,7 @@ def evaluate_session_quiescence(
                 pass
     interactions = _pending_interaction_count(client)
     pending_tools = _pending_tool_ids(client)
+    foreground_prompt = bool(getattr(client, "_prompt_in_flight", False))
     live_continuation = _has_live_continuation(client)
 
     reasons: list[str] = []
@@ -867,7 +879,7 @@ def evaluate_session_quiescence(
         reasons.append("disconnected")
     if adopted_turn:
         reasons.append("adopted_turn")
-    if status == SessionStatus.RUNNING and not reattach_pending and not adopted_turn:
+    if (status == SessionStatus.RUNNING or foreground_prompt) and not reattach_pending and not adopted_turn:
         reasons.append("running_turn")
     elif live_continuation and not reattach_pending and not adopted_turn:
         reasons.append("out_of_turn_continuation")
@@ -916,7 +928,10 @@ def assert_not_busy_for_stop(
     from .session_manager import SessionBusyError
 
     q = evaluate_session_quiescence(session, manager, own_stopping_count=own_stopping_count)
-    busy_items = q.async_busy_items(include_in_flight=(if_quiescent or reap_host))
+    client = getattr(session, "client", None)
+    fg_prompt = bool(getattr(client, "_prompt_in_flight", False))
+    include_in_flight = if_quiescent or (reap_host and not fg_prompt)
+    busy_items = q.async_busy_items(include_in_flight=include_in_flight)
     if busy_items or (if_quiescent and not q.quiescent):
         if not exact:
             session._stop_requested = False

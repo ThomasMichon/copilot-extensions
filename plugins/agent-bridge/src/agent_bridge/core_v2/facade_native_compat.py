@@ -87,9 +87,20 @@ class _FacadeNativeCompatMixin:
                         raise RuntimeError("native_end_unconfirmed") from exc
                     if reattached is not None:
                         facade._adopted_hosts.add(sid)
-                        await facade._adopt_if_reattached(
-                            sid, actor, acp_session_id=fresh.acp_session_id,
-                        )
+                        try:
+                            adopted_ok = await asyncio.wait_for(
+                                facade._adopt_if_reattached(
+                                    sid,
+                                    actor,
+                                    acp_session_id=fresh.acp_session_id,
+                                    timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
+                                ),
+                                timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
+                            )
+                        except (TimeoutError, asyncio.TimeoutError) as exc:
+                            raise RuntimeError("native_end_unconfirmed") from exc
+                        if not adopted_ok:
+                            raise RuntimeError("native_end_unconfirmed")
                     elif actor.snapshot().state is not SessionState.STOPPED:
                         raise ValueError("native_end_not_idle")
                 facade._reconcile_pending_receipt_turns(sid)
