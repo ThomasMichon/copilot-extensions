@@ -1478,6 +1478,93 @@ def test_conflicting_same_key_declarations_fail_closed(
 
 
 @pytest.mark.parametrize(("runner_name", "command"), RUNNERS)
+def test_verified_promoted_overlay_reconciles_across_python_and_posix(
+    runner_name: str,
+    command: tuple[str, ...],
+    tmp_path: Path,
+) -> None:
+    del runner_name
+    key = "copilot-extensions"
+    copilot = tmp_path / "copilot"
+    durable = tmp_path / "durable"
+    payload = copilot / "installed-plugins" / key / "agent-worktrees"
+    payload.mkdir(parents=True)
+    authoritative = {"source": "github", "repo": "Example/copilot-extensions"}
+    _write_json(
+        copilot / "settings.json",
+        {"extraKnownMarketplaces": {key: {"source": authoritative}}},
+    )
+    project = tmp_path / "project"
+    _write_json(
+        project / ".github" / "copilot" / "settings.json",
+        {"extraKnownMarketplaces": {key: {"source": authoritative}}},
+    )
+    footprint = durable / "local-promoted-footprint"
+    persistent_mp = footprint / "marketplace"
+    persistent_mp.mkdir(parents=True)
+    _write_json(
+        footprint / "promoted-footprint.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "marketplace_dir": "marketplace",
+            "persistent_marketplace_dir": "marketplace",
+        },
+    )
+    _write_json(
+        durable / "promoted-footprint-override.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint-override",
+            "version": 1,
+            "path": str(footprint),
+        },
+    )
+    _write_json(
+        project / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                key: {"source": {"source": "directory", "path": persistent_mp.as_posix()}},
+            }
+        },
+    )
+    result = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+    )
+    resolved = json.loads(result.stdout)
+    assert resolved["source"]["canonical"] == "github:example/copilot-extensions"
+
+    # Removing the override causes the exact same settings.local.json to fail closed.
+    (durable / "promoted-footprint-override.json").unlink()
+    failed = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert failed.returncode != 0
+    assert "Conflicting declarations" in failed.stderr
+
+
+@pytest.mark.parametrize(("runner_name", "command"), RUNNERS)
 def test_unparseable_conflicting_declaration_cannot_be_skipped(
     runner_name: str,
     command: tuple[str, ...],

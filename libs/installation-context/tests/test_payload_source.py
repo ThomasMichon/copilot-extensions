@@ -326,3 +326,175 @@ def test_unknown_payload_never_invents_source(
             payload_root=payload, plugin_id="agent-worktrees",
             copilot_home=tmp_path / "copilot", environment={},
         )
+
+
+def _setup_promoted_overlay_case(
+    tmp_path: Path,
+    *,
+    key: str = "copilot-extensions",
+    use_env: bool = False,
+    raw_source: bool = False,
+    overlay_rel: str = ".github/copilot/settings.local.json",
+    overlay_target: Path | None = None,
+) -> tuple[Path, Path, Path, Path, Path, dict[str, str]]:
+    home = tmp_path / "home"
+    copilot = home / ".copilot"
+    durable = home / ".copilot-extensions"
+    payload = copilot / "installed-plugins" / key / "agent-worktrees"
+    payload.mkdir(parents=True)
+    authoritative = {"source": "github", "repo": "Example/copilot-extensions"}
+    _write_json(
+        copilot / "settings.json",
+        {"extraKnownMarketplaces": {key: {"source": authoritative}}},
+    )
+    project = tmp_path / "project"
+    _write_json(
+        project / ".github" / "copilot" / "settings.json",
+        {"extraKnownMarketplaces": {key: {"source": authoritative}}},
+    )
+    footprint = durable / "local-promoted-footprint"
+    persistent_mp = footprint / "marketplace"
+    gen_mp = footprint / "generations" / "gen-active" / "marketplace"
+    persistent_mp.mkdir(parents=True)
+    gen_mp.mkdir(parents=True)
+    if raw_source:
+        (footprint / ".changefiles").mkdir(parents=True)
+    _write_json(
+        footprint / "promoted-footprint.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "a" * 40,
+            "source_tree": "b" * 40,
+            "marketplace_dir": "generations/gen-active/marketplace",
+            "persistent_marketplace_dir": "marketplace",
+        },
+    )
+    env: dict[str, str] = {"HOME": str(home), "USERPROFILE": str(home)}
+    if use_env:
+        env["COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"] = str(footprint)
+    else:
+        _write_json(
+            durable / "promoted-footprint-override.json",
+            {
+                "schema": "copilot-extensions.promoted-footprint-override",
+                "version": 1,
+                "path": str(footprint),
+            },
+        )
+    target = overlay_target or persistent_mp
+    _write_json(
+        project / overlay_rel,
+        {
+            "extraKnownMarketplaces": {
+                key: {"source": {"source": "directory", "path": target.as_posix()}},
+            }
+        },
+    )
+    return copilot, payload, project, durable, footprint, env
+
+
+@pytest.mark.parametrize("use_env", [False, True])
+def test_verified_promoted_overlay_does_not_conflict_with_authoritative_source(
+    tmp_path: Path, context_module: _PayloadModule, use_env: bool,
+) -> None:
+    copilot, payload, project, _durable, _footprint, env = _setup_promoted_overlay_case(
+        tmp_path, use_env=use_env,
+    )
+    source = context_module.resolve_payload_source(
+        payload_root=payload,
+        plugin_id="agent-worktrees",
+        copilot_home=copilot,
+        project_root=project,
+        environment=env,
+    )
+    assert source["source"]["kind"] == "github"
+    assert source["source"]["canonical"] == "github:example/copilot-extensions"
+    assert source["locator"]["declaredIn"] == ["user", f"project:{project.resolve()}"]
+
+
+def test_ledger_owned_prior_generation_overlay_reconciles_while_unowned_refuses(
+    tmp_path: Path, context_module: _PayloadModule,
+) -> None:
+    prior_mp = (
+        tmp_path
+        / "home"
+        / ".copilot-extensions"
+        / "local-promoted-footprint"
+        / "generations"
+        / "gen-prior"
+        / "marketplace"
+    )
+    prior_mp.mkdir(parents=True)
+    copilot, payload, project, durable, _footprint, env = _setup_promoted_overlay_case(
+        tmp_path, overlay_target=prior_mp,
+    )
+    # Without a matching ledger record, a non-active generation directory fails closed.
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot,
+            project_root=project,
+            environment=env,
+        )
+    # With the exact overlay ledger record, the prior generation reconciles cleanly.
+    settings_local = (project / ".github" / "copilot" / "settings.local.json").resolve()
+    _write_json(
+        durable / "agent-worktrees" / "promoted-footprint-overlays.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint-overlays",
+            "version": 1,
+            "entries": {
+                str(settings_local): {
+                    "marketplace": "copilot-extensions",
+                    "value": {"source": {"source": "directory", "path": prior_mp.as_posix()}},
+                }
+            },
+        },
+    )
+    source = context_module.resolve_payload_source(
+        payload_root=payload,
+        plugin_id="agent-worktrees",
+        copilot_home=copilot,
+        project_root=project,
+        environment=env,
+    )
+    assert source["source"]["canonical"] == "github:example/copilot-extensions"
+
+
+@pytest.mark.parametrize("case", [
+    "unconfigured",
+    "foreign-dir",
+    "raw-source",
+    "wrong-file",
+    "other-key",
+])
+def test_unverified_directory_overlay_still_fails_closed(
+    tmp_path: Path, context_module: _PayloadModule, case: str,
+) -> None:
+    foreign = tmp_path / "foreign-marketplace"
+    foreign.mkdir()
+    overlay_rel = (
+        ".claude/settings.local.json"
+        if case == "wrong-file"
+        else ".github/copilot/settings.local.json"
+    )
+    copilot, payload, project, durable, _footprint, env = _setup_promoted_overlay_case(
+        tmp_path,
+        key="other-market" if case == "other-key" else "copilot-extensions",
+        raw_source=case == "raw-source",
+        overlay_rel=overlay_rel,
+        overlay_target=foreign if case == "foreign-dir" else None,
+    )
+    if case == "unconfigured":
+        (durable / "promoted-footprint-override.json").unlink()
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot,
+            project_root=project,
+            environment=env,
+        )

@@ -1554,10 +1554,102 @@ LOCATOR_MARKETPLACE_KEY=""
 LOCATOR_MARKETPLACE_ROOT=""
 LOCATOR_DECLARED_IN=()
 
+_safe_promoted_rel_dir_matches() {
+    local root="$1" rel="$2" declared="$3" cursor="$root" segment
+    [[ -n "$rel" && "$rel" != /* && "$rel" != *\\* && "$rel" != *:* ]] || return 1
+    local IFS='/'
+    local -a parts=()
+    read -r -a parts <<<"$rel"
+    ((${#parts[@]} > 0)) || return 1
+    for segment in "${parts[@]}"; do
+        [[ -n "$segment" && "$segment" != . && "$segment" != .. ]] || return 1
+        cursor="$cursor/$segment"
+        [[ ! -L "$cursor" ]] || return 1
+    done
+    [[ -d "$cursor" ]] || return 1
+    path_is_within "$cursor" "$root" && paths_equal "$declared" "$cursor"
+}
+
+is_verified_promoted_overlay_dir() {
+    local declared="$1" settings_path="$2"
+    (
+        local raw_root="${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT:-}" override_file schema version
+        local footprint_root manifest_path pipeline_path kind commit tree field rel
+        local receipt_path r_commit r_tree dev_head ledger_path entry_src entry_path
+        if [[ -z "$raw_root" ]]; then
+            override_file="$DURABLE_HOME/promoted-footprint-override.json"
+            [[ -f "$override_file" && ! -L "$override_file" ]] || exit 1
+            json_optional_string_into schema "$override_file" schema
+            version="$(json_optional_path "$override_file" version)"
+            [[ "$schema" == "copilot-extensions.promoted-footprint-override" && "$version" == 1 ]] || exit 1
+            json_optional_string_into raw_root "$override_file" path
+        fi
+        [[ "$raw_root" == /* && "$raw_root" != */../* && "$raw_root" != */.. && ! -L "$raw_root" && -d "$raw_root" ]] || exit 1
+        [[ ! -e "$raw_root/.changefiles" && ! -L "$raw_root/.changefiles" ]] || exit 1
+        canonical_path_into footprint_root "$raw_root" || exit 1
+        manifest_path="$footprint_root/promoted-footprint.json"
+        pipeline_path="$footprint_root/.github/release-pipeline-state.json"
+        if [[ -e "$manifest_path" && ! -L "$manifest_path" ]]; then
+            json_optional_string_into schema "$manifest_path" schema
+            version="$(json_optional_path "$manifest_path" version)"
+            json_optional_string_into kind "$manifest_path" kind
+            json_optional_string_into commit "$manifest_path" source_commit
+            json_optional_string_into tree "$manifest_path" source_tree
+            [[ "$schema" == "copilot-extensions.promoted-footprint" && "$version" == 1 && "$kind" == "local-promotion" ]] || exit 1
+            [[ "$commit" =~ ^[0-9a-f]{40}$ && "$tree" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            for field in persistent_marketplace_dir marketplace_dir; do
+                json_optional_string_into rel "$manifest_path" "$field"
+                if [[ -n "$rel" ]] && _safe_promoted_rel_dir_matches "$footprint_root" "$rel" "$declared"; then
+                    exit 0
+                fi
+            done
+            receipt_path="$footprint_root/marketplace-manifest.json"
+            if [[ -f "$receipt_path" && ! -L "$receipt_path" ]]; then
+                json_optional_string_into r_commit "$receipt_path" source_commit
+                json_optional_string_into r_tree "$receipt_path" source_tree
+                if [[ "$r_commit" == "$commit" && "$r_tree" == "$tree" ]] &&
+                    _safe_promoted_rel_dir_matches "$footprint_root" "marketplace" "$declared"; then
+                    exit 0
+                fi
+            fi
+            if [[ -d "$footprint_root/generations" && ! -L "$footprint_root/generations" && -d "$declared" && ! -L "$declared" ]] &&
+                path_is_within "$declared" "$footprint_root/generations"; then
+                ledger_path="$DURABLE_HOME/agent-worktrees/promoted-footprint-overlays.json"
+                if [[ -f "$ledger_path" && ! -L "$ledger_path" && ! -L "$DURABLE_HOME/agent-worktrees" ]]; then
+                    json_optional_string_into schema "$ledger_path" schema
+                    version="$(json_optional_path "$ledger_path" version)"
+                    if [[ "$schema" == "copilot-extensions.promoted-footprint-overlays" && "$version" == 1 ]]; then
+                        local canonical_settings entry_prefix mkt
+                        canonical_path_into canonical_settings "$settings_path" || exit 1
+                        entry_prefix="$(path_join entries "$canonical_settings")"
+                        json_optional_string_into mkt "$ledger_path" "$(path_join "$entry_prefix" marketplace)"
+                        json_optional_string_into entry_src "$ledger_path" "$(path_join "$entry_prefix" value source source)"
+                        json_optional_string_into entry_path "$ledger_path" "$(path_join "$entry_prefix" value source path)"
+                        if [[ "$mkt" == "copilot-extensions" && ( "$entry_src" == "directory" || "$entry_src" == "local" ) && "$entry_path" == /* ]] &&
+                            paths_equal "$entry_path" "$declared"; then
+                            exit 0
+                        fi
+                    fi
+                fi
+            fi
+            exit 1
+        elif [[ -e "$pipeline_path" && ! -L "$pipeline_path" ]]; then
+            json_optional_string_into schema "$pipeline_path" schema
+            version="$(json_optional_path "$pipeline_path" version)"
+            json_optional_string_into dev_head "$pipeline_path" "$(path_join last_promotion dev_head)"
+            [[ "$schema" == "copilot-extensions.release-pipeline-state" && "$version" == 1 && "$dev_head" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            paths_equal "$declared" "$footprint_root" && exit 0
+        fi
+        exit 1
+    ) 2>/dev/null
+}
+
 resolve_installed_evidence() {
     local payload="$1" copilot_home="$2" project_root="$3"
     local installed relative key plugin first_identity="" source_identity settings_path declaration_prefix prefix type
-    local -a settings_paths=() labels=() bases=()
+    local has_conflict=false is_local_overlay declared_dir
+    local -a settings_paths=() labels=() bases=() is_copilot_locals=()
+    local -a decl_kinds=() decl_canonicals=() decl_refs=() decl_labels=() decl_paths=() decl_locals=()
     EVIDENCE_FOUND=false
     canonical_path_into installed "$copilot_home/installed-plugins" || return
     [[ "$payload" == "$installed/"* ]] || return 0
@@ -1572,6 +1664,7 @@ resolve_installed_evidence() {
     settings_paths+=("$copilot_home/settings.json" "$copilot_home/settings.local.json")
     labels+=("user" "user-local")
     bases+=("$copilot_home" "$copilot_home")
+    is_copilot_locals+=("false" "false")
     if [[ -n "$project_root" ]]; then
         settings_paths+=(
             "$project_root/.claude/settings.json"
@@ -1586,6 +1679,7 @@ resolve_installed_evidence() {
             "project:$project_root"
         )
         bases+=("$project_root" "$project_root" "$project_root" "$project_root")
+        is_copilot_locals+=("false" "false" "false" "true")
     fi
 
     for ((index_value = 0; index_value < ${#settings_paths[@]}; index_value++)); do
@@ -1601,18 +1695,57 @@ resolve_installed_evidence() {
             fail "Marketplace '$key' has no source in '$settings_path'."
         normalize_source "$settings_path" "$prefix" "${bases[index_value]}"
         source_identity="$SOURCE_KIND"$'\n'"$SOURCE_CANONICAL"$'\n'"$SOURCE_REF"
+        decl_kinds+=("$SOURCE_KIND")
+        decl_canonicals+=("$SOURCE_CANONICAL")
+        decl_refs+=("$SOURCE_REF")
+        decl_labels+=("${labels[index_value]}")
+        decl_paths+=("$settings_path")
+        decl_locals+=("${is_copilot_locals[index_value]}")
         if [[ -z "$first_identity" ]]; then
             first_identity="$source_identity"
             RESOLVED_SOURCE_KIND="$SOURCE_KIND"
             RESOLVED_SOURCE_CANONICAL="$SOURCE_CANONICAL"
             RESOLVED_SOURCE_REF="$SOURCE_REF"
         elif [[ "$source_identity" != "$first_identity" ]]; then
+            has_conflict=true
+        fi
+    done
+    ((${#decl_labels[@]} > 0)) ||
+        fail "No user or explicit project extraKnownMarketplaces declaration found for installed key '$key'."
+    LOCATOR_DECLARED_IN=()
+    if [[ "$has_conflict" == true ]]; then
+        if [[ "$key" == "copilot-extensions" ]]; then
+            first_identity=""
+            has_conflict=false
+            for ((index_value = 0; index_value < ${#decl_labels[@]}; index_value++)); do
+                is_local_overlay=false
+                if [[ "${decl_locals[index_value]}" == true && "${decl_kinds[index_value]}" == directory && -z "${decl_refs[index_value]}" && "${decl_canonicals[index_value]}" == directory:* ]]; then
+                    declared_dir="${decl_canonicals[index_value]#directory:}"
+                    if is_verified_promoted_overlay_dir "$declared_dir" "${decl_paths[index_value]}"; then
+                        is_local_overlay=true
+                    fi
+                fi
+                if [[ "$is_local_overlay" == true ]]; then
+                    continue
+                fi
+                source_identity="${decl_kinds[index_value]}"$'\n'"${decl_canonicals[index_value]}"$'\n'"${decl_refs[index_value]}"
+                if [[ -z "$first_identity" ]]; then
+                    first_identity="$source_identity"
+                    RESOLVED_SOURCE_KIND="${decl_kinds[index_value]}"
+                    RESOLVED_SOURCE_CANONICAL="${decl_canonicals[index_value]}"
+                    RESOLVED_SOURCE_REF="${decl_refs[index_value]}"
+                elif [[ "$source_identity" != "$first_identity" ]]; then
+                    has_conflict=true
+                fi
+                LOCATOR_DECLARED_IN+=("${decl_labels[index_value]}")
+            done
+        fi
+        if [[ "$has_conflict" == true || ${#LOCATOR_DECLARED_IN[@]} -eq 0 ]]; then
             fail "Conflicting declarations for marketplace key '$key'. Supply explicit management provenance."
         fi
-        LOCATOR_DECLARED_IN+=("${labels[index_value]}")
-    done
-    ((${#LOCATOR_DECLARED_IN[@]} > 0)) ||
-        fail "No user or explicit project extraKnownMarketplaces declaration found for installed key '$key'."
+    else
+        LOCATOR_DECLARED_IN=("${decl_labels[@]}")
+    fi
     SOURCE_KIND="$RESOLVED_SOURCE_KIND"
     SOURCE_CANONICAL="$RESOLVED_SOURCE_CANONICAL"
     SOURCE_REF="$RESOLVED_SOURCE_REF"

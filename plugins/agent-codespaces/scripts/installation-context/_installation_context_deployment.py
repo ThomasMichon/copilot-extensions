@@ -106,7 +106,7 @@ def _deployment_owner(
             key: arguments[key]
             for key in (
                 "payload_root", "plugin_id", "copilot_home", "project_root",
-                "source_descriptor", "marketplace_key", "environment",
+                "source_descriptor", "marketplace_key", "environment", "durable_home",
             )
             if key in arguments
         },
@@ -271,3 +271,206 @@ def resolve_runtime_profile_policy(
         owner=owner, selection=selection, policyId=f"sha256:{digest}",
     )
     return {**resolution, "runtimeProfiles": result}
+
+
+_PROMOTED_OVERRIDE_ENV = "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT"
+_PROMOTED_OVERRIDE_FILE = "promoted-footprint-override.json"
+_PROMOTED_OVERRIDE_SCHEMA = "copilot-extensions.promoted-footprint-override"
+_PROMOTED_MANIFEST_FILE = "promoted-footprint.json"
+_PROMOTED_MANIFEST_SCHEMA = "copilot-extensions.promoted-footprint"
+_PROMOTED_PIPELINE_STATE = ".github/release-pipeline-state.json"
+_PROMOTED_PIPELINE_SCHEMA = "copilot-extensions.release-pipeline-state"
+_PROMOTED_OVERLAY_LEDGER = Path("agent-worktrees") / "promoted-footprint-overlays.json"
+_PROMOTED_OVERLAY_LEDGER_SCHEMA = "copilot-extensions.promoted-footprint-overlays"
+_PROMOTED_SHA40 = re.compile(r"[0-9a-f]{40}", flags=re.ASCII)
+
+
+def _safe_promoted_rel_dir(root: Path, value: Any) -> Path | None:
+    if (
+        not isinstance(value, str) or not value or value != value.strip()
+        or value.startswith(("/", "\\")) or "\\" in value or ":" in value
+    ):
+        return None
+    parts = PurePosixPath(value).parts
+    if not parts or any(part in {".", ".."} for part in parts):
+        return None
+    cursor = root
+    for part in parts:
+        cursor = cursor / part
+        if _is_link_or_junction(cursor):
+            return None
+    if not cursor.is_dir():
+        return None
+    resolved = canonical_path(cursor, must_exist=True)
+    return resolved if path_is_within(resolved, root) else None
+
+
+def _promoted_overlay_context(
+    environment: Mapping[str, str] | None,
+    durable_home: str | os.PathLike[str] | None,
+) -> tuple[Path | None, tuple[Path, ...], Path | None]:
+    env = os.environ if environment is None else environment
+    home_text = env.get("HOME") or (env.get("USERPROFILE") if os.name == "nt" else None)
+    home = Path(home_text) if home_text else Path.home()
+    try:
+        resolved_durable: Path | None = canonical_path(
+            _default_durable_home(durable_home, home, env)
+        )
+    except (InstallationContextError, OSError, ValueError):
+        resolved_durable = None
+
+    raw_text = env.get(_PROMOTED_OVERRIDE_ENV, "").strip()
+    if not raw_text:
+        if resolved_durable is None:
+            return None, (), None
+        override_file = resolved_durable / _PROMOTED_OVERRIDE_FILE
+        if not override_file.is_file() or _is_link_or_junction(override_file):
+            return None, (), resolved_durable
+        try:
+            doc = read_json(override_file)
+            if (
+                not isinstance(doc, Mapping)
+                or _property(doc, "schema") != _PROMOTED_OVERRIDE_SCHEMA
+                or type(_property(doc, "version")) is not int
+                or _property(doc, "version") != 1
+            ):
+                return None, (), resolved_durable
+            raw_text = _string_property(doc, "path").strip()
+        except (InstallationContextError, OSError, ValueError):
+            return None, (), resolved_durable
+    if not raw_text:
+        return None, (), resolved_durable
+
+    raw_root = Path(raw_text).expanduser()
+    if (
+        not _path_is_fully_qualified(raw_root) or ".." in raw_root.parts
+        or _is_link_or_junction(raw_root) or not raw_root.is_dir()
+        or os.path.lexists(raw_root / ".changefiles")
+    ):
+        return None, (), resolved_durable
+    try:
+        footprint_root = canonical_path(raw_root, must_exist=True)
+    except (InstallationContextError, OSError, ValueError):
+        return None, (), resolved_durable
+
+    allowed: list[Path] = []
+    manifest_path = footprint_root / _PROMOTED_MANIFEST_FILE
+    pipeline_path = footprint_root / _PROMOTED_PIPELINE_STATE
+    try:
+        if os.path.lexists(manifest_path) and not _is_link_or_junction(manifest_path):
+            manifest = read_json(manifest_path)
+            is_map = isinstance(manifest, Mapping)
+            commit = _string_property(manifest, "source_commit") if is_map else ""
+            tree = _string_property(manifest, "source_tree") if is_map else ""
+            if (
+                is_map
+                and _property(manifest, "schema") == _PROMOTED_MANIFEST_SCHEMA
+                and type(_property(manifest, "version")) is int
+                and _property(manifest, "version") == 1
+                and _property(manifest, "kind") == "local-promotion"
+                and _PROMOTED_SHA40.fullmatch(commit) is not None
+                and _PROMOTED_SHA40.fullmatch(tree) is not None
+            ):
+                for field in ("persistent_marketplace_dir", "marketplace_dir"):
+                    mp = _safe_promoted_rel_dir(footprint_root, _property(manifest, field))
+                    if mp is not None:
+                        allowed.append(mp)
+                receipt_path = footprint_root / "marketplace-manifest.json"
+                if os.path.lexists(receipt_path) and not _is_link_or_junction(receipt_path):
+                    receipt = read_json(receipt_path)
+                    if (
+                        isinstance(receipt, Mapping)
+                        and _property(receipt, "source_commit") == commit
+                        and _property(receipt, "source_tree") == tree
+                    ):
+                        constant_mp = _safe_promoted_rel_dir(footprint_root, "marketplace")
+                        if constant_mp is not None:
+                            allowed.append(constant_mp)
+        elif os.path.lexists(pipeline_path) and not _is_link_or_junction(pipeline_path):
+            state = read_json(pipeline_path)
+            last = _property(state, "last_promotion") if isinstance(state, Mapping) else None
+            dev_head = _string_property(last, "dev_head") if isinstance(last, Mapping) else ""
+            if (
+                isinstance(state, Mapping)
+                and _property(state, "schema") == _PROMOTED_PIPELINE_SCHEMA
+                and type(_property(state, "version")) is int
+                and _property(state, "version") == 1
+                and _PROMOTED_SHA40.fullmatch(dev_head) is not None
+            ):
+                allowed.append(footprint_root)
+    except (InstallationContextError, OSError, ValueError):
+        return None, (), resolved_durable
+
+    if not allowed:
+        return None, (), resolved_durable
+    return footprint_root, tuple(allowed), resolved_durable
+
+
+def _is_verified_promoted_overlay(
+    item: Mapping[str, Any],
+    footprint_root: Path | None,
+    allowed_dirs: tuple[Path, ...],
+    durable_root: Path | None,
+) -> bool:
+    if not item.get("isProjectCopilotLocal"):
+        return False
+    source = item["source"]
+    if (
+        source.kind != "directory"
+        or source.ref != ""
+        or not source.canonical.startswith("directory:")
+    ):
+        return False
+    declared_dir = Path(source.canonical[10:])
+    if any(paths_equal(declared_dir, candidate) for candidate in allowed_dirs):
+        return True
+    if durable_root is None or footprint_root is None:
+        return False
+    generations_root = footprint_root / "generations"
+    if (
+        not generations_root.is_dir() or _is_link_or_junction(generations_root)
+        or _is_link_or_junction(declared_dir) or not declared_dir.is_dir()
+        or not path_is_within(declared_dir, generations_root)
+    ):
+        return False
+    ledger = durable_root / _PROMOTED_OVERLAY_LEDGER
+    if (
+        _is_link_or_junction(ledger.parent)
+        or not ledger.is_file()
+        or _is_link_or_junction(ledger)
+    ):
+        return False
+    try:
+        doc = read_json(ledger)
+        if (
+            not isinstance(doc, Mapping)
+            or _property(doc, "schema") != _PROMOTED_OVERLAY_LEDGER_SCHEMA
+            or type(_property(doc, "version")) is not int
+            or _property(doc, "version") != 1
+        ):
+            return False
+        entries = _property(doc, "entries")
+        if not isinstance(entries, Mapping):
+            return False
+        for entry_key, record in entries.items():
+            if (
+                isinstance(entry_key, str)
+                and _path_is_fully_qualified(entry_key)
+                and paths_equal(entry_key, item["settingsPath"])
+                and isinstance(record, Mapping)
+                and _property(record, "marketplace") == _PROMOTED_MARKETPLACE_KEY
+            ):
+                val = _property(record, "value")
+                src = _property(val, "source") if isinstance(val, Mapping) else None
+                path_text = _string_property(src, "path") if isinstance(src, Mapping) else ""
+                if (
+                    isinstance(src, Mapping)
+                    and _string_property(src, "source").strip().lower() in {"directory", "local"}
+                    and path_text
+                    and _path_is_fully_qualified(path_text)
+                    and paths_equal(path_text, declared_dir)
+                ):
+                    return True
+    except (InstallationContextError, OSError, ValueError):
+        return False
+    return False
