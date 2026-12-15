@@ -652,10 +652,19 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
     if verdict is not None and verdict.get("status") != "ready":
         return _pause_handoff(daemon)
     scope = supervisor_lease_scope(daemon.machine, daemon.env)
+    now = float(daemon.clock())
     try:
         expected = _expected_preparation(daemon)
         if not _profile_current(expected["profile_binding"]):
             return _retarget_handoff(daemon, state) if state is not None else False
+        if (
+            state is not None
+            and state.get("phase") == "withdrawing"
+            and state.get("prepared") is not None
+            and any(not future.done() for future in tracked_work(daemon))
+            and now - float(state.get("last_prepared_check", float("-inf"))) < float(daemon.poll_interval)
+        ):
+            return False
         ready = read_prepared(
             root, version, scope, authority=_authority(daemon),
             exclude_pid=os.getpid(), expected=expected,
@@ -712,6 +721,7 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
         state = {"root": root, "version": version, "target": target, "phase": "preparing"}
         daemon._source_handoff = state
     state["prepared"] = ready
+    state["last_prepared_check"] = now
     if daemon._managed_uncertain:
         return False
     state["phase"] = "withdrawing"

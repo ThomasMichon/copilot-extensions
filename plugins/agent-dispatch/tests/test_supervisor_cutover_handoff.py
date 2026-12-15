@@ -258,3 +258,59 @@ def test_transient_self_update_exceptions_are_contained_in_serve_and_wait_or_han
     assert sleeps == [1.0, 1.0]
 
 
+def test_withdrawing_handoff_bounds_prepared_scans_while_tracked_work_drains(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """During withdrawal with unfinished tracked work, fast 1s drain checks must
+    not rescan the native registry on every tick, while still running fresh
+    read_prepared() validation once work completes before releasing the lock."""
+    from concurrent.futures import Future
+    from agent_dispatch import supervisor_retirement, supervisor_source
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    version = "1.2.3+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    (tmp_path / "current-version").write_text(version, encoding="utf-8")
+    clock = [100.0]
+    lock = _Lock(granted=True)
+    daemon = SupervisorDaemon(
+        _StubClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=lock,
+        poll_interval=30.0,
+        clock=lambda: clock[0],
+        self_update_enabled=True,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_stale_target=lambda *_a: tmp_path / "incoming-python",
+        self_update_running_version="old",
+    )
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: None)
+    monkeypatch.setattr(supervisor_source, "is_profiled_application", lambda *_a: True)
+    monkeypatch.setattr(supervisor_retirement, "_retire_owned_workers", lambda *_a: True)
+
+    scans: list[float] = []
+
+    def counting_read_prepared(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        scans.append(clock[0])
+        return {"instance_id": "d" * 32}
+
+    monkeypatch.setattr(supervisor_source, "read_prepared", counting_read_prepared)
+
+    pending: Future[None] = Future()
+    daemon._probe_inflight.add(pending)
+
+    # First check enters withdrawing (1 scan); next 10 one-second ticks must NOT rescan.
+    for _ in range(11):
+        assert daemon._maybe_self_update() is False
+        clock[0] += 1.0
+    assert len(scans) == 1
+    assert lock.released is False
+
+    # Once tracked work finishes, fresh validation + pre-release confirmation run and lock releases.
+    pending.set_result(None)
+    assert daemon._maybe_self_update() is True
+    assert len(scans) == 3  # 1 initial + 1 pre-shutdown + 1 pre-release confirmation
+    assert lock.released is True
+
+
