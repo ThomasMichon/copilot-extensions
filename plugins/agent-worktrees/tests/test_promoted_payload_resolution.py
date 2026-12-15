@@ -1102,5 +1102,93 @@ def test_none_repo_scope_global_override_settings_json_pin_isolated_b_and_invent
 
     monkeypatch.setattr(_promoted_payload, "resolve_leased_promoted_marketplace_override", _counting_lease)
     inv = installation_updates.inventory()
-    assert len(inv["entries"]) >= 3
+    rows = {row["id"]: row for row in inv["entries"]}
+    assert rows["agent-worktrees"]["payload"] == "1.47.1-dev1"
+    assert rows["agent-bridge"]["payload"] == "0.22.1-dev1"
+    assert rows["agent-dispatch"]["payload"] == "0.28.1-dev1"
     assert lease_calls == 1
+
+
+def test_update_target_blocks_disabled_payload_to_runtime_transition_and_updates_promoted_module(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """update_target checks enablement against promoted payload and executes promoted module payload."""
+    from agent_worktrees import installation_updates
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: None)
+
+    # Stale installed-plugins has disabled plugin agent-extra as payload-only ("none") and stale agent-bridge.
+    _make_stale_installed_plugins(
+        copilot_home,
+        {"agent-worktrees": "1.46.0-dev1", "agent-bridge": "0.22.0-dev1"},
+    )
+    _write_json(
+        copilot_home / "installed-plugins" / "copilot-extensions" / "agent-extra" / "plugin.json",
+        {"name": "agent-extra", "version": "0.1.0-dev1", "runtimeScope": "none"},
+    )
+    # Promoted marketplace promotes agent-extra to runtimeScope="universal" and updates agent-bridge to 0.22.8-dev1.
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted",
+        plugins={
+            "agent-worktrees": {"version": "1.47.2-dev1", "runtimeScope": "universal"},
+            "agent-bridge": {"version": "0.22.8-dev1", "runtimeScope": "universal"},
+            "agent-extra": {"version": "0.2.0-dev1", "runtimeScope": "universal"},
+        },
+    )
+    _write_json(
+        footprint / "marketplace" / "plugins" / "agent-worktrees" / "modules.json",
+        {"modules": [{"name": "agent-bridge", "source": "agent-bridge"}]},
+    )
+    _write_override_file(home, footprint)
+
+    executed: list[update_runtime_plan.RuntimeUpdateStep] = []
+    monkeypatch.setattr(
+        update_runtime,
+        "_registered_plugin_targets",
+        lambda: {
+            "agent-bridge": update_runtime._RegisteredPluginTarget(
+                None, update_runtime._PluginActivation.ACTIVE
+            ),
+            "agent-extra": update_runtime._RegisteredPluginTarget(
+                None, update_runtime._PluginActivation.INACTIVE
+            ),
+        },
+    )
+    monkeypatch.setattr(update_runtime, "_refresh_marketplace", lambda _m, *, cwd=None: True)
+    monkeypatch.setattr(update_runtime, "_update_one_plugin_payload", lambda _n, _m, *, cwd=None: "OK")
+
+    def _record_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
+        executed.append(step)
+        return "OK"
+
+    monkeypatch.setattr(update_runtime, "_execute_runtime_step", _record_step)
+
+    # 1. Disabled agent-extra gained a universal runtime in the promoted payload -> MUST block without running installer!
+    rc_disabled = project_update_controller.dispatch_update(
+        argparse.Namespace(target="agent-extra"),
+        lambda _a: 0,
+        lambda _a: None,
+        lambda: installation_updates.update_target("agent-extra"),
+    )
+    assert rc_disabled == 1
+    assert executed == []
+
+    # 2. Enabled module agent-bridge runs against the promoted 0.22.8-dev1 module payload (not stale 0.22.0-dev1).
+    rc_mod = project_update_controller.dispatch_update(
+        argparse.Namespace(target="agent-bridge"),
+        lambda _a: 0,
+        lambda _a: None,
+        lambda: installation_updates.update_target("agent-bridge"),
+    )
+    assert rc_mod == 0
+    assert len(executed) == 1
+    assert executed[0].phase == "module_update"
+    assert executed[0].payload == (footprint / "marketplace" / "plugins" / "agent-bridge").resolve()
+    assert executed[0].target_version == "0.22.8-dev1"

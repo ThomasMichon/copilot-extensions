@@ -487,6 +487,22 @@ def namespaced_cell_active(name: str) -> bool:
     return result
 
 
+def effective_core_payload_dir(
+    name: str, *, repo_dir: Path | None = None
+) -> Path | None:
+    """Resolve core plugin payload from active promoted scope (unless namespaced cell) or installed-plugins."""
+    from . import reconcile
+
+    with promoted_marketplace_scope(
+        home=reconcile._home(),
+        copilot_home=reconcile._copilot_home(),
+        repo_dir=repo_dir,
+    ) as active_override:
+        if active_override is not None and not namespaced_cell_active(name):
+            return active_override.plugin_dir(name)
+        return reconcile.core_installed_payload_dir(name)
+
+
 def find_installed_worktrees_plugin_dir(
     *, home: Path, copilot_home: Path, marketplace: str
 ) -> Path | None:
