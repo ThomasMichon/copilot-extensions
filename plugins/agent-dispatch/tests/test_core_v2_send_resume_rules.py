@@ -249,9 +249,17 @@ def test_supervisor_proactive_stopping_state_queues_resume_and_waits_before_send
         # Override resume_session to return resume_queued=True on stopping.
         orig_resume = bridge.resume_session
 
-        def _queued_resume(sid: str, *, allow_already_active: bool = False) -> BridgeSessionRef:
+        def _queued_resume(
+            bridge_session_id: str,
+            *,
+            allow_already_active: bool = False,
+        ) -> BridgeSessionRef:
             bridge.events.append(f"resume:queued:{allow_already_active}")
-            return BridgeSessionRef(session_id=sid, resume_queued=True, state="stopping")
+            return BridgeSessionRef(
+                session_id=bridge_session_id,
+                resume_queued=True,
+                state="stopping",
+            )
 
         bridge.resume_session = _queued_resume  # type: ignore[method-assign]
         _ = orig_resume

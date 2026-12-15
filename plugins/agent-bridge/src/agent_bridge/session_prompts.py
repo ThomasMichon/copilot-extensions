@@ -483,21 +483,11 @@ class _SessionPromptMixin:
             queue_id, session_id, position, session.status.value,
         )
         # If no turn is live to drain the queue on settle -- and we are not
-        # mid-drain -- kick delivery now, resuming a recoverable STOPPED session
-        # if needed. A live turn's settle tail (or the post-restart resume) will
-        # drain otherwise. Arm recovery HERE, at admission -- not later inside
-        # the kick's resume_session() call -- so an explicit stop racing this
-        # admission cannot leave the session dormant despite a queued prompt
-        # already committed to running it (review of #3058).
+        # mid-drain -- kick delivery now. A live turn's settle tail (or the
+        # post-restart resume) will drain otherwise.
         kick_session = session if not turn_live and not self._draining else None
         if not admissible(session, epoch):
             defer_kick(session)  # the heartbeat kicks it once that teardown ends
-        if kick_session is not None and session.status == SessionStatus.STOPPED and not no_resume:
-            from .acquisition_worktree_writer import DELIVERY_KEY
-            from .creation_worktree_writer import JOURNAL_KEY as CREATION_WRITER_KEY
-
-            if not {DELIVERY_KEY, CREATION_WRITER_KEY}.intersection(session.target.venue or {}):
-                self._set_background_recovery_enabled(session, True)
         return (
             {
                 "queued": True,
