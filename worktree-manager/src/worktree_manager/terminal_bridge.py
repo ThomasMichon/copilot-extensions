@@ -45,7 +45,7 @@ _PULSE_FRESH_SECS = 90.0
 
 _BADGE_PREFIX_RE = re.compile(r"^\s*\[([^\]]{1,48})\]")
 
-_TERMINAL_STATES = frozenset({"completed", "finalized", "archived", "removed", "merged", "closed"})
+_TERMINAL_STATES = frozenset({"completed", "finalized", "archived", "removed", "merged", "closed", "abandoned"})
 _ATTENTION_STATES = frozenset({"attention", "needs_attention", "blocked", "conflict", "error", "failed"})
 _ACTIVE_STATES = frozenset({"active", "working", "in_progress", "running", "dirty"})
 
@@ -227,15 +227,19 @@ def format_tab_title(
     live_pulse: bool = False,
     recovery_candidate: bool = False,
     mux_live: bool = False,
+    is_final: bool = False,
 ) -> str:
     """Format a monitor-facing dynamic tab title that always preserves canonical ``worktree_id``."""
     tag = format_machine_tag(machine, env)
     wt = re.sub(r"[\r\n\t\x00]+", " ", (worktree_id or "").strip()).strip()
     extra_codename = re.sub(r"[\r\n\t\x00]+", " ", (codename or "").strip()).strip()
-    glyph = disposition_glyph(
-        state=state, dirty=dirty, recovery_candidate=recovery_candidate, mux_live=mux_live,
-    )
-    tail = f" {glyph} {GLYPH_PULSE}" if live_pulse else f" {glyph}"
+    if is_final:
+        tail = f" {GLYPH_CLEAN} FINAL"
+    else:
+        glyph = disposition_glyph(
+            state=state, dirty=dirty, recovery_candidate=recovery_candidate, mux_live=mux_live,
+        )
+        tail = f" {glyph} {GLYPH_PULSE}" if live_pulse else f" {glyph}"
     # Always preserve the complete canonical worktree_id token (including -k and timestamped IDs)
     # so terminal-control-v1's infer_worktree_id() never rejects or mis-resolves the pane.
     base_title = f"{tag} {wt}{tail}".strip()
@@ -392,6 +396,7 @@ def _entry_from_row(
         startup_policy = "manual"
     path = str(row.get("path") or "").strip()
 
+    is_terminal = lifecycle_status in _TERMINAL_STATES or disposition_state in _TERMINAL_STATES
     tab_title = format_tab_title(
         machine=machine,
         env=env,
@@ -402,6 +407,7 @@ def _entry_from_row(
         live_pulse=live_pulse,
         recovery_candidate=recovery_candidate,
         mux_live=mux_live,
+        is_final=is_terminal,
     )
     row_transport = transport_argv
     if row_transport is None:
@@ -426,7 +432,6 @@ def _entry_from_row(
             tab_title=tab_title,
         )
     )
-    is_terminal = lifecycle_status in _TERMINAL_STATES or disposition_state in _TERMINAL_STATES
     needs_parked = (
         not mux_live
         and (recovery_candidate or startup_policy == "reopen-tab")
@@ -701,6 +706,7 @@ class TabReconcilePlan:
     open_background_mux: tuple[dict[str, Any], ...]
     open_parked_recovery: tuple[dict[str, Any], ...]
     update_titles: tuple[dict[str, Any], ...]
+    stale_final_tabs: tuple[dict[str, Any], ...] = ()
     duplicate_wt_ids: frozenset[str] = frozenset()
     duplicate_tags_for_wt: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
@@ -709,6 +715,7 @@ class TabReconcilePlan:
             "open_background_mux": list(self.open_background_mux),
             "open_parked_recovery": list(self.open_parked_recovery),
             "update_titles": list(self.update_titles),
+            "stale_final_tabs": list(self.stale_final_tabs),
         }
 
 
@@ -797,6 +804,8 @@ def plan_tab_reconcile(
     open_bg: list[dict[str, Any]] = []
     open_parked: list[dict[str, Any]] = []
     update_titles: list[dict[str, Any]] = []
+    stale_final: list[dict[str, Any]] = []
+    seen_final_panes: set[int] = set()
 
     for entry in entries:
         wt_id = str(entry.get("worktree_id") or "").strip()
@@ -807,9 +816,6 @@ def plan_tab_reconcile(
             continue
         status = str(entry.get("status") or "").strip().lower()
         state = str(entry.get("state") or "").strip().lower()
-        if status in _TERMINAL_STATES or state in _TERMINAL_STATES:
-            continue
-
         desired_title = str(entry.get("tab_title") or "").strip()
         origin_env_id = str(entry.get("origin_env_id") or "").strip().lower()
         candidates = panes_by_wt.get(wt_id) or []
@@ -822,6 +828,34 @@ def plan_tab_reconcile(
                 duplicate_tags_for_wt=duplicate_tags,
             )
         ]
+        if status in _TERMINAL_STATES or state in _TERMINAL_STATES:
+            for pane in existing:
+                pane_id = pane.get("pane_id")
+                if type(pane_id) is int:
+                    if pane_id not in seen_final_panes:
+                        seen_final_panes.add(pane_id)
+                        stale_final.append({
+                            "op": "close",
+                            "pane_id": pane_id,
+                            "worktree_id": wt_id,
+                            "origin_env_id": origin_env_id,
+                            "machine": str(entry.get("machine") or ""),
+                            "env": str(entry.get("env") or ""),
+                            "status": status or state,
+                            "tab_title": desired_title or str(pane.get("tab_title") or wt_id),
+                            "reason": "finalized",
+                        })
+                    current_title = str(pane.get("tab_title") or "").strip()
+                    if desired_title and current_title != desired_title:
+                        update_titles.append({
+                            "op": "set_title",
+                            "pane_id": pane_id,
+                            "worktree_id": wt_id,
+                            "origin_env_id": origin_env_id,
+                            "title": desired_title,
+                        })
+            continue
+
         if existing:
             for pane in existing:
                 pane_id = pane.get("pane_id")
@@ -864,6 +898,7 @@ def plan_tab_reconcile(
         open_background_mux=tuple(open_bg),
         open_parked_recovery=tuple(open_parked),
         update_titles=tuple(update_titles),
+        stale_final_tabs=tuple(stale_final),
         duplicate_wt_ids=frozenset(duplicate_wt_ids),
         duplicate_tags_for_wt=tuple((k, tuple(sorted(v))) for k, v in sorted(duplicate_tags.items())),
     )
@@ -914,7 +949,12 @@ def apply_tab_reconcile(
             duplicate_tags_for_wt=dup_tags, explicit_origin=bool(item.get("origin_env_id")),
         )
         if res.get("ok") is True:
-            applied.append({"action": item["reason"], "worktree_id": item["worktree_id"], "result": res})
+            applied.append({
+                "action": item["reason"],
+                "worktree_id": item["worktree_id"],
+                "origin_env_id": str(item.get("origin_env_id") or ""),
+                "result": res,
+            })
             unsupported_ops.update(op for op in (res.get("unsupported_ops") or ()) if isinstance(op, str) and op)
         else:
             err_rec: dict[str, Any] = {"action": item["reason"], "worktree_id": item["worktree_id"], "error": res.get("error")}

@@ -1,0 +1,9 @@
+{
+  "comment": "Add reactive watch-cache --auto-open dual-feed subscription, reconcile --launch cold-start, and FINAL worktree tab detection/close-offer UX",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

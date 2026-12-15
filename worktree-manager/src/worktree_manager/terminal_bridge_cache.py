@@ -217,7 +217,7 @@ def default_title_cache_path(project: str, *, home_dir: Path | None = None) -> P
 def compact_title_cache_payload(project: str, snapshot: dict[str, Any]) -> dict[str, Any]:
     """Project a full snapshot into a compact title-only cache document for Lua."""
     raw_entries = snapshot.get("entries")
-    compact_entries: list[dict[str, str]] = []
+    compact_entries: list[dict[str, Any]] = []
     if isinstance(raw_entries, list):
         for item in raw_entries:
             if not isinstance(item, dict):
@@ -230,11 +230,19 @@ def compact_title_cache_payload(project: str, snapshot: dict[str, Any]) -> dict[
                 str(item.get("machine") or ""),
                 str(item.get("env") or ""),
             ).strip("[]").lower()
+            status = str(item.get("status") or "").strip().lower()
+            state = str(item.get("state") or "").strip().lower()
+            is_final = (
+                status in terminal_bridge._TERMINAL_STATES
+                or state in terminal_bridge._TERMINAL_STATES
+            )
             compact_entries.append({
                 "origin_env_id": str(item.get("origin_env_id") or "").strip().lower(),
                 "worktree_id": wt_id,
                 "machine_tag": badge,
                 "tab_title": tab_title,
+                "status": status,
+                "is_final": is_final,
             })
     return {
         "version": 1,
@@ -285,7 +293,7 @@ def _is_feed_error(frame: dict[str, Any]) -> bool:
 
 def _is_initial_done(frame: dict[str, Any]) -> bool:
     if (
-        frame.get("type") == "done"
+        frame.get("type") in {"done", "snapshot"}
         or frame.get("done") is True
         or frame.get("event") in {"ready", "snapshot_done", "done"}
     ):
@@ -293,7 +301,7 @@ def _is_initial_done(frame: dict[str, Any]) -> bool:
     for key in ("result", "event", "frame"):
         nested = frame.get(key)
         if isinstance(nested, dict) and (
-            nested.get("type") == "done"
+            nested.get("type") in {"done", "snapshot"}
             or nested.get("done") is True
             or nested.get("event") in {"ready", "snapshot_done", "done"}
         ):
@@ -315,13 +323,13 @@ def _is_heartbeat_frame(frame: dict[str, Any]) -> bool:
 
 
 def _is_shutdown_frame(frame: dict[str, Any]) -> bool:
-    if frame.get("type") in {"closed", "shutdown", "unavailable"} or frame.get("event") in {"closed", "shutdown", "unavailable"}:
+    if frame.get("type") in {"closed", "shutdown", "unavailable", "going-away"} or frame.get("event") in {"closed", "shutdown", "unavailable", "going-away"}:
         return True
     for key in ("result", "event", "frame"):
         nested = frame.get(key)
         if isinstance(nested, dict) and (
-            nested.get("type") in {"closed", "shutdown", "unavailable"}
-            or nested.get("event") in {"closed", "shutdown", "unavailable"}
+            nested.get("type") in {"closed", "shutdown", "unavailable", "going-away"}
+            or nested.get("event") in {"closed", "shutdown", "unavailable", "going-away"}
         ):
             return True
     return False
@@ -329,14 +337,14 @@ def _is_shutdown_frame(frame: dict[str, Any]) -> bool:
 
 def _is_commit_barrier(frame: dict[str, Any]) -> bool:
     if (
-        frame.get("type") in {"commit", "done"}
+        frame.get("type") in {"commit", "done", "snapshot", "delta"}
         or frame.get("event") in {"commit", "delta", "change", "snapshot_done", "done"}
     ):
         return True
     for key in ("result", "event", "frame"):
         nested = frame.get(key)
         if isinstance(nested, dict) and (
-            nested.get("type") in {"commit", "done"}
+            nested.get("type") in {"commit", "done", "snapshot", "delta"}
             or nested.get("event") in {"commit", "delta", "change", "snapshot_done", "done"}
         ):
             return True
@@ -344,11 +352,23 @@ def _is_commit_barrier(frame: dict[str, Any]) -> bool:
 
 
 class _PersistentFeedClient:
-    """Keeps one ``worktrees-feed`` TCP subscription open across heartbeats and periodic refreshes."""
+    """Keeps one resident ``worktrees-feed`` or ``fleet-mirror-feed`` TCP subscription open."""
 
-    def __init__(self, project: str, *, runtime_home: Path | None) -> None:
+    def __init__(
+        self,
+        project: str,
+        *,
+        runtime_home: Path | None,
+        action: str = "worktrees-feed",
+    ) -> None:
         self._project = project
         self._runtime_home = runtime_home
+        self._action = action
+        self._max_frame_bytes = (
+            terminal_bridge._MAX_SNAPSHOT_BYTES
+            if action == "fleet-mirror-feed"
+            else terminal_bridge._MAX_FRAME_BYTES
+        )
         self._sock: socket.socket | None = None
         self._buf = bytearray()
 
@@ -361,6 +381,33 @@ class _PersistentFeedClient:
             self._sock = None
         self._buf.clear()
 
+    def _read_buffered_frame(self) -> tuple[str, dict[str, Any] | None]:
+        """Parse one complete newline-delimited JSON frame from ``self._buf`` if available."""
+        if b"\n" not in self._buf:
+            return "need-more", None
+        raw_line, _, rest = self._buf.partition(b"\n")
+        self._buf = bytearray(rest)
+        try:
+            decoded = json.loads(raw_line.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            return "eof", None
+        if not isinstance(decoded, dict):
+            return "eof", None
+        return "frame", decoded
+
+    def _recv_into_buffer(self) -> bool:
+        sock = self._sock
+        if sock is None:
+            return False
+        try:
+            chunk = sock.recv(65536)
+        except OSError:
+            return False
+        if not chunk:
+            return False
+        self._buf.extend(chunk)
+        return len(self._buf) <= self._max_frame_bytes
+
     def _read_next_frame(self, *, deadline: float, stop_event: threading.Event | None) -> tuple[str, dict[str, Any] | None]:
         """Returns ``('frame', obj)``, ``('timeout', None)``, or ``('eof', None)``."""
         sock = self._sock
@@ -369,30 +416,15 @@ class _PersistentFeedClient:
         while time.monotonic() < deadline:
             if stop_event is not None and stop_event.is_set():
                 return "timeout", None
-            if b"\n" not in self._buf:
-                rem = min(0.5, max(0.05, deadline - time.monotonic()))
-                readable, _, _ = select.select([sock], [], [], rem)
-                if not readable:
-                    continue
-                try:
-                    chunk = sock.recv(65536)
-                except OSError:
-                    return "eof", None
-                if not chunk:
-                    return "eof", None
-                self._buf.extend(chunk)
-                if len(self._buf) > terminal_bridge._MAX_FRAME_BYTES:
-                    return "eof", None
+            buffered_status, buffered_frame = self._read_buffered_frame()
+            if buffered_status != "need-more":
+                return buffered_status, buffered_frame
+            rem = min(0.5, max(0.05, deadline - time.monotonic()))
+            readable, _, _ = select.select([sock], [], [], rem)
+            if not readable:
                 continue
-            raw_line, _, rest = self._buf.partition(b"\n")
-            self._buf = bytearray(rest)
-            try:
-                decoded = json.loads(raw_line.decode("utf-8"))
-            except (UnicodeError, ValueError):
+            if not self._recv_into_buffer():
                 return "eof", None
-            if not isinstance(decoded, dict):
-                return "eof", None
-            return "frame", decoded
         return "timeout", None
 
     def connect(self, *, timeout_s: float, stop_event: threading.Event | None) -> bool:
@@ -418,10 +450,10 @@ class _PersistentFeedClient:
             self._sock = sock
             sock.sendall(
                 terminal_bridge._request_bytes(
-                    token, "worktrees-feed", {"contract_version": 1, "project": self._project},
+                    token, self._action, {"contract_version": 1, "project": self._project},
                 )
             )
-            # Drain multipart initial publication through its {"type":"done"} barrier once per connection.
+            # Drain multipart initial publication through its done/snapshot barrier once per connection.
             deadline = time.monotonic() + max(0.5, min(timeout_s, 5.0))
             while True:
                 status, frame = self._read_next_frame(deadline=deadline, stop_event=stop_event)
@@ -433,6 +465,21 @@ class _PersistentFeedClient:
         except Exception:
             self.close()
             return False
+
+    def drain_ready_event(self) -> str:
+        """Consume all currently buffered frames on this feed and return ``'commit'``, ``'disconnected'``, or ``'idle'``."""
+        saw_commit = False
+        while True:
+            status, frame = self._read_buffered_frame()
+            if status == "need-more":
+                return "commit" if saw_commit else "idle"
+            if status == "eof" or frame is None or _is_feed_error(frame) or _is_shutdown_frame(frame):
+                self.close()
+                return "disconnected"
+            if _is_heartbeat_frame(frame):
+                continue
+            if _is_commit_barrier(frame):
+                saw_commit = True
 
     def wait_for_commit_or_interval(
         self, *, interval_s: float, stop_event: threading.Event | None,
@@ -458,6 +505,166 @@ class _PersistentFeedClient:
         return "interval"
 
 
+def _wait_any_feed(
+    feeds: Sequence[_PersistentFeedClient],
+    *,
+    interval_s: float,
+    stop_event: threading.Event | None,
+) -> str:
+    """Wait across one or more connected feed sockets; wakes immediately on any commit."""
+    connected = [f for f in feeds if f._sock is not None]
+    if not connected:
+        return "disconnected"
+    if len(connected) == 1:
+        return connected[0].wait_for_commit_or_interval(interval_s=interval_s, stop_event=stop_event)
+    deadline = time.monotonic() + max(0.05, float(interval_s))
+    while time.monotonic() < deadline:
+        if stop_event is not None and stop_event.is_set():
+            return "interval"
+        for f in connected:
+            if b"\n" in f._buf:
+                ev = f.drain_ready_event()
+                if ev in {"commit", "disconnected"}:
+                    return ev
+        sock_to_feed: dict[socket.socket, _PersistentFeedClient] = {
+            f._sock: f for f in connected if f._sock is not None
+        }
+        if not sock_to_feed:
+            return "disconnected"
+        rem = min(0.5, max(0.05, deadline - time.monotonic()))
+        try:
+            readable, _, _ = select.select(list(sock_to_feed), [], [], rem)
+        except OSError:
+            for f in connected:
+                f.close()
+            return "disconnected"
+        if not readable:
+            continue
+        for sock in readable:
+            feed = sock_to_feed[sock]
+            if not feed._recv_into_buffer():
+                feed.close()
+                return "disconnected"
+            ev = feed.drain_ready_event()
+            if ev in {"commit", "disconnected"}:
+                return ev
+    return "interval"
+
+
+def _sync_auto_open_tabs(
+    project: str,
+    snapshot: Mapping[str, Any],
+    *,
+    include_remote: bool,
+    terminal_caller: Callable[[dict[str, Any]], dict[str, Any]],
+    last_open_targets: dict[tuple[str, str], bool],
+    user_closed_targets: dict[tuple[str, str], bool],
+) -> int:
+    """Auto-open tabs for newly active live mux sessions while respecting user-closed tabs."""
+    raw_entries = snapshot.get("entries")
+    entries: list[Mapping[str, Any]] = (
+        [e for e in raw_entries if isinstance(e, Mapping)]
+        if isinstance(raw_entries, list)
+        else []
+    )
+    local_available = bool(snapshot.get("local_available", True))
+    mirror_available = bool(snapshot.get("mirror_available", True))
+    panes_resp = terminal_caller({"op": "list"})
+    if panes_resp.get("ok") is not True or not isinstance(panes_resp.get("panes"), list):
+        # Never cold-launch a terminal in the background when no terminal window is active
+        # or when the active driver is open-only (unsupported-op).
+        return 0
+    panes: list[Mapping[str, Any]] = [p for p in panes_resp["panes"] if isinstance(p, Mapping)]
+
+    dup_wt_ids, dup_tags = terminal_bridge._origin_collision_sets(entries)
+    current_open: dict[tuple[str, str], bool] = {}
+    current_live_mux: dict[tuple[str, str], bool] = {}
+    for entry in entries:
+        wt_id = str(entry.get("worktree_id") or "").strip()
+        if not wt_id:
+            continue
+        is_local = bool(entry.get("is_local", True))
+        if not is_local and not include_remote:
+            continue
+        status = str(entry.get("status") or "").strip().lower()
+        state = str(entry.get("state") or "").strip().lower()
+        origin = str(entry.get("origin_env_id") or "").strip().lower()
+        key = (origin, wt_id)
+        is_terminal = status in terminal_bridge._TERMINAL_STATES or state in terminal_bridge._TERMINAL_STATES
+        if not is_terminal and bool(entry.get("mux_live", False)):
+            current_live_mux[key] = is_local
+        if any(
+            terminal_bridge.pane_matches_entry(
+                p, entry, duplicate_wt_ids=dup_wt_ids, duplicate_tags_for_wt=dup_tags,
+            )
+            for p in panes
+        ):
+            current_open[key] = is_local
+
+    # Targets that disappeared from open panes while their mux stayed live were closed by the operator.
+    for vanished, van_is_local in list(last_open_targets.items()):
+        if vanished not in current_open and vanished in current_live_mux:
+            user_closed_targets[vanished] = van_is_local
+    # Re-arm auto-open only when the owning source is available and the mux stopped,
+    # or when the operator reopened the tab directly.
+    for suppressed, sup_is_local in list(user_closed_targets.items()):
+        if suppressed in current_open:
+            user_closed_targets.pop(suppressed, None)
+            continue
+        source_avail = local_available if sup_is_local else mirror_available
+        if source_avail and suppressed not in current_live_mux:
+            user_closed_targets.pop(suppressed, None)
+
+    plan = terminal_bridge.plan_tab_reconcile(
+        entries, panes, include_remote=include_remote, startup_only=False,
+    )
+    filtered_open = tuple(
+        item for item in plan.open_background_mux
+        if (str(item.get("origin_env_id") or "").strip().lower(), str(item.get("worktree_id") or "").strip())
+        not in user_closed_targets
+    )
+    opened_count = 0
+    newly_opened: dict[tuple[str, str], bool] = {}
+    if filtered_open or plan.update_titles:
+        filtered_plan = terminal_bridge.TabReconcilePlan(
+            open_background_mux=filtered_open,
+            open_parked_recovery=(),
+            update_titles=plan.update_titles,
+            stale_final_tabs=plan.stale_final_tabs,
+            duplicate_wt_ids=plan.duplicate_wt_ids,
+            duplicate_tags_for_wt=plan.duplicate_tags_for_wt,
+        )
+        outcome = terminal_bridge.apply_tab_reconcile(
+            filtered_plan, project=project, dry_run=False, terminal_caller=terminal_caller,
+        )
+        planned_locality = {
+            (str(item.get("origin_env_id") or "").strip().lower(), str(item.get("worktree_id") or "").strip()): bool(item.get("is_local", True))
+            for item in filtered_open
+        }
+        raw_applied = outcome.get("applied")
+        if isinstance(raw_applied, list):
+            for rec in raw_applied:
+                if isinstance(rec, Mapping) and rec.get("action") == "background-mux":
+                    opened_count += 1
+                    wt_opened = str(rec.get("worktree_id") or "").strip()
+                    origin_opened = str(rec.get("origin_env_id") or "").strip().lower()
+                    if wt_opened:
+                        pair = (origin_opened, wt_opened)
+                        newly_opened[pair] = planned_locality.get(pair, True)
+    # Preserve last-open history for targets whose snapshot source is temporarily unavailable
+    # so a tab closed during an outage is still recognized as manually closed on recovery.
+    retained_unavailable = {
+        key: is_loc
+        for key, is_loc in last_open_targets.items()
+        if not (local_available if is_loc else mirror_available)
+    }
+    last_open_targets.clear()
+    last_open_targets.update(retained_unavailable)
+    last_open_targets.update(current_open)
+    last_open_targets.update(newly_opened)
+    return opened_count
+
+
 def _bounded_sleep(seconds: float, stop_event: threading.Event | None) -> None:
     if stop_event is not None:
         stop_event.wait(timeout=max(0.05, seconds))
@@ -477,21 +684,37 @@ def watch_title_cache(
     stop_event: threading.Event | None = None,
     snapshot_reader: Callable[..., dict[str, Any]] | None = None,
     sleep_fn: Callable[[float, threading.Event | None], None] | None = None,
+    auto_open: bool = False,
+    include_remote: bool = False,
+    terminal_caller: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Run the reusable single-process title-cache publisher for *project*."""
+    """Run the reusable single-process title-cache publisher (and optional reactive tab auto-opener)."""
     target = out_path if out_path is not None else default_title_cache_path(project, home_dir=home_dir)
     reader = snapshot_reader if snapshot_reader is not None else terminal_bridge.read_warm_snapshot
     sleeper = sleep_fn if sleep_fn is not None else _bounded_sleep
     writes = 0
+    auto_opened = 0
     iterations = 0
     last_sig: str | None = None
     last_ok = False
     write_failed = False
     periodic_interval = max(0.05, float(interval_s))
     reconnect_backoff = min(periodic_interval, 1.0)
+    mirror_backoff = min(periodic_interval, 1.0)
+    mirror_next_retry_at = 0.0
     cache_default_home = runtime_home is None and snapshot_reader is None
     cached_home: Path | None = None
+    last_open_targets: dict[tuple[str, str], bool] = {}
+    user_closed_targets: dict[tuple[str, str], bool] = {}
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
+    mirror_feed: _PersistentFeedClient | None = None
+    if include_remote:
+        try:
+            mirror_feed = _PersistentFeedClient(
+                project, runtime_home=runtime_home, action="fleet-mirror-feed",
+            )
+        except TypeError:
+            mirror_feed = None
 
     try:
         while True:
@@ -503,12 +726,15 @@ def watch_title_cache(
                     cached_home = terminal_bridge._default_runtime_home()
                 effective_home = cached_home
                 feed._runtime_home = effective_home
+                if mirror_feed is not None:
+                    mirror_feed._runtime_home = effective_home
                 snap = (
                     reader(project, runtime_home=effective_home)
                     if effective_home is not None
                     else {"ok": False, "entries": []}
                 )
             else:
+                effective_home = runtime_home
                 snap = reader(project, runtime_home=runtime_home)
             read_ok = bool(snap.get("ok"))
             write_failed = False
@@ -521,6 +747,23 @@ def watch_title_cache(
                         last_sig = sig
                     else:
                         write_failed = True
+                if auto_open:
+                    bound_home = effective_home
+
+                    def _default_term_caller(payload: dict[str, Any]) -> dict[str, Any]:
+                        return terminal_bridge.call_resident_terminal_control(
+                            payload, runtime_home=bound_home, timeout=5.0,
+                        )
+
+                    t_caller = terminal_caller if terminal_caller is not None else _default_term_caller
+                    auto_opened += _sync_auto_open_tabs(
+                        project,
+                        snap,
+                        include_remote=include_remote,
+                        terminal_caller=t_caller,
+                        last_open_targets=last_open_targets,
+                        user_closed_targets=user_closed_targets,
+                    )
             last_ok = read_ok and not write_failed
 
             if once or (max_iterations is not None and iterations >= max_iterations):
@@ -528,6 +771,8 @@ def watch_title_cache(
 
             if not read_ok:
                 feed.close()
+                if mirror_feed is not None:
+                    mirror_feed.close()
                 cached_home = None
                 sleeper(reconnect_backoff, stop_event)
                 reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
@@ -539,16 +784,46 @@ def watch_title_cache(
                     sleeper(reconnect_backoff, stop_event)
                     reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
                     continue
+            if mirror_feed is not None and mirror_feed._sock is None and time.monotonic() >= mirror_next_retry_at:
+                # Best-effort remote mirror feed with independent backoff so mirror outages
+                # never block local updates or spin on repeated connect failures.
+                if mirror_feed.connect(timeout_s=min(periodic_interval, 2.0), stop_event=stop_event):
+                    mirror_backoff = min(periodic_interval, 1.0)
+                    mirror_next_retry_at = 0.0
+                else:
+                    mirror_next_retry_at = time.monotonic() + mirror_backoff
+                    mirror_backoff = min(300.0, mirror_backoff * 2.0)
 
-            outcome = feed.wait_for_commit_or_interval(interval_s=periodic_interval, stop_event=stop_event)
+            active_feeds = [feed] + ([mirror_feed] if mirror_feed is not None and mirror_feed._sock is not None else [])
+            outcome = _wait_any_feed(active_feeds, interval_s=periodic_interval, stop_event=stop_event)
             if outcome == "disconnected":
-                cached_home = None
-                sleeper(reconnect_backoff, stop_event)
-                reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
+                if feed._sock is None:
+                    cached_home = None
+                    if mirror_feed is not None:
+                        mirror_feed.close()
+                    sleeper(reconnect_backoff, stop_event)
+                    reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
+                else:
+                    # Only optional mirror_feed dropped; apply mirror-specific backoff so
+                    # fast mirror disconnects never spin, while continuing to wait on local feed.
+                    mirror_next_retry_at = time.monotonic() + mirror_backoff
+                    mirror_backoff = min(300.0, mirror_backoff * 2.0)
+                    reconnect_backoff = min(periodic_interval, 1.0)
+                    local_outcome = feed.wait_for_commit_or_interval(
+                        interval_s=periodic_interval, stop_event=stop_event,
+                    )
+                    if local_outcome == "disconnected":
+                        cached_home = None
+                        sleeper(reconnect_backoff, stop_event)
+                        reconnect_backoff = min(300.0, reconnect_backoff * 2.0)
             else:
                 reconnect_backoff = min(periodic_interval, 1.0)
+                if mirror_feed is not None and mirror_feed._sock is not None:
+                    mirror_backoff = min(periodic_interval, 1.0)
     finally:
         feed.close()
+        if mirror_feed is not None:
+            mirror_feed.close()
 
     result: dict[str, Any] = {
         "ok": last_ok,
@@ -556,6 +831,8 @@ def watch_title_cache(
         "writes": writes,
         "iterations": iterations,
     }
+    if auto_open:
+        result["auto_opened"] = auto_opened
     if write_failed:
         result["error"] = {
             "code": "write-failed",
