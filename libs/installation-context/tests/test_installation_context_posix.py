@@ -1503,6 +1503,13 @@ def test_verified_promoted_overlay_reconciles_across_python_and_posix(
     persistent_mp = footprint / "marketplace"
     persistent_mp.mkdir(parents=True)
     _write_json(
+        persistent_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": key,
+            "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
+        },
+    )
+    _write_json(
         footprint / "promoted-footprint.json",
         {
             "schema": "copilot-extensions.promoted-footprint",
@@ -1588,6 +1595,13 @@ def test_verified_promoted_overlay_reconciles_across_python_and_posix(
     # Ledger-owned prior-generation overlay under <footprint>/generations/ reconciles.
     prior_mp = footprint / "generations" / "gen-prior" / "marketplace"
     prior_mp.mkdir(parents=True)
+    _write_json(
+        prior_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": key,
+            "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
+        },
+    )
     settings_local = (project / ".github" / "copilot" / "settings.local.json").resolve()
     _write_json(
         settings_local,
@@ -1643,13 +1657,38 @@ def test_verified_promoted_overlay_reconciles_across_python_and_posix(
     )
     assert ledger_resolved["source"]["canonical"] == "github:example/copilot-extensions"
 
-    # Removing the override causes the exact same settings.local.json to fail closed.
+    # Removing marketplace.json (empty directory) fails closed across both runners.
     _write_json(
         settings_local,
         {
             "extraKnownMarketplaces": {
                 key: {"source": {"source": "directory", "path": persistent_mp.as_posix()}},
             }
+        },
+    )
+    (persistent_mp / ".github" / "plugin" / "marketplace.json").unlink()
+    empty_failed = _run(
+        command,
+        "resolve",
+        "--copilot-home",
+        copilot,
+        "--payload-root",
+        payload,
+        "--durable-home",
+        durable,
+        "--project-root",
+        project,
+        check=False,
+    )
+    assert empty_failed.returncode != 0
+    assert "Conflicting declarations" in empty_failed.stderr
+
+    # Removing the override causes the exact same settings.local.json to fail closed.
+    _write_json(
+        persistent_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": key,
+            "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
         },
     )
     (durable / "promoted-footprint-override.json").unlink()

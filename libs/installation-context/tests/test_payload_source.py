@@ -328,6 +328,16 @@ def test_unknown_payload_never_invents_source(
         )
 
 
+def _write_marketplace_manifest(mp_dir: Path) -> None:
+    _write_json(
+        mp_dir / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
+        },
+    )
+
+
 def _setup_promoted_overlay_case(
     tmp_path: Path,
     *,
@@ -357,6 +367,8 @@ def _setup_promoted_overlay_case(
     gen_mp = footprint / "generations" / "gen-active" / "marketplace"
     persistent_mp.mkdir(parents=True)
     gen_mp.mkdir(parents=True)
+    _write_marketplace_manifest(persistent_mp)
+    _write_marketplace_manifest(gen_mp)
     if raw_source:
         (footprint / ".changefiles").mkdir(parents=True)
     _write_json(
@@ -427,6 +439,7 @@ def test_ledger_owned_prior_generation_overlay_reconciles_while_unowned_refuses(
         / "marketplace"
     )
     prior_mp.mkdir(parents=True)
+    _write_marketplace_manifest(prior_mp)
     copilot, payload, project, durable, _footprint, env = _setup_promoted_overlay_case(
         tmp_path, overlay_target=prior_mp,
     )
@@ -559,6 +572,7 @@ def test_constant_marketplace_receipt_and_pipeline_state_branches(
     p_project = p_root / "project"
     p_checkout = p_durable / "promoted-checkout"
     p_checkout.mkdir(parents=True)
+    _write_marketplace_manifest(p_checkout)
     _write_json(
         p_durable / "promoted-footprint-override.json",
         {
@@ -800,4 +814,116 @@ def test_in_progress_marker_and_ancestor_alias_fail_closed(
             copilot_home=copilot2,
             project_root=project2,
             environment=env2,
+        )
+
+
+def test_empty_marketplace_linked_manifest_and_override_alias_fail_closed(
+    tmp_path: Path, context_module: _PayloadModule,
+) -> None:
+    # 1. Empty marketplace directory (no marketplace.json) fails closed.
+    copilot, payload, project, _durable, footprint, env = _setup_promoted_overlay_case(
+        tmp_path / "empty-mp",
+    )
+    (footprint / "marketplace" / ".github" / "plugin" / "marketplace.json").unlink()
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot,
+            project_root=project,
+            environment=env,
+        )
+
+    # 2. Both override AND declaration pointing through a linked ancestor must fail closed.
+    copilot2, payload2, project2, durable2, _fp2, env2 = _setup_promoted_overlay_case(
+        tmp_path / "both-alias",
+    )
+    alias_parent = tmp_path / "both-alias-link"
+    linked = False
+    try:
+        alias_parent.symlink_to(durable2, target_is_directory=True)
+        linked = True
+    except OSError:
+        if os.name == "nt":
+            import subprocess
+
+            proc = subprocess.run(
+                ["cmd", "/c", "mklink", "/J", str(alias_parent), str(durable2)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            linked = proc.returncode == 0
+    if linked:
+        aliased_fp = alias_parent / "local-promoted-footprint"
+        _write_json(
+            durable2 / "promoted-footprint-override.json",
+            {
+                "schema": "copilot-extensions.promoted-footprint-override",
+                "version": 1,
+                "path": str(aliased_fp),
+            },
+        )
+        _write_json(
+            project2 / ".github" / "copilot" / "settings.local.json",
+            {
+                "extraKnownMarketplaces": {
+                    "copilot-extensions": {
+                        "source": {
+                            "source": "directory",
+                            "path": (aliased_fp / "marketplace").as_posix(),
+                        },
+                    }
+                }
+            },
+        )
+        with pytest.raises(
+            context_module.InstallationContextError, match="Conflicting declarations",
+        ):
+            context_module.resolve_payload_source(
+                payload_root=payload2,
+                plugin_id="agent-worktrees",
+                copilot_home=copilot2,
+                project_root=project2,
+                environment=env2,
+            )
+
+    # 3. Symlinked promoted-footprint.json must not fall through to release-pipeline-state.json.
+    copilot3, payload3, project3, _durable3, footprint3, env3 = _setup_promoted_overlay_case(
+        tmp_path / "linked-manifest",
+    )
+    _write_marketplace_manifest(footprint3)
+    _write_json(
+        footprint3 / ".github" / "release-pipeline-state.json",
+        {
+            "schema": "copilot-extensions.release-pipeline-state",
+            "version": 1,
+            "last_promotion": {"dev_head": "e" * 40},
+        },
+    )
+    _write_json(
+        project3 / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": footprint3.as_posix()},
+                }
+            }
+        },
+    )
+    manifest_file = footprint3 / "promoted-footprint.json"
+    real_manifest = tmp_path / "real-manifest.json"
+    real_manifest.write_text(manifest_file.read_text(encoding="utf-8"), encoding="utf-8")
+    manifest_file.unlink()
+    try:
+        manifest_file.symlink_to(real_manifest)
+    except OSError:
+        return
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload3,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot3,
+            project_root=project3,
+            environment=env3,
         )

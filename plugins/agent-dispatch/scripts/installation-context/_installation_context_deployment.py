@@ -283,6 +283,69 @@ _PROMOTED_PIPELINE_SCHEMA = "copilot-extensions.release-pipeline-state"
 _PROMOTED_OVERLAY_LEDGER = Path("agent-worktrees") / "promoted-footprint-overlays.json"
 _PROMOTED_OVERLAY_LEDGER_SCHEMA = "copilot-extensions.promoted-footprint-overlays"
 _PROMOTED_SHA40 = re.compile(r"[0-9a-f]{40}", flags=re.ASCII)
+_PROMOTED_MARKETPLACE_MANIFESTS = (
+    (".github", "plugin", "marketplace.json"),
+    (".claude-plugin", "marketplace.json"),
+)
+
+
+def _is_ordinary_path_chain(path: Path) -> bool:
+    if ".." in path.parts:
+        return False
+    cursor = Path(os.path.abspath(str(path)))
+    while True:
+        if _is_link_or_junction(cursor):
+            return False
+        if cursor.parent == cursor:
+            return True
+        cursor = cursor.parent
+
+
+def _has_valid_marketplace_manifest(mp_dir: Path) -> bool:
+    if os.path.lexists(mp_dir / ".changefiles") or not mp_dir.is_dir():
+        return False
+    for rel_parts in _PROMOTED_MARKETPLACE_MANIFESTS:
+        cursor = mp_dir
+        linked = False
+        for part in rel_parts:
+            cursor = cursor / part
+            if _is_link_or_junction(cursor):
+                linked = True
+                break
+        if linked:
+            return False
+        if not os.path.lexists(cursor):
+            continue
+        if not cursor.is_file():
+            return False
+        try:
+            doc = read_json(cursor)
+        except (InstallationContextError, OSError, ValueError):
+            return False
+        if not isinstance(doc, Mapping):
+            return False
+        plugins = _property(doc, "plugins")
+        if not isinstance(plugins, list) or not plugins:
+            return False
+        for entry in plugins:
+            if not isinstance(entry, Mapping):
+                return False
+            name = _string_property(entry, "name").strip()
+            src = _string_property(entry, "source")
+            if (
+                not name
+                or not src
+                or src != src.strip()
+                or src.startswith(("/", "\\"))
+                or "\\" in src
+                or ":" in src
+            ):
+                return False
+            parts = tuple(p for p in PurePosixPath(src).parts if p != ".")
+            if not parts or any(p == ".." for p in PurePosixPath(src).parts):
+                return False
+        return True
+    return False
 
 
 def _safe_promoted_rel_dir(root: Path, value: Any) -> Path | None:
@@ -297,9 +360,9 @@ def _safe_promoted_rel_dir(root: Path, value: Any) -> Path | None:
     cursor = root
     for part in parts:
         cursor = cursor / part
-        if _is_link_or_junction(cursor):
+        if _is_link_or_junction(cursor) or os.path.lexists(cursor / ".changefiles"):
             return None
-    if not cursor.is_dir():
+    if not cursor.is_dir() or not _has_valid_marketplace_manifest(cursor):
         return None
     resolved = canonical_path(cursor, must_exist=True)
     return resolved if path_is_within(resolved, root) else None
@@ -324,7 +387,7 @@ def _promoted_overlay_context(
         if resolved_durable is None:
             return None, None, (), None
         override_file = resolved_durable / _PROMOTED_OVERRIDE_FILE
-        if not override_file.is_file() or _is_link_or_junction(override_file):
+        if not _is_ordinary_path_chain(override_file) or not override_file.is_file():
             return None, None, (), resolved_durable
         try:
             doc = read_json(override_file)
@@ -343,8 +406,8 @@ def _promoted_overlay_context(
 
     raw_root = Path(raw_text).expanduser()
     if (
-        not _path_is_fully_qualified(raw_root) or ".." in raw_root.parts
-        or _is_link_or_junction(raw_root) or not raw_root.is_dir()
+        not _path_is_fully_qualified(raw_root) or not _is_ordinary_path_chain(raw_root)
+        or not raw_root.is_dir()
         or os.path.lexists(raw_root / ".changefiles")
         or os.path.lexists(raw_root / ".local-promotion-in-progress.json")
     ):
@@ -358,7 +421,9 @@ def _promoted_overlay_context(
     manifest_path = footprint_root / _PROMOTED_MANIFEST_FILE
     pipeline_path = footprint_root / _PROMOTED_PIPELINE_STATE
     try:
-        if os.path.lexists(manifest_path) and not _is_link_or_junction(manifest_path):
+        if os.path.lexists(manifest_path):
+            if _is_link_or_junction(manifest_path):
+                return None, None, (), resolved_durable
             manifest = read_json(manifest_path)
             is_map = isinstance(manifest, Mapping)
             commit = _string_property(manifest, "source_commit") if is_map else ""
@@ -387,11 +452,12 @@ def _promoted_overlay_context(
                         constant_mp = _safe_promoted_rel_dir(footprint_root, "marketplace")
                         if constant_mp is not None:
                             allowed.append(constant_mp)
-        elif (
-            not _is_link_or_junction(pipeline_path.parent)
-            and os.path.lexists(pipeline_path)
-            and not _is_link_or_junction(pipeline_path)
-        ):
+        elif os.path.lexists(pipeline_path):
+            if (
+                _is_link_or_junction(pipeline_path.parent)
+                or _is_link_or_junction(pipeline_path)
+            ):
+                return None, None, (), resolved_durable
             state = read_json(pipeline_path)
             last = _property(state, "last_promotion") if isinstance(state, Mapping) else None
             dev_head = _string_property(last, "dev_head") if isinstance(last, Mapping) else ""
@@ -401,6 +467,7 @@ def _promoted_overlay_context(
                 and type(_property(state, "version")) is int
                 and _property(state, "version") == 1
                 and _PROMOTED_SHA40.fullmatch(dev_head) is not None
+                and _has_valid_marketplace_manifest(footprint_root)
             ):
                 allowed.append(footprint_root)
     except (InstallationContextError, OSError, ValueError):
@@ -466,14 +533,11 @@ def _is_verified_promoted_overlay(
         not generations_root.is_dir() or _is_link_or_junction(generations_root)
         or _is_link_or_junction(declared_dir) or not declared_dir.is_dir()
         or not path_is_within(declared_dir, generations_root)
+        or not _has_valid_marketplace_manifest(declared_dir)
     ):
         return False
     ledger = durable_root / _PROMOTED_OVERLAY_LEDGER
-    if (
-        _is_link_or_junction(ledger.parent)
-        or not ledger.is_file()
-        or _is_link_or_junction(ledger)
-    ):
+    if not _is_ordinary_path_chain(ledger) or not ledger.is_file():
         return False
     try:
         doc = read_json(ledger)

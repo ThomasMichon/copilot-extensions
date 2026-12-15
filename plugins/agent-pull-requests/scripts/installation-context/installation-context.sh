@@ -1554,6 +1554,50 @@ LOCATOR_MARKETPLACE_KEY=""
 LOCATOR_MARKETPLACE_ROOT=""
 LOCATOR_DECLARED_IN=()
 
+_path_chain_unlinked() {
+    local target="$1" cursor parent
+    [[ -n "$target" && "$target" == /* ]] || return 1
+    [[ "$target" != */../* && "$target" != */.. ]] || return 1
+    cursor="${target%/}"
+    [[ -n "$cursor" ]] || cursor="/"
+    while true; do
+        [[ ! -L "$cursor" ]] || return 1
+        dirname_into parent "$cursor" || return 1
+        if [[ "$parent" == "$cursor" ]]; then
+            return 0
+        fi
+        cursor="$parent"
+    done
+}
+
+_has_valid_marketplace_manifest() {
+    local mp_dir="$1" manifest plugins_type p_name p_src first_prefix
+    [[ -d "$mp_dir" && ! -e "$mp_dir/.changefiles" && ! -L "$mp_dir/.changefiles" ]] || return 1
+    for rel in ".github/plugin/marketplace.json" ".claude-plugin/marketplace.json"; do
+        manifest="$mp_dir/$rel"
+        if [[ "$rel" == ".github/plugin/marketplace.json" ]]; then
+            if [[ -L "$mp_dir/.github" || -L "$mp_dir/.github/plugin" || -L "$manifest" ]]; then
+                return 1
+            fi
+        elif [[ -L "$mp_dir/.claude-plugin" || -L "$manifest" ]]; then
+            return 1
+        fi
+        if [[ ! -e "$manifest" ]]; then
+            continue
+        fi
+        [[ -f "$manifest" ]] || return 1
+        plugins_type="$(json_optional_type_path "$manifest" plugins)"
+        [[ "$plugins_type" == array ]] || return 1
+        first_prefix="$(path_join plugins 0)"
+        [[ "$(json_optional_type_path "$manifest" "$first_prefix")" == object ]] || return 1
+        json_optional_string_into p_name "$manifest" "$(path_join "$first_prefix" name)"
+        json_optional_string_into p_src "$manifest" "$(path_join "$first_prefix" source)"
+        [[ -n "$p_name" && -n "$p_src" && "$p_src" != /* && "$p_src" != *\\* && "$p_src" != *:* && "$p_src" != *..* ]] || return 1
+        return 0
+    done
+    return 1
+}
+
 _safe_promoted_rel_dir_matches() {
     local root="$1" rel="$2" declared="$3" cursor segment
     cursor="$root"
@@ -1565,9 +1609,10 @@ _safe_promoted_rel_dir_matches() {
     for segment in "${parts[@]}"; do
         [[ -n "$segment" && "$segment" != . && "$segment" != .. ]] || return 1
         cursor="$cursor/$segment"
-        [[ ! -L "$cursor" ]] || return 1
+        [[ ! -L "$cursor" && ! -e "$cursor/.changefiles" && ! -L "$cursor/.changefiles" ]] || return 1
     done
     [[ -d "$cursor" ]] || return 1
+    _has_valid_marketplace_manifest "$cursor" || return 1
     path_is_within "$cursor" "$root" && paths_equal "$declared" "$cursor"
 }
 
@@ -1600,20 +1645,23 @@ is_verified_promoted_overlay_dir() {
         local receipt_path r_commit r_tree dev_head ledger_path entry_src entry_path
         if [[ -z "$raw_root" ]]; then
             override_file="$DURABLE_HOME/promoted-footprint-override.json"
-            [[ -f "$override_file" && ! -L "$override_file" ]] || exit 1
+            _path_chain_unlinked "$override_file" || exit 1
+            [[ -f "$override_file" ]] || exit 1
             json_optional_string_into schema "$override_file" schema
             version="$(json_optional_path "$override_file" version)"
             [[ "$schema" == "copilot-extensions.promoted-footprint-override" && "$version" == 1 ]] || exit 1
             json_optional_string_into raw_root "$override_file" path
         fi
-        [[ "$raw_root" == /* && "$raw_root" != */../* && "$raw_root" != */.. && ! -L "$raw_root" && -d "$raw_root" ]] || exit 1
+        _path_chain_unlinked "$raw_root" || exit 1
+        [[ -d "$raw_root" ]] || exit 1
         [[ ! -e "$raw_root/.changefiles" && ! -L "$raw_root/.changefiles" ]] || exit 1
         [[ ! -e "$raw_root/.local-promotion-in-progress.json" && ! -L "$raw_root/.local-promotion-in-progress.json" ]] || exit 1
         canonical_path_into footprint_root "$raw_root" || exit 1
         _raw_path_unlinked_to_root "$raw_declared" "$raw_root" "$footprint_root" || exit 1
         manifest_path="$footprint_root/promoted-footprint.json"
         pipeline_path="$footprint_root/.github/release-pipeline-state.json"
-        if [[ -e "$manifest_path" && ! -L "$manifest_path" ]]; then
+        if [[ -e "$manifest_path" || -L "$manifest_path" ]]; then
+            [[ -f "$manifest_path" && ! -L "$manifest_path" ]] || exit 1
             json_optional_string_into schema "$manifest_path" schema
             version="$(json_optional_path "$manifest_path" version)"
             json_optional_string_into kind "$manifest_path" kind
@@ -1637,9 +1685,10 @@ is_verified_promoted_overlay_dir() {
                 fi
             fi
             if [[ -d "$footprint_root/generations" && ! -L "$footprint_root/generations" && -d "$declared" && ! -L "$declared" ]] &&
-                path_is_within "$declared" "$footprint_root/generations"; then
+                path_is_within "$declared" "$footprint_root/generations" &&
+                _has_valid_marketplace_manifest "$declared"; then
                 ledger_path="$DURABLE_HOME/agent-worktrees/promoted-footprint-overlays.json"
-                if [[ -f "$ledger_path" && ! -L "$ledger_path" && ! -L "$DURABLE_HOME/agent-worktrees" ]]; then
+                if _path_chain_unlinked "$ledger_path" && [[ -f "$ledger_path" ]]; then
                     json_optional_string_into schema "$ledger_path" schema
                     version="$(json_optional_path "$ledger_path" version)"
                     if [[ "$schema" == "copilot-extensions.promoted-footprint-overlays" && "$version" == 1 ]]; then
@@ -1659,11 +1708,13 @@ is_verified_promoted_overlay_dir() {
                 fi
             fi
             exit 1
-        elif [[ ! -L "$footprint_root/.github" && -e "$pipeline_path" && ! -L "$pipeline_path" ]]; then
+        elif [[ -e "$pipeline_path" || -L "$pipeline_path" ]]; then
+            [[ ! -L "$footprint_root/.github" && -f "$pipeline_path" && ! -L "$pipeline_path" ]] || exit 1
             json_optional_string_into schema "$pipeline_path" schema
             version="$(json_optional_path "$pipeline_path" version)"
             json_optional_string_into dev_head "$pipeline_path" "$(path_join last_promotion dev_head)"
             [[ "$schema" == "copilot-extensions.release-pipeline-state" && "$version" == 1 && "$dev_head" =~ ^[0-9a-f]{40}$ ]] || exit 1
+            _has_valid_marketplace_manifest "$footprint_root" || exit 1
             paths_equal "$declared" "$footprint_root" && exit 0
         fi
         exit 1

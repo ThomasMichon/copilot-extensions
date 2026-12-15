@@ -736,6 +736,14 @@ def test_verified_promoted_overlay_reconciles_in_powershell(tmp_path: Path) -> N
     footprint = durable / "local-promoted-footprint"
     persistent_mp = footprint / "marketplace"
     persistent_mp.mkdir(parents=True)
+    (persistent_mp / ".github" / "plugin").mkdir(parents=True, exist_ok=True)
+    (persistent_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": key,
+            "plugins": [{"name": "agent-worktrees", "source": "plugins/agent-worktrees"}],
+        }),
+        encoding="utf-8",
+    )
     (footprint / "promoted-footprint.json").write_text(
         json.dumps({
             "schema": "copilot-extensions.promoted-footprint",
