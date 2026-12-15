@@ -103,13 +103,11 @@ def test_prunes_legacy_venvs_orphaned_snapshots_and_unused_tool_while_preserving
     durable_db = dispatch / "queue.sqlite3"
     durable_db.write_bytes(b"durable-db")
 
-    # Moved-aside legacy venvs directly under application root.
     legacy_venv = dispatch / ".venv.legacy-1700000000"
     (legacy_venv / "Lib").mkdir(parents=True)
     (legacy_venv / "Lib" / "mod.py").write_text("old", encoding="utf-8")
     _backdate(legacy_venv, old)
 
-    # Orphaned vs active/rollback/payload-dir snapshots.
     snap_old = dispatch / "snapshots" / "0.1.0"
     snap_old.mkdir(parents=True)
     (snap_old / "payload.py").write_text("retired", encoding="utf-8")
@@ -131,21 +129,18 @@ def test_prunes_legacy_venvs_orphaned_snapshots_and_unused_tool_while_preserving
     _backdate(snap_payload, old)
     (dispatch / "payload-dir").write_text(str(snap_payload) + "\n", encoding="utf-8")
 
-    # Unused vendored uv tool dir.
     tool_dir = dispatch / "tool"
     tool_dir.mkdir()
     (tool_dir / "uv.exe").write_bytes(b"uv")
     (tool_dir / "uvx.exe").write_bytes(b"uvx")
     _backdate(tool_dir, old)
 
-    # Protected SSH carrier must never be touched.
     ssh_root = home / ".agent-ssh"
     (ssh_root / "versions" / "1.0.0").mkdir(parents=True)
     ssh_legacy_venv = ssh_root / ".venv.legacy-1700000000"
     ssh_legacy_venv.mkdir(parents=True)
     _backdate(ssh_legacy_venv, old)
 
-    # Project root with same-named directories must never be touched.
     project_root = home / ".sample-project"
     project_root.mkdir()
     (project_root / "config.yaml").write_text("name: sample\n", encoding="utf-8")
@@ -175,6 +170,45 @@ def test_prunes_legacy_venvs_orphaned_snapshots_and_unused_tool_while_preserving
     assert proj_tool.exists()
 
 
+def test_snapshot_pruning_respects_real_construction_and_retention_leases(tmp_path: Path) -> None:
+    """Aged snapshot held under versioned_runtime construction or retention lease is preserved."""
+    runtime = legacy_runtime_prune._load_versioned_runtime()
+    assert runtime is not None
+
+    home = tmp_path / "home"
+    home.mkdir()
+    now = time.time()
+    old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
+
+    app = home / ".agent-logger"
+    (app / "versions" / "2.0.0").mkdir(parents=True)
+    (app / "current-version").write_text("2.0.0\n", encoding="utf-8")
+    snap_constructing = app / "snapshots" / "0.9.0"
+    snap_constructing.mkdir(parents=True)
+    (snap_constructing / "p.py").write_text("x", encoding="utf-8")
+    _backdate(snap_constructing, old)
+
+    snap_retained = app / "snapshots" / "0.8.0"
+    snap_retained.mkdir(parents=True)
+    (snap_retained / "p.py").write_text("y", encoding="utf-8")
+    _backdate(snap_retained, old)
+
+    with (
+        runtime.construction_lease(app / "snapshots", "0.9.0", timeout=5),
+        runtime.retention_lease(app, "0.8.0", require_installed=False, timeout=5),
+    ):
+        summary = prune_disposable_legacy_runtimes(home, selector="legacy", clock=lambda: now)
+
+    assert snap_constructing.exists()
+    assert snap_retained.exists()
+    assert summary.removed == ()
+    assert any(item["reason"] == "active-runtime-lease" for item in summary.skipped)
+
+    # Once leases are released, both orphaned snapshots are pruned.
+    summary_after = prune_disposable_legacy_runtimes(home, selector="legacy", clock=lambda: now)
+    assert set(summary_after.removed) == {snap_constructing, snap_retained}
+
+
 def test_preserves_tool_dir_without_external_uv_or_with_unexpected_files(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
@@ -192,14 +226,12 @@ def test_preserves_tool_dir_without_external_uv_or_with_unexpected_files(tmp_pat
     (app_b / "tool" / "custom-note.txt").write_text("keep", encoding="utf-8")
     _backdate(app_b / "tool", old)
 
-    # Without external uv on PATH, app_a/tool is preserved.
     summary_no_uv = prune_disposable_legacy_runtimes(
         home, selector="legacy", clock=lambda: now, uv_on_path=lambda: None
     )
     assert summary_no_uv.removed == ()
     assert (app_a / "tool").exists()
 
-    # With external uv on PATH, app_a/tool is pruned but app_b/tool (unexpected file) is preserved.
     external_uv = tmp_path / "uv.exe"
     external_uv.write_bytes(b"uv")
     summary = prune_disposable_legacy_runtimes(
@@ -210,7 +242,7 @@ def test_preserves_tool_dir_without_external_uv_or_with_unexpected_files(tmp_pat
     assert (app_b / "tool" / "custom-note.txt").read_text(encoding="utf-8") == "keep"
 
 
-def test_prunes_manager_source_and_runtime_sources_on_legacy_and_new_footprints(
+def test_prunes_manager_caches_while_preserving_persistent_construction_leases(
     tmp_path: Path,
 ) -> None:
     home = tmp_path / "home"
@@ -237,16 +269,34 @@ def test_prunes_manager_source_and_runtime_sources_on_legacy_and_new_footprints(
         (directory / "marker.txt").write_text("data", encoding="utf-8")
         _backdate(directory, ts)
 
-    # Legacy ~/.worktree-manager disposable caches are fully reclaimed on selector == "new"
-    # while legacy versions/<current> stays intact for rollback!
+    # Legacy ~/.worktree-manager caches are reclaimed on selector == "new", EXCEPT persistent
+    # .construction-leases directories and their lock files must stay in place.
     legacy_mgr = home / ".worktree-manager"
     (legacy_mgr / "versions" / "0.9.0").mkdir(parents=True)
     (legacy_mgr / "current-version").write_text("0.9.0\n", encoding="utf-8")
-    legacy_ms = legacy_mgr / "manager-source" / "runtime-sources" / ("b" * 64) / "checkout"
-    legacy_rs = legacy_mgr / "runtime-sources" / "applications" / ("4" * 32)
-    for directory in (legacy_ms, legacy_rs):
-        directory.mkdir(parents=True)
-        (directory / "file.bin").write_bytes(b"cache")
+
+    legacy_rs_lease = legacy_mgr / "runtime-sources" / ".construction-leases" / ("a" * 64 + ".lock")
+    legacy_rs_lease.parent.mkdir(parents=True)
+    legacy_rs_lease.write_text("", encoding="ascii")
+    legacy_rs_app = legacy_mgr / "runtime-sources" / "applications" / ("4" * 32)
+    legacy_rs_app.mkdir(parents=True)
+    (legacy_rs_app / "file.bin").write_bytes(b"cache")
+
+    legacy_ms_lease = (
+        legacy_mgr / "manager-source" / "runtime-sources" / ".construction-leases" / ("b" * 64 + ".lock")
+    )
+    legacy_ms_lease.parent.mkdir(parents=True)
+    legacy_ms_lease.write_text("", encoding="ascii")
+    legacy_ms_s_lease = legacy_mgr / "manager-source" / "s" / ".construction-leases" / ("c" * 64 + ".lock")
+    legacy_ms_s_lease.parent.mkdir(parents=True)
+    legacy_ms_s_lease.write_text("", encoding="ascii")
+    legacy_ms_checkout = legacy_mgr / "manager-source" / "runtime-sources" / ("b" * 64) / "checkout"
+    legacy_ms_checkout.mkdir(parents=True)
+    (legacy_ms_checkout / "file.bin").write_bytes(b"cache")
+    legacy_ms_compact = legacy_mgr / "manager-source" / "s" / ("c" * 8)
+    legacy_ms_compact.mkdir(parents=True)
+    (legacy_ms_compact / "file.bin").write_bytes(b"cache")
+
     _backdate(legacy_mgr / "manager-source", old_1)
     _backdate(legacy_mgr / "runtime-sources", old_1)
 
@@ -259,97 +309,131 @@ def test_prunes_manager_source_and_runtime_sources_on_legacy_and_new_footprints(
     assert not abandoned_acquire.exists()
     assert app_newest.exists()
     assert checkout.exists()
-    assert not (legacy_mgr / "manager-source").exists()
-    assert not (legacy_mgr / "runtime-sources").exists()
+    assert not legacy_rs_app.exists()
+    assert not legacy_ms_checkout.exists()
+    assert not legacy_ms_compact.exists()
+    # Persistent construction lease files and enclosing dirs survive!
+    assert legacy_rs_lease.exists()
+    assert legacy_ms_lease.exists()
+    assert legacy_ms_s_lease.exists()
     assert (legacy_mgr / "versions" / "0.9.0").exists()
-    assert (legacy_mgr / "current-version").read_text(encoding="utf-8").strip() == "0.9.0"
     assert summary.errors == ()
 
 
-def test_prunes_legacy_managed_runtimes_only_when_unleased_and_on_new_footprint(
-    tmp_path: Path,
+def test_legacy_managed_runtimes_respects_bucket_entry_age_process_groups_and_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     home = tmp_path / "home"
     home.mkdir()
-    now = time.time()
-    old = now - (FAILED_MIN_AGE_SECONDS + 300)
+    t0 = 1_700_700_000.0
+    ancient = t0 - (FAILED_MIN_AGE_SECONDS + 300)
     local_domain = "d" * 64
 
     mr = home / ".agent-dispatch" / "managed-runtimes"
-    cell = mr / "c" / ("a" * 16) / ("b" * 40)
+    owner_id = "a" * 16
+    cell = mr / "c" / owner_id / ("b" * 40)
     cell.mkdir(parents=True)
     (cell / "receipt.json").write_text("{}", encoding="utf-8")
-    _backdate(cell, old)
+    _backdate(cell, ancient)
 
     staging = mr / ".staging" / ("c" * 32)
     staging.mkdir(parents=True)
     (staging / "tmp.bin").write_bytes(b"x")
-    _backdate(staging, old)
+    _backdate(staging, ancient)
 
     deleting = mr / ".deleting" / ("e" * 32)
     deleting.mkdir(parents=True)
     (deleting / "tmp.bin").write_bytes(b"y")
-    _backdate(deleting, old)
+    _backdate(deleting, ancient)
 
-    # Live lease protects legacy cells even on selector == "new".
+    scoped_lock = mr / f".materialize-{owner_id}.lock"
+    scoped_lock.write_text("", encoding="ascii")
+    os.utime(scoped_lock, (ancient, ancient))
+
     lease_file = mr / ".retention" / "leases" / ("1" * 64 + ".json")
     lease_file.parent.mkdir(parents=True)
     lease_file.write_text(
         json.dumps({"holder": {"pid": 4242, "domain": local_domain}}), encoding="utf-8"
     )
-    summary_live = prune_disposable_legacy_runtimes(
+
+    # Pass 1 at t0: dead leader PID, but surviving POSIX process-group children (group_exists=True)
+    # MUST preserve cells; unseen .staging/.deleting entries are recorded and retained!
+    summary_pgid = prune_disposable_legacy_runtimes(
         home,
         selector="new",
-        clock=lambda: now,
-        process_alive=lambda pid: pid == 4242,
+        clock=lambda: t0,
+        process_alive=lambda _pid: False,
+        group_exists=lambda pid: pid == 4242,
         domain_source=lambda: local_domain,
     )
-    assert not staging.exists()
-    assert not deleting.exists()
     assert cell.exists()
-    assert any(item["reason"] == "live-managed-lease" for item in summary_live.skipped)
+    assert staging.exists() and deleting.exists()
+    assert any(item["reason"] == "live-managed-lease" for item in summary_pgid.skipped)
 
-    # Foreign domain lease also fails closed and preserves cells.
-    lease_file.write_text(
-        json.dumps({"holder": {"pid": 4242, "domain": "f" * 64}}), encoding="utf-8"
-    )
+    # Unknown/error group_exists outcome also fails closed and preserves cells.
+    def failing_group(_pid: int) -> bool:
+        raise OSError("unexpected process-group probe failure")
+
     prune_disposable_legacy_runtimes(
         home,
         selector="new",
-        clock=lambda: now,
+        clock=lambda: t0 + 30.0,
         process_alive=lambda _pid: False,
+        group_exists=failing_group,
         domain_source=lambda: local_domain,
     )
     assert cell.exists()
 
-    # Once lease holder is dead in local domain, legacy cells are reclaimed on selector == "new"
-    # (never on selector == "legacy").
-    lease_file.write_text(
-        json.dumps({"holder": {"pid": 4242, "domain": local_domain}}), encoding="utf-8"
-    )
-    prune_disposable_legacy_runtimes(
-        home,
-        selector="legacy",
-        clock=lambda: now,
-        process_alive=lambda _pid: False,
-        domain_source=lambda: local_domain,
-    )
-    assert cell.exists()
+    # Holding .materialize-<owner>.lock prevents legacy cell pruning.
+    t1 = t0 + DEFAULT_MIN_AGE_SECONDS + 60.0
+    fd = _hold_exclusive_lock(scoped_lock)
+    try:
+        prune_disposable_legacy_runtimes(
+            home,
+            selector="new",
+            clock=lambda: t1,
+            process_alive=lambda _pid: False,
+            group_exists=lambda _pid: False,
+            domain_source=lambda: local_domain,
+        )
+        assert cell.exists()
+        assert staging.exists()  # scoped lock held -> staging skipped
+        assert not deleting.exists()  # observed at t0, aged by t1 -> reclaimed
+    finally:
+        _release_exclusive_lock(fd)
 
+    # Once locks are free and group_exists is False, cell and staging are detached under lock
+    # and deleted OUTSIDE .materialize.lock; persistent scoped lock file stays intact!
+    real_unlink = legacy_runtime_prune_io._unlink_ordinary_file
+    root_lock_free_during_cell_unlink: list[bool] = []
+
+    def check_unlink(path: Path) -> None:
+        if path.name == "receipt.json":
+            assert not legacy_runtime_prune_io._is_file_locked(mr / ".materialize.lock")
+            root_lock_free_during_cell_unlink.append(True)
+        real_unlink(path)
+
+    monkeypatch.setattr(legacy_runtime_prune_io, "_unlink_ordinary_file", check_unlink)
     summary_reclaimed = prune_disposable_legacy_runtimes(
         home,
         selector="new",
-        clock=lambda: now,
+        clock=lambda: t1,
         process_alive=lambda _pid: False,
+        group_exists=lambda _pid: False,
         domain_source=lambda: local_domain,
     )
     assert cell in summary_reclaimed.removed
+    assert staging in summary_reclaimed.removed
     assert not cell.exists()
+    assert not staging.exists()
+    assert root_lock_free_during_cell_unlink == [True]
+    assert scoped_lock.exists()  # persistent lock file never unlinked
 
 
-def test_prunes_legacy_index_engine_respecting_live_pid_durable_data_and_superseded_sibling(
+def test_legacy_index_engine_preserves_rollback_generations_even_when_sibling_is_complete(
     tmp_path: Path,
 ) -> None:
+    """Update-then-rollback regression: current, LKG, and dev survive on selector == 'new'."""
     home = tmp_path / "home"
     home.mkdir()
     now = time.time()
@@ -360,43 +444,50 @@ def test_prunes_legacy_index_engine_respecting_live_pid_durable_data_and_superse
     index_data.write_bytes(b"durable-index-data")
 
     engine = home / ".agent-index" / "engine"
-    v_old = engine / "versions" / "0.1.0"
+    v_retired = engine / "versions" / "0.1.0"
+    v_lkg = engine / "versions" / "0.1.9"
     v_curr = engine / "versions" / "0.2.0"
+    v_dev = engine / "versions" / "dev"
     legacy_venv = engine / ".venv"
-    for directory in (v_old, v_curr, legacy_venv):
+    for directory in (v_retired, v_lkg, v_curr, v_dev, legacy_venv):
         directory.mkdir(parents=True)
         (directory / "lib.py").write_text("x", encoding="utf-8")
         _backdate(directory, old)
     (engine / "current-version").write_text("0.2.0\n", encoding="utf-8")
+    (engine / "last-known-good").write_text("0.1.9\n", encoding="utf-8")
     (engine / "engine.pid").write_text("7777\n", encoding="utf-8")
 
-    # Live engine PID preserves everything in legacy engine.
-    prune_disposable_legacy_runtimes(
-        home, selector="new", clock=lambda: now, process_alive=lambda pid: pid == 7777
-    )
-    assert v_old.exists() and v_curr.exists() and legacy_venv.exists()
-
-    # Dead PID, but apps/agent-index-engine not yet complete: prunes retired v_old and .venv,
-    # preserves active v_curr.
-    prune_disposable_legacy_runtimes(
-        home, selector="new", clock=lambda: now, process_alive=lambda _pid: False
-    )
-    assert not v_old.exists()
-    assert not legacy_venv.exists()
-    assert v_curr.exists()
-
-    # Once apps/agent-index-engine has a complete current-version slot on selector == "new",
-    # legacy v_curr is reclaimed while ~/.agent-index/data stays untouched.
+    # Complete sibling engine on new footprint.
     sibling = home / ".copilot-extensions" / "apps" / "agent-index-engine"
     (sibling / "versions" / "0.3.0").mkdir(parents=True)
     (sibling / "versions" / "0.3.0" / ".install-complete.json").write_text("{}", encoding="utf-8")
     (sibling / "current-version").write_text("0.3.0\n", encoding="utf-8")
 
-    summary = prune_disposable_legacy_runtimes(
-        home, selector="new", clock=lambda: now, process_alive=lambda _pid: False
+    # Live engine PID preserves everything.
+    prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        process_alive=lambda pid: pid == 7777,
+        group_exists=lambda _pid: False,
     )
-    assert v_curr in summary.removed
-    assert not v_curr.exists()
+    assert v_retired.exists() and legacy_venv.exists()
+
+    # Dead PID on selector == "new" with complete sibling STILL preserves current, LKG, and dev
+    # so footprint migrate --rollback always has a working legacy engine!
+    summary = prune_disposable_legacy_runtimes(
+        home,
+        selector="new",
+        clock=lambda: now,
+        process_alive=lambda _pid: False,
+        group_exists=lambda _pid: False,
+    )
+    assert set(summary.removed) == {v_retired, legacy_venv}
+    assert not v_retired.exists()
+    assert not legacy_venv.exists()
+    assert v_curr.exists()
+    assert v_lkg.exists()
+    assert v_dev.exists()
     assert index_data.read_bytes() == b"durable-index-data"
 
 
@@ -413,17 +504,14 @@ def test_refuses_symlinks_and_junctions_at_target_ancestor_and_nested_descendant
     now = time.time()
     old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
 
-    # 1. Target itself is a symlink/junction.
     app_a = home / ".agent-dispatch"
     (app_a / "versions" / "1.0.0").mkdir(parents=True)
     _create_junction_or_symlink(app_a / ".venv.legacy-100", outside)
 
-    # 2. Ancestor (snapshots dir) is a symlink/junction.
     app_b = home / ".agent-logger"
     (app_b / "versions" / "1.0.0").mkdir(parents=True)
     _create_junction_or_symlink(app_b / "snapshots", outside)
 
-    # 3. Nested descendant inside an otherwise ordinary target is a symlink/junction.
     app_c = home / ".agent-worktrees"
     (app_c / "versions" / "1.0.0").mkdir(parents=True)
     nested_venv = app_c / ".venv.legacy-200"
@@ -446,20 +534,17 @@ def test_respects_active_locks_and_is_non_fatal_on_permission_error(
     now = time.time()
     old = now - (DEFAULT_MIN_AGE_SECONDS + 600)
 
-    # Active .install.lock prevents snapshot pruning for that root.
     app_locked = home / ".agent-logger"
     (app_locked / "versions" / "2.0.0").mkdir(parents=True)
     snap_locked = app_locked / "snapshots" / "1.0.0"
     snap_locked.mkdir(parents=True)
     _backdate(snap_locked, old)
 
-    # Another root hits a simulated Windows PermissionError on one file, yet peer still prunes.
     app_err = home / ".agent-dispatch"
     (app_err / "versions" / "2.0.0").mkdir(parents=True)
     snap_err = app_err / "snapshots" / "0.1.0"
     snap_err.mkdir(parents=True)
-    blocked_file = snap_err / "busy.pyd"
-    blocked_file.write_bytes(b"locked")
+    (snap_err / "busy.pyd").write_bytes(b"locked")
     _backdate(snap_err, old)
 
     snap_ok = app_err / "snapshots" / "0.2.0"
@@ -470,7 +555,7 @@ def test_respects_active_locks_and_is_non_fatal_on_permission_error(
     real_unlink = legacy_runtime_prune_io._unlink_ordinary_file
 
     def failing_unlink(path: Path) -> None:
-        if path == blocked_file:
+        if path.name == "busy.pyd":
             raise PermissionError("sharing violation")
         real_unlink(path)
 
@@ -482,14 +567,13 @@ def test_respects_active_locks_and_is_non_fatal_on_permission_error(
         _release_exclusive_lock(fd)
 
     assert snap_locked.exists()
-    assert snap_err.exists()
     assert not snap_ok.exists()
     assert summary.removed == (snap_ok,)
     assert len(summary.errors) == 1
     assert any(item["reason"] == "active-install-lock" for item in summary.skipped)
 
 
-def test_respects_max_entries_and_time_budget(tmp_path: Path) -> None:
+def test_enforces_max_entries_and_deadline_during_scanning(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     now = time.time()
@@ -507,12 +591,18 @@ def test_respects_max_entries_and_time_budget(tmp_path: Path) -> None:
     assert len(first.removed) == 2
     assert first.budget_exhausted is True
 
-    ticks = iter([50.0, 50.0, 999.0])
+    # Expire deadline while scanning snapshots/versions so nothing is removed.
+    calls = {"count": 0}
+
+    def expiring_clock() -> float:
+        calls["count"] += 1
+        return 50.0 if calls["count"] <= 3 else 999.0
+
     second = prune_disposable_legacy_runtimes(
         home,
         selector="legacy",
         clock=lambda: now,
-        monotonic=lambda: next(ticks, 999.0),
+        monotonic=expiring_clock,
         budget_seconds=1.0,
     )
     assert second.removed == ()

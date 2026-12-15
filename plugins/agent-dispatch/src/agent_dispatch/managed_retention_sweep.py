@@ -2,86 +2,48 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import os
 import re
 import stat
 import sys
 import time
+import uuid
 from collections.abc import Callable
 from pathlib import Path
 
+from plugin_activation import write_json_object_atomic
+
 from .managed_runtime import (
     ManagedRuntimeError,
+    ManagedRuntimeLockTimeout,
     _assert_safe_descendant,
     _ensure_safe_root,
     _reject_link,
     _RootLock,
+    _safe_directory,
 )
-from .single_instance import is_locked
+from .single_instance import SingleInstance, is_locked
+from .windows_replace_retry import replace_with_retry
 
 DELETING_MIN_AGE_SECONDS = 3600.0
 STAGING_MIN_AGE_SECONDS = 3600.0
 FAILED_MIN_AGE_SECONDS = 86400.0
 MAX_SWEEP_ENTRIES = 16
 SWEEP_BUDGET_SECONDS = 10.0
+_ROOT_LOCK_MAX_WAIT_SECONDS = 0.25
+_SCAN_CHECK_INTERVAL = 64
 
+_OBSERVED_LEDGER = ".sweep-observed.json"
+_SWEEP_LOCK_NAME = ".sweep.lock"
+_SWEEPING_DIR = ".sweeping"
 _HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
 _SCOPED_LOCK_RE = re.compile(r"^\.materialize-([0-9a-f]{16})\.lock$")
+_OBSERVED_KEY_RE = re.compile(r"^\.(?:deleting|staging|failed)/[0-9a-f]{32}$")
 
 _log = logging.getLogger("agent-dispatch.companion")
-
-
-def _entry_latest_mtime(path: Path) -> float | None:
-    """Latest mtime of ``path`` and its direct children without following links."""
-    try:
-        _reject_link(path, description="managed retention debris")
-        info = path.lstat()
-    except FileNotFoundError:
-        return None
-    latest = info.st_mtime
-    if stat.S_ISDIR(info.st_mode):
-        try:
-            with os.scandir(path) as listing:
-                for child in listing:
-                    try:
-                        child_path = Path(child.path)
-                        _reject_link(child_path, description="managed retention debris child")
-                        child_mtime = child_path.lstat().st_mtime
-                    except FileNotFoundError:
-                        continue
-                    if child_mtime > latest:
-                        latest = child_mtime
-        except FileNotFoundError:
-            return None
-    return latest
-
-
-def _materialize_locks(root: Path, *, include_root_lock: bool) -> list[Path]:
-    locks: list[Path] = []
-    try:
-        with os.scandir(root) as listing:
-            for entry in listing:
-                name = entry.name
-                if name == ".materialize.lock":
-                    if include_root_lock:
-                        locks.append(Path(entry.path))
-                elif _SCOPED_LOCK_RE.fullmatch(name):
-                    locks.append(Path(entry.path))
-    except FileNotFoundError:
-        return []
-    return sorted(locks)
-
-
-def _any_materialize_lock_held(root: Path, *, include_root_lock: bool) -> bool:
-    for lock_path in _materialize_locks(root, include_root_lock=include_root_lock):
-        _reject_link(lock_path, description="managed runtime lock")
-        try:
-            if is_locked(lock_path):
-                return True
-        except OSError:
-            return True
-    return False
 
 
 def _unlink_file(path: Path) -> None:
@@ -108,22 +70,92 @@ def _rmdir_dir(path: Path) -> None:
         os.rmdir(path)
 
 
+def _any_materialize_lock_held(
+    root: Path,
+    *,
+    include_root_lock: bool,
+    monotonic: Callable[[], float],
+    deadline: float,
+) -> bool:
+    """Bounded probe of materialize locks; returns True conservatively on expiry or error."""
+    try:
+        with os.scandir(root) as listing:
+            checked = 0
+            for entry in listing:
+                if checked % _SCAN_CHECK_INTERVAL == 0 and monotonic() >= deadline:
+                    return True
+                checked += 1
+                name = entry.name
+                if name == ".materialize.lock":
+                    if not include_root_lock:
+                        continue
+                elif not _SCOPED_LOCK_RE.fullmatch(name):
+                    continue
+                lock_path = Path(entry.path)
+                _reject_link(lock_path, description="managed runtime lock")
+                try:
+                    if is_locked(lock_path):
+                        return True
+                except OSError:
+                    return True
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
+
+
+def _read_observed_ledger(root: Path) -> dict[str, float]:
+    path = root / _OBSERVED_LEDGER
+    _assert_safe_descendant(root, path, description="managed debris observation ledger")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return {}
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 1024 * 1024:
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    entries = raw.get("entries")
+    if not isinstance(entries, dict):
+        return {}
+    parsed: dict[str, float] = {}
+    for key, value in entries.items():
+        if (
+            isinstance(key, str)
+            and _OBSERVED_KEY_RE.fullmatch(key)
+            and not isinstance(value, bool)
+            and isinstance(value, (int, float))
+            and math.isfinite(value)
+            and value > 0
+        ):
+            parsed[key] = float(value)
+    return parsed
+
+
+def _write_observed_ledger(root: Path, entries: dict[str, float]) -> None:
+    path = root / _OBSERVED_LEDGER
+    _assert_safe_descendant(root, path, description="managed debris observation ledger")
+    try:
+        write_json_object_atomic(path, {"schema_version": 1, "entries": entries})
+    except OSError as exc:
+        _log.warning("unable to persist managed debris observation ledger %s: %s", path, exc)
+
+
 def _remove_tree_bounded(
     target: Path,
     *,
     monotonic: Callable[[], float],
     deadline: float,
 ) -> bool:
-    """Remove ``target`` bottom-up without following links, stopping cleanly at ``deadline``.
-
-    Returns ``True`` when ``target`` is completely removed, or ``False`` when the
-    wall-clock budget expired mid-tree (preserving its original mtime so the next
-    sweep continues draining it promptly).
-    """
+    """Remove ``target`` bottom-up without following links, stopping cleanly at ``deadline``."""
     _reject_link(target, description="managed retention debris")
     try:
         orig_stat = target.lstat()
-        orig_times = (orig_stat.st_atime, orig_stat.st_mtime)
     except FileNotFoundError:
         return True
     if not stat.S_ISDIR(orig_stat.st_mode):
@@ -134,11 +166,7 @@ def _remove_tree_bounded(
     steps = 0
     while stack:
         current, expanded = stack.pop()
-        if steps and steps % 256 == 0 and monotonic() >= deadline:
-            try:
-                os.utime(target, orig_times)
-            except OSError:
-                pass
+        if steps and steps % _SCAN_CHECK_INTERVAL == 0 and monotonic() >= deadline:
             return False
         if expanded:
             _rmdir_dir(current)
@@ -147,28 +175,103 @@ def _remove_tree_bounded(
         _reject_link(current, description="managed retention debris")
         stack.append((current, True))
         with os.scandir(current) as listing:
-            children = list(listing)
-        for child in children:
-            child_path = Path(child.path)
-            _reject_link(child_path, description="managed retention debris descendant")
-            mode = child_path.lstat().st_mode
-            if stat.S_ISDIR(mode):
-                stack.append((child_path, False))
-            elif stat.S_ISREG(mode):
-                _unlink_file(child_path)
-                steps += 1
-                if steps % 256 == 0 and monotonic() >= deadline:
-                    try:
-                        os.utime(target, orig_times)
-                    except OSError:
-                        pass
+            for child in listing:
+                if steps % _SCAN_CHECK_INTERVAL == 0 and monotonic() >= deadline:
                     return False
-            else:
-                raise ManagedRuntimeError("managed retention debris contains a special file")
+                child_path = Path(child.path)
+                _reject_link(child_path, description="managed retention debris descendant")
+                mode = child_path.lstat().st_mode
+                if stat.S_ISDIR(mode):
+                    stack.append((child_path, False))
+                    steps += 1
+                elif stat.S_ISREG(mode):
+                    _unlink_file(child_path)
+                    steps += 1
+                else:
+                    raise ManagedRuntimeError("managed retention debris contains a special file")
     return True
 
 
-def _sweep_directory_bucket(
+def _has_any_bucket_entries(
+    root: Path, *, monotonic: Callable[[], float], deadline: float
+) -> bool:
+    for name in (_SWEEPING_DIR, ".deleting", ".staging", ".failed"):
+        if monotonic() >= deadline:
+            return False
+        bucket = root / name
+        try:
+            _reject_link(bucket, description=f"managed {name} directory")
+            info = bucket.lstat()
+        except FileNotFoundError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        try:
+            with os.scandir(bucket) as listing:
+                if next(listing, None) is not None:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+def _drain_sweeping(
+    root: Path,
+    *,
+    monotonic: Callable[[], float],
+    deadline: float,
+    max_entries: int,
+    swept: list[Path],
+) -> None:
+    """Drain already-detached debris outside ``_RootLock(root)``."""
+    sweeping = root / _SWEEPING_DIR
+    try:
+        _reject_link(sweeping, description="managed sweeping directory")
+        info = sweeping.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISDIR(info.st_mode):
+        return
+    try:
+        with os.scandir(sweeping) as listing:
+            scanned = 0
+            for entry in listing:
+                if len(swept) >= max_entries or monotonic() >= deadline:
+                    return
+                if scanned % _SCAN_CHECK_INTERVAL == 0 and monotonic() >= deadline:
+                    return
+                scanned += 1
+                if not _HEX32_RE.fullmatch(entry.name):
+                    continue
+                candidate = Path(entry.path)
+                _assert_safe_descendant(root, candidate, description="managed sweeping debris")
+                try:
+                    completed = _remove_tree_bounded(
+                        candidate, monotonic=monotonic, deadline=deadline
+                    )
+                except OSError as exc:
+                    _log.warning("unable to drain claimed managed debris %s: %s", candidate, exc)
+                    continue
+                if completed:
+                    swept.append(candidate)
+                else:
+                    return
+    except OSError as exc:
+        _log.warning("unable to scan managed sweeping directory %s: %s", sweeping, exc)
+
+
+def _bounded_root_lock(
+    root: Path, *, monotonic: Callable[[], float], deadline: float
+) -> _RootLock:
+    remaining = max(0.0, deadline - monotonic())
+    return _RootLock(
+        root,
+        clock=monotonic,
+        timeout=min(_ROOT_LOCK_MAX_WAIT_SECONDS, remaining),
+    )
+
+
+def _sweep_bucket(
     root: Path,
     bucket_name: str,
     *,
@@ -178,8 +281,12 @@ def _sweep_directory_bucket(
     monotonic: Callable[[], float],
     deadline: float,
     max_entries: int,
+    observed: dict[str, float],
+    observed_dirty: list[bool],
     swept: list[Path],
 ) -> None:
+    if len(swept) >= max_entries or monotonic() >= deadline:
+        return
     bucket = root / bucket_name
     try:
         _reject_link(bucket, description=f"managed {bucket_name} directory")
@@ -188,36 +295,105 @@ def _sweep_directory_bucket(
         return
     if not stat.S_ISDIR(info.st_mode):
         return
-    if require_no_scoped_locks and _any_materialize_lock_held(root, include_root_lock=True):
+    if require_no_scoped_locks and _any_materialize_lock_held(
+        root, include_root_lock=True, monotonic=monotonic, deadline=deadline
+    ):
         return
+
+    candidates: list[Path] = []
+    seen_keys: set[str] = set()
+    scan_complete = True
     try:
         with os.scandir(bucket) as listing:
-            names = sorted(
-                entry.name for entry in listing if _HEX32_RE.fullmatch(entry.name)
-            )
-    except OSError:
+            scanned = 0
+            for entry in listing:
+                if scanned % _SCAN_CHECK_INTERVAL == 0 and monotonic() >= deadline:
+                    scan_complete = False
+                    break
+                scanned += 1
+                if not _HEX32_RE.fullmatch(entry.name):
+                    continue
+                candidate = Path(entry.path)
+                _reject_link(candidate, description=f"managed {bucket_name} debris")
+                key = f"{bucket_name}/{entry.name}"
+                seen_keys.add(key)
+                entered_at = observed.get(key)
+                if entered_at is None:
+                    # Unknown residence age: record bucket-entry observation and retain.
+                    observed[key] = now
+                    observed_dirty[0] = True
+                    continue
+                if now - entered_at < min_age_seconds:
+                    continue
+                candidates.append(candidate)
+    except OSError as exc:
+        _log.warning("unable to scan managed %s directory %s: %s", bucket_name, bucket, exc)
         return
-    for name in names:
+
+    if scan_complete:
+        prefix = f"{bucket_name}/"
+        for stale_key in [k for k in observed if k.startswith(prefix) and k not in seen_keys]:
+            del observed[stale_key]
+            observed_dirty[0] = True
+
+    if monotonic() >= deadline:
+        return
+
+    for candidate in sorted(candidates):
         if len(swept) >= max_entries or monotonic() >= deadline:
             return
-        candidate = bucket / name
-        latest = _entry_latest_mtime(candidate)
-        if latest is None or now - latest < min_age_seconds:
-            continue
-        with _RootLock(root):
-            if require_no_scoped_locks and _any_materialize_lock_held(
-                root, include_root_lock=False
-            ):
-                return
-            _assert_safe_descendant(root, candidate, description=f"managed {bucket_name} debris")
-            latest_locked = _entry_latest_mtime(candidate)
-            if latest_locked is None or now - latest_locked < min_age_seconds:
-                continue
-            if not candidate.is_dir():
-                continue
+        key = f"{bucket_name}/{candidate.name}"
+        claimed: Path | None = None
+        try:
+            with _bounded_root_lock(root, monotonic=monotonic, deadline=deadline):
+                if monotonic() >= deadline:
+                    return
+                if require_no_scoped_locks and _any_materialize_lock_held(
+                    root, include_root_lock=False, monotonic=monotonic, deadline=deadline
+                ):
+                    return
+                _assert_safe_descendant(
+                    root, candidate, description=f"managed {bucket_name} debris"
+                )
+                try:
+                    cand_info = candidate.lstat()
+                except FileNotFoundError:
+                    observed.pop(key, None)
+                    observed_dirty[0] = True
+                    continue
+                if not stat.S_ISDIR(cand_info.st_mode):
+                    continue
+                entered_at = observed.get(key)
+                if entered_at is None or now - entered_at < min_age_seconds:
+                    continue
+                sweeping_parent = _safe_directory(root, _SWEEPING_DIR)
+                target = sweeping_parent / uuid.uuid4().hex
+                _assert_safe_descendant(root, target, description="managed sweeping target")
+                try:
+                    replace_with_retry(candidate, target)
+                except FileNotFoundError:
+                    observed.pop(key, None)
+                    observed_dirty[0] = True
+                    continue
+                except OSError as exc:
+                    _log.warning(
+                        "unable to claim aged managed %s debris %s: %s",
+                        bucket_name,
+                        candidate,
+                        exc,
+                    )
+                    continue
+                claimed = target
+                observed.pop(key, None)
+                observed_dirty[0] = True
+        except ManagedRuntimeLockTimeout:
+            return
+
+        # Remove detached debris completely outside _RootLock(root).
+        if claimed is not None:
             try:
                 completed = _remove_tree_bounded(
-                    candidate, monotonic=monotonic, deadline=deadline
+                    claimed, monotonic=monotonic, deadline=deadline
                 )
             except OSError as exc:
                 _log.warning(
@@ -233,67 +409,6 @@ def _sweep_directory_bucket(
                 return
 
 
-def _sweep_stale_scoped_locks(
-    root: Path,
-    *,
-    min_age_seconds: float,
-    now: float,
-    monotonic: Callable[[], float],
-    deadline: float,
-    max_entries: int,
-    swept: list[Path],
-) -> None:
-    for lock_path in _materialize_locks(root, include_root_lock=False):
-        if len(swept) >= max_entries or monotonic() >= deadline:
-            return
-        match = _SCOPED_LOCK_RE.fullmatch(lock_path.name)
-        if match is None:
-            continue
-        scope = match.group(1)
-        if any(os.path.lexists(root / layout / scope) for layout in ("c", "cells")):
-            continue
-        latest = _entry_latest_mtime(lock_path)
-        if latest is None or now - latest < min_age_seconds:
-            continue
-        try:
-            if is_locked(lock_path):
-                continue
-        except OSError:
-            continue
-        with _RootLock(root):
-            if any(os.path.lexists(root / layout / scope) for layout in ("c", "cells")):
-                continue
-            _assert_safe_descendant(root, lock_path, description="managed scoped lock")
-            try:
-                info = lock_path.lstat()
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                continue
-            if now - info.st_mtime < min_age_seconds:
-                continue
-            try:
-                if is_locked(lock_path):
-                    continue
-            except OSError:
-                continue
-            owner_path = lock_path.with_suffix(lock_path.suffix + ".owner")
-            if os.path.lexists(owner_path):
-                _assert_safe_descendant(root, owner_path, description="managed scoped lock owner")
-                try:
-                    owner_info = owner_path.lstat()
-                    if stat.S_ISREG(owner_info.st_mode) and owner_info.st_nlink == 1:
-                        owner_path.unlink()
-                except OSError:
-                    pass
-            try:
-                lock_path.unlink()
-            except OSError as exc:
-                _log.warning("unable to sweep stale managed lock %s: %s", lock_path, exc)
-                continue
-            swept.append(lock_path)
-
-
 def sweep_managed_debris(
     root: Path,
     *,
@@ -305,7 +420,12 @@ def sweep_managed_debris(
     max_entries: int = MAX_SWEEP_ENTRIES,
     budget_seconds: float = SWEEP_BUDGET_SECONDS,
 ) -> tuple[Path, ...]:
-    """Reclaim aged, abandoned ``.deleting``, ``.staging``, ``.failed`` and lock debris."""
+    """Reclaim aged, abandoned ``.deleting``, ``.staging``, and ``.failed`` debris.
+
+    Scoped ``.materialize-*.lock`` files remain persistent and are never unlinked.
+    Residence age is tracked by bucket-entry observation time in ``.sweep-observed.json``,
+    so newly renamed backdated cells are conservatively retained until they age out.
+    """
     if not root.exists():
         _reject_link(root, description="managed retention root")
         return ()
@@ -314,47 +434,70 @@ def sweep_managed_debris(
     if not isinstance(now, (int, float)) or not 0 < now < float("inf"):
         raise ManagedRuntimeError("managed retention clock is invalid")
     deadline = monotonic() + max(0.0, budget_seconds)
-    swept: list[Path] = []
-    _sweep_directory_bucket(
-        safe_root,
-        ".deleting",
-        min_age_seconds=deleting_min_age,
-        require_no_scoped_locks=False,
-        now=now,
-        monotonic=monotonic,
-        deadline=deadline,
-        max_entries=max_entries,
-        swept=swept,
-    )
-    _sweep_directory_bucket(
-        safe_root,
-        ".staging",
-        min_age_seconds=staging_min_age,
-        require_no_scoped_locks=True,
-        now=now,
-        monotonic=monotonic,
-        deadline=deadline,
-        max_entries=max_entries,
-        swept=swept,
-    )
-    _sweep_directory_bucket(
-        safe_root,
-        ".failed",
-        min_age_seconds=failed_min_age,
-        require_no_scoped_locks=False,
-        now=now,
-        monotonic=monotonic,
-        deadline=deadline,
-        max_entries=max_entries,
-        swept=swept,
-    )
-    _sweep_stale_scoped_locks(
-        safe_root,
-        min_age_seconds=staging_min_age,
-        now=now,
-        monotonic=monotonic,
-        deadline=deadline,
-        max_entries=max_entries,
-        swept=swept,
-    )
-    return tuple(swept)
+    if monotonic() >= deadline:
+        return ()
+    if not _has_any_bucket_entries(safe_root, monotonic=monotonic, deadline=deadline):
+        return ()
+
+    sweep_lock_path = safe_root / _SWEEP_LOCK_NAME
+    _assert_safe_descendant(safe_root, sweep_lock_path, description="managed sweep lock")
+    sweep_lock = SingleInstance(sweep_lock_path)
+    if not sweep_lock.acquire():
+        return ()
+    try:
+        swept: list[Path] = []
+        _drain_sweeping(
+            safe_root,
+            monotonic=monotonic,
+            deadline=deadline,
+            max_entries=max_entries,
+            swept=swept,
+        )
+        observed = _read_observed_ledger(safe_root)
+        observed_dirty = [False]
+        try:
+            _sweep_bucket(
+                safe_root,
+                ".deleting",
+                min_age_seconds=deleting_min_age,
+                require_no_scoped_locks=False,
+                now=now,
+                monotonic=monotonic,
+                deadline=deadline,
+                max_entries=max_entries,
+                observed=observed,
+                observed_dirty=observed_dirty,
+                swept=swept,
+            )
+            _sweep_bucket(
+                safe_root,
+                ".staging",
+                min_age_seconds=staging_min_age,
+                require_no_scoped_locks=True,
+                now=now,
+                monotonic=monotonic,
+                deadline=deadline,
+                max_entries=max_entries,
+                observed=observed,
+                observed_dirty=observed_dirty,
+                swept=swept,
+            )
+            _sweep_bucket(
+                safe_root,
+                ".failed",
+                min_age_seconds=failed_min_age,
+                require_no_scoped_locks=False,
+                now=now,
+                monotonic=monotonic,
+                deadline=deadline,
+                max_entries=max_entries,
+                observed=observed,
+                observed_dirty=observed_dirty,
+                swept=swept,
+            )
+        finally:
+            if observed_dirty[0]:
+                _write_observed_ledger(safe_root, observed)
+        return tuple(swept)
+    finally:
+        sweep_lock.release()

@@ -9,11 +9,14 @@ import os
 import re
 import stat
 import sys
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
 from .footprint_migration_copy import classify, first_indirect, indirect
+
+_SCAN_CHECK_INTERVAL = 64
 
 
 class _IndirectPathError(RuntimeError):
@@ -40,11 +43,18 @@ class _RunState:
     min_age_seconds: float
     uv_on_path: Callable[[], str | None]
     process_alive: Callable[[int], bool]
+    group_exists: Callable[[int], bool]
     domain_source: Callable[[], str | None]
     removed: list[Path]
     skipped: list[dict[str, str]]
     errors: list[dict[str, str]]
     budget_exhausted: bool = False
+
+    def expired(self) -> bool:
+        if self.monotonic() >= self.deadline:
+            self.budget_exhausted = True
+            return True
+        return False
 
     def exhausted(self) -> bool:
         if len(self.removed) >= self.max_entries or self.monotonic() >= self.deadline:
@@ -135,6 +145,95 @@ def _default_process_alive(pid: int) -> bool:
         return exc.errno != errno.ESRCH
 
 
+def _default_group_exists(pgid: int) -> bool:
+    """Match ``agent_dispatch.companion._process_group_exists``, failing closed on errors."""
+    if pgid <= 0:
+        return True
+    if sys.platform == "win32":
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+
+
+def _lock_fd_nonblocking(fd: int) -> bool:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            return True
+        except OSError:
+            return False
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock_fd(fd: int) -> None:
+    if sys.platform == "win32":
+        import msvcrt
+
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        except OSError:
+            pass
+        return
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+    except OSError:
+        pass
+
+
+@contextmanager
+def _try_hold_file_lock(
+    lock_path: Path, *, create: bool = True
+) -> Iterator[bool]:
+    """Non-blocking exclusive lock context manager on a persistent lock file.
+
+    Never unlinks ``lock_path`` on release. Yields ``True`` when the lock is
+    acquired (or when ``create=False`` and the file does not exist), ``False``
+    on contention or indirect/unopenable path.
+    """
+    if indirect(lock_path):
+        yield False
+        return
+    flags = os.O_RDWR | getattr(os, "O_NOFOLLOW", 0)
+    if create:
+        flags |= os.O_CREAT
+    try:
+        fd = os.open(str(lock_path), flags, 0o600)
+    except FileNotFoundError:
+        yield not create
+        return
+    except OSError:
+        yield False
+        return
+    if not _lock_fd_nonblocking(fd):
+        os.close(fd)
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        _unlock_fd(fd)
+        os.close(fd)
+
+
 def _is_file_locked(lock_path: Path) -> bool:
     """Non-creating, non-mutating OS lock probe; fails closed on unexpected errors."""
     if indirect(lock_path):
@@ -147,36 +246,17 @@ def _is_file_locked(lock_path: Path) -> bool:
     except OSError:
         return True
     try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            except OSError:
-                return True
-            try:
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-            return False
-        import fcntl
-
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except OSError:
+        if not _lock_fd_nonblocking(fd):
             return True
-        try:
-            fcntl.flock(fd, fcntl.LOCK_UN)
-        except OSError:
-            pass
+        _unlock_fd(fd)
         return False
     finally:
         os.close(fd)
 
 
-def _any_lock_held(lock_dir: Path) -> bool:
+def _any_lock_held(lock_dir: Path, state: _RunState | None = None) -> bool:
+    if state is not None and state.expired():
+        return True
     kind = classify(lock_dir)
     if kind == "missing":
         return False
@@ -184,14 +264,17 @@ def _any_lock_held(lock_dir: Path) -> bool:
         return True
     try:
         with os.scandir(lock_dir) as listing:
-            entries = list(listing)
+            scanned = 0
+            for entry in listing:
+                if state is not None and scanned % _SCAN_CHECK_INTERVAL == 0 and state.expired():
+                    return True
+                scanned += 1
+                if not entry.name.endswith(".lock"):
+                    continue
+                if _is_file_locked(Path(entry.path)):
+                    return True
     except OSError:
         return True
-    for entry in entries:
-        if not entry.name.endswith(".lock"):
-            continue
-        if _is_file_locked(Path(entry.path)):
-            return True
     return False
 
 
@@ -210,8 +293,9 @@ def _is_contained_ordinary(base: Path, target: Path) -> bool:
     return True
 
 
-def _latest_mtime(path: Path, *, depth: int = 1) -> float | None:
-    if indirect(path):
+def _latest_mtime(path: Path, state: _RunState, *, depth: int = 1) -> float | None:
+    """Bounded mtime probe; returns ``None`` conservatively on link, missing, or expiry."""
+    if state.expired() or indirect(path):
         return None
     try:
         info = path.lstat()
@@ -221,13 +305,30 @@ def _latest_mtime(path: Path, *, depth: int = 1) -> float | None:
     if depth > 0 and stat.S_ISDIR(info.st_mode):
         try:
             with os.scandir(path) as listing:
+                scanned = 0
                 for child in listing:
-                    child_mtime = _latest_mtime(Path(child.path), depth=depth - 1)
+                    if scanned % _SCAN_CHECK_INTERVAL == 0 and state.expired():
+                        return None
+                    scanned += 1
+                    child_mtime = _latest_mtime(Path(child.path), state, depth=depth - 1)
+                    if state.budget_exhausted:
+                        return None
                     if child_mtime is not None and child_mtime > latest:
                         latest = child_mtime
         except FileNotFoundError:
             return None
     return latest
+
+
+def _iter_scandir_bounded(directory: Path, state: _RunState) -> Iterator[os.DirEntry[str]]:
+    """Lazily yield ``os.scandir`` entries while enforcing ``state.deadline``."""
+    with os.scandir(directory) as listing:
+        scanned = 0
+        for entry in listing:
+            if scanned % _SCAN_CHECK_INTERVAL == 0 and state.expired():
+                return
+            scanned += 1
+            yield entry
 
 
 def _is_allowed_posix_venv_link(root: Path, path: Path) -> bool:
@@ -275,29 +376,28 @@ def _safe_remove_tree(
     state: _RunState,
     *,
     allow_posix_venv_links: bool = False,
+    record_as: Path | None = None,
 ) -> bool:
     """Remove ``target`` bottom-up without following links, bounded by ``state.deadline``."""
     if not _is_contained_ordinary(base, target):
-        state.skip(target, "indirect-path")
+        state.skip(record_as or target, "indirect-path")
         return False
     if classify(target) != "directory":
-        state.skip(target, "not-directory")
+        state.skip(record_as or target, "not-directory")
         return False
     try:
         orig_stat = target.lstat()
         orig_times = (orig_stat.st_atime, orig_stat.st_mtime)
     except FileNotFoundError:
         return False
-    if state.monotonic() >= state.deadline:
-        state.budget_exhausted = True
+    if state.expired():
         return False
     stack: list[tuple[Path, bool]] = [(target, False)]
     steps = 0
     try:
         while stack:
             current, expanded = stack.pop()
-            if steps and steps % 256 == 0 and state.monotonic() >= state.deadline:
-                state.budget_exhausted = True
+            if steps and steps % _SCAN_CHECK_INTERVAL == 0 and state.expired():
                 try:
                     os.utime(target, orig_times)
                 except OSError:
@@ -311,38 +411,41 @@ def _safe_remove_tree(
                 raise _IndirectPathError(f"refusing indirect directory: {current}")
             stack.append((current, True))
             with os.scandir(current) as listing:
-                children = list(listing)
-            for child in children:
-                child_path = Path(child.path)
-                if indirect(child_path):
-                    if allow_posix_venv_links and _is_allowed_posix_venv_link(target, child_path):
-                        os.unlink(child_path)
-                        steps += 1
-                        continue
-                    raise _IndirectPathError(f"refusing indirect descendant: {child_path}")
-                if child.is_dir(follow_symlinks=False):
-                    stack.append((child_path, False))
-                else:
-                    _unlink_ordinary_file(child_path)
-                    steps += 1
-                    if steps % 256 == 0 and state.monotonic() >= state.deadline:
-                        state.budget_exhausted = True
+                for child in listing:
+                    if steps % _SCAN_CHECK_INTERVAL == 0 and state.expired():
                         try:
                             os.utime(target, orig_times)
                         except OSError:
                             pass
                         return False
+                    child_path = Path(child.path)
+                    if indirect(child_path):
+                        if allow_posix_venv_links and _is_allowed_posix_venv_link(
+                            target, child_path
+                        ):
+                            os.unlink(child_path)
+                            steps += 1
+                            continue
+                        raise _IndirectPathError(f"refusing indirect descendant: {child_path}")
+                    if child.is_dir(follow_symlinks=False):
+                        stack.append((child_path, False))
+                        steps += 1
+                    else:
+                        _unlink_ordinary_file(child_path)
+                        steps += 1
     except _IndirectPathError:
-        state.skip(target, "indirect-path")
+        state.skip(record_as or target, "indirect-path")
         return False
     except OSError as exc:
-        state.error(target, exc)
+        state.error(record_as or target, exc)
         return False
-    state.removed.append(target)
+    state.removed.append(record_as or target)
     return True
 
 
 def _safe_remove_file(base: Path, target: Path, state: _RunState) -> bool:
+    if state.expired():
+        return False
     if not _is_contained_ordinary(base, target):
         state.skip(target, "indirect-path")
         return False

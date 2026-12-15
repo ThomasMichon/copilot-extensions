@@ -3,8 +3,9 @@
 Runs as a non-fatal post-update maintenance step in ``worktree-manager update``
 and stays aligned with ``footprint_migration_state``'s disposable runtime
 definitions. Never follows symlinks or Windows reparse points/junctions, never
-touches durable user state or protected SSH carriers, and never removes active,
-leased, or rollback-required generations.
+unlinks persistent lock files or lease directories, never touches durable user
+state or protected SSH carriers, and never removes active, leased, or
+rollback-required generations.
 """
 
 from __future__ import annotations
@@ -13,9 +14,10 @@ import json
 import os
 import re
 import shutil
-import stat
 import time
+import uuid
 from collections.abc import Callable
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any
 
@@ -30,24 +32,33 @@ from .footprint_migration_state import (
 from .legacy_runtime_prune_io import (
     PruneSummary,
     _any_lock_held,
+    _default_group_exists,
     _default_process_alive,
     _default_process_domain,
     _IndirectPathError,
     _is_contained_ordinary,
-    _is_file_locked,
+    _iter_scandir_bounded,
     _latest_mtime,
     _read_selector_text,
     _remove_if_empty_dir,
     _RunState,
     _safe_remove_file,
     _safe_remove_tree,
-    _unlink_ordinary_file,
+    _try_hold_file_lock,
 )
+from .legacy_runtime_prune_managed import (
+    FAILED_MIN_AGE_SECONDS,
+    _drain_detached_dir,
+    _prune_managed_runtime_root,
+)
+from .runtime_identity import running_payload_dir, runtime_scripts
+from .self_install_runtime import load_runtime_installer
 
 __all__ = [
     "DEFAULT_BUDGET_SECONDS",
     "DEFAULT_MAX_ENTRIES",
     "DEFAULT_MIN_AGE_SECONDS",
+    "FAILED_MIN_AGE_SECONDS",
     "LEGACY_VENV_PREFIXES",
     "PruneSummary",
     "VENDORED_TOOL_FILES",
@@ -59,18 +70,27 @@ VENDORED_TOOL_FILES = frozenset({"uv", "uvx", "uv.exe", "uvx.exe"})
 DEFAULT_MAX_ENTRIES = 32
 DEFAULT_BUDGET_SECONDS = 15.0
 DEFAULT_MIN_AGE_SECONDS = 3600.0
-FAILED_MIN_AGE_SECONDS = 86400.0
 
-_HEX32_RE = re.compile(r"^[0-9a-f]{32}$")
-_HEX16_RE = re.compile(r"^[0-9a-f]{16}$")
-_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
-_SCOPED_LOCK_RE = re.compile(r"^\.materialize-([0-9a-f]{16})\.lock$")
 _VERSION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _ACQUIRE_PREFIXES = (".acquire-", ".a-")
-_COMPLETE_MARKER = ".install-complete.json"
+_PRUNE_LOCK_NAME = ".prune.lock"
+_PRUNING_DIR = ".pruning"
 
 
-def _protected_snapshot_names(app_root: Path) -> set[str] | None:
+def _load_versioned_runtime() -> Any | None:
+    try:
+        scripts = runtime_scripts(Path(__file__).resolve().parent, running_payload_dir)
+        return load_runtime_installer(scripts).runtime
+    except (OSError, RuntimeError, ValueError, ImportError):
+        return None
+
+
+def _is_lease_infrastructure(name: str) -> bool:
+    folded = name.casefold()
+    return folded.endswith("-leases") or folded.endswith(".lock") or folded.endswith(".lock.owner")
+
+
+def _protected_snapshot_names(app_root: Path, state: _RunState) -> set[str] | None:
     """Return casefolded snapshot names still referenced by ``app_root``, or ``None``."""
     protected: set[str] = set()
     versions_dir = app_root / "versions"
@@ -79,9 +99,10 @@ def _protected_snapshot_names(app_root: Path) -> set[str] | None:
         return None
     if kind == "directory":
         try:
-            with os.scandir(versions_dir) as listing:
-                for entry in listing:
-                    protected.add(entry.name.casefold())
+            for entry in _iter_scandir_bounded(versions_dir, state):
+                protected.add(entry.name.casefold())
+            if state.budget_exhausted:
+                return None
         except OSError:
             return None
     for marker in ("current-version", "last-known-good"):
@@ -121,45 +142,104 @@ def _protected_snapshot_names(app_root: Path) -> set[str] | None:
 
 def _prune_orphaned_snapshots(app_root: Path, state: _RunState) -> None:
     snapshots_dir = app_root / "snapshots"
+    if not os.path.lexists(snapshots_dir):
+        return
     if not _is_contained_ordinary(state.home, snapshots_dir):
-        if os.path.lexists(snapshots_dir):
-            state.skip(snapshots_dir, "indirect-path")
+        state.skip(snapshots_dir, "indirect-path")
         return
     if classify(snapshots_dir) != "directory":
         return
-    if (
-        _is_file_locked(app_root / ".install.lock")
-        or _any_lock_held(app_root / ".construction-leases")
-        or _any_lock_held(app_root / ".retention-leases")
-        or _any_lock_held(snapshots_dir / ".construction-leases")
-    ):
-        state.skip(snapshots_dir, "active-install-lock")
+    runtime = _load_versioned_runtime()
+    if runtime is None:
+        state.skip(snapshots_dir, "runtime-custody-unavailable")
         return
-    protected = _protected_snapshot_names(app_root)
-    if protected is None:
-        state.skip(snapshots_dir, "unverifiable-selectors")
-        return
-    try:
-        with os.scandir(snapshots_dir) as listing:
-            names = sorted(entry.name for entry in listing)
-    except OSError as exc:
-        state.error(snapshots_dir, exc)
-        return
-    for name in names:
+    with _try_hold_file_lock(snapshots_dir / _PRUNE_LOCK_NAME, create=True) as owns_prune:
+        if not owns_prune:
+            state.skip(snapshots_dir, "active-prune-lock")
+            return
+        _drain_detached_dir(snapshots_dir, snapshots_dir / _PRUNING_DIR, state)
         if state.exhausted():
             return
-        if name.startswith(".") or name.casefold() in protected:
-            continue
-        candidate = snapshots_dir / name
-        if indirect(candidate):
-            state.skip(candidate, "indirect-path")
-            continue
-        if classify(candidate) != "directory":
-            continue
-        latest = _latest_mtime(candidate)
-        if latest is None or state.now - latest < state.min_age_seconds:
-            continue
-        _safe_remove_tree(app_root, candidate, state)
+        protected = _protected_snapshot_names(app_root, state)
+        if protected is None:
+            if not state.budget_exhausted:
+                state.skip(snapshots_dir, "unverifiable-selectors")
+            return
+        candidates: list[str] = []
+        try:
+            for entry in _iter_scandir_bounded(snapshots_dir, state):
+                name = entry.name
+                if name.startswith(".") or name.casefold() in protected:
+                    continue
+                if not _VERSION_NAME_RE.fullmatch(name) or name.endswith("."):
+                    continue
+                candidate = snapshots_dir / name
+                if indirect(candidate):
+                    state.skip(candidate, "indirect-path")
+                    continue
+                if classify(candidate) != "directory":
+                    continue
+                latest = _latest_mtime(candidate, state)
+                if latest is None or state.now - latest < state.min_age_seconds:
+                    continue
+                candidates.append(name)
+        except OSError as exc:
+            state.error(snapshots_dir, exc)
+            return
+        if state.budget_exhausted:
+            return
+        for name in sorted(candidates):
+            if state.exhausted():
+                return
+            candidate = snapshots_dir / name
+            detached: Path | None = None
+            # Acquire real construction/retention/publication ownership before revalidating and detaching.
+            with ExitStack() as held:
+                try:
+                    install_ok = held.enter_context(
+                        _try_hold_file_lock(app_root / ".install.lock", create=False)
+                    )
+                    if not install_ok:
+                        state.skip(candidate, "active-install-lock")
+                        continue
+                    held.enter_context(runtime.construction_lease(snapshots_dir, name, timeout=0))
+                    admitted = held.enter_context(runtime._cleanup_lease(app_root, name))
+                    if not admitted:
+                        state.skip(candidate, "active-runtime-lease")
+                        continue
+                except (runtime.ConstructionTimeout, runtime.RetentionTimeout):
+                    state.skip(candidate, "active-runtime-lease")
+                    continue
+                except OSError as exc:
+                    state.error(candidate, exc)
+                    continue
+                if state.expired():
+                    return
+                if not _is_contained_ordinary(app_root, candidate) or classify(candidate) != "directory":
+                    continue
+                rechecked = _protected_snapshot_names(app_root, state)
+                if rechecked is None or name.casefold() in rechecked:
+                    continue
+                latest_locked = _latest_mtime(candidate, state)
+                if latest_locked is None or state.now - latest_locked < state.min_age_seconds:
+                    continue
+                pruning_dir = snapshots_dir / _PRUNING_DIR
+                if not os.path.lexists(pruning_dir):
+                    pruning_dir.mkdir(exist_ok=True)
+                if not _is_contained_ordinary(snapshots_dir, pruning_dir):
+                    state.skip(pruning_dir, "indirect-path")
+                    return
+                target = pruning_dir / uuid.uuid4().hex
+                try:
+                    os.replace(candidate, target)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    state.error(candidate, exc)
+                    continue
+                detached = target
+            if detached is not None:
+                _safe_remove_tree(snapshots_dir, detached, state, record_as=candidate)
 
 
 def _prune_legacy_venvs(
@@ -172,28 +252,30 @@ def _prune_legacy_venvs(
     has_versions = classify(app_root / "versions") == "directory"
     if not has_versions and not (selector == "new" and is_legacy_root):
         return
+    names: list[str] = []
     try:
-        with os.scandir(app_root) as listing:
-            names = sorted(entry.name for entry in listing)
+        for entry in _iter_scandir_bounded(app_root, state):
+            folded = entry.name.casefold()
+            if any(
+                folded.startswith(prefix) and len(folded) > len(prefix)
+                for prefix in LEGACY_VENV_PREFIXES
+            ):
+                names.append(entry.name)
     except OSError as exc:
         state.error(app_root, exc)
         return
-    for name in names:
+    if state.budget_exhausted:
+        return
+    for name in sorted(names):
         if state.exhausted():
             return
-        folded = name.casefold()
-        if not any(
-            folded.startswith(prefix) and len(folded) > len(prefix)
-            for prefix in LEGACY_VENV_PREFIXES
-        ):
-            continue
         candidate = app_root / name
         if indirect(candidate):
             state.skip(candidate, "indirect-path")
             continue
         if classify(candidate) != "directory":
             continue
-        latest = _latest_mtime(candidate)
+        latest = _latest_mtime(candidate, state)
         if latest is None or state.now - latest < state.min_age_seconds:
             continue
         _safe_remove_tree(app_root, candidate, state, allow_posix_venv_links=True)
@@ -228,221 +310,35 @@ def _prune_unused_tool_dir(app_root: Path, state: _RunState) -> None:
         return
     if classify(tool_dir) != "directory":
         return
-    if _is_file_locked(app_root / ".install.lock"):
-        state.skip(tool_dir, "active-install-lock")
-        return
     if not _has_external_uv(tool_dir, state):
         state.skip(tool_dir, "no-external-uv")
         return
-    latest = _latest_mtime(tool_dir)
-    if latest is None or state.now - latest < state.min_age_seconds:
-        return
-    try:
-        with os.scandir(tool_dir) as listing:
-            entries = list(listing)
-    except OSError as exc:
-        state.error(tool_dir, exc)
-        return
-    for entry in entries:
-        child = Path(entry.path)
-        if indirect(child):
-            state.skip(tool_dir, "indirect-path")
+    with _try_hold_file_lock(app_root / ".install.lock", create=False) as install_ok:
+        if not install_ok:
+            state.skip(tool_dir, "active-install-lock")
             return
-        if not entry.is_file(follow_symlinks=False):
-            state.skip(tool_dir, "unexpected-tool-content")
-            return
-        if entry.name.casefold() not in VENDORED_TOOL_FILES:
-            state.skip(tool_dir, "unexpected-tool-content")
-            return
-    _safe_remove_tree(app_root, tool_dir, state)
-
-
-def _any_scoped_materialize_lock_held(mr_root: Path) -> bool:
-    try:
-        with os.scandir(mr_root) as listing:
-            entries = list(listing)
-    except OSError:
-        return True
-    for entry in entries:
-        if _SCOPED_LOCK_RE.fullmatch(entry.name) and _is_file_locked(Path(entry.path)):
-            return True
-    return False
-
-
-def _legacy_managed_runtime_has_live_leases(mr_root: Path, state: _RunState) -> bool:
-    """Fail-closed lease check for legacy ``~/.agent-dispatch/managed-runtimes``."""
-    leases_dir = mr_root / ".retention" / "leases"
-    kind = classify(leases_dir)
-    if kind == "missing":
-        return False
-    if kind != "directory":
-        return True
-    try:
-        with os.scandir(leases_dir) as listing:
-            entries = list(listing)
-    except OSError:
-        return True
-    if not entries:
-        return False
-    local_domain = state.domain_source()
-    for entry in entries:
-        path = Path(entry.path)
-        if indirect(path) or not entry.is_file(follow_symlinks=False):
-            return True
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return True
-        if not isinstance(data, dict):
-            return True
-        holder = data.get("holder")
-        if not isinstance(holder, dict):
-            return True
-        domain = holder.get("domain")
-        if not local_domain or not isinstance(domain, str) or domain != local_domain:
-            return True
-        pid = holder.get("pid")
-        if type(pid) is not int or pid <= 0 or state.process_alive(pid):
-            return True
-    return False
-
-
-def _prune_managed_runtime_root(
-    mr_root: Path,
-    state: _RunState,
-    *,
-    prune_unreferenced_legacy_cells: bool,
-) -> None:
-    if not os.path.lexists(mr_root):
-        return
-    if not _is_contained_ordinary(state.home, mr_root):
-        state.skip(mr_root, "indirect-path")
-        return
-    if classify(mr_root) != "directory":
-        return
-    if _is_file_locked(mr_root / ".materialize.lock"):
-        state.skip(mr_root, "active-materialize-lock")
-        return
-    scoped_locks_held = _any_scoped_materialize_lock_held(mr_root)
-    for bucket_name, min_age, needs_no_scoped in (
-        (".deleting", state.min_age_seconds, False),
-        (".staging", state.min_age_seconds, True),
-        (".failed", max(state.min_age_seconds, FAILED_MIN_AGE_SECONDS), False),
-    ):
-        if state.exhausted():
-            return
-        bucket = mr_root / bucket_name
-        if not os.path.lexists(bucket):
-            continue
-        if not _is_contained_ordinary(mr_root, bucket) or classify(bucket) != "directory":
-            state.skip(bucket, "indirect-path")
-            continue
-        if needs_no_scoped and scoped_locks_held:
-            state.skip(bucket, "active-materialize-lock")
-            continue
-        try:
-            with os.scandir(bucket) as listing:
-                names = sorted(
-                    entry.name for entry in listing if _HEX32_RE.fullmatch(entry.name)
-                )
-        except OSError as exc:
-            state.error(bucket, exc)
-            continue
-        for name in names:
-            if state.exhausted():
-                return
-            candidate = bucket / name
-            if indirect(candidate):
-                state.skip(candidate, "indirect-path")
-                continue
-            latest = _latest_mtime(candidate)
-            if latest is None or state.now - latest < min_age:
-                continue
-            _safe_remove_tree(mr_root, candidate, state)
-
-    if prune_unreferenced_legacy_cells and not state.exhausted():
-        if scoped_locks_held:
-            state.skip(mr_root, "active-materialize-lock")
-        elif _legacy_managed_runtime_has_live_leases(mr_root, state):
-            state.skip(mr_root, "live-managed-lease")
-        else:
-            for layout in ("c", "cells"):
-                layout_dir = mr_root / layout
-                if not os.path.lexists(layout_dir):
-                    continue
-                if not _is_contained_ordinary(mr_root, layout_dir) or classify(layout_dir) != "directory":
-                    state.skip(layout_dir, "indirect-path")
-                    continue
-                try:
-                    with os.scandir(layout_dir) as listing:
-                        owners = sorted(
-                            entry.name for entry in listing if _HEX16_RE.fullmatch(entry.name)
-                        )
-                except OSError as exc:
-                    state.error(layout_dir, exc)
-                    continue
-                for owner_name in owners:
-                    if state.exhausted():
-                        return
-                    owner_dir = layout_dir / owner_name
-                    if indirect(owner_dir) or classify(owner_dir) != "directory":
-                        state.skip(owner_dir, "indirect-path")
-                        continue
-                    try:
-                        with os.scandir(owner_dir) as listing:
-                            cells = sorted(
-                                entry.name for entry in listing if _HEX40_RE.fullmatch(entry.name)
-                            )
-                    except OSError as exc:
-                        state.error(owner_dir, exc)
-                        continue
-                    for cell_name in cells:
-                        if state.exhausted():
-                            return
-                        cell_dir = owner_dir / cell_name
-                        if indirect(cell_dir):
-                            state.skip(cell_dir, "indirect-path")
-                            continue
-                        latest = _latest_mtime(cell_dir)
-                        if latest is None or state.now - latest < state.min_age_seconds:
-                            continue
-                        _safe_remove_tree(mr_root, cell_dir, state)
-                    _remove_if_empty_dir(mr_root, owner_dir)
-
-    if state.exhausted():
-        return
-    try:
-        with os.scandir(mr_root) as listing:
-            lock_names = sorted(
-                entry.name for entry in listing if _SCOPED_LOCK_RE.fullmatch(entry.name)
-            )
-    except OSError as exc:
-        state.error(mr_root, exc)
-        return
-    for name in lock_names:
-        if state.exhausted():
-            return
-        match = _SCOPED_LOCK_RE.fullmatch(name)
-        if match is None:
-            continue
-        scope = match.group(1)
-        if any(os.path.lexists(mr_root / layout / scope) for layout in ("c", "cells")):
-            continue
-        lock_path = mr_root / name
-        latest = _latest_mtime(lock_path)
+        latest = _latest_mtime(tool_dir, state)
         if latest is None or state.now - latest < state.min_age_seconds:
-            continue
-        if _is_file_locked(lock_path):
-            continue
-        owner_path = lock_path.with_suffix(lock_path.suffix + ".owner")
-        if os.path.lexists(owner_path) and _is_contained_ordinary(mr_root, owner_path):
-            try:
-                owner_info = owner_path.lstat()
-                if stat.S_ISREG(owner_info.st_mode) and owner_info.st_nlink == 1:
-                    _unlink_ordinary_file(owner_path)
-            except OSError:
-                pass
-        _safe_remove_file(mr_root, lock_path, state)
+            return
+        try:
+            for entry in _iter_scandir_bounded(tool_dir, state):
+                child = Path(entry.path)
+                if indirect(child):
+                    state.skip(tool_dir, "indirect-path")
+                    return
+                if not entry.is_file(follow_symlinks=False):
+                    state.skip(tool_dir, "unexpected-tool-content")
+                    return
+                if entry.name.casefold() not in VENDORED_TOOL_FILES:
+                    state.skip(tool_dir, "unexpected-tool-content")
+                    return
+            if state.budget_exhausted:
+                return
+        except OSError as exc:
+            state.error(tool_dir, exc)
+            return
+        _safe_remove_tree(app_root, tool_dir, state)
+
 
 
 def _prune_aged_children(
@@ -454,29 +350,33 @@ def _prune_aged_children(
     only_prefixes: tuple[str, ...] | None = None,
     mtime_depth: int = 1,
 ) -> None:
-    if not os.path.lexists(directory):
+    if state.exhausted() or not os.path.lexists(directory):
         return
     if not _is_contained_ordinary(base, directory) or classify(directory) != "directory":
         state.skip(directory, "indirect-path")
         return
+    dated: list[tuple[float, Path]] = []
     try:
-        with os.scandir(directory) as listing:
-            entries = list(listing)
+        for entry in _iter_scandir_bounded(directory, state):
+            if _is_lease_infrastructure(entry.name):
+                continue
+            if only_prefixes is not None and not entry.name.startswith(only_prefixes):
+                continue
+            child = Path(entry.path)
+            if indirect(child):
+                state.skip(child, "indirect-path")
+                continue
+            latest = _latest_mtime(child, state, depth=mtime_depth)
+            if state.budget_exhausted:
+                return
+            if latest is None:
+                continue
+            dated.append((latest, child))
     except OSError as exc:
         state.error(directory, exc)
         return
-    dated: list[tuple[float, Path]] = []
-    for entry in entries:
-        if only_prefixes is not None and not entry.name.startswith(only_prefixes):
-            continue
-        child = Path(entry.path)
-        if indirect(child):
-            state.skip(child, "indirect-path")
-            continue
-        latest = _latest_mtime(child, depth=mtime_depth)
-        if latest is None:
-            continue
-        dated.append((latest, child))
+    if state.budget_exhausted:
+        return
     dated.sort(key=lambda item: (item[0], item[1].name), reverse=True)
     for index, (latest, child) in enumerate(dated):
         if state.exhausted():
@@ -490,7 +390,7 @@ def _prune_aged_children(
 
 
 def _prune_active_runtime_sources(source_root: Path, state: _RunState) -> None:
-    if not os.path.lexists(source_root):
+    if state.exhausted() or not os.path.lexists(source_root):
         return
     if not _is_contained_ordinary(state.home, source_root):
         state.skip(source_root, "indirect-path")
@@ -502,22 +402,25 @@ def _prune_active_runtime_sources(source_root: Path, state: _RunState) -> None:
     _prune_aged_children(source_root, source_root / "released", state, keep_newest=0)
     if state.exhausted():
         return
-    if _any_lock_held(source_root / ".construction-leases"):
-        state.skip(source_root, "active-construction-lease")
+    if _any_lock_held(source_root / ".construction-leases", state):
+        if not state.budget_exhausted:
+            state.skip(source_root, "active-construction-lease")
         return
     _prune_aged_children(
         source_root, source_root, state, keep_newest=0, only_prefixes=_ACQUIRE_PREFIXES
     )
+    digests: list[str] = []
     try:
-        with os.scandir(source_root) as listing:
-            children = sorted(entry.name for entry in listing)
+        for entry in _iter_scandir_bounded(source_root, state):
+            if re.fullmatch(r"[0-9a-f]{8}|[0-9a-f]{64}", entry.name):
+                digests.append(entry.name)
     except OSError:
         return
-    for name in children:
+    if state.budget_exhausted:
+        return
+    for name in sorted(digests):
         if state.exhausted():
             return
-        if not re.fullmatch(r"[0-9a-f]{8}|[0-9a-f]{64}", name):
-            continue
         _prune_aged_children(
             source_root,
             source_root / name,
@@ -525,6 +428,57 @@ def _prune_active_runtime_sources(source_root: Path, state: _RunState) -> None:
             keep_newest=0,
             only_prefixes=_ACQUIRE_PREFIXES,
         )
+
+
+def _prune_legacy_cache_tree_preserving_leases(
+    base: Path, directory: Path, state: _RunState
+) -> None:
+    """Reclaim disposable legacy cache contents while never removing ``*-leases`` dirs."""
+    if state.exhausted() or not os.path.lexists(directory):
+        return
+    if not _is_contained_ordinary(base, directory) or classify(directory) != "directory":
+        state.skip(directory, "indirect-path")
+        return
+    if _any_lock_held(directory / ".construction-leases", state):
+        if not state.budget_exhausted:
+            state.skip(directory, "active-construction-lease")
+        return
+    children: list[Path] = []
+    try:
+        for entry in _iter_scandir_bounded(directory, state):
+            if _is_lease_infrastructure(entry.name):
+                continue
+            children.append(Path(entry.path))
+    except OSError as exc:
+        state.error(directory, exc)
+        return
+    if state.budget_exhausted:
+        return
+    for child in sorted(children):
+        if state.exhausted():
+            return
+        if indirect(child):
+            state.skip(child, "indirect-path")
+            continue
+        if classify(child) == "directory" and child.name in ("runtime-sources", "s"):
+            # Preserve nested persistent .construction-leases while draining contents.
+            _prune_legacy_cache_tree_preserving_leases(base, child, state)
+            _remove_if_empty_dir(base, child)
+            continue
+        latest = _latest_mtime(child, state, depth=2)
+        if state.budget_exhausted or latest is None:
+            continue
+        if state.now - latest < state.min_age_seconds:
+            continue
+        if classify(child) == "directory":
+            if os.path.lexists(child / ".construction-leases"):
+                _prune_legacy_cache_tree_preserving_leases(base, child, state)
+                _remove_if_empty_dir(base, child)
+            else:
+                _safe_remove_tree(base, child, state)
+        else:
+            _safe_remove_file(base, child, state)
+    _remove_if_empty_dir(base, directory)
 
 
 def _prune_manager_caches(
@@ -539,24 +493,9 @@ def _prune_manager_caches(
         for cache_name in ("runtime-sources", "manager-source"):
             if state.exhausted():
                 return
-            cache_dir = manager_root / cache_name
-            if not os.path.lexists(cache_dir):
-                continue
-            if not _is_contained_ordinary(state.home, cache_dir):
-                state.skip(cache_dir, "indirect-path")
-                continue
-            if classify(cache_dir) != "directory":
-                continue
-            lease_dirs = (
-                cache_dir / ".construction-leases",
-                cache_dir / "runtime-sources" / ".construction-leases",
-                cache_dir / "s" / ".construction-leases",
+            _prune_legacy_cache_tree_preserving_leases(
+                manager_root, manager_root / cache_name, state
             )
-            if any(_any_lock_held(lease_dir) for lease_dir in lease_dirs):
-                state.skip(cache_dir, "active-construction-lease")
-                continue
-            _prune_aged_children(manager_root, cache_dir, state, keep_newest=0, mtime_depth=2)
-            _remove_if_empty_dir(manager_root, cache_dir)
         return
     _prune_active_runtime_sources(manager_root / "runtime-sources", state)
     _prune_active_runtime_sources(manager_root / "manager-source" / "runtime-sources", state)
@@ -565,7 +504,7 @@ def _prune_manager_caches(
         not state.exhausted()
         and os.path.lexists(compact_dir)
         and _is_contained_ordinary(state.home, compact_dir)
-        and not _any_lock_held(compact_dir / ".construction-leases")
+        and not _any_lock_held(compact_dir / ".construction-leases", state)
     ):
         _prune_aged_children(
             compact_dir, compact_dir, state, keep_newest=0, only_prefixes=_ACQUIRE_PREFIXES
@@ -582,7 +521,10 @@ def _index_engine_has_live_process(engine_root: Path, state: _RunState) -> bool:
             pid = int(pid_file.read_text(encoding="utf-8").strip())
         except (OSError, ValueError):
             return True
-        if pid <= 0 or state.process_alive(pid):
+        try:
+            if pid <= 0 or state.process_alive(pid) or state.group_exists(pid):
+                return True
+        except OSError:
             return True
     running = engine_root / "running-version.json"
     if os.path.lexists(running):
@@ -597,34 +539,44 @@ def _index_engine_has_live_process(engine_root: Path, state: _RunState) -> bool:
             if not isinstance(item, dict):
                 return True
             recorded_pid = item.get("pid")
-            if type(recorded_pid) is not int or recorded_pid <= 0 or state.process_alive(recorded_pid):
+            if type(recorded_pid) is not int or recorded_pid <= 0:
+                return True
+            try:
+                if state.process_alive(recorded_pid) or state.group_exists(recorded_pid):
+                    return True
+            except OSError:
                 return True
     return False
 
 
-def _new_index_engine_is_complete(home: Path) -> bool:
-    sibling = suite_root(home) / "apps" / "agent-index-engine"
-    if not _is_contained_ordinary(home, sibling) or classify(sibling) != "directory":
-        return False
-    try:
-        selected = _read_selector_text(sibling / "current-version")
-    except (OSError, ValueError, _IndirectPathError):
-        return False
-    if not selected or not _VERSION_NAME_RE.fullmatch(selected):
-        return False
-    slot = sibling / "versions" / selected
-    if not _is_contained_ordinary(sibling, slot) or classify(slot) != "directory":
-        return False
-    marker = slot / _COMPLETE_MARKER
-    return _is_contained_ordinary(slot, marker) and marker.is_file()
+def _protected_engine_versions(engine_root: Path) -> set[str] | None:
+    """Always protect current, last-known-good, dev, and dev-claim rollback targets."""
+    protected: set[str] = {"dev"}
+    for marker in ("current-version", "last-known-good"):
+        try:
+            value = _read_selector_text(engine_root / marker)
+        except (OSError, ValueError, _IndirectPathError):
+            return None
+        if value:
+            protected.add(value.casefold())
+    dev_claim = engine_root / "dev-claim.json"
+    if os.path.lexists(dev_claim):
+        if indirect(dev_claim):
+            return None
+        try:
+            claim_data = json.loads(dev_claim.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if isinstance(claim_data, dict):
+            for field in ("previous_version", "selected_generation"):
+                value = claim_data.get(field)
+                if isinstance(value, str) and value:
+                    protected.add(value.casefold())
+    return protected
 
 
-def _prune_legacy_index_engine(
-    engine_root: Path,
-    state: _RunState,
-    *,
-    selector: str | None,
-) -> None:
+def _prune_legacy_index_engine(engine_root: Path, state: _RunState) -> None:
+    """Prune retired legacy index-engine slots while preserving rollback generations."""
     if not os.path.lexists(engine_root):
         return
     if not _is_contained_ordinary(state.home, engine_root):
@@ -632,90 +584,139 @@ def _prune_legacy_index_engine(
         return
     if classify(engine_root) != "directory":
         return
-    if (
-        _is_file_locked(engine_root / ".install.lock")
-        or _any_lock_held(engine_root / ".construction-leases")
-        or _any_lock_held(engine_root / ".retention-leases")
-    ):
-        state.skip(engine_root, "active-install-lock")
-        return
     if _index_engine_has_live_process(engine_root, state):
         state.skip(engine_root, "live-engine-process")
         return
-    superseded = selector == "new" and _new_index_engine_is_complete(state.home)
     versions_dir = engine_root / "versions"
+    protected = _protected_engine_versions(engine_root)
+    if protected is None:
+        state.skip(engine_root, "unverifiable-selectors")
+        return
     try:
         current = _read_selector_text(engine_root / "current-version")
-        lkg = _read_selector_text(engine_root / "last-known-good")
     except (OSError, ValueError, _IndirectPathError):
         state.skip(engine_root, "unverifiable-selectors")
         return
+    # Remove pre-versioned .venv / venv only once versions/<current> exists.
     has_current_slot = bool(
         current
         and _VERSION_NAME_RE.fullmatch(current)
         and classify(versions_dir / current) == "directory"
     )
-    if has_current_slot or superseded:
-        for legacy_name in (".venv", "venv"):
-            if state.exhausted():
+    if has_current_slot:
+        with _try_hold_file_lock(engine_root / ".install.lock", create=False) as install_ok:
+            if not install_ok:
+                state.skip(engine_root, "active-install-lock")
                 return
-            legacy_venv = engine_root / legacy_name
-            if not os.path.lexists(legacy_venv):
-                continue
-            if indirect(legacy_venv):
-                state.skip(legacy_venv, "indirect-path")
-                continue
-            if classify(legacy_venv) != "directory":
-                continue
-            latest = _latest_mtime(legacy_venv)
-            if latest is None or state.now - latest < state.min_age_seconds:
-                continue
-            _safe_remove_tree(engine_root, legacy_venv, state, allow_posix_venv_links=True)
+            for legacy_name in (".venv", "venv"):
+                if state.exhausted():
+                    return
+                legacy_venv = engine_root / legacy_name
+                if not os.path.lexists(legacy_venv):
+                    continue
+                if indirect(legacy_venv):
+                    state.skip(legacy_venv, "indirect-path")
+                    continue
+                if classify(legacy_venv) != "directory":
+                    continue
+                latest = _latest_mtime(legacy_venv, state)
+                if latest is None or state.now - latest < state.min_age_seconds:
+                    continue
+                _safe_remove_tree(engine_root, legacy_venv, state, allow_posix_venv_links=True)
     if state.exhausted() or classify(versions_dir) != "directory":
         return
-    protected: set[str] = set()
-    if not superseded:
-        if current:
-            protected.add(current.casefold())
-        if lkg:
-            protected.add(lkg.casefold())
-        protected.add("dev")
-        dev_claim = engine_root / "dev-claim.json"
-        if os.path.lexists(dev_claim):
-            if indirect(dev_claim):
-                state.skip(versions_dir, "indirect-path")
-                return
-            try:
-                claim_data = json.loads(dev_claim.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                state.skip(versions_dir, "unverifiable-dev-claim")
-                return
-            if isinstance(claim_data, dict):
-                for field in ("previous_version", "selected_generation"):
-                    value = claim_data.get(field)
-                    if isinstance(value, str) and value:
-                        protected.add(value.casefold())
-    try:
-        with os.scandir(versions_dir) as listing:
-            names = sorted(entry.name for entry in listing)
-    except OSError as exc:
-        state.error(versions_dir, exc)
+    runtime = _load_versioned_runtime()
+    if runtime is None:
+        state.skip(versions_dir, "runtime-custody-unavailable")
         return
-    for name in names:
+    with _try_hold_file_lock(versions_dir / _PRUNE_LOCK_NAME, create=True) as owns_prune:
+        if not owns_prune:
+            state.skip(versions_dir, "active-prune-lock")
+            return
+        _drain_detached_dir(
+            versions_dir, versions_dir / _PRUNING_DIR, state, allow_posix_venv_links=True
+        )
         if state.exhausted():
             return
-        if name.casefold() in protected:
-            continue
-        candidate = versions_dir / name
-        if indirect(candidate):
-            state.skip(candidate, "indirect-path")
-            continue
-        if classify(candidate) != "directory":
-            continue
-        latest = _latest_mtime(candidate)
-        if latest is None or state.now - latest < state.min_age_seconds:
-            continue
-        _safe_remove_tree(engine_root, candidate, state, allow_posix_venv_links=True)
+        candidates: list[str] = []
+        try:
+            for entry in _iter_scandir_bounded(versions_dir, state):
+                name = entry.name
+                if name.startswith(".") or name.casefold() in protected:
+                    continue
+                if not _VERSION_NAME_RE.fullmatch(name) or name.endswith("."):
+                    continue
+                candidate = versions_dir / name
+                if indirect(candidate):
+                    state.skip(candidate, "indirect-path")
+                    continue
+                if classify(candidate) != "directory":
+                    continue
+                latest = _latest_mtime(candidate, state)
+                if latest is None or state.now - latest < state.min_age_seconds:
+                    continue
+                candidates.append(name)
+        except OSError as exc:
+            state.error(versions_dir, exc)
+            return
+        if state.budget_exhausted:
+            return
+        for name in sorted(candidates):
+            if state.exhausted():
+                return
+            candidate = versions_dir / name
+            detached: Path | None = None
+            with ExitStack() as held:
+                try:
+                    install_ok = held.enter_context(
+                        _try_hold_file_lock(engine_root / ".install.lock", create=False)
+                    )
+                    if not install_ok:
+                        state.skip(candidate, "active-install-lock")
+                        continue
+                    admitted = held.enter_context(runtime._cleanup_lease(engine_root, name))
+                    if not admitted:
+                        state.skip(candidate, "active-runtime-lease")
+                        continue
+                except (runtime.ConstructionTimeout, runtime.RetentionTimeout):
+                    state.skip(candidate, "active-runtime-lease")
+                    continue
+                except OSError as exc:
+                    state.error(candidate, exc)
+                    continue
+                if state.expired():
+                    return
+                if _index_engine_has_live_process(engine_root, state):
+                    state.skip(engine_root, "live-engine-process")
+                    return
+                rechecked = _protected_engine_versions(engine_root)
+                if rechecked is None or name.casefold() in rechecked:
+                    continue
+                if not _is_contained_ordinary(engine_root, candidate) or classify(candidate) != "directory":
+                    continue
+                pruning_dir = versions_dir / _PRUNING_DIR
+                if not os.path.lexists(pruning_dir):
+                    pruning_dir.mkdir(exist_ok=True)
+                if not _is_contained_ordinary(versions_dir, pruning_dir):
+                    state.skip(pruning_dir, "indirect-path")
+                    return
+                target = pruning_dir / uuid.uuid4().hex
+                try:
+                    os.replace(candidate, target)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    state.error(candidate, exc)
+                    continue
+                detached = target
+            if detached is not None:
+                _safe_remove_tree(
+                    versions_dir,
+                    detached,
+                    state,
+                    allow_posix_venv_links=True,
+                    record_as=candidate,
+                )
 
 
 def _application_roots(home: Path) -> list[tuple[Path, bool]]:
@@ -753,6 +754,7 @@ def prune_disposable_legacy_runtimes(
     min_age_seconds: float = DEFAULT_MIN_AGE_SECONDS,
     uv_on_path: Callable[[], str | None] | None = None,
     process_alive: Callable[[int], bool] | None = None,
+    group_exists: Callable[[int], bool] | None = None,
     domain_source: Callable[[], str | None] | None = None,
 ) -> PruneSummary:
     """Safely prune disposable legacy runtime/installer artifacts within a bounded budget."""
@@ -773,6 +775,7 @@ def prune_disposable_legacy_runtimes(
         min_age_seconds=max(0.0, min_age_seconds),
         uv_on_path=uv_on_path if uv_on_path is not None else (lambda: shutil.which("uv")),
         process_alive=process_alive if process_alive is not None else _default_process_alive,
+        group_exists=group_exists if group_exists is not None else _default_group_exists,
         domain_source=domain_source if domain_source is not None else _default_process_domain,
         removed=[],
         skipped=[],
@@ -804,9 +807,7 @@ def prune_disposable_legacy_runtimes(
             prune_unreferenced_legacy_cells=False,
         )
     if not state.exhausted():
-        _prune_legacy_index_engine(
-            home / ".agent-index" / "engine", state, selector=effective_selector
-        )
+        _prune_legacy_index_engine(home / ".agent-index" / "engine", state)
     for app_root, is_legacy in _application_roots(home):
         if state.exhausted():
             break

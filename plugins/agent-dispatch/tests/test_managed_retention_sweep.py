@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -19,7 +20,7 @@ from agent_dispatch.managed_retention_sweep import (
     STAGING_MIN_AGE_SECONDS,
     sweep_managed_debris,
 )
-from agent_dispatch.managed_runtime import ManagedRuntimeError
+from agent_dispatch.managed_runtime import ManagedRuntimeError, _RootLock
 from agent_dispatch.single_instance import SingleInstance
 from tests.test_managed_retention import RetentionHarness
 
@@ -46,93 +47,175 @@ def _create_junction_or_symlink(link: Path, target: Path) -> None:
         pytest.skip(f"link/junction creation unavailable: {exc}")
 
 
-def test_cleanup_automatically_sweeps_aged_staging_deleting_failed_and_stale_locks(
+def test_cleanup_sweeps_observed_debris_and_keeps_persistent_scoped_locks(
     tmp_path: Path,
 ) -> None:
     h: Any = RetentionHarness(tmp_path)
     snapshot = h.generation("1")
     h.retention.select(snapshot, h.state)
     root = h.policy.root
-    now = time.time()
-    old = now - (FAILED_MIN_AGE_SECONDS + 120)
-    fresh = now - 30
+    t0 = 1_700_000_000.0
+    ancient = t0 - 10 * 86400
 
     aged_deleting = root / ".deleting" / ("a" * 32)
     aged_deleting.mkdir(parents=True)
     (aged_deleting / "payload.bin").write_bytes(b"old-deleting")
-    _backdate(aged_deleting, old)
-
-    fresh_deleting = root / ".deleting" / ("b" * 32)
-    fresh_deleting.mkdir(parents=True)
-    (fresh_deleting / "payload.bin").write_bytes(b"fresh-deleting")
-    _backdate(fresh_deleting, fresh)
+    _backdate(aged_deleting, ancient)
 
     aged_staging = root / ".staging" / ("c" * 32)
     aged_staging.mkdir(parents=True)
     (aged_staging / "nested").mkdir()
     (aged_staging / "nested" / "file.txt").write_text("old-staging", encoding="utf-8")
-    _backdate(aged_staging, old)
-
-    fresh_staging = root / ".staging" / ("d" * 32)
-    fresh_staging.mkdir(parents=True)
-    (fresh_staging / "file.txt").write_text("fresh-staging", encoding="utf-8")
-    _backdate(fresh_staging, fresh)
+    _backdate(aged_staging, ancient)
 
     aged_failed = root / ".failed" / ("e" * 32)
     aged_failed.mkdir(parents=True)
     (aged_failed / "file.txt").write_text("old-failed", encoding="utf-8")
-    _backdate(aged_failed, old)
+    _backdate(aged_failed, ancient)
 
-    stale_lock = root / f".materialize-{'0' * 16}.lock"
-    stale_lock.write_text("999999", encoding="ascii")
-    stale_owner = root / f".materialize-{'0' * 16}.lock.owner"
-    stale_owner.write_text("999999", encoding="ascii")
-    os.utime(stale_lock, (old, old))
-    os.utime(stale_owner, (old, old))
+    # Persistent scoped lock files must NEVER be unlinked (prevents POSIX inode splitting).
+    orphan_lock = root / f".materialize-{'0' * 16}.lock"
+    orphan_lock.write_text("999999", encoding="ascii")
+    orphan_owner = root / f".materialize-{'0' * 16}.lock.owner"
+    orphan_owner.write_text("999999", encoding="ascii")
+    os.utime(orphan_lock, (ancient, ancient))
+    os.utime(orphan_owner, (ancient, ancient))
 
-    active_owner = snapshot.runtimes[0].cell.parent.name
-    active_scope_lock = root / f".materialize-{active_owner}.lock"
-    active_scope_lock.write_text("999999", encoding="ascii")
-    os.utime(active_scope_lock, (old, old))
-
+    # First pass observes unknown-residence entries and conservatively retains them.
     retention = h.make_retention(policy=RetentionPolicy(2, 86400))
-    retention.clock = lambda: now
-    result = retention.cleanup()
+    retention.clock = lambda: t0
+    first = retention.cleanup()
+    assert first.swept_debris == ()
+    assert aged_deleting.exists() and aged_staging.exists() and aged_failed.exists()
 
-    assert result.deleted == ()
-    assert snapshot.runtimes[0].cell.exists()
-    assert set(result.swept_debris) == {aged_deleting, aged_staging, aged_failed, stale_lock}
+    # After 1 hour (+60s), deleting and staging age out while failed (24h floor) stays.
+    fresh_deleting = root / ".deleting" / ("b" * 32)
+    fresh_deleting.mkdir(parents=True)
+    (fresh_deleting / "payload.bin").write_bytes(b"fresh-deleting")
+    _backdate(fresh_deleting, ancient)
+
+    t1 = t0 + DELETING_MIN_AGE_SECONDS + 60.0
+    retention.clock = lambda: t1
+    second = retention.cleanup()
+    assert set(second.swept_debris) == {aged_deleting, aged_staging}
     assert not aged_deleting.exists()
     assert not aged_staging.exists()
+    assert aged_failed.exists()
+    assert fresh_deleting.exists()  # observed at t1, not yet aged
+
+    # After 24 hours (+60s), aged_failed and fresh_deleting are reclaimed; locks stay persistent.
+    t2 = t0 + FAILED_MIN_AGE_SECONDS + 60.0
+    retention.clock = lambda: t2
+    third = retention.cleanup()
+    assert set(third.swept_debris) == {aged_failed, fresh_deleting}
     assert not aged_failed.exists()
-    assert not stale_lock.exists()
-    assert not stale_owner.exists()
-    assert fresh_deleting.exists()
-    assert fresh_staging.exists()
-    assert active_scope_lock.exists()
+    assert not fresh_deleting.exists()
+    assert snapshot.runtimes[0].cell.exists()
+    assert orphan_lock.exists()
+    assert orphan_owner.exists()
     assert (root / ".materialize.lock").exists()
+
+
+def test_newly_renamed_backdated_cell_retained_until_bucket_residence_ages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Renaming an old cell into .deleting preserves payload mtimes; bucket-entry age governs."""
+    h: Any = RetentionHarness(tmp_path)
+    snapshot = h.generation("1")
+    cell = snapshot.runtimes[0].cell
+    t0 = 1_700_100_000.0
+    ancient = t0 - 14 * 86400
+    _backdate(cell, ancient)
+
+    deleting = h.policy.root / ".deleting"
+    real_rmtree = shutil.rmtree
+
+    def locked_initial_delete(path: Path, *args: Any, **kwargs: Any) -> None:
+        if path.parent == deleting:
+            raise PermissionError("simulated AV lock without changing timestamps")
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(shutil, "rmtree", locked_initial_delete)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    retention = h.make_retention(policy=RetentionPolicy(0, 0))
+    retention.clock = lambda: t0
+    res1 = retention.cleanup()
+    assert res1.deleted == (cell,)
+    assert res1.swept_debris == ()
+    residue = list(deleting.iterdir())
+    assert len(residue) == 1
+    # Payload mtime is still ancient, yet a follow-up sweep shortly after retains it!
+    retention.clock = lambda: t0 + 30.0
+    assert retention.cleanup().swept_debris == ()
+    assert residue[0].exists()
+
+    # Once bucket residence exceeds DELETING_MIN_AGE_SECONDS, it is reclaimed.
+    retention.clock = lambda: t0 + DELETING_MIN_AGE_SECONDS + 10.0
+    res_aged = retention.cleanup()
+    assert res_aged.swept_debris == (residue[0],)
+    assert not residue[0].exists()
+
+
+def test_sweep_detaches_under_bounded_root_lock_and_deletes_outside_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "mr"
+    root.mkdir()
+    t0 = 1_700_200_000.0
+    aged = root / ".deleting" / ("1" * 32)
+    aged.mkdir(parents=True)
+    target_file = aged / "data.bin"
+    target_file.write_bytes(b"payload")
+
+    # Pass 1: observe entry.
+    assert sweep_managed_debris(root, clock=lambda: t0) == ()
+
+    # When _RootLock(root) is held, sweep defers promptly without blocking.
+    t1 = t0 + DELETING_MIN_AGE_SECONDS + 60.0
+    with _RootLock(root, timeout=1.0):
+        started = time.monotonic()
+        assert sweep_managed_debris(root, clock=lambda: t1, budget_seconds=0.1) == ()
+        assert time.monotonic() - started < 2.0
+    assert aged.exists()
+
+    # When uncontended, recursive unlink MUST happen OUTSIDE _RootLock(root).
+    real_unlink = managed_retention_sweep._unlink_file
+    root_lock_free_during_unlink: list[bool] = []
+
+    def check_lock_free_unlink(path: Path) -> None:
+        if path.name == "data.bin":
+            with _RootLock(root, timeout=0.0):
+                root_lock_free_during_unlink.append(True)
+        real_unlink(path)
+
+    monkeypatch.setattr(managed_retention_sweep, "_unlink_file", check_lock_free_unlink)
+    swept = sweep_managed_debris(root, clock=lambda: t1)
+    assert swept == (aged,)
+    assert root_lock_free_during_unlink == [True]
+    assert not aged.exists()
 
 
 def test_sweep_skips_staging_while_scoped_materialize_lock_is_held(tmp_path: Path) -> None:
     root = tmp_path / "mr"
     root.mkdir()
-    now = time.time()
-    old = now - (STAGING_MIN_AGE_SECONDS + 300)
+    t0 = 1_700_300_000.0
 
     aged_staging = root / ".staging" / ("1" * 32)
     aged_staging.mkdir(parents=True)
     (aged_staging / "file.txt").write_text("in-flight-peer", encoding="utf-8")
-    _backdate(aged_staging, old)
 
     aged_deleting = root / ".deleting" / ("2" * 32)
     aged_deleting.mkdir(parents=True)
     (aged_deleting / "file.txt").write_text("unpublished", encoding="utf-8")
-    _backdate(aged_deleting, old)
 
+    assert sweep_managed_debris(root, clock=lambda: t0) == ()
+
+    t1 = t0 + STAGING_MIN_AGE_SECONDS + 300.0
     scoped_lock = SingleInstance(root / f".materialize-{'a' * 16}.lock")
     assert scoped_lock.acquire()
     try:
-        swept = sweep_managed_debris(root, clock=lambda: now)
+        swept = sweep_managed_debris(root, clock=lambda: t1)
     finally:
         scoped_lock.release()
 
@@ -154,9 +237,8 @@ def test_sweep_refuses_symlink_or_junction_and_preserves_target(tmp_path: Path) 
     link = deleting / ("f" * 32)
     _create_junction_or_symlink(link, outside)
 
-    now = time.time() + DELETING_MIN_AGE_SECONDS + 600
     with pytest.raises(ManagedRuntimeError):
-        sweep_managed_debris(root, clock=lambda: now)
+        sweep_managed_debris(root, clock=lambda: 1_700_400_000.0)
 
     assert sentinel.read_text(encoding="utf-8") == "important"
 
@@ -166,60 +248,62 @@ def test_sweep_is_non_fatal_on_permission_error_and_continues_peers(
 ) -> None:
     root = tmp_path / "mr"
     root.mkdir()
-    now = time.time()
-    old = now - (DELETING_MIN_AGE_SECONDS + 300)
+    t0 = 1_700_500_000.0
 
     locked_dir = root / ".deleting" / ("1" * 32)
     locked_dir.mkdir(parents=True)
-    locked_file = locked_dir / "locked.dll"
-    locked_file.write_bytes(b"busy")
-    _backdate(locked_dir, old)
+    (locked_dir / "locked.dll").write_bytes(b"busy")
 
     peer_dir = root / ".deleting" / ("2" * 32)
     peer_dir.mkdir(parents=True)
     (peer_dir / "free.txt").write_text("ok", encoding="utf-8")
-    _backdate(peer_dir, old)
+
+    assert sweep_managed_debris(root, clock=lambda: t0) == ()
 
     real_unlink = managed_retention_sweep._unlink_file
 
     def guarded_unlink(path: Path) -> None:
-        if path == locked_file:
+        if path.name == "locked.dll":
             raise PermissionError("file locked by antivirus")
         real_unlink(path)
 
     monkeypatch.setattr(managed_retention_sweep, "_unlink_file", guarded_unlink)
-    swept = sweep_managed_debris(root, clock=lambda: now)
+    t1 = t0 + DELETING_MIN_AGE_SECONDS + 300.0
+    swept = sweep_managed_debris(root, clock=lambda: t1)
 
     assert swept == (peer_dir,)
-    assert locked_dir.exists()
     assert not peer_dir.exists()
     assert "unable to sweep aged managed .deleting debris" in caplog.text
 
 
-def test_sweep_respects_max_entries_and_time_budget(tmp_path: Path) -> None:
+def test_sweep_enforces_max_entries_and_deadline_during_scanning(tmp_path: Path) -> None:
     root = tmp_path / "mr"
     root.mkdir()
-    now = time.time()
-    old = now - (DELETING_MIN_AGE_SECONDS + 300)
+    t0 = 1_700_600_000.0
 
     dirs = []
     for index in range(5):
         entry = root / ".deleting" / f"{index:032x}"
         entry.mkdir(parents=True)
         (entry / "data.bin").write_bytes(b"x")
-        _backdate(entry, old)
         dirs.append(entry)
 
-    swept_first = sweep_managed_debris(root, clock=lambda: now, max_entries=2)
+    # Observe all 5 first.
+    assert sweep_managed_debris(root, clock=lambda: t0) == ()
+    t1 = t0 + DELETING_MIN_AGE_SECONDS + 300.0
+
+    # Entry cap bounds deletions per pass.
+    swept_first = sweep_managed_debris(root, clock=lambda: t1, max_entries=2)
     assert len(swept_first) == 2
     assert sum(1 for entry in dirs if entry.exists()) == 3
 
-    ticks = iter([100.0, 100.0, 200.0])
+    # Deadline expiry during directory scanning stops conservatively without deleting.
+    ticks = iter([100.0, 100.0, 100.0, 100.0, 100.0, 200.0])
     swept_expired = sweep_managed_debris(
         root,
-        clock=lambda: now,
+        clock=lambda: t1,
         monotonic=lambda: next(ticks, 200.0),
         budget_seconds=1.0,
     )
-    assert len(swept_expired) == 0
+    assert swept_expired == ()
     assert sum(1 for entry in dirs if entry.exists()) == 3
