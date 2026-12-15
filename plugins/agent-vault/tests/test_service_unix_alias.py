@@ -162,8 +162,7 @@ def test_alias_publication_rechecks_selection_under_the_publication_lease(
     assert events == (["bind"] if current else [])
 
 
-@pytest.mark.parametrize("unavailable", ("pipe", "tcp"))
-def test_partial_restoration_retries_only_unbound_transports(tmp_path, monkeypatch, unavailable):
+def test_partial_restoration_retries_pipe_alias_without_static_tcp_alias(tmp_path, monkeypatch):
     from agent_vault import service
 
     monkeypatch.setattr(service, "run_dir", lambda: tmp_path)
@@ -178,24 +177,22 @@ def test_partial_restoration_retries_only_unbound_transports(tmp_path, monkeypat
         callback=lambda _: object(),
     ), [], [])
     controller.pipe = "suffixed.pipe"
-    controller.port, controller.requested_port = 123, 456
+    controller.port, controller.requested_port = 123, 0
     calls = {"pipe": 0, "tcp": 0}
 
     async def pipe(*_):
         calls["pipe"] += 1
-        return [] if unavailable == "pipe" and calls["pipe"] == 1 else [object()]
+        return [] if calls["pipe"] == 1 else [object()]
 
-    async def tcp(port):
-        assert port == 456
+    async def tcp(_port):
         calls["tcp"] += 1
-        if unavailable == "tcp" and calls["tcp"] == 1:
-            raise OSError("fixture port occupied")
+        pytest.fail("legacy alias restoration must never bind a static TCP port")
 
     monkeypatch.setattr(service, "start_pipe_server", pipe)
     monkeypatch.setattr(controller, "_tcp", tcp)
     assert not asyncio.run(controller._legacy_aliases())
     assert asyncio.run(controller._legacy_aliases())
-    assert calls == {"pipe": 2 if unavailable == "pipe" else 1, "tcp": 2 if unavailable == "tcp" else 1}
+    assert calls == {"pipe": 2, "tcp": 0}
 
 
 @pytest.mark.parametrize("available,error,expected", (

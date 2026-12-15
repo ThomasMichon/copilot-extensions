@@ -250,9 +250,7 @@ class ServiceGeneration:
                 "Static TCP ports are not supported; local agent-vault always uses "
                 "a dynamic loopback port (0)"
             )
-        self.requested_port = 0 if tcp_port is not None else (
-            config.daemon_bind_port(config.resolve_context())
-        )
+        self.requested_port = config.daemon_bind_port(config.resolve_context())
         self.service._runtime_can_work = False
         try:
             self.generation_lease.acquire()

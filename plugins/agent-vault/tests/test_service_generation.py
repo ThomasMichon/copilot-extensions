@@ -111,8 +111,9 @@ def test_direct_generation_rejects_static_tcp_port_before_custody(
 
 
 @pytest.mark.parametrize("bad_env", ["-1", "19999", "4343"])
+@pytest.mark.parametrize("explicit_port", [None, 0])
 def test_direct_generation_rejects_invalid_bind_default_before_custody(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_env: str,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, bad_env: str, explicit_port: int | None,
 ) -> None:
     from agent_vault import config, service
 
@@ -130,7 +131,7 @@ def test_direct_generation_rejects_invalid_bind_default_before_custody(
         acquire=lambda: pytest.fail("invalid default must not acquire generation custody"),
     ))
     with pytest.raises(ValueError, match="AGENT_VAULT_BIND_PORT"):
-        asyncio.run(controller.start(None))
+        asyncio.run(controller.start(explicit_port))
     assert controller.service._runtime_can_work
     assert not controller.servers and not controller.pipes
 
@@ -1320,35 +1321,34 @@ def test_real_successor_is_ready_before_self_retirement_and_cannot_overlap_write
     (tmp_path / "current-version").write_text("newer")
     durable = tmp_path / "fixture.kdbx"
     durable.write_bytes(b"fixture durable bytes")
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        fixed_port = reservation.getsockname()[1]
-    old = _start(tmp_path, "newer", fixed_port, old_mode)
+    old = _start(tmp_path, "newer", 0, old_mode)
     children = [old]
     old_lifetime = None
     try:
         _until(lambda: _endpoint(tmp_path) is not None, children)
         initial = _required_endpoint(tmp_path)
         old_pid = initial["pid"]
+        old_port = _target(initial)
         old_identity = process_start_time(old_pid)
         assert old_identity
         old_lifetime = _capture_process(old_pid)
         assert old_lifetime.peer.start_time == old_identity
-        assert _send(fixed_port, {"action": "ping"})["accepting_work"]
+        assert _send(old_port, {"action": "ping"})["accepting_work"]
         with ThreadPoolExecutor(max_workers=1) as worker:
             pending = worker.submit(
-                _send, fixed_port, {"action": "has", "kpdb": str(durable), "entry": "fixture"},
+                _send, old_port, {"action": "has", "kpdb": str(durable), "entry": "fixture"},
                 timeout=25,
             )
             _until(lambda: (tmp_path / "newer.entered").exists(), children)
             (tmp_path / "current-version").write_text("older")
-            new = _start(tmp_path, "older", fixed_port, incoming_mode)
+            new = _start(tmp_path, "older", 0, incoming_mode)
             children.append(new)
             _until(lambda: (_endpoint(tmp_path) or {}).get("pid") not in {None, old_pid}, children)
             endpoint = _required_endpoint(tmp_path)
             new_pid = endpoint["pid"]
             assert process_start_time(new_pid)
             new_port = _target(endpoint)
+            assert new_port != old_port
             health = _send(new_port, {"action": "ping"})
             assert health["runtime_generation"] == "older"
             assert not health["accepting_work"]
@@ -1374,8 +1374,8 @@ def test_real_successor_is_ready_before_self_retirement_and_cannot_overlap_write
         assert int((tmp_path / "vault.pid").read_text()) == new_pid
         (tmp_path / "older.release").touch()
         assert _send(new_port, {"action": "has", "kpdb": str(durable), "entry": "fixture"})["ok"]
-        _until(lambda: _serving(fixed_port, new_pid), [new])
-        assert _send(fixed_port, {"action": "ping"})["pid"] == new_pid
+        assert not _serving(old_port, new_pid)
+        assert _send(new_port, {"action": "ping"})["pid"] == new_pid
         assert [json.loads(row) for row in (tmp_path / "work.jsonl").read_text().splitlines()] == [
             ["newer", "entered"], ["newer", "settled"], ["older", "entered"], ["older", "settled"],
         ]
@@ -1825,26 +1825,24 @@ def test_windows_alias_retries_after_discovery_exit_while_older_transport_surviv
 
     for identity in ("newer", "middle", "older"):
         _stage_generation(tmp_path, identity)
-    with socket.socket() as reservation:
-        reservation.bind(("127.0.0.1", 0))
-        fixed_port = reservation.getsockname()[1]
     (tmp_path / "current-version").write_text("newer")
     durable = tmp_path / "fixture.kdbx"
     durable.write_bytes(b"fixture durable bytes")
-    old = _start(tmp_path, "newer", fixed_port, "hung-cleanup")
+    old = _start(tmp_path, "newer", 0, "hung-cleanup")
     children = [old]
     try:
         _until(lambda: _endpoint(tmp_path) is not None, children)
         first = _required_endpoint(tmp_path)
         assert first["transport"] == "pipe"
+        old_port = _target(first)
         with ThreadPoolExecutor(max_workers=1) as worker:
             pending = worker.submit(
-                _send, fixed_port, {"action": "has", "kpdb": str(durable), "entry": "fixture"},
+                _send, old_port, {"action": "has", "kpdb": str(durable), "entry": "fixture"},
                 timeout=25,
             )
             _until(lambda: (tmp_path / "newer.entered").exists(), children)
             (tmp_path / "current-version").write_text("middle")
-            middle = _start(tmp_path, "middle", fixed_port, "passive-legacy")
+            middle = _start(tmp_path, "middle", 0, "passive-legacy")
             children.append(middle)
             _until(lambda: (_endpoint(tmp_path) or {}).get("pid") not in {None, first["pid"]}, children)
             second = _required_endpoint(tmp_path)
@@ -1853,29 +1851,32 @@ def test_windows_alias_retries_after_discovery_exit_while_older_transport_surviv
             _until(lambda: (tmp_path / "cleanup.entered").exists(), children)
             _until(lambda: _send(_target(second), {"action": "ping"})["accepting_work"], children)
         (tmp_path / "current-version").write_text("older")
-        new = _start(tmp_path, "older", fixed_port, "bounded-successor")
+        new = _start(tmp_path, "older", 0, "bounded-successor")
         children.append(new)
         _until(
             lambda: (_endpoint(tmp_path) or {}).get("pid") not in {None, first["pid"], second["pid"]},
             [new],
         )
         incoming = _required_endpoint(tmp_path)
-        _until(lambda: _send(_target(incoming), {"action": "ping"})["accepting_work"], [new])
+        incoming_port = _target(incoming)
+        assert incoming_port != old_port
+        _until(lambda: _send(incoming_port, {"action": "ping"})["accepting_work"], [new])
         middle.communicate(timeout=3)
         assert middle.returncode == 0 and old.poll() is None
         with socket.socket() as occupied:
             with pytest.raises(OSError):
-                occupied.bind(("127.0.0.1", fixed_port))
+                occupied.bind(("127.0.0.1", old_port))
         time.sleep(1.1)  # Allow two real lifecycle ticks after discovery-owner exit.
         (tmp_path / "newer.stop").touch()
         old.communicate(timeout=3)
         assert old.returncode == 0
-        _until(lambda: _serving(fixed_port, incoming["pid"]), [new], timeout=4)
         _until(
             lambda: (pipe_send(first["endpoint"], {"action": "ping"}, timeout=.25) or {}).get("pid")
             == incoming["pid"],
             [new], timeout=4,
         )
+        assert not _serving(old_port, incoming["pid"])
+        assert _send(incoming_port, {"action": "ping"})["pid"] == incoming["pid"]
         assert durable.read_bytes() == b"fixture durable bytes"
     finally:
         _settle(tmp_path, children)

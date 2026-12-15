@@ -350,12 +350,13 @@ def start_service(tcp_port: int | None = None) -> bool:
         )
     if not _runtime_active():
         return False
+    context = config.resolve_context()
+    bound_port = config.daemon_bind_port(context)
     if tcp_port is None:
-        context = config.resolve_context()
         default_target = context.sources.get("port") == "default"
         if not IS_WINDOWS and default_target and config.BIND_PORT_ENV not in os.environ and _start_service_systemd():
             return True
-        tcp_port = config.daemon_bind_port(context)
+    tcp_port = bound_port
 
     # spawn_daemon already detaches the service; --foreground keeps POSIX's
     # self-daemonize (cwd HOME, stdio to /dev/null) from undoing that launch.

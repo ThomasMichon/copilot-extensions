@@ -100,8 +100,10 @@ def test_static_port_args_refuse_before_launch(
 
 
 @pytest.mark.parametrize("value", ["-1", "1", "4343", "19999", "65536", "1.5", " 0", "０", ""])
+@pytest.mark.parametrize("explicit_port", [None, 0])
 def test_invalid_daemon_bind_default_refuses_before_launch(
-    monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]], value: str,
+    monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]],
+    value: str, explicit_port: int | None,
 ) -> None:
     from types import SimpleNamespace
 
@@ -111,8 +113,19 @@ def test_invalid_daemon_bind_default_refuses_before_launch(
         lambda: SimpleNamespace(port=19999, sources={"port": "default"}),
     )
     with pytest.raises(ValueError, match="AGENT_VAULT_BIND_PORT"):
-        cli.start_service()
+        cli.start_service(explicit_port)
     assert recorded_spawns == []
+
+
+def test_invocation_contract_distinguishes_dynamic_loopback_only_capability() -> None:
+    from agent_vault.invocation import invocation_contract
+
+    capabilities = set(invocation_contract()["capabilities"])
+    assert "dynamic-loopback-only-v1" in capabilities
+    assert "daemon-bind-default-v1" in capabilities
+    # Older runtimes advertising only daemon-bind-default-v1 must not qualify.
+    legacy_capabilities = {"daemon-bind-default-v1"}
+    assert "dynamic-loopback-only-v1" not in legacy_capabilities
 
 
 def test_parse_service_arguments_rejects_static_tcp_port(

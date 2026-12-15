@@ -653,12 +653,17 @@ the shortcut does not enable caching or move existing cache data.
 
 `AGENT_VAULT_BIND_PORT` accepts only `0` (OS-assigned dynamic loopback port on
 `127.0.0.1`); any non-zero or non-integer value refuses fail-closed before
-launching a daemon or taking generation custody. Local `agent-vault` daemons
-never bind static/fixed TCP ports or non-loopback interfaces, so retained
-client `port` settings remain client-compatibility fields only. `--tcp-port`
-likewise accepts only `0` (or omitted). The selected executable advertises
-support as `daemon-bind-default-v1` in `invocation-contract --json`. The shared
-generation-start boundary also enforces this before taking custody or binding
+launching a daemon or taking generation custody, even when `0` is also passed
+explicitly. Local `agent-vault` daemons never bind static/fixed TCP ports or
+non-loopback interfaces, so retained client `port` settings remain
+client-compatibility fields only. `--tcp-port` likewise accepts only `0` (or
+omitted). The selected executable advertises dynamic-only enforcement as
+`dynamic-loopback-only-v1` in `invocation-contract --json` (distinct from
+`daemon-bind-default-v1`, which older static-binding runtimes also advertise).
+Callers requiring dynamic-only enforcement must verify
+`dynamic-loopback-only-v1` and refuse runtimes that lack it rather than
+qualifying a runtime on `daemon-bind-default-v1` alone. The shared
+generation-start boundary enforces these rules before taking custody or binding
 endpoints, covering direct service invocations and selected-generation startup
 as well as CLI-triggered startup.
 
