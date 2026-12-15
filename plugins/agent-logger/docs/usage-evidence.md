@@ -54,7 +54,7 @@ session tree. Unchanged bytes preserve mtime, avoiding perpetual resync.
 Corrupt prior artifacts are never reset to empty. Failed reads, conflicts, unsafe paths, concurrent writers
 or exceeded limits retain the last-good artifact.
 
-One pass admits at most 10,000 directory entries and 20,000 selected store
+One pass admits at most 100,000 directory entries and 20,000 selected store
 rows. A ledger has at most 20,000 distinct records and 16 MiB. Transcript
 scans stop before exceeding 64 MiB, 200,000 events or a 4 MiB JSON line.
 An unfinished tail or concurrent transcript change is incomplete evidence,
