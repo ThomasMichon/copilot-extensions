@@ -1339,7 +1339,7 @@ def validate_and_finalize(
     # the Picker's sweep/pr-reconcile all use), so an out-of-band `set-pr`
     # (no provider read) gets its first real confirmation here. Best-effort:
     # degrades to local state, never blocking on the reconcile itself.
-    if record is not None and repo.pr.enabled:
+    if record is not None and (repo.pr.enabled or record.prs):
         from . import pr_ops as _pr_ops
 
         def reconcile(fresh: tracking.WorktreeRecord) -> None:

@@ -1665,7 +1665,7 @@ def _reconcile_pr(
     """Persist one authority-matched provider observation and claim transition."""
     if active is None or not _pr_needs_reconcile(record, active):
         return None
-    from .finalize_open_pr_gate import tracked_read_target
+    from .pr_ado_read_binding import tracked_read_target
     target = tracked_read_target(active, config.default_repo, record.repo or "")
     if not target:
         # Unresolvable, or not provably this PR at the configured provider and

@@ -354,27 +354,6 @@ def trusted_target(pr: Any, prcfg: Any, fallback: str = "") -> tuple[Any, str] |
     return require_verified_target(provider, pr, fallback), slug
 
 
-def tracked_read_target(pr, repo, fallback=""):
-    policy = repo.pr
-    if (getattr(pr, "provider", "") or policy.provider) == "azure-devops" and getattr(pr, "url", ""):
-        from .pr_ado_read_binding import observation_target
-        binding = observation_target(pr, repo)
-        if binding:
-            from . import providers
-            policy, slug = binding
-            return providers.get_provider("azure-devops"), slug, policy
-        # Preserve non-hosted configured endpoints; never fall back from a
-        # rejected hosted identity to a less specific recorded slug.
-        try:
-            host = (urlparse(pr.url).hostname or "").lower()
-        except ValueError:
-            return None
-        if host == "dev.azure.com" or host.endswith(".visualstudio.com"):
-            return None
-    target = trusted_target(pr, policy, fallback)
-    return (*target, policy) if target else target
-
-
 def pull_for(pr: Any, repo: Any) -> Any:
     """The configured provider's view of tracked *pr*: ``(provider, slug, number,
     token, PullResult)``; ``False`` when no PR was ever opened (neither ``number``
@@ -385,6 +364,7 @@ def pull_for(pr: Any, repo: Any) -> Any:
     if prcfg is None:
         number, has_repo = getattr(pr, "number", None), bool(getattr(pr, "repo", ""))
         return False if not number and not has_repo else None
+    from .pr_ado_read_binding import tracked_read_target
     target = tracked_read_target(pr, repo)
     if not target:
         return target
@@ -974,8 +954,10 @@ def assert_no_live_pr(
             print(f"  · {p.url or (f'#{p.number}' if p.number else p.branch or '(unopened)')}")
         return True
     output.err(
-        f"Worktree {worktree_id} has {len(live)} tracked PR(s) without confirmed closure -- "
-        "finalize is refused. The PR may still be open or its current state could not be verified:"
+        f"Worktree {worktree_id} has {len(live)} still-open or unverified tracked PR(s) -- "
+        "finalize is refused. This worktree's own attributed PR record says the work has "
+        "not landed, and no provider read confirmed it closed, independent of any local "
+        "content match with upstream:"
     )
     for p in live:
         label = p.url or (f"#{p.number}" if p.number else p.branch or "(unopened)")
