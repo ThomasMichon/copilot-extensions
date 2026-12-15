@@ -444,3 +444,56 @@ def test_compatibility_ssh_profile_main_supports_builtin_module_refs(
     )
     assert rc_write == 0
     assert (config_d / "50-agent-ssh-wsl.conf").read_text(encoding="utf-8") == printed
+
+
+def test_builtin_module_cli_returns_controlled_error_when_payload_unresolvable(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    registry_path, _, _ = _wsl_fixture(tmp_path)
+    from agent_ssh import host_restore
+
+    def _missing_payload() -> Path:
+        raise RuntimeError("cannot resolve the active agent-ssh payload")
+
+    monkeypatch.setattr(host_restore, "payload_root", _missing_payload)
+    config_d = tmp_path / "config.d"
+
+    assert (
+        main(
+            [
+                "emit-profile",
+                str(registry_path),
+                "--module",
+                "builtin:wsl",
+                "--config-d",
+                str(config_d),
+            ]
+        )
+        == 2
+    )
+    assert (
+        main(
+            [
+                "emit-profile",
+                str(registry_path),
+                "--module",
+                "builtin:wsl",
+                "--config-d",
+                str(config_d),
+                "--dry-run",
+            ]
+        )
+        == 2
+    )
+    assert (
+        ssh_profile.main(
+            [
+                str(registry_path),
+                "--module",
+                "builtin:wsl",
+                "--print",
+            ]
+        )
+        == 2
+    )

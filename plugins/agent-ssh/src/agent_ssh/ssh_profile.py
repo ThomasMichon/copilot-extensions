@@ -400,7 +400,10 @@ def resolve_module_arg(raw_module: Path | str) -> tuple[Path, Path | str]:
     """Resolve a CLI ``--module`` argument to ``(file_path, stamped_ref)``."""
     text = str(raw_module)
     if text.startswith(BUILTIN_MODULE_PREFIX):
-        return resolve_builtin_module(text), text
+        try:
+            return resolve_builtin_module(text), text
+        except RuntimeError as exc:
+            raise ValueError(str(exc)) from exc
     resolved = Path(text).resolve(strict=True)
     return resolved, resolved
 
