@@ -194,6 +194,46 @@ def test_http_client_revalidates_quiescent_stop_after_404_endpoint_rediscovery(
     ]
 
 
+def test_http_client_pins_post_stop_to_the_connection_verified_by_health(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A route flip between /health and POST /stop must still send POST /stop to the verified connection."""
+    from agent_dispatch.core_v2 import bridge_adapter
+
+    cfg_dir = tmp_path / "bridge-pin"
+    cfg_dir.mkdir()
+    (cfg_dir / "auth.yaml").write_text("token: tok\n", encoding="utf-8")
+    (cfg_dir / "active.json").write_text('{"port": 45001}\n', encoding="utf-8")
+    urls = ["http://127.0.0.1:45001", "http://127.0.0.1:45002"]
+    idx = [0]
+
+    def fake_discover(_dir: Path, **_kw: Any) -> tuple[str, str]:
+        url = urls[min(idx[0], len(urls) - 1)]
+        idx[0] += 1
+        return url, "tok"
+
+    monkeypatch.setattr(bridge_adapter, "_discover_bridge_connection", fake_discover)
+    recorded: list[tuple[str, str]] = []
+
+    def opener(req: Any, timeout: float) -> _FakeHttpResponse:
+        recorded.append((req.get_method(), req.full_url))
+        if req.full_url == "http://127.0.0.1:45001/health":
+            # Simulate active.json mutating immediately after /health succeeds!
+            (cfg_dir / "active.json").write_text('{"port": 45002, "flipped": true}\n', encoding="utf-8")
+            return _FakeHttpResponse(200, json.dumps({"capabilities": {"quiescent_stop": 1}}).encode())
+        if req.full_url == "http://127.0.0.1:45001/api/v1/sessions/v2-s1/stop?force=false&reap_host=true&if_quiescent=true":
+            return _FakeHttpResponse(204, b"")
+        raise AssertionError(f"POST escaped pinned verified connection: {req.get_method()} {req.full_url}")
+
+    client = HttpKeyedBridgeClient(config_dir=cfg_dir, http_opener=opener, discovery_ttl_s=0.0)
+    client.park_session("v2-s1", dedup_key="park-pin", if_quiescent=True)
+    assert recorded == [
+        ("GET", "http://127.0.0.1:45001/health"),
+        ("POST", "http://127.0.0.1:45001/api/v1/sessions/v2-s1/stop?force=false&reap_host=true&if_quiescent=true"),
+    ]
+
+
 @pytest.mark.parametrize(
     ("label", "status_kwargs"),
     [

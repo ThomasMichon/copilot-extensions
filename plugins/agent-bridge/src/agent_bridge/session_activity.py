@@ -41,25 +41,36 @@ _SHELL_STATUS_TOOLS = frozenset({
     "stop_bash", "stop_powershell",
 })
 
-# Harness-emitted shell lifecycle lines live on their own line boundaries (never
-# quoted mid-line inside file contents or command output from non-shell tools).
-BG_SHELL_LAUNCH_RES: tuple[re.Pattern[str], ...] = (
-    re.compile(r"(?:^|\n)\s*<?(?:Command\s+)?started in background with shellId:\s*([A-Za-z0-9][\w.-]*)>?\s*(?:\n|$)", re.IGNORECASE),
-    re.compile(r"(?:^|\n)\s*<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:running|started)[^>]*>\s*(?:\n|$)", re.IGNORECASE),
+# Harness-emitted shell lifecycle markers appear ONLY as exact single-line
+# harness trailers (never interior lines or quoted strings inside command stdout).
+_BG_SHELL_LAUNCH_LINE_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"^<?(?:Command\s+)?started in background with shellId:\s*([A-Za-z0-9][\w.-]*)>?\.?$", re.IGNORECASE),
+    re.compile(r"^<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:running|started)[^>]*>$", re.IGNORECASE),
 )
-BG_SHELL_DONE_RE = re.compile(
-    r"(?:^|\n)\s*<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:completed|exited|stopped|killed|failed|terminated)[^>]*>\s*(?:\n|$)",
+_BG_SHELL_DONE_LINE_RE = re.compile(
+    r"^<shellId:\s*([A-Za-z0-9][\w.-]*)\s+(?:completed|exited|stopped|killed|failed|terminated)[^>]*>$",
     re.IGNORECASE,
 )
+_BG_SHELL_STOPPED_LINE_RE = re.compile(
+    r"^(?:stopped|terminated|killed)\s+(?:background\s+)?shell(?:\s+session)?\s+([A-Za-z0-9][\w.-]*)\.?$",
+    re.IGNORECASE,
+)
+_BG_SHELL_STATUS_TOOLS_ONLY = frozenset({
+    "read_bash", "read_powershell", "list_bash", "list_powershell", "stop_bash", "stop_powershell",
+})
 BG_SHELL_ID_RE = re.compile(r"shellId[:=\s]+([A-Za-z0-9][\w.-]*)", re.IGNORECASE)
-BG_SHELL_STOPPED_TEXT_RE = re.compile(
-    r"(?:^|\n)\s*(?:stopped|terminated|killed)\s+(?:background\s+)?shell(?:\s+session)?\s+([A-Za-z0-9][\w.-]*)\b",
-    re.IGNORECASE,
-)
 BG_SHELL_INACTIVE_STATUSES = frozenset({
     "completed", "complete", "exited", "finished", "succeeded", "success",
     "stopped", "killed", "terminated", "failed", "error", "cancelled", "canceled",
 })
+
+
+def _last_nonempty_line(text: str) -> str:
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if s:
+            return s
+    return ""
 
 
 def _tool_token(tool_title: str) -> str:
@@ -354,11 +365,20 @@ class SessionActivityTracker:
         if failed or not text:
             return
         detached = isinstance(raw_input, Mapping) and raw_input.get("detach") is True
+        is_async_mode = isinstance(raw_input, Mapping) and str(raw_input.get("mode") or "").lower() == "async"
+        last_line = _last_nonempty_line(text)
         launched = False
-        if _is_shell_launch_tool(tool_title, raw_input):
-            for pat in BG_SHELL_LAUNCH_RES:
-                for match in pat.finditer(text):
-                    shell_id = match.group(1)
+        if _is_shell_launch_tool(tool_title, raw_input) and last_line:
+            # Only inspect the exact final harness trailer line (or sole output line on async launch)
+            # so arbitrary command stdout (e.g. `cat test_file.py`) can never forge a shell launch.
+            nonempty_lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+            candidate_line = last_line if (is_async_mode or len(nonempty_lines) == 1 or last_line.startswith("<")) else ""
+            if candidate_line:
+                for pat in _BG_SHELL_LAUNCH_LINE_RES:
+                    m = pat.match(candidate_line)
+                    if not m:
+                        continue
+                    shell_id = m.group(1)
                     if detached:
                         if shell_id not in self.detached_shells:
                             self.detached_shells.add(shell_id)
@@ -377,17 +397,22 @@ class SessionActivityTracker:
                             "tool_call_id": tool_call_id,
                             "active_background_shells": self.active_background_shells,
                         })
+                    break
         if launched:
             return
+        # Completion markers are authoritative ONLY on the final harness trailer line
+        # of shell-control/read tools (never interior command stdout from `bash`).
         done_ids: set[str] = set()
-        for match in BG_SHELL_DONE_RE.finditer(text):
-            done_ids.add(match.group(1))
-        for match in BG_SHELL_STOPPED_TEXT_RE.finditer(text):
-            done_ids.add(match.group(1))
-        status_match = BG_TASK_STATUS_RE.search(text)
-        if status_match and status_match.group(1).lower() in BG_SHELL_INACTIVE_STATUSES:
-            for id_match in BG_SHELL_ID_RE.finditer(text):
-                done_ids.add(id_match.group(1))
+        tok = _tool_token(tool_title)
+        if last_line and (tok in _BG_SHELL_STATUS_TOOLS_ONLY or _is_stop_shell_tool(tool_title, raw_input)):
+            if m := _BG_SHELL_DONE_LINE_RE.match(last_line):
+                done_ids.add(m.group(1))
+            if m := _BG_SHELL_STOPPED_LINE_RE.match(last_line):
+                done_ids.add(m.group(1))
+            status_match = BG_TASK_STATUS_RE.search(text)
+            if status_match and status_match.group(1).lower() in BG_SHELL_INACTIVE_STATUSES:
+                for id_match in BG_SHELL_ID_RE.finditer(text):
+                    done_ids.add(id_match.group(1))
         for shell_id in sorted(done_ids):
             self.detached_shells.discard(shell_id)
             if self.background_shells.pop(shell_id, None) is not None:

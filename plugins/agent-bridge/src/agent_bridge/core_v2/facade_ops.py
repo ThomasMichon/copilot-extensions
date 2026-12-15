@@ -273,6 +273,8 @@ class _FacadeOpsMixin:
         if actor.snapshot().state is SessionState.STOPPED:
             clear_adopted_turn_mark(facade, session_id)
             return False
+        if session_id in facade._reattach_pending:
+            return True
         stop_seq = facade._stop_seqs().get(session_id, 0)
         client = getattr(driver, "acp_client", None) if driver is not None else None
         if not has_unsettled_adopted_turn(facade, session_id, client=client):
@@ -587,6 +589,7 @@ class _FacadeOpsMixin:
                     )
                     if snap is None:
                         if actor.snapshot().state is SessionState.STOPPED:
+                            facade._event_log_for(sid).append("host_child_retired", {"reason": "host_absent"})
                             facade._reattach_pending.discard(sid)
                             facade._adopted_hosts.discard(sid)
                         raise RuntimeError("v2 reattach not attached")

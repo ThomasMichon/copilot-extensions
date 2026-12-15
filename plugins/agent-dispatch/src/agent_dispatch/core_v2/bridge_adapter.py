@@ -281,16 +281,11 @@ class HttpKeyedBridgeClient:
             return conn
 
     def _request_json(
-        self,
-        method: str,
-        path: str,
-        *,
-        body: dict[str, Any] | None = None,
-        allow_statuses: frozenset[int] = frozenset(),
-        retry_on_conn_refresh: bool = True,
-        settle_404_on_discovered: bool = False,
+        self, method: str, path: str, *, body: dict[str, Any] | None = None,
+        allow_statuses: frozenset[int] = frozenset(), retry_on_conn_refresh: bool = True,
+        settle_404_on_discovered: bool = False, pinned_conn: _CachedConnection | None = None,
     ) -> tuple[int, Any]:
-        conn = self._connection()
+        conn = pinned_conn if pinned_conn is not None else self._connection()
         url = f"{conn.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
@@ -713,17 +708,18 @@ class HttpKeyedBridgeClient:
         quoted = urllib.parse.quote(bridge_session_id, safe="")
         self._request_json("DELETE", f"/api/v1/sessions/{quoted}?force=true", allow_statuses=frozenset({404}), settle_404_on_discovered=True)
 
-    def _supports_quiescent_stop(self) -> bool:
+    def _supports_quiescent_stop(self) -> tuple[_CachedConnection, bool]:
         conn = self._connection()
         if conn.quiescent_stop_supported is not None:
-            return conn.quiescent_stop_supported
-        _code, health = self._request_json("GET", "/health")
+            return conn, conn.quiescent_stop_supported
+        _code, health = self._request_json("GET", "/health", pinned_conn=conn, retry_on_conn_refresh=False)
         caps = health.get("capabilities") if isinstance(health, dict) else None
         supported = isinstance(caps, dict) and caps.get("quiescent_stop") == 1
+        updated = replace(conn, quiescent_stop_supported=supported)
         with self._conn_lock:
             if self._cached_conn is conn:
-                self._cached_conn = replace(conn, quiescent_stop_supported=supported)
-        return supported
+                self._cached_conn = updated
+        return updated, supported
 
     def _rediscover_after_404(self, conn: _CachedConnection) -> bool:
         if conn.config_dir is None or self._explicit_base_url is not None:
@@ -743,11 +739,16 @@ class HttpKeyedBridgeClient:
         quoted = urllib.parse.quote(bridge_session_id, safe="")
         path = f"/api/v1/sessions/{quoted}/stop?{'force=false&reap_host=true&if_quiescent=true' if if_quiescent else 'force=false&reap_host=true'}"
         for attempt in range(2):
-            conn = self._connection()
-            if if_quiescent and not self._supports_quiescent_stop():
-                raise BridgeSessionBusyError(f"agent-bridge lacks quiescent_stop; skipping park of {bridge_session_id!r}")
-            code, body = self._request_json("POST", path, allow_statuses=frozenset({404, 409}), settle_404_on_discovered=not if_quiescent)
-            if code == 404 and if_quiescent and attempt == 0 and self._rediscover_after_404(conn):
+            conn: _CachedConnection | None = None
+            if if_quiescent:
+                conn, supported = self._supports_quiescent_stop()
+                if not supported:
+                    raise BridgeSessionBusyError(f"agent-bridge lacks quiescent_stop; skipping park of {bridge_session_id!r}")
+            code, body = self._request_json(
+                "POST", path, allow_statuses=frozenset({404, 409}),
+                settle_404_on_discovered=not if_quiescent, pinned_conn=conn,
+            )
+            if code == 404 and if_quiescent and conn is not None and attempt == 0 and self._rediscover_after_404(conn):
                 continue
             if code == 409:
                 raise BridgeSessionBusyError(f"agent-bridge refused to park busy session {bridge_session_id!r}: {body.get('detail') if isinstance(body, dict) else body}")

@@ -333,13 +333,20 @@ def test_acp_client_tracks_background_shells_and_schedules() -> None:
     )
     assert client.active_background_shells == ["sh-42"]
 
-    # Non-shell tools (view/grep) quoting shell launch or completion text MUST be ignored!
+    # Non-shell tools (view/grep) AND sync bash command stdout quoting shell markers MUST be ignored!
     _emit_settled_tool(
         client,
         tool_call_id="tc-view-launch",
         title="view",
         raw_input={"path": "/tmp/test.py"},
         output_text="Command started in background with shellId: sh-phantom\n<shellId: sh-42 completed with exit code 0>",
+    )
+    _emit_settled_tool(
+        client,
+        tool_call_id="tc-bash-cat",
+        title="bash",
+        raw_input={"command": "cat tests/test_session_quiescence_and_reattach.py", "mode": "sync"},
+        output_text="line 1\nCommand started in background with shellId: sh-stdout\n<shellId: sh-42 completed with exit code 0>\nend of file",
     )
     assert client.active_background_shells == ["sh-42"]
 
@@ -699,6 +706,42 @@ async def test_round2_guards_placement_incomplete_connect_reap_resume_legacy_his
     f_conn._reattach_pending.add(sid_conn)
     await f_conn.reattach_session_hosts(remote_recovery_timeout=1.0)
     assert sid_conn in f_conn._reattach_pending  # connect failed -> MUST stay pending!
+    # _is_adopted_turn_live MUST NOT clear _reattach_pending before activity is restored!
+    conn_actor = f_conn._engine.get_actor(sid_conn)
+    assert conn_actor is not None
+    assert await f_conn._is_adopted_turn_live(sid_conn, conn_actor) is True
+    assert sid_conn in f_conn._reattach_pending
+
+    # 3b. Driver replacement during a heartbeat reattach retry MUST NOT clear the replacement's mark!
+    import asyncio as _asyncio
+
+    sid_swap = "v2-driver-swap"
+    _seed_record(reg, tmp_path, sid_swap, state=SessionState.IDLE, bg_recovery=True)
+    probe_entered = _asyncio.Event()
+    release_probe = _asyncio.Event()
+
+    class _SlowInspectHost(_InspectableHost):
+        async def inspect(self, *, timeout: float = 1.0) -> dict[str, Any]:
+            probe_entered.set()
+            await release_probe.wait()
+            return {"state": "responsive", "snapshot": {"turn_in_flight": False, "turn_tracking_reliable": True}}
+
+    slow_host = _SlowInspectHost()
+    t_swap = _Transport(live_regs=[HostRegistration(sid_swap, _LAUNCH_A, 52009, 4249, 10, _BOOT_ID)])
+    f_swap = _make_facade(tmp_path, reg, slow_host, t_swap)
+    f_swap._reattach_pending.add(sid_swap)
+    retry_task = _asyncio.create_task(inspect_adopted_hosts_due(f_swap, budget_seconds=5.0))
+    await _asyncio.wait_for(probe_entered.wait(), timeout=2.0)
+    swap_actor = f_swap._engine.get_actor(sid_swap)
+    assert swap_actor is not None
+    replacement_driver = types.SimpleNamespace(
+        acp_client=types.SimpleNamespace(adopted_hosted_turn=True),
+    )
+    swap_actor._driver = replacement_driver
+    release_probe.set()
+    assert await retry_task == []
+    assert sid_swap in f_swap._adopted_hosts
+    assert replacement_driver.acp_client.adopted_hosted_turn is True
 
     # 4. Legacy pre-upgrade tool_call_start/tool_call_update history + explicit detach/resume + retire boundary.
     db = Database(tmp_path / "upgrade.db")
@@ -742,4 +785,23 @@ async def test_round2_guards_placement_incomplete_connect_reap_resume_legacy_his
     assert await f_u3.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
     assert fresh_u3.active_background_shells == []
     assert fresh_u3.active_schedules == []
+
+    # 5. Dead Host while offline -> fresh resume_session() launches new Host -> later Bridge restart
+    # MUST NOT resurrect the dead Host's shells/schedules!
+    sid_dead = "v2-dead-host-resume"
+    _seed_record(reg_u, tmp_path, sid_dead, state=SessionState.IDLE, bg_recovery=True)
+    t_dead = _Transport(live_regs=[])  # Host disappeared while Bridge was offline!
+    f_dead1 = _make_facade(tmp_path, reg_u, host, t_dead, db=db)
+    f_dead1._event_log_for(sid_dead).append("background_shell_started", {"shell_id": "sh-old-dead", "tool_call_id": "d1"})
+    f_dead1._event_log_for(sid_dead).append("schedule_started", {"schedule_id": "88", "tool_call_id": "d2"})
+    db.flush()
+
+    f_dead2 = _make_facade(tmp_path, reg_u, host, t_dead, db=db, acp_client=AcpClient())
+    await f_dead2.resume_session(sid_dead, drain=False)  # spawns fresh Host & records host_child_retired!
+    db.flush()
+    fresh_dead3 = AcpClient()
+    f_dead3 = _make_facade(tmp_path, reg_u, host, t_dead, db=db, acp_client=fresh_dead3)
+    assert await f_dead3.reattach_session_hosts(remote_recovery_timeout=2.0) == 1
+    assert fresh_dead3.active_background_shells == []
+    assert fresh_dead3.active_schedules == []
     db.close()

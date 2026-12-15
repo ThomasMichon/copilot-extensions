@@ -262,6 +262,12 @@ class _FacadeResumeMixin:
                             from agent_bridge.session_activity import restore_client_activity_from_event_log
                             restore_client_activity_from_event_log(client, facade._event_log_for(sid))
                             facade._reattach_pending.discard(sid)
+                    elif not was_connected and not newly_reattached:
+                        facade._event_log_for(sid).append(
+                            "host_child_retired", {"reason": "fresh_launch", "launch_id": actor.snapshot().launch_id},
+                        )
+                        facade._reattach_pending.discard(sid)
+                        facade._adopted_hosts.discard(sid)
                     if newly_reattached:
                         await facade._is_adopted_turn_live(sid, actor)
                         self._check_resume_stop_fence(sid, fence_seq)
