@@ -33,7 +33,7 @@ def powershell() -> str:
 def run_script(host: str, script: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [host, "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script],
-        capture_output=True, text=True, timeout=10, **no_window_kwargs(),
+        capture_output=True, encoding="utf-8", timeout=10, **no_window_kwargs(),
     )
 
 
@@ -85,8 +85,8 @@ def guarded(
 $fixtureProvider = ${{function:Get-ScheduledTask}}
 function Get-ScheduledTask {{
   [CmdletBinding()]
-  param([string]$TaskName)
-  $task = & $fixtureProvider -TaskName $TaskName
+  param([string]$TaskName, [string]$TaskPath)
+  $task = & $fixtureProvider -TaskName $TaskName -TaskPath $TaskPath
   {change}
   $task
 }}
