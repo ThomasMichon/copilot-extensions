@@ -295,6 +295,14 @@ class ResilientStdioCore:
         self._negotiated_protocol_version: str | None = None
         self._last_protocol_meta: dict[str, Any] | None = None
         self._handshake_epoch = -1
+        # Rewrite server-initiated request IDs per child epoch so a delayed
+        # client response for a retired child cannot collide with a reused ID
+        # from a replacement child.
+        self._server_request_seq = 0
+        self._server_request_map: dict[str, tuple[int, Any]] = {}
+
+        # Intercept unsolicited upstream messages to tag server-initiated requests.
+        self.client.on_unsolicited(self._on_unsolicited_from_upstream)
 
         # Cached initialize + tools/list responses and epoch-bound readOnlyHint index.
         self._cached_init_result: dict[str, Any] | None = None
@@ -310,6 +318,17 @@ class ResilientStdioCore:
                 )
             else:
                 self._store = CatalogSnapshotStore(cfg)
+
+    async def _on_unsolicited_from_upstream(self, msg: dict[str, Any]) -> None:
+        out = msg
+        if "method" in msg and msg.get("id") is not None:
+            self._server_request_seq += 1
+            wrapped_id = f"amcp-srv-{self._epoch}-{self._server_request_seq}"
+            self._server_request_map[wrapped_id] = (self._epoch, msg["id"])
+            out = {**msg, "id": wrapped_id}
+        res = self._emit_to_client(out)
+        if res is not None:
+            await res
 
     @property
     def _reconnect_enabled(self) -> bool:
@@ -502,7 +521,7 @@ class ResilientStdioCore:
         self._cached_init_result = copy.deepcopy(replayed_result)
         self._persist_snapshot()
         if self._client_initialized is not None:
-            await self.client.request(copy.deepcopy(self._client_initialized))
+            await self._send_bounded(copy.deepcopy(self._client_initialized))
 
     async def _fetch_complete_catalog(
         self,
@@ -627,6 +646,7 @@ class ResilientStdioCore:
                 ) from exc
 
             self._epoch += 1
+            self._server_request_map.clear()
             reconnected = self._epoch > 1 or self._cached_tools_result is not None
             try:
                 if not skip_handshake and self._client_init_params is not None:
@@ -796,6 +816,14 @@ class ResilientStdioCore:
 
         for attempt in (0, 1):
             gen = self._epoch
+            # Capture retry eligibility BEFORE sending so a concurrent catalog
+            # refresh cannot retroactively authorize replay of an originally
+            # mutating call.
+            retryable_before_send = (
+                allow_midflight_retry
+                if allow_midflight_retry is not None
+                else self._is_retryable_request(msg)
+            )
             self._in_flight += 1
             self._cancel_idle_timer()
             try:
@@ -805,10 +833,7 @@ class ResilientStdioCore:
                     return resp
                 return error_response(msg, "empty upstream reply")
             except UpstreamDisconnectedError as exc:
-                # Re-evaluate retry eligibility against the latest refreshed
-                # tool annotations so a tool newly marked non-read-only on
-                # reconnect is never replayed from stale pre-refresh state.
-                can_retry = (
+                can_retry = retryable_before_send and (
                     allow_midflight_retry
                     if allow_midflight_retry is not None
                     else self._is_retryable_request(msg)
@@ -886,9 +911,24 @@ class ResilientStdioCore:
             return await self._handle_tools_list(msg)
 
         if is_notification(msg) or "method" not in msg:
+            forward_msg = msg
+            if "method" not in msg and msg.get("id") is not None:
+                cid = msg.get("id")
+                mapped = self._server_request_map.pop(cid, None) if isinstance(cid, str) else None
+                if mapped is None or mapped[0] != self._epoch:
+                    log.debug(
+                        "dropping stale client response id=%r (mapped=%r, current=%r)",
+                        cid,
+                        mapped,
+                        self._epoch,
+                    )
+                    return None
+                forward_msg = {**msg, "id": mapped[1]}
             if self._is_connected():
-                with contextlib.suppress(UpstreamDisconnectedError, OSError, RuntimeError):
-                    await self.client.request(msg)
+                with contextlib.suppress(
+                    UpstreamDisconnectedError, OSError, RuntimeError, TimeoutError
+                ):
+                    await self._send_bounded(forward_msg)
             else:
                 log.debug("dropping notification '%s' while upstream is disconnected", method)
             return None

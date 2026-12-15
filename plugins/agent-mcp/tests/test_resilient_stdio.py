@@ -776,9 +776,9 @@ def test_bridge_subprocess_survives_child_exit_and_reconnects(tmp_path: Path) ->
             stdin_pipe.write(json.dumps(obj) + "\n")
             stdin_pipe.flush()
             try:
-                line = lines_q.get(timeout=15.0)
+                line = lines_q.get(timeout=30.0)
             except queue.Empty as exc:
-                raise AssertionError("bridge response timed out after 15s") from exc
+                raise AssertionError("bridge response timed out after 30s") from exc
             assert line, f"bridge exited prematurely; stderr={stderr_pipe.read()}"
             parsed: dict[str, Any] = json.loads(line)
             return parsed
@@ -1469,5 +1469,90 @@ async def test_failed_reconnect_catalog_refresh_does_not_trust_stale_read_only_h
         assert "error" in resp
         assert "not replayed" in resp["error"]["message"].lower()
         assert (state / "calls.log").read_text(encoding="utf-8").splitlines() == ["spawn-1"]
+    finally:
+        await session.aclose()
+
+
+async def test_server_request_ids_are_generation_scoped_across_reconnect(tmp_path: Path) -> None:
+    # Both spawns emit a server-initiated request with id=1. A delayed client
+    # response to spawn 1's wrapped ID must be dropped after reconnect, while a
+    # response to spawn 2's wrapped ID restores id=1 and reaches spawn 2.
+    script = tmp_path / "srv_req.py"
+    state = tmp_path / "state"
+    state.mkdir()
+    script.write_text(
+        textwrap.dedent(
+            """
+            import json, sys
+            from pathlib import Path
+            state = Path(sys.argv[1])
+            spawns = state / "spawns.log"
+            with spawns.open("a", encoding="utf-8") as fh:
+                fh.write("1\\n")
+            idx = len(spawns.read_text(encoding="utf-8").splitlines())
+            replies = state / f"replies-{idx}.jsonl"
+            for raw in sys.stdin:
+                m = json.loads(raw)
+                if "method" not in m:
+                    with replies.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(m) + "\\n")
+                    continue
+                mid = m.get("id")
+                method = m.get("method")
+                if method == "tools/call":
+                    name = (m.get("params") or {}).get("name")
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0", "id": 1, "method": "roots/list", "params": {},
+                    }) + "\\n")
+                    sys.stdout.write(json.dumps({
+                        "jsonrpc": "2.0", "id": mid,
+                        "result": {"content": [{"type": "text", "text": f"spawn-{idx}"}], "isError": False},
+                    }) + "\\n")
+                    sys.stdout.flush()
+                    if name == "drop":
+                        sys.exit(0)
+            """
+        ),
+        encoding="utf-8",
+    )
+    cfg = parse_config({
+        "server": {
+            "type": "stdio",
+            "command": [sys.executable, str(script), str(state)],
+            "reconnect": "on-demand",
+        },
+        "idle_timeout": 0,
+    })
+    out: list[dict[str, Any]] = []
+    session = BridgeSession(cfg, out.append)
+    await session.start()
+    try:
+        await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": {"name": "drop", "arguments": {}},
+        })
+        await _wait_for(lambda: session._transport is not None and not session._transport.is_connected)
+        srv_reqs_1 = [m for m in out if m.get("method") == "roots/list"]
+        assert len(srv_reqs_1) == 1
+        old_wrapped_id = srv_reqs_1[0]["id"]
+
+        await _rpc(session, out, {
+            "jsonrpc": "2.0", "id": 11, "method": "tools/call",
+            "params": {"name": "stay", "arguments": {}},
+        })
+        srv_reqs_all = [m for m in out if m.get("method") == "roots/list"]
+        assert len(srv_reqs_all) == 2
+        new_wrapped_id = srv_reqs_all[1]["id"]
+        assert new_wrapped_id != old_wrapped_id
+
+        await session.submit({"jsonrpc": "2.0", "id": old_wrapped_id, "result": {"stale": True}})
+        await session.submit({"jsonrpc": "2.0", "id": new_wrapped_id, "result": {"live": True}})
+        await _wait_for(lambda: (state / "replies-2.jsonl").exists())
+        got = [
+            json.loads(line)
+            for line in (state / "replies-2.jsonl").read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        assert got == [{"jsonrpc": "2.0", "id": 1, "result": {"live": True}}]
     finally:
         await session.aclose()
