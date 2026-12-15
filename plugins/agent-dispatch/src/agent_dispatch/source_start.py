@@ -622,6 +622,7 @@ def supervisor_plan(
 _SUPERVISOR_READINESS_TIMEOUT_S = 60.0
 _SUPERVISOR_WARM_HANDOFF_GRACE_S = 45.0
 _SUPERVISOR_FALLBACK_TAKEOVER_WINDOW_S = 15.0
+_SUPERVISOR_CANDIDATE_REDISCOVERY_S = 5.0
 
 
 def ensure_supervisor(
@@ -723,8 +724,13 @@ def ensure_supervisor(
         raise RuntimeError("selected supervisor effective settings do not match startup plan")
     spawn_candidate_for = cast(Callable[..., Any], spawn_candidate)
 
+    started = time.monotonic()
+    next_discovery_check = (
+        started + _SUPERVISOR_CANDIDATE_REDISCOVERY_S if prepared is not None else started
+    )
+
     def _maybe_spawn_candidate(observed_status: dict[str, Any] | None) -> None:
-        nonlocal child, spawned
+        nonlocal child, spawned, next_discovery_check
         if spawned:
             return
         warranted = not is_locked(lock) or (
@@ -734,6 +740,7 @@ def ensure_supervisor(
         )
         if not warranted:
             return
+        next_discovery_check = time.monotonic() + _SUPERVISOR_CANDIDATE_REDISCOVERY_S
         existing = read_prepared(root, __version__, scope, authority=authority, expected=expected_criteria)
         if existing is not None:
             if existing.get("settings") != expected_settings:
@@ -756,7 +763,6 @@ def ensure_supervisor(
             initial_status, initial_error = read_status(runtime_status_path(scope))
             if initial_error is None:
                 _maybe_spawn_candidate(initial_status)
-    started = time.monotonic()
     warm_deadline = started + _SUPERVISOR_WARM_HANDOFF_GRACE_S
     deadline = started + _SUPERVISOR_READINESS_TIMEOUT_S
     fallback_attempted = False
@@ -780,7 +786,7 @@ def ensure_supervisor(
                 time.sleep(0.1)
                 continue
             raise RuntimeError(f"supervisor readiness observation is unavailable: {error}")
-        if not spawned:
+        if not spawned and time.monotonic() >= next_discovery_check:
             _maybe_spawn_candidate(status)
         if status is None:
             if time.monotonic() >= deadline:

@@ -211,22 +211,100 @@ def test_wait_or_handoff_polls_preparing_candidate_without_accelerating_reconcil
     assert sleeps == [1.0, 1.0, 1.0]
 
 
-@pytest.mark.parametrize("verified", [True, False])
-def test_retire_superseded_predecessor_requires_verified_native_ownership(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, verified: bool,
+def test_transient_self_update_exceptions_are_contained_in_serve_and_wait_or_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An exception raised by _maybe_self_update() must never unwind serve() or
+    wait_or_handoff() and kill the incumbent before a successor is committed."""
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    lock = _Lock(granted=True)
+    sleeps: list[float] = []
+    cycles = [0]
+
+    def stop_on_second_sleep(duration: float) -> None:
+        sleeps.append(duration)
+        if len(sleeps) >= 2:
+            raise KeyboardInterrupt()
+
+    daemon = SupervisorDaemon(
+        _StubClient(), "host", launcher=_NoopLauncher(), lock=lock,
+        poll_interval=3.0, sleep=stop_on_second_sleep,
+    )
+    original_reconcile = daemon.reconcile_once
+
+    def counting_reconcile() -> Any:
+        cycles[0] += 1
+        return original_reconcile()
+
+    monkeypatch.setattr(daemon, "reconcile_once", counting_reconcile)
+    handoff_state = {"phase": "preparing"}
+    setattr(daemon, "_source_handoff", handoff_state)
+    attempts = [0]
+
+    def flaky_self_update() -> bool:
+        attempts[0] += 1
+        raise RuntimeError("transient handoff probe error")
+
+    monkeypatch.setattr(daemon, "_maybe_self_update", flaky_self_update)
+    rc = daemon.serve(once=False)
+    assert rc == 0
+    assert daemon.self_update_triggered is False
+    # Incumbent survived the transient exception in serve(), preserved handoff state,
+    # and continued into bounded wait_or_handoff() slices (which also contained errors).
+    assert getattr(daemon, "_source_handoff") is handoff_state
+    assert cycles[0] == 1
+    assert attempts[0] >= 2
+    assert sleeps == [1.0, 1.0]
+
+
+@pytest.mark.parametrize("ownership_path", ["prepared-record", "registry-fallback"])
+@pytest.mark.parametrize(
+    "case",
+    ["matching", "reused-pid", "dead-pid", "unknown-identity", "changed-start-token", "missing-ownership"],
+)
+def test_retire_superseded_predecessor_enforces_pid_birth_and_token_identity(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, ownership_path: str, case: str,
 ) -> None:
     from agent_dispatch import companion, source_start, supervisor_source
     from agent_procutil import _daemon_instance_identity, daemon_instances
 
     stopped: list[tuple[int, str, bool]] = []
     monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(daemon_instances, "default_registry_root", lambda: tmp_path / "registry")
+
+    if case == "missing-ownership":
+        monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_a, **_k: None)
+        monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [])
+    elif ownership_path == "prepared-record":
+        monkeypatch.setattr(
+            supervisor_source, "read_prepared",
+            lambda *_a, **_k: {"birth": "old-birth", "registry_root": str(tmp_path / "registry")},
+        )
+        monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [])
+    else:
+        monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_a, **_k: None)
+        monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [{
+            "service": "agent-dispatch",
+            "state": "running",
+            "pid": "700",
+            "birth": "old-birth",
+            "runtime_root": str(tmp_path),
+        }])
+
+    id_state = {
+        "matching": "matching",
+        "reused-pid": "reused",
+        "dead-pid": "dead",
+        "unknown-identity": "unknown",
+        "changed-start-token": "matching",
+        "missing-ownership": "matching",
+    }[case]
+    monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda _pid, _birth: id_state)
     monkeypatch.setattr(
-        supervisor_source, "read_prepared",
-        lambda *_a, **_k: {"birth": "old-birth"} if verified else None,
+        companion, "process_start_token",
+        lambda _pid: "different-token" if case == "changed-start-token" else "old-token",
     )
-    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [])
-    monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda _pid, _birth: "matching")
-    monkeypatch.setattr(companion, "process_start_token", lambda _pid: "old-token")
 
     def fake_stop(pid: int, birth: str, timeout: float = 5.0, *, graceful: bool = False) -> bool:
         stopped.append((pid, birth, graceful))
@@ -236,5 +314,74 @@ def test_retire_superseded_predecessor_requires_verified_native_ownership(
     result = supervisor_source.retire_superseded_predecessor(
         tmp_path, "supervisor:host:default", "0.1.0-old", 700, "old-token",
     )
-    assert result is verified
-    assert stopped == ([(700, "old-birth", True)] if verified else [])
+    if case == "matching":
+        assert result is True
+        assert stopped == [(700, "old-birth", True)]
+    else:
+        assert result is False
+        assert stopped == []
+
+
+@pytest.mark.parametrize("child_stop_ok", [True, False])
+def test_retire_superseded_predecessor_retires_attributable_registration_children(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, child_stop_ok: bool,
+) -> None:
+    """Fallback retirement must stop the predecessor first and then retire its
+    natively-attributed agent-dispatch-registration children (without touching
+    children belonging to another launcher), failing closed if a child survives."""
+    from agent_dispatch import companion, source_start, supervisor_source
+    from agent_procutil import _daemon_instance_identity, daemon_instances
+
+    registry = tmp_path / "registry"
+    stopped: list[tuple[int, str, bool]] = []
+    cleaned: list[str] = []
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared",
+        lambda *_a, **_k: {"birth": "old-birth", "registry_root": str(registry)},
+    )
+    owned_id = "a" * 32
+    foreign_id = "b" * 32
+    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [
+        {
+            "instance_id": owned_id,
+            "service": "agent-dispatch-registration",
+            "state": "running",
+            "launcher_pid": "700",
+            "launcher_birth": "old-birth",
+            "pid": "801",
+            "birth": "child-birth-1",
+        },
+        {
+            "instance_id": foreign_id,
+            "service": "agent-dispatch-registration",
+            "state": "running",
+            "launcher_pid": "999",
+            "launcher_birth": "other-birth",
+            "pid": "802",
+            "birth": "child-birth-2",
+        },
+    ])
+    monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda _pid, _birth: "matching")
+    monkeypatch.setattr(companion, "process_start_token", lambda _pid: "old-token")
+
+    def fake_stop(pid: int, birth: str, timeout: float = 5.0, *, graceful: bool = False) -> bool:
+        stopped.append((pid, birth, graceful))
+        if pid == 801:
+            return child_stop_ok
+        return True
+
+    def fake_cleanup(receipt: Any, *, terminate: bool = False) -> Any:
+        assert terminate is False
+        cleaned.append(receipt.instance_id)
+        return type("_R", (), {"status": "settled"})()
+
+    monkeypatch.setattr(_daemon_instance_identity, "stop_identity", fake_stop)
+    monkeypatch.setattr(daemon_instances, "cleanup_instance", fake_cleanup)
+
+    result = supervisor_source.retire_superseded_predecessor(
+        tmp_path, "supervisor:host:default", "0.1.0-old", 700, "old-token",
+    )
+    assert result is child_stop_ok
+    assert stopped == [(700, "old-birth", True), (801, "child-birth-1", True)]
+    assert cleaned == ([owned_id] if child_stop_ok else [])

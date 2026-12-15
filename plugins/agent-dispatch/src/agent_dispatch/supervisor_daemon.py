@@ -2101,15 +2101,15 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     log.exception("supervisor reconcile cycle failed")
                     if _is_connection_error(exc) or _is_coordinator_demoted(exc):
                         self._reconnect()
-                if self._maybe_self_update():
+                from .supervisor_source import try_self_update, wait_or_handoff
+                if try_self_update(self):
                     self.self_update_triggered = True
                     break
                 if once:
                     break
                 try:
-                    from .supervisor_source import wait_or_handoff
                     interval = min(self.poll_interval, 5.0) if self.pool_publication_enabled else self.poll_interval
-                    if cast(Callable[[SupervisorDaemon, float], bool], wait_or_handoff)(self, interval):
+                    if wait_or_handoff(self, interval):
                         self.self_update_triggered = True
                         break
                 except KeyboardInterrupt:

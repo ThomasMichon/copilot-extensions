@@ -294,6 +294,15 @@ def acquire_candidate(
             backoff = min(float(daemon.poll_interval), _CANDIDATE_HANDOFF_POLL_MIN_S)
 
 
+def try_self_update(daemon: Any) -> bool:
+    """Invoke ``_maybe_self_update`` without letting a transient error kill the incumbent."""
+    try:
+        return bool(daemon._maybe_self_update())
+    except Exception:
+        log.exception("supervisor self-update check failed; incumbent retained")
+        return False
+
+
 def wait_or_handoff(daemon: Any, interval: float) -> bool:
     """Poll active source handoff preparation without accelerating reconcile cadence."""
     state = daemon._source_handoff
@@ -310,7 +319,7 @@ def wait_or_handoff(daemon: Any, interval: float) -> bool:
         step = min(interval - waited, _SOURCE_HANDOFF_WAIT_SLICE_S)
         daemon.sleep(step)
         waited += step
-        if daemon._maybe_self_update():
+        if try_self_update(daemon):
             return True
         current = daemon._source_handoff
         if current is None or current.get("phase") != "preparing":
@@ -739,6 +748,67 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
     return True
 
 
+def _retire_predecessor_registration_children(
+    registry_root: Path, holder_pid: int, holder_birth: str,
+) -> bool:
+    """Retire registration children natively attributed to the retired predecessor."""
+    from agent_procutil._daemon_instance_identity import identity_state, stop_identity
+    from agent_procutil.daemon_instances import (
+        DaemonInstanceReceipt,
+        cleanup_instance,
+        inspect_instances,
+    )
+
+    try:
+        rows = inspect_instances(registry_root)
+    except (OSError, RuntimeError, ValueError):
+        return False
+    all_retired = True
+    for row in rows:
+        if (
+            row.get("service") != "agent-dispatch-registration"
+            or row.get("state") != "running"
+            or row.get("launcher_pid") != str(holder_pid)
+            or row.get("launcher_birth") != holder_birth
+        ):
+            continue
+        raw_pid = row.get("pid", "")
+        child_birth = row.get("birth")
+        instance_id = row.get("instance_id")
+        try:
+            child_pid = int(raw_pid)
+        except (TypeError, ValueError):
+            all_retired = False
+            continue
+        if child_pid <= 0 or child_pid == os.getpid() or not isinstance(child_birth, str) or not child_birth:
+            all_retired = False
+            continue
+        observed = identity_state(child_pid, child_birth)
+        if observed in {"dead", "reused"}:
+            if isinstance(instance_id, str) and instance_id:
+                try:
+                    cleanup_instance(DaemonInstanceReceipt(instance_id, registry_root), terminate=False)
+                except (OSError, RuntimeError, ValueError):
+                    pass
+            continue
+        if observed != "matching":
+            all_retired = False
+            continue
+        try:
+            stopped = bool(stop_identity(child_pid, child_birth, timeout=5.0, graceful=True))
+        except (OSError, RuntimeError, ValueError):
+            stopped = False
+        if not stopped:
+            all_retired = False
+            continue
+        if isinstance(instance_id, str) and instance_id:
+            try:
+                cleanup_instance(DaemonInstanceReceipt(instance_id, registry_root), terminate=False)
+            except (OSError, RuntimeError, ValueError):
+                pass
+    return all_retired
+
+
 def retire_superseded_predecessor(
     root: Path,
     scope: str,
@@ -755,15 +825,20 @@ def retire_superseded_predecessor(
     if old_version == __version__ or holder_pid <= 0 or holder_pid == os.getpid():
         return False
     birth: str | None = None
+    registry_root: Path | None = None
     try:
         old_prepared = read_prepared(root, old_version, scope, pid=holder_pid)
     except (OSError, RuntimeError, ValueError):
         old_prepared = None
     if isinstance(old_prepared, dict) and isinstance(old_prepared.get("birth"), str) and old_prepared["birth"]:
         birth = old_prepared["birth"]
+        raw_registry = old_prepared.get("registry_root")
+        if isinstance(raw_registry, str) and raw_registry:
+            registry_root = Path(raw_registry)
     else:
         try:
-            for row in inspect_instances(default_registry_root()):
+            default_registry = default_registry_root()
+            for row in inspect_instances(default_registry):
                 if (
                     row.get("state") == "running"
                     and row.get("pid") == str(holder_pid)
@@ -773,6 +848,7 @@ def retire_superseded_predecessor(
                     and Path(row["runtime_root"]).samefile(root)
                 ):
                     birth = row["birth"]
+                    registry_root = default_registry
                     break
         except (OSError, RuntimeError, ValueError):
             return False
@@ -785,9 +861,13 @@ def retire_superseded_predecessor(
     ):
         return False
     try:
-        return bool(stop_identity(holder_pid, birth, timeout=5.0, graceful=True))
+        if not stop_identity(holder_pid, birth, timeout=5.0, graceful=True):
+            return False
     except (OSError, RuntimeError, ValueError):
         return False
+    if registry_root is None:
+        registry_root = default_registry_root()
+    return _retire_predecessor_registration_children(registry_root, holder_pid, birth)
 
 
 def unconfirmed_readiness_detail(

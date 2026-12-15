@@ -381,3 +381,70 @@ def test_ensure_supervisor_non_cooperating_predecessor_uses_bounded_identity_fal
             source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=False)
         assert retire_calls == []
         assert "prepared_pid=701" in str(exc.value)
+
+
+def test_ensure_supervisor_bounds_prepared_rediscovery_during_readiness_polling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a candidate is already prepared, the 100ms readiness loop must not
+    re-enumerate preparation files and the native registry on every tick."""
+    from agent_dispatch import companion, config, single_instance, source_start, supervisor_source
+    from agent_dispatch import supervisor_status_io
+    from agent_dispatch import __version__
+
+    plan = _configured_plan(monkeypatch, tmp_path)
+    settings: dict[str, Any] = {"fixture": "settings"}
+    monkeypatch.setattr(source_start, "require_selected_source", lambda: tmp_path)
+    monkeypatch.setattr(config, "run_dir", lambda: tmp_path / "control")
+    monkeypatch.setattr(single_instance, "is_locked", lambda _: True)
+    clock = [0.0]
+    prepared_scans: list[float] = []
+
+    def counting_read_prepared(_root: Path, *_a: Any, **_k: Any) -> dict[str, Any]:
+        prepared_scans.append(clock[0])
+        return {"generation": {"pid": 701}, "settings": settings}
+
+    monkeypatch.setattr(supervisor_source, "read_prepared", counting_read_prepared)
+    monkeypatch.setattr(
+        supervisor_source, "spawn_candidate",
+        lambda *_a, **_k: pytest.fail("already-prepared candidate must not respawn"),
+    )
+    monkeypatch.setattr(
+        single_instance, "read_holder_pid",
+        lambda _lock: 701 if clock[0] >= 20.0 else 700,
+    )
+    monkeypatch.setattr(
+        companion, "process_start_token",
+        lambda pid: "new-birth" if pid == 701 else "old-birth",
+    )
+    monkeypatch.setattr(
+        source_start, "time",
+        SimpleNamespace(
+            monotonic=lambda: clock[0],
+            sleep=lambda duration: clock.__setitem__(0, clock[0] + duration),
+        ),
+    )
+
+    def read_status(_path: Path) -> tuple[dict[str, Any], None]:
+        if clock[0] >= 20.0:
+            return {
+                "generation": {"pid": 701, "start_token": "new-birth"},
+                "runtime_version": __version__,
+                "cycle_id": 1,
+                "cycle_started_at": 19.0,
+                "updated_at": 20.0,
+                "cycle_state": "completed",
+            }, None
+        return {
+            "generation": {"pid": 700, "start_token": "old-birth"},
+            "runtime_version": "0.1.0-old",
+            "cycle_state": "completed",
+        }, None
+
+    monkeypatch.setattr(supervisor_status_io, "read_status", read_status)
+    assert source_start.ensure_supervisor(tmp_path, plan=plan, pending_on_timeout=True) == {
+        "status": "ready", "pid": 701,
+    }
+    # 200 status ticks at 0.1s must trigger only a small bounded number of prepared scans
+    # (1 initial + <=4 periodic at 5s intervals + 1 fresh validation on readiness acceptance).
+    assert len(prepared_scans) <= 8
