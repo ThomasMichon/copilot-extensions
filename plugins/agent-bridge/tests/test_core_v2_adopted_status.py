@@ -509,7 +509,7 @@ async def test_reattach_respects_exhausted_deadline_and_cancels_probes_on_cancel
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Exhausted recovery timeout defers inspection to heartbeat; cancelling inspection cancels probes."""
-    import time as _time
+    from agent_bridge.core_v2 import facade_ops
 
     probe_started = asyncio.Event()
     probe_cancelled = asyncio.Event()
@@ -528,10 +528,10 @@ async def test_reattach_respects_exhausted_deadline_and_cancels_probes_on_cancel
     host = _BlockingHost(turn_in_flight=True, turn_tracking_reliable=True)
     facade, _transport, _sent = _build_facade(tmp_path, host, sid="v2-budget-cancel")
     try:
-        # Advance monotonic clock past deadline once attachment finishes so
-        # remaining_budget == 0.0 and inspection is deferred to the heartbeat.
+        # Advance only facade_ops._monotonic (never shared time.monotonic used by asyncio)
+        # past deadline once attachment finishes so inspection defers to heartbeat.
         clock = [100.0]
-        monkeypatch.setattr(_time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(facade_ops, "_monotonic", lambda: clock[0])
         orig_attach = facade._engine._reconciler._attach_fn
 
         async def _slow_attach(*a: Any, **kw: Any) -> Any:
@@ -553,5 +553,78 @@ async def test_reattach_respects_exhausted_deadline_and_cancels_probes_on_cancel
         with pytest.raises(asyncio.CancelledError):
             await hb
         await asyncio.wait_for(probe_cancelled.wait(), timeout=2.0)
+    finally:
+        await facade.shutdown_core_v2()
+
+
+@pytest.mark.asyncio
+async def test_heartbeat_during_passive_reattach_preserves_mark_when_acp_connect_fails(
+    tmp_path: Path,
+) -> None:
+    """When passive reattach has a live IDLE actor while durable row is still STOPPED,
+    a concurrent heartbeat must inspect the Host (not strip the mark) even if ACP connect fails."""
+    connect_entered = asyncio.Event()
+    release_connect = asyncio.Event()
+
+    class _FailingConnectDriver(_Driver):
+        def __init__(self, connected: ConnectedHost, sent: list[tuple[str, str]]) -> None:
+            super().__init__(connected, sent)
+            self.acp_client = None  # type: ignore[assignment]
+
+        async def connect(self, *, adopt: bool = False) -> str:
+            connect_entered.set()
+            await release_connect.wait()
+            raise RuntimeError("acp connect failed")
+
+    host = _InspectableHost(turn_in_flight=True, turn_tracking_reliable=True)
+    sid = "v2-reattach-race"
+    transport = _Transport(
+        live_regs=[HostRegistration(sid, _LAUNCH_A, 52000, 4242, 10, _BOOT_ID)]
+    )
+
+    async def _attach(_h: str, _p: int, _reg: HostRegistration, _target: Any) -> _Attachment:
+        return _Attachment(client=host)
+
+    reg = SessionRegistryStore(tmp_path / "reg-reattach-race.db")
+    reg.upsert(
+        session_id=sid,
+        venue_id="local:test",
+        secret_hex="ab" * 32,
+        cwd=str(tmp_path),
+        state=SessionState.STOPPED,
+        launch_id=_LAUNCH_A,
+        acp_session_id=f"acp-{sid}",
+        background_recovery_enabled=True,
+        metadata={"name": sid, "target": {"type": "local", "cwd": str(tmp_path)}},
+    )
+    engine = SessionEngine(
+        tmp_path / "ops-reattach-race.db",
+        reconciler=RegistrationReconciler(attach_fn=_attach),
+        driver_factory=lambda conn: _FailingConnectDriver(conn, []),
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=_LegacyStub(),
+        engine=engine,
+        registry=reg,
+        transport_factory=lambda _sid, _m: transport,
+        enabled=True,
+    )
+    try:
+        reattach_task = asyncio.create_task(facade.reattach_session_hosts(remote_recovery_timeout=5.0))
+        await asyncio.wait_for(connect_entered.wait(), timeout=2.0)
+
+        # Durable row is still STOPPED while live actor is IDLE and ACP connect is pending.
+        rec = facade._registry.get(sid)
+        assert rec is not None and rec.state is SessionState.STOPPED
+        await facade.refresh_host_reapable()
+        assert host.inspect_calls >= 1
+        assert sid in facade._adopted_hosts
+
+        # ACP connect fails -> no client mark installed, yet _adopted_hosts remains intact!
+        release_connect.set()
+        assert await reattach_task == 1
+        assert sid in facade._adopted_hosts
+        view = facade.get_session(sid)
+        assert view is not None and view.status is SessionStatus.RUNNING
     finally:
         await facade.shutdown_core_v2()

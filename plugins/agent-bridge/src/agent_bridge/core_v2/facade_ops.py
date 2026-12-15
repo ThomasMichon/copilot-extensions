@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from .facade import CoreV2SessionFacade
 
 log = logging.getLogger("agent-bridge.core-v2.facade")
+_monotonic = time.monotonic
 
 
 class _FacadeOpsMixin:
@@ -534,7 +535,7 @@ class _FacadeOpsMixin:
         """Passively rediscover/reattach persisted ``core_v2`` sessions plus legacy hosts."""
         facade = cast("CoreV2SessionFacade", self)
         budget = max(0.0, float(remote_recovery_timeout))
-        deadline = time.monotonic() + budget
+        deadline = _monotonic() + budget
         eligible = []
         for record in facade._registry.list_all():
             sid = record.session_id
@@ -557,7 +558,7 @@ class _FacadeOpsMixin:
         async def _reattach_one(record: Any) -> bool:
             sid = record.session_id
             try:
-                remaining = deadline - time.monotonic()
+                remaining = deadline - _monotonic()
                 if remaining <= 0.0:
                     return False
                 actor = await facade._ensure_actor_for_record(record)
@@ -569,7 +570,7 @@ class _FacadeOpsMixin:
                     return False
                 facade._adopted_hosts.add(sid)
                 acp_sid: str | None = None
-                rem_connect = deadline - time.monotonic()
+                rem_connect = deadline - _monotonic()
                 if rem_connect > 0.0:
                     with contextlib.suppress(Exception):
                         acp_sid = await asyncio.wait_for(
@@ -601,7 +602,7 @@ class _FacadeOpsMixin:
             )
             reattached += sum(1 for item in outcomes if item is True)
             if reattached > 0:
-                remaining_budget = max(0.0, deadline - time.monotonic())
+                remaining_budget = max(0.0, deadline - _monotonic())
                 if remaining_budget > 0.0:
                     from .adopted_reconcile import inspect_adopted_hosts_due
 
@@ -616,7 +617,7 @@ class _FacadeOpsMixin:
             params = inspect.signature(legacy_reattach).parameters
             fwd: dict[str, Any] = {}
             if "remote_recovery_timeout" in params:
-                fwd["remote_recovery_timeout"] = max(0.0, deadline - time.monotonic())
+                fwd["remote_recovery_timeout"] = max(0.0, deadline - _monotonic())
             if "claim_hosts" in params:
                 fwd["claim_hosts"] = claim_hosts
             if "recover_cold" in params:

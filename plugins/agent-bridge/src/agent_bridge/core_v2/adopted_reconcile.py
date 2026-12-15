@@ -187,10 +187,12 @@ async def inspect_adopted_hosts_due(
             or facade._is_starting(sid, actor=actor)
         ):
             continue
-        if rec is None or rec.state is SessionState.STOPPED:
+        if rec is None:
             clear_adopted_turn_mark(facade, sid, client=client)
             continue
         if actor is None:
+            if rec.state is SessionState.STOPPED:
+                clear_adopted_turn_mark(facade, sid, client=client)
             continue
         if actor.snapshot().state is SessionState.STOPPED:
             clear_adopted_turn_mark(facade, sid, client=client)
