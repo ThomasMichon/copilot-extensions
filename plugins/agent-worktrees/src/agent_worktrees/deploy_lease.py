@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 from pathlib import Path
+import secrets
 import shutil
 import time
 from typing import Any
@@ -143,8 +144,15 @@ def _snapshot_live_lease_claims(rec_path: Path) -> list[str]:
     return [c.ref for c in record.resources if c.kind == DEPLOY_LEASE_CLAIM_KIND and c.is_live]
 
 
-def _release_specific_claim_refs(wt_id: str, rec_path: Path, refs: list[str]) -> list[str]:
-    """Release only the explicitly listed claim ``refs`` on ``wt_id``."""
+def _release_specific_claim_refs(
+    wt_id: str, rec_path: Path, refs: list[str], *, strict: bool = False,
+) -> list[str]:
+    """Release only the explicitly listed claim ``refs`` on ``wt_id``.
+
+    Treats ``not_found`` as idempotent. When ``strict=True``, raises
+    :class:`DeployLeaseError` on any other claim-release refusal (such as a busy
+    record or reserved handoff) rather than silently reporting success.
+    """
     if not rec_path.is_file() or not refs:
         return []
     released: list[str] = []
@@ -163,9 +171,34 @@ def _release_specific_claim_refs(wt_id: str, rec_path: Path, refs: list[str]) ->
                 "session_id": claim_history.current_session_id(),
             },
         )
-        if not res.get("error"):
+        err = res.get("error")
+        if not err:
             released.append(ref)
+        elif err == "not_found":
+            continue
+        elif strict:
+            raise DeployLeaseError(
+                f"Failed to settle {DEPLOY_LEASE_CLAIM_KIND} claim {ref} on {wt_id}: "
+                f"{res.get('message') or err}"
+            )
     return released
+
+
+def _confirm_lease_still_owned_after_journal(
+    suite_root: Path,
+    *,
+    wt_id: str,
+    rec_path: Path,
+    published: PromotedFootprintLease,
+) -> None:
+    """After journaling outside the lock, verify ``published`` is still active; otherwise settle its obsolete claim."""
+    with promoted_lease_lock(suite_root):
+        current = read_promoted_footprint_lease(suite_root)
+    if current is None or current.lease_id != published.lease_id:
+        _release_specific_claim_refs(wt_id, rec_path, [claim_ref_for_lease(published.lease_id)], strict=True)
+        raise DeployLeaseError(
+            f"Deploy lease {published.lease_id} was released or superseded before claim journaling completed"
+        )
 
 
 def _rollback_lease_write(
@@ -429,57 +462,83 @@ def _cmd_acquire(args: argparse.Namespace) -> int:
             output.info(f"[dry-run] Would {plan['planned_action']} deploy lease for {owner_ref} -> {staging_dir} ({ttl_seconds / 3600:g}h)")
         return 0
 
+    build_dir: Path | None = None
+    displaced_staging: Path | None = None
     if do_promote and src_checkout is not None and source_commit is not None:
-        promotion_result = _run_local_promotion(
-            source_checkout=src_checkout,
-            staging_dir=staging_dir,
-            commit=source_commit,
-            source_policy=getattr(args, "source_policy", "seasoned-public"),
-            uv=getattr(args, "uv", None),
-        )
+        # Build into an isolated per-attempt sibling outside the lease lock so a rejected
+        # caller can never overwrite an incumbent worktree's active staging directory.
+        staging_dir.parent.mkdir(parents=True, exist_ok=True)
+        build_dir = staging_dir.parent / f".{staging_dir.name}.build-{secrets.token_hex(6)}"
+        try:
+            promotion_result = _run_local_promotion(
+                source_checkout=src_checkout,
+                staging_dir=build_dir,
+                commit=source_commit,
+                source_policy=getattr(args, "source_policy", "seasoned-public"),
+                uv=getattr(args, "uv", None),
+            )
+            _ops.validate_complete_promoted_footprint(build_dir, error_type=DeployLeaseError)
+        except Exception:
+            if build_dir.exists():
+                shutil.rmtree(build_dir, ignore_errors=True)
+            raise
 
     displaced_prior: PromotedFootprintLease | None = None
     expired_self_lease_id: str | None = None
     prior_for_rollback: PromotedFootprintLease | None = None
-    # Validate staging_dir AND publish the lease inside the same promoted_lease_lock critical
-    # section so a concurrent `release --prune-staging` cannot delete staging_dir between
-    # validation and lease publication.
-    with promoted_lease_lock(suite_root):
-        prior = read_promoted_footprint_lease(suite_root)
-        prior_for_rollback = prior
-        same_owner = prior is not None and _owner_matches(prior, owner_ref, wt_id)
-        if prior is not None and not prior.is_expired() and not same_owner and not force:
-            raise DeployLeaseError(
-                f"Deploy lease is already held by {prior.owner_ref} "
-                f"(lease_id={prior.lease_id}, expires {prior.expires_at}); pass --force to take over"
+    # Admit ownership, install any staged build, validate staging_dir, AND publish the lease
+    # inside the same promoted_lease_lock critical section so concurrent acquire/prune cannot race.
+    try:
+        with promoted_lease_lock(suite_root):
+            prior = read_promoted_footprint_lease(suite_root)
+            prior_for_rollback = prior
+            same_owner = prior is not None and _owner_matches(prior, owner_ref, wt_id)
+            if prior is not None and not prior.is_expired() and not same_owner and not force:
+                raise DeployLeaseError(
+                    f"Deploy lease is already held by {prior.owner_ref} "
+                    f"(lease_id={prior.lease_id}, expires {prior.expires_at}); pass --force to take over"
+                )
+            if build_dir is not None:
+                displaced_staging = _ops.publish_staged_build(
+                    build_dir, staging_dir, error_type=DeployLeaseError,
+                )
+                build_dir = None
+            validated = _ops.validate_complete_promoted_footprint(staging_dir, error_type=DeployLeaseError)
+            if source_commit is None:
+                source_commit = validated.source_commit
+            if prior is not None and same_owner and prior.is_expired():
+                expired_self_lease_id = prior.lease_id
+            if prior is not None and not same_owner:
+                displaced_prior = prior
+            reuse_id = prior.lease_id if (same_owner and prior is not None and not prior.is_expired()) else None
+            reuse_acquired = prior.acquired_at if reuse_id is not None and prior is not None else None
+            lease = write_promoted_footprint_lease(
+                path=validated.footprint_root,
+                owner_ref=owner_ref,
+                worktree_id=wt_id,
+                ttl_seconds=ttl_seconds,
+                root=suite_root,
+                lease_id=reuse_id,
+                acquired_at=reuse_acquired,
+                worktree_path=record.worktree_path or None,
+                source_commit=source_commit,
+                reason=reason,
             )
-        validated = _ops.validate_complete_promoted_footprint(staging_dir, error_type=DeployLeaseError)
-        if source_commit is None:
-            source_commit = validated.source_commit
-        if prior is not None and same_owner and prior.is_expired():
-            expired_self_lease_id = prior.lease_id
-        if prior is not None and not same_owner:
-            displaced_prior = prior
-        reuse_id = prior.lease_id if (same_owner and prior is not None and not prior.is_expired()) else None
-        reuse_acquired = prior.acquired_at if reuse_id is not None and prior is not None else None
-        lease = write_promoted_footprint_lease(
-            path=validated.footprint_root,
-            owner_ref=owner_ref,
-            worktree_id=wt_id,
-            ttl_seconds=ttl_seconds,
-            root=suite_root,
-            lease_id=reuse_id,
-            acquired_at=reuse_acquired,
-            worktree_path=record.worktree_path or None,
-            source_commit=source_commit,
-            reason=reason,
-        )
+    finally:
+        if build_dir is not None and build_dir.exists():
+            shutil.rmtree(build_dir, ignore_errors=True)
+        if displaced_staging is not None and displaced_staging.exists():
+            shutil.rmtree(displaced_staging, ignore_errors=True)
 
     try:
         _journal_lease_claim(wt_id, rec_path, lease)
     except Exception:
         _rollback_lease_write(suite_root, published=lease, prior=prior_for_rollback)
         raise
+
+    _confirm_lease_still_owned_after_journal(
+        suite_root, wt_id=wt_id, rec_path=rec_path, published=lease,
+    )
 
     # Only settle displaced or expired prior claims AFTER replacement claim journaling succeeded,
     # and outside the file lock.
@@ -613,6 +672,10 @@ def _cmd_renew(args: argparse.Namespace) -> int:
         _rollback_lease_write(suite_root, published=renewed, prior=prior)
         raise
 
+    _confirm_lease_still_owned_after_journal(
+        suite_root, wt_id=wt_id, rec_path=rec_path, published=renewed,
+    )
+
     superseded: dict[str, Any] | None = None
     if displaced_prior is not None:
         displaced_refs = _best_effort_release_displaced_claim(displaced_prior)
@@ -702,7 +765,9 @@ def _cmd_release(args: argparse.Namespace) -> int:
             # No lease file existed under lock -> all snapshotted caller claims are stale and safe to settle.
             refs_to_release_on_caller = list(snapshotted_claims)
 
-    released_claims = _release_specific_claim_refs(wt_id, rec_path, refs_to_release_on_caller)
+    released_claims = _release_specific_claim_refs(
+        wt_id, rec_path, refs_to_release_on_caller, strict=True,
+    )
     if released_lease is not None and not _owner_matches(released_lease, owner_ref, wt_id):
         released_claims.extend(_best_effort_release_displaced_claim(released_lease))
 

@@ -25,6 +25,7 @@ from plugin_resolve import (
     promoted_lease_lock,
     resolve_promoted_marketplace_override,
 )
+from plugin_resolve.promoted_override import hold_promoted_footprint_read_lease
 
 from . import promoted_footprint_overlay as pfo
 
@@ -120,41 +121,86 @@ def validate_complete_promoted_footprint(
     *,
     error_type: type[RuntimeError] = RuntimeError,
 ) -> PromotedMarketplaceOverride:
-    """Validate both marketplace AND Manager application/wheel completeness before leasing."""
-    validated = resolve_promoted_marketplace_override(explicit=staging_dir)
-    if validated is None:
-        raise error_type(f"Staging directory {staging_dir} is not a valid promoted footprint")
-    manifest_path = validated.footprint_root / "promoted-footprint.json"
-    if manifest_path.is_file():
-        try:
-            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            raise error_type(f"Cannot read promoted-footprint.json in {staging_dir}: {exc}") from exc
-        content_root = validated.generation_root
-        wheels_rel = manifest.get("wheels_dir")
-        if not isinstance(wheels_rel, str) or not wheels_rel.strip():
-            raise error_type(
-                f"Staging footprint {staging_dir} is missing required wheels_dir for Manager updates"
-            )
-        wheels_path = validated.footprint_root / wheels_rel
-        if not _is_ordinary_dir(wheels_path) or not wheels_path.resolve().is_relative_to(content_root.resolve()):
-            raise error_type(
-                f"Staging footprint {staging_dir} wheels_dir is missing or outside footprint: {wheels_path}"
-            )
-        apps = manifest.get("apps")
-        if not isinstance(apps, list) or not apps:
-            raise error_type(
-                f"Staging footprint {staging_dir} must declare a non-empty apps list for Manager updates"
-            )
-        for app in apps:
-            if not isinstance(app, str) or not app.strip() or "/" in app or "\\" in app or app in {".", ".."}:
-                raise error_type(f"Staging footprint {staging_dir} declares invalid app name: {app!r}")
-            candidates = (content_root / "apps" / app, content_root / "footprint" / "apps" / app)
-            if not any(_is_ordinary_dir(cand) and cand.resolve().is_relative_to(content_root.resolve()) for cand in candidates):
+    """Hold the shared footprint read lock and validate marketplace + apps + wheels completeness."""
+    with hold_promoted_footprint_read_lease(staging_dir):
+        validated = resolve_promoted_marketplace_override(explicit=staging_dir)
+        if validated is None:
+            raise error_type(f"Staging directory {staging_dir} is not a valid promoted footprint")
+        manifest_path = validated.footprint_root / "promoted-footprint.json"
+        if manifest_path.is_file():
+            try:
+                manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError) as exc:
+                raise error_type(f"Cannot read promoted-footprint.json in {staging_dir}: {exc}") from exc
+            content_root = validated.generation_root
+            wheels_rel = manifest.get("wheels_dir")
+            if not isinstance(wheels_rel, str) or not wheels_rel.strip():
                 raise error_type(
-                    f"Staging footprint {staging_dir} is missing declared application directory for {app!r}"
+                    f"Staging footprint {staging_dir} is missing required wheels_dir for Manager updates"
                 )
-    return validated
+            wheels_path = validated.footprint_root / wheels_rel
+            if not _is_ordinary_dir(wheels_path) or not wheels_path.resolve().is_relative_to(content_root.resolve()):
+                raise error_type(
+                    f"Staging footprint {staging_dir} wheels_dir is missing or outside footprint: {wheels_path}"
+                )
+            apps = manifest.get("apps")
+            if not isinstance(apps, list) or not apps:
+                raise error_type(
+                    f"Staging footprint {staging_dir} must declare a non-empty apps list for Manager updates"
+                )
+            for app in apps:
+                if not isinstance(app, str) or not app.strip() or "/" in app or "\\" in app or app in {".", ".."}:
+                    raise error_type(f"Staging footprint {staging_dir} declares invalid app name: {app!r}")
+                candidates = (content_root / "apps" / app, content_root / "footprint" / "apps" / app)
+                if not any(_is_ordinary_dir(cand) and cand.resolve().is_relative_to(content_root.resolve()) for cand in candidates):
+                    raise error_type(
+                        f"Staging footprint {staging_dir} is missing declared application directory for {app!r}"
+                    )
+        return validated
+
+
+def publish_staged_build(
+    build_dir: Path,
+    staging_dir: Path,
+    *,
+    error_type: type[RuntimeError] = RuntimeError,
+) -> Path | None:
+    """Atomically install an isolated ``build_dir`` into ``staging_dir`` after ownership admission.
+
+    Returns the displaced previous directory path (renamed to a hidden sibling) for cleanup
+    after releasing locks, or ``None`` if ``staging_dir`` did not previously exist.
+    """
+    staging_dir.parent.mkdir(parents=True, exist_ok=True)
+    displaced: Path | None = None
+    if staging_dir.exists():
+        modules = load_footprint_liveness_modules()
+        if modules is not None:
+            fs_mod, _lv_mod = modules
+            with fs_mod.hold_footprint_lease(staging_dir, exclusive=True, deadline=time.monotonic() + 5.0):
+                displaced = staging_dir.parent / f".{staging_dir.name}.replaced-{secrets.token_hex(4)}"
+                os.replace(str(staging_dir), str(displaced))
+                try:
+                    os.replace(str(build_dir), str(staging_dir))
+                except Exception as exc:
+                    try:
+                        os.replace(str(displaced), str(staging_dir))
+                    except OSError:
+                        pass
+                    raise error_type(f"Failed to install staged footprint into {staging_dir}: {exc}") from exc
+            return displaced
+        displaced = staging_dir.parent / f".{staging_dir.name}.replaced-{secrets.token_hex(4)}"
+        os.replace(str(staging_dir), str(displaced))
+        try:
+            os.replace(str(build_dir), str(staging_dir))
+        except Exception as exc:
+            try:
+                os.replace(str(displaced), str(staging_dir))
+            except OSError:
+                pass
+            raise error_type(f"Failed to install staged footprint into {staging_dir}: {exc}") from exc
+        return displaced
+    os.replace(str(build_dir), str(staging_dir))
+    return None
 
 
 def resolve_git_head(checkout: Path, error_type: type[RuntimeError]) -> str:

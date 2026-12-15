@@ -904,6 +904,12 @@ def promoted_acquisition_contexts(
         # so acquisition never reads a mutating target or silently falls back to GitHub.
         override = stack.enter_context(resolve_leased_promoted_marketplace_override())
         if override is None:
+            # When a temporary lease expired or was released and no standing override exists,
+            # retire ledger-owned checkout overlays before payload acquisition so updates do
+            # not read an expired or pruned staging marketplace (preserving operator edits).
+            for raw_ctx in dict.fromkeys(contexts):
+                if raw_ctx is not None and raw_ctx.is_dir():
+                    sync_checkout_overlay(raw_ctx, override=None, ensure_trust=False)
             yield {}
             return
         try:

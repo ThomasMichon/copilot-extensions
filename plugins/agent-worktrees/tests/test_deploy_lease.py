@@ -462,4 +462,109 @@ def test_standing_override_protection_nested_prune_windows_argv_and_interleaving
     assert descendant_standing.is_dir()
 
 
+def test_post_journal_recheck_strict_release_isolated_promote_and_overlay_retirement(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import promoted_footprint_overlay as pfo
+    from plugin_resolve import write_promoted_footprint_lease
 
+    _tracking_dir, path_a, _path_b = _setup_worktrees(tmp_path, monkeypatch)
+    suite_root = tmp_path / "suite"
+    suite_root.mkdir()
+    staging = _make_footprint(suite_root / "worktree-footprints" / "wt-a", commit="1" * 40)
+
+    # 1. Post-journal ownership recheck: if lease is removed/replaced before claim_add finishes,
+    #    acquire MUST settle its own obsolete claim and fail cleanly (never leaving a stranding claim).
+    real_dispatch = claims_cli._dispatch_claim
+
+    def _race_release_during_journal(verb: str, payload: dict[str, Any]) -> dict[str, Any]:
+        res = real_dispatch(verb, payload)
+        if verb == "claim_add":
+            (suite_root / PROMOTED_LEASE_FILE_NAME).unlink(missing_ok=True)
+        return res
+
+    monkeypatch.setattr(claims_cli, "_dispatch_claim", _race_release_during_journal)
+    rc_race, res_race = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc_race == 1 and "released or superseded" in res_race["error"]
+    assert all(not c.is_unsettled for c in tracking.load_record(path_a).resources)
+
+    # 2. Strict claim-release error: if claim_release returns rejected (busy record), release MUST fail.
+    monkeypatch.setattr(claims_cli, "_dispatch_claim", real_dispatch)
+    rc_ok, _ = _run_cli(
+        ["acquire", "--worktree", "wt-a", "--staging-dir", str(staging), "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc_ok == 0
+    monkeypatch.setattr(
+        claims_cli,
+        "_dispatch_claim",
+        lambda verb, payload: {"error": "rejected", "message": "owner worktree is busy"} if verb == "claim_release" else real_dispatch(verb, payload),
+    )
+    rc_busy, res_busy = _run_cli(
+        ["release", "--worktree", "wt-a", "--suite-root", str(suite_root), "--json"],
+        capsys,
+    )
+    assert rc_busy == 1 and "owner worktree is busy" in res_busy["error"]
+    monkeypatch.setattr(claims_cli, "_dispatch_claim", real_dispatch)
+
+    # 3. Isolated promote build: while wt-b runs --promote against shared staging, wt-a acquires
+    #    staging first -> wt-b's admission is rejected and wt-a's footprint is NEVER overwritten!
+    (staging / "incumbent-marker.txt").write_text("wt-a-intact\n", encoding="utf-8")
+    fake_src = tmp_path / "src-ce"
+    (fake_src / "tools").mkdir(parents=True)
+    (fake_src / "tools" / "local_promoted_footprint.py").write_text("# fake\n", encoding="utf-8")
+
+    def _sim_promote(**kwargs: Any) -> dict[str, Any]:
+        build_target: Path = kwargs["staging_dir"]
+        assert build_target != staging  # isolated sibling, NOT shared staging!
+        _make_footprint(build_target, commit="9" * 40)
+        # Simulate wt-a winning the lease while wt-b's build was in progress.
+        write_promoted_footprint_lease(
+            path=staging, owner_ref="host-a/demo-repo/wt-a", worktree_id="wt-a", ttl_seconds=600.0, root=suite_root,
+        )
+        return {"action": "promoted"}
+
+    monkeypatch.setattr(deploy_lease, "_run_local_promotion", _sim_promote)
+    rc_clobber, res_clobber = _run_cli(
+        [
+            "acquire", "--worktree", "wt-b", "--staging-dir", str(staging),
+            "--source-checkout", str(fake_src), "--commit", "9" * 40,
+            "--suite-root", str(suite_root), "--json",
+        ],
+        capsys,
+    )
+    assert rc_clobber == 1 and "already held" in res_clobber["error"]
+    assert (staging / "incumbent-marker.txt").read_text(encoding="utf-8") == "wt-a-intact\n"
+
+    # 4. Overlay retirement on lease expiry/release with no standing override:
+    #    promoted_acquisition_contexts() retires ledger-owned settings.local.json before acquisition.
+    checkout = tmp_path / "managed-checkout"
+    (checkout / ".git" / "info").mkdir(parents=True)
+    (checkout / ".git" / "info" / "exclude").write_text("", encoding="utf-8")
+    settings_local = checkout / ".github" / "copilot" / "settings.local.json"
+    settings_local.parent.mkdir(parents=True)
+    settings_local.write_text(json.dumps({"customKey": "keep-me"}), encoding="utf-8")
+
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    monkeypatch.setattr(
+        "plugin_resolve.promoted_override.default_override_root", lambda: suite_root,
+    )
+    # Stamp overlay while wt-a lease is active.
+    sync_active = pfo.sync_checkout_overlay(checkout, suite_root=suite_root, ensure_trust=False)
+    assert sync_active["action"] == "updated"
+    stamped = json.loads(settings_local.read_text(encoding="utf-8"))
+    assert "copilot-extensions" in stamped["extraKnownMarketplaces"]
+    assert stamped["customKey"] == "keep-me"
+
+    # Remove lease (no standing override) -> promoted_acquisition_contexts MUST retire the ledger-owned overlay!
+    (suite_root / PROMOTED_LEASE_FILE_NAME).unlink()
+    with pfo.promoted_acquisition_contexts([checkout], fallback_resolver=lambda: None) as ctx_map:
+        assert ctx_map == {}
+    retired = json.loads(settings_local.read_text(encoding="utf-8"))
+    assert "extraKnownMarketplaces" not in retired
+    assert retired["customKey"] == "keep-me"
