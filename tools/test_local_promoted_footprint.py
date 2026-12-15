@@ -2096,4 +2096,93 @@ def test_darwin_lease_checks_batch_and_cache_parent_ps_lookups(
     assert ps_calls[0][0] == "ps"
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Linux /proc cgroup and mountinfo checks")
+def test_host_containerd_and_podman_services_do_not_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Host systemd containerd.service / podman.service daemons must not be misclassified as containers."""
+    assert not producer_linux._cgroup_indicates_container("0::/system.slice/containerd.service\n")
+    assert not producer_linux._cgroup_indicates_container("0::/system.slice/docker.service\n")
+    assert not producer_linux._cgroup_indicates_container("0::/system.slice/podman.service\n")
+    assert not producer_linux._cgroup_indicates_container("0::/system.slice/podman-auto-update.service\n")
+    assert producer_linux._cgroup_indicates_container("0::/system.slice/docker-6b37de88.scope\n")
+    assert producer_linux._cgroup_indicates_container("0::/docker/6b37de88\n")
+    assert producer_linux._cgroup_indicates_container("0::/kubepods.slice/cri-containerd-abc.scope\n")
+    assert producer_linux._cgroup_indicates_container("0::/containerd/default/abc\n")
+    assert producer_linux._cgroup_indicates_container(
+        "0::/user.slice/user-1001.slice/user@1001.service/user.slice/libpod-deadbeef.scope/container\n"
+    )
+    assert producer_linux._cgroup_indicates_container("0::/podman/deadbeef\n")
+
+    output = tmp_path / "promoted"
+    output.mkdir()
+    st = output.resolve().stat()
+    dev_id = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
+    candidates = frozenset({"gen-retired"})
+
+    fake_proc = tmp_path / "proc"
+    (fake_proc / "self").mkdir(parents=True)
+    (fake_proc / "self" / "cgroup").write_text("0::/user.slice/user-1001.slice\n", encoding="utf-8")
+    (fake_proc / "self" / "mountinfo").write_text(
+        f"10 1 {dev_id} / / rw - ext4 /dev/sda rw\n", encoding="utf-8",
+    )
+
+    # Root-owned host containerd & containerd-shim processes share the host root mount
+    # and have unreadable environ / ns/pid for unprivileged callers.
+    for pid_str, comm in (("744", "containerd"), ("7595", "containerd-shim"), ("7600", "podman")):
+        p = fake_proc / pid_str
+        p.mkdir()
+        svc = "podman.service" if comm == "podman" else "containerd.service"
+        (p / "cgroup").write_text(f"0::/system.slice/{svc}\n", encoding="utf-8")
+        (p / "stat").write_text(f"{pid_str} ({comm}) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 100 0 0\n", encoding="utf-8")
+        (p / "status").write_text(f"Name:\t{comm}\nUid:\t0\t0\t0\t0\nCapEff:\t000001ffffffffff\nNSpid:\t{pid_str}\n", encoding="utf-8")
+        (p / "mountinfo").write_text(f"10 1 {dev_id} / / rw - ext4 /dev/sda rw\n", encoding="utf-8")
+        (p / "environ").write_bytes(b"")
+        (p / "cmdline").write_bytes(comm.encode("utf-8") + b"\0")
+        (p / "ns").mkdir()
+
+    # Container process transitioning to zombie (mountinfo raises EINVAL, stat reports Z).
+    p_z = fake_proc / "7777"
+    p_z.mkdir()
+    (p_z / "cgroup").write_text("0::/system.slice/docker-deadbeef.scope\n", encoding="utf-8")
+    (p_z / "stat").write_text("7777 (git) Z 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 200 0 0\n", encoding="utf-8")
+    (p_z / "status").write_text("Name:\tgit\nUid:\t0\t0\t0\t0\nNSpid:\t7777\t42\n", encoding="utf-8")
+    (p_z / "mountinfo").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(producer_linux, "linux_proc_matches_uid", lambda _e, _d, _u: False)
+
+    real_open = Path.open
+    real_readlink = os.readlink
+
+    def fake_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.parent in {fake_proc / "744", fake_proc / "7595", fake_proc / "7600"} and self.name == "environ":
+            raise PermissionError(errno.EACCES, "root host daemon")
+        if self == p_z / "mountinfo":
+            raise OSError(errno.EINVAL, "Invalid argument")
+        return real_open(self, *args, **kwargs)
+
+    def fake_readlink(path: Any, *args: Any, **kwargs: Any) -> Any:
+        text = os.fsdecode(path)
+        if text.endswith("/ns/pid") and any(f"/{pid}/ns/pid" in text for pid in ("744", "7595", "7600")):
+            raise PermissionError(errno.EACCES, "root host daemon ns/pid")
+        return real_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open)
+    monkeypatch.setattr(os, "readlink", fake_readlink)
+
+    # 1. Host containerd/podman services must NOT fail-closed live_process_generations.
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == frozenset()
+
+    # 2. Host containerd/podman services must NOT mark foreign PID namespace index inconclusive.
+    inconclusive, _ns_index = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive is False
+
+    # 3. Direct check: zombie container mountinfo EINVAL is treated as exited (mount_ok=True, no mounts).
+    fp_mount = (dev_id, output.resolve().as_posix())
+    assert producer_linux._linux_container_mount_prefixes(p_z, fp_mount) == (True, (), set())
+
+
+
 

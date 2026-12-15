@@ -14,7 +14,15 @@ _LINUX_SYSTEM_DAEMON_COMMS = frozenset({
     "dbus-daemon", "polkitd", "gnome-keyring-d",
     "sudo", "su", "passwd", "pkexec",
 })
-_CONTAINER_CGROUP_TOKENS = ("docker-", "/docker/", "containerd", "kubepods", "podman", "libpod")
+_CONTAINER_SCOPE_PREFIXES = (
+    "docker-",
+    "cri-containerd-",
+    "containerd-",
+    "podman-",
+    "libpod-",
+    "libpod_",
+)
+_CONTAINER_DIR_SEGMENTS = frozenset({"docker", "containerd", "podman", "libpod"})
 
 
 def is_exited_error(error: OSError) -> bool:
@@ -135,6 +143,25 @@ def _linux_proc_status_meta(proc_dir: Path) -> tuple[set[int], bool, str, tuple[
     return (uids, has_caps, name, nspids)
 
 
+def _cgroup_indicates_container(cgroup_text: str) -> bool:
+    """Return True when a ``/proc/<pid>/cgroup`` body denotes a container rather than a host service."""
+    for raw_line in cgroup_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(":", 2)
+        cgroup_path = parts[2] if len(parts) == 3 else line
+        segments = [seg for seg in cgroup_path.split("/") if seg]
+        for idx, seg in enumerate(segments):
+            if seg.endswith(".service"):
+                continue
+            if seg.startswith(_CONTAINER_SCOPE_PREFIXES) or "kubepods" in seg:
+                return True
+            if seg in _CONTAINER_DIR_SEGMENTS and idx + 1 < len(segments):
+                return True
+    return False
+
+
 def _linux_in_foreign_container(proc_dir: Path, self_in_container: bool) -> bool:
     if self_in_container:
         return False
@@ -142,7 +169,7 @@ def _linux_in_foreign_container(proc_dir: Path, self_in_container: bool) -> bool
         cgroup = (proc_dir / "cgroup").read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return any(token in cgroup for token in _CONTAINER_CGROUP_TOKENS)
+    return _cgroup_indicates_container(cgroup)
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
@@ -211,7 +238,18 @@ def _linux_container_mount_prefixes(
     )
     try:
         lines = (proc_dir / "mountinfo").read_text(encoding="utf-8", errors="replace").splitlines()
-    except OSError:
+    except OSError as error:
+        if is_exited_error(error):
+            return (True, (), set())
+        if error.errno == errno.EINVAL:
+            try:
+                pid = int(proc_dir.name)
+            except ValueError:
+                pid = -1
+            if pid > 0:
+                recheck = read_linux_proc_stat(pid, proc_root=proc_dir.parent)
+                if recheck is None or recheck[0] in {"Z", "X", "x"}:
+                    return (True, (), set())
         return (False, (), set())
     if not lines:
         return (False, (), set())
@@ -302,7 +340,7 @@ def build_foreign_pid_namespace_index(
     self_in_container = False
     try:
         self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace")
-        self_in_container = any(token in self_cgroup for token in _CONTAINER_CGROUP_TOKENS)
+        self_in_container = _cgroup_indicates_container(self_cgroup)
     except OSError:
         pass
 
@@ -392,7 +430,7 @@ def linux_process_generations(
     self_in_container = False
     try:
         self_cgroup = (proc_root / "self" / "cgroup").read_text(encoding="utf-8", errors="replace")
-        self_in_container = any(token in self_cgroup for token in _CONTAINER_CGROUP_TOKENS)
+        self_in_container = _cgroup_indicates_container(self_cgroup)
     except OSError:
         pass
     footprint_mount: tuple[str, str] | None = None
