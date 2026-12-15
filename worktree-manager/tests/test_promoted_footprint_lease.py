@@ -47,6 +47,19 @@ def _make_local_footprint(root: Path, *, commit: str) -> Path:
         }),
         encoding="utf-8",
     )
+    (gen / pf.LOCAL_MANIFEST_NAME).write_text(
+        json.dumps({
+            "schema": pf.LOCAL_MANIFEST_SCHEMA,
+            "version": pf.LOCAL_MANIFEST_VERSION,
+            "kind": "local-promotion",
+            "source_commit": commit,
+            "source_tree": "b" * 40,
+            "apps": ["agent-worktrees"],
+            "wheels_dir": "wheels",
+            "marketplace_dir": "marketplace",
+        }),
+        encoding="utf-8",
+    )
     return root
 
 
@@ -155,6 +168,7 @@ def test_standalone_promoted_footprint_import_and_symlinked_absent_override(tmp_
 def test_runtime_source_prepare_locks_active_worktree_lease_footprint(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from collections.abc import Iterator
     from contextlib import contextmanager
     from worktree_manager import runtime_source_prepare as rsp
 
@@ -186,14 +200,18 @@ def test_runtime_source_prepare_locks_active_worktree_lease_footprint(
     class _FakeFS:
         @staticmethod
         @contextmanager
-        def hold_footprint_lease(path: Path, *, exclusive: bool = False, deadline: float | None = None):
+        def hold_footprint_lease(
+            path: Path, *, exclusive: bool = False, deadline: float | None = None,
+        ) -> Iterator[Path]:
             assert exclusive is False
             locked_paths.append(path.resolve())
             yield path
 
         @staticmethod
         @contextmanager
-        def hold_generation_lease(folder: Path, generation_dir: str, *, deadline: float | None = None):
+        def hold_generation_lease(
+            folder: Path, generation_dir: str, *, deadline: float | None = None,
+        ) -> Iterator[Path]:
             yield folder / generation_dir
 
     monkeypatch.setattr(rsp, "_load_local_promoted_fs", lambda _tool: _FakeFS)

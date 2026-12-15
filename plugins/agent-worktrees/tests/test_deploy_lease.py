@@ -311,11 +311,12 @@ def test_deploy_lease_dry_run_project_routing_handoff_and_prune_guards(
     # Forced renew by wt-b that fails claim journaling MUST restore wt-a's exact lease AND preserve wt-a's claim.
     real_dispatch = claims_cli._dispatch_claim
     displaced_calls: list[str] = []
-    monkeypatch.setattr(
-        deploy_lease,
-        "_best_effort_release_displaced_claim",
-        lambda prior: displaced_calls.append(prior.lease_id) or [f"deploy-lease:{prior.lease_id}"],
-    )
+
+    def _record_displaced(prior: Any) -> list[str]:
+        displaced_calls.append(prior.lease_id)
+        return [f"deploy-lease:{prior.lease_id}"]
+
+    monkeypatch.setattr(deploy_lease, "_best_effort_release_displaced_claim", _record_displaced)
     monkeypatch.setattr(
         claims_cli,
         "_dispatch_claim",

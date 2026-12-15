@@ -18,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Callable
 
 import agent_procutil
 
-from . import promoted_footprint
+from . import _promoted_footprint_lease, promoted_footprint
 from .runtime_application_inputs import prepare_application_inputs as prepare_application_inputs
 
 
@@ -251,7 +251,7 @@ def resolve_leased_promoted_override(
     else:
         cfg_root = promoted_footprint.default_override_root() if root is None else Path(root)
         try:
-            raw_path = promoted_footprint._lease.read_active_lease_path(
+            raw_path = _promoted_footprint_lease.read_active_lease_path(
                 cfg_root, error_type=promoted_footprint.PromotedFootprintError,
             )
         except (OSError, promoted_footprint.PromotedFootprintError):
