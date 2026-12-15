@@ -6,6 +6,8 @@ from collections.abc import Callable, Mapping
 import logging
 import os
 from pathlib import Path
+import subprocess
+import time
 from typing import Any
 
 from . import __version__
@@ -47,29 +49,42 @@ def _close_prebind_reservation(
         return False, None
 
 
-def _stop_pinned_identity(pid: int, birth: str) -> bool:
+def _stop_pinned_identity(
+    pid: int, birth: str, *, deadline: float | None = None,
+) -> bool:
     """Stop a pinned process gracefully, escalating to hard stop only while identity matches."""
     from agent_procutil._daemon_instance_identity import identity_state, stop_identity
 
+    def _budget(cap: float) -> float:
+        if deadline is None:
+            return cap
+        return max(0.0, min(cap, deadline - time.monotonic()))
+
+    if deadline is not None and time.monotonic() >= deadline:
+        return bool(identity_state(pid, birth) in {"dead", "reused"})
     try:
-        if stop_identity(pid, birth, timeout=3.0, graceful=True):
+        if stop_identity(pid, birth, timeout=_budget(3.0), graceful=True):
             return True
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
         pass
     observed = identity_state(pid, birth)
     if observed in {"dead", "reused"}:
         return True
     if observed != "matching":
         return False
+    if deadline is not None and time.monotonic() >= deadline:
+        return False
     try:
-        if stop_identity(pid, birth, timeout=2.0, graceful=False):
+        if stop_identity(pid, birth, timeout=_budget(2.0), graceful=False):
             return True
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired):
         pass
     return bool(identity_state(pid, birth) in {"dead", "reused"})
 
 
-def _settle_registration_child_row(registry_root: Path, row: Mapping[str, Any]) -> bool:
+def _settle_registration_child_row(
+    registry_root: Path, row: Mapping[str, Any], *, deadline: float | None = None,
+) -> bool:
     """Identity-bound retirement and receipt settlement for one dead-launcher child."""
     from agent_procutil._daemon_instance_identity import identity_state
     from agent_procutil.daemon_instances import DaemonInstanceReceipt, cleanup_instance
@@ -103,7 +118,7 @@ def _settle_registration_child_row(registry_root: Path, row: Mapping[str, Any]) 
         return True
     if observed != "matching":
         return False
-    if not _stop_pinned_identity(child_pid, child_birth):
+    if not _stop_pinned_identity(child_pid, child_birth, deadline=deadline):
         return False
     if isinstance(instance_id, str) and instance_id:
         try:
@@ -113,7 +128,9 @@ def _settle_registration_child_row(registry_root: Path, row: Mapping[str, Any]) 
     return True
 
 
-def _settle_orphaned_registration_children(admission: Any) -> bool:
+def _settle_orphaned_registration_children(
+    admission: Any, *, deadline: float | None = None,
+) -> bool:
     """Retire any orphaned registration child whose predecessor supervisor is dead."""
     from agent_procutil._daemon_instance_identity import identity_state
     from agent_procutil.daemon_instances import inspect_instances
@@ -130,6 +147,7 @@ def _settle_orphaned_registration_children(admission: Any) -> bool:
         rows = inspect_instances(registry_root)
     except (OSError, RuntimeError, ValueError):
         return False
+    effective_deadline = time.monotonic() + 15.0 if deadline is None else deadline
     install_root = _path_name(Path(admission.root).resolve(strict=False))
     root_supervisors: set[tuple[str, str]] = set()
     for row in rows:
@@ -170,13 +188,17 @@ def _settle_orphaned_registration_children(admission: Any) -> bool:
             continue
         if identity_state(launcher_pid, launcher_birth) not in {"dead", "reused"}:
             continue
-        if not _settle_registration_child_row(registry_root, row):
+        if not _settle_registration_child_row(registry_root, row, deadline=effective_deadline):
             all_settled = False
     return all_settled
 
 
 def _retire_predecessor_registration_children(
-    registry_root: Path, holder_pid: int, holder_birth: str,
+    registry_root: Path,
+    holder_pid: int,
+    holder_birth: str,
+    *,
+    deadline: float | None = None,
 ) -> bool:
     """Retire registration children natively attributed to the retired predecessor."""
     from agent_procutil.daemon_instances import inspect_instances
@@ -194,7 +216,7 @@ def _retire_predecessor_registration_children(
             or row.get("launcher_birth") != holder_birth
         ):
             continue
-        if not _settle_registration_child_row(registry_root, row):
+        if not _settle_registration_child_row(registry_root, row, deadline=deadline):
             all_retired = False
     return all_retired
 
@@ -205,6 +227,8 @@ def retire_superseded_predecessor(
     old_version: str,
     holder_pid: int,
     holder_start_token: str,
+    *,
+    deadline: float | None = None,
 ) -> bool:
     """Identity-scoped fallback retirement for a verified superseded supervisor."""
     from agent_procutil._daemon_instance_identity import identity_state
@@ -251,11 +275,13 @@ def retire_superseded_predecessor(
         or process_start_token(holder_pid) != holder_start_token
     ):
         return False
-    if not _stop_pinned_identity(holder_pid, birth):
+    if not _stop_pinned_identity(holder_pid, birth, deadline=deadline):
         return False
     if registry_root is None:
         registry_root = default_registry_root()
-    return _retire_predecessor_registration_children(registry_root, holder_pid, birth)
+    return _retire_predecessor_registration_children(
+        registry_root, holder_pid, birth, deadline=deadline,
+    )
 
 
 def unconfirmed_readiness_detail(

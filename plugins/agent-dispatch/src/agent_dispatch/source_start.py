@@ -853,6 +853,7 @@ def ensure_supervisor(
                     fallback_attempted = True
                     fallback_retired = retire_superseded_predecessor(
                         root, scope, status["runtime_version"], pid, birth,
+                        deadline=deadline,
                     )
                     if fallback_retired:
                         deadline = max(

@@ -329,7 +329,7 @@ def test_ensure_supervisor_non_cooperating_predecessor_uses_bounded_identity_fal
     )
 
     def fake_retire(
-        _root: Path, _scope: str, old_ver: str, pid: int, token: str,
+        _root: Path, _scope: str, old_ver: str, pid: int, token: str, **_kwargs: Any,
     ) -> bool:
         retire_calls.append((old_ver, pid, token))
         if outcome == "takeover-ready":

@@ -743,3 +743,77 @@ def test_settle_registration_child_row_rechecks_identity_after_concurrent_stop(
         assert ok is False
         assert calls == [True]
         assert cleaned == []
+
+
+def test_stop_pinned_identity_handles_windows_timeout_expired_and_escalates(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """On Windows, stop_identity() can raise subprocess.TimeoutExpired; both stop
+    attempts must catch it so identity rechecking and hard-stop escalation still run."""
+    import subprocess
+    from agent_dispatch import supervisor_source_takeover as takeover
+    from agent_procutil import _daemon_instance_identity
+
+    calls: list[bool] = []
+    monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda _pid, _birth: "matching")
+
+    def fake_stop(_pid: int, _birth: str, timeout: float = 5.0, *, graceful: bool = False) -> bool:
+        calls.append(graceful)
+        if graceful:
+            raise subprocess.TimeoutExpired(["python"], timeout)
+        return True
+
+    monkeypatch.setattr(_daemon_instance_identity, "stop_identity", fake_stop)
+    assert takeover._stop_pinned_identity(801, "child-birth-1") is True
+    assert calls == [True, False]
+
+
+def test_child_retirement_respects_shared_takeover_deadline(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Child retirement must clamp waits to the shared takeover deadline and stop
+    issuing new stop_identity() calls once the deadline expires."""
+    import time
+    from agent_dispatch import supervisor_source_takeover as takeover
+    from agent_procutil import _daemon_instance_identity, daemon_instances
+
+    registry = tmp_path / "registry"
+    clock = [100.0]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(daemon_instances, "inspect_instances", lambda _root: [
+        {
+            "instance_id": "3" * 32,
+            "service": "agent-dispatch-registration",
+            "state": "running",
+            "launcher_pid": "700",
+            "launcher_birth": "old-birth",
+            "pid": "801",
+            "birth": "child-birth-1",
+        },
+        {
+            "instance_id": "4" * 32,
+            "service": "agent-dispatch-registration",
+            "state": "running",
+            "launcher_pid": "700",
+            "launcher_birth": "old-birth",
+            "pid": "802",
+            "birth": "child-birth-2",
+        },
+    ])
+    monkeypatch.setattr(_daemon_instance_identity, "identity_state", lambda _pid, _birth: "matching")
+    observed_calls: list[tuple[int, float, bool]] = []
+
+    def slow_stop(pid: int, _birth: str, timeout: float = 5.0, *, graceful: bool = False) -> bool:
+        observed_calls.append((pid, timeout, graceful))
+        # Simulate consuming the entire remaining budget during the first child's stop.
+        clock[0] += timeout
+        return False
+
+    monkeypatch.setattr(_daemon_instance_identity, "stop_identity", slow_stop)
+    ok = takeover._retire_predecessor_registration_children(
+        registry, 700, "old-birth", deadline=102.0,
+    )
+    assert ok is False
+    # Only child 801's graceful stop ran, clamped to 2.0s (not 3.0s); once clock reached 102.0,
+    # neither hard-stop escalation nor child 802 was signalled past the deadline.
+    assert observed_calls == [(801, 2.0, True)]
