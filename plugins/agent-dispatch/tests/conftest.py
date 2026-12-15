@@ -84,6 +84,12 @@ def _isolate_discovery(
     # by the overlay immediately before `_config.load_config()` ran. Point it
     # at an empty tmp dir so the overlay always finds no file and no-ops.
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(tmp_path / "install"))
+    # Isolate daemon-instance pruning from the OS user's real registry and reset
+    # the module debounce timer between tests (an explicit test override still wins).
+    monkeypatch.setenv("COPILOT_EXTENSIONS_DAEMON_REGISTRY", str(tmp_path / "daemon-instances"))
+    from agent_dispatch import diagnostic_logs as _dispatch_diagnostic_logs
+
+    monkeypatch.setattr(_dispatch_diagnostic_logs, "_next_instance_prune", 0.0)
     for var in (
         "AGENT_DISPATCH_ENDPOINT",
         "AGENT_DISPATCH_WINDOWS_RUN_DIR",

@@ -81,8 +81,7 @@ from .supervisor_registration import (  # noqa: F401 -- re-exported below
     ProcHandle,
     ReconcileSummary,
     SELF_UPDATE_EXIT_CODE,
-    SubprocessLauncher,
-    UnsupportedKind,
+    SubprocessLauncher, UnsupportedKind, settle_exited_registration_instance,
     _SELF_UPDATE_DEFAULT_COOLDOWN_S,
     _SELF_UPDATE_DEFAULT_POLL_S,
     _is_connection_error,
@@ -1619,6 +1618,8 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     return False
         if source_withdrawing and proc is not None and proc.poll() is None:
             return False
+        if proc is not None and proc.poll() is not None:
+            settle_exited_registration_instance(proc)
         self._units.pop(rid, None)
         self._unmanaged_health_futures.pop(rid, None)
         self._managed_health_futures.pop(rid, None)

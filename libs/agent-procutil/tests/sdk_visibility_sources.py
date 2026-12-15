@@ -24,7 +24,7 @@ PACKAGE_FILES = (
     "_daemon_instance_cli.py", "_daemon_instance_clock.py", "_daemon_instance_identity.py",
     "_daemon_instance_io.py",
     "_daemon_instance_linux.py", "_daemon_instance_native.py", "_daemon_instance_owner.py",
-    "_daemon_instance_reconcile.py", "_daemon_instance_records.py",
+    "_daemon_instance_prune.py", "_daemon_instance_reconcile.py", "_daemon_instance_records.py",
     "_daemon_instance_shell.py", "_daemon_instance_shell_windows.py",
     "_daemon_instance_store.py", "_darwin_caller_owned.py", "_interactive_groups.py",
     "_interactive_session.py", "_interactive_terminal.py", "_interpreter.py",
