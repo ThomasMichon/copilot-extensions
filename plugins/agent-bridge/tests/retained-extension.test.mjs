@@ -309,10 +309,13 @@ async function load(selected, version = 50, {
       },
     },
     "./announce.mjs": { firstLoadThisSession: () => false },
-    "./bridge-endpoint.mjs": { makeBridgeEndpoint: () => ({
-      ep: endpointState, call,
-      refresh: () => { endpointState.token = bridgeReady ? "synthetic-secret" : null; },
-    }) },
+    "./bridge-endpoint.mjs": {
+      makeBridgeEndpoint: () => ({
+        ep: endpointState, call,
+        refresh: () => { endpointState.token = bridgeReady ? "synthetic-secret" : null; },
+      }),
+      resolveBridgeConfigDir: () => process.cwd(),
+    },
     "./metadata.mjs": {
       processIdentity: () => ({ pid: 102, process_started_at: 1 }),
       resolveMachineAsync: async () => "synthetic",

@@ -34,6 +34,7 @@ _ENV_KEYS = (
     "COPILOT_HOME",
     "AGENT_HOME",
     "AGENT_WORKTREES_HOME",
+    "AGENT_BRIDGE_INSTALL_DIR",
     "AGENT_BRIDGE_CONFIG_DIR",
     "AGENT_BRIDGE_PROVIDERS_DIR",
     "AGENT_BRIDGE_COLD_STORE_PROVIDERS_DIR",
@@ -87,7 +88,9 @@ def _base_watch_paths(registry_dir: Path) -> list[Path]:
     elif os.environ.get("AGENT_HOME"):
         reg_dir = Path(os.environ["AGENT_HOME"]).expanduser() / ".agent-worktrees"
     else:
-        reg_dir = Path.home() / ".agent-worktrees"
+        from .install_paths import worktrees_registry_dir
+
+        reg_dir = worktrees_registry_dir()
     paths.append(reg_dir / "repos.yaml")
     paths.append(reg_dir / "projects.yaml")
     return paths

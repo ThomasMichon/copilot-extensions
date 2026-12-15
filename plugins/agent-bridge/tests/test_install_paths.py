@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from pathlib import Path
+
+import pytest
+
 from agent_bridge import config
 from agent_bridge import elevated
 from agent_bridge import provider_sources
@@ -12,10 +16,14 @@ from agent_bridge.install_paths import (
     installation_suffix,
     scheduled_task_name,
     systemd_unit_name,
+    uses_application_install_dir,
+    worktrees_registry_dir,
 )
 
 
-def test_scoped_installations_derive_distinct_local_roots(monkeypatch, tmp_path):
+def test_scoped_installations_derive_distinct_local_roots(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
     first = tmp_path / "install-a"
     second = tmp_path / "install-b"
     for name in (
@@ -65,3 +73,21 @@ def test_scoped_installations_derive_distinct_local_roots(monkeypatch, tmp_path)
     assert {
         key for key in first_paths if first_paths[key] != second_paths[key]
     } == set(first_paths)
+
+
+def test_application_footprint_install_dir_and_worktrees_registry_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setattr("pathlib.Path.home", lambda: home)
+    app_root = home / ".copilot-extensions" / "apps" / "agent-bridge"
+    legacy_root = home / ".agent-bridge"
+    cell_root = home / ".copilot-extensions" / "marketplaces" / "demo" / "plugins" / "agent-bridge"
+    custom_root = tmp_path / "custom"
+
+    assert uses_application_install_dir(app_root) is True
+    assert worktrees_registry_dir(app_root) == home / ".copilot-extensions" / "registry"
+
+    for non_app in (legacy_root, cell_root, custom_root, home / ".copilot-extensions" / "apps" / "other"):
+        assert uses_application_install_dir(non_app) is False
+        assert worktrees_registry_dir(non_app) == home / ".agent-worktrees"
