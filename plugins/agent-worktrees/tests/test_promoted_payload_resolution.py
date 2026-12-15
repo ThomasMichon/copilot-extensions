@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import errno
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -88,20 +89,31 @@ def _make_stale_installed_plugins(copilot_home: Path, plugins: dict[str, str]) -
 
 
 def _rw_lock_free(footprint_root: Path) -> bool:
-    if sys.platform == "win32":
-        return False
-    import fcntl
-
     lock_path = footprint_root.parent / f".{footprint_root.name}.rw.lock"
-    with lock_path.open("a+b") as stream:
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            os.lseek(fd, 1 << 30, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError:
+                return False
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            return True
+        import fcntl
+
         try:
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
             if exc.errno in {errno.EACCES, errno.EAGAIN}:
                 return False
             raise
-        fcntl.flock(stream.fileno(), fcntl.LOCK_UN)
+        fcntl.flock(fd, fcntl.LOCK_UN)
         return True
+    finally:
+        os.close(fd)
 
 
 def test_dispatch_update_resolves_promoted_payloads_over_stale_installed_plugins(
@@ -366,8 +378,7 @@ def test_promoted_scope_holds_read_lease_blocking_concurrent_promotion(
     )
     assert rc == 0
     assert observed_free_inside == [False]
-    if sys.platform != "win32":
-        assert _rw_lock_free(footprint) is True
+    assert _rw_lock_free(footprint) is True
 
 
 def test_two_repository_plan_portfolio_resolves_and_retains_target_repo_b_lease(
@@ -488,8 +499,7 @@ def test_two_repository_plan_portfolio_resolves_and_retains_target_repo_b_lease(
     )
     assert rc == 0
     assert observed_b_lock_after_plan == [False]
-    if sys.platform != "win32":
-        assert _rw_lock_free(footprint_b) is True
+    assert _rw_lock_free(footprint_b) is True
 
     # Reverse direction: enclosing scope is repo B (selects B), nested repo C (no local marketplace) uses machine default A.
     repo_c = tmp_path / "repo-c"
@@ -799,16 +809,29 @@ def test_global_target_uses_acquired_context_and_acquisition_holds_target_b_leas
     )
     assert rc_acq == 0
     assert b_free_during_acq == [False, False]
-    if sys.platform != "win32":
-        assert _rw_lock_free(footprint_b) is True
+    assert _rw_lock_free(footprint_b) is True
 
-    # 1b. Missing (non-None) checkout falls back to repo B -> B's read lease is still held during acquisition!
+    # 1b. Missing (non-None) checkout falls back to repo B -> B's read lease is held during acquisition
+    # AND planning for that same missing checkout reuses B instead of drifting back to machine footprint A.
     missing_checkout = tmp_path / "deleted-checkout"
-    with pfo.promoted_acquisition_contexts([missing_checkout], fallback_resolver=lambda: repo_b) as ctx_map:
-        assert ctx_map[missing_checkout] == repo_b
+
+    def _standalone_missing_checkout() -> int:
+        with pfo.promoted_acquisition_contexts([missing_checkout], fallback_resolver=lambda: repo_b) as ctx_map:
+            assert ctx_map[missing_checkout] == repo_b
+            assert _rw_lock_free(footprint_b) is False
         assert _rw_lock_free(footprint_b) is False
-    if sys.platform != "win32":
-        assert _rw_lock_free(footprint_b) is True
+        step = update_runtime_plan.plan_registered(
+            "agent-dispatch", "linux", force=False, gate_context=missing_checkout
+        )
+        assert step.payload == (footprint_b / "marketplace" / "plugins" / "agent-dispatch").resolve()
+        assert step.target_version == "0.28.9-dev1"
+        return 0
+
+    rc_missing = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_missing_checkout
+    )
+    assert rc_missing == 0
+    assert _rw_lock_free(footprint_b) is True
 
     # 2. Enclosing scope is repo B; user-global target (gate_context=None) acquired via fallback repo A
     # plans against A (NOT invocation repo B).

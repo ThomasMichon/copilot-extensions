@@ -899,7 +899,7 @@ def promoted_acquisition_contexts(
     from contextlib import ExitStack, suppress
     from ._promoted_payload import (
         acquire_promoted_override, lease_acquisition_targets,
-        materialize_leased_context, record_global_acquisition_override,
+        materialize_leased_context, record_acquisition_overrides,
     )
 
     with ExitStack() as stack:
@@ -935,10 +935,9 @@ def promoted_acquisition_contexts(
                 stack=stack, materialize_fn=materialize_acquisition_context,
             ) for raw_ctx in unique_contexts
         }
-        if None in mapping:
-            record_global_acquisition_override(
-                mapping[None], fallback=fallback, target_overrides=target_overrides,
-            )
+        record_acquisition_overrides(
+            mapping, fallback=fallback, target_overrides=target_overrides,
+        )
         yield mapping
 
 

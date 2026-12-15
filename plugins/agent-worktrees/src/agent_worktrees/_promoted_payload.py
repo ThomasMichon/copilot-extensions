@@ -47,6 +47,9 @@ class _ScopeEntry:
     external_overrides: dict[str, PromotedMarketplaceOverride] = field(
         default_factory=dict
     )
+    acquired_overrides: dict[str, PromotedMarketplaceOverride] = field(
+        default_factory=dict
+    )
     cell_active_cache: dict[str, bool] = field(default_factory=dict)
 
 
@@ -254,12 +257,16 @@ def promoted_marketplace_scope(
     parent_externals = (
         existing.external_overrides if same_parent and existing is not None else None
     )
+    parent_acquired = (
+        existing.acquired_overrides if same_parent and existing is not None else None
+    )
     parent_cell_cache = (
         existing.cell_active_cache if same_parent and existing is not None else None
     )
     with contextlib.ExitStack() as local_stack:
         lease_stack = parent_leases if parent_leases is not None else local_stack
         externals = parent_externals if parent_externals is not None else {}
+        acquired_map = parent_acquired if parent_acquired is not None else {}
         if same_parent and existing is not None:
             machine_override = existing.machine_override
             global_override = existing.global_override
@@ -270,13 +277,17 @@ def promoted_marketplace_scope(
             global_override = machine_override
         override = machine_override
         if override is not None and repo_dir is not None:
-            override = _lease_repo_override(
-                repo_dir,
-                machine_override=override,
-                suite_root=suite_root,
-                lease_stack=lease_stack,
-                externals=externals,
-            )
+            recorded = acquired_map.get(_lexical_path(repo_dir))
+            if recorded is not None:
+                override = recorded
+            else:
+                override = _lease_repo_override(
+                    repo_dir,
+                    machine_override=override,
+                    suite_root=suite_root,
+                    lease_stack=lease_stack,
+                    externals=externals,
+                )
         token = _ACTIVE_SCOPE.set(
             _ScopeEntry(
                 key=key,
@@ -287,6 +298,7 @@ def promoted_marketplace_scope(
                 global_override=global_override,
                 leases=lease_stack,
                 external_overrides=externals,
+                acquired_overrides=acquired_map,
                 cell_active_cache=(
                     parent_cell_cache if parent_cell_cache is not None else {}
                 ),
@@ -398,23 +410,33 @@ def materialize_leased_context(
     )
 
 
-def record_global_acquisition_override(
-    effective_context: Path | None,
+def record_acquisition_overrides(
+    mapping: dict[Path | None, Path | None],
     *,
     fallback: Path | None = None,
     target_overrides: dict[str, PromotedMarketplaceOverride],
 ) -> None:
-    """Propagate the effective override materialized for global (`None`) targets to planning."""
+    """Propagate every target context's acquired override to subsequent planning."""
     entry = _ACTIVE_SCOPE.get()
     if entry is None:
         return
-    for candidate in (effective_context, fallback):
-        if candidate is not None:
-            matched = target_overrides.get(_lexical_path(candidate))
-            if matched is not None:
-                entry.global_override = matched
-                return
-    entry.global_override = entry.machine_override
+    for raw_ctx, effective_ctx in mapping.items():
+        matched: PromotedMarketplaceOverride | None = None
+        candidates: tuple[Path | None, ...] = (
+            (effective_ctx, fallback)
+            if raw_ctx is None or not raw_ctx.is_dir()
+            else (effective_ctx, raw_ctx)
+        )
+        for candidate in candidates:
+            if candidate is not None:
+                matched = target_overrides.get(_lexical_path(candidate))
+                if matched is not None:
+                    break
+        selected = matched if matched is not None else entry.machine_override
+        if raw_ctx is None:
+            entry.global_override = selected
+        elif selected is not None:
+            entry.acquired_overrides[_lexical_path(raw_ctx)] = selected
 
 
 def scoped_promoted_plugin_dir(
