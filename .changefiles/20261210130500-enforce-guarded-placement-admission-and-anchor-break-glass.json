@@ -1,0 +1,9 @@
+{
+  "comment": "Enforce atomic active/last-assigned placement admission and explicit anchor break-glass guards on session creation",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

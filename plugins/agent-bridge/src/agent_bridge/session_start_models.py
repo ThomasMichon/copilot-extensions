@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import Field, model_validator
 
@@ -24,9 +24,19 @@ class StartSessionRequest(PreferenceRequestFields):
     provider_instance: bool = False  # explicit keyed provider-native creation, never a worktree
     worktree_writer: WorktreeWriterRequirement | None = None
     dispatch_origin: DispatchSessionOrigin | None = None
+    anchor_direct: bool = False
+    anchor_break_glass: Literal["direct-anchor", "additional-anchor"] | None = None
 
     @model_validator(mode="after")
     def require_provider_creation_key(self) -> StartSessionRequest:
+        if self.anchor_break_glass is not None and not self.anchor_direct:
+            raise ValueError("anchor_break_glass requires explicit anchor_direct selection")
+        if self.anchor_direct and self.anchor_break_glass is None:
+            raise ValueError(
+                "anchor_direct requires scoped anchor_break_glass ('direct-anchor' or 'additional-anchor')",
+            )
+        if self.anchor_direct and (self.creation_key is not None or self.provider_instance):
+            raise ValueError("anchor_direct cannot combine with keyed workspace or provider-instance creation")
         if self.dispatch_origin is not None and (
             not self.creation_key or not self.worktree_id or self.provider_instance
             or self.target_dir is not None or self.remote_session_id is not None

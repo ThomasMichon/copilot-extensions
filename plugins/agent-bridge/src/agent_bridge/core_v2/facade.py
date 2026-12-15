@@ -562,9 +562,7 @@ class CoreV2SessionFacade(
                 if isinstance(value, (str, int, float, bool)) or value is None:
                     meta.setdefault(key, value)
 
-            if session_id is not None:
-                sid = session_id
-            elif effective_key is not None:
+            if effective_key is not None:
                 create_payload = {
                     "target": serialized_target,
                     "agent_name": agent_name,
@@ -586,8 +584,13 @@ class CoreV2SessionFacade(
                     ),
                 }
                 sid = resolve_keyed_create_id(
-                    self._registry, effective_key, create_payload, f"v2-{uuid.uuid4().hex[:12]}",
+                    self._registry,
+                    effective_key,
+                    create_payload,
+                    session_id or f"v2-{uuid.uuid4().hex[:12]}",
                 )
+            elif session_id is not None:
+                sid = session_id
             else:
                 sid = f"v2-{uuid.uuid4().hex[:12]}"
 
@@ -616,28 +619,51 @@ class CoreV2SessionFacade(
                 reserved_ws_key = ws_key
                 reserved_sid = sid
 
-            await self._check_hosting_policy(effective_target, operation="launch")
+            from agent_bridge.placement_locality import (
+                ensure_v2_local_placement_admitted,
+                finalize_v2_local_placement_reservation,
+            )
 
-            record = await self._register_prepared_session(sid, meta, effective_cwd)
-            if permission_callback is not None:
-                self._permission_callbacks[sid] = permission_callback
-                if not record.metadata.get("requires_manual_permission"):
-                    self._registry.merge_metadata(sid, {"requires_manual_permission": True})
-                    record = self._require_record(sid)
+            direct_local_reserved_sid: str | None = None
+            direct_local_succeeded = False
+            try:
+                if effective_target.type == "local":
+                    direct_local_reserved_sid = await ensure_v2_local_placement_admitted(
+                        self,
+                        effective_target,
+                        sid=sid,
+                        agent_name=agent_name,
+                        caller_id=caller_id,
+                        caller_session_id=caller_session_id,
+                        replace_session_id=replace_session_id,
+                    )
+                await self._check_hosting_policy(effective_target, operation="launch")
 
-            with self._starting_scope(sid):
-                actor = await self._ensure_actor_for_record(record)
-                self._sync_transport_permission_posture(sid)
-                await actor.ensure(dedup_key=effective_key)
-                acp_sid = await self._connect_driver_if_supported(actor, adopt=False)
-                self._sync_record(
-                    actor.snapshot(),
-                    acp_session_id=acp_sid,
-                    background_recovery_enabled=True,
+                record = await self._register_prepared_session(sid, meta, effective_cwd)
+                if permission_callback is not None:
+                    self._permission_callbacks[sid] = permission_callback
+                    if not record.metadata.get("requires_manual_permission"):
+                        self._registry.merge_metadata(sid, {"requires_manual_permission": True})
+                        record = self._require_record(sid)
+
+                with self._starting_scope(sid):
+                    actor = await self._ensure_actor_for_record(record)
+                    self._sync_transport_permission_posture(sid)
+                    await actor.ensure(dedup_key=effective_key)
+                    acp_sid = await self._connect_driver_if_supported(actor, adopt=False)
+                    self._sync_record(
+                        actor.snapshot(),
+                        acp_session_id=acp_sid,
+                        background_recovery_enabled=True,
+                    )
+                direct_local_succeeded = True
+                self._schedule_pending_drain(sid)
+                self._schedule_managed_message_drain(sid)
+                return self._view_from_record(self._require_record(sid), snapshot=actor.snapshot())
+            finally:
+                finalize_v2_local_placement_reservation(
+                    self, direct_local_reserved_sid, succeeded=direct_local_succeeded,
                 )
-            self._schedule_pending_drain(sid)
-            self._schedule_managed_message_drain(sid)
-            return self._view_from_record(self._require_record(sid), snapshot=actor.snapshot())
         finally:
             if (
                 reserved_ws_key is not None
@@ -845,6 +871,9 @@ class CoreV2SessionFacade(
         self._flush_meta_patches_sync()
         final_view = self._view_from_record(self._require_record(sid), snapshot=snap)
         final_view.status = SessionStatus.ENDED
+        db = self._legacy_db()
+        if db is not None and callable(getattr(db, "delete_session", None)):
+            db.delete_session(sid, release_ownership=True)
         self._registry.remove_session(sid)
         self._engine.unregister_session(sid)
         self._transports.pop(sid, None)
@@ -857,10 +886,6 @@ class CoreV2SessionFacade(
         self._pending_meta_patches.pop(sid, None)
         self._crossed_thresholds.pop(sid, None)
         self._adopted_hosts.discard(sid)
-        db = self._legacy_db()
-        if db is not None and callable(getattr(db, "delete_session", None)):
-            with contextlib.suppress(Exception):
-                db.delete_session(sid)
         return final_view
 
     async def end_session(

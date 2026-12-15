@@ -815,6 +815,7 @@ class Session:
         self.subscriber_count = 0
         self.event_log: EventLog | None = None
         self.acp_session_id: str | None = None
+        self.successor_id: str | None = None
         # Effective per-session MCP configuration for any within-daemon fresh
         # recreation. Deliberately in-memory only: MCP definitions may contain
         # launch credentials and must not be serialized into sessions.db.

@@ -31,7 +31,7 @@ class SessionStartClientMixin(_Base):
         from .startup_observation import current
 
         send = self._request
-        body = ()
+        body: tuple[dict[str, Any], ...] = ()
         if worktree_writer is not None:
             from .acquisition_contract import WorktreeWriterRequirement
             from .client_protocol_floor import protocol_floored_request
@@ -69,10 +69,15 @@ class SessionStartClientMixin(_Base):
                     allow_retry=False,
                 ) or {},
             )
+        if retained_recovery is not None:
+            return send(
+                "POST", f"/api/v1/sessions/{session_id}/resume", *body,
+                request_timeout=request_timeout,
+                allow_retry=False,
+            ) or {}
         return send(
             "POST", f"/api/v1/sessions/{session_id}/resume", *body,
             request_timeout=request_timeout,
-            **({"allow_retry": False} if retained_recovery is not None else {}),
         ) or {}
 
     def start_session(
@@ -101,6 +106,8 @@ class SessionStartClientMixin(_Base):
         remote_session_id: str | None = None,
         worktree_writer: dict[str, Any] | None = None,
         dispatch_origin: dict[str, Any] | None = None,
+        anchor_direct: bool = False,
+        anchor_break_glass: str | None = None,
     ) -> dict[str, Any]:
         """POST /api/v1/sessions
 
@@ -180,7 +187,7 @@ class SessionStartClientMixin(_Base):
         elif creation_prompt is not None:
             raise ValueError("creation_prompt requires creation_key")
         from .protocol import TARGET_PREFERENCES_PROTOCOL_VERSION
-        from .session_preferences import SOURCE_ENV, CONTEXT_ENV, SOURCES
+        from agent_remote_driver.session_preferences import CONTEXT_ENV, SOURCE_ENV, SOURCES
 
         selected_source = preference_source if preference_source is not None else (env or {}).get(SOURCE_ENV)
         if selected_source is not None and selected_source not in SOURCES:
@@ -241,6 +248,17 @@ class SessionStartClientMixin(_Base):
             from .dispatch_origin import CAPABILITY as ORIGIN_CAPABILITY
 
             capabilities[ORIGIN_CAPABILITY] = 1
+        if anchor_direct or anchor_break_glass is not None:
+            from .placement_admission import CAPABILITY as PLACEMENT_CAPABILITY
+
+            if not anchor_direct or anchor_break_glass not in ("direct-anchor", "additional-anchor"):
+                raise ValueError(
+                    "anchor_direct and anchor_break_glass ('direct-anchor' or 'additional-anchor') "
+                    "must be supplied together",
+                )
+            body["anchor_direct"] = True
+            body["anchor_break_glass"] = anchor_break_glass
+            capabilities[PLACEMENT_CAPABILITY] = 1
         if capabilities:
             from .client_protocol_floor import protocol_floored_request
             from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
