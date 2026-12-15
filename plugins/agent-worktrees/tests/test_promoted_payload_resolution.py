@@ -1010,7 +1010,11 @@ def test_none_repo_scope_global_override_settings_json_pin_isolated_b_and_invent
 
     # 2. When a B-pinned checkout cannot be used directly (forced read_repo_settings failure during
     #    materialization), the isolated fallback directory must be stamped with B, NOT machine footprint A.
-    orig_read = _promoted_payload.read_repo_settings
+    from plugin_resolve import read_repo_settings as orig_read
+    from plugin_resolve.promoted_override import (
+        resolve_leased_promoted_marketplace_override as orig_lease,
+    )
+
     read_calls = 0
 
     def _fail_second_read(repo_dir: Path) -> object:
@@ -1059,7 +1063,6 @@ def test_none_repo_scope_global_override_settings_json_pin_isolated_b_and_invent
         },
     )
     lease_calls = 0
-    orig_lease = _promoted_payload.resolve_leased_promoted_marketplace_override
 
     def _counting_lease(*args: object, **kwargs: object) -> object:
         nonlocal lease_calls
