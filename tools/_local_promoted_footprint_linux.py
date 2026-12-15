@@ -23,6 +23,17 @@ _CONTAINER_SCOPE_PREFIXES = (
     "libpod_",
 )
 _CONTAINER_DIR_SEGMENTS = frozenset({"docker", "containerd", "podman", "libpod"})
+_CONTAINER_SERVICE_TOKENS = ("docker", "containerd", "podman", "libpod")
+_HOST_CONTAINER_RUNTIME_COMMS = frozenset({
+    "containerd",
+    "containerd-shim",
+    "dockerd",
+    "docker-proxy",
+    "podman",
+    "conmon",
+    "runc",
+    "crun",
+})
 
 
 def is_exited_error(error: OSError) -> bool:
@@ -162,14 +173,55 @@ def _cgroup_indicates_container(cgroup_text: str) -> bool:
     return False
 
 
-def _linux_in_foreign_container(proc_dir: Path, self_in_container: bool) -> bool:
+def _cgroup_has_container_service_unit(cgroup_text: str) -> bool:
+    for raw_line in cgroup_text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        parts = line.split(":", 2)
+        cgroup_path = parts[2] if len(parts) == 3 else line
+        for seg in cgroup_path.split("/"):
+            if seg.endswith(".service") and any(tok in seg for tok in _CONTAINER_SERVICE_TOKENS):
+                return True
+    return False
+
+
+def _linux_proc_comm(
+    proc_dir: Path,
+    status_meta: tuple[set[int], bool, str, tuple[int, ...]] | None,
+) -> str | None:
+    if status_meta is not None and status_meta[2]:
+        return status_meta[2]
+    try:
+        comm = (proc_dir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        return comm or None
+    except OSError:
+        return None
+
+
+def _linux_in_foreign_container(
+    proc_dir: Path,
+    self_in_container: bool,
+    *,
+    status_meta: tuple[set[int], bool, str, tuple[int, ...]] | None = None,
+) -> bool:
     if self_in_container:
         return False
     try:
         cgroup = (proc_dir / "cgroup").read_text(encoding="utf-8", errors="replace")
     except OSError:
-        return False
-    return _cgroup_indicates_container(cgroup)
+        cgroup = ""
+    if cgroup and _cgroup_indicates_container(cgroup):
+        return True
+    meta = _linux_proc_status_meta(proc_dir) if status_meta is None else status_meta
+    # A process with multiple NSpid entries lives in a nested child PID namespace
+    # (e.g. `podman run --cgroups=disabled` launched under an arbitrary `.service` unit).
+    if meta is not None and len(meta[3]) > 1:
+        return True
+    if cgroup and _cgroup_has_container_service_unit(cgroup):
+        comm = _linux_proc_comm(proc_dir, meta)
+        return comm not in _HOST_CONTAINER_RUNTIME_COMMS
+    return False
 
 
 def _unescape_mountinfo_path(raw: str) -> str:
@@ -364,7 +416,7 @@ def build_foreign_pid_namespace_index(
             continue
         meta = _linux_proc_status_meta(proc_dir)
         if meta is None or not meta[3]:
-            if _linux_in_foreign_container(proc_dir, self_in_container):
+            if _linux_in_foreign_container(proc_dir, self_in_container, status_meta=meta):
                 inconclusive = True
             continue
         inner_pid = meta[3][-1]

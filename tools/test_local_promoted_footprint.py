@@ -2100,7 +2100,11 @@ def test_darwin_lease_checks_batch_and_cache_parent_ps_lookups(
 def test_host_containerd_and_podman_services_do_not_fail_closed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Host systemd containerd.service / podman.service daemons must not be misclassified as containers."""
+    """Host systemd containerd.service / podman.service daemons must not be misclassified as containers,
+    while service-owned `--cgroups=disabled` containers remain detected in both scans."""
+    if sys.platform == "win32":
+        return
+
     assert not producer_linux._cgroup_indicates_container("0::/system.slice/containerd.service\n")
     assert not producer_linux._cgroup_indicates_container("0::/system.slice/docker.service\n")
     assert not producer_linux._cgroup_indicates_container("0::/system.slice/podman.service\n")
@@ -2182,6 +2186,49 @@ def test_host_containerd_and_podman_services_do_not_fail_closed(
     # 3. Direct check: zombie container mountinfo EINVAL is treated as exited (mount_ok=True, no mounts).
     fp_mount = (dev_id, output.resolve().as_posix())
     assert producer_linux._linux_container_mount_prefixes(p_z, fp_mount) == (True, (), set())
+
+    # 4. Service-owned container (`podman run --cgroups=disabled` under `podman-demo.service`):
+    #    root-owned, nested PID namespace (`NSpid: 8801 1`), bind-mounted footprint, unreadable environ + ns/pid.
+    p_svc_ctr = fake_proc / "8801"
+    p_svc_ctr.mkdir()
+    (p_svc_ctr / "cgroup").write_text("0::/system.slice/podman-demo.service\n", encoding="utf-8")
+    (p_svc_ctr / "stat").write_text("8801 (copilot) S 1 1 1 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 300 0 0\n", encoding="utf-8")
+    (p_svc_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8801\t1\n", encoding="utf-8")
+    (p_svc_ctr / "mountinfo").write_text(
+        f"10 1 {dev_id} {output.resolve().as_posix()} /workspace/promoted rw - ext4 /dev/sda rw\n",
+        encoding="utf-8",
+    )
+    (p_svc_ctr / "environ").write_bytes(b"")
+    (p_svc_ctr / "cmdline").write_bytes(b"copilot\0")
+    (p_svc_ctr / "ns").mkdir()
+
+    def fake_open_with_svc_ctr(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self == p_svc_ctr / "environ":
+            raise PermissionError(errno.EACCES, "root service-owned container")
+        return fake_open(self, *args, **kwargs)
+
+    def fake_readlink_with_svc_ctr(path: Any, *args: Any, **kwargs: Any) -> Any:
+        if "/8801/ns/pid" in os.fsdecode(path):
+            raise PermissionError(errno.EACCES, "root service-owned container ns/pid")
+        return fake_readlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fake_open_with_svc_ctr)
+    monkeypatch.setattr(os, "readlink", fake_readlink_with_svc_ctr)
+
+    # 4a. Unreadable root-owned service container with bind-mounted footprint MUST fail-closed (retain candidates).
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
+
+    # 4b. Unreadable ns/pid on the service-owned container MUST mark foreign PID-namespace scan inconclusive.
+    inconclusive_ctr, _ns_index_ctr = producer_linux.build_foreign_pid_namespace_index(proc_root=fake_proc)
+    assert inconclusive_ctr is True
+
+    # 4c. Same service-owned container with `--pid=host` (single NSpid) is still caught by non-daemon comm.
+    (p_svc_ctr / "status").write_text("Name:\tcopilot\nUid:\t0\t0\t0\t0\nNSpid:\t8801\n", encoding="utf-8")
+    assert producer_liveness._linux_process_generations(
+        output, candidates, proc_root=fake_proc, uid=1001,
+    ) == candidates
 
 
 
