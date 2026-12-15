@@ -1920,6 +1920,115 @@ async def test_late_discovered_stale_cli_in_pre_plugin_check_runs_head_lookup_of
     assert plugin_prep_called["hit"] is False
 
 
+@pytest.mark.asyncio
+async def test_full_start_offloads_retained_and_late_arriving_durable_cli_head_checks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Full V2 start runs both retained and late-arriving durable CLI head checks off the event loop without stalling heartbeats."""
+    import asyncio
+    import threading
+    from test_core_v2_routes import _make_v2_client
+
+    from agent_bridge.worktree_head import HeadInfo
+
+    wt_dir = tmp_path / "wt-offloop-full-start"
+    wt_dir.mkdir()
+    host = local_machine_key()
+    client, facade, _transport, _drivers = _make_v2_client(tmp_path, monkeypatch)
+    try:
+        db = facade._legacy_db()
+        assert db is not None
+        loop_tid = threading.get_ident()
+        head_tids: list[int] = []
+        head_entered = threading.Event()
+        release_head = threading.Event()
+        t0 = time.time()
+
+        # 1. Retained assignment: CLI deregisters, preflight gets tracked=False (row retained in cli_placement_assignments),
+        #    create_session_async MUST still run its transactional recheck resolve_head off the event loop!
+        assert db.register_live_session(
+            session_id="cli-retained-1", machine=host, cwd=str(wt_dir),
+            worktree_id="wt-offloop-1", repo="example", branch="main", pid=9947, role="worker", now=t0,
+        ) == "live"
+        assert db.deregister_live_session("cli-retained-1") is True
+
+        def _slow_retained_head(_wid: str) -> HeadInfo:
+            head_tids.append(threading.get_ident())
+            head_entered.set()
+            assert release_head.wait(timeout=5.0)
+            return HeadInfo(active=False, occupied=False, head_session=None, state=None, tracked=False)
+
+        monkeypatch.setattr("agent_bridge.worktree_head.resolve_head", _slow_retained_head)
+        target = SpawnTarget(
+            type="local", cwd=str(wt_dir), project="example", worktree_id="wt-offloop-1", explicit_cwd=True,
+        )
+        start_task = asyncio.create_task(
+            facade.start_session(target, agent_name="example", use_core_v2=True)
+        )
+        # Verify the event loop remains responsive while resolve_head blocks on a worker thread.
+        loop_ticks = 0
+        while not head_entered.is_set() and loop_ticks < 200:
+            await asyncio.sleep(0.01)
+            loop_ticks += 1
+        assert head_entered.is_set()
+        # Tick again while the worker thread is actively blocked inside resolve_head!
+        await asyncio.sleep(0.02)
+        release_head.set()
+        view = await start_task
+        assert view.session_id.startswith("v2-")
+        assert len(head_tids) >= 2  # preflight + create_session_async transactional recheck
+        assert all(tid != loop_tid for tid in head_tids)
+        await facade.end_session(view.session_id, force=True)
+
+        # 2. Late-arriving assignment: clean preflight, then CLI registers+deregisters right before create_session_async.
+        wt_dir2 = tmp_path / "wt-offloop-late-start"
+        wt_dir2.mkdir()
+        head_tids.clear()
+        head_entered.clear()
+        release_head.clear()
+        real_create = db.create_session
+        injected = {"done": False}
+
+        def _inject_late_cli(*args: Any, **kwargs: Any) -> Any:
+            if not injected["done"]:
+                injected["done"] = True
+                assert db.register_live_session(
+                    session_id="cli-late-arrive", machine=host, cwd=str(wt_dir2),
+                    worktree_id="wt-offloop-2", repo="example", branch="main", pid=9948, role="worker", now=time.time(),
+                ) == "live"
+                assert db.deregister_live_session("cli-late-arrive") is True
+            return real_create(*args, **kwargs)
+
+        def _slow_late_head(_wid: str) -> HeadInfo:
+            head_tids.append(threading.get_ident())
+            head_entered.set()
+            assert release_head.wait(timeout=5.0)
+            return HeadInfo(active=True, occupied=True, head_session="cli-late-arrive", state="active", tracked=True)
+
+        monkeypatch.setattr(db, "create_session", _inject_late_cli)
+        monkeypatch.setattr("agent_bridge.worktree_head.resolve_head", _slow_late_head)
+        target2 = SpawnTarget(
+            type="local", cwd=str(wt_dir2), project="example", worktree_id="wt-offloop-2", explicit_cwd=True,
+        )
+        late_task = asyncio.create_task(
+            facade.start_session(target2, agent_name="example", use_core_v2=True)
+        )
+        ticks2 = 0
+        while not head_entered.is_set() and ticks2 < 200:
+            await asyncio.sleep(0.01)
+            ticks2 += 1
+        assert head_entered.is_set()
+        await asyncio.sleep(0.02)
+        release_head.set()
+        with pytest.raises(PlacementAdmissionError) as late_blocked:
+            await late_task
+        assert late_blocked.value.code == "placement_assigned"
+        assert late_blocked.value.detail()["existing_session_id"] == "cli-late-arrive"
+        assert head_tids and all(tid != loop_tid for tid in head_tids)
+    finally:
+        client.__exit__(None, None, None)
+
+
 
 def test_v2_handoff_end_successor_allows_new_key_and_avoids_repeated_dir_key_probes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

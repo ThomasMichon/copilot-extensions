@@ -211,9 +211,9 @@ class _SessionStartMixin:
             raise ValueError("creation session already exists; reconcile its original start")
         prepared_local_launch = None
         prepared_local_cwd: str | None = None
+        from .placement_locality import check_placement_before_start_async, create_session_async
         if target.type == "local":
             from .placement_admission import start_placement_kwargs
-            from .placement_locality import check_placement_before_start_async
             from .placement_resume import prepare_local_launch_guarded
             from .venue_plugins import with_controller_origin
 
@@ -341,8 +341,8 @@ class _SessionStartMixin:
                 allow_additional_anchor=allow_additional_anchor, replace_session_id=replace_session_id,
             ) if target.type == "local" else {}
         )
-        self._db.create_session(
-            session_id=session_id, name=name, agent_name=agent_name,
+        await create_session_async(
+            self._db, session_id=session_id, name=name, agent_name=agent_name,
             caller_id=caller_id, caller_session_id=session.caller_session_id,
             target_dir=target.cwd, target_type=target.type,
             status=SessionStatus.STARTING.value, now=now,

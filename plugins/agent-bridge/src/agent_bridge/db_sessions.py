@@ -73,6 +73,8 @@ class _SessionsMixin:
         allow_additional_anchor: bool = False,
         exclude_session_ids: tuple[str, ...] = (),
         local_machine: str | None = None,
+        _defer_durable_cli_check: bool = False,
+        _verified_durable: set[tuple[str, str]] | None = None,
     ) -> None:
         self = cast("Database", self)
         statement = (
@@ -155,7 +157,9 @@ class _SessionsMixin:
                 if canonical_owner_dir and not allow_additional_anchor
                 else None
             )
-            verified_durable: set[tuple[str, str]] = set()
+            verified_durable: set[tuple[str, str]] = (
+                set(_verified_durable) if _verified_durable is not None else set()
+            )
             unverified_durable: dict[str, set[str]] = {}
             head_cache: dict[str, Any] = {}
             exclude_set = {session_id, *exclude_session_ids}
@@ -201,7 +205,10 @@ class _SessionsMixin:
                         session_canonical_overrides=session_overrides,
                     )
                     if not allow_additional_anchor:
-                        from .placement_locality import collect_durable_cli_assignments_in_tx
+                        from .placement_locality import (
+                            DurableCliVerificationRequired,
+                            collect_durable_cli_assignments_in_tx,
+                        )
 
                         durable_map = collect_durable_cli_assignments_in_tx(
                             conn,
@@ -269,6 +276,8 @@ class _SessionsMixin:
                             _on_create(conn)
                 if not retry_needed:
                     return
+                if _defer_durable_cli_check:
+                    raise DurableCliVerificationRequired(unverified_durable)
             from .placement_admission import PlacementAdmissionError
 
             raise PlacementAdmissionError(

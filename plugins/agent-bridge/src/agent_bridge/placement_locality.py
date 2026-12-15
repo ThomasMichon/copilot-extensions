@@ -479,6 +479,53 @@ def collect_durable_cli_assignments_in_tx(
     return out
 
 
+class DurableCliVerificationRequired(Exception):
+    """Internal signal that durable CLI assignments require off-loop head verification."""
+
+    def __init__(self, pending: dict[str, set[str]]) -> None:
+        super().__init__("durable CLI head verification required")
+        self.pending = pending
+
+
+async def create_session_async(db: Any, *args: Any, **kwargs: Any) -> Any:
+    """Invoke ``db.create_session`` while offloading durable CLI head revalidation off the event loop."""
+    import asyncio
+    import inspect
+
+    try:
+        sig = inspect.signature(db.create_session)
+        supports_defer = (
+            "_defer_durable_cli_check" in sig.parameters
+            or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        )
+    except (TypeError, ValueError):
+        supports_defer = False
+    if not supports_defer:
+        return db.create_session(*args, **kwargs)
+    verified_durable: set[tuple[str, str]] = set()
+    for _attempt in range(5):
+        try:
+            return db.create_session(
+                *args,
+                _defer_durable_cli_check=True,
+                _verified_durable=verified_durable,
+                **kwargs,
+            )
+        except DurableCliVerificationRequired as exc:
+            pending = exc.pending
+            await asyncio.to_thread(verify_stale_cli_heads, pending, head_cache={}, db=db)
+            for wt_k, sids in pending.items():
+                for s_id in sids:
+                    verified_durable.add((wt_k, s_id))
+    from .placement_admission import PlacementAdmissionError
+
+    raise PlacementAdmissionError(
+        "placement_assigned",
+        "Durable CLI placement assignments changed concurrently during admission",
+        worktree_id=kwargs.get("placement_worktree_id"),
+    )
+
+
 async def check_placement_before_start_async(
     manager: Any,
     target: Any,
@@ -686,7 +733,8 @@ async def start_v2_handoff_successor_guarded(
             allow_additional_anchor=allow_additional_anchor,
             replace_session_id=predecessor_id,
         )
-        db.create_session(
+        await create_session_async(
+            db,
             reserved_sid,
             reserved_sid,
             agent_name,
@@ -819,7 +867,8 @@ async def ensure_v2_local_placement_admitted(
                 allow_additional_anchor=False,
                 replace_session_id=replace_session_id,
             )
-            db.create_session(
+            await create_session_async(
+                db,
                 sid,
                 sid,
                 agent_name,

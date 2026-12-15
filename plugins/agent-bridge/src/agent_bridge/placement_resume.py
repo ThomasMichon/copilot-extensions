@@ -712,7 +712,7 @@ def release_or_transfer_worktree_ownership_in_tx(
     return int(cur.rowcount)
 
 
-def reserve_v2_local_placement(
+async def reserve_v2_local_placement(
     facade: Any,
     target: Any,
     *,
@@ -727,18 +727,16 @@ def reserve_v2_local_placement(
     """Atomically admit and reserve a local placement for a new keyed ``core_v2`` session."""
     from dataclasses import replace as _replace
 
-    from .placement_admission import (
-        PlacementAdmissionError,
-        _dir_keys,
-        check_placement_before_start,
-        start_placement_kwargs,
+    from .placement_admission import PlacementAdmissionError, _dir_keys, start_placement_kwargs
+    from .placement_locality import (
+        check_placement_before_start_async, create_session_async,
+        v2_record_dir_keys, v2_record_is_superseded_inactive,
     )
-    from .placement_locality import v2_record_dir_keys, v2_record_is_superseded_inactive
 
     exclude = (existing_session_id,) if existing_session_id else ()
     legacy = getattr(facade, "_legacy", None)
     if legacy is not None:
-        check_placement_before_start(
+        await check_placement_before_start_async(
             legacy,
             target,
             exclude_session_ids=exclude,
@@ -778,7 +776,8 @@ def reserve_v2_local_placement(
             allow_additional_anchor=allow_additional_anchor,
             replace_session_id=existing_session_id,
         )
-        db.create_session(
+        await create_session_async(
+            db,
             sid,
             sid,
             agent_name,
@@ -929,7 +928,7 @@ async def start_v2_session_guarded(
             )
             if stale_heads:
                 await verify_stale_cli_heads_async(stale_heads, head_cache=head_cache)
-        reserved_sid = reserve_v2_local_placement(
+        reserved_sid = await reserve_v2_local_placement(
             facade,
             target,
             agent_name=agent_name,
