@@ -1,4 +1,4 @@
-"""Execute opt-in installer cutover branches without controlling host services."""
+"""Execute guarded installer cutover branches without controlling host services."""
 
 from __future__ import annotations
 
@@ -22,8 +22,14 @@ def _function(shell: str, name: str) -> str:
 
 
 def _shell_executable(shell: str) -> str:
+    if shell == "sh" and os.name == "nt":
+        git = shutil.which("git")
+        bash = Path(git).parent.parent / "bin" / "bash.exe" if git else None
+        if bash is None or not bash.is_file():
+            pytest.skip("Git Bash is unavailable in this environment")
+        return str(bash)
     executable = shutil.which("bash" if shell == "sh" else "pwsh")
-    if not executable or (shell == "sh" and os.name == "nt"):
+    if not executable:
         pytest.skip(f"{shell} is unavailable in this environment")
     return executable
 
@@ -33,10 +39,10 @@ def _run(
 ) -> subprocess.CompletedProcess[str]:
     executable = _shell_executable(shell)
     path = tmp_path / f"exercise.{shell}"
-    path.write_text(script, encoding="utf-8")
+    path.write_text(script, encoding="utf-8", newline="\n")
     prefix = [] if shell == "sh" else ["-NoProfile", "-NonInteractive", "-File"]
     return subprocess.run(
-        [executable, *prefix, str(path), *args], capture_output=True, text=True,
+        [executable, *prefix, path.as_posix(), *args], capture_output=True, text=True,
         timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
 
@@ -62,30 +68,55 @@ def test_required_cutover_argument_is_bound_and_validated(
     assert ("BOUND:" in result.stdout) is (action == "update")
 
 
-def _helper_script(tmp_path: Path, shell: str, output: str, rc: int) -> str:
+def _helper_script(
+    tmp_path: Path, shell: str, output: str, rc: int, *, ordinary: bool = False,
+    readiness: str | None = None, readiness_rc: int | None = None,
+) -> str:
     _shell_executable(shell)
     if shell == "sh":
         (tmp_path / "bin").mkdir(exist_ok=True)
-        (tmp_path / "bin" / "python").symlink_to(sys.executable)
+        python = tmp_path / "bin" / "python"
+        if os.name == "nt":
+            python.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} \"$@\"\n",
+                encoding="utf-8", newline="\n",
+            )
+        else:
+            python.symlink_to(sys.executable)
         return "\n".join([
             "set -euo pipefail",
-            f"VENV_DIR={shlex.quote(str(tmp_path))}",
+            f"VENV_DIR={shlex.quote(tmp_path.as_posix())}",
             '_ok() { :; }; _fail() { echo "$1"; }',
-            f'_bridge_cli() {{ [[ "$*" == "deploy --require-live-predecessor --json --health-timeout 180 --drain-timeout 300" ]] || return 99; printf "%s" {shlex.quote(output)}; return {rc}; }}',
+            f"ordinary={int(ordinary)}",
+            "_bridge_cli() {",
+            '[[ "$*" != *--force* ]] || return 99',
+            'if [[ "$*" == *--probe-serving* ]]; then',
+            f'printf "%s" {shlex.quote(readiness if readiness is not None else output)}',
+            f'return {rc if readiness_rc is None else readiness_rc}',
+            'elif [[ "$ordinary" == 1 ]]; then',
+            '[[ "$*" != *--require-live-predecessor* ]] || return 99',
+            f'printf "%s" {shlex.quote(output)}',
+            'else',
+            '[[ "$*" == "deploy --require-live-predecessor --json --health-timeout 180 --drain-timeout 300" ]] || return 99',
+            f'printf "%s" {shlex.quote(output)}',
+            'fi',
+            f"return {rc}; }}",
             _function(shell, "_required_graceful_cutover"),
-            "if _required_graceful_cutover; then echo accepted; else echo rejected; fi",
+            f"if _required_graceful_cutover {'ordinary' if ordinary else ''}; then echo accepted; else echo rejected; fi",
         ])
     return "\n".join([
         "Set-StrictMode -Version 2.0",
         "$ErrorActionPreference = 'Stop'; $LinkPython = 'FakePython'",
         "function Write-Ok { param($m) }; function Write-Warn { param($m) Write-Host $m }",
         "function FakePython {",
-        "if ($args -contains '--force' -or $args -notcontains '--require-live-predecessor') { throw 'unsafe deploy arguments' }",
-        f"$global:LASTEXITCODE = {rc}",
-        "'" + output.replace("'", "''") + "'",
+        "if ($args -contains '--force') { throw 'unsafe deploy arguments' }",
+        f"if ($args -notcontains '--probe-serving' -and (($args -contains '--require-live-predecessor') -eq ${str(ordinary).lower()})) {{ throw 'wrong predecessor mode' }}",
+        f"$global:LASTEXITCODE = if ($args -contains '--probe-serving') {{ {rc if readiness_rc is None else readiness_rc} }} else {{ {rc} }}",
+        "if ($args -contains '--probe-serving') { '" + (readiness if readiness is not None else output).replace("'", "''") + "' }",
+        "else { '" + output.replace("'", "''") + "' }",
         "}",
         _function(shell, "Invoke-RequiredGracefulCutover"),
-        "try { Invoke-RequiredGracefulCutover; 'accepted' } catch { Write-Host $_; 'rejected' }",
+        f"try {{ Invoke-RequiredGracefulCutover {'-Ordinary' if ordinary else ''}; 'accepted' }} catch {{ Write-Host $_; 'rejected' }}",
     ])
 
 
@@ -98,6 +129,7 @@ def test_helper_checks_shell_before_creating_files(
     module = sys.modules[__name__]
     if unavailable == "windows":
         monkeypatch.setattr(module, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr(shutil, "which", lambda _: None)
     else:
         monkeypatch.setattr(shutil, "which", lambda _: None)
     before = set(tmp_path.iterdir())
@@ -108,6 +140,7 @@ def test_helper_checks_shell_before_creating_files(
 
 
 @pytest.mark.parametrize("shell", ["sh", "ps1"])
+@pytest.mark.parametrize("ordinary", [False, True])
 @pytest.mark.parametrize("output,rc,accepted", [
     ('{"ok":true}', 0, True),
     ('{\n"ok":true\n}', 0, True),
@@ -123,11 +156,30 @@ def test_helper_checks_shell_before_creating_files(
     ("", 0, False),
 ])
 def test_required_cutover_requires_boolean_success_and_zero_exit(
-    tmp_path: Path, shell: str, output: str, rc: int, accepted: bool,
+    tmp_path: Path, shell: str, output: str, rc: int, accepted: bool, ordinary: bool,
 ) -> None:
-    result = _run(tmp_path, shell, _helper_script(tmp_path, shell, output, rc))
+    result = _run(tmp_path, shell, _helper_script(tmp_path, shell, output, rc, ordinary=ordinary))
     assert result.returncode == 0, result.stdout + result.stderr
     assert ("accepted" if accepted else "rejected") in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize("shell", ["sh", "ps1"])
+@pytest.mark.parametrize("readiness,rc", [
+    ('{"ok":false}', 0), ('{"ok":true,"skipped":true}', 0), ("not json", 0),
+    ('{"ok":true}', 10),
+])
+def test_ordinary_cutover_requires_current_serving_readiness(
+    tmp_path: Path, shell: str, readiness: str, rc: int,
+) -> None:
+    result = _run(
+        tmp_path, shell,
+        _helper_script(
+            tmp_path, shell, '{"ok":true}', 0, ordinary=True,
+            readiness=readiness, readiness_rc=rc,
+        ),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "rejected" in result.stdout.splitlines()
 
 
 def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> str:
@@ -138,7 +190,7 @@ def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> st
             'VENV_DIR="$INSTALL_DIR"',
             f"REQUIRE_GRACEFUL_CUTOVER={int(strict)}; VERSIONED_RUNTIME={0 if outcome == 'legacy' else 1}",
             "SRC_VERSION=2; _RUNTIME_CONSTRUCTION_REUSE=0; SYSTEMD_UNIT=test",
-            "_step() { :; }; _ok() { :; }; _skip() { :; }; _warn() { echo \"$1\"; }; _fail() { echo \"$1\"; }",
+            "_step() { :; }; _ok() { echo \"$1\"; }; _skip() { :; }; _warn() { echo \"$1\"; }; _fail() { echo \"$1\"; }",
             "_ensure_uv() { :; }; _ensure_uv_index() { :; }; _downgrade_guard() { :; }",
             "_require_install_lock() { echo locked; }; _exit_install_lock() { echo unlocked; }",
             "_payload_unchanged_since_admission() { :; }",
@@ -169,7 +221,7 @@ def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> st
         f"$VersionedRuntime = ${str(outcome != 'legacy').lower()}",
         "$script:RuntimeConstructionReuse = $false",
         f"$InstallDir = '{tmp_path}'; $SrcVersion = '2'; $VenvPython = 'FakePython'; $LinkPython = 'FakePython'",
-        "function Write-Step { param($m) }; function Write-Ok { param($m) }; function Write-Skip { param($m) }",
+        "function Write-Step { param($m) }; function Write-Ok { param($m) Write-Host $m }; function Write-Skip { param($m) }",
         "function Write-Warn { param($m) Write-Host $m }; function Write-Fail { param($m) Write-Host $m }",
         "function Ensure-Uv { return $true }; function Enter-InstallLock { Write-Host locked; return $true }",
         "function Initialize-BridgeBootstrapPython {}",
@@ -208,12 +260,14 @@ def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> st
 @pytest.mark.parametrize("shell", ["sh", "ps1"])
 @pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize("outcome", ["success", "failed", "stopped", "forward", "same-slot", "legacy", "complete"])
-def test_update_preserves_required_cutover_and_legacy_fallback(
+def test_update_preserves_required_cutover_without_fresh_slot_fallback(
     tmp_path: Path, shell: str, strict: bool, outcome: str,
 ) -> None:
     result = _run(tmp_path, shell, _update_script(tmp_path, shell, strict, outcome))
     output = result.stdout + result.stderr
-    refused = strict and outcome in {"failed", "stopped", "forward", "same-slot", "legacy"}
+    refused = outcome == "failed" or (
+        strict and outcome in {"stopped", "forward", "same-slot", "legacy"}
+    )
     assert (result.returncode != 0) is refused, output
     if strict:
         assert "UNSAFE-" not in output, output
@@ -223,8 +277,11 @@ def test_update_preserves_required_cutover_and_legacy_fallback(
                 assert "built" not in result.stdout.splitlines(), output
         else:
             assert "strict-cutover" in output
-    elif outcome == "failed":
-        assert "UNSAFE-STOP" in output and "UNSAFE-START" in output, output
+    elif outcome in {"failed", "success"}:
+        assert "strict-cutover" in output and "UNSAFE-" not in output, output
+    if outcome == "failed":
+        assert "Update complete" not in output
+        assert "gc" not in result.stdout.splitlines()
     if "marked" in result.stdout.splitlines():
         assert "cleared" in output, output
 
