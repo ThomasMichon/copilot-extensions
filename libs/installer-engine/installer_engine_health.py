@@ -153,7 +153,7 @@ def _nearest_existing_stat_dev(path: PurePosixPath | Path) -> int | None:
 
 
 def _target_existing_stat_dev(path: PurePosixPath | Path) -> int | None:
-    """Measure the destination directory's filesystem, never a symlinked venv interpreter."""
+    """Measure the destination directory's filesystem, following directory symlinks but not file symlinks."""
     if os.name == "nt":
         return None
     import stat as _stat
@@ -161,7 +161,7 @@ def _target_existing_stat_dev(path: PurePosixPath | Path) -> int | None:
     candidate_path = Path(str(path))
     for candidate in (candidate_path, *candidate_path.parents):
         try:
-            info = candidate.lstat()
+            info = os.stat(candidate)
         except OSError:
             continue
         if _stat.S_ISDIR(info.st_mode):
@@ -169,16 +169,6 @@ def _target_existing_stat_dev(path: PurePosixPath | Path) -> int | None:
         if candidate.parent != candidate:
             continue
         return info.st_dev
-    return None
-
-
-def _posix_default_uv_cache(env: dict[str, str]) -> PurePosixPath | None:
-    xdg = env.get("XDG_CACHE_HOME", "").strip()
-    if xdg:
-        return PurePosixPath(xdg) / "uv"
-    home = env.get("HOME", "").strip()
-    if home:
-        return PurePosixPath(home) / ".cache" / "uv"
     return None
 
 
@@ -220,29 +210,29 @@ def clamp_same_volume_uv_cache(
         if not target_path.is_absolute():
             target_path = PurePosixPath(base_cwd) / target_path
         if "UV_CACHE_DIR" not in env:
-            default_cache = _posix_default_uv_cache(env)
-            if default_cache is None or chosen is None:
+            if chosen is None:
                 return env
-            if not default_cache.is_absolute():
-                default_cache = PurePosixPath(base_cwd) / default_cache
             target_dev = _target_existing_stat_dev(target_path)
-            default_dev = _nearest_existing_stat_dev(default_cache)
-            if target_dev is None or default_dev is None or default_dev == target_dev:
-                return env
             chosen_path = PurePosixPath(chosen)
             if not chosen_path.is_absolute():
                 chosen_path = PurePosixPath(base_cwd) / chosen_path
             chosen_dev = _target_existing_stat_dev(chosen_path)
-            if chosen_dev is None or chosen_dev == target_dev:
-                updated = dict(env)
-                updated["UV_CACHE_DIR"] = chosen
-                return updated
+            if target_dev is None or chosen_dev is None or chosen_dev == target_dev:
+                return {**env, "UV_CACHE_DIR": chosen}
             return env
         raw_cache = env.get("UV_CACHE_DIR", "")
         if not raw_cache.strip():
             updated = dict(env)
             if chosen is not None:
-                updated["UV_CACHE_DIR"] = chosen
+                target_dev = _target_existing_stat_dev(target_path)
+                chosen_path = PurePosixPath(chosen)
+                if not chosen_path.is_absolute():
+                    chosen_path = PurePosixPath(base_cwd) / chosen_path
+                chosen_dev = _target_existing_stat_dev(chosen_path)
+                if target_dev is None or chosen_dev is None or chosen_dev == target_dev:
+                    updated["UV_CACHE_DIR"] = chosen
+                else:
+                    updated.pop("UV_CACHE_DIR", None)
             else:
                 updated.pop("UV_CACHE_DIR", None)
             return updated
@@ -275,16 +265,10 @@ def clamp_same_volume_uv_cache(
         else _slot_fallback_uv_cache(target, windows=True)
     )
     if not cache_keys:
-        local_app_data = next((value for key, value in env.items() if key.upper() == "LOCALAPPDATA"), "")
-        if not local_app_data.strip():
-            return env
-        default_root = _windows_volume_root(local_app_data, cwd=base_cwd)
-        if not default_root or default_root == target_root:
-            return env
-        if chosen is not None and _windows_volume_root(chosen, cwd=base_cwd) == target_root:
-            updated = dict(env)
-            updated["UV_CACHE_DIR"] = chosen
-            return updated
+        if chosen is not None:
+            resolved_chosen = _resolve_windows_reparse_target(chosen, cwd=base_cwd)
+            if _windows_volume_root(resolved_chosen, cwd=base_cwd) == target_root:
+                return {**env, "UV_CACHE_DIR": chosen}
         return env
     raw_cache = env.get("UV_CACHE_DIR", env[cache_keys[-1]])
     resolved_cache = (
@@ -294,8 +278,10 @@ def clamp_same_volume_uv_cache(
     if cache_root and cache_root == target_root:
         return env
     updated = {key: value for key, value in env.items() if key.upper() != "UV_CACHE_DIR"}
-    if chosen is not None and _windows_volume_root(chosen, cwd=base_cwd) == target_root:
-        updated["UV_CACHE_DIR"] = chosen
+    if chosen is not None:
+        resolved_chosen = _resolve_windows_reparse_target(chosen, cwd=base_cwd)
+        if _windows_volume_root(resolved_chosen, cwd=base_cwd) == target_root:
+            updated["UV_CACHE_DIR"] = chosen
     return updated
 
 

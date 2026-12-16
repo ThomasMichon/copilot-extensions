@@ -83,9 +83,9 @@ def test_clamp_pops_cross_drive_cache_when_target_not_in_versions_layout() -> No
     assert result["KEEP"] == "yes"
 
 
-def test_clamp_is_noop_when_unset_or_posix() -> None:
-    target = r"C:\Users\alice\.copilot-extensions\apps\agent-bridge\versions\0.21.2"
-    assert clamp_same_volume_uv_cache({"A": "1"}, target, is_windows=True) == {"A": "1"}
+def test_clamp_is_noop_when_unset_without_fallback() -> None:
+    standalone = r"C:\Temp\standalone-venv\Scripts\python.exe"
+    assert clamp_same_volume_uv_cache({"A": "1"}, standalone, is_windows=True) == {"A": "1"}
     posix_env = {"UV_CACHE_DIR": "/mnt/other/uv-cache"}
     assert clamp_same_volume_uv_cache(posix_env, Path("/home/alice/.copilot-extensions"), is_windows=False) == posix_env
 
@@ -132,7 +132,7 @@ def test_relative_uv_working_dir_resolves_against_plugin_root() -> None:
     assert result["UV_CACHE_DIR"] == r"local\uv-cache"
 
 
-def test_clamp_overrides_unset_windows_cache_when_localappdata_on_other_drive() -> None:
+def test_clamp_sets_slot_cache_when_windows_uv_cache_unset() -> None:
     slot = r"D:\apps\agent-dispatch\versions\0.26.2"
     result = clamp_same_volume_uv_cache(
         {"LOCALAPPDATA": r"C:\Users\alice\AppData\Local"},
@@ -142,13 +142,15 @@ def test_clamp_overrides_unset_windows_cache_when_localappdata_on_other_drive() 
     )
     assert result["UV_CACHE_DIR"] == r"D:\apps\agent-dispatch\cache\uv"
 
+    # Even when LOCALAPPDATA is on the same drive (or absent), setting the slot's
+    # verified same-volume cache overrides any cross-drive uv.toml cache-dir.
     same_drive = clamp_same_volume_uv_cache(
         {"LOCALAPPDATA": r"D:\Users\alice\AppData\Local"},
         slot,
         is_windows=True,
         cwd=r"D:\Users\alice",
     )
-    assert "UV_CACHE_DIR" not in same_drive
+    assert same_drive["UV_CACHE_DIR"] == r"D:\apps\agent-dispatch\cache\uv"
 
 
 def test_clamp_handles_case_insensitive_windows_uv_cache_dir_key() -> None:
@@ -235,6 +237,21 @@ def test_source_build_tool_tree_allows_hardlinks_and_eligibility_accepts_disable
     assert "pkg.py" in tree
     with pytest.raises(WheelError):
         source_build._tree(tool_dir, deadline, installed=False)
+
+    # Concurrent hardlink/unlink on the shared cache inode changes st_nlink and
+    # POSIX st_ctime_ns while leaving file content and identity intact.
+    before = linked_tool.lstat()
+    extra_link = tmp_path / "concurrent-link.py"
+    os.link(cache_file, extra_link)
+    try:
+        assert source_build._digest_file(
+            linked_tool, before.st_size, deadline, before=before, allow_hardlinks=True,
+        ) == tree["pkg.py"][0]
+    finally:
+        extra_link.unlink()
+    assert source_build._digest_file(
+        linked_tool, before.st_size, deadline, before=before, allow_hardlinks=True,
+    ) == tree["pkg.py"][0]
 
     uv_cfg = tmp_path / "uv.toml"
     uv_cfg.write_text("", encoding="utf-8")

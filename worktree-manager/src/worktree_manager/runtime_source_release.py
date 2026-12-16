@@ -109,8 +109,12 @@ def _preparation_python(
         install_env["UV_NO_CACHE"] = "0"
         clamp = getattr(engine, "clamp_same_volume_uv_cache", None)
         if callable(clamp):
+            uv_wd = next(
+                (val for key, val in install_env.items() if key.upper() == "UV_WORKING_DIR"), "",
+            ).strip()
+            effective_cwd = str(root / uv_wd) if uv_wd else str(root)
             install_env = clamp(
-                install_env, python, fallback_cache=root / "uv-cache", cwd=str(root),
+                install_env, python, fallback_cache=root / "uv-cache", cwd=effective_cwd,
             )
         with engine.retain_uv_install(
             uv, ["--python", str(python), "--link-mode", "hardlink", "packaging>=25"],
