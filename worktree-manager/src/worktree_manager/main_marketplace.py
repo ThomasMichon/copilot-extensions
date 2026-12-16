@@ -466,19 +466,19 @@ def sync_main_marketplace(
     dev_head = provenance["pipeline_state"]["last_promotion"]["dev_head"]
 
     root.mkdir(parents=True, exist_ok=True)
-    with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME, timeout=lock_timeout, deadline=deadline):
-        if _is_current(target, state_path, resolved.commit, resolved.tree):
-            return target
-        staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
-        staging.mkdir(parents=True, exist_ok=False)
-        try:
-            archive = _git_archive(resolved.checkout, resolved.commit, deadline=deadline)
-            _safe_extract_tar(archive, staging)
-            if os.path.lexists(staging / ".changefiles"):
-                raise promoted_footprint.PromotedFootprintError(
-                    "Refusing to publish raw source tree (.changefiles present) to main-marketplace"
-                )
-            promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
+    staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
+    staging.mkdir(parents=True, exist_ok=False)
+    try:
+        archive = _git_archive(resolved.checkout, resolved.commit, deadline=deadline)
+        _safe_extract_tar(archive, staging)
+        if os.path.lexists(staging / ".changefiles"):
+            raise promoted_footprint.PromotedFootprintError(
+                "Refusing to publish raw source tree (.changefiles present) to main-marketplace"
+            )
+        promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
+        with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME, timeout=lock_timeout, deadline=deadline):
+            if _is_current(target, state_path, resolved.commit, resolved.tree):
+                return target
             marker_path = target / IN_PROGRESS_MARKER_NAME
             in_place = os.path.lexists(target)
             if not in_place:
@@ -518,7 +518,7 @@ def sync_main_marketplace(
             )
             if in_place:
                 _unlink_with_retry(marker_path, deadline=deadline)
-        finally:
-            if staging.exists():
-                shutil.rmtree(staging, ignore_errors=True)
+    finally:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
     return target

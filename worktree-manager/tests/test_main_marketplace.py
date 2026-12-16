@@ -330,7 +330,7 @@ def test_sync_main_marketplace_propagates_walk_error_without_advancing_state(
         onerror(PermissionError("simulated directory enumeration failure"))
         return iter(())
 
-    monkeypatch.setattr(main_marketplace.os, "walk", failing_walk)
+    monkeypatch.setattr(os, "walk", failing_walk)
     with pytest.raises(PermissionError, match="simulated directory enumeration failure"):
         main_marketplace.sync_main_marketplace(
             ResolvedSource(selection, repo, c2, t2, c2, c2),
@@ -338,5 +338,42 @@ def test_sync_main_marketplace_propagates_walk_error_without_advancing_state(
         )
     assert marker.is_file()
     assert json.loads((suite_root / "main-marketplace-state.json").read_text(encoding="utf-8"))["commit"] == c1
+
+
+def test_sync_main_marketplace_stages_archive_before_acquiring_exclusive_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+
+    events: list[str] = []
+    real_archive = main_marketplace._git_archive
+    real_lock = main_marketplace._exclusive_lock
+
+    def traced_archive(checkout: Path, commit: str, *, deadline: float | None = None) -> bytes:
+        events.append("archive")
+        return real_archive(checkout, commit, deadline=deadline)
+
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+
+    @contextmanager
+    def traced_lock(
+        lock_path: Path, *, timeout: float = 30.0, deadline: float | None = None,
+    ) -> Iterator[None]:
+        events.append("lock_enter")
+        with real_lock(lock_path, timeout=timeout, deadline=deadline):
+            yield
+        events.append("lock_exit")
+
+    monkeypatch.setattr(main_marketplace, "_git_archive", traced_archive)
+    monkeypatch.setattr(main_marketplace, "_exclusive_lock", traced_lock)
+
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c2, c2),
+        suite_root=suite_root,
+    )
+    assert events == ["archive", "lock_enter", "lock_exit"]
 
 
