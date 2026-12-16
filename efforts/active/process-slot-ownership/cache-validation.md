@@ -94,11 +94,11 @@ reverse. Regressions cover later live additions, recaptured on-disk packets and
 malformed provenance delegated to shared validation without an adapter crash.
 The synthetic original-checkpoint test pins the complete original probe-map
 digest, not merely the replaced timeout entry, so it remains meaningful after
-the on-disk primary is recaptured. The manual qualification workflow's existing
-historical guard selection does not run this new tools test; automatic unit
-evidence and the bounded local execution are distinct from that manual lane.
-Extending manual-lane coverage is retained with full-capture acceptance, not
-silently claimed by fixing the live runner.
+the on-disk primary is recaptured. The original required CI unit manifest and
+manual historical guard selection did not include this new tools test.
+Both existing jobs now explicitly execute its seven cases under a two-minute
+step bound, including after the manual lane recaptures the primary. No new job,
+matrix, secret, privilege or full-capture completion claim is introduced.
 
 The required whole-file typing ratchet also exposed legacy untyped helpers in
 the touched cache/contract test modules. Explicit fixture/callback annotations,

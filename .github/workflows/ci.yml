@@ -342,6 +342,10 @@ jobs:
     - name: Install seasoned unit tooling
       if: steps.impact.outputs.run == 'true'
       run: python tools/seasoned_uv.py --uv uv -- --system "pytest==9.1.1" "coverage>=7.7" packaging pyyaml
+    - name: Retained HTTP-52 checkpoint compatibility
+      if: steps.impact.outputs.run == 'true'
+      timeout-minutes: 2
+      run: python -m pytest -q tools/test_bridge_http52_probe_selection.py
     - name: Read Main's active release controller
       if: steps.impact.outputs.run == 'true'
       run: |
