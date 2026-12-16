@@ -32,9 +32,10 @@ from .footprint_migration_hosted import (
     _hosted_program as _hosted_program,
     _shell_script as _shell_script,
     hosted_session as hosted_session,
+    read_process_env as _read_process_env,
 )
 from .footprint_migration_lifecycle import configuration_prefix
-from .footprint_migration_processes import ProcessInfo, _launch, _stem
+from .footprint_migration_processes import ProcessInfo, _launch, _root_pattern, _stem, _under
 from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS, suite_root
 
 SNAPSHOT_SCHEMA = "copilot-extensions.footprint-migration-launchers"
@@ -143,10 +144,12 @@ RETIRE_ADVICE = (
 )
 
 
+_DISPATCH_SUPERVISOR = _on_text(_pattern(r"\bagent[_-]dispatch\b.*\bsupervise\b"))
+
 # Holders with no stop verb: the drain waits for each, so the plan says how it ends.
 OPERATOR_STEPS: tuple[tuple[str, Callable[[ProcessInfo], bool], str], ...] = (
     (
-        "dispatch-supervisor", _on_text(_pattern(r"\bagent[_-]dispatch\b.*\bsupervise\b")),
+        "dispatch-supervisor", _DISPATCH_SUPERVISOR,
         "stop the agent-dispatch supervisor (its scheduled task or service) before the drain: "
         "it starts autonomous sessions; activation does not start it, so start it again "
         "after the migration",
@@ -207,42 +210,88 @@ def _recorded_pid(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _index_pids(roots: Iterable[Path]) -> set[int]:
-    """PIDs the Index services in ``roots`` published to their routing and endpoint records."""
+def _routing_pids(
+    roots: Iterable[Path], app: str, relpaths: tuple[str, ...],
+) -> set[int]:
+    """PIDs an application in ``roots`` published to its routing/endpoint records."""
     pids: set[int] = set()
     for root in roots:
-        if root.name.lstrip(".") != "agent-index":
+        if root.name.lstrip(".") != app:
             continue
         records: list[object] = []
-        for path in (root / "active.json", root / "run" / "endpoint.json"):
+        for relpath in relpaths:
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads((root / relpath).read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             if isinstance(data, dict):
-                # The zdd routing table names its serving and previous cells.
                 records.extend([data, data.get("active"), data.get("previous")])
         pids.update(pid for pid in map(_recorded_pid, records) if pid is not None)
     return pids
 
 
-def state_writers(roots: Iterable[Path]) -> Callable[[ProcessInfo], bool]:
+def _env_value(env: Mapping[str, str], name: str) -> str:
+    if name in env:
+        return env[name].strip()
+    if os.name == "nt":
+        target = name.casefold()
+        for key, value in env.items():
+            if key.casefold() == target:
+                return value.strip()
+    return ""
+
+
+def _dispatch_env_matches(
+    process: ProcessInfo, dispatch_roots: Sequence[Path], reader: EnvReader,
+) -> bool:
+    env = reader(process)
+    if env is None:
+        return False
+    patterns = [_root_pattern(root) for root in dispatch_roots]
+    declared = _env_value(env, "AGENT_DISPATCH_INSTALL_DIR") or _env_value(
+        env, "AGENT_DISPATCH_RUN_DIR",
+    )
+    if declared:
+        return _under(declared, patterns)
+    if _env_value(env, "COPILOT_EXTENSIONS_CONTEXT"):
+        return False
+    home = _env_value(env, "USERPROFILE" if os.name == "nt" else "HOME") or str(Path.home())
+    legacy = str(Path(home) / ".agent-dispatch")  # marketplace-isolation: allow legacy-compatibility
+    return _under(legacy, patterns)
+
+
+def state_writers(
+    roots: Iterable[Path], *, env_reader: EnvReader | None = None,
+) -> Callable[[ProcessInfo], bool]:
     """State writers the root scan cannot see, because their command lines name no root.
 
-    The bridge daemon runs a base interpreter with an inline bootstrap, and on
-    Windows the Index service can run ``-m agent_index`` from a shared base
-    interpreter, so each is attributed to a footprint through the PID records it
-    keeps in its own root (bridge pid and port-lock files; Index routing table
-    and endpoint rendezvous). Those records are read at each match, so a daemon
-    started during the drain is still found.
+    Attributes shared-interpreter bridge, Index, Worktrees status-monitor, and
+    Dispatch coordinator/supervisor daemons to a footprint through their root
+    PID records and (for unmarked Dispatch processes) their OS environment.
     """
     scoped = list(roots)
+    dispatch_roots = [root for root in scoped if root.name.lstrip(".") == "agent-dispatch"]
+    reader: EnvReader = _read_process_env if env_reader is None else env_reader
 
     def writes(process: ProcessInfo) -> bool:
         if _bridge_daemon(process):
             return process.pid in _bridge_pids(scoped)
+        if _status_monitor(process):
+            return process.pid in _routing_pids(
+                scoped, "agent-worktrees", ("status-monitor-routing/active.json",),
+            )
         found = service_for(process)
-        return found is not None and found.app == "agent-index" and process.pid in _index_pids(scoped)
+        if found is not None and found.app == "agent-index":
+            return process.pid in _routing_pids(
+                scoped, "agent-index", ("active.json", "run/endpoint.json"),
+            )
+        if (found is not None and found.app == "agent-dispatch") or _DISPATCH_SUPERVISOR(process):
+            if process.pid in _routing_pids(
+                scoped, "agent-dispatch", ("active.json", "run/endpoint.json"),
+            ):
+                return True
+            return bool(dispatch_roots) and _dispatch_env_matches(process, dispatch_roots, reader)
+        return False
 
     return writes
 

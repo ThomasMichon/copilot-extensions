@@ -140,13 +140,15 @@ class TargetCapabilities:
 
 
 def default_master_config_path() -> Path:
+    from .install_paths import sibling_install_dir
+
     env_override = os.environ.get("AGENT_PULL_REQUESTS_MASTER_CONFIG")
     if env_override:
         return Path(env_override).expanduser()
     home = os.environ.get("AGENT_PULL_REQUESTS_HOME")
     if home:
         return Path(home).expanduser() / "master.json"
-    return Path.home() / ".agent-pull-requests" / "master.json"
+    return sibling_install_dir("agent-pull-requests") / "master.json"
 
 
 def load_connection_config(

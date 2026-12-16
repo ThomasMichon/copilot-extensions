@@ -45,7 +45,7 @@ from agent_procutil.daemon_instances import DaemonInstanceSpec, spawn_finite_wor
 from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError, _run_owned
 
-from .install_paths import install_dir
+from .install_paths import install_dir, sibling_install_dir
 
 if TYPE_CHECKING:
     from agent_procutil.daemon_broker import WindowsDaemonProcess
@@ -323,7 +323,7 @@ def agent_pull_requests_launch_prefix() -> list[str] | None:
             return None
         from .peer_launch import launch_prefix
         return launch_prefix("agent-dispatch", install_dir(), explicit_context, "agent-pull-requests")
-    python = resolve_runtime_python(Path.home() / ".agent-pull-requests")
+    python = resolve_runtime_python(sibling_install_dir("agent-pull-requests"))
     return [str(python), "-I", "-m", "agent_pull_requests"] if python is not None else None
 
 
@@ -357,7 +357,7 @@ def _sibling_runtime_launch_prefix(
         from .peer_launch import launch_prefix
 
         return launch_prefix("agent-dispatch", install_dir(), explicit_context, plugin_id)
-    root = Path.home() / f".{plugin_id}"
+    root = sibling_install_dir(plugin_id)
     py = resolve_runtime_python(root)
     if py is not None:
         return [str(py), "-m", module]

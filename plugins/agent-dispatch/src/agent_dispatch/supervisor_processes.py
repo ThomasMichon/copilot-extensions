@@ -164,7 +164,7 @@ def _is_materialized_supervisor_child(
 ) -> bool:
     """True for a registrar child identified by its supervisor-owned spec path."""
 
-    if not _under_install_root(process.executable, install_dir):
+    if not (_under_install_root(process.executable, install_dir) or _has_install_marker(process, install_dir)):
         return False
     argv = _agent_dispatch_argv(process.command_line)
     if not argv:
@@ -216,7 +216,7 @@ def _registered_supervisor_roots(
     if not candidates:
         return set()
     from agent_procutil._daemon_instance_identity import identity_state, path_identity
-    from agent_procutil._daemon_instance_store import _expanded_path
+    from agent_procutil._daemon_instance_io import expanded_path as _expanded_path
     from agent_procutil.daemon_instances import inspect_instances
 
     root = ntpath.normcase(str(_expanded_path(Path(install_dir))))
@@ -224,16 +224,32 @@ def _registered_supervisor_roots(
     selected: set[int] = set()
     for record in inspect_instances():
         candidate = candidates.get(record.get("pid", ""))
-        if candidate is None or any(record.get(key) != value for key, value in {
-            "service": "agent-dispatch", "purpose": "production",
-            "lifecycle": "resident", "state": "running", "protected": "0",
-            "runtime_device": device, "runtime_inode": inode,
-        }.items()):
-            continue
+        service = record.get("service")
         if (
-            ntpath.normcase(ntpath.abspath(record.get("runtime_root", ""))) != root
-            or record.get("birth") != "windows:" + candidate.start_time
+            candidate is None
+            or service not in {"agent-dispatch", "agent-dispatch-registration"}
+            or any(
+                record.get(key) != value
+                for key, value in {
+                    "purpose": "production",
+                    "lifecycle": "resident",
+                    "state": "running",
+                    "protected": "0",
+                }.items()
+            )
         ):
+            continue
+        recorded_root = record.get("runtime_root", "")
+        if service == "agent-dispatch":
+            if (
+                record.get("runtime_device") != device
+                or record.get("runtime_inode") != inode
+                or ntpath.normcase(ntpath.abspath(recorded_root)) != root
+            ):
+                continue
+        elif not _under_install_root(recorded_root, install_dir):
+            continue
+        if record.get("birth") != "windows:" + candidate.start_time:
             continue
         state = identity_state(candidate.pid, record["birth"])
         if state in {"dead", "reused"}:

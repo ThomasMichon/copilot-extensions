@@ -1554,6 +1554,57 @@ def test_an_index_daemon_on_a_shared_interpreter_holds_state_its_root_records(
     assert [holder.pid for holder in found.holders] == [4242]
 
 
+def test_a_status_monitor_on_a_shared_interpreter_holds_state_its_routing_table_records(
+    tmp_path: Path,
+) -> None:
+    wt = tmp_path / ".agent-worktrees"
+    write(wt / "status-monitor-routing" / "active.json", json.dumps({
+        "active": {"bind": "127.0.0.1", "port": 52989, "pid": 35036},
+        "previous": {"bind": "127.0.0.1", "port": 52988, "pid": 35035},
+    }))
+    other = tmp_path / ".agent-dispatch"
+    base = r"C:\Users\x\AppData\Roaming\uv\python\cpython-3.11\python.exe"
+    monitor = f'"{base}" -m agent_worktrees status-monitor --passive --control-port 52989'
+
+    writes = services.state_writers([wt, other])
+    assert writes(process(monitor, exe=base, pid=35036))
+    assert writes(process(monitor, exe=base, pid=35035))
+    assert not writes(process(monitor, exe=base, pid=35099))
+    assert not services.state_writers([other])(process(monitor, exe=base, pid=35036))
+
+
+def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    legacy = home / ".agent-dispatch"
+    app = home / ".copilot-extensions" / "apps" / "agent-dispatch"
+    base = r"C:\Users\x\AppData\Roaming\uv\python\cpython-3.11\python.exe"
+    supervisor = (
+        f'"{base}" -m agent_dispatch supervise --supervisor-id '
+        "declared:agent-worker-pools@odsp-web-harness-local:general-task-worker"
+    )
+    envs: dict[int, Mapping[str, str]] = {
+        47688: {"USERPROFILE": str(home), "HOME": str(home)},
+        47689: {"AGENT_DISPATCH_INSTALL_DIR": str(legacy)},
+        32512: {"AGENT_DISPATCH_INSTALL_DIR": str(app)},
+        47690: {"COPILOT_EXTENSIONS_CONTEXT": str(home / "cell" / "install.json")},
+    }
+    reader: services.EnvReader = lambda proc: envs.get(proc.pid)
+
+    legacy_writes = services.state_writers([legacy], env_reader=reader)
+    assert legacy_writes(process(supervisor, exe=base, pid=47688))
+    assert legacy_writes(process(supervisor, exe=base, pid=47689))
+    assert not legacy_writes(process(supervisor, exe=base, pid=32512))
+    assert not legacy_writes(process(supervisor, exe=base, pid=47690))
+    assert not legacy_writes(process(supervisor, exe=base, pid=99999))
+
+    app_writes = services.state_writers([app], env_reader=reader)
+    assert app_writes(process(supervisor, exe=base, pid=32512))
+    assert not app_writes(process(supervisor, exe=base, pid=47688))
+    assert not app_writes(process(supervisor, exe=base, pid=47689))
+
+
 def test_lifecycle_verbs_drop_every_footprint_pinned_runtime_location() -> None:
     legacy = r"C:\h\.agent-dispatch"
     scrubbed = services.scrubbed_environment({
