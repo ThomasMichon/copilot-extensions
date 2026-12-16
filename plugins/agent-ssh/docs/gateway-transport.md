@@ -291,10 +291,12 @@ When selected, `start()` passes `-o ForceCommand=...` on the `sshd` command line
 run `agent_ssh.windows_command_init`, which strips the inherited Win32-OpenSSH
 `_POSIX_FD_STATE` descriptor variable, appends missing `HKCU\Environment\Path`
 entries, dispatches `internal-sftp` subsystem requests to the selected OpenSSH
-installation's sibling `sftp-server.exe` when present, and preserves raw
-`cmd.exe /d /s /c` quoting, inherited binary stdio, exit status and Job
-containment. Omitting `command_shell` preserves the default `sshd` invocation
-unchanged.
+installation's sibling `sftp-server.exe` when present, formats the outer
+`ForceCommand` for Windows OpenSSH's configured `DefaultShell` (`cmd.exe` or
+`powershell.exe`/`pwsh.exe`, refusing unsupported shells before launch), and
+preserves raw `cmd.exe /d /s /c` quoting, inherited binary stdio, exit status
+and Job containment. Omitting `command_shell` preserves the default `sshd`
+invocation unchanged.
 
 The same lifecycle owner calls `prepare(load(config_path))` when it accepts a
 new admitted directory. That uses the existing monotonic authorization writer

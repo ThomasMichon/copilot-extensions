@@ -92,6 +92,7 @@ def test_validate_sftp_server_rejects_invalid_paths(bad_sftp: str) -> None:
         command_init.validate_sftp_server(bad_sftp)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Uses native Windows drive-letter tmp_path")
 def test_force_command_prefers_console_python_over_pythonw_and_quotes_for_cmd(
     tmp_path: Path,
 ) -> None:
@@ -110,6 +111,7 @@ def test_force_command_prefers_console_python_over_pythonw_and_quotes_for_cmd(
         executable=gui_python,
         helper=helper,
         sftp_server=sftp_server,
+        outer_shell=r"C:\Windows\System32\cmd.exe",
     )
     assert rendered == (
         f'"{console_python}" -I "{helper.absolute()}" '
@@ -118,12 +120,66 @@ def test_force_command_prefers_console_python_over_pythonw_and_quotes_for_cmd(
     )
 
 
+@pytest.mark.skipif(os.name != "nt", reason="Uses native Windows drive-letter tmp_path")
 def test_force_command_fails_closed_when_runtime_files_missing(tmp_path: Path) -> None:
     with pytest.raises(OSError):
         command_init.force_command(
             r"C:\Windows\System32\cmd.exe",
             executable=tmp_path / "missing-python.exe",
             helper=tmp_path / "missing-helper.py",
+        )
+
+
+def test_force_command_renders_for_cmd_powershell_and_rejects_unsupported_outer_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_gui = Path(r"C:\tools&cache\pythonw.exe")
+    fake_console = Path(r"C:\tools&cache\python.exe")
+    fake_helper = Path(r"C:\tools&cache\windows_command_init.py")
+    fake_sftp = Path(r"C:\Program Files\OpenSSH\sftp-server.exe")
+    monkeypatch.setattr(Path, "is_file", lambda _self: True)
+    monkeypatch.setattr(Path, "absolute", lambda self: self)
+
+    cmd_rendered = command_init.force_command(
+        r"C:\Windows\System32\cmd.exe",
+        executable=fake_gui,
+        helper=fake_helper,
+        sftp_server=fake_sftp,
+        outer_shell=r"C:\Windows\System32\cmd.exe",
+    )
+    assert cmd_rendered == (
+        f'"{fake_console}" -I "{fake_helper}" '
+        r'--shell "C:\Windows\System32\cmd.exe" '
+        f'--sftp-server "{fake_sftp}"'
+    )
+
+    ps_rendered = command_init.force_command(
+        r"C:\Windows\System32\cmd.exe",
+        executable=fake_gui,
+        helper=fake_helper,
+        sftp_server=fake_sftp,
+        outer_shell=r"C:\Program Files\PowerShell\7\pwsh.exe",
+    )
+    assert ps_rendered == (
+        f"& '{fake_console}' -I '{fake_helper}' "
+        r"--shell 'C:\Windows\System32\cmd.exe' "
+        f"--sftp-server '{fake_sftp}'"
+    )
+
+    with pytest.raises(ValueError, match="Unsupported OpenSSH DefaultShell"):
+        command_init.force_command(
+            r"C:\Windows\System32\cmd.exe",
+            executable=fake_gui,
+            helper=fake_helper,
+            outer_shell=r"C:\Program Files\Git\bin\bash.exe",
+        )
+
+    monkeypatch.setattr(Path, "is_file", lambda _self: False)
+    with pytest.raises(OSError):
+        command_init.force_command(
+            r"C:\Windows\System32\cmd.exe",
+            executable=fake_console,
+            helper=fake_helper,
         )
 
 
@@ -310,7 +366,11 @@ def test_native_force_command_survives_cmd_metacharacter_runtime_path(tmp_path: 
     helper_dir.mkdir()
     helper_copy = helper_dir / "windows_command_init.py"
     helper_copy.write_bytes(Path(command_init.__file__).read_bytes())
-    rendered = command_init.force_command(os.environ["COMSPEC"], helper=helper_copy)
+    rendered = command_init.force_command(
+        os.environ["COMSPEC"],
+        helper=helper_copy,
+        outer_shell=os.environ["COMSPEC"],
+    )
     child_script = "print('metachar-path-ok')"
     original = subprocess.list2cmdline([sys.executable, "-c", child_script])
     result = subprocess.run(  # noqa: S603
@@ -321,6 +381,34 @@ def test_native_force_command_survives_cmd_metacharacter_runtime_path(tmp_path: 
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == b"metachar-path-ok"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Native Windows PowerShell DefaultShell boundary")
+def test_native_force_command_survives_powershell_default_shell_with_metachar_path(
+    tmp_path: Path,
+) -> None:
+    shell_exe = shutil.which("pwsh") or shutil.which("powershell")
+    if shell_exe is None:
+        pytest.skip("PowerShell executable is required")
+    helper_dir = tmp_path / "tools&cache"
+    helper_dir.mkdir()
+    helper_copy = helper_dir / "windows_command_init.py"
+    helper_copy.write_bytes(Path(command_init.__file__).read_bytes())
+    rendered = command_init.force_command(
+        os.environ["COMSPEC"],
+        helper=helper_copy,
+        outer_shell=shell_exe,
+    )
+    child_script = "print('ps-outer-shell-ok')"
+    original = subprocess.list2cmdline([sys.executable, "-c", child_script])
+    result = subprocess.run(  # noqa: S603
+        [shell_exe, "-NoProfile", "-Command", rendered],
+        env={**os.environ, "SSH_ORIGINAL_COMMAND": original},
+        input=b"", capture_output=True, timeout=20, check=False,
+        **no_window_kwargs(),
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == b"ps-outer-shell-ok"
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Native Windows SFTP fail-closed check")

@@ -103,18 +103,54 @@ def command_line(shell: str | Path, original: str | None) -> str:
     return prefix if original is None else prefix + f' /s /c "{original}"'
 
 
+def openssh_default_shell() -> str | None:
+    """Return Windows OpenSSH's configured ``DefaultShell`` registry value, or ``None``."""
+    if sys.platform != "win32":
+        return None
+    import winreg
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\OpenSSH") as key:
+            value, kind = winreg.QueryValueEx(key, "DefaultShell")
+    except FileNotFoundError:
+        return None
+    if not isinstance(value, str) or kind not in (winreg.REG_SZ, winreg.REG_EXPAND_SZ):
+        raise ValueError("Invalid OpenSSH DefaultShell registry value")
+    expanded = os.path.expandvars(value) if kind == winreg.REG_EXPAND_SZ else value
+    return expanded.strip() or None
+
+
+def _outer_shell_kind(outer_shell: str | Path | None) -> str:
+    if outer_shell is None:
+        return "cmd"
+    name = PureWindowsPath(str(outer_shell)).name.casefold()
+    if name in ("", "cmd.exe"):
+        return "cmd"
+    if name in ("powershell.exe", "pwsh.exe"):
+        return "powershell"
+    raise ValueError(
+        f"Unsupported OpenSSH DefaultShell for Windows command initializer: {outer_shell}"
+    )
+
+
+def _ps_single_quote(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
 def force_command(
     shell: str | Path,
     *,
     executable: Path | None = None,
     helper: Path | None = None,
     sftp_server: Path | str | None = None,
+    outer_shell: str | Path | None = None,
 ) -> str:
-    """Build a ``cmd.exe``-safe OpenSSH ``ForceCommand`` string for this runtime slot.
+    """Build a shell-safe OpenSSH ``ForceCommand`` string for this runtime slot.
 
-    Unconditionally double-quotes every path token so Win32-OpenSSH's
-    ``cmd.exe /c "<ForceCommand>"`` invocation preserves paths containing shell
-    metacharacters such as ``&``.
+    Detects Win32-OpenSSH's configured ``DefaultShell`` (when ``outer_shell`` is
+    omitted on Windows): renders unconditionally double-quoted tokens for
+    ``cmd.exe``, ``& '...'`` call-operator invocations for ``powershell.exe`` /
+    ``pwsh.exe``, and refuses unsupported login shells before launch.
     """
     validated_shell = validate_shell(shell)
     python = Path(sys.executable) if executable is None else Path(executable)
@@ -125,14 +161,26 @@ def force_command(
     validated_script = _validate_runtime_path(script, "initializer")
     if not python.is_file() or not script.is_file():
         raise OSError("Native Windows command initializer runtime is unavailable")
-    parts = [
-        f'"{validated_python}"', "-I", f'"{validated_script}"',
-        "--shell", f'"{validated_shell}"',
-    ]
+    validated_sftp: str | None = None
     if sftp_server is not None:
         validated_sftp = validate_sftp_server(sftp_server)
         if not Path(validated_sftp).is_file():
             raise OSError("Selected native sftp-server.exe is unavailable")
+    effective_outer = openssh_default_shell() if outer_shell is None else outer_shell
+    kind = _outer_shell_kind(effective_outer)
+    if kind == "powershell":
+        parts = [
+            "&", _ps_single_quote(validated_python), "-I",
+            _ps_single_quote(validated_script), "--shell", _ps_single_quote(validated_shell),
+        ]
+        if validated_sftp is not None:
+            parts.extend(["--sftp-server", _ps_single_quote(validated_sftp)])
+        return " ".join(parts)
+    parts = [
+        f'"{validated_python}"', "-I", f'"{validated_script}"',
+        "--shell", f'"{validated_shell}"',
+    ]
+    if validated_sftp is not None:
         parts.extend(["--sftp-server", f'"{validated_sftp}"'])
     return " ".join(parts)
 
