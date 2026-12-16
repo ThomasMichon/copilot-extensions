@@ -825,6 +825,14 @@ branch, and pushes. `finalize` verifies the content actually landed before
 removing the worktree/branch — and defers the prune while a session is still
 live. Never hand-run `git merge`/`push`/`worktree remove`.
 
+A direct-push repository can still track a PR that was opened out of band
+(`set-pr`). `finalize` refuses while that PR is open or its state is
+unverified. When the PR URL is a hosted Azure DevOps URL that names the
+repository's own `origin` remote, `finalize` reads the PR from Azure DevOps
+without inferring or writing any `pr.*` setting, and accepts the answer only
+if it names the same project and repository. A completed PR then settles its
+claim, so a retried `finalize` can proceed.
+
 ### Pausing a worktree instead of finalizing (a runbook, not a subcommand)
 
 `finalize` is all-or-nothing on its resource-obligation-settlement gate: any
