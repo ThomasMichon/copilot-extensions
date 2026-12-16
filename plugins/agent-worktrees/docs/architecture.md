@@ -2115,6 +2115,19 @@ containers, bridge sessions) so finalizing never orphans unfinished work. (Effor
   logic. Reopening a finalized owner preserves its prior completion history and
   refreshes the caller's lifecycle fields, so a later save cannot restore stale
   finality over an active PR obligation.
+  A direct-push repository, which configures no PR provider, endpoint, target
+  repository or credentials, can still track a hosted Azure DevOps PR by URL
+  (`set-pr`). When the configured policy resolves no target for that PR, the
+  same observation reads it read-only through the existing provider, without
+  inferring or writing a publication setting, and only when the URL's project
+  and repository match the repository's own `origin` remote and the response
+  names that project and repository. Finalization, the nonfinalizing readiness
+  observer and the pull-forward recommendation read it the same way. The
+  observation takes no record lock for its Git and provider reads. Finalization,
+  which persists inside its fence, reads first and then persists each answer
+  only for a PR whose publication authority is unchanged since the read; a busy
+  authority is skipped, never waited for. One reconciliation batch or decision
+  reads each repository's Git remote once.
 - **Ledger CRUD + reclaim.** `agent-worktrees claims {show,add,settle,release}`.
   `claims add --owner-ref <machine/project/worktree_id>` journals onto a
   **cross-project** owner resolved by qualified ref (not the caller's cwd) — for a
