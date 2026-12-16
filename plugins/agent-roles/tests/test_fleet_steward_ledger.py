@@ -397,8 +397,9 @@ def test_triage_status_round_trip_filter_and_legacy_db_migration(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     import sqlite3
+    import threading
 
-    # 1) Legacy DB lacking triage_status column auto-migrates cleanly with default 'unreviewed'.
+    # 1) Concurrent opens of a legacy DB lacking triage_status migrate cleanly without duplicate-column errors.
     legacy_db = tmp_path / "legacy.sqlite3"
     raw = sqlite3.connect(str(legacy_db))
     raw.executescript(
@@ -430,6 +431,30 @@ def test_triage_status_round_trip_filter_and_legacy_db_migration(
     )
     raw.commit()
     raw.close()
+
+    barrier = threading.Barrier(4)
+    errors: list[Exception] = []
+    err_lock = threading.Lock()
+
+    def _open_concurrent() -> None:
+        try:
+            barrier.wait(timeout=5.0)
+            c = schema.open_ledger(legacy_db)
+            try:
+                row = schema.row_to_worktree(schema.resolve_worktree_row(c, "1111"))
+                assert row["triage_status"] == "unreviewed"
+            finally:
+                c.close()
+        except Exception as exc:
+            with err_lock:
+                errors.append(exc)
+
+    threads = [threading.Thread(target=_open_concurrent) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10.0)
+    assert not errors, errors
 
     conn = schema.open_ledger(legacy_db)
     try:

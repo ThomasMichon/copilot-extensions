@@ -152,15 +152,29 @@ def parse_json_arg(name: str, raw: str, expected_type: type[Any]) -> Any:
 
 
 def _ensure_schema(conn: sqlite3.Connection) -> None:
-    conn.execute("PRAGMA journal_mode = WAL")
+    import time
+
+    conn.execute("PRAGMA busy_timeout = 5000")
+    for attempt in range(20):
+        try:
+            mode = str(conn.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+            if mode != "wal":
+                conn.execute("PRAGMA journal_mode = WAL")
+            break
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt == 19:
+                raise
+            time.sleep(0.05)
     conn.execute("PRAGMA foreign_keys = ON")
-    conn.executescript(
+
+    ddl_statements = (
         """
         CREATE TABLE IF NOT EXISTS schema_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
-        );
-
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS charter (
             owner_worktree_id TEXT PRIMARY KEY,
             mode TEXT NOT NULL,
@@ -172,8 +186,9 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             charter_json TEXT NOT NULL DEFAULT '{}',
             revision INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL
-        );
-
+        )
+        """,
+        """
         CREATE TABLE IF NOT EXISTS worktrees (
             worktree_id TEXT PRIMARY KEY,
             short_id TEXT NOT NULL,
@@ -193,13 +208,17 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             last_rampup_cursor TEXT,
             brief TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL
-        );
-
+        )
+        """,
+        """
         CREATE INDEX IF NOT EXISTS idx_worktrees_short_id
-            ON worktrees (short_id);
+            ON worktrees (short_id)
+        """,
+        """
         CREATE INDEX IF NOT EXISTS idx_worktrees_host_disp
-            ON worktrees (host, disposition);
-
+            ON worktrees (host, disposition)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS grants_holds (
             id TEXT PRIMARY KEY,
             target_or_class TEXT NOT NULL,
@@ -210,11 +229,13 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             updated_at TEXT NOT NULL,
             status TEXT NOT NULL DEFAULT 'active',
             superseded_by TEXT
-        );
-
+        )
+        """,
+        """
         CREATE INDEX IF NOT EXISTS idx_grants_holds_status_target
-            ON grants_holds (status, target_or_class);
-
+            ON grants_holds (status, target_or_class)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS threads (
             id TEXT PRIMARY KEY,
             kind TEXT NOT NULL,
@@ -225,11 +246,13 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             exit_criterion TEXT NOT NULL DEFAULT '',
             notes TEXT NOT NULL DEFAULT '',
             updated_at TEXT NOT NULL
-        );
-
+        )
+        """,
+        """
         CREATE INDEX IF NOT EXISTS idx_threads_status
-            ON threads (status);
-
+            ON threads (status)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS steers (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             worktree_id TEXT NOT NULL,
@@ -241,13 +264,17 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             status TEXT NOT NULL DEFAULT 'open',
             summary TEXT NOT NULL DEFAULT '',
             revisit_at TEXT
-        );
-
+        )
+        """,
+        """
         CREATE INDEX IF NOT EXISTS idx_steers_worktree_status
-            ON steers (worktree_id, status);
+            ON steers (worktree_id, status)
+        """,
+        """
         CREATE INDEX IF NOT EXISTS idx_steers_dedup
-            ON steers (worktree_id, issue_key, status);
-
+            ON steers (worktree_id, issue_key, status)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS sweeps (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             at TEXT NOT NULL,
@@ -257,26 +284,35 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             coverage_gaps_count INTEGER NOT NULL DEFAULT 0,
             waste_count INTEGER NOT NULL DEFAULT 0,
             cadence TEXT NOT NULL DEFAULT '15m'
-        );
-        """
+        )
+        """,
     )
-    wt_cols = {
-        str(r["name"])
-        for r in conn.execute("PRAGMA table_info(worktrees)").fetchall()
-    }
-    if "triage_status" not in wt_cols:
-        conn.execute(
-            "ALTER TABLE worktrees ADD COLUMN triage_status TEXT NOT NULL DEFAULT 'unreviewed'"
-        )
-    row = conn.execute(
-        "SELECT value FROM schema_meta WHERE key = 'version'"
-    ).fetchone()
-    if row is None:
-        conn.execute(
-            "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
-            (str(SCHEMA_VERSION),),
-        )
-    conn.commit()
+
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        for stmt in ddl_statements:
+            conn.execute(stmt)
+        wt_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(worktrees)").fetchall()
+        }
+        if "triage_status" not in wt_cols:
+            conn.execute(
+                "ALTER TABLE worktrees ADD COLUMN triage_status TEXT NOT NULL DEFAULT 'unreviewed'"
+            )
+        row = conn.execute(
+            "SELECT value FROM schema_meta WHERE key = 'version'"
+        ).fetchone()
+        if row is None:
+            conn.execute(
+                "INSERT INTO schema_meta (key, value) VALUES ('version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
 
 
 def open_ledger(db_path: Path, create_parent: bool = True) -> sqlite3.Connection:
