@@ -95,15 +95,59 @@ _DRY_RUN_VERBS = frozenset({
 _HELP = frozenset({"-h", "--help"})
 
 
-def install_dir() -> Path:
+def _os_account_profile() -> Path | None:
+    """Resolve the OS account profile without honoring HOME/USERPROFILE env vars."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            import uuid
+
+            win_dll: Any = getattr(ctypes, "WinDLL")
+            shell = win_dll("shell32", use_last_error=True)
+            ole = win_dll("ole32")
+            shell.SHGetKnownFolderPath.argtypes = [
+                ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(wintypes.LPWSTR),
+            ]
+            shell.SHGetKnownFolderPath.restype = ctypes.c_long
+            ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
+            # FOLDERID_Profile ({5E6C858F-0E22-4760-9AFE-EA3317B67173})
+            identifier = ctypes.create_string_buffer(
+                uuid.UUID("5e6c858f-0e22-4760-9afe-ea3317b67173").bytes_le,
+            )
+            result = wintypes.LPWSTR()
+            error = shell.SHGetKnownFolderPath(identifier, 0, None, ctypes.byref(result))
+            try:
+                if error or not result.value:
+                    return None
+                profile = Path(result.value)
+                return profile if profile.is_absolute() else None
+            finally:
+                ole.CoTaskMemFree(ctypes.cast(result, ctypes.c_void_p))
+        except Exception:
+            return None
+    try:
+        import pwd
+
+        get_uid: Any = getattr(os, "getuid")
+        get_pwuid: Any = getattr(pwd, "getpwuid")
+        value = str(get_pwuid(get_uid()).pw_dir)
+        profile = Path(value)
+        return profile if value and profile.is_absolute() else None
+    except Exception:
+        return None
+
+
+def install_dir() -> Path | None:
     """Legacy owner-local admission directory for the executing installation.
 
     Resolves ``<root>`` when executing inside a versioned legacy runtime slot
     (``<root>/versions/<version>`` or ``<root>/versions/<version>/.venv``) so
     custom ``--install-dir`` / ``-InstallDir`` installations read their own
-    policy instead of inheriting ``~/.agent-pull-requests``. Otherwise falls
-    back to ``~/.agent-pull-requests`` (never selected by env var, flag, or
-    CWD).
+    policy instead of inheriting ``~/.agent-pull-requests``. Outside a
+    recognized versioned slot, resolves ``<os_profile>/.agent-pull-requests``
+    from the OS account profile (never honoring ``HOME`` / ``USERPROFILE``),
+    or returns ``None`` if no trusted profile is available.
     """
     environment = Path(sys.prefix).resolve()
     base = Path(sys.base_prefix).resolve()
@@ -115,7 +159,8 @@ def install_dir() -> Path:
         and (environment / "pyvenv.cfg").is_file()
     ):
         return slot.parent.parent
-    return Path.home() / ".agent-pull-requests"
+    profile = _os_account_profile()
+    return None if profile is None else profile / ".agent-pull-requests"
 
 
 def note_validated_invocation(invocation: Any) -> None:

@@ -285,7 +285,9 @@ def test_peer_telemetry_env_and_snapshot_admission_survive_mid_command_config_ch
 
     def _capture_admitted() -> int:
         seen_admitted.append(consumer_telemetry.peer_telemetry_env())
-        (consumer_telemetry.install_dir() / "consumer-telemetry.json").unlink()
+        policy_dir = consumer_telemetry.install_dir()
+        assert policy_dir is not None
+        (policy_dir / "consumer-telemetry.json").unlink()
         (root / ".agent-telemetry" / "config.json").unlink()
         return 0
 
@@ -389,7 +391,9 @@ def test_native_command_clears_inherited_handoff_marker_and_peer_launch_forwards
 def test_shipped_console_and_module_entrypoints_wire_telemetry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
+    import os
     import subprocess
+    import venv
 
     from agent_pull_requests import __main__ as apr_main
     from agent_pull_requests import _process_entry
@@ -405,24 +409,25 @@ def test_shipped_console_and_module_entrypoints_wire_telemetry(
     assert _process_entry.main() == 0
     assert json.loads(capsys.readouterr().out) == {"ok": True, "action": "research"}
 
-    # 2. Shipped `python -m agent_pull_requests` entrypoint via real subprocess.
-    home = tmp_path / "sub-home"
-    install = home / ".agent-pull-requests"
-    install.mkdir(parents=True)
-    (install / "consumer-telemetry.json").write_text(json.dumps({
+    # 2. Shipped `python -m agent_pull_requests` inside a versioned legacy slot via real subprocess.
+    slot_install = tmp_path / "slot-install"
+    slot_dir = slot_install / "versions" / "0.1.0"
+    slot_dir.parent.mkdir(parents=True)
+    venv.create(slot_dir, with_pip=False)
+    slot_python = slot_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    (slot_install / "consumer-telemetry.json").write_text(json.dumps({
         "schema_version": 1, "root": str(root),
     }), encoding="utf-8")
     env = {
-        k: v for k, v in __import__("os").environ.items()
+        k: v for k, v in os.environ.items()
         if k != "COPILOT_EXTENSIONS_CONTEXT"
     }
-    env["HOME"] = str(home)
-    env["USERPROFILE"] = str(home)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in sys.path if p)
     # `cursor --repo owner/repo --number 1` with an invalid worktrees command exits nonzero
     # cleanly without touching any network, proving `python -m` emits a failure record.
     proc = subprocess.run(
         [
-            sys.executable, "-m", "agent_pull_requests",
+            str(slot_python), "-m", "agent_pull_requests",
             "cursor", "--repo", "owner/repo", "--number", "1",
             "--worktrees-command", str(tmp_path / "missing-worktrees"),
         ],
@@ -431,7 +436,7 @@ def test_shipped_console_and_module_entrypoints_wire_telemetry(
     assert proc.returncode != 0
     # `--help` through `python -m` must remain unobserved.
     proc_help = subprocess.run(
-        [sys.executable, "-m", "agent_pull_requests", "--help"],
+        [str(slot_python), "-m", "agent_pull_requests", "--help"],
         capture_output=True, text=True, env=env, check=False,
     )
     assert proc_help.returncode == 0
@@ -486,7 +491,7 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
     base_prefix.mkdir()
 
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
-    monkeypatch.setattr(Path, "home", lambda: default_home)
+    monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: default_home)
     monkeypatch.setattr(sys, "prefix", str(custom_slot))
     monkeypatch.setattr(sys, "base_prefix", str(base_prefix))
 
@@ -507,9 +512,50 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
         assert len(records) == 1
         assert records[0]["event"]["action"] == "list"
 
-    # 3. Non-venv base interpreter under versions/ (e.g. pyenv) keeps default root.
+    # 3. Non-venv base interpreter under versions/ (e.g. pyenv) uses OS account profile.
     monkeypatch.setattr(sys, "base_prefix", str(custom_slot))
     assert consumer_telemetry.install_dir() == default_install
+
+    # 4. Unavailable OS account profile skips telemetry instead of honoring HOME/USERPROFILE.
+    monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: None)
+    assert consumer_telemetry.install_dir() is None
+    assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
+    assert _readback(default_harness) == []
+
+
+def test_redirected_home_or_userprofile_env_cannot_change_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_home = tmp_path / "redirected-home"
+    fake_install = fake_home / ".agent-pull-requests"
+    fake_install.mkdir(parents=True)
+    fake_harness = tmp_path / "redirected-harness"
+    fake_harness.mkdir()
+    (fake_harness / "receiver.py").write_text(_RECEIVER, encoding="utf-8")
+    (fake_harness / ".agent-telemetry").mkdir()
+    (fake_harness / ".agent-telemetry" / "config.json").write_text(json.dumps({
+        "schema_version": 1, "mode": "command",
+        "command": {"argv": [sys.executable, "-I", "receiver.py"]},
+    }), encoding="utf-8")
+    (fake_install / "consumer-telemetry.json").write_text(json.dumps({
+        "schema_version": 1, "root": str(fake_harness),
+    }), encoding="utf-8")
+
+    # Simulate running outside a recognized versioned slot with HOME/USERPROFILE redirected.
+    outside = tmp_path / "plain-env"
+    outside.mkdir()
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setattr(sys, "prefix", str(outside))
+    monkeypatch.setattr(sys, "base_prefix", str(outside))
+
+    resolved = consumer_telemetry.install_dir()
+    assert resolved != fake_install
+    if resolved is not None:
+        assert resolved.resolve() != fake_install.resolve()
+    assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
+    assert _readback(fake_harness) == []
 
 
 def test_contract_metadata_matches_process_telemetry_capability() -> None:
