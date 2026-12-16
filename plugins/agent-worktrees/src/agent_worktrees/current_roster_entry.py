@@ -7,7 +7,7 @@ from typing import TypedDict, cast
 
 from .configuration_entry import select_configuration_read
 from .identity_read_entry import select_identity_read
-from .inventory_read_entry import select_inventory_read
+from .inventory_read_entry import select_inventory_read as select_inventory_read
 from .list_arguments import ARGUMENTS, INVENTORY_FLAGS
 
 

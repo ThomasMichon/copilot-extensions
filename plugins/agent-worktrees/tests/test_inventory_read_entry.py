@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from agent_worktrees import config as cfg
+from agent_worktrees import config_cache
 from agent_worktrees import current_roster_entry as entry
 from agent_worktrees import git_ops, invocation_project, inventory_read_entry, related, related_cli
 
@@ -96,18 +97,36 @@ def test_repos_list_and_related_and_passive_list_avoid_importing_main(
         return original_import(name, globals, locals, fromlist, level)
 
     calls: list[tuple[str, object]] = []
-    monkeypatch.setattr(repos_list_cli, "command", lambda rest: calls.append(("repos", rest)) or 0)
-    monkeypatch.setattr(related_cli, "cmd_related_dispatch", lambda rest: calls.append(("related", rest)) or 0)
+
+    def _record_repos(rest: list[str]) -> int:
+        calls.append(("repos", rest))
+        return 0
+
+    def _record_related(rest: list[str]) -> int:
+        calls.append(("related", rest))
+        return 0
+
+    def _record_list(args: object) -> int:
+        calls.append(("list", getattr(args, "passive", False)))
+        return 0
+
+    monkeypatch.setattr(repos_list_cli, "command", _record_repos)
+    monkeypatch.setattr(related_cli, "cmd_related_dispatch", _record_related)
     monkeypatch.setattr(invocation_project, "_resolve_active_project", lambda _: ("demo", None))
-    monkeypatch.setattr(worktrees_client, "emit_current", lambda args: calls.append(("list", args.passive)) or 0)
+    monkeypatch.setattr(worktrees_client, "emit_current", _record_list)
 
     old_project = cfg.active_project()
     try:
         with monkeypatch.context() as scoped:
             scoped.setattr(builtins, "__import__", guard_import)
-            assert entry.select_inventory_read(["repos", "list", "--strict", "--json"])() == 0
-            assert entry.select_inventory_read(["related", "list", "--json"])() == 0
-            assert entry.select_inventory_read(["--project", "demo", "list", "--passive", "--json"])() == 0
+            for argv in (
+                ["repos", "list", "--strict", "--json"],
+                ["related", "list", "--json"],
+                ["--project", "demo", "list", "--passive", "--json"],
+            ):
+                runner = entry.select_inventory_read(argv)
+                assert runner is not None
+                assert runner() == 0
     finally:
         cfg.set_active_project(old_project)
         if saved_main is not None:
@@ -151,7 +170,7 @@ def test_related_dispatch_deduplicates_cwd_rev_parse_and_resolve_to_anchor(
         ),
     )
 
-    with cfg.cached_load_config_scope():
+    with config_cache.cached_load_config_scope():
         top1 = invocation_project._git_toplevel(wt)
         rel_anchor = related_cli._related_anchor([])
         resolved_again = git_ops.resolve_to_anchor(wt)
