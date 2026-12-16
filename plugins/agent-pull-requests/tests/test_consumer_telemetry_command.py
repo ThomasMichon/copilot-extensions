@@ -595,10 +595,16 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
     assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
     assert _readback(default_harness) == []
 
-    # 2d. A deploy-manifest naming one slot must NOT authorize a sibling slot unless
-    # the sibling slot carries its own verified application-install metadata.
+    # 2d. A deploy-manifest naming one environment must NOT authorize a sibling slot or
+    # mismatched nested `.venv`, and application receipts authorize ONLY `slot/.venv`.
+    nested_mismatch = custom_slot / ".venv"
+    nested_mismatch.mkdir()
+    monkeypatch.setattr(sys, "prefix", str(nested_mismatch))
+    assert consumer_telemetry.install_dir() is None
+
     sibling_slot = custom_root / "versions" / "0.9.9"
-    sibling_slot.mkdir(parents=True)
+    sibling_venv = sibling_slot / ".venv"
+    sibling_venv.mkdir(parents=True)
     (sibling_slot / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
     (sibling_slot / ".install-complete.json").write_text(
         json.dumps({"version": "0.9.9"}), encoding="utf-8",
@@ -611,14 +617,31 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
         1 if sys.platform.startswith("linux") or sys.platform == "win32" else 0
     )
 
-    # Giving the sibling slot its own verified application metadata authorizes it.
+    # Application receipts authorize ONLY `slot/.venv`, never `slot` directly.
     (sibling_slot / "install-success.json").write_text(
         json.dumps({"state": "installed", "version": "0.9.9"}), encoding="utf-8",
     )
     (sibling_slot / "application.json").write_text(
         json.dumps({"name": "agent-pull-requests"}), encoding="utf-8",
     )
+    assert consumer_telemetry.install_dir() is None
+    monkeypatch.setattr(sys, "prefix", str(sibling_venv))
     assert consumer_telemetry.install_dir() == custom_root.resolve()
+
+    # 2e. Windows PowerShell 5.1 writes `deploy-manifest.json` with a UTF-8 BOM.
+    bom_root = tmp_path / "bom-install"
+    bom_slot = bom_root / "versions" / "0.3.0"
+    bom_slot.mkdir(parents=True)
+    (bom_slot / ".install-complete.json").write_text(
+        json.dumps({"version": "0.3.0"}), encoding="utf-8",
+    )
+    (bom_root / "deploy-manifest.json").write_text(json.dumps({
+        "service": "agent-pull-requests",
+        "source": {"plugin": "agent-pull-requests"},
+        "venv": str(bom_slot.resolve()),
+    }), encoding="utf-8-sig")
+    monkeypatch.setattr(sys, "prefix", str(bom_slot))
+    assert consumer_telemetry.install_dir() == bom_root.resolve()
 
     # Missing `pyvenv.cfg` after startup also skips telemetry without default-profile fallback.
     (unverified_slot / "pyvenv.cfg").unlink()

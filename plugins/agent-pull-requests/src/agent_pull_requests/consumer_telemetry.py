@@ -14,7 +14,9 @@ offered (consumer-telemetry-command, ``pull_requests.lifecycle.v1``).
 
 from __future__ import annotations
 
+import json
 import os
+import stat
 import sys
 import time
 from collections.abc import Callable, Sequence
@@ -103,13 +105,31 @@ def _versioned_slot(environment: Path) -> Path | None:
     return slot
 
 
-def _has_verified_deploy_manifest(
-    root: Path, *, expected_env: Path, expected_slot: Path | None = None,
-) -> bool:
-    from process_telemetry.command_config import read_object
-
+def _read_manifest_object(path: Path, limit: int = 16384) -> dict[str, Any] | None:
+    """Read a bounded regular JSON manifest, allowing a Windows PowerShell 5.1 UTF-8 BOM."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        manifest = read_object(root / "deploy-manifest.json", 16384)
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            encoded = stream.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    if len(encoded) > limit:
+        return None
+    value = json.loads(encoded.decode("utf-8-sig"))
+    return value if type(value) is dict else None
+
+
+def _has_verified_deploy_manifest(root: Path, *, expected_env: Path) -> bool:
+    try:
+        manifest = _read_manifest_object(root / "deploy-manifest.json", 16384)
     except Exception:
         return False
     if type(manifest) is not dict:
@@ -131,13 +151,12 @@ def _has_verified_deploy_manifest(
         resolved_venv = venv_path.resolve()
     except OSError:
         return False
-    if expected_slot is None:
-        return resolved_venv == expected_env
-    manifest_slot = resolved_venv.parent if resolved_venv.name == ".venv" else resolved_venv
-    return manifest_slot == expected_slot
+    return resolved_venv == expected_env
 
 
-def _has_verified_application_install(slot: Path) -> bool:
+def _has_verified_application_install(slot: Path, *, environment: Path) -> bool:
+    if environment.name != ".venv" or environment.parent != slot:
+        return False
     from process_telemetry.command_config import read_object
 
     try:
@@ -164,8 +183,8 @@ def _verify_legacy_slot_root(slot: Path, *, environment: Path) -> Path | None:
         if type(marker) is not dict or marker.get("version") != slot.name:
             return None
         if (
-            _has_verified_deploy_manifest(root, expected_env=environment, expected_slot=slot)
-            or _has_verified_application_install(slot)
+            _has_verified_deploy_manifest(root, expected_env=environment)
+            or _has_verified_application_install(slot, environment=environment)
         ):
             return root
     except Exception:
