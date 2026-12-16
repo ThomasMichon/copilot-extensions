@@ -8,10 +8,12 @@ refreshed periodically.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import json
 import logging
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -31,7 +33,14 @@ from .worktree_binstub import resolve_local_binstub as _resolve_local_binstub
 from .worktree_entry import WorktreeEntry as _WorktreeEntry
 from .worktree_entry import observe_worktree_list as _observe_worktree_list
 from .worktree_entry import parse_worktree_list as _parse_worktree_list  # noqa: F401 -- compatibility export
-from .worktree_refresh import DiscoveryReadError, WorktreeRefreshOwner, is_option_unsupported, worktree_sources
+from .worktree_refresh import (
+    MAX_CRAWL_CONCURRENCY,
+    WORKTREE_TIMEOUT_SENTINEL,
+    DiscoveryReadError,
+    WorktreeRefreshOwner,
+    is_option_unsupported,
+    worktree_sources,
+)
 from .worktree_refresh import is_classify_unsupported as _is_classify_unsupported
 from .worktree_probe import (
     find_worktree_entry as _find_cached_worktree_entry,  # noqa: F401 -- native resume shares this owner boundary
@@ -57,6 +66,12 @@ _GOVERNANCE_BACKOFF_SECONDS = 10.0
 #: worktree the SessionManager doesn't hard-guard (local/SSH targets).
 _fresh_start_locks: dict[str, asyncio.Lock] = {}
 
+#: Per-crawl fan-out limiter so multi-source discovery stays bounded without
+#: changing ``_crawl_agent``'s call signature for existing monkeypatches.
+_CRAWL_SEMAPHORE: contextvars.ContextVar[asyncio.Semaphore | None] = contextvars.ContextVar(
+    "agent_bridge_worktree_crawl_semaphore", default=None,
+)
+
 
 class WorktreeDiscoveryCache:
     """In-memory cache for discovered worktrees.
@@ -66,9 +81,14 @@ class WorktreeDiscoveryCache:
     :meth:`crawl_if_empty`.
     """
 
-    def __init__(self, interval: float = 0) -> None:
+    def __init__(
+        self, interval: float = 0, *, max_crawl_concurrency: int = MAX_CRAWL_CONCURRENCY,
+    ) -> None:
+        if max_crawl_concurrency < 1:
+            raise ValueError("max_crawl_concurrency must be >= 1")
         self._cache: dict[str, list[_WorktreeEntry]] = {}
         self._interval = interval
+        self._max_crawl_concurrency = max_crawl_concurrency
         self._task: asyncio.Task[None] | None = None
         self._resolver: AgentResolver | None = None
         self._refresh = WorktreeRefreshOwner()
@@ -349,6 +369,7 @@ class WorktreeDiscoveryCache:
                 ))
             except (OSError, ValueError, RuntimeError):
                 selection_token = _CRAWL_SELECTION.set(((), None))
+        semaphore_token = _CRAWL_SEMAPHORE.set(asyncio.Semaphore(self._max_crawl_concurrency))
         try:
             results = await asyncio.gather(
                 *(self._crawl_agent(name, cfg, resolver, epoch=epoch, classify=classify, **({"fresh": True} if fresh else {}))
@@ -356,6 +377,7 @@ class WorktreeDiscoveryCache:
                 return_exceptions=True,
             )
         finally:
+            _CRAWL_SEMAPHORE.reset(semaphore_token)
             if selection_token is not None:
                 _CRAWL_SELECTION.reset(selection_token)
         governance = self._governance.recheck("pre-mutation:update-worktree-cache") if self._governance else None
@@ -415,25 +437,36 @@ class WorktreeDiscoveryCache:
                 host = target.host or config.host
                 user = target.user or config.ssh_user
 
+        if not self._refresh.admit_source(agent_name, epoch=epoch):
+            raise DiscoveryReadError("source-circuit-open")
+
         inventory_only = agent_name in (getattr(resolver, "inventory_sources", None) or {})
         read_started = time.monotonic()
+        timed_out = False
+        native_success = False
+        cancelled = False
 
         async def _run(args: list[str], *, timeout: float | None = None) -> tuple[str | None, str]:
-            nonlocal read_started
+            nonlocal read_started, timed_out
             read_started = time.monotonic()
             if is_local:
                 if inventory_only:
                     from .worktree_inventory import read
 
-                    return await read(
+                    raw_out, err = await read(
                         project, args,
                         timeout=_CMD_TIMEOUT if timeout is None else timeout,
                     )
-                return await _run_local_ex(project, args, timeout=timeout)
-            return await _run_ssh_ex(
-                host=host, user=user, project=project, args=args,
-                timeout=timeout,
-            )
+                else:
+                    raw_out, err = await _run_local_ex(project, args, timeout=timeout)
+            else:
+                raw_out, err = await _run_ssh_ex(
+                    host=host, user=user, project=project, args=args,
+                    timeout=timeout,
+                )
+            if raw_out is None and err == WORKTREE_TIMEOUT_SENTINEL:
+                timed_out = True
+            return raw_out, err
 
         async def _fallback_passive(*, timeout: float | None = None) -> str | None:
             if fresh or inventory_only or agent_name in self._passive_unsupported:
@@ -446,68 +479,100 @@ class WorktreeDiscoveryCache:
                     self._passive_unsupported.add(agent_name)
             return passive_raw
 
-        legacy_args = ["list", "--json", *(["--passive"] if inventory_only else ["--mux-details"]), *(["--fresh"] if fresh else [])]
-        if not classify or inventory_only or agent_name in self._classify_unsupported:
-            first_paint_deadline = time.monotonic() + _CMD_TIMEOUT
-            raw, stderr = await _run(legacy_args)
+        async def _execute() -> list[_WorktreeEntry]:
+            nonlocal native_success
+            used_passive_fallback = False
+            legacy_args = ["list", "--json", *(["--passive"] if inventory_only else ["--mux-details"]), *(["--fresh"] if fresh else [])]
+            if not classify or inventory_only or agent_name in self._classify_unsupported:
+                first_paint_deadline = time.monotonic() + _CMD_TIMEOUT
+                raw, stderr = await _run(legacy_args)
+                if raw is None:
+                    if fresh and is_option_unsupported(stderr, "--fresh"):
+                        if self._refresh.current(epoch):
+                            self._fresh_unsupported.add(agent_name)
+                        raise DiscoveryReadError("source-refresh-unsupported")
+                    remaining_budget = None if classify else first_paint_deadline - time.monotonic()
+                    raw = await _fallback_passive(timeout=remaining_budget)
+                    if raw is None:
+                        raise DiscoveryReadError("source-read-failed")
+                    used_passive_fallback = True
+                observed = _observe_worktree_list(
+                    raw, agent_name, fresh=fresh, read_started=read_started, retain=True,
+                )
+                native_success = observed.diagnostic is None and not used_passive_fallback
+                return observed
+
+            # worktree-finality-and-obligations (Phase 5): --classify is included
+            # so the crawl carries the canonical closure descriptor through to
+            # the cockpit projection. Two safety nets so a slow/old target never
+            # loses discovery entirely:
+            #   1. a longer, classify-specific timeout budget (the extra ~5 git
+            #      calls per worktree can exceed the base _CMD_TIMEOUT) -- a
+            #      timeout here falls back to the legacy (unclassified) call
+            #      rather than dropping the whole crawl to []. Only reachable
+            #      from the periodic loop/backfill, never the blocking first
+            #      paint (see ``classify=False`` above).
+            #   2. an explicit "--classify unrecognized" stderr check -- an
+            #      older agent-worktrees runtime falls back the same way. The
+            #      verdict is cached per agent (``_classify_unsupported``) so a
+            #      long-lived daemon probes a permanently-old runtime once.
+            classify_args = [*legacy_args, "--classify"]
+
+            raw, stderr = await _run(classify_args, timeout=_CLASSIFY_CMD_TIMEOUT)
             if raw is None:
                 if fresh and is_option_unsupported(stderr, "--fresh"):
                     if self._refresh.current(epoch):
                         self._fresh_unsupported.add(agent_name)
                     raise DiscoveryReadError("source-refresh-unsupported")
-                remaining_budget = None if classify else first_paint_deadline - time.monotonic()
-                raw = await _fallback_passive(timeout=remaining_budget)
+                if stderr and _is_classify_unsupported(stderr):
+                    log.info(
+                        "agent %s: --classify unsupported by remote agent-worktrees; "
+                        "falling back to unclassified list",
+                        agent_name,
+                    )
+                    if self._refresh.current(epoch):
+                        self._classify_unsupported.add(agent_name)
+                else:
+                    log.warning(
+                        "agent %s: classified worktree list failed/timed out; "
+                        "falling back to unclassified list", agent_name,
+                    )
+                raw, stderr = await _run(legacy_args)
+
+            if raw is None:
+                if fresh and is_option_unsupported(stderr, "--fresh"):
+                    if self._refresh.current(epoch):
+                        self._fresh_unsupported.add(agent_name)
+                    raise DiscoveryReadError("source-refresh-unsupported")
+                raw = await _fallback_passive()
                 if raw is None:
                     raise DiscoveryReadError("source-read-failed")
-            return _observe_worktree_list(raw, agent_name, fresh=fresh, read_started=read_started, retain=True)
+                used_passive_fallback = True
 
-        # worktree-finality-and-obligations (Phase 5): --classify is included
-        # so the crawl carries the canonical closure descriptor through to
-        # the cockpit projection. Two safety nets so a slow/old target never
-        # loses discovery entirely:
-        #   1. a longer, classify-specific timeout budget (the extra ~5 git
-        #      calls per worktree can exceed the base _CMD_TIMEOUT) -- a
-        #      timeout here falls back to the legacy (unclassified) call
-        #      rather than dropping the whole crawl to []. Only reachable
-        #      from the periodic loop/backfill, never the blocking first
-        #      paint (see ``classify=False`` above).
-        #   2. an explicit "--classify unrecognized" stderr check -- an
-        #      older agent-worktrees runtime falls back the same way. The
-        #      verdict is cached per agent (``_classify_unsupported``) so a
-        #      long-lived daemon probes a permanently-old runtime once.
-        classify_args = [*legacy_args, "--classify"]
+            observed = _observe_worktree_list(
+                raw, agent_name, fresh=fresh, read_started=read_started, retain=True,
+            )
+            native_success = observed.diagnostic is None and not used_passive_fallback
+            return observed
 
-        raw, stderr = await _run(classify_args, timeout=_CLASSIFY_CMD_TIMEOUT)
-        if raw is None:
-            if fresh and is_option_unsupported(stderr, "--fresh"):
-                if self._refresh.current(epoch):
-                    self._fresh_unsupported.add(agent_name)
-                raise DiscoveryReadError("source-refresh-unsupported")
-            if stderr and _is_classify_unsupported(stderr):
-                log.info(
-                    "agent %s: --classify unsupported by remote agent-worktrees; "
-                    "falling back to unclassified list",
-                    agent_name,
+        semaphore = _CRAWL_SEMAPHORE.get()
+        try:
+            if semaphore is not None:
+                async with semaphore:
+                    return await _execute()
+            return await _execute()
+        except (TimeoutError, asyncio.TimeoutError, subprocess.TimeoutExpired):
+            timed_out = True
+            raise
+        except asyncio.CancelledError:
+            cancelled = True
+            self._refresh.cancel_source_probe(agent_name, epoch=epoch)
+            raise
+        finally:
+            if not cancelled:
+                self._refresh.complete_source(
+                    agent_name, epoch=epoch, timed_out=timed_out, native_success=native_success,
                 )
-                if self._refresh.current(epoch):
-                    self._classify_unsupported.add(agent_name)
-            else:
-                log.warning(
-                    "agent %s: classified worktree list failed/timed out; "
-                    "falling back to unclassified list", agent_name,
-                )
-            raw, stderr = await _run(legacy_args)
-
-        if raw is None:
-            if fresh and is_option_unsupported(stderr, "--fresh"):
-                if self._refresh.current(epoch):
-                    self._fresh_unsupported.add(agent_name)
-                raise DiscoveryReadError("source-refresh-unsupported")
-            raw = await _fallback_passive()
-            if raw is None:
-                raise DiscoveryReadError("source-read-failed")
-
-        return _observe_worktree_list(raw, agent_name, fresh=fresh, read_started=read_started, retain=True)
 
     async def _loop(self, resolver: AgentResolver) -> None:
         first_pass = True
@@ -640,7 +705,7 @@ async def _exec_ex(
             )
             return None, stderr_text
         return stdout.decode(), stderr_text
-    except TimeoutError:
+    except (TimeoutError, asyncio.TimeoutError):
         log.error("Command timed out after %.0fs: %s", eff_timeout, " ".join(cmd))
         _kill_process_tree(proc)
         if proc:
@@ -648,7 +713,7 @@ async def _exec_ex(
                 await asyncio.wait_for(proc.communicate(), timeout=5)
             except Exception:
                 pass
-        return None, ""
+        return None, WORKTREE_TIMEOUT_SENTINEL
     except asyncio.CancelledError:
         if proc and proc.returncode is None:
             _kill_process_tree(proc)
