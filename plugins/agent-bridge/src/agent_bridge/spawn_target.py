@@ -155,6 +155,8 @@ class SpawnTarget:
     local_plugin_preparation: bool = False
     prepared_plugins: dict[str, Any] | None = None
     plugin_preparation_request: dict[str, Any] | None = None
+    subdir: str | None = None
+    plugin_policy: str | None = None
     # Launch-only: Bridge appended BRIDGE_PREAPPROVAL_ARG for this spawn.  It
     # is never persisted, so each start/resume re-derives the posture.
     bridge_preapproved: bool = field(default=False, compare=False)
@@ -183,6 +185,7 @@ class SpawnTarget:
             if key not in {
                 "native_resume_id", "static_plugin_args", "local_plugin_preparation",
                 "prepared_plugins", "plugin_preparation_request", "bridge_preapproved",
+                "subdir", "plugin_policy",
             }
             and (
                 key not in {"execution_space_key", "remote_acp", "remote_acp_capabilities"}
@@ -202,6 +205,12 @@ class SpawnTarget:
                 "static_plugin_args": plugin_args,
                 "local_plugin_preparation": self.local_plugin_preparation,
             }
+        overrides.pop("subtree", None)
+        if self.subdir is not None or self.plugin_policy is not None:
+            overrides["subtree"] = {
+                **({"subdir": self.subdir} if self.subdir is not None else {}),
+                **({"plugin_policy": self.plugin_policy} if self.plugin_policy is not None else {}),
+            }
         if overrides or REQUEST_OVERRIDES_KEY in venue:
             venue[REQUEST_OVERRIDES_KEY] = overrides
             data["venue"] = venue
@@ -218,4 +227,9 @@ class SpawnTarget:
             for key in ("static_plugin_args", "local_plugin_preparation"):
                 if key in preparation:
                     data.setdefault(key, preparation[key])
+        subtree = overrides.get("subtree")
+        if isinstance(subtree, dict):
+            for key in ("subdir", "plugin_policy"):
+                if key in subtree:
+                    data.setdefault(key, subtree[key])
         return cls(**data)

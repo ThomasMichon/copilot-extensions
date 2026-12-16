@@ -788,12 +788,16 @@ class _SessionHostRecoveryMixin:
                     or container_target.get("workspace_folder")
                     or None
                 )
+                if target.subdir:
+                    from .subtree_targeting import resolve_remote_subdir
+                    remote_cwd = resolve_remote_subdir(remote_cwd, target.subdir)
                 core = _core()
                 from .venue_plugins import prepare_venue_plugins
                 async def prepare_container_child(argv: list[str]) -> list[str]:
                     plugin_dirs = await prepare_venue_plugins(
                         container_target, spawner.transport, cast(str, remote_cwd),
                         remote_env=prepared.get("remote_env"), controller_cwd=controller_cwd,
+                        plugin_policy=target.plugin_policy,
                     )
                     return _container_remote_child_argv(
                         container_target, prepared, plugin_dirs, copilot_args=target.copilot_args,

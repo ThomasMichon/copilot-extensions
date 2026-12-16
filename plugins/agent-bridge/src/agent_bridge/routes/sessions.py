@@ -677,6 +677,15 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
             cwd=req.target_dir or ".",
             explicit_cwd=bool(req.target_dir),
         )
+    if req.subdir is not None or req.plugin_policy is not None:
+        from .. import subtree_targeting
+
+        try:
+            subtree_targeting.apply_to_spawn_target(
+                target, subdir=req.subdir, plugin_policy=req.plugin_policy,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if req.parity_fault:
         is_remote = (

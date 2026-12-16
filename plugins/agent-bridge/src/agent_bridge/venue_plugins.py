@@ -70,6 +70,14 @@ async def prepare_local_plugins(
     prepared_context: dict[str, Any] | None = None,
 ) -> list[str] | None:
     """Prepare the actual local checkout, retaining no copied local payloads."""
+    if getattr(target, "plugin_policy", None) == "isolated":
+        if prepared_context is not None:
+            prepared_context.clear()
+            prepared_context.update({
+                "applicable": False, "cwd": str(Path(workspace).resolve()),
+                "plugins": [], "logical_payloads": {},
+            })
+        return None
     from plugin_resolve.preparation import prepare
     from .transport import _find_copilot, _wrap_batch_for_windows
 
@@ -296,7 +304,7 @@ async def _registered_target_binding(repository: str) -> dict[str, Any]:
 
 async def venue_plugin_plan(
     target: dict[str, Any], *, caller: Any = None, controller_cwd: str | None = None,
-    codespace: bool = False, layered_related: bool = False,
+    codespace: bool = False, layered_related: bool = False, plugin_policy: str | None = None,
 ) -> dict[str, Any]:
     """Select current-controller plugins independently of the receiver transport.
 
@@ -304,6 +312,8 @@ async def venue_plugin_plan(
     layered view (container and SSH preparation); CodeSpace plans keep the
     committed ``related.yaml`` lane.
     """
+    if (plugin_policy or target.get("plugin_policy") or getattr(caller, "plugin_policy", None)) == "isolated":
+        return {"plugins": []}
     from .related_plugins import (
         control_plane_anchors, is_harness_plugin, layered_related_selection, related_planning_roots,
         related_plugins_for_repo,
@@ -399,11 +409,15 @@ async def venue_plugin_plan(
 async def prepare_venue_plugins(
     target: dict[str, Any], transport: Any, workspace: str, *, prelude: str = "",
     remote_env: str | None = None, caller: Any = None, controller_cwd: str | None = None,
+    plugin_policy: str | None = None,
 ) -> list[str]:
+    effective_policy = plugin_policy or target.get("plugin_policy") or getattr(caller, "plugin_policy", None)
+    if effective_policy == "isolated":
+        return []
     codespace = getattr(transport, "boundary", None) == "codespace"
     plan = await venue_plugin_plan(
         target, caller=caller, controller_cwd=controller_cwd,
-        codespace=codespace, layered_related=not codespace,
+        codespace=codespace, layered_related=not codespace, plugin_policy=effective_policy,
     )
     environment = f". {shlex.quote(remote_env)};\n" if remote_env else ""
     script = environment + prelude + "\n" + build_prepare_script(plan, workspace)
