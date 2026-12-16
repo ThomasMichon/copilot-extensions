@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import os
@@ -81,6 +82,31 @@ def test_foreign_owned_runtime_dir_fails_readiness(
     assert result["state"] == "failed"
     assert str(runtime_dir) in result["detail"]
     assert FOREIGN in result["detail"]
+
+
+def test_inaccessible_runtime_dir_probe_fails_readiness(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], runtime_dir: Path,
+) -> None:
+    lstat = os.lstat
+
+    def denied(
+        path: str | bytes | os.PathLike[str] | os.PathLike[bytes], *, dir_fd: int | None = None,
+    ) -> os.stat_result:
+        if os.fspath(path) == str(runtime_dir):
+            raise PermissionError(errno.EACCES, "Permission denied", str(runtime_dir))
+        return lstat(path, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "lstat", denied)
+    _unconfigured_cli(monkeypatch)
+
+    issue = identity.runtime_barrier_issue()
+    assert issue is not None
+    assert str(runtime_dir) in issue
+    assert "Permission denied" in issue
+    result = _readiness(capsys, 1)
+    assert result["state"] == "failed"
+    assert str(runtime_dir) in result["detail"]
+    assert "Permission denied" in result["detail"]
 
 
 def test_corrupt_legacy_exclusion_evidence_fails_readiness(

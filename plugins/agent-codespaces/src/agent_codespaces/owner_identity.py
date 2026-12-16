@@ -230,9 +230,11 @@ def _barrier_message(root: Path, error: Exception) -> str:
 def runtime_barrier_issue() -> str | None:
     """Read-only readiness check for the durable work barrier; never creates or prunes."""
     root = _runtime_dir()
-    if not os.path.lexists(root):
-        return None
     try:
+        try:
+            os.lstat(root)
+        except FileNotFoundError:
+            return None
         _read_exclusions()
     except (OSError, ValueError) as exc:
         return _barrier_message(root, exc)
