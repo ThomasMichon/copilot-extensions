@@ -20,6 +20,8 @@ import hashlib
 import json
 import os
 import re
+import secrets
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -580,9 +582,12 @@ def _load_ledger(home: Path) -> dict[str, dict[str, Any]]:
 
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp")
+    try:
+        tmp.write_bytes(data)
+        copying.replace_with_retry(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def _save_ledger(home: Path, entries: dict[str, dict[str, Any]]) -> None:
@@ -593,6 +598,31 @@ def _save_ledger(home: Path, entries: dict[str, dict[str, Any]]) -> None:
         "entries": [entries[key] for key in sorted(entries)],
     })
     _atomic_write(path, payload)
+
+
+def _target_is_current(
+    target: Path,
+    content: bytes,
+    content_sha: str,
+    executable: bool,
+    entry: dict[str, Any] | None,
+    *,
+    platform_name: str | None = None,
+) -> bool:
+    if entry is None or entry.get("installedSha256") != content_sha:
+        return False
+    if not target.is_file() or target.is_symlink():
+        return False
+    try:
+        if target.read_bytes() != content:
+            return False
+        if executable and (os.name if platform_name is None else platform_name) != "nt":
+            mode = stat.S_IMODE(target.stat().st_mode)
+            if not (mode & stat.S_IXUSR) or mode != 0o755:
+                return False
+    except OSError:
+        return False
+    return True
 
 
 def _ensure_parent_dirs(path: Path) -> list[str]:
@@ -619,10 +649,14 @@ def install(home: Path, *, enabled: bool | None = None) -> dict[str, Any]:
     entries = _load_ledger(home)
     backups = backup_dir(home)
     backups.mkdir(parents=True, exist_ok=True)
-    written = 0
+    pending: list[tuple[Path, bytes, bool]] = []
+    ledger_dirty = False
     for target, content, executable in _collect_targets(home):
         key = str(target)
         if target.is_symlink() or target.is_dir():
+            continue
+        content_sha = hashlib.sha256(content).hexdigest()
+        if _target_is_current(target, content, content_sha, executable, entries.get(key)):
             continue
         if key not in entries:
             if target.is_file():
@@ -645,17 +679,24 @@ def install(home: Path, *, enabled: bool | None = None) -> dict[str, Any]:
             else:
                 created_dirs = _ensure_parent_dirs(target)
                 entries[key] = {"path": key, "existed": False, "createdDirs": created_dirs}
+            ledger_dirty = True
         else:
             _ensure_parent_dirs(target)
-        entries[key]["installedSha256"] = hashlib.sha256(content).hexdigest()
-        # Persist the backup mapping before replacing the target so a mid-run
-        # write/chmod failure still has a durable restoration record on rollback/retry.
+        if entries[key].get("installedSha256") != content_sha:
+            entries[key]["installedSha256"] = content_sha
+            ledger_dirty = True
+        pending.append((target, content, executable))
+    # Persist backup mappings once before replacing any target so a mid-run
+    # write/chmod failure still has a durable restoration record on rollback/retry,
+    # without rewriting the full ledger on every loop iteration.
+    if ledger_dirty or not ledger_path(home).is_file():
         _save_ledger(home, entries)
+    written = 0
+    for target, content, executable in pending:
         _atomic_write(target, content)
         if executable and os.name != "nt":
             target.chmod(0o755)
         written += 1
-    _save_ledger(home, entries)
     return {"status": "installed", "installed": written, "tracked": len(entries)}
 
 
