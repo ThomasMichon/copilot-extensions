@@ -661,11 +661,14 @@ def native_resume_correlation(
     record_path: Path, record: tracking.WorktreeRecord, args: argparse.Namespace,
 ) -> launch_execution.Correlation | None:
     """Snapshot resolve-time status for non-preview native resume launches."""
-    if (
-        not getattr(args, "native_resume_session", None)
-        or getattr(args, "dry_run", False)
-        or getattr(args, "require_launch_attempt", False)
-    ):
+    if not getattr(args, "native_resume_session", None) or getattr(args, "dry_run", False):
+        return None
+    if getattr(args, "require_launch_attempt", False):
+        from . import launch_attempt
+
+        active = launch_attempt.active_resolution()
+        if active is not None:
+            retain_resolution_planned_status(record_path, active[0], active[1], record.status)
         return None
     correlation = launch_execution.Correlation(uuid4().hex, uuid4().hex)
     retain_resolution_planned_status(
