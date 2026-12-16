@@ -88,24 +88,13 @@ def test_application_footprint_sibling_launch_prefixes_ignore_stale_legacy_slots
 
     bridge_prefix = procutil.agent_bridge_launch_prefix()
     assert bridge_prefix is not None
-    assert bridge_prefix[-5:] == [
-        "agent_dispatch._app_sibling_launch",
-        str(apps / "agent-bridge"),
-        str(bridge_py),
-        "agent_bridge",
-        "--",
-    ]
+    assert bridge_prefix[0] == str(bridge_py)
+    assert bridge_prefix[-3:] == [str(apps / "agent-bridge"), "agent_bridge", "--"]
     assert procutil.agent_worktrees_launch_prefix() == [str(worktrees_py), "-m", "agent_worktrees"]
     pr_prefix = procutil.agent_pull_requests_launch_prefix()
     assert pr_prefix is not None
-    assert pr_prefix[-6:] == [
-        "agent_dispatch._app_sibling_launch",
-        str(apps / "agent-pull-requests"),
-        str(pr_py),
-        "agent_pull_requests",
-        "--isolated",
-        "--",
-    ]
+    assert pr_prefix[:2] == [str(pr_py), "-I"]
+    assert pr_prefix[-3:] == [str(apps / "agent-pull-requests"), "agent_pull_requests", "--"]
 
     # Missing app-footprint sibling must NOT fall back to the stale legacy slot on Windows.
     monkeypatch.setattr(procutil, "os", SimpleNamespace(name="nt", environ=os.environ))
@@ -116,44 +105,69 @@ def test_application_footprint_sibling_launch_prefixes_ignore_stale_legacy_slots
     assert procutil.agent_bridge_launch_prefix() is None
 
 
-def test_app_sibling_launch_binds_root_env_for_mixed_version_bridge_and_pr(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+def test_app_sibling_launch_binds_root_inprocess_and_enforces_single_process_timeout(
+    tmp_path: Path,
 ) -> None:
     from agent_dispatch import _app_sibling_launch
 
     bridge_root = tmp_path / ".copilot-extensions" / "apps" / "agent-bridge"
     pr_root = tmp_path / ".copilot-extensions" / "apps" / "agent-pull-requests"
-    bridge_py = tmp_path / "bridge-py"
-    pr_py = tmp_path / "pr-py"
-    captured: list[tuple[list[str], dict[str, str]]] = []
+    site = tmp_path / "fake-site"
+    site.mkdir()
+    (site / "agent_bridge.py").write_text(
+        "import json, os, sys, time\n"
+        "if sys.argv[1:] == ['--hang']:\n"
+        "    time.sleep(30)\n"
+        "print(json.dumps({\n"
+        "    'argv': sys.argv[1:],\n"
+        "    'install': os.environ.get('AGENT_BRIDGE_INSTALL_DIR'),\n"
+        "    'config': os.environ.get('AGENT_BRIDGE_CONFIG_DIR'),\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    (site / "agent_pull_requests.py").write_text(
+        "import json, os, sys\n"
+        "print(json.dumps({'argv': sys.argv[1:], 'home': os.environ.get('AGENT_PULL_REQUESTS_HOME')}))\n",
+        encoding="utf-8",
+    )
 
-    def fake_execve(path: str, argv: list[str], env: dict[str, str]) -> None:
-        captured.append((list(argv), dict(env)))
+    clean_env = {
+        k: v for k, v in os.environ.items()
+        if k not in {"AGENT_BRIDGE_INSTALL_DIR", "AGENT_BRIDGE_CONFIG_DIR", "AGENT_PULL_REQUESTS_HOME"}
+    }
+    clean_env["PYTHONPATH"] = str(site)
 
-    def fake_call(argv: list[str], *, env: dict[str, str], **kwargs: object) -> int:
-        captured.append((list(argv), dict(env)))
-        return 0
+    bridge_prefix = _app_sibling_launch.launch_prefix(bridge_root, Path(sys.executable), "agent_bridge")
+    result = subprocess.run(
+        [*bridge_prefix, "live-sessions", "--json"],
+        capture_output=True, text=True, env=clean_env, timeout=15, check=True,
+    )
+    assert result.stdout.strip()
+    import json
+    payload = json.loads(result.stdout)
+    assert payload == {
+        "argv": ["live-sessions", "--json"],
+        "install": str(bridge_root),
+        "config": str(bridge_root),
+    }
 
-    monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
-    monkeypatch.delenv("AGENT_BRIDGE_CONFIG_DIR", raising=False)
-    monkeypatch.delenv("AGENT_PULL_REQUESTS_HOME", raising=False)
-    monkeypatch.setattr(os, "execve", fake_execve, raising=False)
-    monkeypatch.setattr(subprocess, "call", fake_call)
+    pr_prefix = _app_sibling_launch.launch_prefix(pr_root, Path(sys.executable), "agent_pull_requests")
+    pr_result = subprocess.run(
+        [*pr_prefix, "health"],
+        capture_output=True, text=True, env=clean_env, timeout=15, check=True,
+    )
+    assert json.loads(pr_result.stdout) == {"argv": ["health"], "home": str(pr_root)}
 
-    rc_bridge = _app_sibling_launch.main([
-        str(bridge_root), str(bridge_py), "agent_bridge", "--", "live-sessions", "--json",
-    ])
-    assert rc_bridge in (0, None)
-    assert captured[-1][0] == [str(bridge_py), "-m", "agent_bridge", "live-sessions", "--json"]
-    assert captured[-1][1]["AGENT_BRIDGE_INSTALL_DIR"] == str(bridge_root)
-    assert captured[-1][1]["AGENT_BRIDGE_CONFIG_DIR"] == str(bridge_root)
-
-    rc_pr = _app_sibling_launch.main([
-        str(pr_root), str(pr_py), "agent_pull_requests", "--isolated", "--", "health",
-    ])
-    assert rc_pr in (0, None)
-    assert captured[-1][0] == [str(pr_py), "-I", "-m", "agent_pull_requests", "health"]
-    assert captured[-1][1]["AGENT_PULL_REQUESTS_HOME"] == str(pr_root)
+    # Single-process execution: subprocess.run(timeout=...) kills the sibling directly
+    # without waiting on an orphaned child holding captured stdout/stderr pipes.
+    import time
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        subprocess.run(
+            [*bridge_prefix, "--hang"],
+            capture_output=True, text=True, env=clean_env, timeout=0.5,
+        )
+    assert time.monotonic() - started < 5.0
 
 
 def test_application_footprint_bridge_clients_and_registry_ignore_legacy(

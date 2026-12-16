@@ -239,10 +239,10 @@ def _matches_routing_record(
                     continue
                 recorded_start = entry.get("process_start_time")
                 if isinstance(recorded_start, str) and recorded_start.strip():
-                    if process.started is not None and str(process.started) == recorded_start.strip():
+                    if process.started is None or str(process.started) == recorded_start.strip():
                         return True
                     continue
-                if not require_start_time:
+                if not require_start_time or process.started is None:
                     return True
     return False
 

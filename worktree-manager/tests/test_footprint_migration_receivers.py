@@ -1569,11 +1569,23 @@ def test_a_status_monitor_on_a_shared_interpreter_holds_state_its_routing_table_
     writes = services.state_writers([wt, other])
     assert writes(ProcessInfo(35036, None, base, monitor, started=1001))
     assert writes(ProcessInfo(35035, None, base, monitor, started=1000))
-    # Stale routing PID (reused by a newer monitor incarnation) or missing identity is rejected.
+    # Stale routing PID (reused by a newer monitor incarnation) is rejected when start time is known.
     assert not writes(ProcessInfo(35036, None, base, monitor, started=9999))
-    assert not writes(ProcessInfo(35036, None, base, monitor, started=None))
+    # macOS census leaves ProcessInfo.started unset: retain as an unknown-identity drain blocker
+    # (footprint_migration_monitor refuses to terminate a process whose started is None).
+    assert writes(ProcessInfo(35036, None, base, monitor, started=None))
     assert not writes(ProcessInfo(35099, None, base, monitor, started=1001))
     assert not services.state_writers([other])(ProcessInfo(35036, None, base, monitor, started=1001))
+
+    # Missing process_start_time in status-monitor routing rejects known-identity matches on Win/Linux,
+    # while still holding macOS (started=None) writers in the drain.
+    wt_no_start = tmp_path / "no-start" / ".agent-worktrees"
+    write(wt_no_start / "status-monitor-routing" / "active.json", json.dumps({
+        "active": {"bind": "127.0.0.1", "port": 52989, "pid": 35040},
+    }))
+    no_start_writes = services.state_writers([wt_no_start])
+    assert not no_start_writes(ProcessInfo(35040, None, base, monitor, started=1001))
+    assert no_start_writes(ProcessInfo(35040, None, base, monitor, started=None))
 
 
 def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution(
