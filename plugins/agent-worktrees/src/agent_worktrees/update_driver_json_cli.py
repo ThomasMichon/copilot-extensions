@@ -92,7 +92,10 @@ def _run_request(
                         return code
         project, cwd = cfg.active_project(), update_driver_cli._invocation_cwd()
         context = update_driver_cli._request_context(
-            infer_manager_root=(verb == "launch-update" and "--no-update" not in flags),
+            infer_manager_root=(
+                verb == "launch-update"
+                and ("--auto" in flags or (flags[:1] == ["automatic"] and "--no-update" not in flags))
+            ),
             automatic=("--auto" in flags),
         )
         selected = update_driver_cli._current_authority(

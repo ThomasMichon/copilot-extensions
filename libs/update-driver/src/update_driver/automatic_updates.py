@@ -188,8 +188,33 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                         with complete.open("rb") as stream:
                             if not _stat.S_ISREG(_os.fstat(stream.fileno()).st_mode):
                                 return False
-                            marker = json.loads(stream.read(65537).decode("utf-8"))
-                        return isinstance(marker, dict) and marker.get("version") == slot
+                            marker_bytes = stream.read(65537)
+                        if len(marker_bytes) > 65536:
+                            return False
+
+                        def _unique_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                            out: dict[str, Any] = {}
+                            for k, v in pairs:
+                                if k in out:
+                                    raise ValueError(f"duplicate key {k!r}")
+                                out[k] = v
+                            return out
+
+                        marker = json.loads(marker_bytes.decode("utf-8"), object_pairs_hook=_unique_pairs)
+                        allowed = {"version", "completed_at", "pid", "payload_hash"}
+                        required = {"version", "completed_at", "pid"}
+                        return (
+                            isinstance(marker, dict)
+                            and required.issubset(marker)
+                            and set(marker).issubset(allowed)
+                            and marker.get("version") == slot
+                            and isinstance(marker.get("completed_at"), str)
+                            and bool(marker["completed_at"])
+                            and isinstance(marker.get("pid"), int)
+                            and not isinstance(marker.get("pid"), bool)
+                            and marker["pid"] >= 0
+                            and ("payload_hash" not in marker or isinstance(marker["payload_hash"], str))
+                        )
                     except (OSError, UnicodeError, ValueError):
                         return False
 

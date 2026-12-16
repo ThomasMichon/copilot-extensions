@@ -642,12 +642,21 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     mid_migration_refusal = automatic_updates.automatic_update_refusal(auto_spec)
     assert mid_migration_refusal is not None and "maintenance.automatic is false" in mid_migration_refusal
 
-    # Once app Manager has a completed staged slot (versions/<slot>/.install-complete.json),
+    # A malformed completion marker (matching version but missing completed_at/pid) must NOT
+    # be treated as ready and must keep legacy Manager's automatic-update opt-out in force.
+    slot_dir = expected_app_mgr / "versions" / "1.0.0"
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    (slot_dir / ".install-complete.json").write_text(json.dumps({"version": "1.0.0"}), encoding="utf-8")
+    assert "WORKTREE_MANAGER_ROOT" not in dict(
+        update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+    )
+    malformed_marker_refusal = automatic_updates.automatic_update_refusal(auto_spec)
+    assert malformed_marker_refusal is not None and "maintenance.automatic is false" in malformed_marker_refusal
+
+    # Once app Manager has a valid completed staged slot (versions/<slot>/.install-complete.json),
     # standalone/launch-update requests (infer_manager_root=True) and automatic controller
     # requests pin WORKTREE_MANAGER_ROOT to app Manager so even a retained worker follows
     # app Manager's policy over a conflicting legacy opt-out.
-    slot_dir = expected_app_mgr / "versions" / "1.0.0"
-    slot_dir.mkdir(parents=True, exist_ok=True)
     (slot_dir / ".install-complete.json").write_text(
         json.dumps({"version": "1.0.0", "completed_at": "2026-12-16T00:00:00Z", "pid": 1}),
         encoding="utf-8",
