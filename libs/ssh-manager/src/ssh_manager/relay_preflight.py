@@ -8,7 +8,7 @@ import math
 from collections.abc import Awaitable, Callable
 from typing import Any
 
-from .redaction import redacted_body, retrieve_outcome
+from .redaction import redacted_body, redacted_call, retrieve_outcome
 
 
 class RelayPreflightDenied(ConnectionError):
@@ -95,7 +95,12 @@ async def evaluate_preflight_gate(
             if retain is None:
                 await settle_task(gate_task)
             return None
-        deadline = gate_task.result()
+        deadline = await redacted_call(
+            redact,
+            "credential relay preflight",
+            gate_task,
+            passthrough=(RelayPreflightDenied,),
+        )
     if deadline is None:
         return None
     if type(deadline) not in (int, float) or not math.isfinite(deadline):
@@ -182,6 +187,24 @@ def bounded_backoff(base: float, maximum: float, failures: int) -> float:
         return min(cap, math.ldexp(delay, shift))
     except OverflowError:
         return cap
+
+
+def cap_backoff_for_deadline(
+    base: float,
+    maximum: float,
+    failures: int,
+    *,
+    is_alive: bool,
+    auth_deadline: float | None,
+    now: Callable[[], float],
+) -> float:
+    """Compute bounded backoff, capped by remaining ``auth_deadline`` when live."""
+    delay = bounded_backoff(base, maximum, failures)
+    if is_alive and auth_deadline is not None:
+        remaining = auth_deadline - now()
+        if remaining > 0:
+            return min(delay, remaining)
+    return delay
 
 
 def compute_monitor_delay(
@@ -366,7 +389,8 @@ async def run_bounded_serving_probe(
                 if not still_current():
                     return None
                 try:
-                    return None if probe_task.result() else "serving probe failed"
+                    ok = await redacted_call(redact, "credential relay serving probe", probe_task)
+                    return None if ok else "serving probe failed"
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:

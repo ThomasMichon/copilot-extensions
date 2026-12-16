@@ -1645,3 +1645,130 @@ def test_compute_monitor_delay_saturates_large_failure_counts_without_overflow()
         backoff_max=30.0,
         teardown_failures=2000,
     ) == 30.0
+
+
+async def test_queued_start_aborts_after_intervening_stop(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gate_entered = asyncio.Event()
+    never_released = asyncio.Event()
+
+    async def paused_preflight() -> float | None:
+        gate_entered.set()
+        await never_released.wait()
+        return 500.0
+
+    relay, spawned = _supervised(monkeypatch, preflight_gate=paused_preflight)
+    monkeypatch.setattr(relay, "_now", lambda: 100.0)
+
+    first_start = asyncio.create_task(relay.start())
+    await asyncio.wait_for(gate_entered.wait(), 2.0)
+    queued_start = asyncio.create_task(relay.start())
+    await asyncio.sleep(0)
+
+    await asyncio.wait_for(relay.stop(), 2.0)
+    await asyncio.wait_for(asyncio.gather(first_start, queued_start), 2.0)
+    assert not spawned
+    assert relay.is_alive is False
+    assert relay._monitor_task is None
+    assert relay._stopped is True
+
+
+async def test_failed_teardown_ssh_backoff_is_bounded_by_remaining_auth_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    sleeps: list[float] = []
+    settle_calls = 0
+    terminate_attempts = 0
+    outcomes: list[float | None] = [500.0, 104.0, 300.0]
+
+    async def preflight() -> float | None:
+        return outcomes.pop(0) if outcomes else 300.0
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        preflight_gate=preflight,
+        monitor_interval=1.0,
+        backoff_base=30.0,
+        backoff_max=30.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def advancing_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        sleeps.append(delay)
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    async def flaky_settle(self: SupervisedRelayForward, proc: _FakeProc) -> _SettleResult:
+        nonlocal settle_calls
+        settle_calls += 1
+        if settle_calls == 2:
+            return _SettleResult(False, "remote port forwarding failed", True)
+        return _SettleResult(True, "", False)
+
+    orig_terminate = relay._terminate
+
+    async def flaky_terminate(proc: asyncio.subprocess.Process) -> None:
+        nonlocal terminate_attempts
+        terminate_attempts += 1
+        if terminate_attempts == 2:
+            raise OSError("not-ready teardown failed")
+        await orig_terminate(proc)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", advancing_sleep)
+    monkeypatch.setattr(SupervisedRelayForward, "_wait_settled", flaky_settle)
+    monkeypatch.setattr(relay, "_terminate", flaky_terminate)
+
+    try:
+        await relay.start()
+        assert len(spawned) == 1
+        spawned[0].returncode = 255
+        await _settle(lambda: len(spawned) == 3 and relay.is_alive)
+        # Backoff (30s) must be capped to remaining auth lifetime (3.0s at t=101 -> 104).
+        assert any(delay == pytest.approx(3.0) for delay in sleeps), sleeps
+        assert 30.0 not in sleeps
+        assert spawned[1].returncode == -9
+    finally:
+        await relay.stop()
+
+
+async def test_redacted_preflight_failure_inside_except_handler_never_chains_caller_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    caller_secret = "caller-sensitive-context-sk-987654"
+    driver_secret = "driver-sensitive-token-sk-123456"
+
+    async def failing_gate() -> float | None:
+        raise RuntimeError(f"driver boom {driver_secret}")
+
+    relay, spawned = _supervised(
+        monkeypatch, preflight_gate=failing_gate, redact_diagnostics=True,
+    )
+    retained: list[asyncio.Task[Any]] = []
+    orig_retain = relay._retain_probe_task
+
+    def spy_retain(task: asyncio.Task[Any]) -> None:
+        retained.append(task)
+        orig_retain(task)
+
+    monkeypatch.setattr(relay, "_retain_probe_task", spy_retain)
+
+    try:
+        raise ValueError(f"outer {caller_secret}")
+    except ValueError:
+        with pytest.raises(ConnectionError) as err:
+            await relay.establish()
+
+    assert not spawned
+    assert caller_secret not in str(err.value)
+    assert driver_secret not in str(err.value)
+    assert err.value.__context__ is None
+    assert err.value.__cause__ is None
+    assert retained
+    stored = retained[0].exception()
+    assert stored is not None
+    assert stored.__context__ is None
+    assert stored.__cause__ is None
+    assert caller_secret not in repr(stored)
+    assert driver_secret not in repr(stored)

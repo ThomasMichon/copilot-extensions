@@ -47,6 +47,7 @@ from .relay_preflight import (
     bounded_backoff,
     cancel_and_settle_tasks,
     cancel_tasks,
+    cap_backoff_for_deadline,
     compute_monitor_delay,
     evaluate_preflight_gate,
     retain_probe_task,
@@ -299,9 +300,11 @@ class SupervisedRelayForward:
     def _preflight_delay(self, exc: RelayPreflightDenied) -> float:
         if exc.retry_after is not None:
             return exc.retry_after
-        if self._last_preflight_retry_after is not None:
-            return self._last_preflight_retry_after
-        return self._preflight_retry_interval
+        return (
+            self._last_preflight_retry_after
+            if self._last_preflight_retry_after is not None
+            else self._preflight_retry_interval
+        )
 
     def _record_preflight_retry(self, retry_after: float | None) -> None:
         self._last_preflight_retry_after = retry_after
@@ -356,8 +359,10 @@ class SupervisedRelayForward:
         time to release. If ssh exits immediately, stderr is captured and
         surfaced as a :class:`ConnectionError`.
         """
+        stop_epoch = self._stop_epoch
         async with self._lifecycle_section():
-            stop_epoch = self._stop_epoch
+            if self._stop_epoch != stop_epoch:
+                return
             if self.is_alive:
                 if self._auth_deadline is None or self._now() < self._auth_deadline:
                     return
@@ -396,10 +401,8 @@ class SupervisedRelayForward:
                     exit_on_forward_failure=True,
                 )
                 log.debug(
-                    "Establishing credential relay reverse-forward "
-                    "(attempt %d/%d): %s",
-                    attempt,
-                    _ESTABLISH_ATTEMPTS,
+                    "Establishing credential relay reverse-forward (attempt %d/%d): %s",
+                    attempt, _ESTABLISH_ATTEMPTS,
                     "<redacted>" if self._redact else " ".join(args),
                 )
                 proc = await create_ssh_subprocess(
@@ -506,8 +509,10 @@ class SupervisedRelayForward:
     @redacted_exit("credential relay start")
     async def start(self) -> None:
         """Establish the relay channel and start the self-healing monitor."""
+        start_epoch = self._stop_epoch
         async with self._lifecycle_section():
-            start_epoch = self._stop_epoch
+            if self._stop_epoch != start_epoch:
+                return
             self._stopped = False
             self._retired = False
             was_alive = self.is_alive
@@ -531,9 +536,7 @@ class SupervisedRelayForward:
                 self._initial_preflight_delay = delay
                 log.warning(
                     "Credential relay preflight denied on %s; retrying in %.1fs: %s",
-                    self._target(),
-                    delay,
-                    self._detail(exc),
+                    self._target(), delay, self._detail(exc),
                 )
             else:
                 self._initial_preflight_delay = None
@@ -811,8 +814,7 @@ class SupervisedRelayForward:
 
     def _replaced(self, since_generation: int) -> bool:
         return (
-            self.is_alive
-            and self._generation != since_generation
+            self.is_alive and self._generation != since_generation
             and self._established_generation == self._generation
         )
 
@@ -878,9 +880,7 @@ class SupervisedRelayForward:
                 delay = self._preflight_delay(exc)
                 log.warning(
                     "Credential relay preflight denied on %s; retrying in %.1fs: %s",
-                    self._target(),
-                    delay,
-                    self._detail(exc),
+                    self._target(), delay, self._detail(exc),
                 )
                 if await self._sleep_interruptible(delay) and self._replaced(checked_generation):
                     return True
@@ -890,13 +890,14 @@ class SupervisedRelayForward:
                     log.warning("Credential relay reconnect held: %s", self._detail(exc))
                     return False
                 failures += 1
-                delay = bounded_backoff(self._backoff_base, self._backoff_max, failures)
+                delay = cap_backoff_for_deadline(
+                    self._backoff_base, self._backoff_max, failures,
+                    is_alive=self.is_alive, auth_deadline=self._auth_deadline, now=self._now,
+                )
                 log.warning(
                     "Credential relay reverse-forward re-establish failed "
                     "(attempt %d): %s; retrying in %.1fs",
-                    failures,
-                    self._detail(exc),
-                    delay,
+                    failures, self._detail(exc), delay,
                 )
                 if await self._sleep_interruptible(delay) and self._replaced(checked_generation):
                     return True
