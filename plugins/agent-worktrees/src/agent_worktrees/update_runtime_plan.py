@@ -274,7 +274,7 @@ def _active_promoted_commit(name: str, payload: Path) -> str:
 
 
 def _apply_promoted_command_binding(step: RuntimeUpdateStep) -> RuntimeUpdateStep:
-    """Wrap promoted legacy installers with command_binding.py so incumbent ownership is preserved."""
+    """Stage source-qualified inputs and wrap promoted legacy installers to preserve command ownership."""
     if (
         step.source is not None
         or step.status
@@ -284,40 +284,76 @@ def _apply_promoted_command_binding(step: RuntimeUpdateStep) -> RuntimeUpdateSte
     ):
         return step
     try:
-        from ._promoted_payload import incumbent_legacy_owner
+        from ._promoted_payload import incumbent_legacy_owner, stage_promoted_source_payload
     except ImportError:
         return step
-    incumbent = incumbent_legacy_owner(step.name, step.payload, step.runtime_root)
-    if incumbent is None:
-        return step
-    project_root = step.project_root or Path.cwd()
-
-    def _wrap(raw: tuple[str, ...]) -> tuple[str, ...]:
-        import os
-
-        exe = raw[0] if Path(raw[0]).is_file() else shutil.which(raw[0])
-        if exe is None:
-            raise ValueError(f"Runtime installer executable not found: {raw[0]}")
-        return (
-            sys.executable, "-I", "-B",
-            str(step.payload / "scripts" / "command_binding.py"),
-            "--payload-root", str(step.payload),
-            "--source-payload-root", str(incumbent),
-            "--plugin-id", step.name,
-            "--legacy-root", str(step.runtime_root),
-            "--project-root", str(project_root),
-            "--run-lifecycle", "--managed-deployment",
-            "--", os.path.abspath(exe), *raw[1:],
-        )
-
+    environment = dict(step.environment)
+    argv = step.argv
+    fallback_argv = step.fallback_argv
+    artifact = step.artifact
     try:
-        wrapped_argv = _wrap(step.argv)
-        wrapped_fallback = _wrap(step.fallback_argv) if step.fallback_argv else ()
-    except ValueError as error:
+        staged_pair = stage_promoted_source_payload(step.name, step.payload)
+    except (OSError, ValueError) as error:
         return dataclasses.replace(step, status=str(error), argv=(), fallback_argv=())
-    environment = {**step.environment, "COPILOT_PLUGIN_STAGED_FROM": str(incumbent.resolve())}
+    if staged_pair is not None:
+        staged_dir, source_pin = staged_pair
+        raw_src = str(step.payload)
+        posix_src = step.payload.as_posix()
+        raw_dst = str(staged_dir)
+        posix_dst = staged_dir.as_posix()
+
+        def _retarget(items: tuple[str, ...]) -> tuple[str, ...]:
+            out: list[str] = []
+            for item in items:
+                if item.startswith(raw_src):
+                    out.append(raw_dst + item[len(raw_src):])
+                elif item.startswith(posix_src):
+                    out.append(posix_dst + item[len(posix_src):])
+                else:
+                    out.append(item)
+            return tuple(out)
+
+        argv = _retarget(argv)
+        fallback_argv = _retarget(fallback_argv) if fallback_argv else ()
+        artifact = staged_dir
+        environment["COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN"] = source_pin
+    incumbent = incumbent_legacy_owner(step.name, step.payload, step.runtime_root)
+    if incumbent is not None:
+        project_root = step.project_root or Path.cwd()
+
+        def _wrap(raw: tuple[str, ...]) -> tuple[str, ...]:
+            import os
+
+            exe = shutil.which(raw[0])
+            if exe is None:
+                raise ValueError(f"Runtime installer executable not found: {raw[0]}")
+            return (
+                sys.executable, "-I", "-B",
+                str(artifact / "scripts" / "command_binding.py"),
+                "--payload-root", str(artifact),
+                "--source-payload-root", str(incumbent),
+                "--plugin-id", step.name,
+                "--legacy-root", str(step.runtime_root),
+                "--project-root", str(project_root),
+                "--run-lifecycle", "--managed-deployment",
+                "--", os.path.abspath(exe), *raw[1:],
+            )
+
+        try:
+            argv = _wrap(argv)
+            fallback_argv = _wrap(fallback_argv) if fallback_argv else ()
+        except ValueError as error:
+            return dataclasses.replace(step, status=str(error), argv=(), fallback_argv=())
+        environment["COPILOT_PLUGIN_STAGED_FROM"] = str(incumbent.resolve())
+    if (
+        argv == step.argv
+        and fallback_argv == step.fallback_argv
+        and artifact == step.artifact
+        and environment == step.environment
+    ):
+        return step
     return dataclasses.replace(
-        step, argv=wrapped_argv, fallback_argv=wrapped_fallback, environment=environment,
+        step, argv=argv, fallback_argv=fallback_argv, payload=artifact, environment=environment,
     )
 
 
@@ -331,7 +367,7 @@ def _runtime_footprint_current(step: RuntimeUpdateStep) -> bool:
         return _deployed_version(step) == step.target_version
     promoted_commit = "" if step.source is not None else _active_promoted_commit(step.name, step.payload)
     probe = """
-import json, sys
+import json, re, sys
 from pathlib import Path
 sys.path.insert(0, sys.argv[1])
 import versioned_runtime as runtime
@@ -353,19 +389,26 @@ elif plugin == "agent-containers":
     expected = target.runtime_version
 elif promoted_commit:
     rs = deployment.get("runtime_source")
+    rv = deployment.get("runtime_version")
+    base_rv = rs.get("runtime_version") if isinstance(rs, dict) else None
+    rv_ok = isinstance(rv, str) and isinstance(base_rv, str) and (
+        rv == base_rv
+        or re.fullmatch(re.escape(base_rv) + r"\\.repair\\.[0-9a-f]{32}", rv) is not None
+    )
     if (
         isinstance(rs, dict)
         and rs.get("plugin") == plugin
         and rs.get("package_version") == package
         and rs.get("source_commit") == promoted_commit
-        and isinstance(deployment.get("runtime_version"), str)
-        and rs.get("runtime_version") == deployment.get("runtime_version")
+        and rv_ok
     ):
         import versioned_runtime_source as vrs
         if rs.get("assembly_hash") == vrs.assembly_hash(payload):
-            expected = deployment["runtime_version"]
+            expected = rv
         else:
-            expected = deployment_runtime_version(payload, package, plugin, deployment)
+            sys.exit(1)
+    elif (payload / "scripts" / "versioned_runtime_source.py").is_file():
+        sys.exit(1)
     else:
         expected = deployment_runtime_version(payload, package, plugin, deployment)
 else:

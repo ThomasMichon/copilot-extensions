@@ -50,6 +50,9 @@ class _ScopeEntry:
     acquired_overrides: dict[str, PromotedMarketplaceOverride] = field(
         default_factory=dict
     )
+    staged_sources: dict[tuple[str, str], tuple[Path, str]] = field(
+        default_factory=dict
+    )
     cell_active_cache: dict[str, bool] = field(default_factory=dict)
 
 
@@ -351,6 +354,9 @@ def promoted_marketplace_scope(
     parent_acquired = (
         existing.acquired_overrides if same_parent and existing is not None else None
     )
+    parent_staged = (
+        existing.staged_sources if same_parent and existing is not None else None
+    )
     parent_cell_cache = (
         existing.cell_active_cache if same_parent and existing is not None else None
     )
@@ -358,6 +364,7 @@ def promoted_marketplace_scope(
         lease_stack = parent_leases if parent_leases is not None else local_stack
         externals = parent_externals if parent_externals is not None else {}
         acquired_map = parent_acquired if parent_acquired is not None else {}
+        staged_map = parent_staged if parent_staged is not None else {}
         if same_parent and existing is not None:
             machine_override = existing.machine_override
             global_override = existing.global_override
@@ -392,6 +399,7 @@ def promoted_marketplace_scope(
                 leases=lease_stack,
                 external_overrides=externals,
                 acquired_overrides=acquired_map,
+                staged_sources=staged_map,
                 cell_active_cache=(
                     parent_cell_cache if parent_cell_cache is not None else {}
                 ),
@@ -660,20 +668,10 @@ def active_promoted_commit(name: str, payload: Path) -> str:
 def incumbent_legacy_owner(
     name: str, payload: Path, runtime_root: Path
 ) -> Path | None:
-    """Return incumbent installed-plugins payload when a promoted legacy install must preserve ownership."""
+    """Return the recorded command owner (or incumbent installed-plugins) for promoted legacy installs."""
     if _matching_leased_override(name, payload) is None:
         return None
     if not (payload / "scripts" / "command_binding.py").is_file():
-        return None
-    from . import reconcile
-
-    incumbent = reconcile.core_installed_payload_dir(name)
-    if incumbent is None:
-        return None
-    try:
-        if _same_path(incumbent, payload):
-            return None
-    except OSError:
         return None
     manifest_path = runtime_root / "deploy-manifest.json"
     if manifest_path.is_file():
@@ -685,12 +683,140 @@ def incumbent_legacy_owner(
             binding = data.get("commandBinding")
             cb_root = binding.get("payloadRoot") if isinstance(binding, dict) else None
             if isinstance(cb_root, str) and cb_root:
+                recorded = Path(cb_root)
                 try:
-                    if _same_path(Path(cb_root), payload):
+                    if _same_path(recorded, payload):
                         return None
                 except OSError:
                     pass
+                return recorded if recorded.is_dir() else None
+    from . import reconcile
+
+    incumbent = reconcile.core_installed_payload_dir(name)
+    if incumbent is None:
+        return None
+    try:
+        if _same_path(incumbent, payload):
+            return None
+    except OSError:
+        return None
     return incumbent
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def _is_ordinary_entry(path: Path) -> bool:
+    import stat
+
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        return False
+    return not bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _copy_ordinary_tree(source: Path, destination: Path) -> None:
+    import shutil
+
+    if not _is_ordinary_entry(source) or not source.is_dir():
+        raise PromotedOverrideError(f"Promoted payload is not an ordinary directory: {source}")
+    destination.mkdir(parents=True, exist_ok=False)
+    for root_str, dirnames, filenames in os.walk(
+        source, followlinks=False, onerror=_raise_walk_error
+    ):
+        rel = Path(root_str).relative_to(source)
+        target_dir = destination / rel
+        for dirname in dirnames:
+            src_dir = Path(root_str) / dirname
+            if not _is_ordinary_entry(src_dir):
+                raise PromotedOverrideError(f"Promoted payload contains symlinked directory: {src_dir}")
+            (target_dir / dirname).mkdir(parents=True, exist_ok=True)
+        for filename in filenames:
+            src_file = Path(root_str) / filename
+            if not _is_ordinary_entry(src_file) or not src_file.is_file():
+                raise PromotedOverrideError(f"Promoted payload contains non-ordinary file: {src_file}")
+            shutil.copy2(src_file, target_dir / filename)
+
+
+def _read_promoted_source_tree(override: PromotedMarketplaceOverride) -> str:
+    manifest_path = override.footprint_root / LOCAL_MANIFEST_NAME
+    if not manifest_path.is_file():
+        return ""
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return ""
+    tree = data.get("source_tree") if isinstance(data, dict) else None
+    return tree if isinstance(tree, str) and len(tree) == 40 else ""
+
+
+def stage_promoted_source_payload(
+    name: str, payload: Path
+) -> tuple[Path, str] | None:
+    """Stage a source-qualified copy of a promoted payload inside the active scope's ExitStack."""
+    import subprocess
+    import sys
+    import tempfile
+
+    existing = _ACTIVE_SCOPE.get()
+    if existing is None or existing.suppressed or existing.leases is None:
+        return None
+    override = _matching_leased_override(name, payload)
+    if override is None or len(override.source_commit) != 40:
+        return None
+    vrs_path = payload / "scripts" / "versioned_runtime_source.py"
+    if not vrs_path.is_file() or not (payload / "pyproject.toml").is_file():
+        return None
+    source_tree = _read_promoted_source_tree(override)
+    if not source_tree:
+        return None
+    cache_key = (name, _lexical_path(payload))
+    cached = existing.staged_sources.get(cache_key)
+    if cached is not None and cached[0].is_dir():
+        return cached
+    staging_root = Path(
+        existing.leases.enter_context(
+            tempfile.TemporaryDirectory(prefix=f"ce-promoted-src-{name}-")
+        )
+    )
+    staged = staging_root / name
+    _copy_ordinary_tree(payload, staged)
+    helper = """
+import json, sys
+from pathlib import Path
+scripts_dir, staged_dir, plugin, commit, tree = sys.argv[1:]
+sys.path.insert(0, scripts_dir)
+import versioned_runtime_source as vrs
+staged = Path(staged_dir)
+sf = staged / vrs.SOURCE_FILE
+if sf.exists() or sf.is_symlink():
+    sf.unlink()
+pkg_ver = vrs.payload_package_version(staged, plugin)
+digest = vrs.assembly_hash(staged)
+rt_ver = vrs.runtime_version(pkg_ver, commit, digest)
+ident = vrs.SourceIdentity(plugin, pkg_ver, commit, tree, digest, rt_ver)
+sf.write_text(json.dumps(ident.document(), indent=2, sort_keys=True) + "\\n", encoding="utf-8", newline="\\n")
+obs = vrs.read_source_identity(staged, pkg_ver, plugin=plugin)
+if obs is None or obs.document() != ident.document():
+    raise ValueError("staged promoted payload failed source-identity validation")
+print(json.dumps({"runtime_source": obs.document(), "runtime_version": obs.runtime_version}, sort_keys=True))
+"""
+    from agent_procutil import no_window_kwargs
+
+    res = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", helper, str(staged / "scripts"), str(staged),
+         name, override.source_commit, source_tree],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        check=False, **no_window_kwargs(),
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        raise PromotedOverrideError(
+            f"Failed to stage source-qualified promoted payload for {name}: {res.stderr.strip()}"
+        )
+    result_pair = (staged, res.stdout.strip())
+    existing.staged_sources[cache_key] = result_pair
+    return result_pair
 
 
 def effective_core_payload_dir(
