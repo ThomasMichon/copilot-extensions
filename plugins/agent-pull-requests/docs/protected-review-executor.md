@@ -87,9 +87,13 @@ Native writes serialize only selected comment/reply/owned-comment content or the
 one selected principal's vote (`APPROVED` = `10`, `APPROVED_WITH_SUGGESTIONS` = `5`,
 `NO_VOTE` = `0`, `WAITING_FOR_AUTHOR` = `-5`, `REJECTED` / legacy `CHANGES_REQUESTED`
 = `-10`). Other reviewers and all completion-setting
-presence/values are untouched. Note on downgrade compatibility: existing v1/v2
-persisted intents remain readable, but once one of the expanded verdict tokens is
-persisted into a `ReplayStore`, older readers reject the envelope until upgraded.
+presence/values are untouched. Persisting expanded verdict tokens requires explicit
+`review_intent.adopt_expanded_verdicts(store, ...)` (`review_verdict_version: 1`) so legacy
+strict readers are excluded before expanded intents enter the shared envelope;
+unadopted stores refuse expanded verdicts before persisting or invoking a write
+context, and legacy contexts lacking `supported_verdicts` refuse unconfirmed
+expanded verdicts before admission while still allowing already-confirmed votes'
+trailing comments to finish.
 Response verification distinguishes known IDs from
 a complete matching action reply: partial or contradictory responses retain IDs
 as unknown, not a fabricated confirmation.

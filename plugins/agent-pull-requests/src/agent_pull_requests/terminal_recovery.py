@@ -156,7 +156,12 @@ def validate(document: Document) -> int:
             for name in ("thread_id", "comment_id"):
                 if name in action and (type(action[name]) is not int or action[name] <= 0):
                     raise ValueError("invalid compact native identity")
-            if kind == "verdict" and action["verdict"] not in (*review_intent.SUPPORTED_VERDICTS, "COMMENTED"):
+            allowed_verdicts = (
+                review_intent.SUPPORTED_VERDICTS
+                if document.get("review_verdict_version") == 1
+                else review_intent.LEGACY_VERDICTS
+            )
+            if kind == "verdict" and action["verdict"] not in (*allowed_verdicts, "COMMENTED"):
                 raise ValueError("invalid compact verdict")
             if action["state"] == "retired":
                 if action["attempt_id"] is not None or action["receipt"] is not None:

@@ -12,7 +12,9 @@ import pytest
 from agent_pull_requests.attention import Candidate, Cursor
 from agent_pull_requests.conversation_journal import ConversationJournal, Observation
 from agent_pull_requests.conversation_store import ConversationStore
-from agent_pull_requests.review_intent import SUPPORTED_VERDICTS, intent as validate_intent
+from agent_pull_requests.review_intent import (
+    SUPPORTED_VERDICTS, adopt_expanded_verdicts, intent as validate_intent,
+)
 from agent_pull_requests.review_workspace import _digest, build_generation
 from agent_pull_requests.terminal_recovery import TerminalRecoveryStore, compact
 from agent_pull_requests.terminal_retention import TerminalRetentionStore
@@ -77,6 +79,7 @@ def test_unknown_no_vote_survives_terminal_compaction_and_reopen(tmp_path: Path)
     store.terminal_recovery = True
     expires = int(time.time()) + 600
     store.adopt_review_operations(lifecycle_checkpoint=lambda: None, expires_at=expires)
+    adopt_expanded_verdicts(store, lifecycle_checkpoint=lambda: None, expires_at=expires)
     ConversationStore(store).adopt(lifecycle_checkpoint=lambda: None, expires_at=expires)
 
     source_id = _digest({"synthetic": "source"})
