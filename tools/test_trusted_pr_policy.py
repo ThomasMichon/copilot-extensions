@@ -113,8 +113,7 @@ def assert_coalesces_only_identical_signals(
     review_prefix = (
         "github.event_name == 'workflow_run' && "
         "github.event.workflow_run.event == 'pull_request_review' && "
-        "(github.event.workflow_run.display_title == 'Pull request signal submitted' || "
-        "github.event.workflow_run.display_title == 'Pull request signal edited') && "
+        "github.event.workflow_run.display_title == 'Pull request signal edited' && "
         "format('{0}-ignored-review-{1}', github.workflow, github.run_id) || "
         if ignore_review else ""
     )
@@ -181,8 +180,8 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
     resolve = jobs["resolve"]
     assert resolve["name"] == "resolve-pull-requests"
     assert "github.event_name == 'workflow_run'" in resolve["if"]
-    assert "Pull request signal submitted" in resolve["if"]
     assert "Pull request signal edited" in resolve["if"]
+    assert "Pull request signal submitted" not in resolve["if"]
     guard = jobs["workflow-lockdown-guard"]
     assert guard["name"] == "evaluate-workflow-lockdown (#${{ matrix.pr.number }})"
     assert guard["needs"] == "resolve"
@@ -270,7 +269,7 @@ def test_review_request_success_uses_the_same_embedded_script(workflow: dict[str
     "event_name,signal_event,title,pr_number,resolve_runs,review_runs,lockdown_runs,attribution_runs",
     [
         ("workflow_run", "pull_request", "Pull request signal ", "", True, True, True, True),
-        ("workflow_run", "pull_request_review", "Pull request signal submitted", "", False, False, False, False),
+        ("workflow_run", "pull_request_review", "Pull request signal submitted", "", True, True, False, False),
         ("workflow_run", "pull_request_review", "Pull request signal edited", "", False, False, False, False),
         ("workflow_run", "pull_request_review", "Pull request signal dismissed", "", True, True, False, False),
         ("workflow_run", "pull_request_review", "Pull request signal ", "", True, True, False, False),
@@ -281,7 +280,7 @@ def test_review_request_success_uses_the_same_embedded_script(workflow: dict[str
         ("push", "", "", "", False, False, False, False),
     ],
 )
-def test_lockdown_skips_non_dismissal_reviews_while_preserving_dismissal_recovery(
+def test_lockdown_skips_review_status_publishers_while_preserving_review_requests(
     workflow: dict[str, Any],
     event_name: str,
     signal_event: str,
@@ -329,7 +328,7 @@ def test_lockdown_skips_non_dismissal_reviews_while_preserving_dismissal_recover
 
 @pytest.mark.parametrize("event_name,signal_event,title,run_id,expected_group", [
     ("workflow_run", "pull_request", "Pull request signal ", 100, "Workflow lockdown guard-signal-aaa-42-Pull request signal "),
-    ("workflow_run", "pull_request_review", "Pull request signal submitted", 101, "Workflow lockdown guard-ignored-review-101"),
+    ("workflow_run", "pull_request_review", "Pull request signal submitted", 101, "Workflow lockdown guard-signal-aaa-42-Pull request signal submitted"),
     ("workflow_run", "pull_request_review", "Pull request signal edited", 102, "Workflow lockdown guard-ignored-review-102"),
     ("workflow_run", "pull_request_review", "Pull request signal dismissed", 103, "Workflow lockdown guard-signal-aaa-42-Pull request signal dismissed"),
     ("workflow_run", "future_event", "Pull request signal ", 104, "Workflow lockdown guard-signal-aaa-42-Pull request signal "),

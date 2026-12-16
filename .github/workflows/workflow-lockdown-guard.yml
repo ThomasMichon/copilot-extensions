@@ -109,12 +109,13 @@
 #
 # The signal also fires on `edited` (covering a PR retargeted to `dev`) and on
 # label activity, which re-evaluate the PR head. `pull_request_review` signals
-# never alter PR files, body, labels, or attribution: `submitted` and `edited`
-# review signals skip `resolve` before runner allocation (and are isolated from
-# the signal concurrency group so they cannot displace a pending `pull_request`
-# evaluation), while `dismissed` (and legacy unlabelled) review signals retain
-# `resolve` + `request-review` so a dismissed Copilot review can be re-requested
-# while still skipping the review-independent status publishers.
+# never alter PR files, body, labels, or attribution: `edited` review signals
+# skip `resolve` before runner allocation (and are isolated from the signal
+# concurrency group), while `submitted` and `dismissed` (and legacy unlabelled)
+# review signals retain `resolve` + `request-review` so a newer head or
+# dismissed review can still trigger a Copilot request while always skipping
+# the review-independent `workflow-lockdown-guard` and `source-attribution`
+# status publishers.
 name: Workflow lockdown guard
 run-name: ${{ inputs.promotion_run != '' && format('Workflow lockdown guard promotion {0} at {1}', inputs.promotion_run, inputs.promotion_sha) || '' }}
 
@@ -144,8 +145,8 @@ permissions:
   pull-requests: read
 
 # Each completed signal (including superseded, cancelled ones) wakes this
-# workflow. Ignored `submitted`/`edited` `pull_request_review` signals use their
-# own run-ID group so they cannot displace a pending `pull_request` or
+# workflow. Ignored `edited` `pull_request_review` signals use their own run-ID
+# group so they cannot displace a pending `pull_request`, `submitted`, or
 # `dismissed` signal. An admitted signal's run only selects PRs from its head,
 # its PR numbers and its run-name hint, so queued runs with an identical
 # selection coalesce to the newest, which re-reads every fact. Running jobs are
@@ -155,7 +156,7 @@ concurrency:
   group: >-
     ${{ github.event_name == 'workflow_run'
     && github.event.workflow_run.event == 'pull_request_review'
-    && (github.event.workflow_run.display_title == 'Pull request signal submitted' || github.event.workflow_run.display_title == 'Pull request signal edited')
+    && github.event.workflow_run.display_title == 'Pull request signal edited'
     && format('{0}-ignored-review-{1}', github.workflow, github.run_id)
     || github.event_name == 'workflow_run'
     && format('{0}-signal-{1}-{2}-{3}', github.workflow, github.event.workflow_run.head_sha, join(github.event.workflow_run.pull_requests.*.number, ','), github.event.workflow_run.display_title)
@@ -168,8 +169,7 @@ jobs:
     if: >-
       (github.event_name == 'workflow_run' &&
        !(github.event.workflow_run.event == 'pull_request_review' &&
-         (github.event.workflow_run.display_title == 'Pull request signal submitted' ||
-          github.event.workflow_run.display_title == 'Pull request signal edited'))) ||
+         github.event.workflow_run.display_title == 'Pull request signal edited')) ||
       (github.event_name == 'workflow_dispatch' && inputs.pull_request_number != '')
     runs-on: ubuntu-latest
     timeout-minutes: 5
