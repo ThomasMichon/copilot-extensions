@@ -172,6 +172,33 @@ def test_pull_requests_schema_registered_and_projects_closed_actions() -> None:
         }))
 
 
+def test_buffered_sink_immediate_offer_after_start_has_zero_contention() -> None:
+    import threading
+
+    from process_telemetry.buffer import BufferedSink
+
+    worker_entered = threading.Event()
+    delivered: list[dict[str, Any]] = []
+
+    sink = BufferedSink(
+        delivered.append,
+        on_start=worker_entered.set,
+    ).start()
+    try:
+        assert worker_entered.wait(timeout=2.0)
+        result = sink.offer({"kind": "pr", "action": "create"})
+        assert result == "accepted"
+        assert sink.drain(0.25) is True
+        stats = sink.stats()
+        assert stats["contended"] == 0
+        assert stats["accepted"] == 1
+        assert stats["delivered"] == 1
+        assert len(delivered) == 1
+    finally:
+        sink.close()
+        sink.join(2.0)
+
+
 def test_hook_journal_reports_an_earlier_run_that_never_finished(tmp_path: Path) -> None:
     journal = tmp_path / "journal"
     first = hook_journal.HookRun.begin(journal, "agent-worktrees", "sessionStart")

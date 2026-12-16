@@ -299,6 +299,17 @@ def test_receiver_failure_never_changes_the_product_result(
     assert _run(monkeypatch, ["push-changes"], lambda: 0) == 0
 
 
+def test_internal_pr_peer_suppresses_worktrees_pr_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Delegated PR calls from agent-pull-requests carry
+    AGENT_WORKTREES_INTERNAL_PR_PEER=1 and must not double-count in Worktrees."""
+    root = _admit(tmp_path, monkeypatch)
+    monkeypatch.setenv("AGENT_WORKTREES_INTERNAL_PR_PEER", "1")
+    assert _run(monkeypatch, ["create-pr", "--json"], lambda: 0) == 0
+    assert _readback(root) == []
+
+
 def test_console_entry_is_instrumented(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import __main__ as cli, current_roster_entry
 

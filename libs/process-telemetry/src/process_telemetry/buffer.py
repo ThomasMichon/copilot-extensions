@@ -143,9 +143,9 @@ class BufferedSink:
             thread = threading.Thread(
                 target=self._run, name="diagnostic-telemetry", daemon=True,
             )
+            thread.start()
             self._thread = thread
             self._started = True
-        thread.start()
         return self
 
     def __call__(self, event: dict[str, Any]) -> None:

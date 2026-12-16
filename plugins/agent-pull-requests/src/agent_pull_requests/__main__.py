@@ -969,5 +969,6 @@ def main(
 
 
 if __name__ == "__main__":
-    from ._process_entry import main as _process_entry_main
-    raise SystemExit(_process_entry_main())
+    from . import consumer_telemetry as _consumer_telemetry
+    from ._process_entry import run as _process_entry
+    raise SystemExit(_consumer_telemetry.instrument(lambda: _process_entry(main))())

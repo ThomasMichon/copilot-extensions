@@ -127,7 +127,7 @@ def _verb_index(args: list[str]) -> int | None:
 def _without_project_option(args: list[str]) -> list[str]:
     from .invocation_project import _extract_project_flag
 
-    remaining: list[str] = _extract_project_flag(args)[0]  # type: ignore[no-untyped-call]
+    remaining: list[str] = _extract_project_flag(args)[0]
     return remaining
 
 
@@ -349,6 +349,13 @@ def instrument(main: Callable[[], Any]) -> Callable[[], Any]:
         if observed is None:
             return main()
         kind, name = observed
+        if kind == "pr":
+            import os
+
+            if os.environ.get("AGENT_WORKTREES_INTERNAL_PR_PEER", "").strip().lower() in (
+                "1", "true", "yes",
+            ):
+                return main()
         labels = sys.modules.get("agent_worktrees.pr_publication_labels")
         if labels is not None:
             # Only this invocation's own label outcome may be reported.

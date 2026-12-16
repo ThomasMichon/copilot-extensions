@@ -8,7 +8,10 @@ It does not install a receiver, observability SDK or service.
 
 ## Admission
 
-The machine owner may place `consumer-telemetry.json` in `~/.agent-pull-requests`:
+Managed installations read `consumer-telemetry.json` from their validated
+installation state root; legacy runs read `~/.agent-pull-requests/consumer-telemetry.json`
+(if an explicit managed context such as `COPILOT_EXTENSIONS_CONTEXT` fails
+validation, telemetry is skipped rather than falling back to the legacy path):
 
 ```json
 {"schema_version": 1, "root": "/absolute/approved/harness"}
@@ -24,23 +27,28 @@ Without `consumer-telemetry.json`, the run is unchanged: an observed verb reads
 only that one path and starts no child. Unobserved verbs (`--help`, `--version`,
 `serve`, `stop`, `restart`, `watch`, `workspace`, `attention`, `report`,
 `master`, `associations`, `attribution`, and `--dry-run` previews on mutating
-verbs) never look it up. No CLI argument, environment variable, repository, or
-current directory selects a root or receiver command.
+verbs including `create`, `push`, `update`, `merge`, `complete`, `ready`,
+`nudge`, `comment`, and `review`) never look it up. No CLI argument, environment
+variable, repository, or current directory selects a root or receiver command.
 
 ## What is observed
 
 Each observed invocation (including project-routed `<repo> pull-requests <verb>`
 calls) offers exactly **one** closed record after its product work returns, then
-drains within the contract's bounded shutdown budget. Receiver absence, failure,
+drains within the contract's bounded shutdown budget. Delegated internal peer
+calls into `agent-worktrees` carry `AGENT_WORKTREES_INTERNAL_PR_PEER=1`, which
+suppresses `agent-worktrees` PR telemetry so direct legacy usage and
+`agent-pull-requests` totals do not overlap. Receiver absence, failure,
 or refusal never alters command output or exit status.
 
 - `source`: `"agent-pull-requests"`
 - `source_schema`: `"pull_requests.lifecycle.v1"`
 - `kind`: `"pr"`
-- `action`: closed enum (`create`, `push`, `update`, `merge`, `ready`, `nudge`,
-  `complete`, `comment`, `review`, `abandon`, `label`, `status`, `checks`,
-  `list`, `wait`, `cursor`, `diff`, `threads`, `set`, `research`, `bar`,
-  `rounds`)
+- `action`: closed enum emitted by the CLI (`create`, `push`, `update`, `merge`,
+  `ready`, `nudge`, `complete`, `comment`, `review`, `abandon`, `status`,
+  `checks`, `list`, `wait`, `cursor`, `diff`, `threads`, `set`, `research`,
+  `bar`, `rounds`; `label` is also admitted by the shared schema but not
+  currently emitted by the CLI)
 - `outcome`: `"success"` (exit 0) or `"failure"` (nonzero)
 - `reason`: `"none"` (success), `"interrupted"` (Ctrl-C / exit 130), or `"other"`
 - `duration_ms`: monotonic elapsed milliseconds

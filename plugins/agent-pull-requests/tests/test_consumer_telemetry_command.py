@@ -35,6 +35,7 @@ def _admit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     (install / "consumer-telemetry.json").write_text(json.dumps({
         "schema_version": 1, "root": str(root),
     }), encoding="utf-8")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: install)
     return root
 
@@ -54,6 +55,10 @@ def _run(monkeypatch: pytest.MonkeyPatch, argv: list[str], main: Any) -> int:
 @pytest.mark.parametrize(("argv", "expected"), [
     (["create", "--title", "t", "--json"], "create"),
     (["-p", "demo", "create", "--json"], "create"),
+    (["-pdemo", "status", "--json"], "status"),
+    (["-p=demo", "status", "--json"], "status"),
+    (["--proj", "demo", "status", "--json"], "status"),
+    (["--proj=demo", "status", "--json"], "status"),
     (["--project", "demo", "status", "--json"], "status"),
     (["--project=demo", "wait", "--until", "any"], "wait"),
     (["push", "--json"], "push"),
@@ -84,7 +89,12 @@ def _run(monkeypatch: pytest.MonkeyPatch, argv: list[str], main: Any) -> int:
     (["push", "--dry-run"], None),
     (["update", "--push", "--dry-run"], None),
     (["merge", "--now", "--dry-run"], None),
+    (["merge", "--repo", "o/r", "--number", "1", "--dr"], None),
     (["complete", "--dry-run"], None),
+    (["ready", "--dry-run"], None),
+    (["nudge", "--dry-run"], None),
+    (["comment", "--body", "hi", "--dry-run"], None),
+    (["review", "--approve", "--dry-run"], None),
     (["create", "--help"], None),
     (["--project", "demo", "--help"], None),
     (["--version"], None),
@@ -102,16 +112,46 @@ def test_classify_maps_observed_author_verbs_and_skips_previews_and_daemons(
     assert consumer_telemetry.classify(argv) == expected
 
 
+@pytest.mark.parametrize("argv", [
+    ["-p", "demo", "status", "--repo", "owner/repo", "--number", "7"],
+    ["-pdemo", "status", "--repo", "owner/repo", "--number", "7"],
+    ["-p=demo", "status", "--repo", "owner/repo", "--number", "7"],
+    ["--proj", "demo", "status", "--repo", "owner/repo", "--number", "7"],
+    ["--proj=demo", "status", "--repo", "owner/repo", "--number", "7"],
+    ["--project=demo", "status", "--repo", "owner/repo", "--number", "7"],
+])
+def test_project_option_forms_match_root_parser_and_classifier(argv: list[str]) -> None:
+    from agent_pull_requests.__main__ import build_parser
+
+    parsed = build_parser().parse_args(argv)
+    assert parsed.command == "status"
+    assert parsed.project in ("demo", "=demo")
+    assert consumer_telemetry.classify(argv) == "status"
+
+
+def test_merge_dr_prefix_matches_parser_and_skips_telemetry() -> None:
+    from agent_pull_requests.__main__ import build_parser
+
+    argv = ["merge", "--repo", "owner/repo", "--number", "1", "--dr"]
+    parsed = build_parser().parse_args(argv)
+    assert parsed.dry_run is True
+    assert consumer_telemetry.classify(argv) is None
+
+
 def test_legacy_install_runs_unchanged_and_starts_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: tmp_path)
     assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
     assert list(tmp_path.iterdir()) == []
 
 
 @pytest.mark.parametrize("argv", [
-    ["--help"], ["--version"], ["serve"], ["create", "--dry-run"], ["merge", "--dry-run"],
+    ["--help"], ["--version"], ["serve"],
+    ["create", "--dry-run"], ["merge", "--dry-run"], ["merge", "--dr"],
+    ["ready", "--dry-run"], ["nudge", "--dry-run"],
+    ["comment", "--body", "hi", "--dry-run"], ["review", "--approve", "--dry-run"],
 ])
 def test_unobserved_verbs_never_read_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, argv: list[str],
@@ -122,7 +162,7 @@ def test_unobserved_verbs_never_read_policy(
         lookups.append("install_dir")
         return tmp_path
 
-    monkeypatch.setattr(consumer_telemetry, "install_dir", _track)
+    monkeypatch.setattr(consumer_telemetry, "_resolve_policy_dir", _track)
     assert _run(monkeypatch, argv, lambda: 0) == 0
     assert lookups == []
 
@@ -141,22 +181,119 @@ def test_admitted_command_emits_closed_content_free_record_to_real_receiver(
     assert rc_fail == 2
 
     records = _readback(root)
-    assert len(records) == 2
-    first, second = records
-    assert first["source"] == "agent-pull-requests"
-    assert first["source_schema"] == "pull_requests.lifecycle.v1"
-    assert first["event"]["kind"] == "pr"
-    assert first["event"]["action"] == "create"
-    assert first["event"]["outcome"] == "success"
-    assert first["event"]["reason"] == "none"
-    assert isinstance(first["event"]["duration_ms"], int)
-    serialized = json.dumps(records)
-    assert "secret-repo" not in serialized
-    assert "secret" not in serialized
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        assert len(records) == 2
+        first, second = records
+        assert first["source"] == "agent-pull-requests"
+        assert first["source_schema"] == "pull_requests.lifecycle.v1"
+        assert first["event"]["kind"] == "pr"
+        assert first["event"]["action"] == "create"
+        assert first["event"]["outcome"] == "success"
+        assert first["event"]["reason"] == "none"
+        assert isinstance(first["event"]["duration_ms"], int)
+        serialized = json.dumps(records)
+        assert "secret-repo" not in serialized
+        assert "secret" not in serialized
 
-    assert second["event"]["action"] == "wait"
-    assert second["event"]["outcome"] == "failure"
-    assert second["event"]["reason"] == "other"
+        assert second["event"]["action"] == "wait"
+        assert second["event"]["outcome"] == "failure"
+        assert second["event"]["reason"] == "other"
+    else:
+        assert records == []
+
+
+def test_policy_dir_prefers_validated_installation_state_root_and_refuses_invalid_context(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from agent_pull_requests import master_cli, watch_invocation
+
+    legacy_dir = tmp_path / "legacy"
+    managed_state = tmp_path / "managed-state"
+    monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: legacy_dir)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    monkeypatch.setattr(
+        watch_invocation.WatchInvocation, "capture",
+        classmethod(lambda cls, **_k: SimpleNamespace(fresh_installation=lambda: SimpleNamespace(state_root=managed_state))),
+    )
+    assert consumer_telemetry._resolve_policy_dir() == managed_state
+
+    # When an explicit managed context fails validation, skip telemetry rather than using legacy.
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "invalid-context.json"))
+    monkeypatch.setattr(
+        watch_invocation.WatchInvocation, "capture",
+        classmethod(lambda cls, **_k: (_ for _ in ()).throw(PermissionError("invalid context"))),
+    )
+    assert consumer_telemetry._resolve_policy_dir() is None
+
+    # When explicit context is set and yields no installation state root, also skip telemetry.
+    monkeypatch.setattr(
+        watch_invocation.WatchInvocation, "capture",
+        classmethod(lambda cls, **_k: SimpleNamespace(fresh_installation=None)),
+    )
+    monkeypatch.setattr(master_cli, "installation_state_root", lambda _inv: None)
+    assert consumer_telemetry._resolve_policy_dir() is None
+
+
+def test_shipped_console_and_module_entrypoints_wire_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import subprocess
+
+    from agent_pull_requests import __main__ as apr_main
+    from agent_pull_requests import _process_entry
+
+    root = _admit(tmp_path, monkeypatch)
+
+    # 1. Shipped console script entrypoint (`_process_entry.main`).
+    monkeypatch.setattr(
+        apr_main, "_cmd_worktree_simple",
+        lambda args: (print(json.dumps({"ok": True, "action": args.command})), 0)[1],
+    )
+    monkeypatch.setattr(sys, "argv", ["agent-pull-requests", "research", "--json"])
+    assert _process_entry.main() == 0
+    assert json.loads(capsys.readouterr().out) == {"ok": True, "action": "research"}
+
+    # 2. Shipped `python -m agent_pull_requests` entrypoint via real subprocess.
+    home = tmp_path / "sub-home"
+    install = home / ".agent-pull-requests"
+    install.mkdir(parents=True)
+    (install / "consumer-telemetry.json").write_text(json.dumps({
+        "schema_version": 1, "root": str(root),
+    }), encoding="utf-8")
+    env = {
+        k: v for k, v in __import__("os").environ.items()
+        if k != "COPILOT_EXTENSIONS_CONTEXT"
+    }
+    env["HOME"] = str(home)
+    env["USERPROFILE"] = str(home)
+    # `cursor --repo owner/repo --number 1` with an invalid worktrees command exits nonzero
+    # cleanly without touching any network, proving `python -m` emits a failure record.
+    proc = subprocess.run(
+        [
+            sys.executable, "-m", "agent_pull_requests",
+            "cursor", "--repo", "owner/repo", "--number", "1",
+            "--worktrees-command", str(tmp_path / "missing-worktrees"),
+        ],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert proc.returncode != 0
+    # `--help` through `python -m` must remain unobserved.
+    proc_help = subprocess.run(
+        [sys.executable, "-m", "agent_pull_requests", "--help"],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert proc_help.returncode == 0
+    assert "agent-pull-requests" in proc_help.stdout
+
+    records = _readback(root)
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        actions = [(r["event"]["action"], r["event"]["outcome"]) for r in records]
+        assert actions == [("research", "success"), ("cursor", "failure")]
+    else:
+        assert records == []
 
 
 def test_invalid_policy_fails_open_and_preserves_exit_code(
@@ -165,6 +302,7 @@ def test_invalid_policy_fails_open_and_preserves_exit_code(
     install = tmp_path / "install"
     install.mkdir()
     (install / "consumer-telemetry.json").write_text("{not valid json", encoding="utf-8")
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: install)
     assert _run(monkeypatch, ["merge", "--now"], lambda: 0) == 0
 

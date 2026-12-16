@@ -81,14 +81,41 @@ _PR_WATCH_SUBVERBS: dict[str, str] = {
 #: Mutating verbs where ``--dry-run`` previews without publishing or mutating.
 _DRY_RUN_VERBS = frozenset({
     "create", "push", "update", "merge", "complete",
+    "ready", "nudge", "comment", "review",
 })
 
 _HELP = frozenset({"-h", "--help"})
 
 
 def install_dir() -> Path:
-    """Owner-local admission directory (never selected by env var, flag, or CWD)."""
+    """Legacy owner-local admission directory (never selected by env var, flag, or CWD)."""
     return Path.home() / ".agent-pull-requests"
+
+
+def _resolve_policy_dir() -> Path | None:
+    """Resolve the admission directory for this executing installation.
+
+    Managed installations load policy from their validated installation state
+    root; legacy invocations use :func:`install_dir`. If an explicit managed
+    installation context fails validation, return ``None`` rather than falling
+    back to the legacy directory.
+    """
+    import os
+
+    from .master_cli import installation_state_root
+    from .watch_invocation import WatchInvocation
+
+    try:
+        invocation = WatchInvocation.capture(require_selected=False)
+    except Exception:
+        return None
+    if invocation is not None:
+        state_root = installation_state_root(invocation)
+        if state_root is not None:
+            return state_root
+    if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+        return None
+    return install_dir()
 
 
 def _help_or_version_requested(tokens: list[str]) -> bool:
@@ -102,14 +129,34 @@ def _help_or_version_requested(tokens: list[str]) -> bool:
     return False
 
 
-def _dry_run_requested(tokens: list[str]) -> bool:
+def _dry_run_requested(action: str, tokens: list[str]) -> bool:
+    # `create` also declares `--draft`, so `--dr` is ambiguous there while
+    # `--dry`..`--dry-run` resolve unambiguously. Other dry-run verbs have no
+    # competing `--dr*` option, so `--dr`..`--dry-run` resolve to `--dry-run`.
+    min_prefix = 5 if action == "create" else 4
     for token in tokens:
         if token == "--":
             break
         name = token.split("=", 1)[0]
-        if name == "--dry-run" or (len(name) >= 5 and "--dry-run".startswith(name)):
+        if name == "--dry-run" or (len(name) >= min_prefix and "--dry-run".startswith(name)):
             return True
     return False
+
+
+def _skip_project_option(args: list[str], idx: int) -> int | None:
+    """If ``args[idx]`` is a valid root ``-p``/``--project`` option form, return
+    the next index past its value; otherwise return ``None``."""
+    tok = args[idx]
+    if tok == "-p":
+        return idx + 2
+    if tok.startswith("-p") and len(tok) > 2:
+        # Both `-pdemo` and `-p=demo` are accepted by argparse as `-p` + value.
+        return idx + 1
+    if tok.startswith("--"):
+        name, sep, _ = tok.partition("=")
+        if len(name) >= 3 and "--project".startswith(name):
+            return idx + 1 if sep else idx + 2
+    return None
 
 
 def classify(argv: list[str]) -> str | None:
@@ -121,14 +168,10 @@ def classify(argv: list[str]) -> str | None:
         return None
     idx = 0
     while idx < len(args) and args[idx].startswith("-"):
-        tok = args[idx]
-        if tok in ("-p", "--project"):
-            idx += 2
-            continue
-        if tok.startswith("--project="):
-            idx += 1
-            continue
-        return None
+        next_idx = _skip_project_option(args, idx)
+        if next_idx is None:
+            return None
+        idx = next_idx
     if idx >= len(args):
         return None
     head = args[idx]
@@ -142,7 +185,7 @@ def classify(argv: list[str]) -> str | None:
         action = _VERBS.get(head) or _LEGACY_ALIASES.get(head)
     if action is None:
         return None
-    if action in _DRY_RUN_VERBS and _dry_run_requested(rest):
+    if action in _DRY_RUN_VERBS and _dry_run_requested(action, rest):
         return None
     return action
 
@@ -180,8 +223,11 @@ def _offer(event: dict[str, Any]) -> None:
     try:
         from process_telemetry.finite_owner import FiniteOwner
 
+        policy_dir = _resolve_policy_dir()
+        if policy_dir is None:
+            return
         candidate = FiniteOwner.from_directory(
-            install_dir(), source=SOURCE, source_schema=SOURCE_SCHEMA,
+            policy_dir, source=SOURCE, source_schema=SOURCE_SCHEMA,
         )
         if candidate.legacy or candidate.refusal is not None:
             return
