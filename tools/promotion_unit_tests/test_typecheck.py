@@ -508,10 +508,10 @@ def test_checker_skips_only_projects_wholly_outside_release_scope(tmp_path: Path
     assert not checker.release_excluded(tmp_path / "absent", project)
 
 
-def test_disjoint_environments_overlap_while_shared_environment_stays_sequential(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+def test_disjoint_groups_schedule_distinct_envs_and_replay_in_manifest_order(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    import threading
+    from typing import Any
     from tools import typecheck_programs
 
     first = checker.Project("alpha", ("a.py",), (), "strict", "3.10", ("linux",), "req-a.txt")
@@ -520,67 +520,109 @@ def test_disjoint_environments_overlap_while_shared_environment_stays_sequential
     env_a = tmp_path / "env-a"
     env_b = tmp_path / "env-b"
     env_map = {"alpha": env_a, "beta": env_b, "gamma": env_a}
-    barrier = threading.Barrier(2, timeout=5)
-    same_env_active = False
-    same_env_order: list[str] = []
+    recorded_workers: list[int] = []
+    submitted_groups: list[list[str]] = []
+
+    class ReverseInlinePool:
+        def __init__(self, *, max_workers: int) -> None:
+            recorded_workers.append(max_workers)
+            self._tasks: list[tuple[Any, tuple[Any, ...]]] = []
+
+        def __enter__(self) -> ReverseInlinePool:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def submit(self, fn: Any, *args: Any) -> Any:
+            submitted_groups.append([entry[1].name for entry in args[0]])
+            self._tasks.append((fn, args))
+            index = len(self._tasks) - 1
+
+            class _Future:
+                def result(self_inner: Any) -> Any:
+                    if not executed:
+                        for task_fn, task_args in reversed(self._tasks):
+                            results.append(task_fn(*task_args))
+                        results.reverse()
+                        executed.append(True)
+                    return results[index]
+
+            return _Future()
+
+    executed: list[bool] = []
+    results: list[Any] = []
+    execution_order: list[str] = []
 
     def run_item(project: checker.Project, _files: tuple[str, ...]) -> int:
-        nonlocal same_env_active
-        if project.name in {"alpha", "gamma"}:
-            assert not same_env_active, "same environment path must never run concurrently"
-            same_env_active = True
-            try:
-                if project.name == "alpha":
-                    barrier.wait()
-                same_env_order.append(project.name)
-                typecheck_programs.emit_output(f"out:{project.name}")
-                typecheck_programs.emit_output(f"err:{project.name}", err=True)
-            finally:
-                same_env_active = False
-            return 0
-        barrier.wait()
+        execution_order.append(project.name)
         typecheck_programs.emit_output(f"out:{project.name}")
+        if project.name in {"alpha", "gamma"}:
+            typecheck_programs.emit_output(f"err:{project.name}", err=True)
+            return 0
         return 1
 
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    monkeypatch.setattr(typecheck_programs, "ThreadPoolExecutor", ReverseInlinePool)
     failed = typecheck_programs.run_disjoint_groups(
         [(0, first, ("a.py",)), (2, second, ("b.py",)), (3, third, ("c.py",))],
         {1: "skipped:1"},
         group_key=lambda project: env_map[project.name],
         run_item=run_item,
-        max_workers=2,
+        max_workers=4,
     )
     assert failed is True
-    assert same_env_order == ["alpha", "gamma"]
+    assert recorded_workers == [2]
+    assert submitted_groups == [["alpha", "gamma"], ["beta"]]
+    assert execution_order == ["beta", "alpha", "gamma"]
     captured = capsys.readouterr()
     assert captured.out.splitlines() == ["out:alpha", "skipped:1", "out:beta", "out:gamma"]
     assert captured.err.splitlines() == ["err:alpha", "err:gamma"]
 
 
-def test_disjoint_groups_propagate_earliest_exception_after_settling_all_workers(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+def test_disjoint_groups_propagate_earliest_exception_after_settling_all_groups(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    import threading
+    from typing import Any
     from tools import typecheck_programs
 
     first = checker.Project("first", ("a.py",), (), "strict", "3.10", ("linux",), "req-1.txt")
     second = checker.Project("second", ("b.py",), (), "strict", "3.10", ("linux",), "req-2.txt")
     third = checker.Project("third", ("c.py",), (), "strict", "3.10", ("linux",), "req-1.txt")
     env_map = {"first": tmp_path / "env-1", "second": tmp_path / "env-2", "third": tmp_path / "env-1"}
-    started = threading.Barrier(2, timeout=5)
     settled: list[str] = []
+
+    class InlinePool:
+        def __init__(self, *, max_workers: int) -> None:
+            assert max_workers == 1
+
+        def __enter__(self) -> InlinePool:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+        def submit(self, fn: Any, *args: Any) -> Any:
+            value = fn(*args)
+
+            class _Future:
+                def result(self_inner: Any) -> Any:
+                    return value
+
+            return _Future()
 
     def run_item(project: checker.Project, _files: tuple[str, ...]) -> int:
         if project.name == "first":
-            started.wait()
             typecheck_programs.emit_output("before-first-error")
             raise checker.TypecheckError("first failure")
         if project.name == "second":
-            started.wait()
             settled.append("second-finished")
             raise RuntimeError("later failure")
         settled.append("third-should-not-run")
         return 0
 
+    monkeypatch.setattr(os, "cpu_count", lambda: None)
+    monkeypatch.setattr(typecheck_programs, "ThreadPoolExecutor", InlinePool)
     with pytest.raises(checker.TypecheckError, match="first failure"):
         typecheck_programs.run_disjoint_groups(
             [(0, first, ("a.py",)), (1, second, ("b.py",)), (2, third, ("c.py",))],
