@@ -700,12 +700,18 @@ Bridge's exact-head ACP resume uses `resolve --no-resume
 --native-resume-session <id>` for the selected existing worktree. The returned
 command retains the worktree owner's process-exclusion guard through backend
 execution and rechecks native identity, process liveness and pending intent at
-the actual invocation boundary. A `finalizing` worktree refuses even before its
-cleanup lock is acquired. A live or unknown incumbent refuses; a dry-run
-plan is not launch authority. Mux embodiment takes that same per-worktree guard
-before creating a new execution leg. Older owners reject the new flag rather
-than silently returning an unfenced launch. The caller-facing mode contract is
-owned by the [Bridge resume reference](../agent-bridge/skills/agent-bridge/references/cli-commands.md#session-management).
+the actual invocation boundary. Any pre-existing staged launch seed (including an
+unconfirmed handoff) is preserved untouched via `--admission-only
+--preserve-seed-id` rather than consumed or rejected, matching CLI mux
+embodiment (`embody --bridge-acquisition`). Non-managed worktrees already in
+`complete`/`completed`/`finalized` status are admitted when their prepared
+status matches; mid-launch transitions into a terminal status, `finalizing`/
+`archived` worktrees, and terminal managed worktrees remain refused. A live or
+unknown incumbent refuses; a dry-run plan is not launch authority. Mux
+embodiment takes that same per-worktree guard before creating a new execution
+leg. Older owners reject the new flag rather than silently returning an unfenced
+launch. The caller-facing mode contract is owned by the [Bridge resume
+reference](../agent-bridge/skills/agent-bridge/references/cli-commands.md#session-management).
 
 Native mux embodiment additionally holds a per-worktree kernel lifecycle lease
 through its final check and mux invocation. Cleanup, managed removal and

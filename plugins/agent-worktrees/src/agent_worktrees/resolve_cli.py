@@ -807,17 +807,19 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
         verdict = sessions.verify_worktree_active(record)
     if staged_seed is not None and plain_live_open(state.args, verdict):
         staged_seed = None
+    native_resume = getattr(state.args, "native_resume_session", None)
     retain_seed = preserve_unconfirmed_seed(state.args, staged_seed)
+    preserve_seed = retain_seed or bool(native_resume and staged_seed)
     if staged_seed is not None and not getattr(state.args, "bare_resume", False):
         seed_error = cold_start_error(verdict, staged_seed.kind, preserving=retain_seed)
         if seed_error:
             return output._json_error(seed_error, exit_code=3)
-        if staged_seed.handoff_id and not retain_seed:
+        if staged_seed.handoff_id and not preserve_seed:
             return output._json_error(
                 "Previous launch-prompt handoff is unconfirmed; the seed is retained "
                 "but will not be automatically submitted twice.", exit_code=3,
             )
-    if retain_seed:
+    if retain_seed or (preserve_seed and staged_seed is not None and staged_seed.handoff_id):
         print(RETAINED_HANDOFF_WARNING, file=sys.stderr)
     if not getattr(state.args, "dry_run", False):
         try:
@@ -843,7 +845,6 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
         )
 
     no_resume = getattr(state.args, "no_resume", False)
-    native_resume = getattr(state.args, "native_resume_session", None)
     last_session = None
     if not no_resume:
         with step("Resolving resume session", worktree_id=worktree_id):
@@ -889,7 +890,7 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
     elif not no_resume:
         _emit_parent_context_hint(record, to_stderr=True)
 
-    seed_pending = bool(staged_seed and not getattr(state.args, "bare_resume", False) and not retain_seed)
+    seed_pending = bool(staged_seed and not getattr(state.args, "bare_resume", False) and not preserve_seed)
     env["WORKTREE_NO_PROVISION"] = "0" if getattr(state.args, "first_launch", False) else "1"
     if native_resume and (seed_pending or not no_resume):
         return output._json_error("Native ACP resume cannot consume a launch seed or select CLI history", exit_code=3)
@@ -938,7 +939,7 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
     }
     if selection.assignment is not None:
         launch["profile_assignment"] = profile_assignment.metadata(selection.assignment)
-    if retain_seed and staged_seed is not None:
+    if preserve_seed and staged_seed is not None:
         launch["seed_preserved_id"] = staged_seed.seed_id
         launch["seed_preservation_version"] = 1
     if getattr(state.args, "dry_run", False):

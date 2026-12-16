@@ -275,9 +275,15 @@ def _read_planned_status(record_path: Path, attempt_id: str, operation_id: str) 
     return value["status"]
 
 
-def _status_refused(status: str, planned_status: str | None) -> bool:
+def _status_refused(
+    status: str, planned_status: str | None, *, kind: str | None = None,
+) -> bool:
+    from . import tracking
+
     if status not in _TERMINAL_STATUSES:
         return False
+    if kind in tracking.MANAGED_KINDS:
+        return True
     return not (planned_status == status and status in _RESUMABLE_STATUSES)
 
 
@@ -337,11 +343,12 @@ def _admission_check(
             prepared = launch_seed_exec._prepare(
                 record_path, ["admission-check"], invoke=False, seed_id=None, admission_only=True,
                 preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
+                planned_status=planned,
             )
             if isinstance(prepared, int):
                 raise ValueError("Original admission-only launch intent changed before creation")
         current = tracking.load_record(record_path)
-        if _status_refused(current.status, planned):
+        if _status_refused(current.status, planned, kind=getattr(current, "kind", None)):
             raise ValueError(
                 f"Original headed launch intent changed before creation: "
                 f"worktree status is {current.status!r}"

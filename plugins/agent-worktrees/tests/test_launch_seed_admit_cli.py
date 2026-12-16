@@ -45,3 +45,96 @@ def test_admit_cli_rechecks_preserved_seed_and_native_resume(record, monkeypatch
     assert ("Startup admission refused: ValueError: " in output.err) is (change != "none")
     assert seeds.peek(record) == before
     assert before.handoff_id is None
+
+
+@pytest.mark.parametrize("status", ["complete", "completed", "finalized"])
+def test_admit_cli_allows_retained_completed_session_worktree_with_preserved_seed(
+    record, monkeypatch, capsys, status,
+):
+    seed = seeds.stage(record, kind="new", text="preserved")
+    monkeypatch.setattr(legacy.sessions, "has_mux_session", lambda *_: False)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
+    current = tracking.load_record(record)
+    current.kind = "session"
+    current.status = status
+    current.head_session = "native-original"
+    current.sessions = [tracking.SessionEntry("native-original", current.started_at)]
+    tracking.save_record(current, record)
+    prepared = native.prepare(
+        record, ["copilot", "--acp", "--stdio"], seed_id=None,
+        admission_only=True, preserve_seed_id=seed.seed_id,
+        native_resume_session="native-original",
+    )
+    monkeypatch.setattr(native, "require_current_runtime", lambda root: None)
+    monkeypatch.setattr(sys, "argv", [
+        "launch_seed_native", "--contract-version", "1", "--root", str(cfg.install_dir()),
+        "--record", str(record), "--phase", "admit",
+        "--launch-attempt-id", prepared["attempt_id"],
+        "--launch-resolution-id", prepared["resolution_id"],
+        "--operation-id", prepared["operation_id"], "--admission-only",
+        "--preserve-seed-id", seed.seed_id, "--native-resume-session", "native-original",
+    ])
+    assert native.main() == 0
+    assert '"recorded": true' in capsys.readouterr().out
+    assert seeds.peek(record) == seed
+
+
+@pytest.mark.parametrize("before_status,after_status,kind", [
+    ("active", "complete", "session"),
+    ("active", "finalized", "session"),
+    ("complete", "finalized", "session"),
+    ("complete", "finalizing", "session"),
+])
+def test_admit_cli_refuses_mid_launch_terminal_transition_under_native_resume(
+    record, monkeypatch, capsys, before_status, after_status, kind,
+):
+    monkeypatch.setattr(legacy.sessions, "has_mux_session", lambda *_: False)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
+    current = tracking.load_record(record)
+    current.kind = kind
+    current.status = before_status
+    current.head_session = "native-original"
+    current.sessions = [tracking.SessionEntry("native-original", current.started_at)]
+    tracking.save_record(current, record)
+    prepared = native.prepare(
+        record, ["copilot", "--acp", "--stdio"], seed_id=None,
+        admission_only=True, native_resume_session="native-original",
+    )
+    updated = tracking.load_record(record)
+    updated.status = after_status
+    tracking.save_record(updated, record)
+    monkeypatch.setattr(native, "require_current_runtime", lambda root: None)
+    monkeypatch.setattr(sys, "argv", [
+        "launch_seed_native", "--contract-version", "1", "--root", str(cfg.install_dir()),
+        "--record", str(record), "--phase", "admit",
+        "--launch-attempt-id", prepared["attempt_id"],
+        "--launch-resolution-id", prepared["resolution_id"],
+        "--operation-id", prepared["operation_id"], "--admission-only",
+        "--native-resume-session", "native-original",
+    ])
+    assert native.main() == 3
+    assert "Startup admission refused: ValueError: " in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind,status", [
+    ("bridge", "complete"),
+    ("system", "finalized"),
+    ("session", "finalizing"),
+    ("session", "archived"),
+])
+def test_prepare_refuses_managed_terminal_or_non_resumable_status_under_native_resume(
+    record, monkeypatch, kind, status,
+):
+    monkeypatch.setattr(legacy.sessions, "has_mux_session", lambda *_: False)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
+    current = tracking.load_record(record)
+    current.kind = kind
+    current.status = status
+    current.head_session = "native-original"
+    current.sessions = [tracking.SessionEntry("native-original", current.started_at)]
+    tracking.save_record(current, record)
+    with pytest.raises(ValueError, match="refused"):
+        native.prepare(
+            record, ["copilot", "--acp", "--stdio"], seed_id=None,
+            admission_only=True, native_resume_session="native-original",
+        )

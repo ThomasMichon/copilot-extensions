@@ -1389,3 +1389,101 @@ def test_preserved_open_reattaches_when_target_becomes_live_between_resolves(
     assert code == 0 and not plan["seed_pending"] and "--admission-only" in plan["cmd"]
     assert plan["seed_preserved_id"] == seed.seed_id and "--interactive" not in plan["cmd"]
     assert launch_seed_state.peek(record.yaml_path) == retained
+
+
+@pytest.mark.parametrize("surface", ["json", "interactive"])
+@pytest.mark.parametrize("seed_state", ["staged", "unconfirmed_handoff", "legacy_pending"])
+def test_native_resume_preserves_existing_staged_seeds_without_consuming(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    surface: str, seed_state: str,
+) -> None:
+    from agent_worktrees import launch_seed_exec, session_liveness
+
+    monkeypatch.delenv("AGENT_WORKTREES_RETAINED_SEED_PLANS", raising=False)
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+        pending_seed="queued at creation" if seed_state == "legacy_pending" else None,
+    )
+    record.head_session = "native-original"
+    record.sessions = [tracking.SessionEntry("native-original", record.started_at)]
+    tracking.save_record(record, record.yaml_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    expected_handoff_id = None
+    if seed_state != "legacy_pending":
+        staged = launch_seed_state.stage(record.yaml_path, kind="new", text="retained creation seed")
+        assert staged is not None
+        if seed_state == "unconfirmed_handoff":
+            receipt = launch_seed_state.take(record.yaml_path, seed_id=staged.seed_id)
+            expected_handoff_id = receipt["seed"]["handoff_id"]
+    if surface == "json":
+        monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: ["copilot", "--acp", "--stdio"])
+        code = resolve_cli.cmd_resolve(_args(
+            json=True, dry_run=False, no_fast_forward=True, profile=None,
+            no_resume=True, native_resume_session="native-original", no_mux=True,
+        ))
+        captured = capfd.readouterr()
+        payload = json.loads(captured.out)
+        plan, stderr = payload.get("launch", payload), captured.err
+    else:
+        code, plan = _resume_plan(
+            config, record, monkeypatch, capfd, surface=surface,
+            command=["copilot", "--acp", "--stdio"],
+            no_resume=True, native_resume_session="native-original", no_mux=True,
+        )
+        stderr = capfd.readouterr().err
+    saved = launch_seed_state.peek(record.yaml_path)
+    assert code == 0 and saved is not None
+    assert plan["seed_pending"] is False
+    assert plan["seed_preserved_id"] == saved.seed_id
+    assert plan["seed_preservation_version"] == 1
+    cmd = plan["cmd"]
+    assert "--admission-only" in cmd
+    assert cmd[cmd.index("--preserve-seed-id") + 1] == saved.seed_id
+    assert cmd[cmd.index("--native-resume-session") + 1] == "native-original"
+    assert "--interactive" not in cmd
+    assert saved.handoff_id == expected_handoff_id
+    if seed_state == "unconfirmed_handoff":
+        assert "opening without submitting it again" in stderr
+    monkeypatch.setattr(launch_seed_exec.sessions, "has_mux_session", lambda *_: False)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
+    for name in ("take", "finish", "restore"):
+        monkeypatch.setattr(
+            launch_seed_state, name,
+            lambda *a, **k: pytest.fail("native resume must not consume or settle a retained seed"),
+        )
+    prepared = launch_seed_exec._prepare(
+        record.yaml_path, ["copilot", "--acp", "--stdio"],
+        invoke=False, seed_id=None, admission_only=True,
+        preserve_seed_id=saved.seed_id, native_resume_session="native-original",
+    )
+    assert isinstance(prepared, launch_seed_exec.PreparedLaunch)
+    assert prepared.argv == ["copilot", "--acp", "--stdio"] and prepared.receipt is None
+    assert launch_seed_state.peek(record.yaml_path) == saved
+
+
+@pytest.mark.parametrize("surface", ["json", "interactive"])
+def test_native_resume_with_staged_seed_still_refuses_live_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    surface: str,
+) -> None:
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    _stub_launch_plumbing(monkeypatch, config)
+    saved = launch_seed_state.stage(record.yaml_path, kind="new", text="retained creation seed")
+    assert saved is not None
+    monkeypatch.setattr(m.sessions, "verify_worktree_active", lambda *a: LiveVerdict(active=True))
+    code, plan = _resume_plan(
+        config, record, monkeypatch, capfd, surface=surface,
+        no_resume=True, native_resume_session="native-original", no_mux=True,
+    )
+    assert code == 3 and "cold-start-only" in plan["error"]
+    assert launch_seed_state.peek(record.yaml_path) == saved

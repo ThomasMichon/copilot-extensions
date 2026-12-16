@@ -614,11 +614,25 @@ class PreparedLaunch:
     setup_seed_id: str | None = None
 
 
+_TERMINAL_STATUSES = frozenset({"finalizing", "complete", "completed", "finalized", "archived"})
+_RESUMABLE_STATUSES = frozenset({"complete", "completed", "finalized"})
+
+
+def _native_status_refused(record: tracking.WorktreeRecord, planned_status: str | None) -> bool:
+    status = record.status
+    if status not in _TERMINAL_STATUSES:
+        return False
+    if getattr(record, "kind", None) in tracking.MANAGED_KINDS:
+        return True
+    return not (planned_status == status and status in _RESUMABLE_STATUSES)
+
+
 def _prepare(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
     execution: launch_execution.Execution | None = None,
+    planned_status: str | None = None,
 ) -> PreparedLaunch | int:
     try:
         record = tracking.load_record(record_path)
@@ -645,12 +659,16 @@ def _prepare(
     if native_resume_session:
         from .session_liveness import session_liveness
 
+        effective_planned = (
+            planned_status if planned_status is not None
+            else (execution.planned_status if execution is not None else None)
+        )
         if (
             record.resolved_head_session != native_resume_session
             or record.pending_handoffs
             or getattr(record, "execution_leg_opaque", False)
             or getattr(record, "session_backend_opaque", False)
-            or record.status in {"finalizing", "complete", "completed", "finalized", "archived"}
+            or _native_status_refused(record, effective_planned)
             or sessions.has_mux_session(record.worktree_id)
             or session_liveness(native_resume_session) != "dead"
         ):

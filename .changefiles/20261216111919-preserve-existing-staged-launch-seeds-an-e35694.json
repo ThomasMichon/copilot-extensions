@@ -1,0 +1,9 @@
+{
+  "comment": "Preserve existing staged launch seeds and allow retained completed session worktrees during native ACP resume (#16580)",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
