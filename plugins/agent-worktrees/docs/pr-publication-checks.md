@@ -106,8 +106,50 @@ outside the product checkout. Retain the returned SHA-256 in the task input
 inventory and require the worker to verify the delivered bytes before use.
 Do not transcribe the policy, commit the artifact into the product repository,
 or silently substitute defaults. Regenerate it when the selected host policy
-or target workspace/base changes. Authentication remains the worker's own
-configured responsibility.
+or target workspace/base changes. Authentication remains the worker's own configured responsibility.
+
+### Typed ADO observation alongside source push
+
+The additive schema-1 author capability
+`operations.source-push-observe-credentials: true` admits
+`pr-push --credential-command <non-secret-JSON-argv>` for an enabled ADO target.
+Discover it from the exact executing Worktrees runtime before sending the new
+option. An older or rolled-back runtime without this capability is unsupported
+for this selection; do not probe it with a push and retry another form.
+Calls without the option retain their existing behavior.
+
+This reuses the typed credential-command contract documented in
+[PR observation](pr-observation.md). Each acquisition returns
+`fleet-manager.forge-credential` version 1 with a live expiry, exact
+provider/endpoint/repository binding, `permission: observe` and explicit
+`authentication: bearer` or `basic`. A raw token is not this contract.
+Acquisition failure never falls through to ambient credentials.
+
+Keep the exported policy byte-for-byte unchanged and supply the trusted,
+absolute credential-command argv separately. The selected owner must already
+be authorized; the option does not issue, downscope or grant credentials.
+The [Codespaces relay adapter](../../agent-codespaces/README.md#typed-ado-observation-credentials)
+can provide renewable ADO Bearer material without guest Azure CLI login.
+
+Git transport continues to use its existing helper, canonical destination,
+local policy checks, exact source/base and history-preserving lease. The
+observe-only credential is never passed to Git or used for a mutation.
+Before transport the native ADO provider independently reads the target base;
+it must match the reviewed Git base. After a successful push and Git readback,
+the provider independently reads the exact source ref. Success additionally
+returns `provider_observed_head` equal to `head` and `observed_head`.
+
+If post-push observation fails or differs, `ok` is false while
+`publication_state: pushed` remains true evidence of the completed transport.
+Reconcile that same source/PR; do not repeat the push automatically.
+Preflight refusal remains `not_pushed`; existing uncertain transport outcomes
+remain `unknown`. Unconfirmed credential-helper cleanup retains and propagates
+the original ownership exception after a bounded cleanup retry; its
+`publication_result` attribute preserves the last transport outcome for the
+owning caller. Selected observation credentials cannot reconcile publication
+labels: combining this option with an activated publication origin refuses
+before pushing. Metadata, readiness, review and merge authentication are
+unchanged; read credentials never authorize those effects.
 
 Every worker check then passes `--config <delivered-pr-worker.json>` in
 addition to `--workspace`. This explicit local check context works without a

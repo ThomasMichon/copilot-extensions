@@ -1156,6 +1156,38 @@ agent-codespaces version repairs older installations that shadowed the Azure
 helper, restoring a preserved native helper when one exists and otherwise
 removing the stale relay wrapper.
 
+### Typed ADO observation credentials
+
+The provisioned `ado-auth-helper` has an optional machine-only
+`get-forge-credential` adapter. First run it through its selected absolute Node
+executable with `get-forge-credential --capabilities`. A supported response has
+schema `agent-codespaces.forge-credential-capabilities`, version 1 and
+`credential_versions: [1]`; an absent or older adapter is unsupported, not a
+reason to substitute a raw token response.
+
+For acquisition, pass `get-forge-credential --api-base <ADO-org-HTTPS-URL>
+--repository <project/repository>` as argv to that same wrapper. Its stdout is
+the secret-bearing `fleet-manager.forge-credential` version-1 JSON contract for
+an authorized native consumer, not a diagnostic to print or paste. Use this
+non-secret absolute command argv with Worktrees'
+`pr-watch snapshot --credential-command`, or its
+[typed source-push observation](../agent-worktrees/docs/pr-publication-checks.md#typed-ado-observation-alongside-source-push).
+No acquisition command or credential belongs in exported worker policy.
+
+The adapter uses the existing gated `get-azure-token` action for ADO's resource
+and preserves the host source's actual `expires_on` as `expires_at`.
+Authentication is explicitly Bearer from that action, permission is
+observe-only, and target metadata is bound to the explicit organization and
+repository. This describes the consumer binding, not token downscoping or an
+authorization grant. Existing relay-token and resource policy still applies.
+
+Missing/expired lifetime metadata, denial or relay loss fails without raw-token
+cache, VS Code helper or guest Azure CLI fallback. It never invents an expiry,
+classifies an arbitrary password as a PAT/Bearer token, changes an allowlist or
+performs a forge mutation. Existing Git helper and raw `get-access-token`
+behavior is unchanged. The typed adapter is optional; unsupported existing host
+sources must be repaired by their credential owner rather than weakened here.
+
 To avoid the failure mode where a missing/expired credential causes a CodeSpace
 `git fetch` to hang indefinitely on `git credential fill`:
 

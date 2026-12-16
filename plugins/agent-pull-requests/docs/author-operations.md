@@ -144,10 +144,36 @@ configuration option.
 Author exports preserve the target's configured automated `reviewer` binding;
 they do not grant a worker arbitrary reviewer selection.
 
-PATs are not required. Without an explicitly selected or already inherited
-compatibility credential, ADO operations reuse the existing Azure CLI/Entra
-authentication path. This workflow does not acquire a PAT, change credentials
-or require new token configuration.
+PATs are not required. The legacy ADO path reuses its existing Azure CLI/Entra
+authentication when no compatibility credential is selected. That is not proof
+that a remote worker can use a host credential relay; guest Azure CLI login is
+not a substitute for an approved relay adapter.
+
+### Typed source-push observation
+
+The native `push` command additionally accepts
+`--credential-command <trusted-non-secret-JSON-argv>`. Before use, discover
+`frontend.source-push-observe-credentials: true` and
+`operations.source-push-observe-credentials: true` from `author-capabilities`
+against the selected frontend and Worktrees runtime. These are additive
+schema-1 declarations, independent of package versions.
+
+The frontend checks the receiver capability before forwarding the option.
+Missing support, an unsupported provider or rollback refuses before dispatch,
+without credential acquisition, effectful syntax probing or another publisher.
+Old callers that omit this selection retain their existing route.
+The response must include the exact `provider_observed_head` as well as native
+Git readback before the frontend can confirm success.
+
+The [Worktrees contract](../../agent-worktrees/docs/pr-publication-checks.md#typed-ado-observation-alongside-source-push)
+keeps immutable worker policy, claimant custody and native Git credentials
+separate from observe-only ADO credentials. No raw token, token environment
+override, local Azure CLI fallback or new secret store is used on the selected
+typed read path. The argv names the existing authorized owner; it never
+contains a token. Other author operations do not inherit this credential, and
+activated publication-origin labels cannot be combined with it.
+Lost or failed provider readback after transport retains the original
+`pushed`/`unknown` outcome; observe and reconcile, never automatically push again.
 
 ## Local source reconciliation is not finalization
 

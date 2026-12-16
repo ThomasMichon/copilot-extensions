@@ -13,6 +13,7 @@
 # Supports:
 #   get              — Git credential helper mode (reads git-credential-protocol from stdin)
 #   get-access-token — Returns a raw ADO access token for non-git tools (npm, nuget)
+#   get-forge-credential -- Typed observe-only ADO Bearer credential with real expiry
 #
 # The SSH session must set LC_GIT_CREDENTIAL_RELAY=<port> and forward
 # that port with -R <port>:localhost:<port>.
@@ -23,6 +24,10 @@
 
 ACTION="${1:-}"
 shift 2>/dev/null || true
+if [ "$ACTION" = "get-forge-credential" ] && [ "$#" -eq 1 ] && [ "$1" = "--capabilities" ]; then
+    printf '%s\n' '{"schema":"agent-codespaces.forge-credential-capabilities","version":1,"credential_schema":"fleet-manager.forge-credential","credential_versions":[1],"provider":"azure-devops","permission":"observe","authentication":"bearer","cache":false}'
+    exit 0
+fi
 # get-access-token accepts either the historical bare positional
 # scope/resource, or an `az account get-access-token`-style `--scope VALUE`
 # / `--resource VALUE` flag (both forms are in the wild -- a downstream
@@ -175,6 +180,98 @@ if [ -z "$RELAY_PORT" ]; then
 fi
 
 case "$ACTION" in
+    get-forge-credential)
+        # Preserve the gated Azure response's expiry; never relabel a raw cached token.
+        LC_FORGE_RELAY_AUTH="$RELAY_TOKEN" python3 - "$RELAY_PORT" "$@" <<'FORGE_PY'
+import argparse
+import json
+import math
+import os
+import socket
+import sys
+import time
+from urllib.parse import urlsplit
+
+
+def main():
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--api-base", required=True)
+    parser.add_argument("--repository", required=True)
+    args = parser.parse_args(sys.argv[2:])
+    endpoint = urlsplit(args.api_base)
+    host = endpoint.hostname or ""
+    if (
+        endpoint.scheme != "https" or endpoint.username is not None
+        or endpoint.password is not None or endpoint.query or endpoint.fragment
+        or endpoint.port not in (None, 443) or "\\" in args.api_base
+        or any(ord(char) < 33 for char in args.api_base)
+        or not (
+            host == "dev.azure.com" and len(endpoint.path.strip("/").split("/")) == 1
+            and bool(endpoint.path.strip("/"))
+            or host.endswith(".visualstudio.com") and endpoint.path in ("", "/")
+        )
+        or len(args.repository.split("/")) != 2 or not all(args.repository.split("/"))
+        or any(ord(char) < 32 or ord(char) == 127 for char in args.repository)
+    ):
+        raise ValueError("invalid forge target")
+    port, auth = sys.argv[1], os.environ.pop("LC_FORGE_RELAY_AUTH", "")
+    if not port.isdecimal() or not auth or any(char.isspace() for char in auth):
+        raise ValueError("authorized relay unavailable")
+    deadline = time.monotonic() + 10
+    request = (
+        "get-azure-token\nscope=499b84ac-1321-427f-aa17-267ca6975798\n"
+        "auth=" + auth + "\n\n"
+    ).encode("ascii")
+    data = b""
+    with socket.create_connection(("127.0.0.1", int(port)), timeout=3) as channel:
+        channel.sendall(request)
+        while b"\n\n" not in data:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("relay deadline exhausted")
+            channel.settimeout(remaining)
+            chunk = channel.recv(4096)
+            if not chunk:
+                raise ValueError("incomplete relay response")
+            data += chunk
+            if len(data) > 65536:
+                raise ValueError("oversized relay response")
+    fields = {}
+    for line in data.split(b"\n\n", 1)[0].decode("ascii").splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key in fields:
+            raise ValueError("invalid relay metadata")
+        fields[key] = value
+    if "error" in fields:
+        raise ValueError("relay denied credential")
+    token = fields["token"]
+    expiry = float(fields["expires_on"])
+    if (
+        not token or len(token) > 16384
+        or any(not char.isprintable() or char.isspace() for char in token)
+        or not math.isfinite(expiry) or expiry <= time.time()
+    ):
+        raise ValueError("unavailable credential lifetime")
+    print(json.dumps({
+        "schema": "fleet-manager.forge-credential", "version": 1,
+        "token": token, "expires_at": expiry,
+        "forge": {
+            "provider": "azure-devops", "api_base": args.api_base.rstrip("/"),
+            "repository": args.repository, "permission": "observe",
+            "authentication": "bearer",
+        },
+    }))
+
+
+try:
+    main()
+except (OSError, ValueError, KeyError, UnicodeError, OverflowError):
+    print("ado-auth-helper-relay: typed forge credential unavailable or denied", file=sys.stderr)
+    sys.exit(1)
+FORGE_PY
+        exit $?
+        ;;
+
     get)
         # Git credential helper mode -- relay always preferred. On a successful
         # live relay fetch, refresh the short-TTL cache keyed by
