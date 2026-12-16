@@ -670,3 +670,77 @@ def test_pipe_reader_close_interrupts_blocked_read_while_peer_remains_open() -> 
     asyncio.run(exercise())
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows ReadFile/CancelIoEx barrier race")
+def test_windows_pipe_reader_close_before_read_submission_still_cancels_and_delivers_eof(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def pause_before_read() -> None:
+        entered.set()
+        release.wait(timeout=3.0)
+
+    monkeypatch.setattr(wli_io, "_on_before_win32_read", pause_before_read)
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        read_fd, write_fd = os.pipe()
+        reader, transport = wli_io._start_pipe_reader(read_fd, loop, limit=4096)
+        try:
+            pending_read = asyncio.create_task(reader.read(16))
+            assert await asyncio.to_thread(entered.wait, 2.0)
+            # Close AFTER _in_read=True and BEFORE ReadFile is submitted.
+            transport.close()
+            release.set()
+            assert await asyncio.wait_for(pending_read, timeout=2.0) == b""
+            assert transport._thread is not None
+            transport._thread.join(timeout=2.0)
+            assert not transport._thread.is_alive()
+            with pytest.raises(OSError):
+                os.fstat(read_fd)
+        finally:
+            release.set()
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
+
+    asyncio.run(exercise())
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows full-pipe communicate timeout")
+def test_windows_communicate_timeout_on_full_stdin_pipe_does_not_hang() -> None:
+    import time
+
+    async def exercise() -> None:
+        proc, job = await pu.spawn_in_kill_on_close_job(
+            sys.executable, "-c", "import time; time.sleep(30)",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            low_integrity=True,
+            **pu.no_window_kwargs(),
+        )
+        assert job is not None
+        assert proc.stdin is not None
+        writer = cast(wli_io._AsyncPipeWriter, proc.stdin)
+        try:
+            started = time.monotonic()
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(
+                    proc.communicate(b"x" * (512 * 1024)), timeout=0.25,
+                )
+            assert time.monotonic() - started < 2.0
+            job.terminate_and_wait(5.0)
+            await asyncio.wait_for(proc.wait(), timeout=5.0)
+            writer._thread.join(timeout=3.0)
+            assert not writer._thread.is_alive()
+        finally:
+            job.close()
+
+    asyncio.run(exercise())
+
+

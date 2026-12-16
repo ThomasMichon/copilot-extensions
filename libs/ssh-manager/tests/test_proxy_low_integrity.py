@@ -270,3 +270,22 @@ async def test_windows_profile_probe_capture_low_integrity_denies_medium_write(
     assert normal_result.stdout.strip() == "WROTE"
     assert normal_target.read_text(encoding="utf-8") == "mutated"
 
+
+def test_ssh_profile_source_low_integrity_refuses_sync_get_and_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from ssh_manager.config_sources import SSHProfileSource
+
+    ran = Mock(side_effect=AssertionError("sync subprocess.run must not be called"))
+    monkeypatch.setattr("ssh_manager.config_sources.subprocess.run", ran)
+
+    with pytest.raises(ValueError, match="boolean"):
+        SSHProfileSource("host", low_integrity="yes")  # type: ignore[arg-type]
+
+    source = SSHProfileSource("host", low_integrity=True)
+    with pytest.raises(NotImplementedError, match="get_ssh_config_async"):
+        source.get_ssh_config()
+    with pytest.raises(NotImplementedError, match="get_ssh_config_async"):
+        source.refresh()
+    ran.assert_not_called()
+

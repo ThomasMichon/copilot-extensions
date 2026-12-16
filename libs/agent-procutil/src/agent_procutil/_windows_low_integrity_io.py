@@ -28,9 +28,18 @@ def _pipe_kernel32() -> Any:
         ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
     ]
     kernel.ReadFile.restype = wintypes.BOOL
+    kernel.WriteFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPCVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    kernel.WriteFile.restype = wintypes.BOOL
     kernel.CancelIoEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
     kernel.CancelIoEx.restype = wintypes.BOOL
     return kernel
+
+
+def _on_before_win32_read() -> None:
+    """Test seam invoked after registering an active read and before ``ReadFile``."""
 
 
 class _AsyncPipeTransport:
@@ -54,13 +63,22 @@ class _AsyncPipeWriter:
 
     def __init__(self, fd: int, loop: asyncio.AbstractEventLoop) -> None:
         self._fd: int | None = fd
+        self._osfhandle: int | None = None
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt_mod: Any = msvcrt
+            self._osfhandle = int(msvcrt_mod.get_osfhandle(fd))
         self._loop = loop
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
+        self._write_exited = threading.Condition(self._lock)
         self._queue: deque[bytes | None] = deque()
         self._closing = False
         self._closed = False
         self._aborted = False
+        self._in_write = False
+        self._write_cancel_started = False
         self._process_exited = False
         self._error: OSError | None = None
         self._drain_waiters: list[asyncio.Future[None]] = []
@@ -92,11 +110,65 @@ class _AsyncPipeWriter:
     def _close_fd(self) -> None:
         with self._lock:
             fd, self._fd = self._fd, None
+            self._osfhandle = None
         if fd is not None:
             try:
                 os.close(fd)
             except OSError:
                 pass
+
+    def _retry_cancel_until_write_exits(self) -> None:
+        kernel = _pipe_kernel32()
+        while True:
+            with self._lock:
+                if not self._in_write or self._osfhandle is None:
+                    return
+                kernel.CancelIoEx(self._osfhandle, None)
+                self._write_exited.wait(timeout=0.002)
+
+    def _cancel_active_write_locked(self) -> bool:
+        if sys.platform != "win32" or self._osfhandle is None:
+            return False
+        kernel = _pipe_kernel32()
+        if self._in_write:
+            kernel.CancelIoEx(self._osfhandle, None)
+            if not self._write_cancel_started:
+                self._write_cancel_started = True
+                return True
+        return False
+
+    def _write_chunk(self, fd: int, chunk: bytes) -> None:
+        if sys.platform == "win32":
+            kernel = _pipe_kernel32()
+            offset = 0
+            total = len(chunk)
+            while offset < total:
+                with self._lock:
+                    if self._aborted or self._osfhandle is None:
+                        raise BrokenPipeError("pipe writer aborted")
+                    handle = self._osfhandle
+                    self._in_write = True
+                try:
+                    part = chunk[offset:]
+                    written = wintypes.DWORD()
+                    ok = kernel.WriteFile(handle, part, len(part), ctypes.byref(written), None)
+                    if not ok:
+                        error = _CTYPES.get_last_error()
+                        raise BrokenPipeError(f"pipe write failed ({error})")
+                    if written.value <= 0:
+                        raise BrokenPipeError("pipe closed during write")
+                    offset += int(written.value)
+                finally:
+                    with self._lock:
+                        self._in_write = False
+                        self._write_exited.notify_all()
+            return
+        view = memoryview(chunk)
+        while view:
+            written_bytes = os.write(fd, view)
+            if written_bytes <= 0:
+                raise BrokenPipeError("pipe closed during write")
+            view = view[written_bytes:]
 
     def _run(self) -> None:
         try:
@@ -112,13 +184,8 @@ class _AsyncPipeWriter:
                 fd = self._fd
                 if fd is None:
                     break
-                view = memoryview(chunk)
                 try:
-                    while view:
-                        written = os.write(fd, view)
-                        if written <= 0:
-                            raise BrokenPipeError("pipe closed during write")
-                        view = view[written:]
+                    self._write_chunk(fd, chunk)
                 except OSError as exc:
                     with self._lock:
                         self._error = exc
@@ -185,6 +252,7 @@ class _AsyncPipeWriter:
 
     def on_process_exit(self) -> None:
         """Stop an open stdin worker cleanly once the owning child exits."""
+        start_retry = False
         with self._condition:
             self._process_exited = True
             if self._closed:
@@ -195,15 +263,29 @@ class _AsyncPipeWriter:
             self._queue.clear()
             self._closing = True
             self._aborted = True
+            start_retry = self._cancel_active_write_locked()
             self._condition.notify_all()
+        if start_retry:
+            threading.Thread(
+                target=self._retry_cancel_until_write_exits,
+                name="agent-procutil-low-stdin-cancel",
+                daemon=True,
+            ).start()
 
     def _abort(self) -> None:
+        start_retry = False
         with self._condition:
             self._closing = True
             self._aborted = True
             self._queue.clear()
+            start_retry = self._cancel_active_write_locked()
             self._condition.notify_all()
-        self._close_fd()
+        if start_retry:
+            threading.Thread(
+                target=self._retry_cancel_until_write_exits,
+                name="agent-procutil-low-stdin-cancel",
+                daemon=True,
+            ).start()
 
     async def drain(self) -> None:
         with self._lock:
@@ -242,8 +324,11 @@ class _PipeReaderTransport:
         self._in_flight_done = threading.Event()
         self._in_flight_done.set()
         self._close_lock = threading.Lock()
+        self._read_exited = threading.Condition(self._close_lock)
         self._cancel_io = cancel_io
         self._fd_closed = False
+        self._in_read = False
+        self._cancel_worker_started = False
         self._paused = False
         self._closed = False
         self._thread: threading.Thread | None = None
@@ -263,13 +348,31 @@ class _PipeReaderTransport:
     def is_closing(self) -> bool:
         return self._closed
 
+    def _retry_cancel_until_read_exits(self) -> None:
+        while True:
+            with self._close_lock:
+                if not self._in_read or self._fd_closed:
+                    return
+                self._cancel_io()
+                self._read_exited.wait(timeout=0.002)
+
     def close(self) -> None:
+        start_retry = False
         with self._close_lock:
             self._closed = True
             self._reading_allowed.set()
             self._in_flight_done.set()
             if not self._fd_closed:
                 self._cancel_io()
+                if self._in_read and not self._cancel_worker_started:
+                    self._cancel_worker_started = True
+                    start_retry = True
+        if start_retry:
+            threading.Thread(
+                target=self._retry_cancel_until_read_exits,
+                name="agent-procutil-low-pipe-cancel",
+                daemon=True,
+            ).start()
 
 
 def _start_pipe_reader(
@@ -291,10 +394,20 @@ def _start_pipe_reader(
         transport = _PipeReaderTransport(_cancel_win32)
 
         def _read_chunk(buf: ctypes.Array[ctypes.c_char]) -> bytes:
-            nread = wintypes.DWORD()
-            if not kernel.ReadFile(osfhandle, buf, chunk_size, ctypes.byref(nread), None):
-                return b""
-            return buf.raw[: nread.value]
+            with transport._close_lock:
+                if transport._closed:
+                    return b""
+                transport._in_read = True
+            try:
+                _on_before_win32_read()
+                nread = wintypes.DWORD()
+                if not kernel.ReadFile(osfhandle, buf, chunk_size, ctypes.byref(nread), None):
+                    return b""
+                return buf.raw[: nread.value]
+            finally:
+                with transport._close_lock:
+                    transport._in_read = False
+                    transport._read_exited.notify_all()
 
         def _pump() -> None:
             buf = ctypes.create_string_buffer(chunk_size)
@@ -326,6 +439,7 @@ def _start_pipe_reader(
             finally:
                 with transport._close_lock:
                     transport._fd_closed = True
+                    transport._read_exited.notify_all()
                     try:
                         os.close(fd)
                     except OSError:
@@ -523,15 +637,21 @@ class AsyncLowIntegrityProcess:
         async def _feed_stdin() -> None:
             if self.stdin is None:
                 return
+            cancelled = False
             try:
                 if input is not None:
                     self.stdin.write(input)
                     await self.stdin.drain()
             except (BrokenPipeError, ConnectionResetError):
                 pass
+            except asyncio.CancelledError:
+                cancelled = True
+                self.stdin._abort()
+                raise
             finally:
-                self.stdin.close()
-                await self.stdin.wait_closed()
+                if not cancelled:
+                    self.stdin.close()
+                    await self.stdin.wait_closed()
 
         async def _read(stream: asyncio.StreamReader | None) -> bytes | None:
             if stream is None:

@@ -251,6 +251,8 @@ class SSHProfileSource:
         resolve_args: Sequence[str] | None = None,
         low_integrity: bool = False,
     ) -> None:
+        if type(low_integrity) is not bool:
+            raise ValueError("low_integrity must be a boolean")
         self._host_alias = host_alias
         self._user = user
         self._port = port
@@ -260,11 +262,15 @@ class SSHProfileSource:
         self._resolve_cwd = resolve_cwd
         self._process_env = process_env
         self._resolve_args = tuple(resolve_args) if resolve_args is not None else None
-        self._low_integrity = bool(low_integrity)
+        self._low_integrity = low_integrity
         self._cached_config: SSHConfig | None = None
         self._cache_lock = threading.Lock()
 
     def get_ssh_config(self) -> SSHConfig:
+        if self._low_integrity:
+            raise NotImplementedError(
+                "low_integrity SSHProfileSource requires get_ssh_config_async()"
+            )
         with self._cache_lock:
             if self._cached_config is None:
                 self._cached_config = SSHConfig(
