@@ -118,9 +118,9 @@ def inspect_anchor_sparse(anchor: str | Path) -> SparseCheckoutSpec | None:
         "config", "--bool", "core.sparseCheckoutCone", cwd=anchor_path, check=False,
     )
     mode: SparseMode = (
-        "no-cone"
-        if cone_cfg.returncode == 0 and cone_cfg.stdout.strip().lower() == "false"
-        else "cone"
+        "cone"
+        if cone_cfg.returncode == 0 and cone_cfg.stdout.strip().lower() == "true"
+        else "no-cone"
     )
     listed = git_ops.git("sparse-checkout", "list", cwd=anchor_path, check=False)
     if listed.returncode != 0:

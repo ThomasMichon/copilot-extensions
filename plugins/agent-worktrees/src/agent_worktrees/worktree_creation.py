@@ -473,7 +473,7 @@ def _create_worktree_core(
     recovery: bool = False,
     bound_agent: str | None = None,
     sparse_paths: list[str] | None = None,
-    sparse_mode: str | None = None,
+    sparse_mode: str | None = None, sparse_spec: Any = None,
     no_pair: bool = False,
     defer_projections: bool = False,
     pending_seed: str | None = None,
@@ -539,7 +539,7 @@ def _create_worktree_core(
         ):
             raise ValueError("receiving creation requires its journaled owner and sessionless operation")
     from . import sparse_checkout
-    resolved_sparse = sparse_checkout.resolve_sparse_spec(config.default_repo.anchor, sparse_paths=sparse_paths, sparse_mode=sparse_mode)
+    resolved_sparse = sparse_spec if sparse_spec is not None else sparse_checkout.resolve_sparse_spec(config.default_repo.anchor, sparse_paths=sparse_paths, sparse_mode=sparse_mode)
     if creation_key is not None:
         from . import creation_replay, creation_requests
 
@@ -578,7 +578,10 @@ def _create_worktree_core(
             facts = {**facts, "model_selection": seed_facts}
         return creation_requests.create(
             config, creation_key, facts,
-            lambda reserve: _create_worktree_core(config, **options, creation_intent=reserve),
+            lambda reserve: _create_worktree_core(
+                config, **{**options, "sparse_paths": None, "sparse_mode": None},
+                sparse_spec=resolved_sparse, creation_intent=reserve,
+            ),
             validate_record=lambda record: require_record_mutation(record, config),
             validate_replay=lambda record, receipt: creation_replay.require_completed_record(
                 record, config, receipt,

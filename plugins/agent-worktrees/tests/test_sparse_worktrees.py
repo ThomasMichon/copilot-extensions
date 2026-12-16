@@ -178,6 +178,24 @@ class TestSparseWorktreeGitIntegration:
         assert not (wt / "sub" / "a" / "file.txt").exists()
         assert not (wt / "docs" / "a" / "spec.md").exists()
 
+    def test_unset_sparse_checkout_cone_defaults_to_no_cone(self, tmp_path: Path) -> None:
+        origin = _make_sample_repo(tmp_path, "origin")
+        anchor = tmp_path / "manual-no-cone"
+        _git(tmp_path, "clone", "--no-checkout", str(origin), str(anchor))
+        _git(anchor, "config", "core.sparseCheckout", "true")
+        _git(anchor, "config", "--unset-all", "core.sparseCheckoutCone") if subprocess.run(
+            ["git", "config", "--get", "core.sparseCheckoutCone"], cwd=anchor, capture_output=True
+        ).returncode == 0 else None
+        sparse_file = anchor / ".git" / "info" / "sparse-checkout"
+        sparse_file.parent.mkdir(parents=True, exist_ok=True)
+        sparse_file.write_text("/sub/\n!/sub/b/\n/root-only.txt\n", encoding="utf-8")
+        _git(anchor, "checkout", "--quiet", "HEAD")
+
+        inherited = sparse_checkout.inspect_anchor_sparse(anchor)
+        assert inherited == sparse_checkout.SparseCheckoutSpec(
+            mode="no-cone", paths=(), raw_patterns=("/sub/", "!/sub/b/", "/root-only.txt"),
+        )
+
     def test_no_cone_unseeded_subtree_materializes_clean_empty_worktree(self, tmp_path: Path) -> None:
         anchor = _make_sample_repo(tmp_path)
         wt = tmp_path / "wt-unseeded"
@@ -238,3 +256,60 @@ class TestSparseRecordPersistenceAndCli:
         )
         with pytest.raises(ValueError, match="remote create does not support --sparse-path/--sparse-mode"):
             create_destination._remote_options(args, None)
+
+    def test_keyed_creation_preserves_inherited_no_cone_patterns_without_revalidating_as_literal_paths(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_worktrees import creation_requests, execution_spaces, worktree_creation
+
+        origin = _make_sample_repo(tmp_path, "origin")
+        anchor = tmp_path / "sparse-anchor"
+        _git(tmp_path, "clone", "--no-checkout", str(origin), str(anchor))
+        subprocess.run(
+            ["git", "sparse-checkout", "set", "--no-cone", "--stdin"],
+            cwd=anchor, input="/sub/\n!/sub/b/\n/root-only.txt\n", text=True, check=True, capture_output=True,
+        )
+        _git(anchor, "checkout", "--quiet", "HEAD")
+
+        captured: dict[str, object] = {}
+
+        def _fake_create(_config: object, _key: str, facts: dict[str, object], callback: object, **_kw: object) -> dict[str, object]:
+            captured["facts"] = facts
+            captured["callback"] = callback
+            return {"ok": True}
+
+        monkeypatch.setattr(execution_spaces, "require_current_execution_space", lambda _cfg: None)
+        monkeypatch.setattr(creation_requests, "create", _fake_create)
+
+        fake_repo = argparse.Namespace(
+            anchor=str(anchor), worktree_root=str(tmp_path / "wts"),
+            remote="origin", default_branch="main",
+        )
+        fake_cfg = argparse.Namespace(repo_name="example", default_repo=fake_repo)
+        res = worktree_creation._create_worktree_core(
+            fake_cfg,  # type: ignore[arg-type]
+            no_mux=True, build_launch_plan=False, creation_key="k-sparse-no-cone",
+        )
+        assert res == {"ok": True}
+        facts = captured["facts"]
+        assert isinstance(facts, dict)
+        assert facts["sparse_mode"] == "no-cone"
+        assert facts["sparse_paths"] == ["/sub/", "!/sub/b/", "/root-only.txt"]
+        # Calling the inner callback must not fail rooted-path validation on inherited patterns.
+        called: dict[str, object] = {}
+        orig_core = worktree_creation._create_worktree_core
+
+        def _spy_core(*a: object, **kw: object) -> dict[str, object]:
+            called.update(kw)
+            return {"inner": True}
+
+        monkeypatch.setattr(worktree_creation, "_create_worktree_core", _spy_core)
+        cb = captured["callback"]
+        assert callable(cb)
+        assert cb(lambda _x: None) == {"inner": True}
+        assert called["sparse_paths"] is None
+        assert called["sparse_mode"] is None
+        assert called["sparse_spec"] == sparse_checkout.SparseCheckoutSpec(
+            mode="no-cone", paths=(), raw_patterns=("/sub/", "!/sub/b/", "/root-only.txt"),
+        )
+        monkeypatch.setattr(worktree_creation, "_create_worktree_core", orig_core)
