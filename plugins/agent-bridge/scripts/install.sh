@@ -2765,17 +2765,32 @@ _reconcile_serving_runtime() {
 }
 
 _required_graceful_cutover() {
-    local output
-    if output="$(_bridge_cli deploy --require-live-predecessor --json \
-            --health-timeout 180 --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}")"; then
-        if printf '%s' "$output" | "$VENV_DIR/bin/python" -c 'import json, sys; result = json.load(sys.stdin); sys.exit(0 if isinstance(result, dict) and result.get("ok") is True and result.get("skipped") is not True else 1)'; then
-            _ok "Required graceful cutover confirmed"
-            return 0
+    local output phase
+    local mode=(deploy --require-live-predecessor)
+    [[ "${1:-}" != ordinary ]] || mode=(deploy)
+    for phase in cutover readiness; do
+        if [[ "$phase" == readiness ]]; then
+            [[ "${1:-}" == ordinary ]] || break
+            mode=(deploy --reconcile-serving --probe-serving)
         fi
+        if output="$(_bridge_cli "${mode[@]}" --json \
+                --health-timeout 180 --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}")" &&
+            printf '%s' "$output" | "$VENV_DIR/bin/python" -c 'import json, sys; result = json.load(sys.stdin); sys.exit(0 if isinstance(result, dict) and result.get("ok") is True and result.get("skipped") is not True else 1)'; then
+            continue
+        fi
+        if [[ "${1:-}" == ordinary ]]; then
+            _fail "Update activation was not confirmed: $output"
+        else
+            _fail "Required graceful cutover was not confirmed: $output"
+        fi
+        _fail "Runtime selection may already have changed; no fallback restart or garbage collection attempted."
+        return 1
+    done
+    if [[ "${1:-}" == ordinary ]]; then
+        _ok "Serving activation confirmed"
+    else
+        _ok "Required graceful cutover confirmed"
     fi
-    _fail "Required graceful cutover was not confirmed: $output"
-    _fail "Runtime selection may already have changed; no fallback restart or garbage collection attempted."
-    return 1
 }
 
 _lifecycle_emit() {
@@ -2994,8 +3009,11 @@ do_update() {
         _step "Forwarded host bridge route still active -- not starting a local daemon"
     elif [[ "$cutover" == true ]]; then
         _step "Zero-downtime cutover (agent-bridge deploy)..."
-        _required_graceful_cutover || return 1
-        _ok "Cutover complete -- new daemon active, old retired"
+        if [[ "${REQUIRE_GRACEFUL_CUTOVER:-0}" -eq 1 ]]; then
+            _required_graceful_cutover || return 1
+        else
+            _required_graceful_cutover ordinary || return 1
+        fi
     else
         _update_lifecycle_start "$predecessor_signature" "Starting service..." || true
     fi

@@ -39,7 +39,7 @@ def _run(
 ) -> subprocess.CompletedProcess[str]:
     executable = _shell_executable(shell)
     path = tmp_path / f"exercise.{shell}"
-    path.write_text(script, encoding="utf-8")
+    path.write_text(script, encoding="utf-8", newline="\n")
     prefix = [] if shell == "sh" else ["-NoProfile", "-NonInteractive", "-File"]
     return subprocess.run(
         [executable, *prefix, path.as_posix(), *args], capture_output=True, text=True,
@@ -68,7 +68,10 @@ def test_required_cutover_argument_is_bound_and_validated(
     assert ("BOUND:" in result.stdout) is (action == "update")
 
 
-def _helper_script(tmp_path: Path, shell: str, output: str, rc: int) -> str:
+def _helper_script(
+    tmp_path: Path, shell: str, output: str, rc: int, *, ordinary: bool = False,
+    readiness: str | None = None, readiness_rc: int | None = None,
+) -> str:
     _shell_executable(shell)
     if shell == "sh":
         (tmp_path / "bin").mkdir(exist_ok=True)
@@ -76,7 +79,7 @@ def _helper_script(tmp_path: Path, shell: str, output: str, rc: int) -> str:
         if os.name == "nt":
             python.write_text(
                 f"#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} \"$@\"\n",
-                encoding="utf-8",
+                encoding="utf-8", newline="\n",
             )
         else:
             python.symlink_to(sys.executable)
@@ -84,21 +87,36 @@ def _helper_script(tmp_path: Path, shell: str, output: str, rc: int) -> str:
             "set -euo pipefail",
             f"VENV_DIR={shlex.quote(tmp_path.as_posix())}",
             '_ok() { :; }; _fail() { echo "$1"; }',
-            f'_bridge_cli() {{ [[ "$*" == "deploy --require-live-predecessor --json --health-timeout 180 --drain-timeout 300" ]] || return 99; printf "%s" {shlex.quote(output)}; return {rc}; }}',
+            f"ordinary={int(ordinary)}",
+            "_bridge_cli() {",
+            '[[ "$*" != *--force* ]] || return 99',
+            'if [[ "$*" == *--probe-serving* ]]; then',
+            f'printf "%s" {shlex.quote(readiness if readiness is not None else output)}',
+            f'return {rc if readiness_rc is None else readiness_rc}',
+            'elif [[ "$ordinary" == 1 ]]; then',
+            '[[ "$*" != *--require-live-predecessor* ]] || return 99',
+            f'printf "%s" {shlex.quote(output)}',
+            'else',
+            '[[ "$*" == "deploy --require-live-predecessor --json --health-timeout 180 --drain-timeout 300" ]] || return 99',
+            f'printf "%s" {shlex.quote(output)}',
+            'fi',
+            f"return {rc}; }}",
             _function(shell, "_required_graceful_cutover"),
-            "if _required_graceful_cutover; then echo accepted; else echo rejected; fi",
+            f"if _required_graceful_cutover {'ordinary' if ordinary else ''}; then echo accepted; else echo rejected; fi",
         ])
     return "\n".join([
         "Set-StrictMode -Version 2.0",
         "$ErrorActionPreference = 'Stop'; $LinkPython = 'FakePython'",
         "function Write-Ok { param($m) }; function Write-Warn { param($m) Write-Host $m }",
         "function FakePython {",
-        "if ($args -contains '--force' -or $args -notcontains '--require-live-predecessor') { throw 'unsafe deploy arguments' }",
-        f"$global:LASTEXITCODE = {rc}",
-        "'" + output.replace("'", "''") + "'",
+        "if ($args -contains '--force') { throw 'unsafe deploy arguments' }",
+        f"if ($args -notcontains '--probe-serving' -and (($args -contains '--require-live-predecessor') -eq ${str(ordinary).lower()})) {{ throw 'wrong predecessor mode' }}",
+        f"$global:LASTEXITCODE = if ($args -contains '--probe-serving') {{ {rc if readiness_rc is None else readiness_rc} }} else {{ {rc} }}",
+        "if ($args -contains '--probe-serving') { '" + (readiness if readiness is not None else output).replace("'", "''") + "' }",
+        "else { '" + output.replace("'", "''") + "' }",
         "}",
         _function(shell, "Invoke-RequiredGracefulCutover"),
-        "try { Invoke-RequiredGracefulCutover; 'accepted' } catch { Write-Host $_; 'rejected' }",
+        f"try {{ Invoke-RequiredGracefulCutover {'-Ordinary' if ordinary else ''}; 'accepted' }} catch {{ Write-Host $_; 'rejected' }}",
     ])
 
 
@@ -122,6 +140,7 @@ def test_helper_checks_shell_before_creating_files(
 
 
 @pytest.mark.parametrize("shell", ["sh", "ps1"])
+@pytest.mark.parametrize("ordinary", [False, True])
 @pytest.mark.parametrize("output,rc,accepted", [
     ('{"ok":true}', 0, True),
     ('{\n"ok":true\n}', 0, True),
@@ -137,11 +156,30 @@ def test_helper_checks_shell_before_creating_files(
     ("", 0, False),
 ])
 def test_required_cutover_requires_boolean_success_and_zero_exit(
-    tmp_path: Path, shell: str, output: str, rc: int, accepted: bool,
+    tmp_path: Path, shell: str, output: str, rc: int, accepted: bool, ordinary: bool,
 ) -> None:
-    result = _run(tmp_path, shell, _helper_script(tmp_path, shell, output, rc))
+    result = _run(tmp_path, shell, _helper_script(tmp_path, shell, output, rc, ordinary=ordinary))
     assert result.returncode == 0, result.stdout + result.stderr
     assert ("accepted" if accepted else "rejected") in result.stdout.splitlines()
+
+
+@pytest.mark.parametrize("shell", ["sh", "ps1"])
+@pytest.mark.parametrize("readiness,rc", [
+    ('{"ok":false}', 0), ('{"ok":true,"skipped":true}', 0), ("not json", 0),
+    ('{"ok":true}', 10),
+])
+def test_ordinary_cutover_requires_current_serving_readiness(
+    tmp_path: Path, shell: str, readiness: str, rc: int,
+) -> None:
+    result = _run(
+        tmp_path, shell,
+        _helper_script(
+            tmp_path, shell, '{"ok":true}', 0, ordinary=True,
+            readiness=readiness, readiness_rc=rc,
+        ),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "rejected" in result.stdout.splitlines()
 
 
 def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> str:
