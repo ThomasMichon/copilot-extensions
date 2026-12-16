@@ -353,8 +353,12 @@ from test_live_questions import (
     as test_question_answers_do_not_follow_session_aliases,
     test_native_rejection_and_uncertainty_are_not_acceptance
     as test_native_rejection_and_uncertainty_are_not_acceptance,
-    test_unclaimed_timeout_withdraws_and_missing_required_field_refuses
-    as test_unclaimed_timeout_withdraws_and_missing_required_field_refuses,
+    test_wait_timeout_keeps_answer_queued_and_missing_required_field_refuses
+    as test_wait_timeout_keeps_answer_queued_and_missing_required_field_refuses,
+    test_accepted_answer_survives_registration_cleanup_and_database_reopen
+    as test_accepted_answer_survives_registration_cleanup_and_database_reopen,
+    test_inspection_expires_only_overdue_unclaimed_answers
+    as test_inspection_expires_only_overdue_unclaimed_answers,
     test_old_provider_refuses_before_mutation_and_new_provider_gets_pinned_shape
     as test_old_provider_refuses_before_mutation_and_new_provider_gets_pinned_shape,
     test_cli_live_branch_preserves_owned_answer_and_permission_boundaries

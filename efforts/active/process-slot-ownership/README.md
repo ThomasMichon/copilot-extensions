@@ -130,3 +130,13 @@ The broad filename-expression run also exposed two unrelated capture-module
 collection errors. See [the evidence and remaining gate](cache-validation.md).
 No runtime source, historical fixture, execution bound or acceptance assertion
 was changed. Parent ownership, numeric-policy and adoption gates remain open.
+
+### 2026-12-15 - Bounded fixture/import correction
+
+Reconciled the additive row/health/session expectations without rewriting
+historical fixtures or loosening exact comparisons. Restored current queued
+answer and cleanup/expiry capture coverage. The bounded affected selection
+passed 175 cases and collected both capture modules successfully; 1,268 other
+capture cases were deselected, not claimed executed. Whole-tree registry
+hash/closure drift remains a separate recorded failure in
+[cache validation evidence](cache-validation.md); the eighth clause stays open.

@@ -615,11 +615,51 @@ def test_health_fixture_matches_route_serialization(tmp_path, monkeypatch) -> No
         health_route.LIVE_DELIVERY_OBSERVATION_CAPABILITY: 1,
         health_route.MUX_QUESTION_ANSWERS_CAPABILITY: 1,
         health_route.HOST_STATUS_CAPABILITY: 1,
+        health_route.NATIVE_SEND_SETTLEMENT_CAPABILITY: 1,
+        health_route.MANAGED_MESSAGES_CAPABILITY: 1,
+        health_route.STATE_GATED_SEND_RESUME_CAPABILITY: 1,
+        "retained_native_metadata_adoption": 1,
+        "retained_worktree_resume": 1,
+        "retained_keyed_native_admission": 1,
+        "target_inventory": 1,
+        "potential_targets": 1,
+        "bridge_inventory": 3,
+        "bridge_activity": 1,
+        "bridge_archive": 1,
+        "bridge_fleet": 1,
+        "live_exact_send": 1,
+        "result_native_identity": 1,
+        "remote_native_result": 1,
+        "remote_native_prompt": 1,
+        "remote_exact_live_prompt": 1,
+        "worktree_metadata_hydration": 1,
+        health_route.WORKTREE_EXACT_RESUME_CAPABILITY: 1,
+        health_route.managed_stop_state.READ_CAPABILITY: 1,
+        health_route.MANAGED_EXACT_END_CAPABILITY: 1,
+        health_route.PLACEMENT_ADMISSION_CAPABILITY: 1,
+        health_route.DISPATCH_ORIGIN_CAPABILITY: 1,
+        health_route.DISPATCH_CLI_ORIGIN_CAPABILITY: 1,
+        "compatible_native_inbox": 1,
+        "durable_live_inbox": 1,
+        "retained_delivery_reattempt": 1,
+        "retained_inbox_long_poll": 1,
+        "native_consumption_inbox": 1,
+        "versioned_messages": 1,
+        "quiescent_stop": 1,
+        health_route.LIVE_MESSAGE_INSPECTION_CAPABILITY:
+            health_route.LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
     }
     expected["protocol_version"] = bridge_protocol.HTTP_PROTOCOL_VERSION
     expected["drain_contract"] = _fixture("inputs/http47/negotiated-drain.json")["advertised"]["drain_contract"]
     expected["worktree_record_writer"] = writer
     expected["host_status"] = {"availability": "unavailable", "reason": "runtime_unavailable"}
+    expected["consumer_telemetry_contract"] = {
+        "schema_version": 1,
+        "contract": "consumer-telemetry-command",
+        "versions": [1],
+        "transports": ["command-jsonl-v1"],
+        "source_schemas": ["bridge.lifecycle.v1"],
+    }
     # "slot"."pid" is this test process's real pid (slot_descriptor calls
     # os.getpid() directly) -- not fixture-comparable byte-for-byte. Verify it
     # separately, then compare the rest of "slot" (and the whole body) exactly.
@@ -670,6 +710,7 @@ def test_session_create_request_fixture_proves_unknown_field_tolerance() -> None
         **fixture["accepted_model"], "creation_key": None, "creation_prompt": None,
         "provider_instance": False, "remote_session_id": None,
         "worktree_writer": None, "preference_source": None, "context": None,
+        "anchor_break_glass": None, "anchor_direct": False, "dispatch_origin": None,
     }
     assert "future_option" not in request.model_fields_set
 

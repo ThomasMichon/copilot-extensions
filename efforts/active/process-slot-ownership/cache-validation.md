@@ -39,7 +39,7 @@ These passing behavioral cases establish seven focused clauses:
 The tests assert the two-second render and ten-second wait boundaries directly.
 Their aggregate runtime is not substituted for either latency measurement.
 
-## Remaining regression clause - not complete
+## Regression discrepancies observed before reconciliation
 
 Three exact-schema assertions failed without a runtime change in this slice:
 
@@ -54,16 +54,39 @@ Three exact-schema assertions failed without a runtime change in this slice:
   the model adds `anchor_break_glass`, `anchor_direct` and `dispatch_origin`
   defaults beyond the test's exact expected mapping.
 
-The first is directly within cache row compatibility. The other failures
-limit the broader wire-regression claim; their owning behavior must be
-reconciled rather than weakening assertions merely to close this checklist.
-The two capture-module collection errors also remain unresolved and prevent
-claiming a green broad plugin run.
+These failures were the starting evidence for the following bounded correction,
+not waived assertions or changes to the historical captured artifacts.
+
+## 2026-12-15 - Fixture and capture-import reconciliation
+
+The current assertions now enumerate the additive row field, health capability
+map and telemetry descriptor, and session-creation defaults explicitly while
+retaining exact whole-value comparison. No historical fixture was rewritten.
+The capture portfolio imports the current queued-answer timeout test rather
+than its obsolete withdrawal name, and includes the registration-cleanup and
+overdue-unclaimed-answer cases that replaced the old lifetime assumption.
+
+The isolated exact cache, registry, live-question and HTTP-51/52 capture files
+collected successfully. A bounded expression selected the complete cache,
+registry and live-question files plus the three affected imported lifetime
+cases in both capture portfolios: **175 passed, 1,268 deselected in 23.29
+seconds**, with cleanup verified. The real two-second render and ten-second
+wait assertions ran unchanged. The deselected capture cases were collected,
+not claimed executed; no broad plugin or native-platform acceptance follows.
+
+The standalone whole-tree contract checker still fails on existing HTTP-52
+closure inventory and stale registry hashes, including files untouched by
+this correction. Supplying the current base does not narrow that check.
+This result remains an open contract-registry acceptance item; passing Python
+fixture assertions must not be presented as a passing whole-tree registry
+attestation. No source hash, provenance record or historical artifact was
+updated merely to erase that evidence.
 
 ## Next acceptance
 
-Reconcile these source-owner fixtures/imports through their applicable owners
-and rerun the affected bounded selections. Keep the eighth amendment clause
-and parent regression gate open until their required evidence is green.
+The three fixture failures and two import errors are corrected in the bounded
+selection above. Keep the eighth amendment clause and parent regression gate
+open for the remaining whole-tree registry reconciliation and required wider
+platform evidence, rather than claiming the entire portfolio green.
 Native holder/tree settlement, global ownership, broader admission and
 authorized external rendering adoption remain separate parent gates.
