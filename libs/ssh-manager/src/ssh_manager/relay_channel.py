@@ -41,6 +41,14 @@ from .redaction import (
     redacted_exit,
     retrieve_outcome,
 )
+from .relay_preflight import (
+    RelayPreflightDenied as RelayPreflightDenied,
+    retain_probe_task,
+    run_bounded_serving_probe,
+    settle_task,
+    sleep_interruptible,
+    validate_positive_interval,
+)
 
 log = logging.getLogger("ssh-manager.relay")
 
@@ -58,31 +66,6 @@ _REMOTE_FORWARD_FAILURE_MARKERS = (
 
 class _VenueStopped(ConnectionError):
     """A reconnect gate definitively reported the remote venue as stopped."""
-
-
-class RelayPreflightDenied(ConnectionError):
-    """A driver preflight gate declined launching the relay forward.
-
-    Unlike a transient SSH connect failure, preflight denial indicates
-    missing, expired, or uncached transport authorization and backs off at
-    ``retry_after`` (or the relay's ``preflight_retry_interval``) without
-    launching ``ssh`` or busy-looping.
-    """
-
-    def __init__(
-        self,
-        message: str = "relay preflight denied",
-        *,
-        retry_after: float | None = None,
-    ) -> None:
-        if retry_after is not None and (
-            type(retry_after) not in (int, float)
-            or not math.isfinite(retry_after)
-            or retry_after <= 0
-        ):
-            raise ValueError("retry_after must be a finite positive number of seconds")
-        super().__init__(message)
-        self.retry_after = float(retry_after) if retry_after is not None else None
 
 
 @dataclass(frozen=True)
@@ -173,14 +156,9 @@ class SupervisedRelayForward:
                 raise ValueError("reverse target requires a positive TCP port")
             if host_port_resolver is not None:
                 raise ValueError("select either a fixed reverse target or a resolver")
-        if (
-            type(preflight_retry_interval) not in (int, float)
-            or not math.isfinite(preflight_retry_interval)
-            or preflight_retry_interval <= 0
-        ):
-            raise ValueError(
-                "preflight_retry_interval must be a finite positive number of seconds"
-            )
+        validated_preflight_retry = validate_positive_interval(
+            preflight_retry_interval, "preflight_retry_interval",
+        )
         self._config = config
         self._redact = bool(redact_diagnostics)
         self._relay_port = int(relay_port)
@@ -200,13 +178,15 @@ class SupervisedRelayForward:
         self._on_pid_change = on_pid_change
         self._reconnect_gate = reconnect_gate
         self._preflight_gate = preflight_gate
-        self._preflight_retry_interval = float(preflight_retry_interval)
+        self._preflight_retry_interval = validated_preflight_retry
         self._auth_deadline: float | None = None
         self._preflight_blocked = False
         self._last_preflight_error: str | None = None
         self._last_preflight_retry_after: float | None = None
         self._initial_preflight_delay: float | None = None
         self._teardown_failures = 0
+        self._monitor_wake: asyncio.Event | None = None
+        self._probe_tasks: set[asyncio.Task[Any]] = set()
         self._proc: asyncio.subprocess.Process | None = None
         self._monitor_task: asyncio.Task[None] | None = None
         self._stopped = False
@@ -409,6 +389,7 @@ class SupervisedRelayForward:
                 **redaction_kwargs(self._redact),
             )
             self._proc = proc
+            self._auth_deadline = deadline
             self._notify_pid_change()
             try:
                 settled = await self._wait_settled(proc)
@@ -416,14 +397,12 @@ class SupervisedRelayForward:
                 await self._terminate(proc)
                 if self._proc is proc:
                     self._proc = None
+                    self._auth_deadline = None
+                    self._teardown_failures = 0
                 raise
             if settled.ready:
                 if deadline is not None and self._now() >= deadline:
-                    await self._terminate(proc)
-                    if self._proc is proc:
-                        self._proc = None
-                    self._notify_pid_change()
-                    self._auth_deadline = None
+                    await self._cancel_process()
                     self._preflight_blocked = True
                     message = (
                         "credential relay preflight denied"
@@ -457,6 +436,8 @@ class SupervisedRelayForward:
             await self._terminate(proc)
             if self._proc is proc:
                 self._proc = None
+                self._auth_deadline = None
+                self._teardown_failures = 0
 
             # This channel runs with ExitOnForwardFailure, so an early exit is
             # almost always the remote bind failing -- and under a CodeSpace's
@@ -480,7 +461,8 @@ class SupervisedRelayForward:
                 continue
             break
 
-        self._auth_deadline = None
+        if not self.is_alive:
+            self._auth_deadline = None
         raise self._connection_error(
             "credential relay reverse-forward to "
             f"{self._target()} did not come up: {last_err}"
@@ -491,6 +473,8 @@ class SupervisedRelayForward:
         """Establish the relay channel and start the self-healing monitor."""
         self._stopped = False
         self._retired = False
+        was_alive = self.is_alive
+        prior_proc = self._proc
         if self.is_alive:
             if self._auth_deadline is not None and self._now() >= self._auth_deadline:
                 await self._cancel_process()
@@ -512,7 +496,10 @@ class SupervisedRelayForward:
                 delay,
                 self._detail(exc),
             )
+        else:
+            self._initial_preflight_delay = None
         if self._monitor_task is None or self._monitor_task.done():
+            self._monitor_wake = asyncio.Event()
             self._monitor_task = asyncio.create_task(
                 redacted_body(self._redact, "credential relay monitor", self._monitor),
                 name="ssh-manager-relay-monitor",
@@ -521,6 +508,8 @@ class SupervisedRelayForward:
                 self._monitor_task.add_done_callback(
                     retrieve_outcome("credential relay monitor", log),
                 )
+        elif not was_alive or self._proc is not prior_proc:
+            self._wake_monitor()
 
     @redacted_exit("credential relay stop")
     async def stop(self) -> None:
@@ -528,6 +517,7 @@ class SupervisedRelayForward:
         self._stopped = True
         self._initial_preflight_delay = None
         self._preflight_blocked = False
+        self._wake_monitor()
         task = self._monitor_task
         self._monitor_task = None
         if task is not None and not task.done():
@@ -536,7 +526,13 @@ class SupervisedRelayForward:
                 await redacted_call(self._redact, "credential relay monitor", task)
             except asyncio.CancelledError:
                 pass
-        await self._cancel_process()
+        try:
+            await self._cancel_process()
+        finally:
+            for probe_task in list(self._probe_tasks):
+                if not probe_task.done():
+                    probe_task.cancel()
+                await settle_task(probe_task)
 
     def stop_nowait(self) -> None:
         """Synchronously stop monitoring and kill the relay's process tree.
@@ -552,6 +548,10 @@ class SupervisedRelayForward:
         self._preflight_blocked = False
         self._auth_deadline = None
         self._teardown_failures = 0
+        self._wake_monitor()
+        for probe_task in list(self._probe_tasks):
+            if not probe_task.done():
+                probe_task.cancel()
         task = self._monitor_task
         self._monitor_task = None
         if task is not None and not task.done():
@@ -649,6 +649,18 @@ class SupervisedRelayForward:
         # exited (``terminate_ssh_process_tree`` only runs for a live root).
         await run_process_cleanup(proc)
 
+    def _wake_monitor(self) -> None:
+        if self._monitor_wake is not None:
+            self._monitor_wake.set()
+
+    def _retain_probe_task(self, task: asyncio.Task[Any]) -> None:
+        retain_probe_task(self._probe_tasks, task, redact=self._redact, log=log)
+
+    async def _sleep_interruptible(self, delay: float) -> bool:
+        if self._monitor_wake is None:
+            self._monitor_wake = asyncio.Event()
+        return await sleep_interruptible(self._sleep, self._monitor_wake, delay)
+
     def _next_monitor_delay(self) -> float:
         if self._initial_preflight_delay is not None:
             delay = self._initial_preflight_delay
@@ -668,9 +680,11 @@ class SupervisedRelayForward:
         try:
             while not self._stopped:
                 try:
-                    await self._sleep(self._next_monitor_delay())
+                    woken = await self._sleep_interruptible(self._next_monitor_delay())
                     if self._stopped:
                         return
+                    if woken:
+                        continue
                     reason = await self._restart_reason()
                     if reason is not None:
                         if not await self._restart_with_backoff(reason):
@@ -723,73 +737,21 @@ class SupervisedRelayForward:
             )
             return None
 
-    @staticmethod
-    async def _settle_task(task: asyncio.Task[Any]) -> None:
-        cancelled = False
-        while not task.done():
-            try:
-                await asyncio.wait({task})
-            except asyncio.CancelledError:
-                cancelled = True
-        if not task.cancelled():
-            task.exception()
-        if cancelled:
-            raise asyncio.CancelledError
-
     async def _run_serving_probe(self) -> str | None:
         probe = self._serving_probe
         if probe is None:
             return None
-        deadline = self._auth_deadline
-        if deadline is None:
-            try:
-                return None if await probe() else "serving probe failed"
-            except asyncio.CancelledError:
-                raise
-            except Exception as exc:
-                log.warning("Credential relay serving probe failed: %s", self._detail(exc))
-                return "serving probe raised"
-
-        remaining = deadline - self._now()
-        if remaining <= 0:
-            return "preflight authorization expired"
-
-        async def _invoke_probe() -> bool:
-            return await probe()
-
-        probe_task: asyncio.Task[bool] = asyncio.create_task(_invoke_probe())
-        try:
-            while True:
-                remaining = deadline - self._now()
-                if remaining <= 0:
-                    return "preflight authorization expired"
-                timer = asyncio.create_task(self._sleep(remaining))
-                try:
-                    done, _ = await asyncio.wait(
-                        {probe_task, timer},
-                        return_when=asyncio.FIRST_COMPLETED,
-                    )
-                finally:
-                    if not timer.done():
-                        timer.cancel()
-                    await self._settle_task(timer)
-                if probe_task in done:
-                    try:
-                        return None if probe_task.result() else "serving probe failed"
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        log.warning(
-                            "Credential relay serving probe failed: %s", self._detail(exc),
-                        )
-                        return "serving probe raised"
-                remaining_after = deadline - self._now()
-                if remaining_after <= 0 or remaining_after >= remaining:
-                    return "preflight authorization expired"
-        finally:
-            if not probe_task.done():
-                probe_task.cancel()
-            await self._settle_task(probe_task)
+        return await run_bounded_serving_probe(
+            probe,
+            deadline=self._auth_deadline,
+            now=self._now,
+            sleep=self._sleep,
+            on_expired=self._cancel_process,
+            retain=self._retain_probe_task,
+            redact=self._redact,
+            detail=self._detail,
+            log=log,
+        )
 
     async def _restart_reason(self) -> str | None:
         if not self.is_alive:
@@ -846,7 +808,9 @@ class SupervisedRelayForward:
                     delay,
                     self._detail(exc),
                 )
-                await self._sleep(delay)
+                woken = await self._sleep_interruptible(delay)
+                if woken and self.is_alive:
+                    return True
                 continue
             except Exception as exc:
                 if not self._retry_establish_failure(exc):

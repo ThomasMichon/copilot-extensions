@@ -1,0 +1,180 @@
+"""Driver preflight, expiry-bounded serving probes, and wakeable sleep helpers."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import math
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from .redaction import redacted_body, retrieve_outcome
+
+
+class RelayPreflightDenied(ConnectionError):
+    """A driver preflight gate declined launching the relay forward.
+
+    Unlike a transient SSH connect failure, preflight denial indicates
+    missing, expired, or uncached transport authorization and backs off at
+    ``retry_after`` (or the relay's ``preflight_retry_interval``) without
+    launching ``ssh`` or busy-looping.
+    """
+
+    def __init__(
+        self,
+        message: str = "relay preflight denied",
+        *,
+        retry_after: float | None = None,
+    ) -> None:
+        if retry_after is not None:
+            retry_after = validate_positive_interval(retry_after, "retry_after")
+        super().__init__(message)
+        self.retry_after: float | None = retry_after
+
+
+def validate_positive_interval(value: float, label: str) -> float:
+    """Validate that ``value`` is a finite positive number (rejecting ``bool``)."""
+    if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{label} must be a finite positive number of seconds")
+    return float(value)
+
+
+async def settle_task(task: asyncio.Task[Any]) -> None:
+    """Wait until ``task`` finishes, preserving outer cancellation only."""
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.wait({task})
+        except asyncio.CancelledError:
+            cancelled = True
+    if not task.cancelled():
+        task.exception()
+    if cancelled:
+        raise asyncio.CancelledError
+
+
+def retain_probe_task(
+    probe_tasks: set[asyncio.Task[Any]],
+    task: asyncio.Task[Any],
+    *,
+    redact: bool,
+    log: logging.Logger,
+) -> None:
+    """Keep ownership of a pending serving-probe task until it settles."""
+    probe_tasks.add(task)
+    task.add_done_callback(probe_tasks.discard)
+    if redact:
+        task.add_done_callback(retrieve_outcome("credential relay serving probe", log))
+        return
+
+    def _consume(done: asyncio.Task[Any]) -> None:
+        if not done.cancelled():
+            done.exception()
+
+    task.add_done_callback(_consume)
+
+
+async def sleep_interruptible(
+    sleep: Callable[[float], Awaitable[None]],
+    wake: asyncio.Event,
+    delay: float,
+) -> bool:
+    """Sleep ``delay`` seconds unless ``wake`` is signaled first."""
+    if wake.is_set():
+        wake.clear()
+        return True
+
+    async def _run_sleep() -> None:
+        await sleep(delay)
+
+    sleep_task = asyncio.create_task(_run_sleep())
+    wake_task = asyncio.create_task(wake.wait())
+    try:
+        done, _ = await asyncio.wait(
+            {sleep_task, wake_task},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+    finally:
+        for pending in (sleep_task, wake_task):
+            if not pending.done():
+                pending.cancel()
+            await settle_task(pending)
+    if wake_task in done:
+        wake.clear()
+        return True
+    return False
+
+
+async def run_bounded_serving_probe(
+    probe: Callable[[], Awaitable[bool]],
+    *,
+    deadline: float | None,
+    now: Callable[[], float],
+    sleep: Callable[[float], Awaitable[None]],
+    on_expired: Callable[[], Awaitable[None]],
+    retain: Callable[[asyncio.Task[Any]], None],
+    redact: bool,
+    detail: Callable[[object], str],
+    log: logging.Logger,
+) -> str | None:
+    """Run ``probe``, cancelling it and calling ``on_expired`` at ``deadline``."""
+    if deadline is None:
+        try:
+            return None if await probe() else "serving probe failed"
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.warning("Credential relay serving probe failed: %s", detail(exc))
+            return "serving probe raised"
+
+    remaining = deadline - now()
+    if remaining <= 0:
+        return "preflight authorization expired"
+
+    async def _invoke_probe() -> bool:
+        return await probe()
+
+    probe_task: asyncio.Task[bool] = asyncio.create_task(
+        redacted_body(redact, "credential relay serving probe", _invoke_probe),
+    )
+    retain(probe_task)
+    try:
+        while True:
+            remaining = deadline - now()
+            if remaining <= 0:
+                if not probe_task.done():
+                    probe_task.cancel()
+                await on_expired()
+                return "preflight authorization expired"
+
+            async def _run_timer(delay: float = remaining) -> None:
+                await sleep(delay)
+
+            timer = asyncio.create_task(_run_timer())
+            try:
+                done, _ = await asyncio.wait(
+                    {probe_task, timer},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not timer.done():
+                    timer.cancel()
+                await settle_task(timer)
+            if probe_task in done:
+                try:
+                    return None if probe_task.result() else "serving probe failed"
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.warning("Credential relay serving probe failed: %s", detail(exc))
+                    return "serving probe raised"
+            remaining_after = deadline - now()
+            if remaining_after <= 0 or remaining_after >= remaining:
+                if not probe_task.done():
+                    probe_task.cancel()
+                await on_expired()
+                return "preflight authorization expired"
+    except asyncio.CancelledError:
+        if not probe_task.done():
+            probe_task.cancel()
+        raise

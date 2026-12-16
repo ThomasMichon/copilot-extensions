@@ -759,7 +759,7 @@ async def test_pending_serving_probe_is_cancelled_at_auth_deadline(
         first = spawned[0]
         await _settle(lambda: len(spawned) == 2 and relay.is_alive)
         assert probe_started.is_set()
-        assert probe_cleaned.is_set()
+        await asyncio.wait_for(probe_cleaned.wait(), 2.0)
         assert first.returncode == -9
         assert relay.auth_deadline == 200.0
         # First monitor sleep is monitor_interval=2.0, then probe timer bounds remaining 3.0s.
@@ -817,4 +817,173 @@ async def test_failed_teardown_retains_auth_deadline_and_retries_with_backoff(
         # Initial wake at 4.0s, then exponential backoff 2.0s and 4.0s (never 0.0s spin).
         assert sleeps[:3] == [pytest.approx(4.0), pytest.approx(2.0), pytest.approx(4.0)]
     finally:
+        await relay.stop()
+
+
+async def test_startup_expiry_failed_terminate_retains_deadline_and_tears_down_on_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    outcomes: list[float | None] = [100.5, 250.0]
+    terminate_attempts = 0
+    settle_calls = 0
+
+    async def gate() -> float | None:
+        return outcomes.pop(0) if outcomes else 250.0
+
+    relay, spawned = _supervised(monkeypatch, preflight_gate=gate)
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def expiring_first_settle(
+        self: SupervisedRelayForward, proc: _FakeProc,
+    ) -> _SettleResult:
+        nonlocal settle_calls
+        settle_calls += 1
+        if settle_calls == 1:
+            clock[0] = 101.0
+        return _SettleResult(True, "", False)
+
+    orig_terminate = relay._terminate
+
+    async def flaky_terminate(proc: asyncio.subprocess.Process) -> None:
+        nonlocal terminate_attempts
+        terminate_attempts += 1
+        if terminate_attempts == 1:
+            raise OSError("cleanup failed during startup expiry")
+        await orig_terminate(proc)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_wait_settled", expiring_first_settle)
+    monkeypatch.setattr(relay, "_terminate", flaky_terminate)
+
+    try:
+        with pytest.raises(OSError, match="cleanup failed"):
+            await relay.establish()
+        assert len(spawned) == 1
+        assert spawned[0].returncode is None
+        assert relay.is_alive is True
+        assert relay.auth_deadline == 100.5
+
+        # Subsequent establish() / start() must not accept the expired retained child.
+        await relay.start()
+        assert terminate_attempts == 2
+        assert spawned[0].returncode == -9
+        assert len(spawned) == 2
+        assert relay.is_alive is True
+        assert relay.auth_deadline == 250.0
+    finally:
+        await relay.stop()
+
+
+async def test_repeated_start_wakes_sleeping_monitor_for_shorter_auth_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    sleeps: list[float] = []
+    long_sleep_entered = asyncio.Event()
+    long_sleep_cancelled = asyncio.Event()
+    outcomes: list[Exception | float | None] = [
+        RelayPreflightDenied("waiting for login", retry_after=60.0),
+        104.0,
+        200.0,
+    ]
+
+    async def gate() -> float | None:
+        item = outcomes.pop(0) if outcomes else 200.0
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        preflight_gate=gate,
+        monitor_interval=15.0,
+        preflight_retry_interval=60.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def custom_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        sleeps.append(delay)
+        if delay == 60.0:
+            long_sleep_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                long_sleep_cancelled.set()
+                raise
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", custom_sleep)
+
+    try:
+        await relay.start()
+        assert not spawned
+        await asyncio.wait_for(long_sleep_entered.wait(), 2.0)
+
+        # Repeated start() succeeds with a 4s deadline while monitor is in its 60s sleep.
+        await relay.start()
+        assert len(spawned) == 1
+        first = spawned[0]
+        assert relay.auth_deadline == 104.0
+
+        await asyncio.wait_for(long_sleep_cancelled.wait(), 2.0)
+        await _settle(lambda: len(spawned) == 2 and relay.is_alive)
+        assert first.returncode == -9
+        assert relay.auth_deadline == 200.0
+        assert sleeps[:2] == [pytest.approx(60.0), pytest.approx(4.0)]
+    finally:
+        await relay.stop()
+
+
+async def test_expired_forward_tears_down_before_stalled_probe_cleanup_finishes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    probe_cleanup_entered = asyncio.Event()
+    release_probe_cleanup = asyncio.Event()
+    probe_cleanup_done = asyncio.Event()
+    outcomes: list[float | None] = [105.0, 200.0]
+
+    async def gate() -> float | None:
+        return outcomes.pop(0) if outcomes else 200.0
+
+    async def stalled_cleanup_probe() -> bool:
+        try:
+            await asyncio.Event().wait()
+            return True
+        finally:
+            probe_cleanup_entered.set()
+            await release_probe_cleanup.wait()
+            probe_cleanup_done.set()
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        preflight_gate=gate,
+        serving_probe=stalled_cleanup_probe,
+        monitor_interval=2.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def advancing_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", advancing_sleep)
+
+    try:
+        await relay.start()
+        assert len(spawned) == 1
+        first = spawned[0]
+
+        # Expired forward must already be torn down while probe cleanup is still blocked.
+        await _settle(lambda: first.returncode == -9)
+        await asyncio.wait_for(probe_cleanup_entered.wait(), 2.0)
+        assert not probe_cleanup_done.is_set()
+        assert relay._probe_tasks, "pending probe cleanup must remain owned by the relay"
+
+        release_probe_cleanup.set()
+        await asyncio.wait_for(probe_cleanup_done.wait(), 2.0)
+        await _settle(lambda: not relay._probe_tasks)
+    finally:
+        release_probe_cleanup.set()
         await relay.stop()
