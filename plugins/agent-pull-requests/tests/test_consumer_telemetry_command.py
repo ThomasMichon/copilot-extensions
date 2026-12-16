@@ -334,6 +334,26 @@ def test_native_command_clears_inherited_handoff_marker_and_peer_launch_forwards
     ) == 0
     assert seen_envs[-1].get(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV) == "1"
 
+    # 2b. Non-PR-emitting delegated calls (e.g. `pr-watch wait`) must NOT start a
+    # telemetry writer before the wait finishes, while still emitting at exit.
+    wait_dir = tmp_path / "wait-case"
+    wait_dir.mkdir()
+    root_wait = _admit(wait_dir, monkeypatch)
+    owner_during_wait: list[object] = []
+
+    def _run_wait_delegation() -> int:
+        native_command.run_command(["wt", "pr-watch", "wait", "owner/repo", "7"], timeout=5.0)
+        owner_during_wait.append(consumer_telemetry._admitted_owner_cache.get())
+        return 0
+
+    assert _run(monkeypatch, ["wait", "--repo", "owner/repo", "--number", "7"], _run_wait_delegation) == 0
+    assert owner_during_wait == [consumer_telemetry._UNSET]
+    assert consumer_telemetry.PEER_TELEMETRY_OWNED_ENV not in seen_envs[-1]
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        wait_records = _readback(root_wait)
+        assert len(wait_records) == 1
+        assert wait_records[0]["event"]["action"] == "wait"
+
     # 3. Managed peer_launch forwards the marker ONLY for agent-pull-requests -> agent-worktrees.
     wt_ctx = {
         "pluginId": "agent-worktrees",

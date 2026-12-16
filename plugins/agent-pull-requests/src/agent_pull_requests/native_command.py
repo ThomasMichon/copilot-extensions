@@ -68,7 +68,7 @@ def run_command(
     child_env.setdefault("AGENT_WORKTREES_INTERNAL_PR_PEER", "1")
     from . import consumer_telemetry
     child_env.pop(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV, None)
-    child_env.update(consumer_telemetry.peer_telemetry_env())
+    child_env.update(consumer_telemetry.peer_telemetry_env(argv))
     return cast(
         subprocess.CompletedProcess[str],
         run_caller_owned(

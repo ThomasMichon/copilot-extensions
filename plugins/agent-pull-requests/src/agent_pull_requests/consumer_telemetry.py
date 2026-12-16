@@ -17,7 +17,7 @@ from __future__ import annotations
 import os
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
@@ -180,9 +180,55 @@ def has_admitted_route() -> bool:
     return bool(owner is not None and owner.active)
 
 
-def peer_telemetry_env() -> dict[str, str]:
-    """Return handoff env vars for delegated Worktrees calls during an instrumented run."""
+_WORKTREES_PR_EMITTING_VERBS = frozenset({
+    "create-pr", "pr-create", "push-changes", "pr-merge", "pr-publication-labels",
+})
+_WORKTREES_PR_SUBVERBS = frozenset({"create", "merge"})
+_WORKTREES_VALUE_FLAGS = frozenset({
+    "-p", "--project", "-m", "-X", "--title", "--body", "--body-file", "--repo",
+    "--branch", "--topic", "--config", "--since", "--until", "--timeout", "--interval",
+    "--reason", "--expected-head", "--operation-id", "--source-workspace",
+    "--from-branch", "--publication-origin", "--publication-label", "--host", "--token",
+})
+
+
+def _worktrees_call_emits_pr(argv: Sequence[str] | None) -> bool:
+    """True iff delegated Worktrees *argv* can emit a ``worktrees.lifecycle.v1`` PR record."""
+    if argv is None:
+        return True
+    i = 1  # skip executable at argv[0]
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--":
+            break
+        if tok in _WORKTREES_VALUE_FLAGS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if tok in _WORKTREES_PR_EMITTING_VERBS:
+            return True
+        if tok == "pr" and i + 1 < len(argv) and argv[i + 1] in _WORKTREES_PR_SUBVERBS:
+            return True
+        if tok == "worktree" and i + 1 < len(argv) and argv[i + 1] in (
+            "push", "push-changes", "create-pr",
+        ):
+            return True
+        i += 1
+    return False
+
+
+def peer_telemetry_env(argv: Sequence[str] | None = None) -> dict[str, str]:
+    """Return handoff env vars for delegated Worktrees calls during an instrumented run.
+
+    Only checks telemetry admission for delegated calls that can emit a duplicate
+    ``worktrees.lifecycle.v1`` PR record; read/wait delegations (such as
+    ``pr-watch wait``) skip admission so no idle writer thread runs during waits.
+    """
     if not _instrumented_run.get():
+        return {}
+    if not _worktrees_call_emits_pr(argv):
         return {}
     if has_admitted_route():
         return {PEER_TELEMETRY_OWNED_ENV: "1"}

@@ -205,6 +205,23 @@ def test_buffered_sink_immediate_offer_after_start_has_zero_contention() -> None
         sink.join(2.0)
 
 
+def test_read_object_rejects_non_regular_files_without_blocking(tmp_path: Path) -> None:
+    import os
+
+    from process_telemetry.command_config import read_object
+
+    directory = tmp_path / "dir-policy"
+    directory.mkdir()
+    with pytest.raises((ValueError, OSError)):
+        read_object(directory, 16384)
+
+    if hasattr(os, "mkfifo"):
+        fifo = tmp_path / "consumer-telemetry.json"
+        os.mkfifo(fifo)
+        with pytest.raises(ValueError, match="regular file required"):
+            read_object(fifo, 16384)
+
+
 def test_hook_journal_reports_an_earlier_run_that_never_finished(tmp_path: Path) -> None:
     journal = tmp_path / "journal"
     first = hook_journal.HookRun.begin(journal, "agent-worktrees", "sessionStart")
