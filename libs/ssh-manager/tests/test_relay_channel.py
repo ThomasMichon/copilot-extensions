@@ -1369,12 +1369,9 @@ async def test_stale_monitor_restart_does_not_cancel_successor_from_concurrent_e
         await asyncio.wait_for(preflight_entered.wait(), 2.0)
 
         # Monitor queues _restart_with_backoff() for the exited first child.
+        relay._pending_restart_target = (observed_generation, observed_proc)
         monitor_restart = asyncio.create_task(
-            relay._restart_with_backoff(
-                "process exited",
-                expected_generation=observed_generation,
-                expected_proc=observed_proc,
-            ),
+            relay._restart_with_backoff("process exited"),
         )
         await asyncio.sleep(0)
         release_preflight.set()
@@ -1389,3 +1386,87 @@ async def test_stale_monitor_restart_does_not_cancel_successor_from_concurrent_e
     finally:
         release_preflight.set()
         await relay.stop()
+
+
+async def test_stop_nowait_during_paused_preflight_aborts_without_spawning_ssh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preflight_entered = asyncio.Event()
+    release_preflight = asyncio.Event()
+
+    async def paused_preflight() -> float | None:
+        preflight_entered.set()
+        await release_preflight.wait()
+        return 500.0
+
+    relay, spawned = _supervised(monkeypatch, preflight_gate=paused_preflight)
+    monkeypatch.setattr(relay, "_now", lambda: 100.0)
+
+    start_task = asyncio.create_task(relay.start())
+    try:
+        await asyncio.wait_for(preflight_entered.wait(), 2.0)
+        relay.stop_nowait()
+        release_preflight.set()
+        await start_task
+        assert not spawned, "stop_nowait() during preflight must prevent ssh spawn"
+        assert relay.is_alive is False
+        assert relay._monitor_task is None
+    finally:
+        release_preflight.set()
+        await relay.stop()
+
+
+async def test_finite_reverse_forward_monitor_restarts_after_child_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ssh_manager.reverse_candidates as rev_mod
+    from ssh_manager.reverse_candidates import (
+        FiniteReverseForward,
+        ReverseAttempt,
+        ReverseEndpoint,
+        ReverseEvidence,
+    )
+
+    spawned: list[_KillableProc] = []
+
+    async def fake_spawn(*_args: Any, **kwargs: Any) -> _KillableProc:
+        proc = _KillableProc(2000 + len(spawned))
+        proc.args = _args
+        proc.env = kwargs.get("env")
+        spawned.append(proc)
+        return proc
+
+    async def fake_wait_settled(self: SupervisedRelayForward, proc: _FakeProc) -> _SettleResult:
+        return _SettleResult(True, "", False)
+
+    async def fake_kill(self: SupervisedRelayForward, proc: _FakeProc) -> None:
+        proc.returncode = -9
+
+    async def fast_sleep(self: SupervisedRelayForward, _delay: float) -> None:
+        await asyncio.sleep(0)
+
+    async def fake_observer(attempt: ReverseAttempt) -> ReverseEvidence:
+        return ReverseEvidence(attempt.attempt_id, "ready", "readiness")
+
+    monkeypatch.setattr(relay_mod, "create_ssh_subprocess", fake_spawn)
+    monkeypatch.setattr(rev_mod, "create_ssh_subprocess", fake_spawn)
+    monkeypatch.setattr(relay_mod, "process_identity", lambda pid: f"id-{pid}")
+    monkeypatch.setattr(SupervisedRelayForward, "_wait_settled", fake_wait_settled)
+    monkeypatch.setattr(SupervisedRelayForward, "_kill", fake_kill)
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", fast_sleep)
+
+    forward = FiniteReverseForward(
+        SSHConfig(host_alias="box"),
+        (ReverseEndpoint("127.0.0.1", 41001), ReverseEndpoint("127.0.0.1", 41002)),
+        request_id="req-monitor-restart",
+        observe=fake_observer,
+        monitor_interval=0.01,
+    )
+    try:
+        await forward.start()
+        assert len(spawned) == 1
+        spawned[0].returncode = 255
+        await _settle(lambda: len(spawned) == 2 and forward.is_alive)
+        assert forward.is_alive is True
+    finally:
+        await forward.stop()

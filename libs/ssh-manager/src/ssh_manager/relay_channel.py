@@ -20,7 +20,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-import math
 import os
 import signal
 import sys
@@ -44,6 +43,8 @@ from .redaction import (
 )
 from .relay_preflight import (
     RelayPreflightDenied as RelayPreflightDenied,
+    compute_monitor_delay,
+    evaluate_preflight_gate,
     retain_probe_task,
     run_bounded_serving_probe,
     settle_task,
@@ -187,6 +188,8 @@ class SupervisedRelayForward:
         self._initial_preflight_delay: float | None = None
         self._teardown_failures = 0
         self._generation = 0
+        self._stop_epoch = 0
+        self._pending_restart_target: tuple[int, asyncio.subprocess.Process | None] | None = None
         self._lifecycle_lock = asyncio.Lock()
         self._lifecycle_owner: asyncio.Task[Any] | None = None
         self._monitor_wake: asyncio.Event | None = None
@@ -295,11 +298,10 @@ class SupervisedRelayForward:
         return self._preflight_retry_interval
 
     async def _run_preflight(self) -> float | None:
-        gate = self._preflight_gate
-        if gate is None:
-            return None
         try:
-            deadline = await gate()
+            resolved = await evaluate_preflight_gate(
+                self._preflight_gate, self._now, redact=self._redact,
+            )
         except asyncio.CancelledError:
             raise
         except RelayPreflightDenied as exc:
@@ -308,25 +310,10 @@ class SupervisedRelayForward:
             self._last_preflight_retry_after = exc.retry_after
             self._last_preflight_error = "preflight denied" if self._redact else str(exc)
             raise
-        if deadline is None:
-            self._last_preflight_retry_after = None
-            return None
-        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+        except ValueError:
             self._auth_deadline = None
             self._last_preflight_retry_after = None
-            raise ValueError("preflight_gate must return None or a finite monotonic deadline")
-        resolved = float(deadline)
-        if resolved <= self._now():
-            self._auth_deadline = None
-            self._preflight_blocked = True
-            self._last_preflight_retry_after = None
-            message = (
-                "credential relay preflight denied"
-                if self._redact
-                else "preflight authorization deadline already expired"
-            )
-            self._last_preflight_error = "preflight denied" if self._redact else message
-            raise RelayPreflightDenied(message)
+            raise
         self._last_preflight_retry_after = None
         return resolved
 
@@ -356,6 +343,7 @@ class SupervisedRelayForward:
         surfaced as a :class:`ConnectionError`.
         """
         async with self._lifecycle_section():
+            stop_epoch = self._stop_epoch
             if self.is_alive:
                 if self._auth_deadline is None or self._now() < self._auth_deadline:
                     return
@@ -383,6 +371,9 @@ class SupervisedRelayForward:
                             raise _VenueStopped(message)
                         raise self._connection_error(message)
                 deadline = await self._run_preflight()
+                if self._stopped or self._stop_epoch != stop_epoch:
+                    self._auth_deadline = None
+                    return
                 args = build_forward_ssh_args(
                     self._config,
                     None,
@@ -406,6 +397,10 @@ class SupervisedRelayForward:
                     stderr=asyncio.subprocess.PIPE,
                     **redaction_kwargs(self._redact),
                 )
+                if self._stopped or self._stop_epoch != stop_epoch:
+                    await self._terminate(proc)
+                    self._auth_deadline = None
+                    return
                 self._proc = proc
                 self._generation += 1
                 self._auth_deadline = deadline
@@ -414,12 +409,14 @@ class SupervisedRelayForward:
                     settled = await self._wait_settled(proc)
                 except asyncio.CancelledError:
                     await self._terminate(proc)
-                    if self._proc is proc:
-                        self._proc = None
-                        self._generation += 1
-                        self._auth_deadline = None
-                        self._teardown_failures = 0
+                    self._clear_proc(proc)
                     raise
+                if self._stopped or self._stop_epoch != stop_epoch:
+                    if self._proc is proc:
+                        await self._cancel_process()
+                    else:
+                        await self._terminate(proc)
+                    return
                 if settled.ready:
                     if deadline is not None and self._now() >= deadline:
                         if self._proc is proc:
@@ -457,11 +454,7 @@ class SupervisedRelayForward:
                     )
                 exited_early = proc.returncode is not None
                 await self._terminate(proc)
-                if self._proc is proc:
-                    self._proc = None
-                    self._generation += 1
-                    self._auth_deadline = None
-                    self._teardown_failures = 0
+                self._clear_proc(proc)
 
                 # This channel runs with ExitOnForwardFailure, so an early exit is
                 # almost always the remote bind failing -- and under a CodeSpace's
@@ -498,6 +491,7 @@ class SupervisedRelayForward:
     async def start(self) -> None:
         """Establish the relay channel and start the self-healing monitor."""
         async with self._lifecycle_section():
+            start_epoch = self._stop_epoch
             self._stopped = False
             self._retired = False
             was_alive = self.is_alive
@@ -515,6 +509,8 @@ class SupervisedRelayForward:
             try:
                 await self.establish()
             except RelayPreflightDenied as exc:
+                if self._stopped or self._stop_epoch != start_epoch:
+                    return
                 delay = self._preflight_delay(exc)
                 self._initial_preflight_delay = delay
                 log.warning(
@@ -525,6 +521,8 @@ class SupervisedRelayForward:
                 )
             else:
                 self._initial_preflight_delay = None
+            if self._stopped or self._stop_epoch != start_epoch:
+                return
             if self._monitor_task is None or self._monitor_task.done():
                 self._monitor_wake = asyncio.Event()
                 self._monitor_task = asyncio.create_task(
@@ -542,6 +540,7 @@ class SupervisedRelayForward:
     async def stop(self) -> None:
         """Stop monitoring and tear down the relay process (idempotent)."""
         self._stopped = True
+        self._stop_epoch += 1
         self._initial_preflight_delay = None
         self._preflight_blocked = False
         self._wake_monitor()
@@ -571,6 +570,7 @@ class SupervisedRelayForward:
         Idempotent.
         """
         self._stopped = True
+        self._stop_epoch += 1
         self._initial_preflight_delay = None
         self._preflight_blocked = False
         self._auth_deadline = None
@@ -690,18 +690,13 @@ class SupervisedRelayForward:
 
     def _next_monitor_delay(self) -> float:
         if self._initial_preflight_delay is not None:
-            delay = self._initial_preflight_delay
-            self._initial_preflight_delay = None
+            delay, self._initial_preflight_delay = self._initial_preflight_delay, None
             return delay
-        if self.is_alive and self._auth_deadline is not None:
-            remaining = self._auth_deadline - self._now()
-            if remaining <= 0 and self._teardown_failures > 0:
-                return float(min(
-                    self._backoff_max,
-                    self._backoff_base * (2 ** (self._teardown_failures - 1)),
-                ))
-            return min(self._monitor_interval, max(0.0, remaining))
-        return self._monitor_interval
+        return compute_monitor_delay(
+            is_alive=self.is_alive, auth_deadline=self._auth_deadline, now=self._now,
+            monitor_interval=self._monitor_interval, backoff_base=self._backoff_base,
+            backoff_max=self._backoff_max, teardown_failures=self._teardown_failures,
+        )
 
     async def _monitor(self) -> None:
         try:
@@ -716,12 +711,12 @@ class SupervisedRelayForward:
                     observed_proc = self._proc
                     reason = await self._restart_reason()
                     if reason is not None:
-                        if not await self._restart_with_backoff(
-                            reason,
-                            expected_generation=observed_generation,
-                            expected_proc=observed_proc,
-                        ):
-                            return
+                        self._pending_restart_target = (observed_generation, observed_proc)
+                        try:
+                            if not await self._restart_with_backoff(reason):
+                                return
+                        finally:
+                            self._pending_restart_target = None
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:
@@ -816,14 +811,12 @@ class SupervisedRelayForward:
                 )
         return await self._run_serving_probe()
 
-    async def _restart_with_backoff(
-        self,
-        reason: str,
-        *,
-        expected_generation: int | None = None,
-        expected_proc: asyncio.subprocess.Process | None = None,
-    ) -> bool:
+    async def _restart_with_backoff(self, reason: str) -> bool:
         """Re-establish the relay; return ``False`` when the monitor should end."""
+        target = self._pending_restart_target
+        self._pending_restart_target = None
+        expected_generation = target[0] if target is not None else None
+        expected_proc = target[1] if target is not None else None
         failures = 0
         while not self._stopped:
             async with self._lifecycle_section():
@@ -963,15 +956,19 @@ class SupervisedRelayForward:
             return ""
         return raw.decode(errors="replace")
 
+    def _clear_proc(self, proc: asyncio.subprocess.Process) -> None:
+        if self._proc is proc:
+            self._proc = None
+            self._generation += 1
+            self._auth_deadline = None
+            self._teardown_failures = 0
+
     async def _cancel_process(self) -> None:
         async with self._lifecycle_section():
             proc = self._proc
             if proc is not None:
                 await self._terminate(proc)
-                self._proc = None
-                self._generation += 1
-                self._auth_deadline = None
-                self._teardown_failures = 0
+                self._clear_proc(proc)
                 self._notify_pid_change()
             else:
                 self._auth_deadline = None

@@ -39,6 +39,50 @@ def validate_positive_interval(value: float, label: str) -> float:
     return float(value)
 
 
+async def evaluate_preflight_gate(
+    gate: Callable[[], Awaitable[float | None]] | None,
+    now: Callable[[], float],
+    *,
+    redact: bool,
+) -> float | None:
+    """Run ``gate`` and validate its optional monotonic expiry deadline."""
+    if gate is None:
+        return None
+    deadline = await gate()
+    if deadline is None:
+        return None
+    if type(deadline) not in (int, float) or not math.isfinite(deadline):
+        raise ValueError("preflight_gate must return None or a finite monotonic deadline")
+    resolved = float(deadline)
+    if resolved <= now():
+        message = (
+            "credential relay preflight denied"
+            if redact
+            else "preflight authorization deadline already expired"
+        )
+        raise RelayPreflightDenied(message)
+    return resolved
+
+
+def compute_monitor_delay(
+    *,
+    is_alive: bool,
+    auth_deadline: float | None,
+    now: Callable[[], float],
+    monitor_interval: float,
+    backoff_base: float,
+    backoff_max: float,
+    teardown_failures: int,
+) -> float:
+    """Compute the next monitor sleep interval, bounded by ``auth_deadline``."""
+    if is_alive and auth_deadline is not None:
+        remaining = auth_deadline - now()
+        if remaining <= 0 and teardown_failures > 0:
+            return float(min(backoff_max, backoff_base * (2 ** (teardown_failures - 1))))
+        return min(monitor_interval, max(0.0, remaining))
+    return monitor_interval
+
+
 async def settle_task(task: asyncio.Task[Any]) -> None:
     """Wait until ``task`` finishes, preserving outer cancellation only."""
     cancelled = False
