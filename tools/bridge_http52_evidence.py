@@ -1,7 +1,9 @@
 """HTTP-52 owner membership; all earlier generations remain immutable evidence."""
 
 from functools import partial
+from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import bridge_http51_evidence as retained
 import bridge_http_retained_evidence as common
@@ -496,6 +498,17 @@ SPEC = common.EvidenceSpec(
         "plugins/agent-codespaces/src/", "plugins/agent-worktrees/src/",
     ),
 )
+_RETAINED_CHECKPOINT = "e1857617f2581808e95450c10d8e1d97f99494e4"
+_RETAINED_PROBES = {
+    name: count for name, count in PROBES.items()
+    if name not in {
+        "test_wait_timeout_keeps_answer_queued_and_missing_required_field_refuses",
+        "test_accepted_answer_survives_registration_cleanup_and_database_reopen",
+        "test_inspection_expires_only_overdue_unclaimed_answers",
+    }
+}
+_RETAINED_PROBES["test_unclaimed_timeout_withdraws_and_missing_required_field_refuses"] = 1
+_RETAINED_SPEC = replace(SPEC, probes=_RETAINED_PROBES)
 encode = common.encode
 digest = common.digest
 safe = common.safe
@@ -506,5 +519,14 @@ source_fixture_path = partial(common.source_fixture_path, SPEC)
 history = partial(common.history, SPEC)
 build_outputs = partial(common.build_outputs, SPEC)
 validate_outputs = partial(common.validate_outputs, SPEC)
-validate = partial(common.validate, SPEC)
+def validate(
+    root: Path, registry: dict[str, Any], loaded: dict[str, Any], errors: list[str], *,
+    require_tree: bool = False,
+) -> None:
+    primary = loaded.get(PRIMARY)
+    checkpoint = primary[1].get("captured_from", {}).get("commit") if primary else None
+    spec = _RETAINED_SPEC if checkpoint == _RETAINED_CHECKPOINT else SPEC
+    common.validate(spec, root, registry, loaded, errors, require_tree=require_tree)
+
+
 validate_http52 = validate

@@ -87,6 +87,10 @@ The independent evidence-capture runner's live selection is now reconciled:
 cleanup/reopen cases (four) and expiry cases (three), not the removed withdrawal
 name. Its frozen historical inventory remains unchanged. This fixes live
 selection/counts, not the separate closure/hash drift or a fresh full capture.
+Validation of the original captured checkpoint keeps its exact original probe
+map, independently of live capture selection. A checkpoint-pinned retained spec
+and two focused regressions prevent changing the live map from invalidating the
+unchanged historical packet; later checkpoints use the current spec.
 
 The required whole-file typing ratchet also exposed legacy untyped helpers in
 the touched cache/contract test modules. Explicit fixture/callback annotations,
@@ -98,6 +102,8 @@ independently of the producer's capability constants.
 The complete 56-entry health capability expectation is now literal, including
 durable messages, state-gated resume and guarded placement admission, so producer
 renames cannot silently update the consumer assertion.
+The retained/current probe-selection regressions pass (two cases); all five
+touched Python files pass strict Linux and Windows type targets.
 
 ## Next acceptance
 
