@@ -150,6 +150,19 @@ steps = [
     { id = "install-service", what = "Build the index runtime + binstub.", runs = "pwsh -File plugins/agent-index/scripts/install.ps1 install" },
 ]
 
+[[plugins]]
+name = "agent-pull-requests"
+kind = "service"
+summary = "Canonical author-side and cross-repository pull-request CLI across GitHub, Gitea, and Azure DevOps."
+depends_on = ["agent-worktrees"]
+prereqs = [
+    { name = "python3", min = "3.11", source = "installer" },
+    { name = "gh", source = "installer", notes = "GitHub CLI (authenticated)" },
+]
+steps = [
+    { id = "install-service", what = "Build the pull-requests runtime + binstub.", runs = "pwsh -File plugins/agent-pull-requests/scripts/install.ps1 install" },
+]
+
 # ── libraries (Python-backed, no standalone installer) ──────────────────────
 # Provisioned with the core runtime / on first use — no separate install script.
 [[plugins]]
@@ -185,19 +198,6 @@ summary = "Machine-inventory model + topology helpers consumed by the fabric."
 depends_on = ["agent-worktrees"]
 prereqs = [
     { name = "python3", min = "3.11", source = "installer" },
-]
-steps = [
-    { id = "provision-with-core", what = "No standalone installer — provisioned by the core flow." },
-]
-
-[[plugins]]
-name = "agent-pull-requests"
-kind = "library"
-summary = "Canonical author-side and cross-repository pull-request CLI across GitHub, Gitea, and Azure DevOps."
-depends_on = ["agent-worktrees"]
-prereqs = [
-    { name = "python3", min = "3.11", source = "installer" },
-    { name = "gh", source = "installer", notes = "GitHub CLI (authenticated)" },
 ]
 steps = [
     { id = "provision-with-core", what = "No standalone installer — provisioned by the core flow." },

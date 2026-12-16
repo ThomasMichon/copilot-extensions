@@ -580,25 +580,12 @@ class ReceiverSteps:
                 continue
             if code != 0:
                 if app == "agent-vault":
-                    tail = self._log_tail(log, offset).lower()
-                    confirmed_inactive = code == 2 and "agent vault is inactive" in tail
-                    missing_context = (
-                        code == 3 and not options
-                        and (app not in self.stopped or "repository context is missing" in tail)
+                    skip = lifecycle.vault_start_skip_reason(
+                        code, options, app in self.stopped, self._log_tail(log, offset).lower(),
                     )
-                    if confirmed_inactive or missing_context:
-                        # Confirmed skipped attempt: remove from self.started so unswitch
-                        # does not later attempt to stop a vault that never started.
+                    if skip is not None:
                         self.started.pop()
-                        if confirmed_inactive:
-                            reason = "exit 2: runtime not opted in"
-                        elif app not in self.stopped:
-                            reason = "exit 3: configuration root unavailable for owed vault"
-                        else:
-                            reason = "exit 3: repository context unavailable without --configuration-root"
-                        advice.append(
-                            f"agent-vault start skipped ({reason}); start it manually if needed"
-                        )
+                        advice.append(f"agent-vault start skipped ({skip}); start it manually if needed")
                         continue
                 failures.append(f"{app} start exited {code}")
                 continue
@@ -867,21 +854,14 @@ class ReceiverSteps:
         return {"manager": manager}
 
     def _unqualified(self, context: Context) -> list[dict[str, Any]]:
-        """Why the incoming footprint cannot run yet: incomplete or mixed with the outgoing.
-
-        A partial activation leaves some outgoing launchers in place, so services started
-        through them would write outgoing state while the incoming selector stands.
-        Likewise, an activation callback failure can leave launchers and ``current-version``
-        markers written without completing setup; ``keep()`` must not treat publication
-        alone as a qualified activation attempt.
-        """
+        """Why the incoming footprint cannot run yet: incomplete or mixed with the outgoing."""
         try:
             problems = self.verify(context)
             if context.direction == FORWARD:
                 if self.activation_failed:
                     problems.append({
                         "reason": "activation-incomplete",
-                        "detail": "forward application activation did not complete in this migration attempt",
+                        "detail": "forward activation did not complete in this attempt",
                     })
                 record = services.read_snapshot(
                     self._snapshot_dir(context.home, context.migration_id),
