@@ -20,6 +20,7 @@ from fleet_steward_schema import (
     VALID_STEER_STATUSES,
     VALID_THREAD_KINDS,
     VALID_THREAD_STATUSES,
+    VALID_TRIAGE_STATUSES,
     LedgerError,
     canonicalize_worktree_ref,
     derive_short_id,
@@ -44,6 +45,7 @@ def upsert_worktree(
     effort_ref: str | None = None,
     delivery_bar: str | None = None,
     disposition: str | None = None,
+    triage_status: str | None = None,
     wait_class: str | None = None,
     blocker: str | None = None,
     active_prs: list[dict[str, Any]] | None = None,
@@ -59,6 +61,8 @@ def upsert_worktree(
         validate_choice("root_source", root_source, VALID_ROOT_SOURCES)
     if disposition is not None:
         validate_choice("disposition", disposition, VALID_DISPOSITIONS)
+    if triage_status is not None:
+        validate_choice("triage_status", triage_status, VALID_TRIAGE_STATUSES)
 
     now = updated_at or utc_now()
     manage_tx = commit and not conn.in_transaction
@@ -81,9 +85,9 @@ def upsert_worktree(
                 INSERT INTO worktrees (
                     worktree_id, short_id, host, project, charter_kind,
                     root_goal, root_source, effort_ref, delivery_bar,
-                    disposition, wait_class, blocker, active_prs_json,
+                    disposition, triage_status, wait_class, blocker, active_prs_json,
                     last_delta_at, last_rampup_cursor, brief, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     worktree_id,
@@ -96,6 +100,7 @@ def upsert_worktree(
                     effort_ref or "",
                     delivery_bar or "",
                     disposition or "unknown",
+                    triage_status or "unreviewed",
                     wait_class or "",
                     blocker or "",
                     json.dumps(active_prs if active_prs is not None else [], sort_keys=True),
@@ -131,6 +136,7 @@ def upsert_worktree(
                 ("effort_ref", effort_ref),
                 ("delivery_bar", delivery_bar),
                 ("disposition", disposition),
+                ("triage_status", triage_status),
                 ("wait_class", wait_class),
                 ("blocker", blocker),
                 (
@@ -168,6 +174,7 @@ def list_worktrees(
     *,
     host: str | None = None,
     disposition: str | None = None,
+    triage_status: str | None = None,
     charter_kind: str | None = None,
     include_finalized: bool = False,
 ) -> list[dict[str, Any]]:
@@ -182,6 +189,10 @@ def list_worktrees(
         params.append(disposition)
     elif not include_finalized:
         clauses.append("disposition != 'finalized'")
+    if triage_status:
+        validate_choice("triage_status", triage_status, VALID_TRIAGE_STATUSES)
+        clauses.append("triage_status = ?")
+        params.append(triage_status)
     if charter_kind:
         validate_choice("charter_kind", charter_kind, VALID_CHARTER_KINDS)
         clauses.append("charter_kind = ?")

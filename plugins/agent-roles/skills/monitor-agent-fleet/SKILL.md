@@ -391,7 +391,7 @@ both committed source revisions rather than relying on a stale copy remembered
 in the session or note, and re-read the skill or adapter in full on initial
 assignment, when missing from context, or when its committed revision changed;
 lazy-load specialized references (`repair-escalation.md`,
-`dormant-correction.md`, `path-to-finalization.md`) only when triggered or
+`dormant-correction.md`, `path-to-finalization.md`, `round-robin-throughput.md`) only when triggered or
 changed, and keep steady-state sweeps delta-only after confirming no watchdog
 deadline or stall trigger elapsed (see
 [hub-and-spoke ledger](references/hub-and-spoke-ledger.md)). The
@@ -451,12 +451,18 @@ effects under their recorded grants:
   conflicting execution has ended. R4 uses native succession, preserves
   predecessor lineage, and is reported as recovery only after the successor is
   verified as the authoritative native head.
-- **Dormant resume.** As resources free up, resume dormant and crashed
-  targets one at a time on a saturated host, ordered by aggregate-goal
-  priority, then work others wait on, then age, under the recovery or
-  head-reactivation grant. Steer a dormant target whose work is not needed
-  soon to park. See
-  [resuming dormant agents](references/path-to-finalization.md#resuming-dormant-and-crashed-agents).
+- **Dormant resume & round-robin throughput.** Under reactivation and
+  planned-lifecycle grants, operate within a bounded active concurrency band:
+  first triage older dormant worktrees against current committed visions
+  (`aligned`, `parked-resteer`, `parked-superseded`, `parked-closeout`), never
+  blindly reactivating counter-course work; enforce any charter model/effort
+  requirement with launch-time CLI overrides on resumed sessions; drive
+  milestone-bounded slices and cycle clean, idle or hard-blocked heads out to
+  rotate the next qualified worktree in. Counter-course salvage, branch reset,
+  effort abandonment, issue closure and finalization occur only under explicit
+  operator authorization. See
+  [round-robin throughput and vision triage](references/round-robin-throughput.md)
+  and [resuming dormant agents](references/path-to-finalization.md#resuming-dormant-and-crashed-agents).
 - **Planned lifecycle.** Stop, update, restart or cycle a persistent agent only
   at a safe checkpoint, under a recorded planned-lifecycle scope. The
   dispatcher or the maintainer may request it; the monitor executes it.

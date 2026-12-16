@@ -35,6 +35,7 @@ from fleet_steward_schema import (  # noqa: E402
     VALID_STEER_STATUSES,
     VALID_THREAD_KINDS,
     VALID_THREAD_STATUSES,
+    VALID_TRIAGE_STATUSES,
     LedgerError,
     open_ledger,
     parse_json_arg,
@@ -128,6 +129,7 @@ def build_parser() -> argparse.ArgumentParser:
     wt_up.add_argument("--effort-ref", default=None)
     wt_up.add_argument("--delivery-bar", default=None)
     wt_up.add_argument("--disposition", default=None, choices=VALID_DISPOSITIONS)
+    wt_up.add_argument("--triage-status", default=None, choices=VALID_TRIAGE_STATUSES)
     wt_up.add_argument("--wait-class", default=None)
     wt_up.add_argument("--blocker", default=None)
     wt_up.add_argument("--active-prs", default=None, help="JSON array, @file, or '-'")
@@ -141,6 +143,7 @@ def build_parser() -> argparse.ArgumentParser:
     wt_list = wt_sub.add_parser("list", parents=[common], help="List tracked worktrees")
     wt_list.add_argument("--host", default=None)
     wt_list.add_argument("--disposition", default=None, choices=VALID_DISPOSITIONS)
+    wt_list.add_argument("--triage-status", default=None, choices=VALID_TRIAGE_STATUSES)
     wt_list.add_argument("--charter-kind", default=None, choices=VALID_CHARTER_KINDS)
     wt_list.add_argument("--include-finalized", action="store_true")
 
@@ -326,6 +329,7 @@ def main(argv: list[str] | None = None) -> int:
                             effort_ref=args.effort_ref,
                             delivery_bar=args.delivery_bar,
                             disposition=args.disposition,
+                            triage_status=args.triage_status,
                             wait_class=args.wait_class,
                             blocker=args.blocker,
                             active_prs=prs,
@@ -343,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
                             conn,
                             host=args.host,
                             disposition=args.disposition,
+                            triage_status=args.triage_status,
                             charter_kind=args.charter_kind,
                             include_finalized=args.include_finalized,
                         ),

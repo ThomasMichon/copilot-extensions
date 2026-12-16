@@ -88,7 +88,7 @@ persisted outside any single session window) keyed by `worktree_id`:
 
 | Table | Key columns | Purpose |
 |---|---|---|
-| `worktrees` | `worktree_id`, `host`, `charter_kind`, `root_goal`, `root_source`, `effort_ref`, `delivery_bar`, `disposition`, `wait_class`, `blocker`, `active_prs_json`, `last_delta_at`, `last_rampup_cursor`, `brief` | O(1) per-worktree status lookup, sub-agent partial updates, and standalone decision packets |
+| `worktrees` | `worktree_id`, `host`, `charter_kind`, `root_goal`, `root_source`, `effort_ref`, `delivery_bar`, `disposition`, `triage_status`, `wait_class`, `blocker`, `active_prs_json`, `last_delta_at`, `last_rampup_cursor`, `brief` | O(1) per-worktree status lookup, pre-reactivation vision-triage gating, sub-agent partial updates, and standalone decision packets |
 | `grants_holds` | `id`, `target_or_class`, `kind`, `verbatim_text`, `origin_ref`, `created_at`, `status`, `superseded_by` | Verbatim authority and hold lineage without silent overwrites |
 | `threads` | `id`, `kind`, `origin`, `owner`, `status`, `next_check`, `exit_criterion` | Durable thread register walked at cycle start |
 | `steers` | `id`, `worktree_id`, `issue_key`, `msg_id`, `sent_at`, `delivery_stage`, `adopted_at`, `status` | Deduplicated outbound steer tracking (at most one open steer per target + issue) |
