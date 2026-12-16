@@ -64,8 +64,9 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             "review": "submit one candidate-fenced PR review (GitHub/Gitea) with receipt readback",
             "close": "close one explicit open PR (GitHub/Gitea/ADO) with --confirm, candidate fence, and receipt readback",
         }[name], allow_abbrev=False)
-        author.add_argument("--repo", required=True, type=repo_type)
-        author.add_argument("--worktrees-command", required=True, type=validate_selector)
+        repo_required = name in ("author-capabilities", "resolve-thread", "reopen-thread", "close")
+        author.add_argument("--repo", required=repo_required, default=None, type=repo_type)
+        author.add_argument("--worktrees-command", default=None, type=validate_selector)
         author.add_argument(
             "--claimant-dir",
             default=None,
@@ -97,11 +98,15 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             close_comment.add_argument("--comment-file")
             continue
         if name in ("comment", "review"):
-            author.add_argument("--number", required=True, type=int)
-            author.add_argument("--expected-head", required=True)
-            author.add_argument("--operation-id", required=True)
+            author.add_argument("--number", default=None, type=int)
+            author.add_argument("--expected-head", default=None)
+            author.add_argument("--operation-id", default=None)
             if name == "review":
-                author.add_argument("--event", required=True)
+                verdict = author.add_mutually_exclusive_group()
+                verdict.add_argument("--event", default=None)
+                verdict.add_argument("--approve", dest="event", action="store_const", const="APPROVED")
+                verdict.add_argument("--request-changes", dest="event", action="store_const", const="CHANGES_REQUESTED")
+                verdict.add_argument("--comment", dest="event", action="store_const", const="COMMENTED")
             feedback_body = author.add_mutually_exclusive_group(required=(name == "comment"))
             feedback_body.add_argument("--body")
             feedback_body.add_argument("--body-file")
@@ -114,23 +119,25 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             author.add_argument("--operation-id", required=True)
             continue
         if name in ("ready", "nudge"):
-            author.add_argument("--number", required=True, type=int)
+            author.add_argument("--number", default=None, type=int)
             continue
         author.add_argument("--publication-origin")
         author.add_argument("--publication-label", action="append", default=[])
         if name == "update":
-            author.add_argument("--number", required=True, type=int)
+            author.add_argument("--number", default=None, type=int)
             author.add_argument("--title")
+            author.add_argument("--push", action="store_true", help="also push current worktree commits to the PR branch")
             body = author.add_mutually_exclusive_group()
             body.add_argument("--body")
             body.add_argument("--body-file")
             author.add_argument("--reviewer", action="append", default=[])
             author.add_argument("--work-item", action="append", default=[])
         else:
-            author.add_argument("--workspace", required=True)
-            author.add_argument("--head", required=True)
-            author.add_argument("--expected-head", required=True)
+            author.add_argument("--workspace", default=None)
+            author.add_argument("--head", default=None)
+            author.add_argument("--expected-head", default=None)
             author.add_argument("--expected-remote-head", default=None)
+            author.add_argument("--title", default=None, help="commit title when pushing from a local worktree")
             author.add_argument(
                 "--credential-command",
                 help="Trusted non-secret JSON argv for typed ADO provider observation, not Git credentials",

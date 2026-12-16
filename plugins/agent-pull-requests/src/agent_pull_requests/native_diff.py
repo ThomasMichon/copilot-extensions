@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 import json
 import subprocess
 import sys
+from typing import Any
 
 from .native_command import run_command
 from .watch_provider import NATIVE_SNAPSHOT_TIMEOUT, command_path
@@ -13,12 +15,12 @@ from .watch_provider import NATIVE_SNAPSHOT_TIMEOUT, command_path
 MAX_REPORT_BYTES = 1_048_576
 
 
-def add_parser(subparsers, *, repo_type, handler):
+def add_parser(subparsers: Any, *, repo_type: Callable[[str], str], handler: Any) -> None:
     """Register a native-only read without a claimant or target checkout."""
     from .native_cli import validate_selector
     from .native_threads import _positive_number
 
-    def repository(value):
+    def repository(value: str) -> str:
         if value.startswith("-"):
             raise argparse.ArgumentTypeError("repo must not begin with an option prefix")
         return repo_type(value)
@@ -26,14 +28,17 @@ def add_parser(subparsers, *, repo_type, handler):
     parser = subparsers.add_parser(
         "diff", help="read a native unified diff on demand", allow_abbrev=False,
     )
-    parser.add_argument("--repo", required=True, type=repository)
-    parser.add_argument("--number", required=True, type=_positive_number)
-    parser.add_argument("--worktrees-command", required=True, type=validate_selector)
+    parser.add_argument("--repo", default=None, type=repository)
+    parser.add_argument("--number", default=None, type=_positive_number)
+    parser.add_argument("--worktrees-command", default=None, type=validate_selector)
+    parser.add_argument("--claimant-dir", default=None)
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(handler=handler)
 
 
-def _report(text, repo, number, *, max_bytes=MAX_REPORT_BYTES):
+def _report(
+    text: str, repo: str, number: int, *, max_bytes: int = MAX_REPORT_BYTES,
+) -> dict[str, Any]:
     if (
         not isinstance(text, str) or len(text) > max_bytes
         or len(text.encode("utf-8")) > max_bytes
@@ -61,10 +66,29 @@ def _report(text, repo, number, *, max_bytes=MAX_REPORT_BYTES):
     return body
 
 
-def run(args, prefix_factory=None) -> int:
+def run(
+    args: argparse.Namespace,
+    prefix_factory: Callable[[], list[str]] | None = None,
+) -> int:
     """Keep acquisition outcome separate from complete/current review evidence."""
+    import os
+    from .worktree_author import WORKTREES_COMMAND_ENV, resolve_project, resolve_worktrees_prefix
+
+    if (
+        args.worktrees_command is None
+        and prefix_factory is None
+        and not os.environ.get(WORKTREES_COMMAND_ENV, "").strip()
+        and resolve_project(args) is None
+    ):
+        print(
+            "agent-pull-requests diff: --worktrees-command is required with explicit --repo/--number",
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
     try:
-        launch = prefix_factory() if prefix_factory is not None else [command_path(args.worktrees_command)]
+        launch = resolve_worktrees_prefix(
+            args, prefix_factory=prefix_factory, command_path_fn=command_path,
+        )
         if not launch or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in launch):
             raise ValueError("invalid attributed native peer prefix")
         command_path(launch[0])

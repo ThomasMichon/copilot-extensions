@@ -139,7 +139,33 @@ def _github_status(repo: str, number: int) -> dict[str, Any]:
     return _status_from_payload(repo, number, payload)
 
 
+def _peer_prefix_factory() -> Callable[[], list[str]] | None:
+    return _agent_worktrees_prefix if _WATCH_INVOCATION is not None else None
+
+
+def _cmd_worktree_simple(args: argparse.Namespace) -> int:
+    from .worktree_author import run_worktree_simple
+
+    return run_worktree_simple(
+        args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+    )
+
+
 def _cmd_status(args: argparse.Namespace) -> int:
+    from .worktree_author import resolve_project, run_worktree_status
+
+    if (
+        args.repo is None
+        or args.number is None
+        or getattr(args, "all", False)
+        or getattr(args, "no_live", False)
+        or getattr(args, "threads", False)
+        or getattr(args, "resolve_threads", False)
+        or resolve_project(args) is not None
+    ):
+        return run_worktree_status(
+            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+        )
     if args.worktrees_command is not None:
         return _cmd_native(args)
     raw_fmt = getattr(args, "out_format", None)
@@ -170,6 +196,17 @@ def _cmd_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_checks(args: argparse.Namespace) -> int:
+    from .worktree_author import resolve_project, run_worktree_checks
+
+    if (
+        args.repo is None
+        or args.number is None
+        or getattr(args, "worktrees_command", None) is not None
+        or resolve_project(args) is not None
+    ):
+        return run_worktree_checks(
+            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+        )
     from .cli_convergence import run_checks
 
     return run_checks(args, gh_runner=_run_agent_worktrees_gh)
@@ -270,6 +307,16 @@ def _github_create(
 
 
 def _cmd_create(args: argparse.Namespace) -> int:
+    if args.head is None:
+        from .worktree_author import run_worktree_create
+
+        return run_worktree_create(
+            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+        )
+    if not args.repo or not args.title:
+        msg = "creating a pull request with --head requires both --repo and --title"
+        print(json.dumps({"error": msg}) if args.json else f"agent-pull-requests: {msg}", file=sys.stdout if args.json else sys.stderr)
+        return 2
     from .cli_convergence import run_converged_create
 
     return run_converged_create(
@@ -298,6 +345,21 @@ def _github_merge(
 
 
 def _cmd_merge(args: argparse.Namespace) -> int:
+    from .worktree_author import resolve_project, run_worktree_merge
+
+    if (
+        args.worktrees_command is None
+        and (
+            args.repo is None
+            or args.number is None
+            or getattr(args, "now", False)
+            or getattr(args, "all", False)
+            or resolve_project(args) is not None
+        )
+    ):
+        return run_worktree_merge(
+            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+        )
     from .cli_convergence import run_converged_merge
 
     return run_converged_merge(
@@ -308,6 +370,18 @@ def _cmd_merge(args: argparse.Namespace) -> int:
 
 
 def _cmd_wait(args: argparse.Namespace) -> int:
+    from .worktree_author import resolve_project, run_worktree_wait
+
+    if (
+        args.repo is None
+        or args.number is None
+        or getattr(args, "until", None) is not None
+        or getattr(args, "since", None) is not None
+        or resolve_project(args) is not None
+    ):
+        return run_worktree_wait(
+            args, prefix_factory=_peer_prefix_factory(), command_resolver=_agent_worktrees_command,
+        )
     if args.worktrees_command is not None:
         return _cmd_native(args)
     from .master_cli import installation_state_root, resolve_client_for_args, status_from_args
@@ -720,9 +794,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     parser = argparse.ArgumentParser(
         prog="agent-pull-requests",
-        description="Cross-repository pull-request commands for owner/repo targets.",
+        description="Provider-neutral pull-request commands for local worktrees and cross-repo targets.",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument(
+        "-p", "--project", default=None,
+        help="registered project name (injected by `<repo> pull-requests ...`)",
+    )
     subparsers = parser.add_subparsers(dest="command", required=True)
     from . import attention_cli, attribution_cli, master_cli, report_cli, workspace_cli
     cast(Callable[[Any], None], workspace_cli.add_parser)(subparsers)
@@ -731,89 +809,17 @@ def build_parser() -> argparse.ArgumentParser:
     master_cli.add_parser(subparsers)
     attribution_cli.add_parser(subparsers, prefix_factory=lambda: _agent_worktrees_prefix() if _WATCH_INVOCATION is not None else None)
 
-    status = subparsers.add_parser("status", help="read one pull request by owner/repo + number")
-    status.add_argument(
-        "--repo",
-        required=True,
-        type=_validate_repo_slug,
-        help="owner/name (or configured project/repository with --worktrees-command)",
+    from .worktree_author_parsers import register_core_parsers, register_worktree_author_parsers
+    status, create, merge, _wait = register_core_parsers(
+        subparsers,
+        repo_type=_validate_repo_slug,
+        validate_selector=validate_selector,
+        merge_method_action=MergeMethodAction,
+        status_handler=_cmd_status,
+        create_handler=_cmd_create,
+        merge_handler=_cmd_merge,
+        wait_handler=_cmd_wait,
     )
-    status.add_argument("--number", required=True, type=int, help="pull request number")
-    status.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    status.set_defaults(handler=_cmd_status)
-
-    create = subparsers.add_parser("create", help="open a pull request on owner/repo")
-    create.add_argument("--repo", required=True, type=_validate_repo_slug, help="owner/name")
-    create.add_argument("--head", required=True, help="head branch (must already be pushed)")
-    create.add_argument("--base", default=None, help="base branch (defaults to the repo default)")
-    create.add_argument("--title", required=True, help="pull request title")
-    create_body = create.add_mutually_exclusive_group()
-    create_body.add_argument("--body", default="", help="pull request body (default: empty)")
-    create_body.add_argument("--body-file", help="UTF-8 body file read by the native owner")
-    create.add_argument("--draft", action="store_true", help="open as a draft pull request")
-    create.add_argument(
-        "--claimant-dir",
-        default=None,
-        help="absolute path to the tracked claimant worktree when running from an arbitrary directory",
-    )
-    create.add_argument("--source-workspace", help="Exact reachable delegated Git root (native only)")
-    create.add_argument("--expected-head", help="Full reviewed source commit (native only)")
-    create.add_argument("--config", help="Explicit delivered worker policy (native only)")
-    create.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    create.set_defaults(handler=_cmd_create)
-
-    merge = subparsers.add_parser("merge", help="merge an existing pull request")
-    merge.add_argument("--repo", required=True, type=_validate_repo_slug, help="owner/name")
-    merge.add_argument("--number", required=True, type=int, help="pull request number")
-    method_group = merge.add_mutually_exclusive_group()
-    method_group.add_argument(
-        "--squash", dest="method", action=MergeMethodAction, nargs=0, const="squash",
-        help="squash-merge (default)",
-    )
-    method_group.add_argument(
-        "--merge", dest="method", action=MergeMethodAction, nargs=0, const="merge", help="ordinary merge commit"
-    )
-    method_group.add_argument(
-        "--rebase", dest="method", action=MergeMethodAction, nargs=0, const="rebase", help="rebase-merge"
-    )
-    merge.set_defaults(method="squash", method_explicit=False)
-    merge.add_argument(
-        "--auto", action="store_true", help="enable auto-merge instead of merging immediately"
-    )
-    merge.add_argument(
-        "--delete-branch", action="store_true", help="delete the head branch after merging"
-    )
-    merge.add_argument(
-        "--consent", action="store_true",
-        help="signal merge consent or auto-complete instead of direct --now merge (native --worktrees-command only)",
-    )
-    merge.add_argument(
-        "--dry-run", action="store_true",
-        help="preview native merge or consent eligibility without mutating the PR (native --worktrees-command only)",
-    )
-    merge.add_argument(
-        "--claimant-dir",
-        default=None,
-        help="absolute path to the tracked claimant worktree when running native merge from an arbitrary directory",
-    )
-    merge.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    merge.set_defaults(handler=_cmd_merge)
-
-    wait = subparsers.add_parser("wait", help="poll a pull request until it merges or closes")
-    wait.add_argument("--repo", required=True, type=_validate_repo_slug, help="owner/name")
-    wait.add_argument("--number", required=True, type=int, help="pull request number")
-    wait.add_argument("--interval", type=float, default=15.0, help="poll interval in seconds")
-    wait.add_argument("--timeout", type=float, default=600.0, help="give up after this many seconds")
-    wait.add_argument("--json", action="store_true", help="emit machine-readable JSON")
-    wait.set_defaults(handler=_cmd_wait)
-
-    for command in (status, create, merge, wait):
-        command.add_argument(
-            "--worktrees-command", type=validate_selector,
-            help="absolute attributable Worktrees command for native configured PR operations",
-        )
-    for command in (status, wait):
-        command.add_argument("--master-config", default=None, help="master federation JSON path")
 
     from .cli_convergence import register_parsers as register_convergence_parsers
     register_convergence_parsers(
@@ -839,6 +845,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     from .native_associations import add_parser as add_associations_parser
     add_associations_parser(subparsers, handler=_cmd_native)
+    register_worktree_author_parsers(
+        subparsers, repo_type=_validate_repo_slug, validate_selector=validate_selector,
+        simple_handler=_cmd_worktree_simple,
+    )
 
     watch = subparsers.add_parser(
         "watch", help="non-blocking subscription against the shared watch daemon"

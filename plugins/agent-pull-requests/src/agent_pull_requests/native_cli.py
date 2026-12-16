@@ -201,9 +201,52 @@ def _read(args: argparse.Namespace, prefix: list[str]) -> tuple[int, dict[str, A
         time.sleep(min(args.interval, remaining))
 
 
+def _is_worktree_native_fallback(args: argparse.Namespace) -> bool:
+    cmd = str(args.command)
+    if cmd in ("diff", "threads"):
+        return args.repo is None or args.number is None
+    if cmd == "complete":
+        return (
+            args.repo is None
+            and args.expected_branch is None
+            and args.expected_head is None
+        )
+    if cmd == "push":
+        return (
+            args.workspace is None
+            and args.head is None
+            and args.expected_head is None
+        )
+    if cmd in ("ready", "nudge"):
+        return args.repo is None or args.number is None
+    if cmd in ("comment", "review"):
+        return (
+            getattr(args, "expected_head", None) is None
+            and getattr(args, "operation_id", None) is None
+        )
+    return False
+
+
 def run(
     args: argparse.Namespace, *, prefix_factory: Callable[[], list[str]] | None = None,
 ) -> int:
+    from . import worktree_author
+
+    if _is_worktree_native_fallback(args):
+        if args.command == "push":
+            return worktree_author.run_worktree_push(args, prefix_factory=prefix_factory)
+        return worktree_author.run_worktree_simple(args, prefix_factory=prefix_factory)
+    if args.command == "update" and getattr(args, "push", False):
+        push_rc = worktree_author.run_worktree_push(args, prefix_factory=prefix_factory)
+        has_metadata = bool(
+            getattr(args, "title", None)
+            or getattr(args, "body", None)
+            or getattr(args, "body_file", None)
+            or getattr(args, "reviewer", None)
+            or getattr(args, "work_item", None)
+        )
+        if push_rc != 0 or not has_metadata:
+            return push_rc
     if args.command == "associations":
         from .native_associations import run as associations_run
         return int(associations_run(args, prefix_factory))
@@ -231,11 +274,17 @@ def run(
         return int(cancel_code)
     sanitized_cleanup: list[Any] = []
     try:
-        launch = (
-            prefix_factory()
-            if prefix_factory is not None
-            else [command_path(args.worktrees_command)]
+        launch = worktree_author.resolve_worktrees_prefix(
+            args, prefix_factory=prefix_factory, command_path_fn=command_path,
         )
+        if args.command == "update" and (args.repo is None or args.number is None):
+            active_repo, active_number = worktree_author.resolve_active_pr(
+                args, launch, worktree_author._peer_run_kwargs(args),
+            )
+            if args.repo is None:
+                args.repo = active_repo
+            if args.number is None:
+                args.number = active_number
         if (
             getattr(args, "dry_run", False)
             and args.command in (

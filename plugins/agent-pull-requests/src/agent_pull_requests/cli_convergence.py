@@ -48,7 +48,20 @@ MIGRATION_MAP: dict[str, str] = {
     "pr-status": "status",
     "pr-checks": "checks",
     "pr-create": "create",
+    "create-pr": "create",
     "pr-merge": "merge",
+    "pr-watch": "wait",
+    "pr-complete": "complete",
+    "pr-ready": "ready",
+    "pr-nudge": "nudge",
+    "pr-abandon": "abandon",
+    "pr-diff": "diff",
+    "pr-comment": "comment",
+    "pr-review": "review",
+    "pr-update": "update",
+    "pr-push": "push",
+    "pr-research": "research",
+    "set-pr": "set",
     "reply": "comment",
 }
 
@@ -798,8 +811,10 @@ def register_parsers(
         "checks",
         help="list commit status and check-run rollups on a pull request",
     )
-    pr_checks.add_argument("--repo", required=True, type=validate_repo_slug, help="owner/name")
-    pr_checks.add_argument("--number", required=True, type=int, help="pull request number")
+    pr_checks.add_argument("--repo", default=None, type=validate_repo_slug, help="owner/name (default: active worktree PR)")
+    pr_checks.add_argument("--number", default=None, type=int, help="pull request number (default: active worktree PR)")
+    pr_checks.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
+    pr_checks.add_argument("--worktrees-command", default=None, help="attributable Worktrees command")
     pr_checks.add_argument(
         "--format",
         dest="out_format",
