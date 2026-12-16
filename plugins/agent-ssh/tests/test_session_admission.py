@@ -61,6 +61,10 @@ def test_qualifies_accepts_unique_active_enrolled_interactive_session() -> None:
         InteractiveSession(2, "S-1-5-21-100-200-300-1001", "active"),
         InteractiveSession(3, "S-1-5-21-999", "active"),
     ]),
+    ({}, [
+        InteractiveSession(2, "S-1-5-21-100-200-300-1001", "active"),
+        InteractiveSession(3, "", "active"),
+    ]),
 ])
 def test_qualifies_rejects_non_qualifying_or_ambiguous_sessions(
     current_patch: dict[str, Any],
@@ -169,14 +173,14 @@ def test_native_receiver_revokes_on_denial_and_readmits_on_reconnect(
             assert selected.owner.last_denial_reason is None
             assert selected.events[:2] == ["listener-start", "forward-start"]
 
-            # 3. Disconnect: forward stops BEFORE listener Job closes.
+            # 3. Disconnect: listener Job closes BEFORE awaiting forward cleanup.
             admitted_flag = False
-            await reached(lambda: "listener-close" in selected.events)
+            await reached(lambda: "forward-stop" in selected.events)
             assert not selected.owner.admitted
             assert not selected.owner.started.is_set()
             close_idx = selected.events.index("listener-close")
             stop_idx = selected.events.index("forward-stop")
-            assert stop_idx < close_idx
+            assert close_idx < stop_idx
 
             # 4. Re-login: receiver cleanly restarts listener and forward.
             admitted_flag = True
@@ -254,6 +258,8 @@ def test_native_receiver_stop_during_blocked_denial_cleanup_does_not_hang_or_res
         await reached(lambda: selected.owner.started.is_set())
         admitted_flag = False
         await asyncio.wait_for(in_stop.wait(), 3)
+        # Listener Job MUST already be closed before forward.stop() finishes.
+        assert "listener-close" in selected.events
         # Re-enable admission AND request stop while denial cleanup is blocked.
         admitted_flag = True
         stop.set()
@@ -436,9 +442,9 @@ def test_native_receiver_revokes_transport_immediately_while_preparation_is_lock
             await reached(in_prepare.is_set)
             admitted_flag = False
             # Forward and listener close immediately even while prepare_update stays blocked.
-            await reached(lambda: "listener-close" in selected.events)
-            assert "forward-stop" in selected.events
-            assert selected.events.index("forward-stop") < selected.events.index("listener-close")
+            await reached(lambda: "forward-stop" in selected.events)
+            assert "listener-close" in selected.events
+            assert selected.events.index("listener-close") < selected.events.index("forward-stop")
             assert not selected.owner.admitted
             # Re-admission MUST NOT start a new listener until the blocked writer settles.
             admitted_flag = True

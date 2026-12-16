@@ -92,7 +92,7 @@ def qualifies(
         or current.sid == _LOCAL_SYSTEM_SID
     ):
         return False
-    active = [item for item in sessions if item.state == "active" and item.sid]
+    active = [item for item in sessions if item.state == "active"]
     return active == [InteractiveSession(current.session, current.sid, "active")]
 
 

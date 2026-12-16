@@ -202,15 +202,15 @@ class NativeReceiver:
             await self._check_admission()
 
     async def _revoke_transport(self) -> None:
-        """Close the reverse forward and any owned listener immediately."""
+        """Close the listener Job first so accepted commands cannot outlive denial."""
         try:
-            if self._forward_active:
-                await self.forward.stop()
-                self._forward_active = False
-        finally:
             if self.listener is not None:
                 await _local(self.listener.close)
                 self.listener = None
+        finally:
+            if self._forward_active:
+                await self.forward.stop()
+                self._forward_active = False
 
     async def _revoke_for_denial(self, reason: str) -> None:
         self.admitted = False

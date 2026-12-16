@@ -215,10 +215,10 @@ always-on receiver behavior is unchanged. When supplied — for example,
 `agent_ssh.session_admission.WTSInteractiveSessionGate` on Windows — the
 receiver evaluates the gate off the event loop before starting, before opening
 the reverse forward, and on every supervisor tick. On `AdmissionDenied`, it
-stops the reverse forward and closes the listener's non-breakaway Job (revoking
-accepted descendants) and waits for re-admission without exiting; on
-`AdmissionStalled`, it revokes access and raises so the outer lifecycle owner
-can recover.
+closes the listener's non-breakaway Job immediately (revoking accepted
+descendants before awaiting reverse-forward teardown), stops the reverse
+forward, and waits for re-admission without exiting; on `AdmissionStalled`, it
+revokes access immediately and raises so the outer lifecycle owner can recover.
 
 The embedding must serialize versions, supply the already-selected public-read
 transport with bounded output/cancellation cleanup, retain the same local
