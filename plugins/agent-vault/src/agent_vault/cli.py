@@ -386,16 +386,25 @@ def ensure_service(tcp_port: int | None = None) -> bool:
         )
     resp = _startup_ping()
     if resp and resp.get("ok"):
-        return True if _ready_for_work(resp) else launch.wait_for_ready(_startup_ping, _ready_for_work)
+        if _ready_for_work(resp):
+            return True
+        for _ in range(20):
+            time.sleep(0.25)
+            if _ready_for_work(_startup_ping()):
+                return True
+        return False
     if IS_WSL:
         discovered = _discover_endpoint(config.resolve_context())
         if discovered is not None and discovered.source == "windows":
             return False
-    token = _RECHECK_ON_START.set(True)
+    recheck = globals().get("_RECHECK_ON_START")
+    if recheck is None:
+        return start_service(tcp_port)
+    token = recheck.set(True)
     try:
         return start_service(tcp_port)
     finally:
-        _RECHECK_ON_START.reset(token)
+        recheck.reset(token)
 
 
 # ---------------------------------------------------------------------------
