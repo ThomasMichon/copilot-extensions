@@ -50,12 +50,29 @@ class _ScopeEntry:
     acquired_overrides: dict[str, PromotedMarketplaceOverride] = field(
         default_factory=dict
     )
+    staged_sources: dict[tuple[str, str], tuple[Path, str]] = field(
+        default_factory=dict
+    )
+    owns_staging: bool = False
     cell_active_cache: dict[str, bool] = field(default_factory=dict)
 
 
 _ACTIVE_SCOPE: contextvars.ContextVar[_ScopeEntry | None] = contextvars.ContextVar(
     "agent_worktrees_promoted_marketplace_scope", default=None
 )
+_PROCESS_STAGING_DIRS: list[object] = []
+
+
+def _allocate_staging_root(name: str, existing: _ScopeEntry) -> Path:
+    import atexit
+    import tempfile
+
+    td = tempfile.TemporaryDirectory(prefix=f"ce-promoted-src-{name}-")
+    if existing.owns_staging and existing.leases is not None:
+        return Path(existing.leases.enter_context(td))
+    _PROCESS_STAGING_DIRS.append(td)
+    atexit.register(td.cleanup)
+    return Path(td.name)
 
 
 def _lexical_path(path: Path) -> str:
@@ -305,6 +322,7 @@ def promoted_marketplace_scope(
     copilot_home: Path,
     repo_dir: Path | None = None,
     inherit_repo: bool = False,
+    owns_staging: bool = False,
 ) -> Iterator[PromotedMarketplaceOverride | None]:
     """Hold the shared promoted-footprint read lease and reuse one validated mapping.
 
@@ -351,6 +369,9 @@ def promoted_marketplace_scope(
     parent_acquired = (
         existing.acquired_overrides if same_parent and existing is not None else None
     )
+    parent_staged = (
+        existing.staged_sources if same_parent and existing is not None else None
+    )
     parent_cell_cache = (
         existing.cell_active_cache if same_parent and existing is not None else None
     )
@@ -358,6 +379,7 @@ def promoted_marketplace_scope(
         lease_stack = parent_leases if parent_leases is not None else local_stack
         externals = parent_externals if parent_externals is not None else {}
         acquired_map = parent_acquired if parent_acquired is not None else {}
+        staged_map = parent_staged if parent_staged is not None else {}
         if same_parent and existing is not None:
             machine_override = existing.machine_override
             global_override = existing.global_override
@@ -392,6 +414,12 @@ def promoted_marketplace_scope(
                 leases=lease_stack,
                 external_overrides=externals,
                 acquired_overrides=acquired_map,
+                staged_sources=staged_map,
+                owns_staging=(
+                    existing.owns_staging
+                    if same_parent and existing is not None
+                    else owns_staging
+                ),
                 cell_active_cache=(
                     parent_cell_cache if parent_cell_cache is not None else {}
                 ),
@@ -622,6 +650,194 @@ def namespaced_cell_active(name: str) -> bool:
     return result
 
 
+def _matching_leased_override(
+    name: str, payload: Path
+) -> PromotedMarketplaceOverride | None:
+    """Return the active scope's leased override owning ``(name, payload)``, if any."""
+    existing = _ACTIVE_SCOPE.get()
+    if existing is None or existing.suppressed:
+        return None
+    candidates: list[PromotedMarketplaceOverride] = []
+    if existing.override is not None:
+        candidates.append(existing.override)
+    if existing.machine_override is not None:
+        candidates.append(existing.machine_override)
+    if existing.global_override is not None:
+        candidates.append(existing.global_override)
+    candidates.extend(existing.acquired_overrides.values())
+    candidates.extend(existing.external_overrides.values())
+    for candidate in candidates:
+        pdir = candidate.plugin_dir(name)
+        if pdir is not None:
+            try:
+                if _same_path(pdir, payload):
+                    return candidate
+            except OSError:
+                continue
+    return None
+
+
+def active_promoted_commit(name: str, payload: Path) -> str:
+    """Return the leased promoted override's ``source_commit`` when source-qualified staging applies."""
+    matched = _matching_leased_override(name, payload)
+    if (
+        matched is None
+        or len(matched.source_commit) != 40
+        or not _read_promoted_source_tree(matched)
+    ):
+        return ""
+    return matched.source_commit
+
+
+def incumbent_legacy_owner(
+    name: str, payload: Path, runtime_root: Path
+) -> Path | None:
+    """Return the recorded command owner (or incumbent installed-plugins) for promoted legacy installs."""
+    if _matching_leased_override(name, payload) is None:
+        return None
+    if not (payload / "scripts" / "command_binding.py").is_file():
+        return None
+    manifest_path = runtime_root / "deploy-manifest.json"
+    if manifest_path.is_file():
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            binding = data.get("commandBinding")
+            cb_root = binding.get("payloadRoot") if isinstance(binding, dict) else None
+            if isinstance(cb_root, str) and cb_root:
+                recorded = Path(cb_root)
+                try:
+                    if _same_path(recorded, payload):
+                        return None
+                except OSError:
+                    pass
+                return recorded if recorded.is_dir() else None
+    from . import reconcile
+
+    incumbent = reconcile.core_installed_payload_dir(name)
+    if incumbent is None:
+        return None
+    try:
+        if _same_path(incumbent, payload):
+            return None
+    except OSError:
+        return None
+    return incumbent
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def _is_ordinary_entry(path: Path) -> bool:
+    import stat
+
+    info = path.lstat()
+    if stat.S_ISLNK(info.st_mode):
+        return False
+    return not bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _copy_ordinary_tree(source: Path, destination: Path) -> None:
+    import shutil
+
+    if not _is_ordinary_entry(source) or not source.is_dir():
+        raise PromotedOverrideError(f"Promoted payload is not an ordinary directory: {source}")
+    destination.mkdir(parents=True, exist_ok=False)
+    for root_str, dirnames, filenames in os.walk(
+        source, followlinks=False, onerror=_raise_walk_error
+    ):
+        rel = Path(root_str).relative_to(source)
+        target_dir = destination / rel
+        for dirname in dirnames:
+            src_dir = Path(root_str) / dirname
+            if not _is_ordinary_entry(src_dir):
+                raise PromotedOverrideError(f"Promoted payload contains symlinked directory: {src_dir}")
+            (target_dir / dirname).mkdir(parents=True, exist_ok=True)
+        for filename in filenames:
+            src_file = Path(root_str) / filename
+            if not _is_ordinary_entry(src_file) or not src_file.is_file():
+                raise PromotedOverrideError(f"Promoted payload contains non-ordinary file: {src_file}")
+            shutil.copy2(src_file, target_dir / filename)
+
+
+def _read_promoted_source_tree(override: PromotedMarketplaceOverride) -> str:
+    manifest_path = override.footprint_root / LOCAL_MANIFEST_NAME
+    if not manifest_path.is_file():
+        return ""
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, ValueError):
+        return ""
+    tree = data.get("source_tree") if isinstance(data, dict) else None
+    return tree if isinstance(tree, str) and len(tree) == 40 else ""
+
+
+def stage_promoted_source_payload(
+    name: str, payload: Path
+) -> tuple[Path, str] | None:
+    """Stage a source-qualified copy of a promoted payload with lifetime bound to execution."""
+    import subprocess
+    import sys
+
+    existing = _ACTIVE_SCOPE.get()
+    if existing is None or existing.suppressed or existing.leases is None:
+        return None
+    override = _matching_leased_override(name, payload)
+    if override is None or len(override.source_commit) != 40:
+        return None
+    vrs_path = payload / "scripts" / "versioned_runtime_source.py"
+    if not vrs_path.is_file() or not (payload / "pyproject.toml").is_file():
+        return None
+    source_tree = _read_promoted_source_tree(override)
+    if not source_tree:
+        return None
+    cache_key = (name, _lexical_path(payload))
+    cached = existing.staged_sources.get(cache_key)
+    if cached is not None and cached[0].is_dir():
+        return cached
+    staging_root = _allocate_staging_root(name, existing)
+    staged = staging_root / name
+    _copy_ordinary_tree(payload, staged)
+    helper = """
+import json, sys
+from pathlib import Path
+scripts_dir, staged_dir, plugin, commit, tree = sys.argv[1:]
+sys.path.insert(0, scripts_dir)
+import versioned_runtime_source as vrs
+staged = Path(staged_dir)
+sf = staged / vrs.SOURCE_FILE
+if sf.exists() or sf.is_symlink():
+    sf.unlink()
+pkg_ver = vrs.payload_package_version(staged, plugin)
+digest = vrs.assembly_hash(staged)
+rt_ver = vrs.runtime_version(pkg_ver, commit, digest)
+ident = vrs.SourceIdentity(plugin, pkg_ver, commit, tree, digest, rt_ver)
+sf.write_text(json.dumps(ident.document(), indent=2, sort_keys=True) + "\\n", encoding="utf-8", newline="\\n")
+obs = vrs.read_source_identity(staged, pkg_ver, plugin=plugin)
+if obs is None or obs.document() != ident.document():
+    raise ValueError("staged promoted payload failed source-identity validation")
+print(json.dumps({"runtime_source": obs.document(), "runtime_version": obs.runtime_version}, sort_keys=True))
+"""
+    from agent_procutil import no_window_kwargs
+
+    res = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", helper, str(staged / "scripts"), str(staged),
+         name, override.source_commit, source_tree],
+        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        check=False, **no_window_kwargs(),
+    )
+    if res.returncode != 0 or not res.stdout.strip():
+        raise PromotedOverrideError(
+            f"Failed to stage source-qualified promoted payload for {name}: {res.stderr.strip()}"
+        )
+    result_pair = (staged, res.stdout.strip())
+    existing.staged_sources[cache_key] = result_pair
+    return result_pair
+
+
 def effective_core_payload_dir(
     name: str, *, repo_dir: Path | None = None
 ) -> Path | None:
@@ -699,7 +915,7 @@ def run_with_promoted_marketplace_scope(
 
     try:
         with promoted_marketplace_scope(
-            home=home, copilot_home=copilot_home, repo_dir=repo_dir
+            home=home, copilot_home=copilot_home, repo_dir=repo_dir, owns_staging=True
         ):
             return fn()
     except PromotedOverrideError as error:

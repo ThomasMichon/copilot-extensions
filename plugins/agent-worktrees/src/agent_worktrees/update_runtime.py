@@ -724,6 +724,16 @@ def _execute_runtime_installer_step(step: update_runtime_plan.RuntimeUpdateStep)
                     command = step.source.lifecycle_argv(
                         step.payload, step.name, step.runtime_root, step.project_root, argv,
                     )
+            elif step.source_target is not None:
+                assert step.runtime_root is not None
+                from .update_runtime_source import PIN_ENV, PreparedRuntimeSource
+                from .update_runtime_target import check_target
+
+                check_target(
+                    step.source_target,
+                    PreparedRuntimeSource(payload=step.artifact, identity=step.environment.get(PIN_ENV, "")),
+                    step.name, step.payload, step.runtime_root, step.environment,
+                )
         except (OSError, ValueError, SyntaxError, subprocess.SubprocessError) as error:
             return f"prepared source execution refused: {error}"
         try:
