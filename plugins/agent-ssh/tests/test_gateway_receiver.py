@@ -483,3 +483,41 @@ def test_stop_during_blocked_reverse_start_cancels_and_joins_before_listener_clo
         assert selected.events[-3:] == ["startup-settled", "forward-stop", "listener-close"]
 
     asyncio.run(exercise())
+
+
+def test_native_receiver_wires_optional_preflight_gate_and_validates_retry_interval(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert receiver.PREFLIGHT_GATE_CAPABILITY == "gateway-native-receiver-preflight-gate-v1"
+
+    async def preflight() -> float | None:
+        return None
+
+    selected = fixture(
+        tmp_path, monkeypatch, preflight_gate=preflight, preflight_retry_interval=45.0,
+    )
+    _, _, options = selected.forwards[0]
+    assert options == {
+        "remote_bind_host": "127.0.0.1",
+        "host_port": selected.selected["port"],
+        "preflight_gate": preflight,
+        "preflight_retry_interval": 45.0,
+    }
+
+    selected_default_retry = fixture(tmp_path, monkeypatch, preflight_gate=preflight)
+    _, _, default_options = selected_default_retry.forwards[0]
+    assert default_options == {
+        "remote_bind_host": "127.0.0.1",
+        "host_port": selected_default_retry.selected["port"],
+        "preflight_gate": preflight,
+    }
+
+    with pytest.raises(ValueError, match="preflight_retry_interval requires preflight_gate"):
+        fixture(tmp_path, monkeypatch, preflight_retry_interval=30.0)
+
+    for invalid in (True, 0, -1, float("nan"), float("inf"), 3601):
+        with pytest.raises(ValueError, match="preflight retry interval"):
+            fixture(
+                tmp_path, monkeypatch, preflight_gate=preflight,
+                preflight_retry_interval=invalid,
+            )
