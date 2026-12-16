@@ -58,16 +58,22 @@ def _clear_pending_start(root: Path) -> None:
         pass
 
 
+def _launched_generation() -> str:
+    from .service_generation import PROCESS_GENERATION
+
+    return PROCESS_GENERATION
+
+
 def _intended_generation(root: Path) -> str:
-    from .service_generation import PROCESS_GENERATION, slot_generation
+    from .service_generation import slot_generation
 
     try:
         name = (root / "current-version").read_text(encoding="utf-8").strip()
     except OSError:
-        return PROCESS_GENERATION
+        return _launched_generation()
     if name and name not in {".", ".."} and "/" not in name and "\\" not in name:
         return slot_generation(root / "versions" / name)
-    return PROCESS_GENERATION
+    return _launched_generation()
 
 
 def _read_pending_start(root: Path) -> tuple[int, str, str] | None:
@@ -185,25 +191,30 @@ def start_serialized(
     root = service_root()
     try:
         with startup_lock():
-            generation = _intended_generation(root)
+            selected = _intended_generation(root)
+            launched = _launched_generation()
             resp = ping()
             if resp and resp.get("ok"):
                 if ready(resp) or wait_for_ready(ping, ready):
                     _clear_pending_start(root)
                     return True
                 return False
-            if _pending_start_live(root, generation):
+            if _pending_start_live(root, selected) or (
+                launched != selected and _pending_start_live(root, launched)
+            ):
                 if wait_for_ready(ping, ready):
                     _clear_pending_start(root)
                     return True
-                if _pending_start_live(root, generation):
+                if _pending_start_live(root, selected) or (
+                    launched != selected and _pending_start_live(root, launched)
+                ):
                     return False
             # spawn_daemon already detaches; --foreground avoids POSIX self-daemonize,
             # --persistent disables the 10m inactivity timeout for managed starts.
             process = spawn_service(["--tcp-port", str(tcp_port), "--foreground", "--persistent"])
             identity = _process_identity(process)
             if identity is not None:
-                _write_pending_start(root, identity[0], identity[1], generation)
+                _write_pending_start(root, identity[0], identity[1], launched)
             if wait_for_ready(ping, ready):
                 _clear_pending_start(root)
                 return True
@@ -212,7 +223,7 @@ def start_serialized(
                 if callable(polled) and polled() is not None:
                     _clear_pending_start(root)
                 else:
-                    _pending_start_live(root, generation)
+                    _pending_start_live(root, launched)
             return False
     except OperationLockedError:
         return ready(ping())
