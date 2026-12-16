@@ -2157,8 +2157,8 @@ EOF
     )" || exit 1
     if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN:-}" ]]; then
         if ! printf '%s\n' "$manifest_json" |
-            "$VENV_PYTHON" -I -B -X utf8 "$SOURCE_PLUGIN_DIR/scripts/command_binding.py" \
-                --payload-root "$SOURCE_PLUGIN_DIR" --source-payload-root "$SOURCE_PLUGIN_DIR" \
+            "$VENV_PYTHON" -I -B -X utf8 "$PLUGIN_DIR/scripts/command_binding.py" \
+                --payload-root "$PLUGIN_DIR" --source-payload-root "$SOURCE_PLUGIN_DIR" \
                 --plugin-id agent-machines --legacy-root "$INSTALL_DIR" \
                 --project-root "${COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT:-$PWD}" \
                 --publish-legacy --write-manifest >/dev/null; then

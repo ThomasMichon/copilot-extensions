@@ -2809,8 +2809,8 @@ if ($CellMode) {
             $env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT
         } else { (Get-Location).Path }
         $result = Invoke-Hidden -FilePath $pythonCmd -ArgList @(
-            '-I', '-B', '-X', 'utf8', (Join-Path $sourcePluginDir 'scripts/command_binding.py'),
-            '--payload-root', $sourcePluginDir, '--source-payload-root', $sourcePluginDir,
+            '-I', '-B', '-X', 'utf8', (Join-Path $PluginDir 'scripts/command_binding.py'),
+            '--payload-root', $PluginDir, '--source-payload-root', $sourcePluginDir,
             '--plugin-id', 'agent-machines', '--legacy-root', $InstallDir,
             '--project-root', $publicationProject, '--publish-legacy', '--write-manifest'
         ) -InputText ($manifest | ConvertTo-Json -Depth 8 -ErrorAction Stop)

@@ -51,6 +51,18 @@ def prune_stale_pivots() -> None:
         )
 
 
+def _binstub_payload(payload: Path, environment: Mapping[str, str]) -> Path:
+    """Keep incumbent legacy project-command ownership across promoted overrides."""
+    if environment.get("COPILOT_EXTENSIONS_CONTEXT") is not None:
+        return payload
+    try:
+        from ._promoted_payload import incumbent_legacy_owner
+    except ImportError:
+        return payload
+    incumbent = incumbent_legacy_owner("agent-worktrees", payload, installer.install_dir())
+    return incumbent if incumbent is not None else payload
+
+
 @contextmanager
 def _selected_payload(payload: Path, environment: Mapping[str, str]) -> Iterator[None]:
     values = {
@@ -150,7 +162,7 @@ def finish(
     started = time.monotonic()
     current = True
     try:
-        with _selected_payload(payload, environment):
+        with _selected_payload(_binstub_payload(payload, environment), environment):
             result = installer.reconcile_binstubs()
         if not isinstance(result, dict):
             raise ValueError("Project command reconciliation returned an invalid result")
