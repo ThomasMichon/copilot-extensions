@@ -161,19 +161,23 @@ not enabled by this observation.
 
 ### Native preference receipt foundation
 
-`agent_remote_driver.native_preferences.read_native_receipt` provides the
-provider-first, bounded v3 wire reader for the
-[native authority contract](../../efforts/active/native-target-preference-authority/native-contract.md).
-It requires independently supplied expected launch/child authority, compares
-every authority field and rejects duplicate/unknown fields, malformed identities
-and oversize payloads. Parsing is not attestation.
+`agent_remote_driver.native_preferences` provides the provider-first, bounded
+v3 wire reader (`read_native_receipt`) and dormant same-user direct-child
+identity-binding helpers (`NativePreferenceDeclaration`,
+`validate_native_launch`, `build_native_receipt`, `spawn_native_direct`) for
+the [native authority contract](../../efforts/active/native-target-preference-authority/native-contract.md).
+Pre-creation checks refuse shell, batch, carrier, cross-OS, mismatched-image
+and home-override launches before process creation; post-creation binding
+verifies the held Windows process handle/token SID/image file-ID or Linux
+unreaped UID/namespace/`/proc/<pid>/exe` identity and reaps only the owned
+child on failure. Parsing alone is not attestation.
 
-This foundation is deliberately **not connected to HELLO or native startup**.
-Existing receipt readers still reject v3; support discovery advertises no
-native preference launch capability. Windows/Linux process evidence, receiver
-declaration negotiation and launch-bound integration must be implemented and
-qualified before native inheritance can be enabled. Caller-settings and strict
-container v1/v2 meanings are unchanged.
+This foundation is deliberately **not connected to HELLO, Host startup, or
+`--support-json`**. Existing receipt readers still reject v3; support discovery
+advertises no native preference launch capability. Receiving/retained-launch
+declaration ownership and full launch-bound integration must land before native
+inheritance can be enabled. Caller-settings and strict container v1/v2 meanings
+are unchanged.
 
 ### Child launch options
 
