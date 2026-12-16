@@ -4521,6 +4521,9 @@ def _cmd_installer_readiness() -> int:
         for issue in config_issues
         if issue != NO_SUPPLEMENTAL_CONFIG_ADVISORY
     ]
+    from .owner_identity import runtime_barrier_issue
+    if merged.connection_owner.enabled and (barrier := runtime_barrier_issue()):
+        config_issues.append(barrier)
     return emit(
         evaluate(
             auth_findings=auth_findings,
