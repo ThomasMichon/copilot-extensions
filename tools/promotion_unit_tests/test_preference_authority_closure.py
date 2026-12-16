@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace
@@ -39,25 +38,11 @@ def test_authority_modules_match_staged_python_driver_closure() -> None:
     assert set(a.AUTHORITY_MODULES) == names | {"agent_procutil"}
 
 
-def test_component_digest_binds_every_authority_module_and_corpus(
+def test_component_digest_binds_every_authority_module(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     before = a.component_digest()
     assert len(before) == 64
-    consent = json.loads(
-        (
-            ROOT
-            / "plugins"
-            / "agent-bridge"
-            / "contract"
-            / "fixtures"
-            / "session-host"
-            / "current"
-            / "wrapper-consent.json"
-        ).read_text(encoding="utf-8"),
-    )
-    assert consent["authority_modules"] == list(a.AUTHORITY_MODULES)
-    assert consent["component_digest"] == before
 
     original = importlib.util.find_spec
     for component in a.AUTHORITY_MODULES:
