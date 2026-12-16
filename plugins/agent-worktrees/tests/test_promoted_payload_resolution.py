@@ -2075,3 +2075,93 @@ def test_promoted_legacy_installers_wrap_command_binding_with_incumbent_owner(
         assert _promoted_payload.active_promoted_commit("agent-mcp", promoted_mcp) == ""
     finally:
         _promoted_payload._ACTIVE_SCOPE.reset(token)
+
+
+def test_promoted_agent_containers_sets_source_target_and_validates_before_execution(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promoted legacy agent-containers sets COPILOT_EXTENSIONS_RUNTIME_SOURCE_TARGET and rechecks before exec."""
+    import shutil
+
+    repo_root = Path(__file__).resolve().parents[3]
+    real_scripts = repo_root / "plugins" / "agent-worktrees" / "scripts"
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted-containers",
+        plugins={"agent-containers": {"version": "0.12.0-dev1", "runtimeScope": "universal"}},
+    )
+    c_promoted = footprint / "marketplace" / "plugins" / "agent-containers"
+    (c_promoted / "pyproject.toml").write_text(
+        '[project]\nname = "agent-containers"\nversion = "0.12.0-dev1"\n', encoding="utf-8"
+    )
+    c_src = c_promoted / "src" / "agent_containers" / "__init__.py"
+    c_src.parent.mkdir(parents=True, exist_ok=True)
+    c_src.write_text('__version__ = "0.12.0-dev1"\n', encoding="utf-8")
+    for src_script in real_scripts.glob("versioned_runtime*.py"):
+        if src_script.is_file():
+            shutil.copy2(src_script, c_promoted / "scripts" / src_script.name)
+    _write_json(
+        c_promoted / "runtime-source-target.json",
+        {
+            "schema": "copilot-extensions.runtime-source-target-provider",
+            "version": 1,
+            "planner": "scripts/runtime_profile.py",
+        },
+    )
+    profile_state = tmp_path / "profile-state.txt"
+    profile_state.write_text("base", encoding="utf-8")
+    (c_promoted / "scripts" / "runtime_profile.py").write_text(
+        f"""
+import argparse, json, sys
+from pathlib import Path
+p = argparse.ArgumentParser()
+p.add_argument("--plan-source", action="store_true")
+p.add_argument("--root", required=True)
+p.add_argument("--payload", required=True)
+p.add_argument("--expected-source-version", required=True)
+p.add_argument("--expected-source-identity", required=True)
+a = p.parse_args()
+prof = Path({str(profile_state)!r}).read_text(encoding="utf-8").strip()
+doc = {{
+    "schema": "copilot-extensions.runtime-source-target",
+    "version": 1,
+    "plugin": "agent-containers",
+    "runtime_root": a.root,
+    "source": json.loads(a.expected_source_identity),
+    "profile": prof,
+    "runtime_version": a.expected_source_version + ".profile." + ("1" * 16 if prof == "base" else "2" * 16),
+}}
+print(json.dumps(doc, sort_keys=True))
+""",
+        encoding="utf-8",
+    )
+    _write_override_file(home, footprint)
+
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+        step = update_runtime_plan.plan_registered("agent-containers", "linux", force=True)
+        assert step.status == ""
+        assert step.source_target is not None
+        assert step.source_target.profile == "base"
+        assert step.environment.get("COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN")
+        assert step.environment.get("COPILOT_EXTENSIONS_RUNTIME_SOURCE_TARGET") == step.source_target.document
+
+        # If profile drifts between planning and execution, _execute_runtime_installer_step refuses before exec!
+        profile_state.write_text("full", encoding="utf-8")
+        ran = False
+
+        def _should_not_run(*_a: object, **_kw: object) -> object:
+            nonlocal ran
+            ran = True
+            return object()
+
+        monkeypatch.setattr(update_runtime, "_run_human_installer", _should_not_run)
+        status = update_runtime._execute_runtime_installer_step(step)
+        assert "Source target changed" in status
+        assert ran is False

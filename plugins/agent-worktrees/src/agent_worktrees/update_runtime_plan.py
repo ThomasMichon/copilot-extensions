@@ -291,12 +291,25 @@ def _apply_promoted_command_binding(step: RuntimeUpdateStep) -> RuntimeUpdateSte
     argv = step.argv
     fallback_argv = step.fallback_argv
     artifact = step.artifact
+    source_target = step.source_target
     try:
         staged_pair = stage_promoted_source_payload(step.name, step.payload)
     except (OSError, ValueError, subprocess.SubprocessError) as error:
         return dataclasses.replace(step, status=str(error), argv=(), fallback_argv=())
     if staged_pair is not None:
         staged_dir, source_pin = staged_pair
+        from .update_runtime_source import PreparedRuntimeSource
+        from .update_runtime_target import TARGET_ENV, plan_target
+
+        try:
+            staged_source = PreparedRuntimeSource(payload=staged_dir, identity=source_pin)
+            source_target = plan_target(
+                staged_source, step.name, step.payload, step.runtime_root, environment,
+            )
+        except (OSError, ValueError, subprocess.SubprocessError) as error:
+            return dataclasses.replace(step, status=str(error), argv=(), fallback_argv=())
+        if source_target is not None:
+            environment[TARGET_ENV] = source_target.document
         raw_src = str(step.payload)
         posix_src = step.payload.as_posix()
         raw_dst = str(staged_dir)
@@ -355,11 +368,17 @@ def _apply_promoted_command_binding(step: RuntimeUpdateStep) -> RuntimeUpdateSte
         argv == step.argv
         and fallback_argv == step.fallback_argv
         and artifact == step.artifact
+        and source_target == step.source_target
         and environment == step.environment
     ):
         return step
     return dataclasses.replace(
-        step, argv=argv, fallback_argv=fallback_argv, payload=artifact, environment=environment,
+        step,
+        argv=argv,
+        fallback_argv=fallback_argv,
+        payload=artifact,
+        source_target=source_target,
+        environment=environment,
     )
 
 
