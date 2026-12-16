@@ -987,3 +987,158 @@ async def test_expired_forward_tears_down_before_stalled_probe_cleanup_finishes(
     finally:
         release_probe_cleanup.set()
         await relay.stop()
+
+
+@pytest.mark.parametrize("mode", ["reconnect-gate", "ssh-failure"])
+async def test_repeated_start_interrupts_reconnect_backoffs_for_shorter_deadline(
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    clock = [100.0]
+    sleeps: list[float] = []
+    backoff_entered = asyncio.Event()
+    backoff_cancelled = asyncio.Event()
+    fail_establish = False
+    gate_inconclusive = mode == "reconnect-gate"
+    outcomes: list[float | None] = (
+        [500.0, 500.0, 104.0, 300.0] if mode == "ssh-failure" else [500.0, 104.0, 300.0]
+    )
+
+    async def preflight() -> float | None:
+        return outcomes.pop(0) if outcomes else 300.0
+
+    async def reconnect() -> bool:
+        if gate_inconclusive:
+            raise RuntimeError("gate inconclusive")
+        return True
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        gate=reconnect if mode == "reconnect-gate" else None,
+        preflight_gate=preflight,
+        monitor_interval=1.0,
+        backoff_base=30.0,
+        backoff_max=30.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def custom_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        sleeps.append(delay)
+        if delay == 30.0:
+            backoff_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                backoff_cancelled.set()
+                raise
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    orig_wait_settled = SupervisedRelayForward._wait_settled
+
+    async def flaky_settle(self: SupervisedRelayForward, proc: _FakeProc) -> _SettleResult:
+        if fail_establish:
+            proc.returncode = 255
+            raise ConnectionError("ssh transport failed")
+        return await orig_wait_settled(self, cast(asyncio.subprocess.Process, proc))
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", custom_sleep)
+    monkeypatch.setattr(SupervisedRelayForward, "_wait_settled", flaky_settle)
+
+    try:
+        await relay.start()
+        assert len(spawned) == 1
+        fail_establish = mode == "ssh-failure"
+        spawned[0].returncode = 255
+        await asyncio.wait_for(backoff_entered.wait(), 2.0)
+
+        # Clear transient failure and replace via repeated start() with a 4s deadline.
+        fail_establish = False
+        gate_inconclusive = False
+        await relay.start()
+        replacement = spawned[-1]
+        assert relay.auth_deadline == 104.0
+
+        await asyncio.wait_for(backoff_cancelled.wait(), 2.0)
+        await _settle(lambda: replacement.returncode == -9 and relay.is_alive)
+        assert relay.auth_deadline == 300.0
+    finally:
+        await relay.stop()
+
+
+@pytest.mark.parametrize(
+    ("initial_deadline", "replacement_deadline"),
+    [
+        (110.0, 103.0),  # earlier replacement deadline must not outlive 103.0
+        (105.0, 130.0),  # later replacement deadline must not be killed at 105.0
+    ],
+)
+async def test_forward_replacement_during_blocked_probe_rearms_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+    initial_deadline: float,
+    replacement_deadline: float,
+) -> None:
+    clock = [100.0]
+    probe_calls = 0
+    replaced = asyncio.Event()
+    first_probe_entered = asyncio.Event()
+    first_probe_cancelled = asyncio.Event()
+    outcomes: list[float | None] = [initial_deadline, replacement_deadline, 400.0]
+
+    async def preflight() -> float | None:
+        return outcomes.pop(0) if outcomes else 400.0
+
+    async def blocking_probe() -> bool:
+        nonlocal probe_calls
+        probe_calls += 1
+        current_call = probe_calls
+        if current_call == 1:
+            first_probe_entered.set()
+            try:
+                await asyncio.Event().wait()
+                return True
+            except asyncio.CancelledError:
+                first_probe_cancelled.set()
+                raise
+        return True
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        preflight_gate=preflight,
+        serving_probe=blocking_probe,
+        monitor_interval=1.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def custom_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        if first_probe_entered.is_set() and not replaced.is_set():
+            # Hold the old probe's expiry timer until replacement runs.
+            await asyncio.Event().wait()
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", custom_sleep)
+
+    try:
+        await relay.start()
+        assert len(spawned) == 1
+        first = spawned[0]
+        await asyncio.wait_for(first_probe_entered.wait(), 2.0)
+
+        # Simulate first forward expiring/dying and repeated start() replacing it.
+        first.returncode = 255
+        replaced.set()
+        await relay.start()
+        assert len(spawned) == 2
+        second = spawned[1]
+        assert relay.auth_deadline == replacement_deadline
+
+        await asyncio.wait_for(first_probe_cancelled.wait(), 2.0)
+        if replacement_deadline > initial_deadline:
+            # Advancing past the old 105.0 deadline must NOT kill the 130.0 successor.
+            await _settle(lambda: clock[0] > initial_deadline)
+            assert second.returncode is None
+        await _settle(lambda: second.returncode == -9 and relay.is_alive)
+        assert clock[0] >= replacement_deadline
+        assert relay.auth_deadline == 400.0
+    finally:
+        await relay.stop()

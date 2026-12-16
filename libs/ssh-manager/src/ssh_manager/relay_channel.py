@@ -185,6 +185,7 @@ class SupervisedRelayForward:
         self._last_preflight_retry_after: float | None = None
         self._initial_preflight_delay: float | None = None
         self._teardown_failures = 0
+        self._generation = 0
         self._monitor_wake: asyncio.Event | None = None
         self._probe_tasks: set[asyncio.Task[Any]] = set()
         self._proc: asyncio.subprocess.Process | None = None
@@ -389,6 +390,7 @@ class SupervisedRelayForward:
                 **redaction_kwargs(self._redact),
             )
             self._proc = proc
+            self._generation += 1
             self._auth_deadline = deadline
             self._notify_pid_change()
             try:
@@ -457,7 +459,9 @@ class SupervisedRelayForward:
                     delay,
                     stderr.strip() or "remote port forwarding failed",
                 )
-                await self._sleep(delay)
+                woken = await self._sleep_interruptible(delay)
+                if woken and self.is_alive:
+                    return
                 continue
             break
 
@@ -741,12 +745,26 @@ class SupervisedRelayForward:
         probe = self._serving_probe
         if probe is None:
             return None
+        if self._monitor_wake is None:
+            self._monitor_wake = asyncio.Event()
+        captured_generation = self._generation
+        captured_proc = self._proc
+
+        def _still_current() -> bool:
+            return self._generation == captured_generation and self._proc is captured_proc
+
+        async def _expire_captured() -> None:
+            if _still_current():
+                await self._cancel_process()
+
         return await run_bounded_serving_probe(
             probe,
             deadline=self._auth_deadline,
             now=self._now,
             sleep=self._sleep,
-            on_expired=self._cancel_process,
+            wake=self._monitor_wake,
+            still_current=_still_current,
+            on_expired=_expire_captured,
             retain=self._retain_probe_task,
             redact=self._redact,
             detail=self._detail,
@@ -777,10 +795,13 @@ class SupervisedRelayForward:
                 return self._retire(reason)
             if allowed is None:
                 failures += 1
-                await self._sleep(min(
+                delay = min(
                     self._backoff_max,
                     self._backoff_base * (2 ** (failures - 1)),
-                ))
+                )
+                woken = await self._sleep_interruptible(delay)
+                if woken and self.is_alive:
+                    return True
                 continue
             try:
                 log.warning(
@@ -828,7 +849,9 @@ class SupervisedRelayForward:
                     self._detail(exc),
                     delay,
                 )
-                await self._sleep(delay)
+                woken = await self._sleep_interruptible(delay)
+                if woken and self.is_alive:
+                    return True
         return False
 
     def _retry_establish_failure(self, exc: Exception) -> bool:
@@ -891,6 +914,7 @@ class SupervisedRelayForward:
         if proc is not None:
             await self._terminate(proc)
             self._proc = None
+            self._generation += 1
             self._auth_deadline = None
             self._teardown_failures = 0
             self._notify_pid_change()

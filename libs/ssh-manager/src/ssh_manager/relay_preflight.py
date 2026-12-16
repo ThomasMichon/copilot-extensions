@@ -111,24 +111,19 @@ async def run_bounded_serving_probe(
     deadline: float | None,
     now: Callable[[], float],
     sleep: Callable[[float], Awaitable[None]],
+    wake: asyncio.Event | None,
+    still_current: Callable[[], bool],
     on_expired: Callable[[], Awaitable[None]],
     retain: Callable[[asyncio.Task[Any]], None],
     redact: bool,
     detail: Callable[[object], str],
     log: logging.Logger,
 ) -> str | None:
-    """Run ``probe``, cancelling it and calling ``on_expired`` at ``deadline``."""
-    if deadline is None:
-        try:
-            return None if await probe() else "serving probe failed"
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            log.warning("Credential relay serving probe failed: %s", detail(exc))
-            return "serving probe raised"
-
-    remaining = deadline - now()
-    if remaining <= 0:
+    """Run ``probe``, cancelling it on forward replacement or at ``deadline``."""
+    if not still_current():
+        return None
+    if deadline is not None and deadline - now() <= 0:
+        await on_expired()
         return "preflight authorization expired"
 
     async def _invoke_probe() -> bool:
@@ -140,27 +135,57 @@ async def run_bounded_serving_probe(
     retain(probe_task)
     try:
         while True:
-            remaining = deadline - now()
-            if remaining <= 0:
+            if not still_current():
                 if not probe_task.done():
                     probe_task.cancel()
-                await on_expired()
-                return "preflight authorization expired"
+                return None
+            remaining: float | None = None
+            if deadline is not None:
+                remaining = deadline - now()
+                if remaining <= 0:
+                    if not probe_task.done():
+                        probe_task.cancel()
+                    await on_expired()
+                    return "preflight authorization expired"
 
-            async def _run_timer(delay: float = remaining) -> None:
-                await sleep(delay)
+            waiters: set[asyncio.Task[Any]] = {probe_task}
+            timer: asyncio.Task[None] | None = None
+            wake_task: asyncio.Task[bool] | None = None
+            if remaining is not None:
+                timer_delay = remaining
 
-            timer = asyncio.create_task(_run_timer())
+                async def _run_timer(delay: float = timer_delay) -> None:
+                    await sleep(delay)
+
+                timer = asyncio.create_task(_run_timer())
+                waiters.add(timer)
+            if wake is not None:
+                if wake.is_set():
+                    wake.clear()
+                    if not still_current():
+                        if not probe_task.done():
+                            probe_task.cancel()
+                        return None
+                wake_task = asyncio.create_task(wake.wait())
+                waiters.add(wake_task)
             try:
-                done, _ = await asyncio.wait(
-                    {probe_task, timer},
-                    return_when=asyncio.FIRST_COMPLETED,
-                )
+                done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
             finally:
-                if not timer.done():
-                    timer.cancel()
-                await settle_task(timer)
+                for pending in (timer, wake_task):
+                    if pending is not None:
+                        if not pending.done():
+                            pending.cancel()
+                        await settle_task(pending)
+            if wake is not None and wake_task is not None and wake_task in done:
+                wake.clear()
+                if not still_current():
+                    if not probe_task.done():
+                        probe_task.cancel()
+                    return None
+                continue
             if probe_task in done:
+                if not still_current():
+                    return None
                 try:
                     return None if probe_task.result() else "serving probe failed"
                 except asyncio.CancelledError:
@@ -168,12 +193,15 @@ async def run_bounded_serving_probe(
                 except Exception as exc:
                     log.warning("Credential relay serving probe failed: %s", detail(exc))
                     return "serving probe raised"
-            remaining_after = deadline - now()
-            if remaining_after <= 0 or remaining_after >= remaining:
-                if not probe_task.done():
-                    probe_task.cancel()
-                await on_expired()
-                return "preflight authorization expired"
+            if remaining is not None and deadline is not None:
+                remaining_after = deadline - now()
+                if remaining_after <= 0 or remaining_after >= remaining:
+                    if not probe_task.done():
+                        probe_task.cancel()
+                    if not still_current():
+                        return None
+                    await on_expired()
+                    return "preflight authorization expired"
     except asyncio.CancelledError:
         if not probe_task.done():
             probe_task.cancel()
