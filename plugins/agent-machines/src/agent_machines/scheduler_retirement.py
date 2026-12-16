@@ -714,22 +714,12 @@ def windows_definition_owned(
             prefix = base[1] + " --machine "
             if arguments[1].startswith(prefix):
                 machine = _windows_selector(arguments[1][len(prefix):])
-    from .windows_task_policy import (
-        default_policy_path,
-        effective_logon_type,
-        expected_principal_logon_type,
-    )
-
-    allowed_logons = {
-        "Interactive",
-        expected_principal_logon_type(effective_logon_type(default_policy_path(home))),
-    }
     return (
         snapshot.present is True
         and all(type(getattr(snapshot, name, None)) is int for name in _WINDOWS_INTEGER_FIELDS)
         and snapshot.action_count == snapshot.trigger_count == 1
         and (snapshot.execute or "").casefold() == "conhost.exe"
-        and snapshot.logon_type in allowed_logons
+        and snapshot.logon_type in ("Interactive", "S4U")
         and snapshot.run_level == "Limited"
         and bool(expected_user)
         and (snapshot.user_id or "").casefold() == (expected_user or "").casefold()

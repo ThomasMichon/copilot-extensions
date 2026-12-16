@@ -7,17 +7,18 @@ import json
 import os
 from pathlib import Path
 import sys
+from typing import Any
 
 from agent_procutil.owned_process import run_caller_owned
 from agent_procutil.owned_budget import OwnedExecutionBudget
 
 
 class NativeTask:
-    def __init__(self, name: str, owner: str):
+    def __init__(self, name: str, owner: str) -> None:
         self.name = name
         self.owner = owner
 
-    def call(self, operation: str, *, expected: str = "", definition: str = "") -> dict:
+    def call(self, operation: str, *, expected: str = "", definition: str = "") -> dict[str, Any]:
         if sys.platform != "win32" or operation not in {"read", "create", "replace", "enable", "disable", "remove"}:
             raise ValueError("native-health-job-unsupported")
         request = base64.b64encode(json.dumps({
@@ -104,7 +105,11 @@ if ($r.operation -ne 'read') {
             }
             $flags = 4
         }
-        $null = $folder.RegisterTask($r.name, $candidate.OuterXml, $flags, $sid, $null, 3, $null)
+        $cns = New-Object Xml.XmlNamespaceManager($candidate.NameTable)
+        $cns.AddNamespace('t', 'http://schemas.microsoft.com/windows/2004/02/mit/task')
+        $candLogonNode = $candidate.SelectSingleNode('/t:Task/t:Principals/t:Principal/t:LogonType', $cns)
+        $registerLogon = if ($null -ne $candLogonNode -and $candLogonNode.InnerText -ceq 'S4U') { 2 } else { 3 }
+        $null = $folder.RegisterTask($r.name, $candidate.OuterXml, $flags, $sid, $null, $registerLogon, $null)
     } elseif ($r.operation -in @('disable', 'remove')) {
         if ($null -ne $task) {
             $settlingDigest = Disabled-DefinitionDigest $task.Xml

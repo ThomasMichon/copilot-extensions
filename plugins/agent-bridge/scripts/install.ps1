@@ -3322,7 +3322,23 @@ function Invoke-Provision {
 
         # A never-ran S4U task needs elevation to become interactive. The
         # elevated child re-enters provision, rechecking policy under this lock.
-        $explicitNonInteractive = $NonInteractive -or
+        $policyS4U = $false
+        $bridgePolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+            $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+        } elseif ($env:USERPROFILE) {
+            Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+        } else { '' }
+        if ($bridgePolicyPath -and (Test-Path -LiteralPath $bridgePolicyPath)) {
+            $bpItem = Get-Item -LiteralPath $bridgePolicyPath -Force -ErrorAction Stop
+            if (-not $bpItem.PSIsContainer -and -not ($bpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $bpItem.Length -le 16384) {
+                $bpDoc = [IO.File]::ReadAllText($bpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+                if ($bpDoc.schema -ceq 'copilot-extensions.windows-task-policy' -and $bpDoc.version -eq 1 -and
+                    (([string]$bpDoc.logon_type).Trim().ToLowerInvariant() -ceq 's4u')) {
+                    $policyS4U = $true
+                }
+            }
+        }
+        $explicitNonInteractive = $NonInteractive -or $policyS4U -or
             ($env:AGENT_BRIDGE_NONINTERACTIVE -in @('1', 'true', 'yes', 'on'))
         $existing = Get-SchedulingPolicyTask -Policy 'enabled'
         if ($existing -and $existing.State -eq 'Disabled') {

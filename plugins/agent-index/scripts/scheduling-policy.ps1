@@ -80,7 +80,7 @@ function Assert-IndexTaskOwned {
     $user = $principals[0].SelectSingleNode('t:UserId', $ns)
     $logon = $principals[0].SelectSingleNode('t:LogonType', $ns)
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    if (-not $user -or -not $logon -or $logon.InnerText -cne 'InteractiveToken' -or
+    if (-not $user -or -not $logon -or $logon.InnerText -cnotin @('InteractiveToken', 'S4U') -or
         $user.InnerText -inotin @($identity.Name, $identity.User.Value)) {
         throw "Foreign Index task principal: $Name"
     }

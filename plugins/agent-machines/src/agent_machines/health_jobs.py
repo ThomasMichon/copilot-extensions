@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
 import re
 import subprocess
-from pathlib import PurePosixPath, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal, TypedDict
 from xml.etree import ElementTree as ET
 
@@ -57,6 +59,33 @@ def _systemd_directory(value: str) -> str:
     return value.replace("%", "%%")
 
 
+def _windows_health_xml_logon_type() -> str:
+    """Resolve XML LogonType without sibling imports (health_jobs loads standalone)."""
+    override = os.environ.get("COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY", "").strip()
+    target = (
+        Path(override)
+        if override
+        else Path.home() / ".copilot-extensions" / "windows-task-policy.json"
+    )
+    if target.is_symlink() or not target.is_file():
+        return "InteractiveToken"
+    try:
+        if target.stat().st_size > 16384:
+            return "InteractiveToken"
+        raw = json.loads(target.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeError, json.JSONDecodeError):
+        return "InteractiveToken"
+    if (
+        isinstance(raw, dict)
+        and raw.get("schema") == "copilot-extensions.windows-task-policy"
+        and type(raw.get("version")) is int
+        and raw.get("version") == 1
+        and str(raw.get("logon_type", "")).strip().lower() == "s4u"
+    ):
+        return "S4U"
+    return "InteractiveToken"
+
+
 def prepare(
     *, platform: str, payload: str, store: str, policy_token: str,
     user_id: str = "", windows_root: str = "", gui_python: str = "", runtime_site: str = "",
@@ -103,9 +132,7 @@ def prepare(
         element(repetition, "StopAtDurationEnd", "false")
         element(trigger, "StartBoundary", "2000-01-01T00:00:15Z")
         element(trigger, "Enabled", "false")
-        from .windows_task_policy import effective_logon_type
-
-        xml_logon = "S4U" if effective_logon_type() == "s4u" else "InteractiveToken"
+        xml_logon = _windows_health_xml_logon_type()
         principal = element(element(task, "Principals"), "Principal", id="Author")
         element(principal, "UserId", user_id)
         element(principal, "LogonType", xml_logon)

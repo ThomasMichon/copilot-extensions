@@ -303,3 +303,57 @@ def test_health_jobs_xml_honors_s4u_policy(
     write_windows_task_policy("s4u", policy_file)
     s4u_xml = jobs.prepare(**kwargs)["artifacts"]["agent-machines-health.xml"]
     assert "<LogonType>S4U</LogonType>" in s4u_xml
+
+
+def test_task_definition_matches_triggers_both_mode_transitions(tmp_path: Path) -> None:
+    from agent_machines import self_update_tasks
+    from agent_machines.scheduler_retirement import windows_definition_owned
+    from agent_machines.self_update_state import TIER_SPECS
+    from agent_machines.self_update_tasks import ScheduledTaskSnapshot
+
+    spec = TIER_SPECS["sweep"]
+    args = self_update_tasks.task_action_arguments("sweep", home=tmp_path)
+    def _snap(logon: str) -> ScheduledTaskSnapshot:
+        return ScheduledTaskSnapshot(
+            present=True,
+            task_name=spec.task_name,
+            task_path="\\",
+            observed_user="EXAMPLE\\user",
+            user_id="EXAMPLE\\user",
+            execute="conhost.exe",
+            arguments=args,
+            working_directory=self_update_tasks.task_working_directory(tmp_path),
+            description=self_update_tasks.task_description("sweep"),
+            logon_type=logon,
+            run_level="Limited",
+            action_count=1,
+            trigger_count=1,
+            trigger_kind=spec.schedule_kind,
+            trigger_value=spec.schedule_value,
+            repetition_seconds=0,
+            start_boundary="2026-01-01T03:00:00",
+            end_boundary="",
+            execution_limit_seconds=0,
+            random_delay_seconds=0,
+            disallow_start_if_on_batteries=False,
+            stop_if_going_on_batteries=False,
+            start_when_available=True,
+        )
+
+    snap_interactive = _snap("Interactive")
+    snap_s4u = _snap("S4U")
+
+    # Under default Interactive policy: both modes are owned, only Interactive is current.
+    assert windows_definition_owned(
+        "self", self_update_tasks, snap_s4u, "sweep", home=tmp_path, expected_user="EXAMPLE\\user"
+    ) is True
+    assert self_update_tasks.task_definition_matches(snap_interactive, "sweep", home=tmp_path) is True
+    assert self_update_tasks.task_definition_matches(snap_s4u, "sweep", home=tmp_path) is False
+
+    # Under S4U policy: both modes remain owned, only S4U is current.
+    write_windows_task_policy("s4u", tmp_path / ".copilot-extensions" / "windows-task-policy.json")
+    assert windows_definition_owned(
+        "self", self_update_tasks, snap_interactive, "sweep", home=tmp_path, expected_user="EXAMPLE\\user"
+    ) is True
+    assert self_update_tasks.task_definition_matches(snap_interactive, "sweep", home=tmp_path) is False
+    assert self_update_tasks.task_definition_matches(snap_s4u, "sweep", home=tmp_path) is True
