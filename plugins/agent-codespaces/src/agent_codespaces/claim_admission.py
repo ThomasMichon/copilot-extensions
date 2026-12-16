@@ -1,6 +1,8 @@
 """Claim admission and rollback within the lease broker's target exclusion."""
 from __future__ import annotations
 
+import os
+
 from . import coordination, lease
 
 
@@ -30,6 +32,27 @@ def _check_owner(codespace: str, held, owner: str, force: bool, active) -> bool:
 
 
 def admit_claim(
+    codespace: str,
+    owner: str,
+    *,
+    force: bool,
+    ttl: float,
+    active: set[str] | None,
+    holder_ref: str | None,
+    coordinate: bool,
+    preflight_result: coordination.PreflightResult | None,
+    journal: bool,
+) -> lease.Lease:
+    owner_cwd = owner if owner and os.path.isdir(owner) else None
+    with coordination.working_directory(owner_cwd):
+        return _admit_claim(
+            codespace, owner, force=force, ttl=ttl, active=active,
+            holder_ref=holder_ref, coordinate=coordinate,
+            preflight_result=preflight_result, journal=journal,
+        )
+
+
+def _admit_claim(
     codespace: str,
     owner: str,
     *,

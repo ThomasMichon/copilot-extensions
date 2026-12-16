@@ -193,7 +193,8 @@ def _original_holder(name: str, held: lease.Lease, shared: dict) -> str | None:
 
 def release_claim(name: str, owner: str, *, expected: lease.Lease | None = None) -> bool:
     """Keep local custody whenever shared return or ledger settlement is unknown."""
-    with claim_guard(name):
+    owner_cwd = owner if owner and os.path.isdir(owner) else None
+    with claim_guard(name), coordination.working_directory(owner_cwd):
         return _release_claim(name, owner, expected)
 
 

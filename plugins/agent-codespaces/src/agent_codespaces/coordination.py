@@ -26,6 +26,9 @@ bypass a required binding.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import logging
 import shutil
@@ -35,6 +38,7 @@ from dataclasses import dataclass
 from agent_procutil import no_window_flags
 
 log = logging.getLogger("agent-codespaces")
+_RUN_CWD: ContextVar[str | None] = ContextVar("agent_codespaces_coordination_cwd", default=None)
 
 #: Exit codes from ``agent-worktrees lease`` (see lease_cli.run_lease).
 _EXIT_OK = 0
@@ -155,12 +159,25 @@ def _creationflags() -> int:
     return no_window_flags()
 
 
-def _run(args: list[str], *, timeout: float = 45.0) -> subprocess.CompletedProcess[str] | None:
+@contextmanager
+def working_directory(cwd: str | None) -> Iterator[None]:
+    """Scope ``agent-worktrees`` lease/claim probes to an explicit owner checkout."""
+    token = _RUN_CWD.set(cwd)
+    try:
+        yield
+    finally:
+        _RUN_CWD.reset(token)
+
+
+def _run(
+    args: list[str], *, timeout: float = 45.0, cwd: str | None = None,
+) -> subprocess.CompletedProcess[str] | None:
     """Run ``agent-worktrees <args>``; return the process, or None if unrunnable."""
     from . import worktrees
 
+    effective_cwd = cwd if cwd is not None else _RUN_CWD.get()
     if worktrees.explicit_context():
-        return worktrees.run(*args, timeout=timeout)
+        return worktrees.run(*args, timeout=timeout, cwd=effective_cwd)
     aw = _aw()
     if not aw:
         return None
@@ -168,6 +185,7 @@ def _run(args: list[str], *, timeout: float = 45.0) -> subprocess.CompletedProce
         return subprocess.run(
             [aw, *args],
             capture_output=True, text=True, timeout=timeout,
+            cwd=effective_cwd,
             creationflags=_creationflags(),
         )
     except Exception as exc:  # binstub vanished / exec error -> unavailable

@@ -6796,6 +6796,24 @@ class TestReleaseCodespaceClaimHelper:
         ]
         assert run.call_args.kwargs["timeout"] == 30
         assert "AGENT_CODESPACES_DISABLE_CLAIM" not in run.call_args.kwargs["env"]
+        assert "cwd" not in run.call_args.kwargs
+
+    def test_claim_and_release_pass_existing_owner_directory_as_cwd(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+    ) -> None:
+        from agent_bridge import session_manager as sm
+
+        monkeypatch.delenv("AGENT_CODESPACES_DISABLE_CLAIM", raising=False)
+        monkeypatch.setattr(sm, "_codespace_provider_command", lambda: ["/provider/present"])
+        run = Mock(return_value=SimpleNamespace(returncode=0, stdout="", stderr=""))
+        monkeypatch.setattr(sm, "run_captured", run)
+        owner = str(tmp_path)
+
+        assert sm._claim_codespace("cs", owner, holder_ref="m/p/w") == ("ok", "")
+        assert run.call_args.kwargs["cwd"] == owner
+
+        assert sm._release_codespace_claim("cs", owner) is True
+        assert run.call_args.kwargs["cwd"] == owner
 
 
 class TestCodespaceClaimKey:
