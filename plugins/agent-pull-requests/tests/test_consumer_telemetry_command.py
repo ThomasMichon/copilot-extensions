@@ -221,17 +221,25 @@ def test_policy_dir_prefers_validated_installation_state_root_and_refuses_invali
     monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: legacy_dir)
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
 
-    # _resolve_policy_dir must NEVER re-run WatchInvocation.capture(); it reuses
-    # the validated state root recorded via note_validated_invocation().
+    # _resolve_policy_dir must NEVER re-run WatchInvocation.capture() or fresh_installation().
     monkeypatch.setattr(
         watch_invocation.WatchInvocation, "capture",
         classmethod(lambda cls, **_k: (_ for _ in ()).throw(AssertionError("unexpected recapture"))),
     )
-    tok = consumer_telemetry._validated_state_root.set(consumer_telemetry._UNSET)
+    inv_with_state = SimpleNamespace(
+        installation=SimpleNamespace(state_root=managed_state),
+        fresh_installation=lambda: (_ for _ in ()).throw(AssertionError("unexpected fresh_installation")),
+    )
+    # Uninstrumented commands (e.g. `version`) must skip note_validated_invocation entirely.
+    state_tok = consumer_telemetry._validated_state_root.set(consumer_telemetry._UNSET)
+    inst_tok = consumer_telemetry._instrumented_run.set(False)
     try:
-        consumer_telemetry.note_validated_invocation(
-            SimpleNamespace(fresh_installation=lambda: SimpleNamespace(state_root=managed_state)),
-        )
+        consumer_telemetry.note_validated_invocation(inv_with_state)
+        assert consumer_telemetry._validated_state_root.get() is consumer_telemetry._UNSET
+
+        # Instrumented commands record invocation.installation.state_root directly.
+        consumer_telemetry._instrumented_run.set(True)
+        consumer_telemetry.note_validated_invocation(inv_with_state)
         assert consumer_telemetry._resolve_policy_dir() == managed_state
 
         # When COPILOT_EXTENSIONS_CONTEXT is set and validation never recorded a
@@ -240,37 +248,113 @@ def test_policy_dir_prefers_validated_installation_state_root_and_refuses_invali
         consumer_telemetry._validated_state_root.set(consumer_telemetry._UNSET)
         assert consumer_telemetry._resolve_policy_dir() is None
 
-        consumer_telemetry.note_validated_invocation(SimpleNamespace(fresh_installation=None))
+        consumer_telemetry.note_validated_invocation(SimpleNamespace(installation=None))
         assert consumer_telemetry._resolve_policy_dir() is None
     finally:
-        consumer_telemetry._validated_state_root.reset(tok)
+        consumer_telemetry._validated_state_root.reset(state_tok)
+        consumer_telemetry._instrumented_run.reset(inst_tok)
 
 
-def test_peer_telemetry_env_only_signals_handoff_when_route_is_admitted(
+def test_peer_telemetry_env_and_snapshot_admission_survive_mid_command_config_change(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Unadmitted install: peer_telemetry_env stays empty so Worktrees keeps emitting.
+    # Unadmitted install: cached as absent; even if policy appears mid-command,
+    # admission stays consistent for the whole invocation and peer env stays empty.
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
-    monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: tmp_path / "empty")
+    empty_install = tmp_path / "empty"
+    empty_install.mkdir()
+    monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: empty_install)
     seen_unadmitted: list[dict[str, str]] = []
 
     def _capture_unadmitted() -> int:
         seen_unadmitted.append(consumer_telemetry.peer_telemetry_env())
+        # Adding a policy file mid-command must not flip the cached absent result.
+        (empty_install / "consumer-telemetry.json").write_text(
+            json.dumps({"schema_version": 1, "root": str(tmp_path)}), encoding="utf-8",
+        )
         return 0
 
     assert _run(monkeypatch, ["create", "--json"], _capture_unadmitted) == 0
     assert seen_unadmitted == [{}]
 
-    # Admitted install: peer_telemetry_env signals AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED=1.
-    _admit(tmp_path, monkeypatch)
+    # Admitted install: snapshotted before Worktrees runs; deleting policy and
+    # config mid-command still delivers to the originally snapshotted receiver.
+    root = _admit(tmp_path, monkeypatch)
     seen_admitted: list[dict[str, str]] = []
 
     def _capture_admitted() -> int:
         seen_admitted.append(consumer_telemetry.peer_telemetry_env())
+        (consumer_telemetry.install_dir() / "consumer-telemetry.json").unlink()
+        (root / ".agent-telemetry" / "config.json").unlink()
         return 0
 
     assert _run(monkeypatch, ["create", "--json"], _capture_admitted) == 0
     assert seen_admitted == [{consumer_telemetry.PEER_TELEMETRY_OWNED_ENV: "1"}]
+    records = _readback(root)
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        assert len(records) == 1
+        assert records[0]["event"]["action"] == "create"
+    else:
+        assert records == []
+
+
+def test_native_command_clears_inherited_handoff_marker_and_peer_launch_forwards_scoped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    from agent_pull_requests import _peer_launch, native_command
+
+    seen_envs: list[dict[str, str]] = []
+
+    def _fake_owned(
+        argv: list[str], *, env: dict[str, str], **_: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        seen_envs.append(dict(env))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(native_command, "run_caller_owned", _fake_owned)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    # 1. Unadmitted Pull Requests clears an inherited `1` marker.
+    monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: tmp_path / "missing")
+    monkeypatch.setenv(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV, "1")
+    assert _run(
+        monkeypatch, ["create", "--json"],
+        lambda: (native_command.run_command(["wt", "create-pr"], timeout=5.0), 0)[1],
+    ) == 0
+    assert consumer_telemetry.PEER_TELEMETRY_OWNED_ENV not in seen_envs[-1]
+
+    # 2. Admitted Pull Requests replaces an inherited `0` marker with `1`.
+    _admit(tmp_path, monkeypatch)
+    monkeypatch.setenv(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV, "0")
+    assert _run(
+        monkeypatch, ["create", "--json"],
+        lambda: (native_command.run_command(["wt", "create-pr"], timeout=5.0), 0)[1],
+    ) == 0
+    assert seen_envs[-1].get(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV) == "1"
+
+    # 3. Managed peer_launch forwards the marker ONLY for agent-pull-requests -> agent-worktrees.
+    wt_ctx = {
+        "pluginId": "agent-worktrees",
+        "installReceipt": str(tmp_path / "install.json"),
+        "payloadRoot": str(tmp_path / "payload"),
+        "pluginRoot": str(tmp_path / "plugin"),
+        "marketplaceId": "mkt",
+    }
+    inherited = {
+        "AGENT_WORKTREES_INTERNAL_PR_PEER": "1",
+        "AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED": "1",
+        "AGENT_WORKTREES_UNRELATED": "strip-me",
+    }
+    fwd = _peer_launch.peer_environment(wt_ctx, inherited, owner="agent-pull-requests")
+    assert fwd.get("AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED") == "1"
+    assert fwd.get("AGENT_WORKTREES_INTERNAL_PR_PEER") == "1"
+    assert "AGENT_WORKTREES_UNRELATED" not in fwd
+
+    other_owner = _peer_launch.peer_environment(wt_ctx, inherited, owner="agent-bridge")
+    assert "AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED" not in other_owner
+    assert "AGENT_WORKTREES_INTERNAL_PR_PEER" not in other_owner
 
 
 def test_shipped_console_and_module_entrypoints_wire_telemetry(

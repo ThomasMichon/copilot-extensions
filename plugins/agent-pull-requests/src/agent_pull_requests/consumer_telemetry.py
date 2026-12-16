@@ -29,7 +29,7 @@ PEER_TELEMETRY_OWNED_ENV = "AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED"
 _UNSET = object()
 _validated_state_root: ContextVar[Any] = ContextVar("apr_telemetry_state_root", default=_UNSET)
 _instrumented_run: ContextVar[bool] = ContextVar("apr_telemetry_instrumented", default=False)
-_admitted_route_cache: ContextVar[bool | None] = ContextVar("apr_telemetry_admitted", default=None)
+_admitted_owner_cache: ContextVar[Any] = ContextVar("apr_telemetry_owner", default=_UNSET)
 
 #: Canonical observed author-side verbs -> closed ``action`` enum value.
 _VERBS: dict[str, str] = {
@@ -101,15 +101,20 @@ def install_dir() -> Path:
 
 
 def note_validated_invocation(invocation: Any) -> None:
-    """Record the already-validated installation state root for this invocation.
+    """Record the already-validated installation state root for an instrumented run.
 
-    Avoids re-running ``WatchInvocation.capture()`` (which re-walks and hashes
-    the managed runtime snapshot) when checking for ``consumer-telemetry.json``.
+    Reads ``invocation.installation.state_root`` directly from the existing
+    capture without re-validating receipts or calling ``fresh_installation()``,
+    and skips all work for uninstrumented commands.
     """
-    from .master_cli import installation_state_root
-
-    _validated_state_root.set(installation_state_root(invocation))
-    _admitted_route_cache.set(None)
+    if not _instrumented_run.get():
+        return
+    installation = getattr(invocation, "installation", None)
+    state_root = getattr(installation, "state_root", None)
+    _validated_state_root.set(state_root)
+    if _admitted_owner_cache.get() is _UNSET:
+        return
+    # Never invalidate an owner that already admitted a route for this invocation.
 
 
 def _resolve_policy_dir() -> Path | None:
@@ -132,26 +137,47 @@ def _resolve_policy_dir() -> Path | None:
     return install_dir()
 
 
-def has_admitted_route() -> bool:
-    """True iff this invocation's policy directory admits an active command route."""
-    cached = _admitted_route_cache.get()
-    if cached is not None:
+def _resolve_owner() -> Any:
+    """Snapshot and cache one ``FiniteOwner`` admission for the whole invocation.
+
+    Caches absent, refused, and disabled results as ``None`` so a mid-command
+    config change cannot split Worktrees suppression from Pull Requests delivery.
+    Starting the owner snapshots ``.agent-telemetry/config.json`` without
+    spawning a receiver subprocess until ``emit()`` runs at exit.
+    """
+    cached = _admitted_owner_cache.get()
+    if cached is not _UNSET:
         return cached
-    admitted = False
+    owner: Any = None
     try:
-        from process_telemetry.command_config import select
-        from process_telemetry.finite_owner import load_policy, validate_policy
+        from process_telemetry.finite_owner import FiniteOwner
 
         policy_dir = _resolve_policy_dir()
         if policy_dir is not None:
-            policy = load_policy(policy_dir)
-            if isinstance(policy, dict):
-                root = validate_policy(policy)
-                admitted = select(root).state == "active"
+            candidate = FiniteOwner.from_directory(
+                policy_dir, source=SOURCE, source_schema=SOURCE_SCHEMA,
+            )
+            if not candidate.legacy and candidate.refusal is None:
+                started = candidate.start()
+                if started.active:
+                    owner = started
+                else:
+                    started.close()
     except Exception:
-        admitted = False
-    _admitted_route_cache.set(admitted)
-    return admitted
+        if owner is not None:
+            try:
+                owner.close()
+            except Exception:
+                pass
+        owner = None
+    _admitted_owner_cache.set(owner)
+    return owner
+
+
+def has_admitted_route() -> bool:
+    """True iff this invocation has a snapshotted active telemetry route."""
+    owner = _resolve_owner()
+    return bool(owner is not None and owner.active)
 
 
 def peer_telemetry_env() -> dict[str, str]:
@@ -273,20 +299,12 @@ def record(
 
 
 def _offer(event: dict[str, Any]) -> None:
-    """Admit, offer and close within the contract's bounded shutdown; fail open."""
+    """Emit through the invocation's snapshotted owner and close; fail open."""
     owner: Any = None
     try:
-        from process_telemetry.finite_owner import FiniteOwner
-
-        policy_dir = _resolve_policy_dir()
-        if policy_dir is None:
+        owner = _resolve_owner()
+        if owner is None:
             return
-        candidate = FiniteOwner.from_directory(
-            policy_dir, source=SOURCE, source_schema=SOURCE_SCHEMA,
-        )
-        if candidate.legacy or candidate.refusal is not None:
-            return
-        owner = candidate.start()
         owner.emit(event)
     except Exception:
         pass
@@ -309,7 +327,7 @@ def instrument(main: Callable[[], int]) -> Callable[[], int]:
         code, interrupted = 1, False
         state_tok = _validated_state_root.set(_UNSET)
         inst_tok = _instrumented_run.set(True)
-        adm_tok = _admitted_route_cache.set(None)
+        owner_tok = _admitted_owner_cache.set(_UNSET)
         try:
             result = main()
             code = _exit_code(result)
@@ -334,6 +352,6 @@ def instrument(main: Callable[[], int]) -> Callable[[], int]:
             finally:
                 _validated_state_root.reset(state_tok)
                 _instrumented_run.reset(inst_tok)
-                _admitted_route_cache.reset(adm_tok)
+                _admitted_owner_cache.reset(owner_tok)
 
     return run
