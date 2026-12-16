@@ -249,6 +249,8 @@ def test_accepted_answer_survives_registration_cleanup_and_database_reopen(
     admitted = api.client.post(BASE + "/answers", json=answer()).json()
     answer_id = admitted["answer_id"]
     original = dict(api.db.execute_read("SELECT * FROM live_messages")[0])
+    registration = api.db.get_live_session_exact("native-1")
+    assert registration is not None and registration["status"] == "live"
     if cleanup == "deregister":
         assert api.db.deregister_live_session("native-1")
     elif cleanup == "takeover":
@@ -261,10 +263,21 @@ def test_accepted_answer_survives_registration_cleanup_and_database_reopen(
             now=time.time() + 1000, stale_seconds=1, purge_seconds=1,
             pid_alive=lambda _: False,
         )
+    after_cleanup = api.db.get_live_session_exact("native-1")
+    if cleanup == "deregister":
+        assert after_cleanup is None
+    elif cleanup == "takeover":
+        assert after_cleanup is not None and after_cleanup["status"] == "taken-over"
+    elif cleanup == "wedged":
+        assert after_cleanup is not None and after_cleanup["status"] == "expired"
+    else:
+        assert after_cleanup is None or after_cleanup["status"] == "expired"
+    assert dict(api.db.execute_read("SELECT * FROM live_messages")[0]) == original
     reopened = Database(api.db.db_path)
     api.state.db = reopened
     api.state.live_questions = LiveQuestions()
     try:
+        assert reopened.get_live_session_exact("native-1") == after_cleanup
         assert dict(reopened.execute_read("SELECT * FROM live_messages")[0]) == original
         outcome = api.client.get(BASE + f"/answers/{answer_id}").json()
         assert outcome["answer_id"] == answer_id and outcome["state"] == "in_flight"

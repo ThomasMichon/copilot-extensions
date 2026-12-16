@@ -106,6 +106,12 @@ renames cannot silently update the consumer assertion.
 The retained/current probe-selection regressions pass (seven cases); all five
 touched Python files pass strict Linux and Windows type targets.
 
+The four imported retention cases now also assert the actual registration
+transition (deleted, taken-over or expired), before reopening the database,
+alongside byte-for-byte queued-answer preservation. A no-op sweep cannot
+satisfy those witnesses. The affected selection still passes 175 cases in
+25.10 seconds; all six touched Python files pass both strict type targets.
+
 ## Next acceptance
 
 The three fixture failures and two import errors are corrected in the bounded
