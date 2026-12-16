@@ -317,6 +317,7 @@ async def test_candidate_lifetime_settles_optional_writer(
         db_path=str(db.db_path), enable_credential_relay=False,
         consumer_telemetry_harnesses={"caller": str(tmp_path)},
     )
+    (tmp_path / "hosts").mkdir()
     manager = session_manager_from_config(
         db, cfg, session_host_state_dir=str(tmp_path / "hosts"),
         read_only_rehydrate=True, private_legacy_runtime=True,
