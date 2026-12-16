@@ -407,7 +407,11 @@ def slot_binstubs(
         + "    exit $LASTEXITCODE\n"
         + "}\n"
         # Native stderr must not terminate a caller that redirects it; the
-        # application's exit status is the contract.
+        # application's exit status is the contract. Prepend the venv bin dir
+        # (matching uv run) and seed LASTEXITCODE nonzero so a failed process
+        # start never inherits the caller's prior zero exit status.
+        + "$env:PATH = (Split-Path -Parent $python) + [IO.Path]::PathSeparator + $env:PATH\n"
+        + "$global:LASTEXITCODE = 1\n"
         + "$ErrorActionPreference = 'Continue'\n"
         + PIPELINE_INPUT_CAPABILITY + "\n"
         "if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
@@ -423,6 +427,7 @@ def slot_binstubs(
         'for %%I in ("%~dp0.") do set "SLOT=%%~fI"\r\n'
         + "".join(f'set "{key}="\r\n' for key in _CLEAR)
         + cmd_removal + cmd_prepare
+        + 'set "PATH=%SLOT%\\.venv\\Scripts;%PATH%"\r\n'
         + _CMD_SLOT_PYCACHE
         + 'if not defined _PYCACHE goto run_no_cache\r\n'
         + f'"%SLOT%\\.venv\\Scripts\\python.exe" -I -X utf8 -X "pycache_prefix=%_PYCACHE%" {cmd_app_target} %*\r\n'
@@ -442,6 +447,9 @@ def slot_binstubs(
         'if [ ! -f "$_python" ]; then\n'
         '    _python="$_slot_posix/.venv/Scripts/python.exe"\n'
         'fi\n'
+        '_venv_bin=$(dirname -- "$_python")\n'
+        'PATH="${_venv_bin}${PATH:+:$PATH}"\n'
+        'export PATH\n'
         + _SH_SLOT_PYCACHE +
         "if command -v cygpath >/dev/null 2>&1; then\n"
         '    slot=$(cygpath -w "$slot") || exit\n'

@@ -3511,6 +3511,25 @@ def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_n
         assert code == 127, output
         assert not lines, output
 
+    # A corrupt/unstartable staged interpreter must fail nonzero rather than
+    # leaking a caller's prior zero $LASTEXITCODE.
+    broken_slot = tmp_path / "broken" / "versions" / "1.0.0"
+    (broken_slot / ".venv" / ("Scripts" if os.name == "nt" else "bin")).mkdir(parents=True)
+    (broken_slot / "uv.lock").write_text("", encoding="utf-8")
+    (broken_slot / ".venv" / "pyvenv.cfg").write_text("", encoding="utf-8")
+    broken_py = broken_slot / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    broken_py.write_text("not-an-executable", encoding="utf-8")
+    broken_launcher = broken_slot / "fixture-app.ps1"
+    broken_launcher.write_text(
+        slot_binstubs("fixture-app", "fixture_app")["fixture-app.ps1"], encoding="utf-8", newline="",
+    )
+    code, lines, output = run(
+        f"$global:LASTEXITCODE = 0; & {quote(broken_launcher)} status 2>$null; exit $LASTEXITCODE",
+        missing,
+    )
+    assert code != 0, output
+    assert not lines, output
+
 
 def test_existing_launcher_is_not_partially_overwritten(tmp_path: Path) -> None:
     (tmp_path / "install.cmd").write_text("retained", encoding="utf-8")
@@ -3757,6 +3776,29 @@ def test_qualification_accepts_slot_external_pycache_and_refuses_unprefixed(
     assert ok.returncode == 0, ok.stdout + ok.stderr
     facts = json.loads(ok.stdout)
     assert facts["no_bc"] is False and facts["prefix"] == cache_arg
+    assert not list((slot / ".venv").rglob("*.pyc"))
+
+    # Also exercise qualification and venv PATH prepending end-to-end through the
+    # generated slot launcher itself (matching service status/ensure/stop).
+    (slot / "agent-ssh-service.py").write_text(
+        "import importlib.util, json, os, pathlib, sys\n"
+        "slot = pathlib.Path(sys.prefix).parent\n"
+        "spec = importlib.util.spec_from_file_location('q', slot / 'install.py')\n"
+        "api = importlib.util.module_from_spec(spec)\n"
+        "sys.modules['q'] = api\n"
+        "spec.loader.exec_module(api)\n"
+        "res = api.qualify_installed_application(\n"
+        "    slot, component='ssh-service', command='agent-ssh-service', entry_point='fixture_app:cli',\n"
+        ")\n"
+        "first_path = os.environ.get('PATH', '').split(os.pathsep)[0]\n"
+        "print(json.dumps({'slot': str(res.slot), 'no_bc': sys.dont_write_bytecode, 'first_path': first_path}))\n",
+        encoding="utf-8",
+    )
+    via_launcher = invoke(slot / ("agent-ssh-service" + extension), [], caller, environment)
+    assert via_launcher.returncode == 0, via_launcher.stdout + via_launcher.stderr
+    launched = json.loads(via_launcher.stdout)
+    assert launched["no_bc"] is False
+    assert Path(launched["first_path"]).samefile(Path(python).parent)
     assert not list((slot / ".venv").rglob("*.pyc"))
 
     # Unprefixed writable execution and wrong external prefix must still be refused.
