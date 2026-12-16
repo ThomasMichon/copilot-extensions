@@ -4163,8 +4163,8 @@ function Invoke-Update {
     # daemon is running -- activation always cuts over automatically (no opt-in).
     # It hands off via the installer-internal `agent_bridge deploy` seam (new
     # daemon on a fresh port -> flip routing -> drain + retire the old), so a live
-    # dispatch is never collapsed; it falls back to the classic stop-and-swap only
-    # when the cutover can't run or fails.
+    # dispatch is never collapsed. An unconfirmed cutover fails without a
+    # stop-and-swap fallback or success summary.
     #
     # Legacy layout: the venv is updated IN PLACE, so cutover requires the venv to
     # already exist (we must not rebuild python.exe under a running daemon).
@@ -4348,19 +4348,8 @@ function Invoke-Update {
         # Give the cutover a generous health window: a cold fresh-build first start
         # (even after the warm-up above) can outlast the 60s deploy default, which
         # is tuned for warm standalone cutovers -- see #864.
-        if ($RequireGracefulCutover) {
-            Invoke-RequiredGracefulCutover
-        } else {
-            & $LinkPython -m agent_bridge deploy --force --health-timeout 180 2>&1 | ForEach-Object { Write-Host "  $_" }
-        }
-        if ($RequireGracefulCutover -or $LASTEXITCODE -eq 0) {
-            Write-Ok 'Cutover complete (zero-downtime)'
-        } else {
-            Write-Warn 'Cutover failed -- falling back to a stop-and-restart swap'
-            if (Invoke-UpdateDrainStop -Signature $predecessorSignature -TimeoutSec 30) {
-                Invoke-UpdateStart -Signature $predecessorSignature | Out-Null
-            }
-        }
+        Invoke-RequiredGracefulCutover
+        Write-Ok 'Cutover complete (zero-downtime)'
     } else {
         Invoke-UpdateStart -Signature $predecessorSignature | Out-Null
     }

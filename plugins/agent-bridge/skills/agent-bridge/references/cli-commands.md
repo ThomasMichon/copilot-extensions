@@ -770,8 +770,9 @@ agent-bridge deploy --recover # heal a prior aborted cutover, then exit -- marke
 ```
 
 The installer `update` path performs graceful cutover automatically when a live
-daemon is running and the new slot differs from the active slot; it falls back
-to drain/stop/start only if cutover cannot run or fails. `AGENT_BRIDGE_ZERO_DOWNTIME`
+daemon is running and the new slot differs from the active slot. This selected
+cutover is non-forcing and must confirm serving readiness; failure does not
+fall back to drain/stop/start or report update completion. `AGENT_BRIDGE_ZERO_DOWNTIME`
 is accepted for compatibility but is no longer an opt-in switch.
 
 ```bash

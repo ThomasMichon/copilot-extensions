@@ -634,7 +634,7 @@ for the compatibility, cwd and acceptance boundaries.
 | `stamp` | Fast first-install path: snapshot the payload and write the self-provisioning binstub; defers venv/service work to first use. |
 | `provision` | First-use path invoked by the binstub when no runtime slot exists; equivalent to a full install from the stamped snapshot. When a runtime already exists, it reconciles only the Windows scheduled task without rebuilding the slot or restarting the daemon. A never-ran S4U task automatically enters the self-elevating repair path; routine `update` never rewrites it. |
 | `install` | Full deploy: versioned venv slot, package/libs, binstub, service, manifest |
-| `update` | Build/verify a new versioned slot, activate it, then perform installer-driven graceful cutover when a daemon is live; falls back to drain/stop/start on failure. |
+| `update` | Build/verify a new versioned slot, activate it, then require verified non-forcing graceful cutover when a daemon is live; failed cutover returns failure without a stop/start fallback. |
 | `start` | Start the service (`--passive` for a cutover spare -- see below) |
 | `stop` | Stop the service |
 | `status` | Show service status |
@@ -1183,9 +1183,12 @@ running and the new versioned slot differs from the active slot:
 - Atomically activate the new slot (`current-version` / stable `venv` link).
 - Invoke the internal `agent-bridge deploy` seam to start the new daemon
   passive, flip the routing table, drain the old daemon, and retire it.
-- If cutover cannot run or fails, fall back to drain/stop/start. The drain grace
-  is controlled by `AGENT_BRIDGE_DRAIN_TIMEOUT` (120s default on the classic
-  path; 300s default for the deploy seam).
+- A selected cutover must confirm a verified live predecessor and successful
+  serving readiness through the existing guarded deploy path. Failure returns
+  nonzero without fallback stop/start, garbage collection or a completed-update
+  summary; installed runtime selection may already have changed. The drain grace
+  is controlled by `AGENT_BRIDGE_DRAIN_TIMEOUT` (300s default for the POSIX deploy
+  seam). Non-cutover classic paths retain their existing behavior.
 
 `AGENT_BRIDGE_ZERO_DOWNTIME` is still accepted by installers for compatibility
 but no longer enables a separate mode.
@@ -1193,7 +1196,7 @@ but no longer enables a separate mode.
 **Redeploying the daemon that hosts your own driving session — prefer a detached
 installer.** A Session Host lets the Copilot child survive a frontend restart,
 but the installer is still changing the service that carries its own control
-path and may fall back to classic drain/stop/start. For manual updates from a
+path. For manual updates from a
 bridge-hosted agent, run the installer detached and read progress from a logfile:
 
 ```bash

@@ -2891,10 +2891,9 @@ do_update() {
     #     Restart=on-failure never resurrects it; the detached survivor serves and
     #     the refreshed unit starts the new slot at next boot (the POSIX twin of
     #     Windows conhost detaching the daemon from its Scheduled Task).
-    #   - Fallback (drain-then-swap): when a cutover cannot run or fails, drain
-    #     in-flight work for a grace window, then stop/reinstall/start -- no active
-    #     turn is hard-killed up to the drain timeout, though a brief API-unavailable
-    #     window remains. (AGENT_BRIDGE_ZERO_DOWNTIME is still ACCEPTED as a
+    #   - Classic (drain-then-swap): retained only when no cutover was selected.
+    #     A failed cutover never falls back to stopping the predecessor.
+    #     (AGENT_BRIDGE_ZERO_DOWNTIME is still ACCEPTED as a
     #     deprecated no-op so existing callers don't break.)
     #
     # Versioned layout: the new version builds into its OWN slot, so cutover no
@@ -2995,17 +2994,8 @@ do_update() {
         _step "Forwarded host bridge route still active -- not starting a local daemon"
     elif [[ "$cutover" == true ]]; then
         _step "Zero-downtime cutover (agent-bridge deploy)..."
-        if [[ "${REQUIRE_GRACEFUL_CUTOVER:-0}" -eq 1 ]]; then
-            _required_graceful_cutover || return 1
-        elif _bridge_cli deploy \
-                --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}"; then
-            _ok "Cutover complete -- new daemon active, old retired"
-        else
-            _warn "Cutover failed -- falling back to drain/stop/start"
-            if _update_lifecycle_drain_stop "$predecessor_signature" 30; then
-                _update_lifecycle_start "$predecessor_signature" "Starting service..." || true
-            fi
-        fi
+        _required_graceful_cutover || return 1
+        _ok "Cutover complete -- new daemon active, old retired"
     else
         _update_lifecycle_start "$predecessor_signature" "Starting service..." || true
     fi

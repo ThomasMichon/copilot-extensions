@@ -252,8 +252,11 @@ install.sh update     # Linux/WSL
 
 The `update` action builds the new versioned slot, verifies imports, updates the
 binstub/service manifest, and if a daemon is already live performs the
-installer-driven graceful cutover (falling back to drain/stop/start only on
-failure).
+installer-driven, non-forcing graceful cutover. It uses the existing verified
+live-predecessor/readiness path. Failed or unconfirmed cutover returns failure
+without a drain/stop/start fallback, garbage collection or `Update complete`.
+Runtime selection may already have changed; failure does not imply rollback
+of the installed slot. Cold-start and non-cutover legacy paths are unchanged.
 
 For an explicitly authorized recovery that must not stop active work, use
 `install.sh update --require-graceful-cutover` or

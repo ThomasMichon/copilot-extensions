@@ -1,4 +1,4 @@
-"""Execute opt-in installer cutover branches without controlling host services."""
+"""Execute guarded installer cutover branches without controlling host services."""
 
 from __future__ import annotations
 
@@ -22,8 +22,14 @@ def _function(shell: str, name: str) -> str:
 
 
 def _shell_executable(shell: str) -> str:
+    if shell == "sh" and os.name == "nt":
+        git = shutil.which("git")
+        bash = Path(git).parent.parent / "bin" / "bash.exe" if git else None
+        if bash is None or not bash.is_file():
+            pytest.skip("Git Bash is unavailable in this environment")
+        return str(bash)
     executable = shutil.which("bash" if shell == "sh" else "pwsh")
-    if not executable or (shell == "sh" and os.name == "nt"):
+    if not executable:
         pytest.skip(f"{shell} is unavailable in this environment")
     return executable
 
@@ -36,7 +42,7 @@ def _run(
     path.write_text(script, encoding="utf-8")
     prefix = [] if shell == "sh" else ["-NoProfile", "-NonInteractive", "-File"]
     return subprocess.run(
-        [executable, *prefix, str(path), *args], capture_output=True, text=True,
+        [executable, *prefix, path.as_posix(), *args], capture_output=True, text=True,
         timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
 
@@ -66,10 +72,17 @@ def _helper_script(tmp_path: Path, shell: str, output: str, rc: int) -> str:
     _shell_executable(shell)
     if shell == "sh":
         (tmp_path / "bin").mkdir(exist_ok=True)
-        (tmp_path / "bin" / "python").symlink_to(sys.executable)
+        python = tmp_path / "bin" / "python"
+        if os.name == "nt":
+            python.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} \"$@\"\n",
+                encoding="utf-8",
+            )
+        else:
+            python.symlink_to(sys.executable)
         return "\n".join([
             "set -euo pipefail",
-            f"VENV_DIR={shlex.quote(str(tmp_path))}",
+            f"VENV_DIR={shlex.quote(tmp_path.as_posix())}",
             '_ok() { :; }; _fail() { echo "$1"; }',
             f'_bridge_cli() {{ [[ "$*" == "deploy --require-live-predecessor --json --health-timeout 180 --drain-timeout 300" ]] || return 99; printf "%s" {shlex.quote(output)}; return {rc}; }}',
             _function(shell, "_required_graceful_cutover"),
@@ -98,6 +111,7 @@ def test_helper_checks_shell_before_creating_files(
     module = sys.modules[__name__]
     if unavailable == "windows":
         monkeypatch.setattr(module, "os", SimpleNamespace(name="nt"))
+        monkeypatch.setattr(shutil, "which", lambda _: None)
     else:
         monkeypatch.setattr(shutil, "which", lambda _: None)
     before = set(tmp_path.iterdir())
@@ -138,7 +152,7 @@ def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> st
             'VENV_DIR="$INSTALL_DIR"',
             f"REQUIRE_GRACEFUL_CUTOVER={int(strict)}; VERSIONED_RUNTIME={0 if outcome == 'legacy' else 1}",
             "SRC_VERSION=2; _RUNTIME_CONSTRUCTION_REUSE=0; SYSTEMD_UNIT=test",
-            "_step() { :; }; _ok() { :; }; _skip() { :; }; _warn() { echo \"$1\"; }; _fail() { echo \"$1\"; }",
+            "_step() { :; }; _ok() { echo \"$1\"; }; _skip() { :; }; _warn() { echo \"$1\"; }; _fail() { echo \"$1\"; }",
             "_ensure_uv() { :; }; _ensure_uv_index() { :; }; _downgrade_guard() { :; }",
             "_require_install_lock() { echo locked; }; _exit_install_lock() { echo unlocked; }",
             "_payload_unchanged_since_admission() { :; }",
@@ -169,7 +183,7 @@ def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> st
         f"$VersionedRuntime = ${str(outcome != 'legacy').lower()}",
         "$script:RuntimeConstructionReuse = $false",
         f"$InstallDir = '{tmp_path}'; $SrcVersion = '2'; $VenvPython = 'FakePython'; $LinkPython = 'FakePython'",
-        "function Write-Step { param($m) }; function Write-Ok { param($m) }; function Write-Skip { param($m) }",
+        "function Write-Step { param($m) }; function Write-Ok { param($m) Write-Host $m }; function Write-Skip { param($m) }",
         "function Write-Warn { param($m) Write-Host $m }; function Write-Fail { param($m) Write-Host $m }",
         "function Ensure-Uv { return $true }; function Enter-InstallLock { Write-Host locked; return $true }",
         "function Initialize-BridgeBootstrapPython {}",
@@ -208,12 +222,14 @@ def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> st
 @pytest.mark.parametrize("shell", ["sh", "ps1"])
 @pytest.mark.parametrize("strict", [False, True])
 @pytest.mark.parametrize("outcome", ["success", "failed", "stopped", "forward", "same-slot", "legacy", "complete"])
-def test_update_preserves_required_cutover_and_legacy_fallback(
+def test_update_preserves_required_cutover_without_fresh_slot_fallback(
     tmp_path: Path, shell: str, strict: bool, outcome: str,
 ) -> None:
     result = _run(tmp_path, shell, _update_script(tmp_path, shell, strict, outcome))
     output = result.stdout + result.stderr
-    refused = strict and outcome in {"failed", "stopped", "forward", "same-slot", "legacy"}
+    refused = outcome == "failed" or (
+        strict and outcome in {"stopped", "forward", "same-slot", "legacy"}
+    )
     assert (result.returncode != 0) is refused, output
     if strict:
         assert "UNSAFE-" not in output, output
@@ -223,8 +239,11 @@ def test_update_preserves_required_cutover_and_legacy_fallback(
                 assert "built" not in result.stdout.splitlines(), output
         else:
             assert "strict-cutover" in output
-    elif outcome == "failed":
-        assert "UNSAFE-STOP" in output and "UNSAFE-START" in output, output
+    elif outcome in {"failed", "success"}:
+        assert "strict-cutover" in output and "UNSAFE-" not in output, output
+    if outcome == "failed":
+        assert "Update complete" not in output
+        assert "gc" not in result.stdout.splitlines()
     if "marked" in result.stdout.splitlines():
         assert "cleared" in output, output
 
