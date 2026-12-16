@@ -4149,14 +4149,24 @@ This is the required layering, not a qualification of current cold-entry paths.
 - Retain the selected interpreter/version in construction inputs and normal
   runtime records; create the package's isolated environment and use the
   existing uniform runtime resolver to choose the completed application
-  generation afterward. Every app launcher invokes PATH `uv` with that
-  generation's declared project/environment inputs and delegates interpreter
-  selection to it. Never assume a Python installation path, reverse-engineer
-  `uv`'s storage layout or select Python from PATH, a launcher registry or a
-  sibling runtime. A discovered path recorded as evidence is not a hardcoded
-  deployment location. Different projects can use different versions;
-  compatible managed base installations may be shared without sharing mutable
-  package environments.
+  generation afterward. Slot-local `install` and external `uninstall` entries
+  invoke PATH `uv` with that generation's declared project/environment inputs
+  and `--managed-python` (`install` also precompiles `.venv` bytecode with
+  `--compile-bytecode` into the slot-scoped external
+  `<app_root>/cache/python/<slot>` prefix, skipping `--compile-bytecode` only
+  on Windows slot paths of 220+ characters where `uv`'s worker `cwd` would
+  exceed `MAX_PATH`). Ordinary staged app launchers verify `uv.lock`,
+  `.venv/pyvenv.cfg`, and the staged slot `.venv` interpreter, then execute
+  that slot `.venv` interpreter directly with `-I -X utf8` and the same
+  slot-scoped `-X pycache_prefix=...` (falling back to `-B` outside a
+  `versions/` parent, and falling back to `uv run --no-sync` in PowerShell
+  only for Windows executable paths of 250+ characters where `.NET
+  Process.Start` enforces `MAX_PATH`). Never assume a system Python path,
+  reverse-engineer `uv`'s storage layout or select Python from PATH, a
+  launcher registry or a sibling runtime. A discovered path recorded as
+  evidence is not a hardcoded deployment location. Different projects can use
+  different versions; compatible managed base installations may be shared
+  without sharing mutable package environments.
 - Read-only status/discovery and ordinary launch use already-prepared
   environments only. Missing environments produce an actionable setup result,
   not a download, implicit repair or fallback to ambient Python. Explicit

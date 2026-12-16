@@ -103,11 +103,15 @@ def test_emitted_launchers_follow_interpreter_abi_not_host_machine(
     assert (application / ".python-version").read_text(encoding="utf-8") == (
         f"{implementation or 'cpython'}-3.13.0-windows-{target}-none\n"
     )
-    for name in ("fixture-app.ps1", "fixture-app.cmd", "fixture-app.sh",
-                 "install.ps1", "install.cmd", "install.sh"):
+    for name in ("install.ps1", "install.cmd", "install.sh"):
         launcher = (application / name).read_text(encoding="utf-8")
         assert f"cpython-3.13.0-windows-{target}-none" in launcher
+        assert "--compile-bytecode" in launcher
         assert "--python-platform" not in launcher
+    for name in ("fixture-app.ps1", "fixture-app.cmd", "fixture-app.sh"):
+        launcher = (application / name).read_text(encoding="utf-8")
+        assert "--python-platform" not in launcher
+        assert ".venv" in launcher
     constraints = next(
         line.removeprefix("environments = ")
         for line in (application / "pyproject.toml").read_text(encoding="utf-8").splitlines()
@@ -3416,12 +3420,28 @@ def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_n
         pytest.skip(f"{host_name} is unavailable")
     app_root = tmp_path / "root" / "apps" / "fixture-app"
     slot = app_root / "versions" / "1.0.0"
-    (slot / ".venv" / "Scripts").mkdir(parents=True)
-    for name in ("uv.lock", ".venv/pyvenv.cfg", ".venv/Scripts/python.exe"):
-        (slot / name).write_text("", encoding="utf-8")
+    slot.mkdir(parents=True)
+    venv.EnvBuilder(with_pip=False).create(slot / ".venv")
+    (slot / "uv.lock").write_text("", encoding="utf-8")
+    site = (
+        slot / ".venv" / "Lib" / "site-packages"
+        if os.name == "nt"
+        else next((slot / ".venv" / "lib").glob("python*/site-packages"))
+    )
+    (site / "fixture_app.py").write_text(
+        "import json, sys\n"
+        "sys.stderr.write('routed child diagnostic\\n')\n"
+        "sys.stderr.flush()\n"
+        "stdin = sys.stdin.buffer.read().decode('utf-8').splitlines()\n"
+        "print(json.dumps({'args': sys.argv[1:], 'stdin': stdin}))\n"
+        "raise SystemExit(37)\n",
+        encoding="utf-8",
+    )
     (app_root / "current-version").write_text("1.0.0\n", encoding="utf-8")
     launcher = slot / "fixture-app.ps1"
     launcher.write_text(slot_binstubs("fixture-app", "fixture_app")["fixture-app.ps1"], encoding="utf-8", newline="")
+    installer = slot / "install.ps1"
+    installer.write_text(slot_binstubs("fixture-app", "fixture_app")["install.ps1"], encoding="utf-8", newline="")
     removal = tmp_path / "removal" / "fixture-app.ps1"
     removal.parent.mkdir()
     removal.write_text(
@@ -3434,23 +3454,7 @@ def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_n
         global_binstubs("fixture-app", "FIXTURE_APP_HOME", ".fixture-app", root=app_root)["fixture-app.ps1"],
         encoding="utf-8", newline="",
     )
-    fake = tmp_path / "bin"
-    fake.mkdir()
-    (fake / "fake_uv.py").write_text(
-        "import json, sys\n"
-        "sys.stderr.write('routed child diagnostic\\n')\n"
-        "sys.stderr.flush()\n"
-        "stdin = sys.stdin.buffer.read().decode('utf-8').splitlines()\n"
-        "print(json.dumps({'args': sys.argv[1:], 'stdin': stdin}))\n"
-        "raise SystemExit(37)\n",
-        encoding="utf-8",
-    )
-    if os.name == "nt":
-        (fake / "uv.cmd").write_text(f'@"{sys.executable}" "%~dp0fake_uv.py" %*\r\n', encoding="utf-8", newline="")
-    else:
-        (fake / "uv").write_text(f'#!/bin/sh\nexec "{sys.executable}" "$(dirname "$0")/fake_uv.py" "$@"\n', encoding="utf-8")
-        (fake / "uv").chmod(0o700)
-    environment = dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", ""))
+    environment = dict(os.environ)
     environment.pop("FIXTURE_APP_HOME", None)
 
     def quote(path: Path) -> str:
@@ -3489,12 +3493,18 @@ def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_n
         assert facts["stdin"] == []
         assert facts["args"][-1] == "status"
 
-    # Without uv the launcher must fail explicitly rather than report the caller's
-    # prior success, for both the application and its removal branch.
+    # Without uv on PATH, ordinary staged app execution still succeeds directly via
+    # the slot venv interpreter, while uv-backed install and removal branches fail
+    # explicitly with 127 rather than reporting the caller's prior success.
     empty = tmp_path / "empty"
     empty.mkdir()
     missing = dict(environment, PATH=str(empty))
-    for entry, argument in ((launcher, "status"), (removal, "uninstall")):
+    code, lines, output = run(
+        f"$global:LASTEXITCODE = 0; & {quote(launcher)} status 2>$null; exit $LASTEXITCODE", missing,
+    )
+    assert code == 37, output
+    assert len(lines) == 1 and json.loads(lines[0])["args"] == ["status"]
+    for entry, argument in ((installer, "--stage"), (removal, "uninstall")):
         code, lines, output = run(
             f"$global:LASTEXITCODE = 0; & {quote(entry)} {argument} 2>$null; exit $LASTEXITCODE", missing,
         )
@@ -3577,14 +3587,13 @@ def test_slot_binstubs_override_cross_drive_uv_cache_dir_and_preserve_same_drive
 
     for entry, runner in (
         (slot / "install.ps1", run_ps1),
-        (slot / "fixture-app.ps1", run_ps1),
         (slot / "install.cmd", run_cmd),
-        (slot / "fixture-app.cmd", run_cmd),
     ):
         # Unset -> app-local same-drive cache
         unset = runner(entry, None)
         assert os.path.normcase(unset["uv_cache_dir"]) == os.path.normcase(expected_app_cache)
         assert "--link-mode" in unset["args"] and "hardlink" in unset["args"]
+        assert "--compile-bytecode" in unset["args"]
 
         # Cross-drive ambient UV_CACHE_DIR -> overridden to app-local same-drive cache
         cross = runner(entry, cross_drive_cache)
@@ -3667,3 +3676,44 @@ def test_slot_binstubs_override_cross_drive_uv_cache_dir_and_preserve_same_drive
             assert len(lines) == 1, res.stdout + res.stderr
             sh_facts = cast(dict[str, Any], json.loads(lines[0]))
             assert os.path.normcase(sh_facts["uv_cache_dir"]) == os.path.normcase(expected)
+
+
+@pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
+def test_stage_precompiles_slot_bytecode_and_app_launcher_runs_venv_directly_without_uv(
+    application: tuple[Path, Path, Path, dict[str, str]], extension: str,
+) -> None:
+    """Staging precompiles .venv bytecode into <app>/cache/python/<slot>; CLI runs venv directly."""
+    root, slot, caller, environment = application
+    staged = invoke(slot / ("install" + extension), ["--stage"], caller, environment)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+
+    cache_dir = root / "cache" / "python" / slot.name
+    native_cache = Path("\\\\?\\" + str(cache_dir)) if os.name == "nt" else cache_dir
+    assert native_cache.is_dir(), f"expected precompiled bytecode dir: {cache_dir}"
+    fixture_pycs = [path for path in native_cache.rglob("*.pyc") if "fixture_app" in path.name]
+    assert fixture_pycs, f"expected fixture_app bytecode in {cache_dir}"
+    assert not list((slot / ".venv").rglob("*.pyc")), "bytecode must stay outside the immutable slot"
+    mtimes_before = {str(path): path.stat().st_mtime_ns for path in fixture_pycs}
+
+    # Strip uv from PATH and poison ambient PYTHONPYCACHEPREFIX; ordinary staged launch
+    # must still succeed directly through the slot .venv interpreter and reuse precompiled .pyc.
+    empty = caller / "no-uv-bin"
+    empty.mkdir()
+    poison_cache = caller / "ambient-pycache"
+    direct_env = dict(environment, PYTHONPYCACHEPREFIX=str(poison_cache))
+    if extension == ".sh":
+        # Keep POSIX shell utilities available while ensuring uv is absent.
+        _shell, utilities = _posix_shell()
+        direct_env["PATH"] = utilities
+    else:
+        direct_env["PATH"] = str(empty)
+    result = invoke(slot / ("fixture-app" + extension), ["probe-arg"], caller, direct_env)
+    assert result.returncode == 0, result.stdout + result.stderr
+    facts = json.loads(result.stdout)
+    assert facts["args"] == ["probe-arg"]
+    assert Path(facts["prefix"]).samefile(slot / ".venv")
+    assert not poison_cache.exists()
+    assert not list((slot / ".venv").rglob("*.pyc"))
+    mtimes_after = {str(path): path.stat().st_mtime_ns for path in fixture_pycs}
+    assert mtimes_after == mtimes_before
+
