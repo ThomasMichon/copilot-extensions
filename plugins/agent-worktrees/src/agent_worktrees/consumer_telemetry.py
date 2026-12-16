@@ -304,7 +304,7 @@ def _close_together(owners: list[Any]) -> None:
         thread.join()
 
 
-def _offer(event: dict[str, Any]) -> None:
+def _offer(event: dict[str, Any], *, suppress_lifecycle: bool = False) -> None:
     """Admit, offer and close within the contract's bounded shutdown; fail open.
 
     Pending sessionStart hook records ride along on their own admitted
@@ -319,7 +319,7 @@ def _offer(event: dict[str, Any]) -> None:
         from .config import install_dir
 
         root = install_dir()
-        lifecycle = _admitted(root, SOURCE_SCHEMA)
+        lifecycle = None if suppress_lifecycle else _admitted(root, SOURCE_SCHEMA)
         journal = root / HOOK_JOURNAL_DIRECTORY
         hooks = _admitted(root, HOOK_SOURCE_SCHEMA) if _hook_records_pending(journal) else None
         if lifecycle is not None:
@@ -349,13 +349,11 @@ def instrument(main: Callable[[], Any]) -> Callable[[], Any]:
         if observed is None:
             return main()
         kind, name = observed
-        if kind == "pr":
-            import os
+        import os
 
-            if os.environ.get("AGENT_WORKTREES_INTERNAL_PR_PEER", "").strip().lower() in (
-                "1", "true", "yes",
-            ):
-                return main()
+        suppress_pr = kind == "pr" and os.environ.get(
+            "AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED", "",
+        ).strip().lower() in ("1", "true", "yes")
         labels = sys.modules.get("agent_worktrees.pr_publication_labels")
         if labels is not None:
             # Only this invocation's own label outcome may be reported.
@@ -374,10 +372,13 @@ def instrument(main: Callable[[], Any]) -> Callable[[], Any]:
             raise
         finally:
             try:
-                _offer(record(
-                    kind, name, code=code, interrupted=interrupted,
-                    duration_ms=int((time.monotonic() - started) * 1000),
-                ))
+                _offer(
+                    record(
+                        kind, name, code=code, interrupted=interrupted,
+                        duration_ms=int((time.monotonic() - started) * 1000),
+                    ),
+                    suppress_lifecycle=suppress_pr,
+                )
             except BaseException:
                 # Delivery never replaces the command's own result or exception,
                 # including an interrupt or cancellation raised while offering.

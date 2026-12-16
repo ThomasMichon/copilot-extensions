@@ -957,11 +957,13 @@ def main(
         from .watch_invocation import WatchInvocation
         inv = WatchInvocation.capture(require_selected=False)
         return run_master_command(args, state_root=installation_state_root(inv))
+    from . import consumer_telemetry
     from .watch_invocation import WatchInvocation
     previous = _WATCH_INVOCATION
     _WATCH_INVOCATION = WatchInvocation.capture(
         require_selected=not (args.command == "serve" and args.passive_instance),
     )
+    consumer_telemetry.note_validated_invocation(_WATCH_INVOCATION)
     try:
         return cast(Callable[[argparse.Namespace], int], args.handler)(args)
     finally:

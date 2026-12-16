@@ -35,10 +35,15 @@ variable, repository, or current directory selects a root or receiver command.
 
 Each observed invocation (including project-routed `<repo> pull-requests <verb>`
 calls) offers exactly **one** closed record after its product work returns, then
-drains within the contract's bounded shutdown budget. Delegated internal peer
-calls into `agent-worktrees` carry `AGENT_WORKTREES_INTERNAL_PR_PEER=1`, which
-suppresses `agent-worktrees` PR telemetry so direct legacy usage and
-`agent-pull-requests` totals do not overlap. Receiver absence, failure,
+drains within the contract's bounded shutdown budget. When `agent-pull-requests`
+has an active admitted telemetry route, delegated Worktrees calls carry
+`AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED=1` (separate from
+`AGENT_WORKTREES_INTERNAL_PR_PEER=1`), suppressing Worktrees' duplicate PR
+lifecycle offer while still allowing Worktrees to drain its independent
+`hook.lifecycle.v1` journal. Upgrade orders: upgrading Worktrees before
+Pull Requests preserves Worktrees PR records until Pull Requests also admits a
+route; upgrading Pull Requests before Worktrees can emit from both sources when
+both routes are enabled until Worktrees updates. Receiver absence, failure,
 or refusal never alters command output or exit status.
 
 - `source`: `"agent-pull-requests"`

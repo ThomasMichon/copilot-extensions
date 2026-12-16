@@ -52,7 +52,9 @@ This plugin replaces the author-side PR command surface formerly housed under
   host injection is not installed HTTP adoption or principal-bound review evidence.
 - Optional [consumer telemetry command v1](docs/consumer-telemetry-command.md)
   emits content-free `pull_requests.lifecycle.v1` invocation records when
-  explicitly admitted by `~/.agent-pull-requests/consumer-telemetry.json`.
+  explicitly admitted by `consumer-telemetry.json` in the validated
+  installation state root (managed installs) or `~/.agent-pull-requests`
+  (legacy installs).
 
 ## Installation
 

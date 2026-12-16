@@ -96,6 +96,12 @@ def _run(monkeypatch: pytest.MonkeyPatch, argv: list[str], main: Any) -> int:
     (["comment", "--body", "hi", "--dry-run"], None),
     (["review", "--approve", "--dry-run"], None),
     (["create", "--help"], None),
+    (["status", "-hh"], None),
+    (["status", "-hhh"], None),
+    (["bar", "--", "--help"], None),
+    (["rounds", "--", "--help"], None),
+    (["bar", "--json", "--", "-h"], None),
+    (["rounds", "--json", "--", "-hh"], None),
     (["--project", "demo", "--help"], None),
     (["--version"], None),
     (["serve"], None),
@@ -149,6 +155,7 @@ def test_legacy_install_runs_unchanged_and_starts_nothing(
 
 @pytest.mark.parametrize("argv", [
     ["--help"], ["--version"], ["serve"],
+    ["status", "-hh"], ["bar", "--", "--help"], ["rounds", "--json", "--", "-h"],
     ["create", "--dry-run"], ["merge", "--dry-run"], ["merge", "--dr"],
     ["ready", "--dry-run"], ["nudge", "--dry-run"],
     ["comment", "--body", "hi", "--dry-run"], ["review", "--approve", "--dry-run"],
@@ -207,34 +214,63 @@ def test_policy_dir_prefers_validated_installation_state_root_and_refuses_invali
 ) -> None:
     from types import SimpleNamespace
 
-    from agent_pull_requests import master_cli, watch_invocation
+    from agent_pull_requests import watch_invocation
 
     legacy_dir = tmp_path / "legacy"
     managed_state = tmp_path / "managed-state"
     monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: legacy_dir)
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
 
+    # _resolve_policy_dir must NEVER re-run WatchInvocation.capture(); it reuses
+    # the validated state root recorded via note_validated_invocation().
     monkeypatch.setattr(
         watch_invocation.WatchInvocation, "capture",
-        classmethod(lambda cls, **_k: SimpleNamespace(fresh_installation=lambda: SimpleNamespace(state_root=managed_state))),
+        classmethod(lambda cls, **_k: (_ for _ in ()).throw(AssertionError("unexpected recapture"))),
     )
-    assert consumer_telemetry._resolve_policy_dir() == managed_state
+    tok = consumer_telemetry._validated_state_root.set(consumer_telemetry._UNSET)
+    try:
+        consumer_telemetry.note_validated_invocation(
+            SimpleNamespace(fresh_installation=lambda: SimpleNamespace(state_root=managed_state)),
+        )
+        assert consumer_telemetry._resolve_policy_dir() == managed_state
 
-    # When an explicit managed context fails validation, skip telemetry rather than using legacy.
-    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "invalid-context.json"))
-    monkeypatch.setattr(
-        watch_invocation.WatchInvocation, "capture",
-        classmethod(lambda cls, **_k: (_ for _ in ()).throw(PermissionError("invalid context"))),
-    )
-    assert consumer_telemetry._resolve_policy_dir() is None
+        # When COPILOT_EXTENSIONS_CONTEXT is set and validation never recorded a
+        # state root (e.g. failed validation), skip telemetry instead of using legacy.
+        monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(tmp_path / "invalid-context.json"))
+        consumer_telemetry._validated_state_root.set(consumer_telemetry._UNSET)
+        assert consumer_telemetry._resolve_policy_dir() is None
 
-    # When explicit context is set and yields no installation state root, also skip telemetry.
-    monkeypatch.setattr(
-        watch_invocation.WatchInvocation, "capture",
-        classmethod(lambda cls, **_k: SimpleNamespace(fresh_installation=None)),
-    )
-    monkeypatch.setattr(master_cli, "installation_state_root", lambda _inv: None)
-    assert consumer_telemetry._resolve_policy_dir() is None
+        consumer_telemetry.note_validated_invocation(SimpleNamespace(fresh_installation=None))
+        assert consumer_telemetry._resolve_policy_dir() is None
+    finally:
+        consumer_telemetry._validated_state_root.reset(tok)
+
+
+def test_peer_telemetry_env_only_signals_handoff_when_route_is_admitted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Unadmitted install: peer_telemetry_env stays empty so Worktrees keeps emitting.
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: tmp_path / "empty")
+    seen_unadmitted: list[dict[str, str]] = []
+
+    def _capture_unadmitted() -> int:
+        seen_unadmitted.append(consumer_telemetry.peer_telemetry_env())
+        return 0
+
+    assert _run(monkeypatch, ["create", "--json"], _capture_unadmitted) == 0
+    assert seen_unadmitted == [{}]
+
+    # Admitted install: peer_telemetry_env signals AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED=1.
+    _admit(tmp_path, monkeypatch)
+    seen_admitted: list[dict[str, str]] = []
+
+    def _capture_admitted() -> int:
+        seen_admitted.append(consumer_telemetry.peer_telemetry_env())
+        return 0
+
+    assert _run(monkeypatch, ["create", "--json"], _capture_admitted) == 0
+    assert seen_admitted == [{consumer_telemetry.PEER_TELEMETRY_OWNED_ENV: "1"}]
 
 
 def test_shipped_console_and_module_entrypoints_wire_telemetry(

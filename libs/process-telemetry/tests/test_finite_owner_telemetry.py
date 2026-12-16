@@ -177,15 +177,21 @@ def test_buffered_sink_immediate_offer_after_start_has_zero_contention() -> None
 
     from process_telemetry.buffer import BufferedSink
 
-    worker_entered = threading.Event()
+    first_iteration = threading.Event()
     delivered: list[dict[str, Any]] = []
 
     sink = BufferedSink(
         delivered.append,
-        on_start=worker_entered.set,
-    ).start()
+        on_iteration=first_iteration.set,
+    )
+    # Start the worker, then hold the queue lock while waiting for the worker
+    # to complete its first empty pass (on_iteration). This proves the empty
+    # idle path never acquires self._lock and therefore cannot contend with an
+    # immediate producer offer().
+    sink.start()
     try:
-        assert worker_entered.wait(timeout=2.0)
+        with sink._lock:
+            assert first_iteration.wait(timeout=2.0)
         result = sink.offer({"kind": "pr", "action": "create"})
         assert result == "accepted"
         assert sink.drain(0.25) is True

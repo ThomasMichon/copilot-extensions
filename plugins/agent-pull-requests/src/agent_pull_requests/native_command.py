@@ -66,6 +66,9 @@ def run_command(
         raise NativeCommandNotStarted("native observation budget expired before process admission")
     child_env = dict(os.environ if env is None else env)
     child_env.setdefault("AGENT_WORKTREES_INTERNAL_PR_PEER", "1")
+    from . import consumer_telemetry
+    for key, value in consumer_telemetry.peer_telemetry_env().items():
+        child_env.setdefault(key, value)
     return cast(
         subprocess.CompletedProcess[str],
         run_caller_owned(

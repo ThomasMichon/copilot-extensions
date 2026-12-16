@@ -14,14 +14,22 @@ offered (consumer-telemetry-command, ``pull_requests.lifecycle.v1``).
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from collections.abc import Callable
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
 SOURCE = "agent-pull-requests"
 SOURCE_SCHEMA = "pull_requests.lifecycle.v1"
+PEER_TELEMETRY_OWNED_ENV = "AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED"
+
+_UNSET = object()
+_validated_state_root: ContextVar[Any] = ContextVar("apr_telemetry_state_root", default=_UNSET)
+_instrumented_run: ContextVar[bool] = ContextVar("apr_telemetry_instrumented", default=False)
+_admitted_route_cache: ContextVar[bool | None] = ContextVar("apr_telemetry_admitted", default=None)
 
 #: Canonical observed author-side verbs -> closed ``action`` enum value.
 _VERBS: dict[str, str] = {
@@ -92,39 +100,86 @@ def install_dir() -> Path:
     return Path.home() / ".agent-pull-requests"
 
 
+def note_validated_invocation(invocation: Any) -> None:
+    """Record the already-validated installation state root for this invocation.
+
+    Avoids re-running ``WatchInvocation.capture()`` (which re-walks and hashes
+    the managed runtime snapshot) when checking for ``consumer-telemetry.json``.
+    """
+    from .master_cli import installation_state_root
+
+    _validated_state_root.set(installation_state_root(invocation))
+    _admitted_route_cache.set(None)
+
+
 def _resolve_policy_dir() -> Path | None:
     """Resolve the admission directory for this executing installation.
 
-    Managed installations load policy from their validated installation state
-    root; legacy invocations use :func:`install_dir`. If an explicit managed
-    installation context fails validation, return ``None`` rather than falling
-    back to the legacy directory.
+    Managed installations reuse the validated installation state root captured
+    before command dispatch. Legacy invocations (no ``COPILOT_EXTENSIONS_CONTEXT``)
+    use :func:`install_dir`. If an explicit managed context is set without a
+    validated state root, return ``None`` rather than falling back to legacy.
     """
-    import os
-
-    from .master_cli import installation_state_root
-    from .watch_invocation import WatchInvocation
-
-    try:
-        invocation = WatchInvocation.capture(require_selected=False)
-    except Exception:
-        return None
-    if invocation is not None:
-        state_root = installation_state_root(invocation)
-        if state_root is not None:
-            return state_root
+    recorded = _validated_state_root.get()
+    if recorded is not _UNSET:
+        if recorded is not None:
+            return recorded if isinstance(recorded, Path) else Path(str(recorded))
+        if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
+            return None
+        return install_dir()
     if os.environ.get("COPILOT_EXTENSIONS_CONTEXT"):
         return None
     return install_dir()
 
 
-def _help_or_version_requested(tokens: list[str]) -> bool:
+def has_admitted_route() -> bool:
+    """True iff this invocation's policy directory admits an active command route."""
+    cached = _admitted_route_cache.get()
+    if cached is not None:
+        return cached
+    admitted = False
+    try:
+        from process_telemetry.command_config import select
+        from process_telemetry.finite_owner import load_policy, validate_policy
+
+        policy_dir = _resolve_policy_dir()
+        if policy_dir is not None:
+            policy = load_policy(policy_dir)
+            if isinstance(policy, dict):
+                root = validate_policy(policy)
+                admitted = select(root).state == "active"
+    except Exception:
+        admitted = False
+    _admitted_route_cache.set(admitted)
+    return admitted
+
+
+def peer_telemetry_env() -> dict[str, str]:
+    """Return handoff env vars for delegated Worktrees calls during an instrumented run."""
+    if not _instrumented_run.get():
+        return {}
+    if has_admitted_route():
+        return {PEER_TELEMETRY_OWNED_ENV: "1"}
+    return {}
+
+
+def _is_help_token(token: str) -> bool:
+    if token in _HELP or token == "--version":
+        return True
+    if len(token) >= 2 and token.startswith("-") and not token.startswith("--") and set(token[1:]) == {"h"}:
+        return True
+    return len(token) >= 3 and "--help".startswith(token)
+
+
+def _help_or_version_requested(tokens: list[str], *, allow_passthrough_help: bool = False) -> bool:
+    seen_sep = False
     for token in tokens:
         if token == "--":
+            if allow_passthrough_help and not seen_sep:
+                seen_sep = True
+                continue
             break
-        if token in _HELP or token == "--version":
-            return True
-        if len(token) >= 3 and "--help".startswith(token):
+        if _is_help_token(token):
             return True
     return False
 
@@ -176,7 +231,7 @@ def classify(argv: list[str]) -> str | None:
         return None
     head = args[idx]
     rest = args[idx + 1:]
-    if _help_or_version_requested(rest):
+    if _help_or_version_requested(rest, allow_passthrough_help=head in ("bar", "rounds")):
         return None
     action: str | None
     if head == "pr-watch":
@@ -252,6 +307,9 @@ def instrument(main: Callable[[], int]) -> Callable[[], int]:
             return main()
         started = time.monotonic()
         code, interrupted = 1, False
+        state_tok = _validated_state_root.set(_UNSET)
+        inst_tok = _instrumented_run.set(True)
+        adm_tok = _admitted_route_cache.set(None)
         try:
             result = main()
             code = _exit_code(result)
@@ -273,5 +331,9 @@ def instrument(main: Callable[[], int]) -> Callable[[], int]:
             except BaseException:
                 # Delivery never replaces the command's own result or exception.
                 pass
+            finally:
+                _validated_state_root.reset(state_tok)
+                _instrumented_run.reset(inst_tok)
+                _admitted_route_cache.reset(adm_tok)
 
     return run
