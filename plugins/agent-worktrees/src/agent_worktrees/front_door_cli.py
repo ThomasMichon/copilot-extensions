@@ -152,12 +152,14 @@ _CORE_SLUGS = frozenset(
         "logger",
         "vault",
         "mcp",
+        "pull-requests",
     }
 )
 
-# Bridge/CodeSpaces accept a project name. Vault accepts an already-resolved
-# configuration directory and preserves the caller's working directory.
-_PROJECT_ARG_SLUGS = frozenset({"bridge", "codespaces", "vault"})
+# Bridge/CodeSpaces/PullRequests accept a project name. Vault accepts an
+# already-resolved configuration directory and preserves the caller's working
+# directory.
+_PROJECT_ARG_SLUGS = frozenset({"bridge", "codespaces", "vault", "pull-requests"})
 
 # Slugs the router pins to the resolved project's checkout by chdir'ing the
 # child process, rather than forwarding ``--project`` for the sibling to

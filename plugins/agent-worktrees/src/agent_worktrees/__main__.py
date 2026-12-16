@@ -6406,6 +6406,9 @@ def main(argv: list[str] | None = None, *, publication: Publication | None = Non
             return _dispatch_lazy("record", args_list)
         return cmd_help_unrouted(requested=args_list[0])
 
+    from . import pr_deprecation
+    pr_deprecation.maybe_warn(args_list)
+
     if args_list[0] == "pr-sweep":
         from .pr_sweep_cli import run_pr_sweep
         return run_pr_sweep(args_list[1:])

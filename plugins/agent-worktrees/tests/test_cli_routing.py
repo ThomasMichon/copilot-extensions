@@ -1040,6 +1040,83 @@ def test_route_to_sibling_no_project_omits_flag(monkeypatch: pytest.MonkeyPatch,
     assert "--project" not in [str(c) for c in captured["cmd"]]
 
 
+def test_router_dispatches_pull_requests_project_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        m, "_route_to_sibling_plugin",
+        lambda slug, project, rest: captured.update(
+            slug=slug, project=project, rest=rest) or 0,
+    )
+    rc = m.main(["--project", "demo", "pull-requests", "status", "--json"])
+    assert rc == 0
+    assert captured == {
+        "slug": "pull-requests",
+        "project": "demo",
+        "rest": ["status", "--json"],
+    }
+
+
+def test_router_pull_request_singular_routes_canonical(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        m, "_route_to_sibling_plugin",
+        lambda slug, project, rest: captured.update(
+            slug=slug, project=project, rest=rest) or 0,
+    )
+    rc = m.main(["--project", "demo", "pull-request", "create", "--title", "x"])
+    assert rc == 0
+    assert captured == {
+        "slug": "pull-requests",
+        "project": "demo",
+        "rest": ["create", "--title", "x"],
+    }
+
+
+def test_router_pull_requests_cwd_addressed_omits_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+    monkeypatch.setattr(
+        m, "_route_to_sibling_plugin",
+        lambda slug, project, rest: captured.update(
+            slug=slug, project=project, rest=rest) or 0,
+    )
+    rc = m.main(["pull-requests", "status", "--json"])
+    assert rc == 0
+    assert captured == {
+        "slug": "pull-requests",
+        "project": None,
+        "rest": ["status", "--json"],
+    }
+
+
+def test_route_to_sibling_pull_requests_forwards_project_and_preserves_cwd(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import subprocess as _sp
+
+    stub = tmp_path / "agent-pull-requests.ps1"
+    stub.write_text("", encoding="utf-8")
+    monkeypatch.setattr(m, "_sibling_binstub", lambda slug: stub)
+    seen: _ProcessCapture = {}
+
+    class _R:
+        returncode = 0
+
+    def _fake_run(cmd: list[str], *a: object, **kw: object) -> _R:
+        seen["cmd"] = cmd
+        seen["cwd"] = kw.get("cwd")
+        seen["env"] = _environment(kw)
+        return _R()
+
+    monkeypatch.setattr(_sp, "run", _fake_run)
+    rc = m._route_to_sibling_plugin("pull-requests", "demo", ["create", "--body-file", "body.md"])
+    assert rc == 0
+    assert seen["cwd"] is None
+    assert seen["env"].get("AGENT_WORKTREES_PROJECT_ROUTED") == "1"
+    cmd = [str(c) for c in seen["cmd"]]
+    assert "--project" in cmd and "demo" in cmd
+    assert cmd[-3:] == ["create", "--body-file", "body.md"]
+
+
 def test_picker_status_reports_manager_availability(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
     """`picker status` reports whether the standalone Worktree Manager owns the
     picker seam now that the bundled copy is gone."""

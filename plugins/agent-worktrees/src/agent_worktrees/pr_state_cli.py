@@ -21,7 +21,7 @@ def _err_exit(msg: str) -> int:
 
 
 def add_parsers(sub: Any) -> None:
-    p = sub.add_parser("set-pr", help="Record PR metadata (URL/number/state) on a worktree")
+    p = sub.add_parser("set-pr", help="[Deprecated: use agent-pull-requests set] Record PR metadata (URL/number/state) on a worktree")
     p.add_argument("worktree_id", nargs="?", default=None)
     p.add_argument("--url", default=None, help="PR URL")
     p.add_argument("--number", type=int, default=None, help="PR number")
@@ -50,8 +50,8 @@ def add_parsers(sub: Any) -> None:
 
     p = sub.add_parser(
         "pr-ready",
-        help="Move a PR out of draft (draft -> ready-for-review). Does NOT "
-        "grant merge consent -- use pr-merge for that.",
+        help="[Deprecated: use agent-pull-requests ready] Move a PR out of draft (draft -> ready-for-review). Does NOT "
+        "grant merge consent -- use agent-pull-requests merge for that.",
     )
     p.add_argument("worktree_id", nargs="?", default=None)
     p.add_argument(
@@ -65,7 +65,7 @@ def add_parsers(sub: Any) -> None:
 
     p = sub.add_parser(
         "pr-abandon",
-        help="Close a tracked PR WITHOUT merging -- a rare, deliberate action "
+        help="[Deprecated: use agent-pull-requests abandon] Close a tracked PR WITHOUT merging -- a rare, deliberate action "
         "for a genuinely superseded PR. The first call always refuses with "
         "a warning naming the alternatives (rebase+force-push; whittle down "
         "to a smaller useful contribution); only a second, explicit "
@@ -98,7 +98,7 @@ def add_parsers(sub: Any) -> None:
 
     p = sub.add_parser(
         "pr-status",
-        help="Show tracked PR metadata + live verdict/conflict/merge state "
+        help="[Deprecated: use agent-pull-requests status] Show tracked PR metadata + live verdict/conflict/merge state "
         "(reconciles against the provider; recommends pull-forward when "
         "the active PR has merged)",
     )
@@ -128,7 +128,7 @@ def add_parsers(sub: Any) -> None:
 
     p = sub.add_parser(
         "pr-nudge",
-        help="Ask this repo's bound automated reviewer (pr.reviewer, e.g. "
+        help="[Deprecated: use agent-pull-requests nudge] Ask this repo's bound automated reviewer (pr.reviewer, e.g. "
         "GitHub Copilot) to (re-)review the active PR. Nothing to nudge "
         "(unconfigured/unsupported) is reported, not an error.",
     )
@@ -138,7 +138,7 @@ def add_parsers(sub: Any) -> None:
 
     p = sub.add_parser(
         "pr-complete",
-        help="Reconcile the worktree after its PR merged (fast-forward past the "
+        help="[Deprecated: use agent-pull-requests complete] Reconcile the worktree after its PR merged (fast-forward past the "
         "squash-merge, or rebase to preserve new work). Distinct from finalize.",
         allow_abbrev=False,
     )
@@ -157,7 +157,7 @@ def add_parsers(sub: Any) -> None:
 
     p = sub.add_parser(
         "pr-diff",
-        help="Read the active tracked PR's current unified diff.",
+        help="[Deprecated: use agent-pull-requests diff] Read the active tracked PR's current unified diff.",
     )
     p.add_argument("worktree_id", nargs="?", default=None)
     p.add_argument("--json", action="store_true", help="JSON output mode")
@@ -165,7 +165,7 @@ def add_parsers(sub: Any) -> None:
 
     p = sub.add_parser(
         "pr-comment",
-        help="Post a general (non-verdict) comment on the active tracked PR.",
+        help="[Deprecated: use agent-pull-requests comment] Post a general (non-verdict) comment on the active tracked PR.",
     )
     p.add_argument("worktree_id", nargs="?", default=None)
     p.add_argument("body", help="Comment text")
@@ -174,7 +174,7 @@ def add_parsers(sub: Any) -> None:
 
     p = sub.add_parser(
         "pr-review",
-        help="Publish a review verdict (approve/request-changes/comment) on "
+        help="[Deprecated: use agent-pull-requests review] Publish a review verdict (approve/request-changes/comment) on "
         "the active tracked PR.",
     )
     p.add_argument("worktree_id", nargs="?", default=None)
