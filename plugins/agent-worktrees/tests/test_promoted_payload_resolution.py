@@ -1885,9 +1885,45 @@ def test_plan_engine_skips_current_when_promoted_source_commit_and_assembly_hash
         step_repaired = update_runtime_plan.plan_engine(aw_promoted, "linux", force=False)
         assert step_repaired.status == "SKIPPED (current)"
 
-        # Mutate payload bytes (same commit & version, different assembly_hash) -> must NOT skip,
-        # AND must stage source-qualified inputs (runtime-source.json + PIN env) without mutating promoted payload!
-        src_mod.write_text('__version__ = "1.47.8-dev1"\nCHANGED = True\n', encoding="utf-8")
+        # Tampered/corrupt receipt (current commit+digest, but runtime_version names an older commit) MUST NOT skip!
+        older_ver = f"1.47.8-dev1+source.{'0' * 40}.{digest[:16]}"
+        older_slot = rt_root / "versions" / older_ver
+        old_py = older_slot / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+        old_py.parent.mkdir(parents=True, exist_ok=True)
+        old_py.write_text("", encoding="utf-8")
+        _write_json(
+            older_slot / ".install-complete.json",
+            {"version": older_ver, "completed_at": "2026-12-16T00:00:00Z", "pid": os.getpid()},
+        )
+        (rt_root / "current-version").write_text(older_ver + "\n", encoding="utf-8")
+        _write_json(
+            rt_root / "deploy-manifest.json",
+            {
+                "schema_version": 3,
+                "service": "agent-worktrees",
+                "source": {"kind": "marketplace", "version": "1.47.8-dev1"},
+                "venv": str(older_slot),
+                "runtime_version": older_ver,
+                "runtime_source": {
+                    "schema": "copilot-extensions.runtime-source",
+                    "version": 1,
+                    "plugin": "agent-worktrees",
+                    "package_version": "1.47.8-dev1",
+                    "source_commit": "a" * 40,
+                    "source_tree": "b" * 40,
+                    "assembly_hash": digest,
+                    "runtime_version": older_ver,
+                },
+            },
+        )
+        step_tampered = update_runtime_plan.plan_engine(aw_promoted, "linux", force=False)
+        assert step_tampered.status == ""
+        assert step_tampered.argv
+
+    # Mutate payload bytes between scopes (simulating a new promotion after lease release, same commit & version,
+    # different assembly_hash) -> must NOT skip, and must stage source-qualified inputs without mutating promoted payload!
+    src_mod.write_text('__version__ = "1.47.8-dev1"\nCHANGED = True\n', encoding="utf-8")
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
         step_changed = update_runtime_plan.plan_engine(aw_promoted, "linux", force=False)
         assert step_changed.status == ""
         assert step_changed.argv
@@ -1900,8 +1936,8 @@ def test_plan_engine_skips_current_when_promoted_source_commit_and_assembly_hash
         assert pin_doc["runtime_source"]["source_commit"] == "a" * 40
         assert pin_doc["runtime_source"]["assembly_hash"] != digest
 
-        # Restore bytes, advance promoted footprint source_commit -> must NOT skip!
-        src_mod.write_text('__version__ = "1.47.8-dev1"\n', encoding="utf-8")
+    # Restore bytes, advance promoted footprint source_commit -> must NOT skip!
+    src_mod.write_text('__version__ = "1.47.8-dev1"\n', encoding="utf-8")
 
     _write_json(
         footprint / "promoted-footprint.json",

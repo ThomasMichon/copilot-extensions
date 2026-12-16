@@ -415,20 +415,25 @@ elif plugin == "agent-containers":
 elif promoted_commit:
     rs = deployment.get("runtime_source")
     rv = deployment.get("runtime_version")
-    base_rv = rs.get("runtime_version") if isinstance(rs, dict) else None
-    rv_ok = isinstance(rv, str) and isinstance(base_rv, str) and (
-        rv == base_rv
-        or re.fullmatch(re.escape(base_rv) + r"\\.repair\\.[0-9a-f]{32}", rv) is not None
-    )
     if (
         isinstance(rs, dict)
         and rs.get("plugin") == plugin
         and rs.get("package_version") == package
         and rs.get("source_commit") == promoted_commit
-        and rv_ok
+        and isinstance(rv, str)
     ):
         import versioned_runtime_source as vrs
-        if rs.get("assembly_hash") == vrs.assembly_hash(payload):
+        digest = vrs.assembly_hash(payload)
+        expected_base = vrs.runtime_version(package, promoted_commit, digest)
+        rv_ok = (
+            rs.get("assembly_hash") == digest
+            and rs.get("runtime_version") == expected_base
+            and (
+                rv == expected_base
+                or re.fullmatch(re.escape(expected_base) + r"\\.repair\\.[0-9a-f]{32}", rv) is not None
+            )
+        )
+        if rv_ok:
             expected = rv
         else:
             sys.exit(1)
