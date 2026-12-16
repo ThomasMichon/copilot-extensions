@@ -113,6 +113,8 @@ def assert_coalesces_only_identical_signals(
     review_prefix = (
         "github.event_name == 'workflow_run' && "
         "github.event.workflow_run.event == 'pull_request_review' && "
+        "(github.event.workflow_run.display_title == 'Pull request signal submitted' || "
+        "github.event.workflow_run.display_title == 'Pull request signal edited') && "
         "format('{0}-ignored-review-{1}', github.workflow, github.run_id) || "
         if ignore_review else ""
     )
@@ -179,11 +181,15 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
     resolve = jobs["resolve"]
     assert resolve["name"] == "resolve-pull-requests"
     assert "github.event_name == 'workflow_run'" in resolve["if"]
-    assert "github.event.workflow_run.event != 'pull_request_review'" in resolve["if"]
+    assert "Pull request signal submitted" in resolve["if"]
+    assert "Pull request signal edited" in resolve["if"]
     guard = jobs["workflow-lockdown-guard"]
     assert guard["name"] == "evaluate-workflow-lockdown (#${{ matrix.pr.number }})"
     assert guard["needs"] == "resolve"
-    assert guard["if"] == "needs.resolve.outputs.pulls != '[]'"
+    assert guard["if"] == (
+        "needs.resolve.outputs.pulls != '[]' && "
+        "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')"
+    )
     assert guard["concurrency"] == {
         "group": "workflow-lockdown-guard-${{ github.repository }}-${{ matrix.pr.head_sha }}",
         "cancel-in-progress": False,
@@ -260,51 +266,81 @@ def test_review_request_success_uses_the_same_embedded_script(workflow: dict[str
     assert result["requested"] is True
 
 
-@pytest.mark.parametrize("event_name,signal_event,pr_number,admitted", [
-    ("workflow_run", "pull_request", "", True),
-    ("workflow_run", "pull_request_review", "", False),
-    ("workflow_run", "", "", True),
-    ("workflow_run", "future_event", "", True),
-    ("workflow_dispatch", "", "42", True),
-    ("workflow_dispatch", "", "", False),
-    ("push", "", "", False),
-])
-def test_lockdown_skips_review_signals_without_blocking_pr_or_dispatch_events(
+@pytest.mark.parametrize(
+    "event_name,signal_event,title,pr_number,resolve_runs,review_runs,lockdown_runs,attribution_runs",
+    [
+        ("workflow_run", "pull_request", "Pull request signal ", "", True, True, True, True),
+        ("workflow_run", "pull_request_review", "Pull request signal submitted", "", False, False, False, False),
+        ("workflow_run", "pull_request_review", "Pull request signal edited", "", False, False, False, False),
+        ("workflow_run", "pull_request_review", "Pull request signal dismissed", "", True, True, False, False),
+        ("workflow_run", "pull_request_review", "Pull request signal ", "", True, True, False, False),
+        ("workflow_run", "", "Pull request signal ", "", True, True, True, True),
+        ("workflow_run", "future_event", "Pull request signal ", "", True, True, True, True),
+        ("workflow_dispatch", "", "", "42", True, False, True, False),
+        ("workflow_dispatch", "", "", "", False, False, False, False),
+        ("push", "", "", "", False, False, False, False),
+    ],
+)
+def test_lockdown_skips_non_dismissal_reviews_while_preserving_dismissal_recovery(
     workflow: dict[str, Any],
     event_name: str,
     signal_event: str,
+    title: str,
     pr_number: str,
-    admitted: bool,
+    resolve_runs: bool,
+    review_runs: bool,
+    lockdown_runs: bool,
+    attribution_runs: bool,
 ) -> None:
-    condition = " ".join(workflow["jobs"]["resolve"]["if"].split())
-    expr = (
-        condition.replace("github.event_name", repr(event_name))
-        .replace("github.event.workflow_run.event", repr(signal_event))
-        .replace("inputs.pull_request_number", repr(pr_number))
-        .replace("&&", "and")
-        .replace("||", "or")
-    )
-    assert eval(expr, {"__builtins__": {}}) is admitted
-    for job_name in ("request-review", "workflow-lockdown-guard", "source-attribution"):
+    def eval_if(raw: str) -> bool:
+        condition = " ".join(raw.split())
+        expr = (
+            condition.replace("github.event_name", repr(event_name))
+            .replace("github.event.workflow_run.event", repr(signal_event))
+            .replace("github.event.workflow_run.display_title", repr(title))
+            .replace("inputs.pull_request_number", repr(pr_number))
+            .replace("needs.resolve.outputs.pulls", repr("[1]"))
+            .replace("!(", "not (")
+            .replace("&&", "and")
+            .replace("||", "or")
+        )
+        return bool(eval(expr, {"__builtins__": {}}))
+
+    actual_resolve = eval_if(workflow["jobs"]["resolve"]["if"])
+    assert actual_resolve is resolve_runs
+    for job_name, expected in (
+        ("request-review", review_runs),
+        ("workflow-lockdown-guard", lockdown_runs),
+        ("source-attribution", attribution_runs),
+    ):
         assert workflow["jobs"][job_name]["needs"] == "resolve"
         assert "always()" not in workflow["jobs"][job_name]["if"]
+        actual = actual_resolve and eval_if(workflow["jobs"][job_name]["if"])
+        assert actual is expected, (job_name, event_name, signal_event, title)
     approval = yaml.safe_load(
         (WORKFLOW.parent / "maintainer-approval.yml").read_text(encoding="utf-8")
     )
     assert "if" not in approval["jobs"]["resolve"]
+    signal = yaml.safe_load(
+        (WORKFLOW.parent / "pr-signal.yml").read_text(encoding="utf-8")
+    )
+    assert "github.event_name == 'pull_request_review' && github.event.action" in signal["run-name"]
 
 
-@pytest.mark.parametrize("event_name,signal_event,run_id,expected_group", [
-    ("workflow_run", "pull_request", 100, "Workflow lockdown guard-signal-aaa-42-Pull request signal "),
-    ("workflow_run", "pull_request_review", 101, "Workflow lockdown guard-ignored-review-101"),
-    ("workflow_run", "future_event", 102, "Workflow lockdown guard-signal-aaa-42-Pull request signal "),
-    ("workflow_dispatch", "", 103, "Workflow lockdown guard-run-103"),
-    ("push", "", 104, "Workflow lockdown guard-run-104"),
+@pytest.mark.parametrize("event_name,signal_event,title,run_id,expected_group", [
+    ("workflow_run", "pull_request", "Pull request signal ", 100, "Workflow lockdown guard-signal-aaa-42-Pull request signal "),
+    ("workflow_run", "pull_request_review", "Pull request signal submitted", 101, "Workflow lockdown guard-ignored-review-101"),
+    ("workflow_run", "pull_request_review", "Pull request signal edited", 102, "Workflow lockdown guard-ignored-review-102"),
+    ("workflow_run", "pull_request_review", "Pull request signal dismissed", 103, "Workflow lockdown guard-signal-aaa-42-Pull request signal dismissed"),
+    ("workflow_run", "future_event", "Pull request signal ", 104, "Workflow lockdown guard-signal-aaa-42-Pull request signal "),
+    ("workflow_dispatch", "", "", 105, "Workflow lockdown guard-run-105"),
+    ("push", "", "", 106, "Workflow lockdown guard-run-106"),
 ])
 def test_lockdown_isolates_ignored_review_signals_from_pr_signal_queue(
     workflow: dict[str, Any],
     event_name: str,
     signal_event: str,
+    title: str,
     run_id: int,
     expected_group: str,
 ) -> None:
@@ -317,7 +353,7 @@ def test_lockdown_isolates_ignored_review_signals_from_pr_signal_queue(
         .replace("github.run_id", repr(str(run_id)))
         .replace("github.event.workflow_run.head_sha", repr("aaa"))
         .replace("join(github.event.workflow_run.pull_requests.*.number, ',')", repr("42"))
-        .replace("github.event.workflow_run.display_title", repr("Pull request signal "))
+        .replace("github.event.workflow_run.display_title", repr(title))
         .replace("format(", "fmt(")
         .replace("&&", "and")
         .replace("||", "or")

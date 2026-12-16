@@ -8,10 +8,12 @@
 # repositories restrict it unless an Actions policy allows it.
 #
 # The run name carries a push's previous head so consumers can re-evaluate
-# pull requests left on it. It is only a selection hint: consumers validate
-# its shape and re-read every PR from the API.
+# pull requests left on it, or a review event's action (`submitted`/`edited`/
+# `dismissed`) so review-independent consumers can skip non-dismissal reviews.
+# It is only a selection hint: consumers validate its shape and re-read every
+# PR from the API.
 name: Pull request signal
-run-name: Pull request signal ${{ github.event.before }}
+run-name: Pull request signal ${{ github.event.before || (github.event_name == 'pull_request_review' && github.event.action || '') }}
 
 on:
   pull_request:

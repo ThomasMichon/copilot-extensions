@@ -38,7 +38,9 @@ def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content() -> Non
     assert source["name"] == "evaluate-source-attribution"
     assert source["needs"] == "resolve"
     assert source["if"] == (
-        "github.event_name == 'workflow_run' && needs.resolve.outputs.pulls != '[]'"
+        "github.event_name == 'workflow_run' && "
+        "github.event.workflow_run.event != 'pull_request_review' && "
+        "needs.resolve.outputs.pulls != '[]'"
     )
     checkout = source["steps"][0]
     assert checkout["uses"] == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
@@ -66,7 +68,10 @@ def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content() -> Non
     assert reconcile["with"]["retries"] == "0"
     protected = workflow["jobs"]["workflow-lockdown-guard"]
     assert protected["needs"] == "resolve"
-    assert protected["if"] == "needs.resolve.outputs.pulls != '[]'"
+    assert protected["if"] == (
+        "needs.resolve.outputs.pulls != '[]' && "
+        "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')"
+    )
     assert any(
         "protectedPrefixes" in step.get("with", {}).get("script", "")
         for step in protected["steps"]
