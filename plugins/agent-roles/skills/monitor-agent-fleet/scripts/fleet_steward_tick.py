@@ -62,6 +62,7 @@ def render_tick_digest(
     latest = recent_sweeps[0] if recent_sweeps else None
     prev = recent_sweeps[1] if len(recent_sweeps) > 1 else None
 
+    baseline: dict[str, Any] | None
     if since_sweep_id is not None:
         row = conn.execute("SELECT * FROM sweeps WHERE id = ?", (since_sweep_id,)).fetchone()
         if row is None:
