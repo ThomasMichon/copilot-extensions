@@ -454,11 +454,8 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
                 forwarding.report_restored_doors(result, context.home, context.migration_id)
         if context.quiesced and result.get("outcome") not in ("applied", "rolled-back"):
             if context.uncertain is not None:
-                # Neither footprint is known to be selected: start neither.
                 result["resumeSkipped"] = context.uncertain
             elif context.switch_committed:
-                # The incoming footprint is live; restarting the outgoing one would
-                # leave two writer sets on the same state.
                 result["resumeSkipped"] = "switch-committed"
             else:
                 try:
@@ -475,12 +472,12 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
             except Exception as error:  # noqa: BLE001 - the marker stays; never fake a notice
                 result["maintenance"] = {"released": False, "error": str(error)}
                 result["outcome"] = "failed"
+            else:
+                services.finish_deferred_restore(context, steps, result, _run)
         if context.progress_error is not None:
             result["progressError"] = context.progress_error
-    return {
-        **base, "migrationId": context.migration_id, "ownerSessionId": owner,
-        "startedAt": maintenance.started_at, "steps": context.steps, **result,
-    }
+    return {**base, "migrationId": context.migration_id, "ownerSessionId": owner,
+            "startedAt": maintenance.started_at, "steps": context.steps, **result}
 
 
 def _staged_version(staged: Any) -> str | None:

@@ -498,10 +498,10 @@ def _cmd_read(args: argparse.Namespace) -> None:
 
     core = _core()
     bridge_mode = bridge_observation_cli.selected(args)
-    client = core._get_client(ensure=False)
     if bridge_mode:
-        bridge_observation_cli.read(client, args)
+        bridge_observation_cli.read(core._get_client(), args)
         return
+    client = core._get_client(ensure=False)
     target = args.session_id
     from .protocol import REPRESENTED_RESULT_SNAPSHOT_PROTOCOL_VERSION
 

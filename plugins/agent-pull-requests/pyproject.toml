@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "agent-pull-requests"
-version = "0.14.3-dev1"
+version = "0.15.0-dev1"
 description = "Cross-repository pull-request CLI with agent-worktrees-mediated GitHub auth."
 readme = "README.md"
 license = "MIT"
@@ -19,6 +19,7 @@ dependencies = [
     "agent-cli-core",
     "agent-killswitch",
     "agent-pr-filters",
+    "agent-process-telemetry",
     "agent-update-driver",
     "agent-work-coalescing-singleton",
     "agent-procutil",
@@ -30,6 +31,7 @@ dependencies = [
 agent-cli-core = { path = "libs/cli-core" }
 agent-killswitch = { path = "libs/killswitch" }
 agent-pr-filters = { path = "libs/pr-filters" }
+agent-process-telemetry = { path = "libs/process-telemetry" }
 agent-update-driver = { path = "libs/update-driver" }
 # Shared coalescing/rendezvous daemon primitive (module
 # ``work_coalescing_singleton``) -- resolved live from its canonical path so
@@ -65,6 +67,9 @@ fleet-manager = "standalone:fleet-manager"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+agent_pull_requests = ["metadata/*.json"]
 
 [tool.ruff]
 target-version = "py310"

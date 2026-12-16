@@ -47,7 +47,7 @@ def end(args: argparse.Namespace) -> None:
     try:
         scope = _scope(args)
         with command_deadline(_END_TIMEOUT_SECONDS):
-            client = core._get_client(ensure=False, propagate_errors=True)
+            client = core._get_client(propagate_errors=True)
             row = client.resolve_bridge(target, local_only=True, **scope)["bridge"]
             native = row.get("session_id")
             managed = row.get("managed_session_id")

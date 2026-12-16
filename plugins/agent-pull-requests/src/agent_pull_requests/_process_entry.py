@@ -28,5 +28,6 @@ def run(entry: Callable[[], int]) -> int:
 
 
 def main() -> int:
+    from . import consumer_telemetry
     from .__main__ import main as command
-    return run(command)
+    return consumer_telemetry.instrument(lambda: run(command))()

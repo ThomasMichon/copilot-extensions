@@ -86,7 +86,7 @@ def send(args: argparse.Namespace) -> None:
     if prompt is None or not prompt.strip():
         _refuse(args, "bridge_send_options", "--bridge requires a nonempty prompt")
     try:
-        client = core._get_client(ensure=False, propagate_errors=True)
+        client = core._get_client(propagate_errors=True)
         configure_client(client, args)
         if floor := getattr(args, "min_daemon_protocol", None):
             hold_protocol_floor(client, floor)

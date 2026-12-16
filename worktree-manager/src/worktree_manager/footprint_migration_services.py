@@ -27,6 +27,7 @@ from .footprint_migration_copy import write_json_private, write_private
 from .footprint_migration_hosted import (
     HOSTED_ADVICE as HOSTED_ADVICE,
     LAUNCHER_SUFFIXES as LAUNCHER_SUFFIXES,
+    ContextReader as ContextReader,
     EnvReader as EnvReader,
     HostedSessionCache as HostedSessionCache,
     _hosted_program as _hosted_program,
@@ -36,6 +37,10 @@ from .footprint_migration_hosted import (
 from .footprint_migration_lifecycle import configuration_prefix
 from .footprint_migration_processes import ProcessInfo, _launch, _stem
 from .footprint_migration_state import APPLICATIONS, SSH_CARRIERS, suite_root
+from .footprint_migration_writers import (
+    dispatch_env_matches as _dispatch_env_matches,
+    matches_routing_record as _matches_routing_record,
+)
 
 SNAPSHOT_SCHEMA = "copilot-extensions.footprint-migration-launchers"
 _POSIX = os.name != "nt"
@@ -50,6 +55,8 @@ class Service:
     start: tuple[str, ...]
     matches: Callable[[ProcessInfo], bool]
     note: str | None = None
+    verify: tuple[str, ...] = ()
+    verify_env: tuple[tuple[str, str], ...] = ()
 
 
 def _pattern(expression: str) -> Callable[[str], bool]:
@@ -128,16 +135,25 @@ SERVICES = (
     # selected footprint's monitor. Its restart, cleanup and reap helpers are not it.
     Service("agent-worktrees", (), ("status-monitor-restart",), _status_monitor),
 )
+# Restored after maintenance releases without force-stopping hosted sessions during quiesce.
+RESTORE_SERVICES = (
+    Service(
+        "agent-bridge", ("service", "stop"), ("service", "start"), _bridge_daemon,
+        verify=("installer-readiness",), verify_env=(("AGENT_BRIDGE_NO_ENSURE", "1"),),
+    ),
+)
 RETIRE_ADVICE = (
     "retired through its control surface's shutdown (terminated by process identity after "
     "the grace); without a process identity, end it before the drain timeout"
 )
 
 
+_DISPATCH_SUPERVISOR = _on_text(_pattern(r"\bagent[_-]dispatch\b.*\bsupervise\b"))
+
 # Holders with no stop verb: the drain waits for each, so the plan says how it ends.
 OPERATOR_STEPS: tuple[tuple[str, Callable[[ProcessInfo], bool], str], ...] = (
     (
-        "dispatch-supervisor", _on_text(_pattern(r"\bagent[_-]dispatch\b.*\bsupervise\b")),
+        "dispatch-supervisor", _DISPATCH_SUPERVISOR,
         "stop the agent-dispatch supervisor (its scheduled task or service) before the drain: "
         "it starts autonomous sessions; activation does not start it, so start it again "
         "after the migration",
@@ -161,8 +177,7 @@ OPERATOR_STEPS: tuple[tuple[str, Callable[[ProcessInfo], bool], str], ...] = (
         "migrate does not run it: end the bridge sessions and run it before --apply; "
         "agent-bridge commands are refused during the migration's maintenance, which also "
         "keeps the daemon from restarting, and the drain stops before copying if it still "
-        "runs; activation does not start it either, so it starts on its first use after the "
-        "migration",
+        "runs; migration restores agent-bridge on completion or resume",
     ),
 )
 
@@ -193,48 +208,50 @@ def _bridge_pids(roots: Iterable[Path]) -> set[int]:
     return pids
 
 
-def _recorded_pid(value: object) -> int | None:
-    if isinstance(value, dict):
-        value = value.get("pid")
-    return value if isinstance(value, int) and not isinstance(value, bool) else None
-
-
-def _index_pids(roots: Iterable[Path]) -> set[int]:
-    """PIDs the Index services in ``roots`` published to their routing and endpoint records."""
-    pids: set[int] = set()
-    for root in roots:
-        if root.name.lstrip(".") != "agent-index":
-            continue
-        records: list[object] = []
-        for path in (root / "active.json", root / "run" / "endpoint.json"):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if isinstance(data, dict):
-                # The zdd routing table names its serving and previous cells.
-                records.extend([data, data.get("active"), data.get("previous")])
-        pids.update(pid for pid in map(_recorded_pid, records) if pid is not None)
-    return pids
-
-
-def state_writers(roots: Iterable[Path]) -> Callable[[ProcessInfo], bool]:
+def state_writers(
+    roots: Iterable[Path],
+    *,
+    env_reader: EnvReader | None = None,
+    context_reader: ContextReader | None = None,
+) -> Callable[[ProcessInfo], bool]:
     """State writers the root scan cannot see, because their command lines name no root.
 
-    The bridge daemon runs a base interpreter with an inline bootstrap, and on
-    Windows the Index service can run ``-m agent_index`` from a shared base
-    interpreter, so each is attributed to a footprint through the PID records it
-    keeps in its own root (bridge pid and port-lock files; Index routing table
-    and endpoint rendezvous). Those records are read at each match, so a daemon
-    started during the drain is still found.
+    Attributes shared-interpreter bridge, Index, Worktrees status-monitor, and
+    Dispatch coordinator/supervisor daemons to a footprint through their root
+    PID records and (for unmarked Dispatch processes) their OS process context.
     """
     scoped = list(roots)
+    dispatch_roots = [root for root in scoped if root.name.lstrip(".") == "agent-dispatch"]
 
     def writes(process: ProcessInfo) -> bool:
         if _bridge_daemon(process):
             return process.pid in _bridge_pids(scoped)
+        if _status_monitor(process):
+            return _matches_routing_record(
+                scoped,
+                "agent-worktrees",
+                ("status-monitor-routing/active.json",),
+                process,
+                require_start_time=True,
+            )
         found = service_for(process)
-        return found is not None and found.app == "agent-index" and process.pid in _index_pids(scoped)
+        if found is not None and found.app == "agent-index":
+            return _matches_routing_record(
+                scoped, "agent-index", ("active.json", "run/endpoint.json"), process,
+            )
+        if (found is not None and found.app == "agent-dispatch") or _DISPATCH_SUPERVISOR(process):
+            if _matches_routing_record(
+                scoped, "agent-dispatch", ("active.json", "run/endpoint.json"), process,
+            ):
+                return True
+            return bool(dispatch_roots) and _dispatch_env_matches(
+                process,
+                dispatch_roots,
+                env_reader=env_reader,
+                context_reader=context_reader,
+                is_supervisor=_DISPATCH_SUPERVISOR(process),
+            )
+        return False
 
     return writes
 
@@ -324,7 +341,61 @@ def services(holders: Iterable[ProcessInfo]) -> dict[str, list[ProcessInfo]]:
 
 
 def service(app: str) -> Service:
-    return next(entry for entry in SERVICES if entry.app == app)
+    return next(entry for entry in (*SERVICES, *RESTORE_SERVICES) if entry.app == app)
+
+
+def service_order() -> list[str]:
+    return [entry.app for entry in (*SERVICES, *RESTORE_SERVICES)]
+
+
+def restore_on_complete(
+    home: Path,
+    apps: Sequence[Any],
+    *,
+    side: str,
+    already: Sequence[str] = (),
+) -> list[str]:
+    """Services that quiesce leaves to operator stop but migration restores on completion/resume."""
+    migrated = {getattr(app, "name", None) for app in apps}
+    pending: list[str] = []
+    for entry in RESTORE_SERVICES:
+        if entry.app in already:
+            continue
+        has_launcher = side_launcher(home, entry.app, side)[0] is not None
+        if entry.app in migrated or has_launcher:
+            pending.append(entry.app)
+    return pending
+
+
+def finish_deferred_restore(
+    context: Any,
+    steps: Any,
+    result: dict[str, Any],
+    run_step: Callable[[Any, str, Callable[[], Any]], Any],
+) -> None:
+    """Restore deferred services (e.g. agent-bridge) after maintenance releases."""
+    restore = getattr(steps, "restore_deferred", None)
+    if not callable(restore) or not context.quiesced or result.get("outcome") == "refused":
+        return
+    if not isinstance(result.get("maintenance"), dict) or not result["maintenance"].get("released"):
+        return
+    try:
+        restored = run_step(
+            context, "restore-deferred",
+            lambda: restore(context, outgoing=not context.switch_committed),
+        )
+    except Exception as error:  # noqa: BLE001 - reported; footprint selection stays committed
+        detail = f"{type(error).__name__}: {error}"
+        result["restoreError"] = detail
+        result.setdefault("error", f"deferred restore failed: {detail}")
+        result["outcome"] = "failed"
+        return
+    failures = restored.get("failures") if isinstance(restored, dict) else None
+    if isinstance(failures, list) and failures:
+        detail = "; ".join(str(item) for item in failures)
+        result["restoreError"] = detail
+        result.setdefault("error", f"deferred restore failed: {detail}")
+        result["outcome"] = "failed"
 
 
 def scrubbed_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:

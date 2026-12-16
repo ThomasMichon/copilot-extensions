@@ -6,6 +6,7 @@ import json
 import math
 import os
 import stat
+import sys
 import tempfile
 import threading
 from collections.abc import Callable, Iterable
@@ -84,7 +85,26 @@ class StateCommitUncertain(OSError):
 
 def state_dir() -> Path:
     override = os.environ.get("AGENT_PULL_REQUESTS_HOME", "").strip()
-    return Path(override) if override else Path.home() / ".agent-pull-requests"
+    if override:
+        return Path(override)
+    from agent_procutil._daemon_instance_identity import runtime_slot_paths
+
+    prefix = Path(sys.prefix).resolve()
+    layout = runtime_slot_paths(prefix)
+    if (
+        prefix.name == ".venv"
+        and layout is not None
+        and Path(__file__).resolve().is_relative_to(prefix)
+    ):
+        root = Path(layout[2])
+        if (
+            root.is_absolute()
+            and root.name == "agent-pull-requests"
+            and root.parent.name == "apps"
+            and root.parent.parent != root.parent
+        ):
+            return root
+    return Path.home() / ".agent-pull-requests"
 
 
 def lock_path() -> Path:

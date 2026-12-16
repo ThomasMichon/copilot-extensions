@@ -338,7 +338,7 @@ The steps around the copy run through the Manager's own entry points:
   services through the new launchers. Activation does not start the
   agent-dispatch supervisor or the Bridge daemon, which undoing a failed
   switch could not stop: the supervisor is started again after the migration,
-  and the Bridge daemon starts on its first use. Stage and the plan refuse a
+  and `agent-bridge` is restored on migration completion or resume. Stage and the plan refuse a
   footprint whose dispatch or Bridge would not defer them
   (`activation-deferral-unsupported`). Rollback restores the launchers the
   applied migration recorded (on POSIX their mode too, and verification

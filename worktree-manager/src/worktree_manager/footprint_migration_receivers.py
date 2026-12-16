@@ -1,38 +1,19 @@
-"""The real step receivers ``footprint migrate`` drives.
+"""Step receivers for ``footprint migrate`` (stage, quiesce, switch, rollback, keep, resume, restore_deferred).
 
-Stage prepares the app footprint, either from an explicit prepared footprint or
-by acquiring a source and preparing it, and stages every installed application
-into ``apps/``. Quiesce stops each running service through its global
-launcher's declared stop verb; other holders are named operator steps that the
-drain waits for. Switch snapshots the launchers, activates the staged
-applications (setup rewrites the launchers, and Manager activation retires the
-outgoing Manager daemon) and starts the stopped services through the incoming
-launchers. Activation defers dispatch supervisors and the Bridge daemon, which
-undoing a failed switch could not stop, and stage refuses a footprint whose
-applications would not defer them. A rollback restores the launchers the
-applied migration recorded, ensures the legacy Manager daemon, retires the
-app-footprint one and starts the services, plus any a kept failure of that
-migration left stopped. Undo after a
-failed switch stops what the switch started and puts the outgoing launchers back
-while the incoming side is still selected, so a failure there keeps the incoming
-footprint whole; once the selector is back, the Manager daemon is handed back
-under that selection and resume restarts services. A failed stop reports the
-stops it confirmed. Starting services always tries every one and reports every
-failure together, so one failing service never leaves the others stopped.
+Stage prepares/stages ``apps/``; quiesce stops running services; switch snapshots
+launchers, activates apps, and starts services; undo/rollback restore outgoing
+launchers and services; restore_deferred starts restore-only services after
+maintenance releases.
 """
 
 from __future__ import annotations
 
-import contextlib
 import json
-import os
-import shutil
-import subprocess
+import shutil as shutil  # noqa: F401 - preserved for tests patching receivers.shutil.which
 import time
-from collections.abc import Callable, Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any
 
 from . import footprint_migration_lifecycle as lifecycle
 from . import footprint_migration_monitor as monitors
@@ -41,260 +22,35 @@ from . import footprint_migration_processes as processes
 from . import footprint_migration_registrations as registrations_mod
 from . import footprint_migration_services as services
 from . import footprint_migration_state as states
+from .footprint_migration_footprints import (
+    SERVICE_TIMEOUT_S as SERVICE_TIMEOUT_S,
+    STAGE_DEADLINE_S as STAGE_DEADLINE_S,
+    AppPlan as AppPlan,
+    Footprints as Footprints,
+    Monitor as Monitor,
+    RealFootprints as RealFootprints,
+    Retire as Retire,
+    Runner as Runner,
+    StepFailed as StepFailed,
+    _TIMED_OUT as _TIMED_OUT,
+    _UNLAUNCHABLE as _UNLAUNCHABLE,
+    _failure as _failure,
+    _output_to as _output_to,
+    footprint_applications as footprint_applications,
+    installed_apps as installed_apps,
+    retire_other as retire_other,
+    run_logged as run_logged,
+)
 
 if TYPE_CHECKING:
     from .footprint_migration import Context
 
 FORWARD = "legacy-to-new"
-# Preparation accepts at most two hours; activation and setup share the rest.
-STAGE_DEADLINE_S = 7000.0
-SERVICE_TIMEOUT_S = 300.0
 _NOT_RUNNING = {"agent-vault": 1}
-_TIMED_OUT, _UNLAUNCHABLE = 124, 127
 DEFERRED = (
-    "activation started no dispatch supervisor or Bridge daemon: start the supervisor again "
-    "after the migration; the Bridge daemon starts on its first use"
+    "activation started no dispatch supervisor: start the supervisor again "
+    "after the migration; agent-bridge is restored on completion or resume"
 )
-
-Runner = Callable[[Sequence[str], Mapping[str, str], float, Path], int]
-Retire = Callable[[Path], dict[str, Any]]
-Monitor = Callable[[Sequence[Path], Sequence[processes.ProcessInfo], float], list[dict[str, Any]]]
-
-
-class StepFailed(RuntimeError):
-    """A step that kept going past failures: every failure, and what it did do."""
-
-    def __init__(self, failures: list[str], partial: dict[str, Any]) -> None:
-        super().__init__("; ".join(failures))
-        self.failures = failures
-        self.partial = partial
-
-
-def _failure(error: BaseException) -> str:
-    return f"{type(error).__name__}: {error}"
-
-
-@dataclass(frozen=True)
-class AppPlan:
-    """One application a footprint stages, with the global commands it publishes."""
-
-    name: str
-    version: str
-    commands: tuple[str, ...]
-
-
-class Footprints(Protocol):
-    """Footprint production and application setup."""
-
-    def preflight(self, home: Path, prepared: bool) -> list[dict[str, Any]]:
-        """Refusals for missing tools; must not change anything."""
-
-    def produce(
-        self, home: Path, output: Path, deadline: float, *,
-        running_apps: Sequence[str] = (),
-    ) -> Path:
-        """Prepare a complete footprint under ``output`` and return its directory."""
-
-    def plan(self, footprint: Path, apps_root: Path, selected: tuple[str, ...]) -> list[AppPlan]:
-        """The ordered applications for ``selected`` (all when empty), with dependencies."""
-
-    def install(
-        self, footprint: Path, apps_root: Path, names: tuple[str, ...], *, stage: bool,
-        deadline: float, log: Path | None = None,
-    ) -> None:
-        """Stage, or stage and activate, exactly the named applications.
-
-        Setup output goes to ``log`` (when given), never this process's stdout.
-        """
-
-
-class RealFootprints:
-    """Acquisition, preparation and setup through the Manager's own entry points."""
-
-    def __init__(self, repo: str | None = None, ref: str | None = None) -> None:
-        self.repo = repo
-        self.ref = ref
-
-    def preflight(self, home: Path, prepared: bool) -> list[dict[str, Any]]:
-        from . import promoted_footprint
-
-        refusals: list[dict[str, Any]] = []
-        if shutil.which("pwsh" if os.name == "nt" else "sh") is None:
-            refusals.append({"step": "switch", "reason": "setup-shell-unavailable"})
-        if prepared:
-            return refusals
-        override_kind: str | None = None
-        try:
-            override = promoted_footprint.resolve_promoted_footprint_override(
-                root=home / ".copilot-extensions",
-            )
-            if override is not None:
-                override_kind = str(override[1]["kind"])
-        except promoted_footprint.PromotedFootprintError as error:
-            refusals.append({
-                "step": "stage", "reason": "stage-promoted-footprint-override-invalid",
-                "detail": str(error),
-            })
-            override_kind = "invalid"
-        if override_kind not in {"local-promotion", "invalid"} and shutil.which("git") is None:
-            refusals.append({"step": "stage", "reason": "stage-git-unavailable"})
-        tool: Path | None = None
-        try:
-            from .runtime_source_prepare import preparer
-
-            tool = preparer()
-        except Exception as error:  # noqa: BLE001 - any failure means no producer
-            refusals.append({"step": "stage", "reason": "stage-preparer-unavailable", "detail": str(error)})
-        if tool is not None and override_kind not in {"local-promotion", "invalid"}:
-            refusals += preflight_mod.producer_preflight_refusals(tool)
-        return refusals
-
-    def produce(
-        self, home: Path, output: Path, deadline: float, *,
-        running_apps: Sequence[str] = (),
-    ) -> Path:
-        from . import promoted_footprint, source_config, update_auth
-        from .runtime_application_update import _acquisition_root, _selection
-        from .runtime_source import acquire
-        from .runtime_source_config import RuntimeSource
-        from .runtime_source_prepare import (
-            prepare_footprint, prepare_local_footprint, preparer,
-            resolve_leased_promoted_override,
-        )
-
-        output.parent.mkdir(parents=True, exist_ok=True)
-        apps = footprint_applications(home)
-        extras = lifecycle.footprint_extras(home, apps, running_apps=running_apps) or None
-        tool = preparer()
-        with resolve_leased_promoted_override(
-            tool, root=home / ".copilot-extensions", deadline=deadline,
-        ) as leased_override:
-            if leased_override is not None and leased_override[1]["kind"] == "local-promotion":
-                _folder, metadata, leased_target = leased_override
-                commit = metadata["manifest"]["source_commit"]
-                if extras:
-                    return prepare_local_footprint(
-                        tool, leased_target, output, commit=commit, deadline=deadline,
-                        applications=apps, extras=extras,
-                    )
-                return prepare_local_footprint(
-                    tool, leased_target, output, commit=commit, deadline=deadline, applications=apps,
-                )
-            if leased_override is not None:
-                folder, metadata, _target = leased_override
-                selection = RuntimeSource("exact", repo=str(folder), ref=metadata["commit"])
-            else:
-                manager = home / ".worktree-manager"
-                repo = self.repo or source_config.resolved_repo(manager)
-                selection = _selection(
-                    source_config.absolute_local_source(repo), self.ref or source_config.resolved_ref(manager),
-                )
-            environment = update_auth.environment(selection.repo, cwd=output.parent)
-            with _acquisition_root(output.parent, disposable=True) as root, acquire(
-                selection, root=root, environment=environment, deadline=deadline, compact=True,
-            ) as resolved:
-                promoted_footprint.validate_promoted_commit(
-                    resolved.checkout, resolved.commit, deadline=deadline,
-                )
-                return prepare_footprint(
-                    tool, resolved, output, deadline=deadline, environment=environment,
-                    applications=apps, extras=extras,
-                )
-
-    def plan(self, footprint: Path, apps_root: Path, selected: tuple[str, ...]) -> list[AppPlan]:
-        from . import application_footprints
-
-        return [
-            AppPlan(app.name, app.version, tuple(json.loads(app.declaration).get("commands", ())))
-            for app in application_footprints.plan(footprint, apps_root, selected=selected)
-        ]
-
-    def install(
-        self, footprint: Path, apps_root: Path, names: tuple[str, ...], *, stage: bool,
-        deadline: float, log: Path | None = None,
-    ) -> None:
-        from . import application_footprints
-
-        if not names:
-            return  # an empty selection plans every application, SSH carriers included
-        applications = application_footprints.plan(footprint, apps_root, selected=names)
-        # Setup inherits this environment; a root pinned by the hosting session
-        # would route the incoming applications back to the outgoing footprint.
-        saved = dict(os.environ)
-        os.environ.clear()
-        os.environ.update(services.scrubbed_environment(saved))
-        # Each deferral reaches only its own application's activation setup.
-        activation = None if stage else lifecycle.ACTIVATION_DEFERRALS
-        try:
-            with _output_to(log):
-                application_footprints.install(
-                    applications, stage=stage, deadline=deadline, activation=activation,
-                )
-        finally:
-            os.environ.clear()
-            os.environ.update(saved)
-
-
-@contextlib.contextmanager
-def _output_to(log: Path | None) -> Iterator[None]:
-    """Route printed setup records and output into ``log``: stdout carries one result."""
-    if log is None:
-        yield
-        return
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("a", encoding="utf-8", errors="replace", newline="\n") as stream, \
-            contextlib.redirect_stdout(stream), contextlib.redirect_stderr(stream):
-        yield
-
-
-def run_logged(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
-    """Run one lifecycle verb headless, appending its output and exit code to ``log``."""
-    import agent_procutil
-
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("ab") as stream:
-        stream.write(f"$ {' '.join(argv)}\n".encode())
-        stream.flush()
-        try:
-            completed = subprocess.run(
-                list(argv), env=dict(env), stdin=subprocess.DEVNULL, stdout=stream,
-                stderr=subprocess.STDOUT, timeout=timeout, check=False,
-                **agent_procutil.no_window_kwargs(),
-            )
-        except subprocess.TimeoutExpired:
-            stream.write(f"-> timeout ({timeout}s), exit {_TIMED_OUT}\n".encode())
-            return _TIMED_OUT
-        except OSError as error:
-            stream.write(f"{type(error).__name__}: {error}\n-> exit {_UNLAUNCHABLE}\n".encode())
-            return _UNLAUNCHABLE
-        stream.write(f"-> exit {completed.returncode}\n".encode())
-    return completed.returncode
-
-
-def retire_other(root: Path) -> dict[str, Any]:
-    """Retire the Manager daemon of the footprint other than ``root``'s."""
-    from .mux_footprint_handoff import retire_outgoing
-
-    return retire_outgoing(root)
-
-
-def installed_apps(home: Path) -> list[str]:
-    """Legacy applications with a selected version, never the SSH carriers."""
-    return [
-        app for app in states.APPLICATIONS
-        if app not in states.SSH_CARRIERS and app not in states.SHARED_ROOTS
-        and (home / f".{app}" / "current-version").is_file()
-    ]
-
-
-def footprint_applications(home: Path) -> tuple[str, ...]:
-    """The applications a produced footprint must publish for this profile.
-
-    The Manager and every installed legacy application. A companion sharing its host's
-    root declares the host's root environment, which one footprint cannot plan twice,
-    so the host alone carries that root's state.
-    """
-    return tuple(dict.fromkeys(["worktree-manager", *installed_apps(home)]))
 
 
 class ReceiverSteps:
@@ -317,15 +73,12 @@ class ReceiverSteps:
         self.service_timeout = service_timeout
         self.stage_deadline = stage_deadline
         self.apps: list[AppPlan] = []
-        # Every stop quiesce confirmed, plus the one whose outcome a failure left unknown.
         self.stopped: list[str] = []
-        # Global options a service's lifecycle verbs carry (the vault's configuration root).
         self.service_options: dict[str, tuple[str, ...]] = {}
         self.retired: list[dict[str, Any]] = []
-        # Services an earlier kept failure left down; a rollback's switch, and a keep
-        # after it, start them beside the ones quiesce stopped.
         self.owed: list[str] = []
         self.started: list[str] = []
+        self._incoming_start_blocked: bool = False
         self.activated = False
         self.activation_failed = False
         self.incoming_snapshot: Path | None = None
@@ -455,6 +208,7 @@ class ReceiverSteps:
 
     def _verb(
         self, context: Context, app: str, verb: tuple[str, ...], *, side: str | None = None,
+        extra_env: Mapping[str, str] | None = None, admit_maintenance: bool = True,
     ) -> int:
         if side is not None:
             path, pin_root = services.side_launcher(context.home, app, side)
@@ -466,10 +220,11 @@ class ReceiverSteps:
             env = services.scrubbed_environment()
         if path is None:
             raise RuntimeError(f"{app}: no launcher for '{' '.join(verb)}'")
+        if extra_env:
+            env = {**env, **extra_env}
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
-        maintenance = getattr(context, "maintenance", None)
+        maintenance = getattr(context, "maintenance", None) if admit_maintenance else None
         token = maintenance.token if maintenance is not None else None
-        # The token goes only into this child's environment: never argv, never the log.
         return self.runner(
             services.launcher_argv(path, verb),
             lifecycle.admitted_environment(env, token),
@@ -491,7 +246,7 @@ class ReceiverSteps:
         app whose stop did not run.
         """
         done: list[str] = []
-        order = [service.app for service in services.SERVICES]
+        order = services.service_order()
         for app in sorted(set(apps), key=order.index, reverse=True):
             verb = services.service(app).stop
             if attempted is not None:
@@ -568,20 +323,22 @@ class ReceiverSteps:
 
     def _attempt_start(
         self, context: Context, apps: Sequence[str], *, side: str | None = None,
+        admit_maintenance: bool = True,
     ) -> tuple[list[str], list[str], list[str]]:
         """Start every app, continuing past failures: ``(started, failures, advice)``."""
         done: list[str] = []
         failures: list[str] = []
         advice: list[str] = []
-        order = [service.app for service in services.SERVICES]
+        order = services.service_order()
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
+            entry = services.service(app)
             options = self.service_options.get(app, ())
-            verb = (*options, *services.service(app).start)
+            verb = (*options, *entry.start)
             offset = log.stat().st_size if log.is_file() else 0
             try:
-                code = self._verb(context, app, verb, side=side)
+                code = self._verb(context, app, verb, side=side, admit_maintenance=admit_maintenance)
             except Exception as error:  # noqa: BLE001 - every later service still starts
                 failures.append(f"{app} start failed: {_failure(error)}")
                 continue
@@ -596,6 +353,15 @@ class ReceiverSteps:
                         continue
                 failures.append(f"{app} start exited {code}")
                 continue
+            if entry.verify:
+                vcode = self._verb(
+                    context, app, (*options, *entry.verify), side=side,
+                    extra_env=dict(entry.verify_env), admit_maintenance=admit_maintenance,
+                )
+                if vcode != 0:
+                    self.started.pop()
+                    failures.append(f"{app} readiness check exited {vcode}")
+                    continue
             done.append(app)
         return done, failures, advice
 
@@ -707,7 +473,7 @@ class ReceiverSteps:
         folder = self._snapshot_dir(home, context.migration_id)
         # An earlier kept failure may have left services down; its journal names them,
         # and this switch (or a keep after it) owes them a start too.
-        known = {service.app for service in services.SERVICES}
+        known = set(services.service_order())
         self.owed = [
             app for app in states.owed_starts(
                 home, forward=context.direction == FORWARD, current=context.migration_id,
@@ -901,12 +667,14 @@ class ReceiverSteps:
                     context.home, record, self.incoming_snapshot,
                 )
             except Exception as error:  # noqa: BLE001 - nothing may start on mixed launchers
+                self._incoming_start_blocked = True
                 raise StepFailed(
                     [_failure(error), "services not started: the incoming launchers could "
                      "not be restored"], result,
                 ) from error
         problems = self._unqualified(context)
         if problems:
+            self._incoming_start_blocked = True
             result["started"] = []
             result["unqualified"] = problems
             recovery = "--rollback" if context.direction == FORWARD else "--apply"
@@ -970,6 +738,15 @@ class ReceiverSteps:
         if failures:
             raise StepFailed(failures, result)
         return result
+
+    def restore_deferred(self, context: Context, *, outgoing: bool) -> dict[str, Any]:
+        """Start restore-only services after maintenance releases."""
+        if not outgoing and getattr(self, "_incoming_start_blocked", False):
+            return {"started": [], "failures": [], "notes": ["deferred services left stopped: incoming footprint did not qualify"]}
+        side = self._side(context, outgoing=outgoing)
+        apps = services.restore_on_complete(context.home, self.apps, side=side, already=())
+        started, failures, advice = self._attempt_start(context, apps, side=side, admit_maintenance=False)
+        return {"started": started, "failures": failures, "notes": advice}
 
     def verify(self, context: Context) -> list[dict[str, Any]]:
         home = context.home

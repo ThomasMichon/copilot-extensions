@@ -146,6 +146,131 @@ def test_pr_activity_projection_has_no_identity_fields() -> None:
     }
 
 
+def test_pull_requests_schema_registered_and_projects_closed_actions() -> None:
+    assert SOURCES["agent-pull-requests"] == ("pull_requests.lifecycle.v1",)
+    owner = SinkSlot().configure_commands(source="agent-pull-requests")
+    assert owner.source_schema == "pull_requests.lifecycle.v1"
+
+    offered, project = for_schema("pull_requests.lifecycle.v1")
+    event = {
+        "kind": "pr", "action": "wait", "outcome": "success", "reason": "none",
+        "duration_ms": 250, "repo": "example/alpha", "number": 99,
+        "title": "sensitive title", "url": "https://example.test/pull/99",
+    }
+    assert project(offered(event)) == {
+        "kind": "pr", "action": "wait", "outcome": "success", "reason": "none",
+        "duration_ms": 250,
+    }
+
+    with pytest.raises(ValueError):
+        project(offered({
+            "kind": "pr", "action": "unknown_verb", "outcome": "success", "reason": "none",
+        }))
+    with pytest.raises(ValueError):
+        project(offered({
+            "kind": "stage", "stage": "claim", "outcome": "success", "reason": "none",
+        }))
+
+
+def test_buffered_sink_immediate_offer_after_start_has_zero_contention() -> None:
+    import threading
+
+    from process_telemetry.buffer import BufferedSink
+
+    first_iteration = threading.Event()
+    delivered: list[dict[str, Any]] = []
+
+    sink = BufferedSink(
+        delivered.append,
+        on_iteration=first_iteration.set,
+    )
+    # Start the worker, then hold the queue lock while waiting for the worker
+    # to complete its first empty pass (on_iteration). This proves the empty
+    # idle path never acquires self._lock and therefore cannot contend with an
+    # immediate producer offer().
+    sink.start()
+    try:
+        with sink._lock:
+            assert first_iteration.wait(timeout=2.0)
+        result = sink.offer({"kind": "pr", "action": "create"})
+        assert result == "accepted"
+        assert sink.drain(0.25) is True
+        stats = sink.stats()
+        assert stats["contended"] == 0
+        assert stats["accepted"] == 1
+        assert stats["delivered"] == 1
+        assert len(delivered) == 1
+    finally:
+        sink.close()
+        sink.join(2.0)
+
+
+def test_buffered_sink_join_returns_false_while_startup_lock_is_unsettled() -> None:
+    import threading
+    import time
+
+    from process_telemetry.buffer import BufferedSink
+
+    sink = BufferedSink(lambda _event: None)
+    # Hold the startup lock to simulate `start()` mid-flight before `_thread` is published.
+    with sink._lock:
+        sink.close()
+        assert sink.join(0.0) is False
+        started = time.monotonic()
+        assert sink.join(0.05) is False
+        elapsed = time.monotonic() - started
+        assert elapsed >= 0.03
+
+    # Also verify a live thread started before release cannot be missed by `join()`.
+    entered_start = threading.Event()
+    release_start = threading.Event()
+
+    def _on_start() -> None:
+        entered_start.set()
+        release_start.wait(2.0)
+
+    sink2 = BufferedSink(lambda _event: None, on_start=_on_start)
+    sink2.start()
+    try:
+        assert entered_start.wait(2.0)
+        sink2.close()
+        assert sink2.join(0.0) is False
+        release_start.set()
+        assert sink2.join(2.0) is True
+    finally:
+        release_start.set()
+        sink2.close()
+        sink2.join(2.0)
+
+
+def test_read_object_rejects_non_regular_files_without_blocking(tmp_path: Path) -> None:
+    import os
+
+    from process_telemetry.command_config import read_object
+
+    directory = tmp_path / "dir-policy"
+    directory.mkdir()
+    with pytest.raises((ValueError, OSError)):
+        read_object(directory, 16384)
+
+    if hasattr(os, "mkfifo"):
+        import subprocess
+
+        fifo = tmp_path / "consumer-telemetry.json"
+        os.mkfifo(fifo)
+        code = (
+            "from pathlib import Path; "
+            "from process_telemetry.command_config import read_object; "
+            f"read_object(Path({str(fifo)!r}), 16384)"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        assert proc.returncode != 0
+        assert "regular file required" in proc.stderr
+
+
 def test_hook_journal_reports_an_earlier_run_that_never_finished(tmp_path: Path) -> None:
     journal = tmp_path / "journal"
     first = hook_journal.HookRun.begin(journal, "agent-worktrees", "sessionStart")

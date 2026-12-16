@@ -128,7 +128,7 @@ def resolve_bridge_config_dir(
     override = env.get("AGENT_BRIDGE_CONFIG_DIR") or env.get("AGENT_BRIDGE_INSTALL_DIR")
     if override:
         return Path(override).expanduser()
-    return Path.home() / ".agent-bridge"  # marketplace-isolation: allow legacy-compatibility
+    return install_paths.sibling_install_dir("agent-bridge")
 
 
 def _discover_bridge_connection(

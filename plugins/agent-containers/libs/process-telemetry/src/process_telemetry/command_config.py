@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from collections.abc import Mapping
 import json
 import os
+import stat
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -70,12 +71,21 @@ def _nonfinite(value: str) -> NoReturn:
 
 
 def read_object(path: Path, limit: int) -> dict[str, Any] | None:
-    """Read an opened file with a limit-plus-one check; absence is distinct."""
+    """Read an opened regular file with a limit-plus-one check; absence is distinct."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
     try:
-        with path.open("rb") as stream:
-            encoded = stream.read(limit + 1)
+        fd = os.open(path, flags)
     except FileNotFoundError:
         return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("regular file required")
+        with os.fdopen(fd, "rb") as stream:
+            fd = -1
+            encoded = stream.read(limit + 1)
+    finally:
+        if fd >= 0:
+            os.close(fd)
     if len(encoded) > limit:
         raise ValueError("file limit")
     value = json.loads(

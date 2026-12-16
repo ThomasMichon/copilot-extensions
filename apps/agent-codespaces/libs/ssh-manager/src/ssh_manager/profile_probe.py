@@ -45,15 +45,17 @@ async def _settle(task: asyncio.Future[T], *, preserve_cancellation: bool = Fals
 async def capture(
     arguments: list[str], *, timeout: float | None,
     cwd: str | None = None, environment: Mapping[str, str] | None = None,
+    low_integrity: bool = False,
 ) -> subprocess.CompletedProcess[str]:
     """Retain spawn and whole-tree cleanup through cancellation or timeout."""
     retire_job = _job_retirement()
+    integrity_kwargs = {"low_integrity": True} if low_integrity else {}
     spawning = asyncio.create_task(spawn_in_kill_on_close_job(
         *arguments, require_job=True,
         stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE, cwd=cwd,
         env=redirected_ssh_env(environment, windows=sys.platform == "win32"),
-        **ssh_subprocess_kwargs(),
+        **ssh_subprocess_kwargs(), **integrity_kwargs,
     ))
     process: asyncio.subprocess.Process | None = None
     job: JobHandle | None = None
