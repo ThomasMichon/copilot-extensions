@@ -911,11 +911,22 @@ def test_tick_digest_review_regressions(
                         "status": "open",
                         "next_check": "now",
                         "exit_criterion": "done",
-                        "updated_at": " 2026-12-16T08:46:00+00:00",
                     }
                 ],
             },
         )
+        # import_ledger preserves worktrees.updated_at, while upsert_thread stamps utc_now();
+        # seed the legacy leading-whitespace thread timestamp explicitly and assert both persisted.
+        conn.execute(
+            "UPDATE threads SET updated_at = ' 2026-12-16T08:46:00+00:00' WHERE id = 'T-ws'"
+        )
+        conn.commit()
+        wt_ts = conn.execute(
+            "SELECT updated_at FROM worktrees WHERE worktree_id = 'host-a-ws-4321'"
+        ).fetchone()[0]
+        th_ts = conn.execute("SELECT updated_at FROM threads WHERE id = 'T-ws'").fetchone()[0]
+        assert str(wt_ts).startswith(" "), wt_ts
+        assert str(th_ts).startswith(" "), th_ts
     finally:
         conn.close()
 
