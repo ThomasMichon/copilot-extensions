@@ -14,6 +14,16 @@ from .review_feedback import FeedbackUnavailable, ReviewFeedback
 from .review_workspace import _digest, _generation, _record, _revision, _scope
 
 
+_ADO_VERDICT_VOTES: dict[str, int] = {
+    "APPROVED": 10,
+    "APPROVED_WITH_SUGGESTIONS": 5,
+    "NO_VOTE": 0,
+    "WAITING_FOR_AUTHOR": -5,
+    "CHANGES_REQUESTED": -10,
+    "REJECTED": -10,
+}
+
+
 class ReviewCandidateChanged(RuntimeError):
     """Current source/discussion evidence no longer matches selected intent."""
 
@@ -117,7 +127,7 @@ def _expected_discussions(
         else:
             expected[thread_id].pop("lastUpdatedDate", None)
     votes = Counter(
-        {"APPROVED": 10, "CHANGES_REQUESTED": -10}[action["verdict"]]
+        _ADO_VERDICT_VOTES[action["verdict"]]
         for action, state in zip(operation["intent"]["actions"], operation["actions"])
         if action["kind"] == "verdict" and state["state"] == "confirmed"
     )

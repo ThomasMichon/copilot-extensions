@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import copy
 
-from .review_intent import intent
+from .review_intent import SUPPORTED_VERDICTS, intent
 from .review_workspace import _scope
 from .workspace_operations import PROTOCOL, supports_prepared_review
 from .workspace_selection import supports_selection
@@ -54,10 +54,10 @@ class TrackedPublication:
         if command == "pr-comment":
             expected = ["comment"]
         elif command == "pr-review":
-            if not recover and event not in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED"):
+            if not recover and event not in (*SUPPORTED_VERDICTS, "COMMENTED"):
                 raise ValueError("unsupported tracked review verdict")
             expected = (["comment"] if body else []) + (
-                ["verdict"] if event in ("APPROVED", "CHANGES_REQUESTED") else []
+                ["verdict"] if event in SUPPORTED_VERDICTS else []
             )
             if recover:
                 expected = kinds if kinds in (["comment"], ["verdict"], ["comment", "verdict"]) else []
@@ -68,7 +68,7 @@ class TrackedPublication:
         if not recover:
             text = next((action["body"] for action in actions if action["kind"] == "comment"), "")
             vote = next((action["verdict"] for action in actions if action["kind"] == "verdict"), "")
-            if text != body or vote != (event if event in ("APPROVED", "CHANGES_REQUESTED") else ""):
+            if text != body or vote != (event if event in SUPPORTED_VERDICTS else ""):
                 raise ValueError("tracked input differs from the exact selected body or verdict")
 
     def _retained(self, response: dict, operation_id: str) -> dict:

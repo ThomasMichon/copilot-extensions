@@ -562,6 +562,54 @@ def test_late_native_read_buffer_is_not_readiness_or_effect_confirmation(environ
     assert len(writes(backend)) == int(after_effect) and backend.vote is None
 
 
+@pytest.mark.parametrize(
+    ("verdict", "expected_vote"),
+    [
+        ("APPROVED_WITH_SUGGESTIONS", 5),
+        ("NO_VOTE", 0),
+        ("WAITING_FOR_AUTHOR", -5),
+        ("REJECTED", -10),
+    ],
+)
+def test_native_ado_five_state_verdicts_execute_and_reconcile_vote_thread(
+    environment: Environment, verdict: str, expected_vote: int,
+) -> None:
+    store, selected, generation, attachment, backend, _ = environment
+    backend.emit_vote_thread = True
+    selected["actions"] = [
+        {"id": "verdict", "kind": "verdict", "verdict": verdict},
+        {"id": "finding", "kind": "comment", "body": "Post-vote follow-up note"},
+    ]
+    result = run((store, selected, generation, attachment, backend, environment[5]))
+    assert result["status"] == "complete"
+    assert backend.vote == expected_vote
+    assert all(row["state"] == "confirmed" for row in result["actions"])
+
+
+def test_no_vote_ambiguous_reply_stays_unknown_even_with_vote_thread(
+    environment: Environment,
+) -> None:
+    store, selected, generation, attachment, backend, _ = environment
+    backend.emit_vote_thread = True
+    backend.vote_reply = "missing"
+    selected["actions"] = [
+        {"id": "verdict", "kind": "verdict", "verdict": "NO_VOTE"},
+        {"id": "finding", "kind": "comment", "body": "Must not send after unknown vote"},
+    ]
+    first = run((store, selected, generation, attachment, backend, environment[5]))
+    assert first["status"] == "unknown"
+    assert first["actions"][0]["state"] == "unknown"
+    assert first["actions"][1]["state"] == "unattempted"
+    assert len(writes(backend)) == 1
+    backend.vote_reply = "complete"
+    second = run((store, selected, generation, attachment, backend, environment[5]))
+    assert second["status"] == "unknown"
+    assert second["actions"][0]["state"] == "unknown"
+    assert second["actions"][1]["state"] == "unattempted"
+    assert len(writes(backend)) == 1
+
+
+
 @pytest.mark.parametrize("ids,retained", [
     ((100, 0), {"thread_id": 100}),
     ((False, 1), {"comment_id": 1}),

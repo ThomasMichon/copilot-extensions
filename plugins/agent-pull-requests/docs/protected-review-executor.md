@@ -84,8 +84,13 @@ discussion/comment ownership or decision inputs stop stale selection without
 refreshing intent or resetting original observation clocks.
 
 Native writes serialize only selected comment/reply/owned-comment content or the
-one selected principal's vote. Other reviewers and all completion-setting
-presence/values are untouched. Response verification distinguishes known IDs from
+one selected principal's vote (`APPROVED` = `10`, `APPROVED_WITH_SUGGESTIONS` = `5`,
+`NO_VOTE` = `0`, `WAITING_FOR_AUTHOR` = `-5`, `REJECTED` / legacy `CHANGES_REQUESTED`
+= `-10`). Other reviewers and all completion-setting
+presence/values are untouched. Note on downgrade compatibility: existing v1/v2
+persisted intents remain readable, but once one of the expanded verdict tokens is
+persisted into a `ReplayStore`, older readers reject the envelope until upgraded.
+Response verification distinguishes known IDs from
 a complete matching action reply: partial or contradictory responses retain IDs
 as unknown, not a fabricated confirmation.
 The store's conservative `confirm=False` disposition keeps all known native IDs

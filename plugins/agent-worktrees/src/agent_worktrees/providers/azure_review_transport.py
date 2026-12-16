@@ -16,7 +16,9 @@ from http.client import HTTPException
 from urllib.parse import quote, urlencode, urlsplit
 
 from .azure_observation_reads import MAX_RESPONSE_BYTES
-from .azure_owned_review import AdoReviewContext, NativeReviewResponse, ReviewContextUnavailable
+from .azure_owned_review import (
+    ADO_VERDICT_VOTES, AdoReviewContext, NativeReviewResponse, ReviewContextUnavailable,
+)
 
 
 def _unavailable():
@@ -148,9 +150,12 @@ def ado_review_context_factory(
                     route += f"/{action['comment_id']}"
                     verb = "PATCH"
                 return (method, url, body) == (verb, route + "?api-version=7.1", expected)
+            verdict = action["verdict"]
+            if verdict not in ADO_VERDICT_VOTES:
+                return False
             return (method, url, body) == (
                 "PUT", base + "/reviewers/" + quote(review.principal_id, safe="") + "?api-version=7.1",
-                {"vote": {"APPROVED": 10, "CHANGES_REQUESTED": -10}[action["verdict"]]},
+                {"vote": ADO_VERDICT_VOTES[verdict]},
             )
 
         def _request(self, method, url, body, *, query, expected_binding, remaining):

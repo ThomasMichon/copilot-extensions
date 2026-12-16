@@ -515,3 +515,25 @@ def test_executor_rechecks_observed_connect_time_drift_before_dispatch(backend, 
     assert result["status"] in ("unknown", "candidate_changed")
     assert result["actions"][0]["state"] == "unknown" and result["actions"][0]["attempt_id"]
     assert len(calls) == 3 and all(row[0] == "GET" for row in backend[2])
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected_vote"),
+    [
+        ("APPROVED_WITH_SUGGESTIONS", 5),
+        ("NO_VOTE", 0),
+        ("WAITING_FOR_AUTHOR", -5),
+        ("REJECTED", -10),
+    ],
+)
+def test_tls_transport_matches_all_native_ado_vote_codes(backend, verdict, expected_vote):
+    scope, _, kwargs, _, _, _ = selected(backend)
+    factory = native.ado_review_context_factory(scope, **kwargs)
+    operation = {"intent": {"scope": scope, "operation_id": "op-vote"}, "intent_id": "intent-vote"}
+    with protected_review_context(factory, scope, lambda: 5) as context:
+        outcome = context.perform(operation, {"id": "v", "kind": "verdict", "verdict": verdict})
+    assert outcome.confirmed is True
+    puts = [row for row in backend[2] if row[0] == "PUT"]
+    assert len(puts) == 1
+    assert puts[0][3] == {"vote": expected_vote}
+

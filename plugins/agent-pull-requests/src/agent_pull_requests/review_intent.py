@@ -14,6 +14,14 @@ SCHEMA = "agent-pull-requests.review-intent"
 MAX_ACTIONS = 16
 MAX_OPERATIONS = 1024
 MAX_INTENT_BYTES = 256 * 1024
+SUPPORTED_VERDICTS: tuple[str, ...] = (
+    "APPROVED",
+    "APPROVED_WITH_SUGGESTIONS",
+    "NO_VOTE",
+    "WAITING_FOR_AUTHOR",
+    "CHANGES_REQUESTED",
+    "REJECTED",
+)
 Document = dict[str, Any]
 
 
@@ -102,8 +110,8 @@ def intent(value: object, *, persisted: bool = False, versions: tuple[int, ...] 
         if "expected_content_id" in action:
             identifier(action["expected_content_id"])
         votes = (
-            ("APPROVED", "CHANGES_REQUESTED", "COMMENTED")
-            if persisted and result["version"] == 1 else ("APPROVED", "CHANGES_REQUESTED")
+            (*SUPPORTED_VERDICTS, "COMMENTED")
+            if persisted and result["version"] == 1 else SUPPORTED_VERDICTS
         )
         if kind == "verdict" and action["verdict"] not in votes:
             raise ValueError("review requires a supported explicit vote; COMMENTED has no vote action")

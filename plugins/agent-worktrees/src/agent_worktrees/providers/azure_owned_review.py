@@ -14,6 +14,15 @@ from urllib.parse import quote, urlencode
 
 from .azure_observation_reads import AdoReader, MAX_RESPONSE_BYTES
 
+ADO_VERDICT_VOTES: dict[str, int] = {
+    "APPROVED": 10,
+    "APPROVED_WITH_SUGGESTIONS": 5,
+    "NO_VOTE": 0,
+    "WAITING_FOR_AUTHOR": -5,
+    "CHANGES_REQUESTED": -10,
+    "REJECTED": -10,
+}
+
 
 class ReviewContextUnavailable(RuntimeError):
     """The selected owner's current write binding is unavailable, not a new grant."""
@@ -262,7 +271,10 @@ class AdoReviewContext:
                 and not result.body.get("isDeleted")
             )
         else:
-            vote = {"APPROVED": 10, "CHANGES_REQUESTED": -10}[action["verdict"]]
+            verdict = action["verdict"]
+            if verdict not in ADO_VERDICT_VOTES:
+                raise ValueError(f"unsupported native review verdict: {verdict!r}")
+            vote = ADO_VERDICT_VOTES[verdict]
             result = self.call(
                 "PUT", base + "/reviewers/" + quote(self.scope["principal_id"], safe="") + "?api-version=7.1",
                 {"vote": vote},
