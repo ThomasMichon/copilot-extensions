@@ -1499,19 +1499,28 @@ def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
     assert exc_refused.value.code == "unavailable"
     assert len(unpinned_calls) == 2 and all(s is not None for s in unpinned_calls)
 
-    # 7. Stale GUI socket alongside a live native 'sock' endpoint falls back to native mux
-    #    (and skips focus enrichment when serving_inc is None even if a GUI socket appears).
+    # 7. Stale GUI socket + stale default-org.wezfurlong.wezterm alias alongside a live native 'sock'
+    #    probes past the stale native alias to the live 'sock' (and skips focus enrichment when serving_inc is None).
     refused_b.unlink()
+    stale_native = wez_dir / "default-org.wezfurlong.wezterm"
+    _make_mock_sock(stale_native)
     native_sock = wez_dir / "sock"
     _make_mock_sock(native_sock)
     native_focus_calls: list[list[str]] = []
+    native_probed: list[str] = []
 
     def _native_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         sock = (kwargs.get("env") or {}).get("WEZTERM_UNIX_SOCKET", "")
         if "list-clients" in argv:
             native_focus_calls.append(list(argv))
             return subprocess.CompletedProcess(argv, 0, stdout='[{"focused_pane_id": 5}]', stderr="")
-        assert Path(sock).name == "sock"
+        sock_name = Path(sock).name
+        native_probed.append(sock_name)
+        if sock_name == stale_native.name:
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr=f"failed to connect to Socket({sock}): connection refused",
+            )
+        assert sock_name == "sock"
         # Simulate a concurrent unrelated GUI socket appearing mid-listing.
         _make_mock_sock(wez_dir / "gui-sock-9991")
         return subprocess.CompletedProcess(
@@ -1533,8 +1542,39 @@ def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
         assert [p["pane_id"] for p in nat_res["panes"]] == [5, 6]
         assert "focused_pane_id" not in nat_res
         assert native_focus_calls == []
+        assert stale_native.name in native_probed and "sock" in native_probed
     finally:
         rt_nat.close()
+
+    # 8. A dead alias resolving to an already-excluded dead gui-sock incarnation is skipped without probing.
+    (wez_dir / "gui-sock-9991").unlink()
+    native_sock.unlink()
+    stale_native.unlink()
+    alias_probe_calls: list[str] = []
+
+    def _alias_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        alias_probe_calls.append(str((kwargs.get("env") or {}).get("WEZTERM_UNIX_SOCKET")))
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    alias_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_alias_runner,
+        pid_alive=lambda pid: pid != 7001,
+    )
+    alias_path = wez_dir / "default-org.wezfurlong.wezterm"
+    _make_mock_sock(alias_path)
+    dead_key = alias_backend._socket_key(refused_a)
+    assert dead_key is not None
+    orig_sock_key = alias_backend._socket_key
+    monkeypatch.setattr(
+        alias_backend,
+        "_socket_key",
+        lambda p: dead_key if Path(p).name == alias_path.name else orig_sock_key(p),
+    )
+    with pytest.raises(terminal_control.TerminalControlError) as exc_alias:
+        alias_backend.list_panes()
+    assert exc_alias.value.code == "unavailable"
+    assert alias_probe_calls == []
 
 
 

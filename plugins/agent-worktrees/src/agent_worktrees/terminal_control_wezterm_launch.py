@@ -165,15 +165,27 @@ def discover_live_sockets(backend: WezTermCliBackend) -> tuple[list[Path], bool]
     return [], saw_dead_gui
 
 
-def find_native_mux_socket() -> Path | None:
-    """Return a native WezTerm mux socket (``sock`` / ``default-org.wezfurlong.wezterm*``) if present."""
+def probe_native_mux_sockets(
+    backend: WezTermCliBackend,
+    *,
+    deadline: float,
+) -> Path | None:
+    """Probe native WezTerm mux sockets (``sock`` / ``default-org.wezfurlong.wezterm*``) read-only.
+
+    Skips resolved incarnations already excluded in ``_dead_sockets`` (including macOS
+    ``default-<class>`` symlinks pointing at an exited ``gui-sock-<pid>``) and continues
+    past pre-connect refusals so a stale alias never hides a live ``sock``.
+    """
     import stat as _stat
+    from .terminal_control_wezterm import TerminalControlError
 
     candidate_dirs: list[Path] = []
     xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
     if xdg:
         candidate_dirs.append(Path(xdg) / "wezterm")
     candidate_dirs.append(Path.home() / ".local" / "share" / "wezterm")
+    candidates: list[Path] = []
+    seen_keys: set[str] = set()
     for directory in candidate_dirs:
         try:
             if not directory.is_dir():
@@ -192,10 +204,42 @@ def find_native_mux_socket() -> Path | None:
             except OSError:
                 continue
             if os.name != "nt":
-                if _stat.S_ISSOCK(st.st_mode):
-                    return p
-            elif not _stat.S_ISDIR(st.st_mode):
-                return p
+                if not _stat.S_ISSOCK(st.st_mode):
+                    continue
+            elif _stat.S_ISDIR(st.st_mode):
+                continue
+            key = backend._socket_key(p)
+            if key is None or key in backend._dead_sockets or key in seen_keys:
+                continue
+            seen_keys.add(key)
+            candidates.append(p)
+    for cand in candidates:
+        rem = deadline - time.monotonic()
+        if rem < 0.15:
+            raise TerminalControlError(
+                "operation budget exhausted while probing native WezTerm mux sockets",
+                code="timeout",
+            )
+        key = backend._socket_key(cand)
+        if key is None or key in backend._dead_sockets:
+            continue
+        probe_env = dict(os.environ)
+        probe_env["WEZTERM_UNIX_SOCKET"] = str(cand.resolve())
+        try:
+            backend._run_cli(
+                ["list", "--format", "json"],
+                no_auto_start=True,
+                timeout_s=min(rem, 1.5),
+                allow_socket_rediscovery=False,
+                pinned_env=probe_env,
+                use_pinned_env=True,
+            )
+        except TerminalControlError as exc:
+            if exc.code == "command-failed" and backend._is_pre_connect_refusal(str(exc)):
+                backend._dead_sockets.add(key)
+                continue
+            raise
+        return cand
     return None
 
 
@@ -210,7 +254,7 @@ def resolve_list_socket_env(
 
     pruned_all, saw_dead_gui = discover_live_sockets(backend)
     if not pruned_all and saw_dead_gui:
-        native_sock = find_native_mux_socket()
+        native_sock = probe_native_mux_sockets(backend, deadline=deadline)
         if native_sock is None:
             raise TerminalControlError(
                 "no live WezTerm GUI socket found (only stale exited gui-sock-* present)",
@@ -235,7 +279,7 @@ def resolve_list_socket_env(
             return env, True, reused[1]
         rem_after, _ = discover_live_sockets(backend)
         if not rem_after:
-            native_sock = find_native_mux_socket()
+            native_sock = probe_native_mux_sockets(backend, deadline=deadline)
             if native_sock is None:
                 raise TerminalControlError(
                     "no live WezTerm GUI socket found (all gui-sock-* refused connection)",
