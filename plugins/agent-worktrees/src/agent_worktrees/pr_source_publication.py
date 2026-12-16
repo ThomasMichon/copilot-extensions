@@ -9,12 +9,17 @@ from __future__ import annotations
 from pathlib import Path
 import re
 import subprocess
+import time
+from typing import Any
+
+from agent_procutil.owned_process import OwnedCleanupError
 
 from . import config as cfg, git_ops, hooks, pr_config, pr_publish
 from . import pr_publication_checks, pr_worker_config, publication_deadline, repos, tracking
 from .git_push_transport import observed_ref, pinned_destination
 from .providers.pr_source import same_repository
 from .providers.base import ProviderError
+from .providers.azure_devops import AzureDevOpsProvider
 from .providers.observation_credentials import CredentialSource
 
 
@@ -37,7 +42,7 @@ def _sha(value: str, name: str, *, absent: bool = False) -> str:
     return value
 
 
-def _canonical_destination(repo, target_repo: str, workspace: str) -> str:
+def _canonical_destination(repo: cfg.RepoConfig, target_repo: str, workspace: str) -> str:
     matches = [
         entry for entry in repos.list_repos()
         if entry.remote and pr_worker_config.matches_remote(entry.remote, target_repo, repo.pr, workspace)
@@ -50,8 +55,8 @@ def _canonical_destination(repo, target_repo: str, workspace: str) -> str:
     return matches[0].remote
 
 
-def validate_source_workspace(repo_cfg, target_repo: str, workspace: str | Path,
-                              branch: str, expected_head: str) -> dict:
+def validate_source_workspace(repo_cfg: cfg.RepoConfig, target_repo: str, workspace: str | Path,
+                              branch: str, expected_head: str) -> dict[str, Any]:
     """Qualify reachable local source; callers must separately run policy checks.
 
     The returned binding is freshly computed data, never an attestation accepted
@@ -106,8 +111,8 @@ def validate_source_workspace(repo_cfg, target_repo: str, workspace: str | Path,
     }
 
 
-def source_evidence(repo_cfg, target_repo: str, workspace: str | Path,
-                    branch: str, expected_head: str) -> dict:
+def source_evidence(repo_cfg: cfg.RepoConfig, target_repo: str, workspace: str | Path,
+                    branch: str, expected_head: str) -> dict[str, Any]:
     """Produce recheckable local evidence using only the resolved target policy."""
     binding = validate_source_workspace(repo_cfg, target_repo, workspace, branch, expected_head)
     checks = pr_publication_checks.before_publish(
@@ -121,7 +126,7 @@ def source_evidence(repo_cfg, target_repo: str, workspace: str | Path,
     return {**binding, "publication_checks": checks}
 
 
-def _caller(worktree_id: str, config: cfg.Config):
+def _caller(worktree_id: str, config: cfg.Config) -> tracking.WorktreeRecord:
     if not worktree_id or Path(worktree_id).name != worktree_id:
         raise SourcePublicationError("Source publication requires a managed caller")
     path = cfg.tracking_dir(config.repo_name) / f"{worktree_id}.yaml"
@@ -148,7 +153,7 @@ def _caller(worktree_id: str, config: cfg.Config):
 def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
                    workspace: str | Path, branch: str, expected_head: str,
                    expected_remote_head: str | None = None,
-                   credential_source: CredentialSource | None = None) -> dict:
+                   credential_source: CredentialSource | None = None) -> dict[str, Any]:
     """Publish only the reviewed source tip, preserving existing remote history.
 
     No automatic fetch, merge, squash or rebase is performed. When remote history
@@ -156,21 +161,26 @@ def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
     review again. An exact lease fences both an existing branch and first push;
     ancestry is required independently, so the lease never authorizes a rewrite.
     """
-    result = {"ok": False, "repo": target_repo, "branch": branch, "head": expected_head,
-              "publication_state": "not_pushed"}
+    result: dict[str, Any] = {
+        "ok": False, "repo": target_repo, "branch": branch, "head": expected_head,
+        "publication_state": "not_pushed",
+    }
     try:
         caller = _caller(worktree_id, config)
         resolution = pr_config.resolve_repo_config_for_slug(config, target_repo)
-        if not resolution.resolved:
+        if not resolution.resolved or resolution.repo_config is None:
             raise SourcePublicationError(resolution.error or "Target repository binding is unresolved")
         repo = resolution.repo_config
-        observer = None
+        observer: AzureDevOpsProvider | None = None
         if credential_source is not None:
             if repo.pr.provider != "azure-devops":
                 raise SourcePublicationError("Typed source-push observation is supported only for Azure DevOps")
             from .providers import get_provider
 
-            observer = get_provider(repo.pr.provider)
+            provider = get_provider(repo.pr.provider)
+            if not isinstance(provider, AzureDevOpsProvider):
+                raise SourcePublicationError("Typed source-push observation needs the native Azure DevOps provider")
+            observer = provider
         timeout = publication_deadline.configured(repo.pr)
         from .providers.attribution import validate_effective_head
         validate_effective_head(
@@ -191,7 +201,7 @@ def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
                 credential_source=credential_source,
             )["head_sha"]
 
-        def validate_transport_source():
+        def validate_transport_source() -> None:
             with pr_publish.metadata_lock(worktree_id, project=config.repo_name,
                                           timeout=publication_deadline.lock_wait(timeout)):
                 if validate_source_workspace(repo, target_repo, root, branch, expected_head) != binding:
@@ -249,5 +259,12 @@ def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
                     return {**result, "error": "Source pushed, but provider head readback differs",
                             "observed_head": actual}
             return {**result, "ok": True, "observed_head": actual}
+    except OwnedCleanupError as exc:
+        setattr(exc, "publication_result", dict(result))
+        try:
+            exc.retry_cleanup(deadline=time.monotonic() + 2)
+        except BaseException:
+            raise exc from None
+        return {**result, "error": "Source publication failed; retained helper cleanup is now confirmed"}
     except (ValueError, OSError, git_ops.GitError, TimeoutError, subprocess.SubprocessError, ProviderError) as exc:
         return {**result, "error": str(exc)}

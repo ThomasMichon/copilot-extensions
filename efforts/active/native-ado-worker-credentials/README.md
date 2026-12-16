@@ -85,7 +85,7 @@ Retain worker policy, source ownership, history protection and native PR gates.
 - [x] Preserve source refusal cases: dirty/wrong workspace, moved head/base, wrong remote and divergent history.
 - [x] Preserve partial/unknown push outcomes without an automatic second mutation.
 - [x] Cover old/new callers, unsupported runtime selection and rollback without effectful syntax probing.
-- [ ] Run affected plugin tests, lint and install-contract gates under repository containment.
+- [x] Run affected plugin tests, lint and install-contract gates under repository containment.
 - [ ] Record authorized installed-adopter proof separately from synthetic tests and source merge.
 
 ## Proposal
@@ -130,3 +130,14 @@ credential and cannot be relabelled with an invented lifetime.
 - Touched Python lint, install-contract, version consistency and helper syntax checks passed.
 - Implementation review, required CI, Maintainer acceptance, promotion and authorized rollout
   remain open. Other native author-operation authentication is unchanged.
+
+### 2026-12-15 - Implementation PR #16484
+- Addressed all five first-review findings: no typed secrets in process arguments,
+  canonical endpoint binding and retained helper-cleanup custody with push outcome.
+- Added focused typed test modules rather than converting unrelated legacy test suites.
+- Revised publication cases passed in bounded packets (11 plus 4 cleanup cases);
+  CLI cases passed (3), adapter cases passed (14 with 1 POSIX skip), frontend passed (6).
+- Whole-file strict typing passed for all nine changed Python files on Linux and Windows;
+  touched lint, helper syntax and install-contract checks passed.
+- Continue PR review and required CI monitoring. Maintainer acceptance and live delivery
+  remain separate gates; the effort stays open.

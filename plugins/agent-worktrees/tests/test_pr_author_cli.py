@@ -42,30 +42,6 @@ def test_target_capabilities_are_actual_cli_contract(author, out):
     assert result["operations"]["remote-evidence"] is False
     assert result["operations"]["worker-policy-config"] is True
     assert result["operations"]["worker-policy-export"] is True
-    assert result["operations"]["source-push-observe-credentials"] is True
-
-
-@pytest.mark.parametrize("origin", [False, True])
-def test_typed_push_cannot_use_unavailable_provider_or_observe_credentials_for_labels(
-    author, monkeypatch, tmp_path, out, origin,
-):
-    from dataclasses import replace
-    from agent_worktrees import pr_source_publication
-
-    if not origin:
-        repo = replace(author.default_repo, pr=replace(author.default_repo.pr, provider="github"))
-        monkeypatch.setattr(pr_config, "resolve_repo_config_for_slug",
-                            lambda *_: pr_config.ForeignRepoResolution(repo, "project/repo"))
-    monkeypatch.setattr(pr_source_publication, "publish_source", lambda *a, **k: pytest.fail("push"))
-    argv = [
-        "pr-push", "--repo", "project/repo", "--workspace", str(tmp_path), "--branch", "topic",
-        "--expected-head", "a" * 40, "--credential-command", "[]", "--json",
-    ]
-    if origin:
-        argv += ["--publication-origin", "test", "--publication-label", "source:test"]
-    assert cli.main(argv) == 1
-    error = json.loads(out.getvalue())["error"]
-    assert "cannot reconcile publication labels" in error if origin else "requires an enabled Azure DevOps" in error
 
 
 @pytest.mark.parametrize("contents", [None, "{}", "[]"])

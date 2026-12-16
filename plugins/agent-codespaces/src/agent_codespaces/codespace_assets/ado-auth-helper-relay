@@ -182,10 +182,11 @@ fi
 case "$ACTION" in
     get-forge-credential)
         # Preserve the gated Azure response's expiry; never relabel a raw cached token.
-        python3 - "$RELAY_PORT" "$RELAY_TOKEN" "$@" <<'FORGE_PY'
+        LC_FORGE_RELAY_AUTH="$RELAY_TOKEN" python3 - "$RELAY_PORT" "$@" <<'FORGE_PY'
 import argparse
 import json
 import math
+import os
 import socket
 import sys
 import time
@@ -196,7 +197,7 @@ def main():
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--api-base", required=True)
     parser.add_argument("--repository", required=True)
-    args = parser.parse_args(sys.argv[3:])
+    args = parser.parse_args(sys.argv[2:])
     endpoint = urlsplit(args.api_base)
     host = endpoint.hostname or ""
     if (
@@ -213,7 +214,7 @@ def main():
         or any(ord(char) < 32 or ord(char) == 127 for char in args.repository)
     ):
         raise ValueError("invalid forge target")
-    port, auth = sys.argv[1:3]
+    port, auth = sys.argv[1], os.environ.pop("LC_FORGE_RELAY_AUTH", "")
     if not port.isdecimal() or not auth or any(char.isspace() for char in auth):
         raise ValueError("authorized relay unavailable")
     deadline = time.monotonic() + 10
@@ -255,7 +256,7 @@ def main():
         "schema": "fleet-manager.forge-credential", "version": 1,
         "token": token, "expires_at": expiry,
         "forge": {
-            "provider": "azure-devops", "api_base": args.api_base,
+            "provider": "azure-devops", "api_base": args.api_base.rstrip("/"),
             "repository": args.repository, "permission": "observe",
             "authentication": "bearer",
         },

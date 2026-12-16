@@ -164,47 +164,10 @@ class AzureDevOpsProvider:
         credential_source: Any = None,
     ) -> dict[str, str]:
         """Read an exact authoritative remote branch tip, never local Git state."""
-        import re
-        from urllib.parse import quote
+        from .azure_branch_observation import observe
 
-        if not api_base:
-            raise ProviderError("Azure DevOps branch observation needs the org URL")
-        project, name = self._split_repo(repo)
-        branch = branch.removeprefix("refs/heads/")
-        if (not branch or branch.startswith("refs/")
-                or any(ord(char) < 33 for char in branch)):
-            raise ProviderError("Branch observation needs a nonempty branch name")
-        if credential_source is not None:
-            from .observation_credentials import ObservationCredentials
-
-            if token is not None:
-                raise ProviderError("Typed branch observation cannot be combined with a raw token")
-            credentials = ObservationCredentials(
-                credential_source, provider=self.name, api_base=api_base, repository=repo,
-            )
-            auth = "Authorization: " + credentials.authorization()
-        else:
-            auth, error = self._auth_header(token)
-            if error:
-                raise ProviderError(error)
-        url = (f"{api_base.rstrip('/')}/{quote(project, safe='')}/_apis/git/repositories/"
-               f"{quote(name, safe='')}/refs?filter={quote('heads/' + branch, safe='')}"
-               "&api-version=7.1")
-        status, body = self._rest_call("GET", url, auth)
-        if status != 200:
-            raise ProviderError(f"ADO branch observation returned HTTP {status}")
-        try:
-            data = json.loads(body)
-            values = data["value"]
-            if not isinstance(values, list) or any(not isinstance(row, dict) for row in values):
-                raise ValueError("malformed refs")
-            matches = [row for row in values if row.get("name") == "refs/heads/" + branch]
-            sha = matches[0].get("objectId", "") if len(matches) == 1 else ""
-            if not isinstance(sha, str) or not re.fullmatch(r"[a-fA-F0-9]{40}", sha) or sha == "0" * 40:
-                raise ValueError("missing exact branch tip")
-        except (ValueError, KeyError, TypeError) as exc:
-            raise ProviderError("ADO branch observation did not return one exact valid branch tip") from exc
-        return {"head_sha": sha.lower(), "repository": repo, "branch": branch}
+        return observe(self, repo, branch, api_base=api_base, token=token,
+                       credential_source=credential_source)
 
     @staticmethod
     def _web_url(org: str, project: str, repo: str, number: object) -> str:

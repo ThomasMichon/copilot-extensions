@@ -143,7 +143,10 @@ If post-push observation fails or differs, `ok` is false while
 `publication_state: pushed` remains true evidence of the completed transport.
 Reconcile that same source/PR; do not repeat the push automatically.
 Preflight refusal remains `not_pushed`; existing uncertain transport outcomes
-remain `unknown`. Selected observation credentials cannot reconcile publication
+remain `unknown`. Unconfirmed credential-helper cleanup retains and propagates
+the original ownership exception after a bounded cleanup retry; its
+`publication_result` attribute preserves the last transport outcome for the
+owning caller. Selected observation credentials cannot reconcile publication
 labels: combining this option with an activated publication origin refuses
 before pushing. Metadata, readiness, review and merge authentication are
 unchanged; read credentials never authorize those effects.
