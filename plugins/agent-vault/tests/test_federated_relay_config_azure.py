@@ -94,7 +94,13 @@ def test_invalid_azure_and_github_grants_fail_closed(
         load(tmp_path)
 
 
-def test_relay_runtime_forwards_azure_and_github_grants_to_handler(tmp_path: Path) -> None:
+def test_relay_runtime_forwards_azure_and_github_grants_to_handler(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib
+
+    gas: Any = importlib.import_module("fleet_manager.gateway_account_source")
+
     key = ec.generate_private_key(ec.SECP256R1())
     pem = key.private_bytes(
         serialization.Encoding.PEM,
@@ -107,7 +113,21 @@ def test_relay_runtime_forwards_azure_and_github_grants_to_handler(tmp_path: Pat
     payload = _base_selection(tmp_path, [_github_grant(), _azure_grant()])
     (tmp_path / "federated-relay.json").write_text(json.dumps(payload), encoding="utf-8")
 
+    captured: list[tuple[Any, ...]] = []
+    real_handler = gas.AccountSourceHandler
+
+    def spy_handler(*args: Any, **kwargs: Any) -> Any:
+        captured.append(kwargs["grants"])
+        return real_handler(*args, **kwargs)
+
+    monkeypatch.setattr(gas, "AccountSourceHandler", spy_handler)
     selected = load(tmp_path)
     assert selected is not None
     runtime = RelayRuntime(selected)
     assert runtime._handler is not None
+    assert len(captured) == 1
+    gh_grant, az_grant = captured[0]
+    assert gh_grant.action == "get-github-token"
+    assert gh_grant.resource is None and gh_grant.tenant is None
+    assert az_grant.action == "get-azure-token"
+    assert az_grant.resource == RESOURCE and az_grant.tenant == TENANT

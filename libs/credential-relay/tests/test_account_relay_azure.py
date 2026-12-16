@@ -284,3 +284,47 @@ async def test_account_relay_reuses_bounded_az_login_source_cache(
         relay._az_source_for(f"https://example-{index}.invalid")
     assert len(relay._az_sources) == 64
 
+
+@pytest.mark.asyncio
+async def test_az_login_source_cache_preserves_offset_iso_expiry_through_relay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 2035-01-01T12:00:00+02:00 == 2035-01-01T10:00:00Z (epoch 2051258400).
+    actual_expiry_utc = 2051258400.0
+    clock = [actual_expiry_utc - 600.0]  # 10 minutes before actual UTC expiry
+    monkeypatch.setattr(time, "time", lambda: clock[0])
+    policy_path, fields, cap = _write_policy(tmp_path)
+
+    fetch_count = 0
+
+    async def fake_run(
+        self: AzLoginSource,
+        resource: str = "",
+        *,
+        scope: str = "",
+        tenant: str = "",
+        timeout: float = 30.0,
+    ) -> tuple[dict[str, Any], str]:
+        nonlocal fetch_count
+        fetch_count += 1
+        expires_on = "2035-01-01T12:00:00+02:00" if fetch_count == 1 else str(int(actual_expiry_utc) + 7200)
+        tok = f"{LONG_TOKEN}-{fetch_count}"
+        raw = (
+            f"protocol=https\nhost={resource}\ntoken={tok}\n"
+            f"tenant={tenant}\nexpires_on={expires_on}\n\n"
+        )
+        return {"expiresOn": expires_on, "tenant": tenant, "accessToken": tok}, raw
+
+    monkeypatch.setattr(AzLoginSource, "_run_az_get_token", fake_run)
+    relay = AccountRelay(str(policy_path))
+    first = await relay.resolve(fields, cap)
+    assert first is not None and fetch_count == 1
+    # Still within valid window -> hits cache without re-running az CLI.
+    second = await relay.resolve(fields, cap)
+    assert second is not None and fetch_count == 1
+    # Advance 1 minute past actual UTC expiry (would still look valid if +02:00 were clobbered to UTC).
+    clock[0] = actual_expiry_utc + 60.0
+    third = await relay.resolve(fields, cap)
+    assert third is not None and fetch_count == 2
+    assert f"{LONG_TOKEN}-2" in third
+
