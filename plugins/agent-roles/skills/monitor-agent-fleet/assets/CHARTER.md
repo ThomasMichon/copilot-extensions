@@ -96,8 +96,9 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
     specialists from rotating milestone-bounded slices with clean cycle-out;
     see references/round-robin-throughput.md>
   Vision-alignment triage gate: <pre-reactivation audit of dormant worktrees
-    against current visions (aligned | parked-resteer | parked-superseded |
-    parked-closeout) persisted in ledger; counter-course salvage/reset/abandon/
+    against current visions persisted in worktrees.triage_status (unreviewed |
+    aligned | parked-resteer | parked-superseded | parked-closeout) while
+    preserving lifecycle disposition; counter-course salvage/reset/abandon/
     finalize requires separate explicit operator authorization>
 
 Steering scope (only if explicitly granted; else "none")

@@ -776,6 +776,8 @@ def test_round_robin_throughput_vision_triage_and_model_enforcement() -> None:
         "Never force-kill an active turn or discard uncommitted work",
         "Fast-park blocked rotations",
         "Never reactivate an older or long-dormant worktree blindly",
+        "`triage_status`",
+        "`unreviewed`",
         "`aligned`",
         "`parked-resteer`",
         "`parked-superseded`",
@@ -787,6 +789,8 @@ def test_round_robin_throughput_vision_triage_and_model_enforcement() -> None:
         "Finalize and cycle out",
         "Enforce at launch time",
         "Upgrade live legacy sessions non-disruptively",
+        "selected model and reasoning effort of every running session",
+        "already on the required model but running at a lower effort level",
         "grants no automatic effect authority",
     ):
         assert term in ref, term
@@ -794,12 +798,16 @@ def test_round_robin_throughput_vision_triage_and_model_enforcement() -> None:
     for field in (
         "Round-robin throughput:",
         "Vision-alignment triage gate:",
+        "worktrees.triage_status",
         "enforce at launch time with explicit CLI override flags on resumed sessions",
     ):
         assert field in charter, field
 
     assert "round-robin-throughput.md" in path_ref
     assert "round-robin-throughput.md" in dormant
+    assert dormant.index("Pre-reactivation vision triage") < dormant.index(
+        "Resume the same session."
+    )
     assert "triage legacy dormant worktrees against current visions" in readme
 
     scenarios = json.loads(_read(SKILL / "assets" / "scenarios.json"))

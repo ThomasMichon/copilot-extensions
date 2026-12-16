@@ -129,36 +129,39 @@ report the inactive head and the recommended reactivation. Under relentless
 is still open is a reactivation candidate when granted, and a finding
 otherwise.
 
-1. **Resume the same session.** Use the workspace owner's supported resume or
-   embody path for the recorded head session. Never start a new session,
-   reseed it or replace the head. This is R3. A seeded successor in the same
-   worktree is R4: it needs a separate active R4 grant class and follows the
+1. **Pre-reactivation vision triage and launch-flag selection.** Before
+   resuming an older or long-dormant worktree, triage its charter, unmerged
+   commits and dirty files against current committed visions and record its
+   `triage_status` (`aligned`, `parked-resteer`, `parked-superseded` or
+   `parked-closeout`) in the structured ledger; never auto-reactivate
+   counter-course work. When the charter specifies a model and reasoning-effort
+   requirement, select explicit CLI override flags for the reactivation launch
+   so resumed sessions do not retain a superseded model or wrong effort level.
+   See [round-robin throughput and vision triage](round-robin-throughput.md).
+2. **Resume the same session.** Use the workspace owner's supported resume or
+   embody path for the recorded head session, passing any selected launch-time
+   model and reasoning-effort override flags. Never start a new session, reseed
+   it or replace the head. This is R3. A seeded successor in the same worktree
+   is R4: it needs a separate active R4 grant class and follows the
    [recovery rules](repair-escalation.md#recovery-rules), never this
    procedure.
-2. **Launch from an interactive logon on Windows.** Start the resume from the
+3. **Launch from an interactive logon on Windows.** Start the resume from the
    host's interactive logon session, for example by steering an interactive
    session already running on that host; that steer needs its own steering
    scope for that recipient. A launch from a non-interactive remote logon,
    such as an SSH session, can create the terminal multiplexer pane that then
    dies, because named kernel objects in the per-session `Local\` namespace
    and the launching logon's job scope do not outlive that logon.
-3. **Verify the pane stays live.** Read the head back through the owner after
-   at least one reobservation interval. A pane that appeared and exited is a
-   failed resume, not a recovery; reconcile it before retrying.
-4. **Relay the goal once.** After a verified resume, send one message that
+4. **Verify the pane stays live.** Read the head back through the owner after
+   at least one reobservation interval, and verify both runtime model and
+   reasoning effort match any charter requirement. A pane that appeared and
+   exited is a failed resume, not a recovery; reconcile it before retrying.
+5. **Relay the goal once.** After a verified resume, send one message that
    restates the recorded root goal and next action, only under a current
    steering scope that covers the resumed head and that relay purpose. A
    repair grant, or a steering scope for the interactive helper, does not
    cover it. Without such a scope, report the proposed relay without sending
    it. Do not repeat it.
-5. **Pre-reactivation vision triage and launch-time model enforcement.**
-   Before resuming an older dormant worktree, triage its charter, unmerged
-   commits and dirty files against current committed visions (`aligned`,
-   `parked-resteer`, `parked-superseded` or `parked-closeout`); never
-   auto-reactivate counter-course work. When the charter specifies a model and
-   reasoning-effort requirement, pass explicit CLI override flags on the
-   reactivation launch so resumed sessions do not retain a superseded model.
-   See [round-robin throughput and vision triage](round-robin-throughput.md).
 
 ## Coverage and report
 

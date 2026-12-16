@@ -391,3 +391,96 @@ def test_export_import_preserves_active_owner_grant_filter_and_registration_stee
         assert len(open_steers) == 1
     finally:
         check_c.close()
+
+
+def test_triage_status_round_trip_filter_and_legacy_db_migration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import sqlite3
+
+    # 1) Legacy DB lacking triage_status column auto-migrates cleanly with default 'unreviewed'.
+    legacy_db = tmp_path / "legacy.sqlite3"
+    raw = sqlite3.connect(str(legacy_db))
+    raw.executescript(
+        """
+        CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+        INSERT INTO schema_meta VALUES ('version', '1');
+        CREATE TABLE worktrees (
+            worktree_id TEXT PRIMARY KEY,
+            short_id TEXT NOT NULL,
+            host TEXT NOT NULL,
+            project TEXT NOT NULL DEFAULT '',
+            charter_kind TEXT NOT NULL DEFAULT 'unknown',
+            root_goal TEXT NOT NULL DEFAULT '',
+            root_source TEXT NOT NULL DEFAULT 'missing',
+            effort_ref TEXT NOT NULL DEFAULT '',
+            delivery_bar TEXT NOT NULL DEFAULT '',
+            disposition TEXT NOT NULL DEFAULT 'unknown',
+            wait_class TEXT NOT NULL DEFAULT '',
+            blocker TEXT NOT NULL DEFAULT '',
+            active_prs_json TEXT NOT NULL DEFAULT '[]',
+            last_delta_at TEXT,
+            last_rampup_cursor TEXT,
+            brief TEXT NOT NULL DEFAULT '',
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO worktrees (worktree_id, short_id, host, disposition, updated_at)
+        VALUES ('host-a-old-1111', '1111', 'host-a', 'dormant', '2026-01-01T00:00:00+00:00');
+        """
+    )
+    raw.commit()
+    raw.close()
+
+    conn = schema.open_ledger(legacy_db)
+    try:
+        migrated = schema.row_to_worktree(schema.resolve_worktree_row(conn, "1111"))
+        assert migrated["disposition"] == "dormant"
+        assert migrated["triage_status"] == "unreviewed"
+
+        # Invalid triage_status rejected cleanly.
+        with pytest.raises(schema.LedgerError, match="Invalid triage_status"):
+            store.upsert_worktree(conn, "host-a-old-1111", triage_status="bogus")
+    finally:
+        conn.close()
+
+    # 2) CLI upsert + list --triage-status + export/import round-trip preserve lifecycle disposition.
+    assert cli.main(
+        [
+            "--db", str(legacy_db), "worktree", "upsert", "host-a-old-1111",
+            "--triage-status", "parked-superseded", "--json",
+        ]
+    ) == 0
+    up = json.loads(capsys.readouterr().out)
+    assert up["disposition"] == "dormant"
+    assert up["triage_status"] == "parked-superseded"
+
+    assert cli.main(
+        [
+            "--db", str(legacy_db), "worktree", "upsert", "host-a-ok-2222",
+            "--host", "host-a", "--disposition", "dormant",
+            "--triage-status", "aligned", "--json",
+        ]
+    ) == 0
+    capsys.readouterr()
+
+    assert cli.main(
+        [
+            "--db", str(legacy_db), "worktree", "list",
+            "--triage-status", "parked-superseded", "--json",
+        ]
+    ) == 0
+    superseded = json.loads(capsys.readouterr().out)
+    assert [w["short_id"] for w in superseded] == ["1111"]
+
+    src = schema.open_ledger(legacy_db)
+    dst = schema.open_ledger(tmp_path / "reimported.sqlite3")
+    try:
+        payload = reports.export_ledger(src)
+        reports.import_ledger(dst, payload)
+        by_sid = {w["short_id"]: w for w in store.list_worktrees(dst, include_finalized=True)}
+        assert by_sid["1111"]["triage_status"] == "parked-superseded"
+        assert by_sid["1111"]["disposition"] == "dormant"
+        assert by_sid["2222"]["triage_status"] == "aligned"
+    finally:
+        src.close()
+        dst.close()

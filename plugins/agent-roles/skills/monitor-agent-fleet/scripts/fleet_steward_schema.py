@@ -33,6 +33,13 @@ VALID_DISPOSITIONS = (
     "unobserved",
     "unknown",
 )
+VALID_TRIAGE_STATUSES = (
+    "unreviewed",
+    "aligned",
+    "parked-resteer",
+    "parked-superseded",
+    "parked-closeout",
+)
 DISPOSITION_PRIORITY: dict[str, int] = {
     "waste": 0,
     "required_wait": 1,
@@ -178,6 +185,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             effort_ref TEXT NOT NULL DEFAULT '',
             delivery_bar TEXT NOT NULL DEFAULT '',
             disposition TEXT NOT NULL DEFAULT 'unknown',
+            triage_status TEXT NOT NULL DEFAULT 'unreviewed',
             wait_class TEXT NOT NULL DEFAULT '',
             blocker TEXT NOT NULL DEFAULT '',
             active_prs_json TEXT NOT NULL DEFAULT '[]',
@@ -252,6 +260,14 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    wt_cols = {
+        str(r["name"])
+        for r in conn.execute("PRAGMA table_info(worktrees)").fetchall()
+    }
+    if "triage_status" not in wt_cols:
+        conn.execute(
+            "ALTER TABLE worktrees ADD COLUMN triage_status TEXT NOT NULL DEFAULT 'unreviewed'"
+        )
     row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'version'"
     ).fetchone()

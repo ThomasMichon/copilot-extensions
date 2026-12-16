@@ -48,11 +48,17 @@ inspect its current charter, unmerged commits (`ahead`), uncommitted files
 (`dirty`), linked effort README, and tracking issues against the repository's
 current committed visions and active trajectories on the default branch.
 
-Record one of four triage dispositions in the structured ledger so future
-sweeps never auto-reactivate gated worktrees:
+Record the triage result in the dedicated `triage_status` field of the
+`worktrees` table (`worktree upsert --triage-status <value>`, queried via
+`worktree list --triage-status <value>`) while preserving the worktree's
+lifecycle `disposition` (`dormant`, `required_wait`, etc.) unchanged. Every
+worktree starts at `unreviewed` until audited; subsequent rotation sweeps read
+`triage_status` back before reactivating any dormant worktree so gated
+worktrees are never auto-reactivated:
 
-| Disposition | Evidence | Action |
+| `triage_status` | Evidence | Action |
 |---|---|---|
+| `unreviewed` | Not yet audited against current visions | Run this pre-reactivation gate before embodying or resuming |
 | `aligned` | Charter and next planned slice match current visions and active trajectories with no contradiction | Eligible for round-robin rotation; include a mandatory first-step vision-alignment check in its reactivation relay/seed |
 | `parked-resteer` | Underlying goal stays valid, but unmerged commits, dirty files, or assumptions predate newer decisions or overlap another live owner | Hold out of automatic rotation until explicitly re-steered; instruct the agent to reconcile stale WIP against current visions before committing or discarding anything |
 | `parked-superseded` | Work runs counter to current visions, duplicates a newer owner's landed architecture, or consists of retired automated-sync leftovers | **Block automatic reactivation** and present an evidence-backed closeout packet to the operator |
@@ -98,13 +104,18 @@ defaults advance. When [the charter](../assets/CHARTER.md) specifies a
 
 - **Enforce at launch time.** Pass explicit model and reasoning-effort CLI
   override flags on every reactivation or embody invocation rather than
-  assuming ambient user settings override a resumed session, and verify the
-  live runtime model/effort metadata after startup.
-- **Upgrade live legacy sessions non-disruptively.** When an already-running
-  session is observed on an older model, queue a live model switch for turn
-  completion (preserving conversation history via the long-context tier when
-  prompted rather than truncating or interrupting an in-flight turn) and verify
-  the switch on the next observation.
+  assuming ambient user settings override a resumed session, and verify both
+  live runtime model and reasoning-effort metadata after startup.
+- **Upgrade live legacy sessions non-disruptively.** Compare **both** the
+  selected model and reasoning effort of every running session against the
+  charter's `Model requirement`. When an already-running session uses an older
+  model **or** a different reasoning effort than required (including a session
+  already on the required model but running at a lower effort level), queue the
+  needed model and/or reasoning-effort update non-disruptively for turn
+  completion or next model request (preserving conversation history via the
+  long-context tier when prompted rather than truncating or interrupting an
+  in-flight turn) and verify **both** model and reasoning effort on the next
+  observation.
 
 ## Authority boundaries
 
