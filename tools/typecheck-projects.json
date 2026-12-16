@@ -553,6 +553,7 @@
         "fleet-manager/tests",
         "libs/cli-core/src",
         "libs/killswitch/src",
+        "libs/process-telemetry/src",
         "tools"
       ],
       "include": [

@@ -50,7 +50,7 @@ Source links name the actual record owner, not a catalog of desired hooks.
 | `tools/performance/manager_native_probe.py` | Explicit native validation uses signal/OTLP APIs | Validation-only; remains with #7935/#5900, not a production command consumer |
 | `tools/reproducer-lab/initial_case*.py` | Diagnostic-log type/fixture and local tests | Validation-only; not another production lifecycle producer |
 | [QoS/Engagement](telemetry-qos-engagement.md) and [event catalog](../telemetry-event-catalog.md) | Proposed normalized semantics/catalog; not the existing lifecycle wire schema or evidence of installed hooks | Not a second payload schema to implement in U1 |
-| [Finite-owner stage, PR and hook projections](../../libs/process-telemetry/src/process_telemetry/stage_projection.py) | Shared closed schemas, `finite_owner` admission and the `hook_journal` for short-lived tool owners | Registered for agent-worktrees, agent-codespaces and agent-containers; each provider adopts in its own PR and descriptor, so registration alone is not adoption |
+| [Finite-owner stage, PR and hook projections](../../libs/process-telemetry/src/process_telemetry/stage_projection.py) | Shared closed schemas, `finite_owner` admission and the `hook_journal` for short-lived tool owners | Registered for agent-worktrees, agent-pull-requests (`pull_requests.lifecycle.v1` — `kind: "pr"`, closed `action`, `outcome`, `reason`, `duration_ms`, optional `label_result`), agent-codespaces and agent-containers; each provider adopts in its own PR and descriptor, so registration alone is not adoption |
 
 Bridge and Dispatch currently load their convention-located `telemetry.json`
 factory or spool selection and expose synchronous callable sinks. Their
@@ -213,8 +213,8 @@ Required envelope fields, with no others in v1:
 |---|---|
 | `contract` | Literal `consumer-telemetry-command` |
 | `version` | Integer `1` |
-| `source` | Registered producer name: `agent-bridge`, `agent-dispatch`, `agent-worktrees`, `agent-codespaces` or `agent-containers` |
-| `source_schema` | Paired with that producer by the shared registry: `bridge.lifecycle.v1`; `dispatch.lifecycle.v1`; `worktrees.lifecycle.v1` or `hook.lifecycle.v1`; `codespaces.lifecycle.v1`; `containers.lifecycle.v1` |
+| `source` | Registered producer name: `agent-bridge`, `agent-dispatch`, `agent-worktrees`, `agent-pull-requests`, `agent-codespaces` or `agent-containers` |
+| `source_schema` | Paired with that producer by the shared registry: `bridge.lifecycle.v1`; `dispatch.lifecycle.v1`; `worktrees.lifecycle.v1` or `hook.lifecycle.v1`; `pull_requests.lifecycle.v1`; `codespaces.lifecycle.v1`; `containers.lifecycle.v1` |
 | `source_instance` | Random UUID for this producer lifetime; not a native session, user or machine ID |
 | `route_generation` | Admitted route UUID from section 3 |
 | `sequence` | Positive integer, at most `2^53-1`, increasing per source instance before queue admission; gaps may indicate loss; stop this source on exhaustion |

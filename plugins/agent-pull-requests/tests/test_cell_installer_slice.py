@@ -8,7 +8,8 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -16,15 +17,16 @@ PAYLOAD = Path(__file__).resolve().parents[1]
 SCRIPTS = PAYLOAD / "scripts"
 
 
-def load_adapter():
+def load_adapter() -> ModuleType:
     spec = importlib.util.spec_from_file_location("cell_installer_slice", SCRIPTS / "cell_install.py")
+    assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
 @pytest.fixture
-def cell(tmp_path, monkeypatch):
+def cell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Any, ...]:
     adapter = load_adapter()
     api = adapter.foundation()
     home = tmp_path / "profile"
@@ -58,7 +60,7 @@ def cell(tmp_path, monkeypatch):
     return adapter, api, receipt, arguments, snapshot, home
 
 
-def invoke(arguments, environment=None):
+def invoke(arguments: list[str], environment: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     if os.name == "nt":
         host = shutil.which("pwsh") or shutil.which("powershell")
         if not host:
@@ -72,11 +74,11 @@ def invoke(arguments, environment=None):
     return subprocess.run(
         [*command, *arguments], env=environment, text=True, capture_output=True,
         timeout=20, check=False,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
     )
 
 
-def native_flags(arguments):
+def native_flags(arguments: list[str]) -> list[str]:
     if os.name != "nt":
         return arguments
     return [
@@ -93,7 +95,9 @@ def native_flags(arguments):
     (["install", "--context", "missing", "--force"], "immutable"),
     (["uninstall", "--context", "missing"], "invalid choice"),
 ])
-def test_cell_entry_refuses_before_legacy_writes(tmp_path, monkeypatch, arguments, fragment):
+def test_cell_entry_refuses_before_legacy_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: list[str], fragment: str,
+) -> None:
     home = tmp_path / "home"
     home.mkdir()
     environment = os.environ.copy()
@@ -107,7 +111,7 @@ def test_cell_entry_refuses_before_legacy_writes(tmp_path, monkeypatch, argument
     assert not (home / "ambient.json").exists()
 
 
-def test_cell_native_metadata_adapter(cell):
+def test_cell_native_metadata_adapter(cell: tuple[Any, ...]) -> None:
     _, _, _, arguments, _, home = cell
     result = invoke(native_flags(["slot-provision", *arguments]))
     assert result.returncode == 0, result.stderr
@@ -121,7 +125,7 @@ def test_cell_native_metadata_adapter(cell):
     assert not (home / ".local" / "bin").exists()
 
 
-def test_cell_ambient_pointer_does_not_change_legacy_status(tmp_path):
+def test_cell_ambient_pointer_does_not_change_legacy_status(tmp_path: Path) -> None:
     home = tmp_path / "home"
     home.mkdir()
     environment = os.environ.copy()
@@ -140,7 +144,9 @@ def test_cell_ambient_pointer_does_not_change_legacy_status(tmp_path):
     "snapshot-validate", "slot-provision", "slot-validate", "slot-complete",
     "slot-completion-validate",
 ])
-def test_cell_missing_or_foreign_context_fails_without_legacy_fallback(cell, action):
+def test_cell_missing_or_foreign_context_fails_without_legacy_fallback(
+    cell: tuple[Any, ...], action: str,
+) -> None:
     adapter, api, receipt, arguments, _, home = cell
     args = adapter.parse([action, *arguments])
     args.expected_marketplace_id = "foreign--0123456789abcdef"
@@ -154,7 +160,7 @@ def test_cell_missing_or_foreign_context_fails_without_legacy_fallback(cell, act
     assert not (home / ".local" / "bin").exists()
 
 
-def test_cell_metadata_completion_is_canonical_and_immutable(cell):
+def test_cell_metadata_completion_is_canonical_and_immutable(cell: tuple[Any, ...]) -> None:
     adapter, api, receipt, arguments, snapshot, _ = cell
     ownership = adapter.execute(adapter.parse(["slot-provision", *arguments]), api)
     slot = Path(ownership["slotRoot"])
@@ -176,7 +182,7 @@ def test_cell_metadata_completion_is_canonical_and_immutable(cell):
 
 
 @pytest.mark.parametrize("action", ["install", "update", "provision"])
-def test_cell_build_is_default_off_and_does_not_migrate(cell, action):
+def test_cell_build_is_default_off_and_does_not_migrate(cell: tuple[Any, ...], action: str) -> None:
     adapter, api, receipt, arguments, _, home = cell
     legacy = home / ".agent-pull-requests"
     legacy.mkdir()
@@ -187,7 +193,7 @@ def test_cell_build_is_default_off_and_does_not_migrate(cell, action):
     assert not Path(receipt["versionsRoot"]).exists()
 
 
-def activate_fixture(cell, monkeypatch):
+def activate_fixture(cell: tuple[Any, ...], monkeypatch: pytest.MonkeyPatch) -> None:
     adapter, api, receipt, _, _, home = cell
     policy = home / ".copilot-extensions" / "installation-mode.json"
     policy.parent.mkdir(parents=True, exist_ok=True)
@@ -209,13 +215,15 @@ def activate_fixture(cell, monkeypatch):
     )
     resolve_mode = api.resolve_installation_mode
 
-    def fixture_mode(**arguments):
+    def fixture_mode(**arguments: Any) -> Any:
         return resolve_mode(**{**arguments, "os_profile": home})
 
     monkeypatch.setattr(api, "resolve_installation_mode", fixture_mode)
 
 
-def test_cell_build_refuses_unmaterialized_snapshot(cell, monkeypatch):
+def test_cell_build_refuses_unmaterialized_snapshot(
+    cell: tuple[Any, ...], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     adapter, api, _, arguments, _, _ = cell
     activate_fixture(cell, monkeypatch)
     arguments[arguments.index("--runtime-version") + 1] = json.loads(
@@ -225,7 +233,9 @@ def test_cell_build_refuses_unmaterialized_snapshot(cell, monkeypatch):
         adapter.execute(adapter.parse(["provision", *arguments]), api)
 
 
-def test_cell_build_refuses_partial_slot_without_repair(cell, monkeypatch):
+def test_cell_build_refuses_partial_slot_without_repair(
+    cell: tuple[Any, ...], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     adapter, api, _, arguments, _, _ = cell
     activate_fixture(cell, monkeypatch)
     arguments[arguments.index("--runtime-version") + 1] = json.loads(
@@ -239,7 +249,7 @@ def test_cell_build_refuses_partial_slot_without_repair(cell, monkeypatch):
     assert (slot / "partial").read_text("utf-8") == "preserve"
 
 
-def test_cell_builder_uses_engine_not_legacy_selection():
+def test_cell_builder_uses_engine_not_legacy_selection() -> None:
     source = (SCRIPTS / "cell_install.py").read_text("utf-8")
     assert "New-SignedVenv" in source and "new_signed_venv" in source
     assert "Invoke-UvPipInstallResilient" in source
@@ -252,18 +262,20 @@ def test_cell_builder_uses_engine_not_legacy_selection():
 
 
 @pytest.mark.parametrize("platform", ["nt", "posix"])
-def test_cell_builder_binds_policy_helper_to_disposable_package_root(tmp_path, monkeypatch, platform):
+def test_cell_builder_binds_policy_helper_to_disposable_package_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, platform: str,
+) -> None:
     adapter = load_adapter()
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
     materialize_build_fixture(snapshot)
     slot = tmp_path / "slot"
     slot.mkdir()
-    calls = []
+    calls: list[list[str]] = []
     monkeypatch.setattr(adapter, "os", SimpleNamespace(name=platform, environ=os.environ))
     monkeypatch.setattr(adapter.shutil, "which", lambda _name: "/fixture/native-shell")
 
-    def capture(command, *, environment, cwd=None):
+    def capture(command: list[str], *, environment: dict[str, str], cwd: Path | None = None) -> None:
         source = Path(environment["APR_CELL_SOURCE"])
         helper = Path(environment["APR_CELL_ENGINE"])
         assert helper.parent.parent == source
@@ -272,8 +284,10 @@ def test_cell_builder_binds_policy_helper_to_disposable_package_root(tmp_path, m
         assert not helper.is_relative_to(snapshot)
         assert json.loads(environment["APR_CELL_PACKAGES"])[-1] == str(source)
         assert str(source / "libs" / "pr-filters") in json.loads(environment["APR_CELL_PACKAGES"])
+        assert str(source / "libs" / "configuration-layers") in json.loads(environment["APR_CELL_PACKAGES"])
+        assert str(source / "libs" / "process-telemetry") in json.loads(environment["APR_CELL_PACKAGES"])
         if platform == "posix" and command[0] == "bash":
-            assert "update-driver pr-filters; do" in command[-1]
+            assert "update-driver pr-filters configuration-layers process-telemetry; do" in command[-1]
         for variable in ("TEMP", "TMP", "TMPDIR"):
             assert environment.get(variable) == os.environ.get(variable)
         if len(calls) < (2 if platform == "nt" else 1):
@@ -287,7 +301,7 @@ def test_cell_builder_binds_policy_helper_to_disposable_package_root(tmp_path, m
 
 
 @pytest.mark.parametrize("outcome", ["refusal", "incomplete", "malformed"])
-def test_actual_target_activation_never_turns_failure_into_success(outcome):
+def test_actual_target_activation_never_turns_failure_into_success(outcome: str) -> None:
     adapter = load_adapter()
     code = {
         "refusal": "print('{\"status\":\"ready\",\"activated\":true}'); raise SystemExit(7)",
@@ -298,10 +312,11 @@ def test_actual_target_activation_never_turns_failure_into_success(outcome):
         adapter.activate([sys.executable, "-I", "-c", code])
 
 
-def materialize_build_fixture(snapshot):
+def materialize_build_fixture(snapshot: Path) -> None:
     spec = importlib.util.spec_from_file_location(
         "apr_build_fixture_materializer", SCRIPTS / "cell_snapshot.py",
     )
+    assert spec is not None and spec.loader is not None
     producer = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(producer)
     prepared = snapshot.parent / "prepared-payload"
@@ -315,7 +330,9 @@ def materialize_build_fixture(snapshot):
 @pytest.mark.effect("network")
 # Both native construction subprocesses own a 300-second deadline.
 @pytest.mark.timeout(720)
-def test_cell_real_package_build_and_completed_replay(cell, monkeypatch):
+def test_cell_real_package_build_and_completed_replay(
+    cell: tuple[Any, ...], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Real engine/uv package construction, never a shared-profile installation."""
     adapter, api, receipt, arguments, snapshot, home = cell
     monkeypatch.setattr(
@@ -350,16 +367,20 @@ def test_cell_real_package_build_and_completed_replay(cell, monkeypatch):
     assert not (home / ".local" / "bin").exists()
 
 
-def test_cell_legacy_broker_removal_is_explicit_and_never_adopts(cell, monkeypatch):
+def test_cell_legacy_broker_removal_is_explicit_and_never_adopts(
+    cell: tuple[Any, ...], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     adapter, api, receipt, arguments, _, _ = cell
-    removed = []
+    removed: list[Path] = []
     monkeypatch.setattr(adapter, "remove_legacy_broker", removed.append)
     result = adapter.execute(adapter.parse(["broker-remove", *arguments]), api)
     assert result == {"status": "ready", "action": "broker-remove", "removed": True}
     assert removed == [Path(receipt["pluginRoot"])]
 
 
-def test_cell_failed_build_never_completes_or_retries_in_place(cell, monkeypatch):
+def test_cell_failed_build_never_completes_or_retries_in_place(
+    cell: tuple[Any, ...], monkeypatch: pytest.MonkeyPatch,
+) -> None:
     adapter, api, _, arguments, snapshot, _ = cell
     activate_fixture(cell, monkeypatch)
     arguments[arguments.index("--runtime-version") + 1] = json.loads(
@@ -377,8 +398,10 @@ def test_cell_failed_build_never_completes_or_retries_in_place(cell, monkeypatch
     (scripts / ("installer-engine.ps1" if os.name == "nt" else "installer-engine.sh")).write_text(
         "# Subprocess execution is replaced by the construction failure below.\n",
     )
-    def fail(*args, **kwargs):
+
+    def fail(*args: Any, **kwargs: Any) -> None:
         raise ValueError("construction failed")
+
     monkeypatch.setattr(adapter, "run", fail)
     with pytest.raises(ValueError, match="construction failed"):
         adapter.execute(adapter.parse(["provision", *arguments]), api)

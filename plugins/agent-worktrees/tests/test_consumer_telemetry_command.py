@@ -299,6 +299,43 @@ def test_receiver_failure_never_changes_the_product_result(
     assert _run(monkeypatch, ["push-changes"], lambda: 0) == 0
 
 
+@pytest.mark.skipif(
+    not (sys.platform.startswith("linux") or sys.platform == "win32"),
+    reason="CommandPipe real-receiver custody is only supported on Linux and Windows",
+)
+def test_internal_pr_peer_suppresses_worktrees_pr_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Upgrade-safe handoff: AGENT_WORKTREES_INTERNAL_PR_PEER=1 alone (older
+    agent-pull-requests) keeps Worktrees PR telemetry intact; setting
+    AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED=1 suppresses only the duplicate
+    worktrees.lifecycle.v1 PR offer while still draining pending hook records."""
+    from process_telemetry import hook_journal
+
+    root = _admit(tmp_path, monkeypatch)
+    # Older agent-pull-requests sets only AGENT_WORKTREES_INTERNAL_PR_PEER=1:
+    # Worktrees must still emit its PR record so no events are dropped.
+    monkeypatch.setenv("AGENT_WORKTREES_INTERNAL_PR_PEER", "1")
+    monkeypatch.delenv("AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED", raising=False)
+    assert _run(monkeypatch, ["create-pr", "--json"], lambda: 0) == 0
+    before = _readback(root)
+    assert len(before) == 1
+    assert before[0]["source_schema"] == "worktrees.lifecycle.v1"
+
+    # When agent-pull-requests owns telemetry (AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED=1),
+    # Worktrees suppresses the PR record but STILL drains pending hook.lifecycle.v1 records.
+    journal = config.install_dir() / consumer_telemetry.HOOK_JOURNAL_DIRECTORY
+    run = hook_journal.HookRun.begin(journal, "agent-worktrees", "sessionStart")
+    run.finish(outcome="success")
+    monkeypatch.setenv("AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED", "1")
+    assert _run(monkeypatch, ["create-pr", "--json"], lambda: 0) == 0
+    after = _readback(root)
+    new_records = after[len(before):]
+    assert len(new_records) == 1
+    assert new_records[0]["source_schema"] == "hook.lifecycle.v1"
+    assert new_records[0]["event"]["plugin"] == "agent-worktrees"
+
+
 def test_console_entry_is_instrumented(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_worktrees import __main__ as cli, current_roster_entry
 
