@@ -427,6 +427,14 @@ def _spawn_low_integrity_sync(
     msvcrt_mod: Any = msvcrt
     if not argv:
         raise ValueError("low_integrity spawn requires a non-empty command")
+    argv_list = [os.fspath(item) for item in argv]
+    if any(not isinstance(item, str) or "\0" in item for item in argv_list):
+        raise ValueError("native child arguments must be NUL-free text")
+    executable_text = os.fspath(executable) if executable is not None else None
+    if executable_text is not None and (
+        not isinstance(executable_text, str) or "\0" in executable_text
+    ):
+        raise ValueError("native child executable must be NUL-free text")
     if creationflags & _CREATE_BREAKAWAY_FROM_JOB:
         raise ValueError("low_integrity spawn forbids CREATE_BREAKAWAY_FROM_JOB")
 
@@ -520,10 +528,9 @@ def _spawn_low_integrity_sync(
                 startup.StartupInfo.hStdError = stdio
             startup.lpAttributeList = ctypes.cast(attr_buf, wintypes.LPVOID)
 
-            argv_list = [os.fspath(item) for item in argv]
             command = ctypes.create_unicode_buffer(subprocess.list2cmdline(argv_list))
-            if executable is not None:
-                application: str | None = os.fspath(executable)
+            if executable_text is not None:
+                application: str | None = executable_text
             else:
                 first = argv_list[0]
                 is_abs_exe = os.path.isabs(first) and bool(os.path.splitext(first)[1])

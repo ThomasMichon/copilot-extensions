@@ -799,6 +799,7 @@ def test_spawn_async_asyncio_run_shutdown_cleans_up_in_flight_launch(
         releaser_thread.join(timeout=2.0)
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows native pipe adapter")
 def test_adapter_init_failure_stops_started_workers_without_double_closing_fds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -827,7 +828,6 @@ def test_adapter_init_failure_stops_started_workers_without_double_closing_fds(
     cleaned: list[tuple[int, tuple[int | None, int | None, int | None], pu.JobHandle]] = []
     fake_job = pu.JobHandle(None, name="init-fail-job")
 
-    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(threading, "Thread", FailingWaitThread)
     monkeypatch.setattr(os, "close", tracking_close)
     monkeypatch.setattr(
@@ -860,5 +860,30 @@ def test_adapter_init_failure_stops_started_workers_without_double_closing_fds(
                 real_close(peer_fd)
             except OSError:
                 pass
+
+
+@pytest.mark.parametrize(
+    ("argv", "executable", "match"),
+    [
+        (["fixture\x00.exe"], None, "NUL-free"),
+        (["fixture.exe", "arg\x00tail"], None, "NUL-free"),
+        (["fixture.exe"], "C:\\bin\\ssh\x00.exe", "NUL-free"),
+    ],
+)
+def test_spawn_low_integrity_rejects_nul_in_args_and_executable_before_token(
+    monkeypatch: pytest.MonkeyPatch,
+    argv: list[str],
+    executable: str | None,
+    match: str,
+) -> None:
+    token_called: list[bool] = []
+    monkeypatch.setitem(sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd))
+    monkeypatch.setattr(
+        wli, "create_low_integrity_token",
+        lambda **_kw: token_called.append(True),
+    )
+    with pytest.raises(ValueError, match=match):
+        wli._spawn_low_integrity_sync(argv, executable=executable)
+    assert not token_called
 
 
