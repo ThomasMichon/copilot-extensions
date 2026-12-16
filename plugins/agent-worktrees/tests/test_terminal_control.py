@@ -1542,9 +1542,17 @@ def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
         assert [p["pane_id"] for p in nat_res["panes"]] == [5, 6]
         assert "focused_pane_id" not in nat_res
         assert native_focus_calls == []
-        assert stale_native.name in native_probed and "sock" in native_probed
+        assert stale_native.name in native_probed and native_probed.count("sock") == 1
     finally:
         rt_nat.close()
+
+    # Verify list_panes_with_incarnation passes the serving native socket identity and reuses probe JSON.
+    (wez_dir / "gui-sock-9991").unlink()
+    native_probed.clear()
+    nat_panes, nat_inc = native_backend.list_panes_with_incarnation()
+    assert [p.pane_id for p in nat_panes] == [5, 6]
+    assert nat_inc == native_backend._socket_key(native_sock)
+    assert native_probed == ["sock"]
 
     # 8. A dead alias resolving to an already-excluded dead gui-sock incarnation is skipped without probing.
     (wez_dir / "gui-sock-9991").unlink()

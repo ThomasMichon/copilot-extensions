@@ -599,23 +599,28 @@ class WezTermCliBackend:
         effective_pinned_env = pinned_env
         effective_use_pinned = use_pinned_env
         resolved_inc: str | None = None
+        prefetched_raw: str | None = None
         if not use_pinned_env and not os.environ.get("WEZTERM_UNIX_SOCKET", "").strip():
-            eff_env, eff_use, resolved_inc = _wez_launch.resolve_list_socket_env(
+            eff_env, eff_use, resolved_inc, prefetched_raw = _wez_launch.resolve_list_socket_env(
                 self, deadline=list_deadline, allow_socket_rediscovery=allow_socket_rediscovery,
             )
             if eff_use:
                 effective_pinned_env = eff_env
                 effective_use_pinned = True
-        raw_out, serving_inc = self._run_cli_with_incarnation(
-            ["list", "--format", "json"],
-            no_auto_start=True,
-            timeout_s=max(0.05, list_deadline - time.monotonic()),
-            allow_socket_rediscovery=allow_socket_rediscovery,
-            pinned_env=effective_pinned_env,
-            use_pinned_env=effective_use_pinned,
-        )
-        if serving_inc is None and resolved_inc is not None:
+        if prefetched_raw is not None:
+            raw_out = prefetched_raw
             serving_inc = resolved_inc
+        else:
+            raw_out, serving_inc = self._run_cli_with_incarnation(
+                ["list", "--format", "json"],
+                no_auto_start=True,
+                timeout_s=max(0.05, list_deadline - time.monotonic()),
+                allow_socket_rediscovery=allow_socket_rediscovery,
+                pinned_env=effective_pinned_env,
+                use_pinned_env=effective_use_pinned,
+            )
+            if serving_inc is None and resolved_inc is not None:
+                serving_inc = resolved_inc
         try:
             parsed = json.loads(raw_out) if raw_out.strip() else []
         except ValueError as exc:

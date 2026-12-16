@@ -169,12 +169,14 @@ def probe_native_mux_sockets(
     backend: WezTermCliBackend,
     *,
     deadline: float,
-) -> Path | None:
+) -> tuple[Path, str, str] | None:
     """Probe native WezTerm mux sockets (``sock`` / ``default-org.wezfurlong.wezterm*``) read-only.
 
-    Skips resolved incarnations already excluded in ``_dead_sockets`` (including macOS
-    ``default-<class>`` symlinks pointing at an exited ``gui-sock-<pid>``) and continues
-    past pre-connect refusals so a stale alias never hides a live ``sock``.
+    Returns ``(socket_path, socket_key, raw_list_json)`` for the first responsive
+    candidate so callers can reuse the already-fetched pane listing without a second
+    CLI invocation. Skips resolved incarnations already excluded in ``_dead_sockets``
+    (including macOS ``default-<class>`` symlinks pointing at an exited ``gui-sock-<pid>``)
+    and continues past pre-connect refusals so a stale alias never hides a live ``sock``.
     """
     import stat as _stat
     from .terminal_control_wezterm import TerminalControlError
@@ -226,7 +228,7 @@ def probe_native_mux_sockets(
         probe_env = dict(os.environ)
         probe_env["WEZTERM_UNIX_SOCKET"] = str(cand.resolve())
         try:
-            backend._run_cli(
+            raw_out = backend._run_cli(
                 ["list", "--format", "json"],
                 no_auto_start=True,
                 timeout_s=min(rem, 1.5),
@@ -239,7 +241,7 @@ def probe_native_mux_sockets(
                 backend._dead_sockets.add(key)
                 continue
             raise
-        return cand
+        return cand, key, raw_out
     return None
 
 
@@ -248,51 +250,53 @@ def resolve_list_socket_env(
     *,
     deadline: float,
     allow_socket_rediscovery: bool,
-) -> tuple[dict[str, str] | None, bool, str | None]:
-    """Resolve an unambiguous live GUI or native mux socket env for ``list_panes``."""
+) -> tuple[dict[str, str] | None, bool, str | None, str | None]:
+    """Resolve an unambiguous live GUI or native mux socket env (and any prefetched list JSON)."""
     from .terminal_control_wezterm import TerminalControlError
 
     pruned_all, saw_dead_gui = discover_live_sockets(backend)
     if not pruned_all and saw_dead_gui:
-        native_sock = probe_native_mux_sockets(backend, deadline=deadline)
-        if native_sock is None:
+        native_hit = probe_native_mux_sockets(backend, deadline=deadline)
+        if native_hit is None:
             raise TerminalControlError(
                 "no live WezTerm GUI socket found (only stale exited gui-sock-* present)",
                 code="unavailable",
             )
+        native_sock, native_key, native_raw = native_hit
         env = dict(os.environ)
         env["WEZTERM_UNIX_SOCKET"] = str(native_sock.resolve())
-        return env, True, None
+        return env, True, native_key, native_raw
 
     sel_sock, _, _ = backend._select_socket()
     if sel_sock is not None and backend._socket_key(sel_sock) in backend._dead_sockets:
         sel_sock = None
     if sel_sock is not None:
-        return None, False, None
+        return None, False, None, None
 
     gui_cands = [c for c in pruned_all if is_gui_socket(c)]
     if len(gui_cands) >= 2 and allow_socket_rediscovery:
-        reused = probe_existing_gui_sockets(backend, deadline=deadline)
+        reused = _probe_existing_gui_sockets_with_output(backend, deadline=deadline)
         if reused is not None:
             env = dict(os.environ)
             env["WEZTERM_UNIX_SOCKET"] = str(reused[0].resolve())
-            return env, True, reused[1]
+            return env, True, reused[1], reused[2]
         rem_after, _ = discover_live_sockets(backend)
         if not rem_after:
-            native_sock = probe_native_mux_sockets(backend, deadline=deadline)
-            if native_sock is None:
+            native_hit = probe_native_mux_sockets(backend, deadline=deadline)
+            if native_hit is None:
                 raise TerminalControlError(
                     "no live WezTerm GUI socket found (all gui-sock-* refused connection)",
                     code="unavailable",
                 )
+            native_sock, native_key, native_raw = native_hit
             env = dict(os.environ)
             env["WEZTERM_UNIX_SOCKET"] = str(native_sock.resolve())
-            return env, True, None
+            return env, True, native_key, native_raw
     elif len(gui_cands) == 1:
         env = dict(os.environ)
         env["WEZTERM_UNIX_SOCKET"] = str(gui_cands[0].resolve())
-        return env, True, backend._socket_key(gui_cands[0])
-    return None, False, None
+        return env, True, backend._socket_key(gui_cands[0]), None
+    return None, False, None, None
 
 
 def resolve_focused_pane_ids(
@@ -334,19 +338,19 @@ def discover_gui_binary(backend: WezTermCliBackend) -> str | None:
     return shutil.which("wezterm-gui")
 
 
-def probe_existing_gui_sockets(
+def _probe_existing_gui_sockets_with_output(
     backend: WezTermCliBackend,
     *,
     deadline: float,
-) -> tuple[Path, str] | None:
-    """Probe multiple ``gui-sock-*`` files read-only, pruning dead sockets and reusing a unique live GUI."""
+) -> tuple[Path, str, str] | None:
+    """Probe multiple ``gui-sock-*`` files read-only and return ``(path, key, raw_list_json)``."""
     from .terminal_control_wezterm import TerminalControlError
 
     live_candidates, _ = discover_live_sockets(backend)
     gui_candidates = [c for c in live_candidates if is_gui_socket(c)]
     if not gui_candidates:
         return None
-    live_guis: list[tuple[Path, str]] = []
+    live_guis: list[tuple[Path, str, str]] = []
     unconfirmed_guis = 0
     saw_timeout = False
     for cand in gui_candidates:
@@ -362,7 +366,7 @@ def probe_existing_gui_sockets(
         probe_env = dict(os.environ)
         probe_env["WEZTERM_UNIX_SOCKET"] = str(cand.resolve())
         try:
-            backend._run_cli(
+            raw_out = backend._run_cli(
                 ["list", "--format", "json"],
                 no_auto_start=True,
                 timeout_s=min(rem, 1.5),
@@ -378,7 +382,7 @@ def probe_existing_gui_sockets(
                 if exc.code == "timeout":
                     saw_timeout = True
             continue
-        live_guis.append((cand, key))
+        live_guis.append((cand, key, raw_out))
     if len(live_guis) > 1:
         raise TerminalControlError(
             "multiple live WezTerm GUI sockets are active; set WEZTERM_UNIX_SOCKET explicitly",
@@ -393,6 +397,16 @@ def probe_existing_gui_sockets(
         backend._preferred_gui_socket = live_guis[0][0]
         return live_guis[0]
     return None
+
+
+def probe_existing_gui_sockets(
+    backend: WezTermCliBackend,
+    *,
+    deadline: float,
+) -> tuple[Path, str] | None:
+    """Probe multiple ``gui-sock-*`` files read-only, pruning dead sockets and reusing a unique live GUI."""
+    hit = _probe_existing_gui_sockets_with_output(backend, deadline=deadline)
+    return (hit[0], hit[1]) if hit is not None else None
 
 
 def cold_launch_gui(
