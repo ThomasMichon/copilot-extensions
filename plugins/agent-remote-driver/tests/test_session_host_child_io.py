@@ -99,6 +99,41 @@ async def test_spawned_child_drops_unset_variables_and_keeps_a_bounded_private_s
         assert stat.S_IMODE(log_path.stat().st_mode) == 0o600
 
 
+@pytest.mark.asyncio
+async def test_spawn_child_strips_daemon_instance_vars_from_inherited_and_explicit_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV
+
+    captured_env: dict[str, str] = {}
+
+    async def fake_exec(*_args: Any, **kwargs: Any) -> Any:
+        captured_env.update(kwargs["env"])
+        return _FakeProcess(asyncio.StreamReader())
+
+    monkeypatch.setattr(launcher, "_require_receiving_policy", lambda *_args: None)
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", fake_exec)
+    monkeypatch.setenv(INSTANCE_ENV, "a" * 32)
+    monkeypatch.setenv(REGISTRY_ENV, str(tmp_path / "inherited-registry"))
+    monkeypatch.setenv("KEEP_INHERITED_ACP_VAR", "from-parent")
+
+    explicit: dict[str, str] = {
+        INSTANCE_ENV: "b" * 32,
+        REGISTRY_ENV: str(tmp_path / "explicit-registry"),
+        "KEEP_EXPLICIT_ACP_VAR": "from-arg",
+    }
+    if os.name == "nt":
+        explicit["Copilot_Extensions_Daemon_Instance"] = "c" * 32
+        explicit["copilot_extensions_daemon_registry"] = str(tmp_path / "mixed-registry")
+
+    await launcher._spawn_child(["copilot", "--acp", "--stdio"], str(tmp_path), explicit)
+
+    assert all(key.upper() != INSTANCE_ENV for key in captured_env)
+    assert all(key.upper() != REGISTRY_ENV for key in captured_env)
+    assert captured_env["KEEP_INHERITED_ACP_VAR"] == "from-parent"
+    assert captured_env["KEEP_EXPLICIT_ACP_VAR"] == "from-arg"
+
+
 def test_stderr_tail_is_empty_without_a_log(tmp_path: Path) -> None:
     assert stderr_tail(None) == ""
     assert stderr_tail(str(tmp_path / "missing.log")) == ""

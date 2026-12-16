@@ -615,3 +615,104 @@ async def test_coordinator_binds_real_child_identity_and_retains_it_after_peer_l
         if not coordinator.done():
             coordinator.cancel()
         await asyncio.gather(coordinator, return_exceptions=True)
+
+
+def test_headed_caller_strips_inherited_daemon_instance_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV
+
+    captured_env: dict[str, str] = {}
+
+    class FakeProc:
+        pid = os.getpid()
+
+        def poll(self) -> int:
+            return 0
+
+        def wait(self) -> int:
+            return 0
+
+    def fake_popen(_argv: Any, **kwargs: Any) -> FakeProc:
+        captured_env.update(kwargs["env"])
+        return FakeProc()
+
+    monkeypatch.setattr(caller, "prepare_headed_command", lambda *_a, **_k: ["retained-core"])
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+    env = {
+        INSTANCE_ENV: "b" * 32,
+        REGISTRY_ENV: str(tmp_path / "foreign-registry"),
+        "KEEP_CALLER_VAR": "yes",
+    }
+    if os.name == "nt":
+        env[INSTANCE_ENV.lower()] = "c" * 32
+    code, _certain = caller.execute(
+        ["copilot", "--session-id", "chosen"],
+        session_id="chosen",
+        attempt_directory=tmp_path / "attempt",
+        state_file=tmp_path / "state.json",
+        cwd=str(tmp_path),
+        environment=env,
+        admit=lambda: None,
+        spawned=lambda _pid, _birth: None,
+        interactive=False,
+    )
+    assert code == 0
+    assert all(key.upper() != INSTANCE_ENV for key in captured_env)
+    assert all(key.upper() != REGISTRY_ENV for key in captured_env)
+    assert captured_env["KEEP_CALLER_VAR"] == "yes"
+    assert len(captured_env[receipt.NONCE_ENV]) == 64
+
+
+@pytest.mark.asyncio
+async def test_run_headed_self_admits_despite_leaked_foreign_daemon_instance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil import _daemon_instance_store as store
+    from agent_procutil._daemon_instance_records import ProcessIdentity, bind_for_process, reserve_for_process
+    from agent_procutil.daemon_instances import DaemonInstanceSpec, INSTANCE_ENV, REGISTRY_ENV
+
+    foreign_registry = tmp_path / "foreign-registry"
+    foreign_owner = ProcessIdentity(os.getpid() + 10000, "windows:999999" if os.name == "nt" else "linux:boot:1:1")
+    foreign_spec = DaemonInstanceSpec(
+        "foreign-ssh-supervisor", tmp_path, Path(__file__).resolve(),
+        registry_root=foreign_registry,
+    )
+    foreign_receipt = reserve_for_process(foreign_spec, foreign_owner)
+    bind_for_process(foreign_receipt, foreign_owner, foreign_owner)
+
+    monkeypatch.setattr(store, "_admitted", None)
+    monkeypatch.setattr(store, "registry_root", lambda: tmp_path / "own-registry")
+    monkeypatch.setenv(INSTANCE_ENV, foreign_receipt.instance_id)
+    monkeypatch.setenv(REGISTRY_ENV, str(foreign_registry))
+
+    spawned_env: dict[str, str] = {}
+
+    class InstantChild:
+        pid = os.getpid()
+
+        def poll(self) -> int:
+            return 0
+
+        def kill(self) -> None:
+            pass
+
+    def fake_popen(_argv: Any, **kwargs: Any) -> InstantChild:
+        spawned_env.update(kwargs["env"])
+        return InstantChild()
+
+    monkeypatch.setattr(launcher, "_require_receiving_policy", Mock())
+    monkeypatch.setattr(launcher, "contained_test_mode", lambda: True)
+    monkeypatch.setattr(subprocess, "Popen", fake_popen)
+
+    code = await launcher.run_headed(
+        ["native", "--session-id", "chosen"],
+        session_id="chosen",
+        attempt_directory=tmp_path / "attempt",
+        state_file=tmp_path / "state.json",
+        cwd=str(tmp_path),
+    )
+    assert code == 0
+    assert all(key.upper() != INSTANCE_ENV for key in spawned_env)
+    assert all(key.upper() != REGISTRY_ENV for key in spawned_env)
+
