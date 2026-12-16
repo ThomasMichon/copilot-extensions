@@ -267,6 +267,15 @@ def current(
                     ):
                         return selected
                 return _from_db(root, selected_scope, db)
+        except core.HotJournalRecoveryError:
+            if not manual_continuation:
+                raise
+            from . import _continuation
+
+            _continuation.continue_manual_state(
+                root, allow_queue_retention=not marker, allow_foundation=False,
+            )
+            return current(root=root, context=context, cwd=cwd, manual_continuation=False)
         except core.UnrecoverableQueueError:
             if not manual_continuation or marker:
                 raise

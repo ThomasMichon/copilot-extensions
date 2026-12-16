@@ -118,7 +118,10 @@ def _continue_queue(root: Path, lock: OperationLock, *, allow_retention: bool) -
             ):
                 db.commit()
                 return
-            requests = tuple(core._request(row, root) for row in db.execute("SELECT * FROM requests"))
+            requests = tuple(
+                core._request(row, root)
+                for row in db.execute("SELECT * FROM requests WHERE state != 'completed'")
+            )
             unresolved = tuple(item for item in requests if item.unresolved)
             if not unresolved:
                 db.commit()
@@ -169,28 +172,26 @@ def _continue_queue(root: Path, lock: OperationLock, *, allow_retention: bool) -
 
 
 def needs_pre_authority_retention(root: Path) -> bool:
-    """True only when an unguarded root has structurally unrecoverable queue files."""
-    if not os.path.lexists(root) or authority.guarded(root):
+    """True when an unguarded root has structurally unrecoverable headers or a hot rollback journal."""
+    if not os.path.lexists(root):
         return False
+    guarded_root = authority.guarded(root)
     queue_path = root / "queue.sqlite3"
     if not os.path.lexists(queue_path):
-        return any(os.path.lexists(root / f"queue.sqlite3{suffix}") for suffix in _QUEUE_SIDECARS)
+        return not guarded_root and any(
+            os.path.lexists(root / f"queue.sqlite3{suffix}") for suffix in _QUEUE_SIDECARS
+        )
     try:
-        with core._database(root, allow_pristine=True) as db:
-            if (
-                db.execute("PRAGMA user_version").fetchone()[0] == 0
-                and not db.execute("SELECT name FROM sqlite_master").fetchall()
-            ):
-                return False
-            for row in db.execute("SELECT * FROM requests"):
-                core._request(row, root)
-    except core.UnrecoverableQueueError:
+        with core._database(root, allow_pristine=True):
+            return False
+    except core.HotJournalRecoveryError:
         return True
-    return False
+    except core.UnrecoverableQueueError:
+        return not guarded_root
 
 
 def needs_manual_continuation(root: Path) -> bool:
-    """True when stale, fenced, or structurally unrecoverable state blocks explicit manual admission."""
+    """True when stale, fenced, hot-journal, or structurally unrecoverable state blocks manual admission."""
     if not os.path.lexists(root):
         return False
     try:
@@ -211,7 +212,7 @@ def needs_manual_continuation(root: Path) -> bool:
                 return False
             if core._has_fence(db, root):
                 return True
-    except core.UnrecoverableQueueError:
+    except (core.UnrecoverableQueueError, core.HotJournalRecoveryError):
         return True
     return False
 

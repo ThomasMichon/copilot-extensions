@@ -585,3 +585,111 @@ def test_current_authority_manual_continuation_recovers_corrupt_unguarded_and_re
     with pytest.raises(StateError):
         core.current_authority(root=guarded_root, manual_continuation=True)
     assert not (guarded_root / continuation.RETAINED_DIRECTORY).exists()
+
+
+def test_hot_rollback_journal_recovers_writable_without_archiving_committed_requests(
+    area: Path,
+) -> None:
+    root = area / "hot-journal"
+    create_queue_directory(root)
+    committed = enqueue(
+        RequestSpec("engine", argv=("--force",), cwd=str(area), repair=True),
+        runner=_runner(area), root=root,
+    )
+    assert drain(root=root, executor=lambda tx: 0) == 0
+    db_path = root / "queue.sqlite3"
+    journal_path = root / "queue.sqlite3-journal"
+    # Materialize a genuine SQLite hot rollback journal (SQLITE_READONLY_ROLLBACK)
+    # by spilling dirty pages under a small page cache.
+    with closing(sqlite3.connect(db_path)) as seed_db, seed_db:
+        seed_row = seed_db.execute(
+            "SELECT identity,spec,runner,created_at,started_at,finished_at FROM requests WHERE id=?",
+            (committed.id,),
+        ).fetchone()
+        seed_db.executemany(
+            """INSERT INTO requests(id,identity,spec,runner,state,exit_code,error,created_at,started_at,finished_at)
+            VALUES(?,?,?,?,'completed',0,?,?,?,?)""",
+            [(f"{idx:032x}", seed_row[0], seed_row[1], seed_row[2], "x" * 1024, seed_row[3], seed_row[4], seed_row[5])
+             for idx in range(1, 41)],
+        )
+    writer = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        writer.execute("PRAGMA journal_mode=DELETE")
+        writer.execute("PRAGMA locking_mode=NORMAL")
+        writer.execute("PRAGMA cache_size=1")
+        writer.execute("BEGIN IMMEDIATE")
+        writer.executemany(
+            "UPDATE requests SET error=? WHERE id=?",
+            [("y" * 1024, f"{idx:032x}") for idx in range(1, 41)],
+        )
+        assert journal_path.is_file() and journal_path.stat().st_size > 0
+        crashed_db = db_path.read_bytes()
+        crashed_journal = journal_path.read_bytes()
+        writer.execute("ROLLBACK")
+    finally:
+        writer.close()
+    db_path.write_bytes(crashed_db)
+    journal_path.write_bytes(crashed_journal)
+
+    with pytest.raises(core.HotJournalRecoveryError):
+        status(root=root)
+    with pytest.raises(StateError):
+        core.current_authority(root=root)
+    with pytest.raises(StateError):
+        enqueue(RequestSpec("engine", argv=("--auto",), cwd=str(area)), runner=_runner(area), root=root)
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
+
+    # Manual authority lookup recovers the hot journal writable without archiving the healthy DB.
+    assert not core.current_authority(root=root, manual_continuation=True).configured
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
+    assert status(committed.id, root=root).state == "completed"
+    assert status(committed.id, root=root).error is None
+
+    # Repeat crash snapshot and verify direct enqueue(repair=True) also recovers writable cleanly.
+    db_path.write_bytes(crashed_db)
+    journal_path.write_bytes(crashed_journal)
+    follow_up = enqueue(
+        RequestSpec("engine", argv=("--force",), cwd=str(area), repair=True),
+        runner=_runner(area), root=root,
+    )
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
+    assert status(committed.id, root=root).state == "completed"
+    assert status(follow_up.id, root=root).state == "pending"
+
+
+def test_manual_authority_and_enqueue_do_not_scan_completed_history(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "history-bound"
+    create_queue_directory(root)
+    seed = enqueue(
+        RequestSpec("engine", argv=("--force",), cwd=str(area), repair=True),
+        runner=_runner(area), root=root,
+    )
+    assert drain(root=root, executor=lambda tx: 0) == 0
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        row = db.execute("SELECT identity,spec,runner,created_at,started_at,finished_at FROM requests WHERE id=?", (seed.id,)).fetchone()
+        db.executemany(
+            """INSERT INTO requests(id,identity,spec,runner,state,exit_code,created_at,started_at,finished_at)
+            VALUES(?,?,?,?,'completed',0,?,?,?)""",
+            [(f"{index:032x}", *row) for index in range(1, 201)],
+        )
+
+    calls = 0
+    real_request = core._request
+
+    def counted_request(db_row: sqlite3.Row, db_root: Path) -> core.Request:
+        nonlocal calls
+        calls += 1
+        return real_request(db_row, db_root)
+
+    monkeypatch.setattr(core, "_request", counted_request)
+    assert not core.current_authority(root=root, manual_continuation=True).configured
+    assert calls == 0
+
+    admitted = enqueue(
+        RequestSpec("engine", argv=("--force",), cwd=str(area), repair=True),
+        runner=_runner(area), root=root,
+    )
+    assert admitted.state == "pending"
+    assert calls == 1

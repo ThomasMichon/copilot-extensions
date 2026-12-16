@@ -49,6 +49,10 @@ class UnrecoverableQueueError(StateError):
     """Structurally corrupt or unsupported queue database/record state."""
 
 
+class HotJournalRecoveryError(StateError):
+    """Read-only observation hit a hot SQLite rollback journal needing writable recovery."""
+
+
 class RequestNotFoundError(DriverError):
     """No durable request has this identifier."""
 
@@ -306,7 +310,21 @@ def _database(
     except StateError:
         raise
     except sqlite3.DatabaseError as error:
+        error_code = getattr(error, "sqlite_errorcode", None)
         message = str(error).lower()
+        if not create and not writable and (
+            error_code in {
+                getattr(sqlite3, "SQLITE_READONLY_ROLLBACK", 776),
+                getattr(sqlite3, "SQLITE_READONLY_RECOVERY", 264),
+            }
+            or (
+                "attempt to write a readonly database" in message
+                and os.path.lexists(root / "queue.sqlite3-journal")
+            )
+        ):
+            raise HotJournalRecoveryError(
+                f"update-driver hot rollback journal requires writable recovery: {type(error).__name__}",
+            ) from error
         if (
             (isinstance(error, sqlite3.OperationalError)
              and "not a database" not in message and "malformed" not in message)
@@ -430,7 +448,7 @@ def enqueue(
 
                 try:
                     _reconcile_lost_owner(root)
-                except (InterruptedError, UnrecoverableQueueError):
+                except (InterruptedError, UnrecoverableQueueError, HotJournalRecoveryError):
                     _continuation.continue_manual_state(root, authority_held=True)
                 except StateError:
                     try:
@@ -447,51 +465,60 @@ def enqueue(
         else:
             _exclusive_custody.assert_owned()
         _assert_foundation_clear(root, include_running=_exclusive_custody is not None)
-        with _database(root, create=True) as db:
-            db.execute("BEGIN IMMEDIATE")
-            if _exclusive_custody is not None and db.execute(
-                "SELECT 1 FROM requests WHERE state IN ('pending','running') LIMIT 1",
-            ).fetchone() is not None:
-                raise StateError("request-local execution requires an idle queue; nothing replayed")
-            if _has_fence(db, root):
-                raise InterruptedError("installation queue fenced; explicit positive settlement required")
-            row = None
-            if coalesce_running:
-                row = db.execute(
-                    "SELECT * FROM requests WHERE identity=? AND state='running' LIMIT 1", (identity,),
-                ).fetchone()
-            if row is None:
-                row = db.execute(
-                    "SELECT * FROM requests WHERE identity=? AND state='pending'", (identity,),
-                ).fetchone()
-            if row is None:
-                identifier = uuid.uuid4().hex
-                _supersede_waiting(db, root, spec, runner, identifier)
-                created = time.time()
-                admitted_boot = None
-                started = None
-                if _exclusive_custody is not None:
-                    admitted_boot = boot.kernel_boot_identity()
-                    if not boot.valid_boot_identity(admitted_boot):
-                        raise StateError("native boot identity malformed")
-                    started = created
-                    _exclusive_custody.assert_owned()
-                db.execute(
-                    """INSERT INTO requests(id,identity,spec,runner,state,created_at,started_at,boot_id)
-                    VALUES(?,?,?,?,?,?,?,?)""",
-                    (
-                        identifier, identity, spec_json, runner_json,
-                        "running" if _exclusive_custody is not None else "pending",
-                        created, started, admitted_boot,
-                    ),
-                )
-                row = db.execute("SELECT * FROM requests WHERE id=?", (identifier,)).fetchone()
-            elif row["state"] == "pending":
-                # Coalescing an existing selection also collapses legacy backlog.
-                _supersede_waiting(db, root, spec, runner, row["id"])
-            request = _request(row, root)
-            db.commit()
-            return request
+        for attempt in (0, 1):
+            try:
+                with _database(root, create=True) as db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if _exclusive_custody is not None and db.execute(
+                        "SELECT 1 FROM requests WHERE state IN ('pending','running') LIMIT 1",
+                    ).fetchone() is not None:
+                        raise StateError("request-local execution requires an idle queue; nothing replayed")
+                    if _has_fence(db, root):
+                        raise InterruptedError("installation queue fenced; explicit positive settlement required")
+                    row = None
+                    if coalesce_running:
+                        row = db.execute(
+                            "SELECT * FROM requests WHERE identity=? AND state='running' LIMIT 1", (identity,),
+                        ).fetchone()
+                    if row is None:
+                        row = db.execute(
+                            "SELECT * FROM requests WHERE identity=? AND state='pending'", (identity,),
+                        ).fetchone()
+                    if row is None:
+                        identifier = uuid.uuid4().hex
+                        _supersede_waiting(db, root, spec, runner, identifier)
+                        created = time.time()
+                        admitted_boot = None
+                        started = None
+                        if _exclusive_custody is not None:
+                            admitted_boot = boot.kernel_boot_identity()
+                            if not boot.valid_boot_identity(admitted_boot):
+                                raise StateError("native boot identity malformed")
+                            started = created
+                            _exclusive_custody.assert_owned()
+                        db.execute(
+                            """INSERT INTO requests(id,identity,spec,runner,state,created_at,started_at,boot_id)
+                            VALUES(?,?,?,?,?,?,?,?)""",
+                            (
+                                identifier, identity, spec_json, runner_json,
+                                "running" if _exclusive_custody is not None else "pending",
+                                created, started, admitted_boot,
+                            ),
+                        )
+                        row = db.execute("SELECT * FROM requests WHERE id=?", (identifier,)).fetchone()
+                    elif row["state"] == "pending":
+                        # Coalescing an existing selection also collapses legacy backlog.
+                        _supersede_waiting(db, root, spec, runner, row["id"])
+                    request = _request(row, root)
+                    db.commit()
+                    return request
+            except UnrecoverableQueueError:
+                if not spec.repair or _exclusive_custody is not None or attempt == 1:
+                    raise
+                from . import _continuation
+
+                _continuation.continue_manual_state(root, authority_held=True)
+        raise AssertionError("unreachable")
 
 
 @overload
