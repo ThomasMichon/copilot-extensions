@@ -70,39 +70,31 @@ def source_provenance(
     payload: Path, version: str, source_identity: SourceIdentity | None = None,
     *, runtime_source: ModuleType, refusal: type[Exception],
 ) -> dict[str, str]:
-    provenance = {"version": version, "source": payload.as_posix()}
-    for field, arguments in (
-        ("commit", ["rev-parse", "HEAD"]),
-        ("branch", ["rev-parse", "--abbrev-ref", "HEAD"]),
-    ):
-        if source_identity is not None:
-            provenance[field] = source_identity.source_commit if field == "commit" else "unknown"
-            continue
-        if shutil.which("git") is None:
-            provenance[field] = "unknown"
-            continue
+    def git(*arguments: str) -> str | None:
         result = subprocess.run(
             ["git", "-C", str(payload), *arguments],
             capture_output=True, text=True, timeout=30,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
         )
         if result.returncode != 0:
-            if "not a git repository" not in result.stderr:
+            if not any(text in result.stderr for text in ("not a git repository", "cannot use bare repository")):
                 raise refusal(f"Source provenance lookup failed: {result.stderr}")
-            provenance[field] = "unknown"
-        else:
-            provenance[field] = result.stdout.strip()
+            return None
+        return result.stdout.strip()
+
+    provenance = {"version": version, "source": payload.as_posix(), "commit": "unknown", "branch": "unknown"}
     kind = "marketplace" if "/.copilot/installed-plugins/" in payload.as_posix() else "local"
     dirty = None
-    if source_identity is None and kind == "local" and provenance["commit"] != "unknown":
-        status = subprocess.run(
-            ["git", "-C", str(payload), "status", "--porcelain", "--", str(payload)],
-            capture_output=True, text=True, timeout=30, check=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
-        )
-        dirty = bool(status.stdout.strip())
     if source_identity is not None:
         provenance["commit"] = source_identity.source_commit
+    # A payload staged inside a .git directory or a bare repository has no work
+    # tree of its own; reporting the enclosing repository's HEAD would be wrong.
+    elif shutil.which("git") is not None and git("rev-parse", "--is-inside-work-tree") == "true":
+        provenance["commit"] = git("rev-parse", "HEAD") or "unknown"
+        provenance["branch"] = git("rev-parse", "--abbrev-ref", "HEAD") or "unknown"
+        if kind == "local" and provenance["commit"] != "unknown":
+            status = git("status", "--porcelain", "--", str(payload))
+            dirty = None if status is None else bool(status)
     provenance["deployment_source"] = json.dumps({
         "kind": kind, "path": payload.as_posix(), "repo": "copilot-extensions",
         "plugin": "agent-worktrees", "version": version,
