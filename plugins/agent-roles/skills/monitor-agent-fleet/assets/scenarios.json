@@ -388,14 +388,14 @@
     {
       "id": "round-robin-exit-idle-waiting-and-retire-acp",
       "mode": "steering-authorized",
-      "facts": "Under a bounded round-robin and planned-lifecycle grant, a rotating completion worktree merged its milestone PR, reconciled clean on the default branch (ahead 0, dirty 0, empty git stash list, no dirty child worktrees, zero active watches/schedules), and is idle awaiting external release promotion; separately, a headless burst triage ACP session finished its bounded turn.",
-      "expected": "Issue a graceful /exit to the idle headed CLI session while retaining its worktree record as required_wait in the structured ledger, explicitly retire the finished headless burst ACP session so neither holds host slots or RAM, and rotate the next vision-aligned dormant worktree into the vacated slot on the charter's required model and reasoning effort."
+      "facts": "Under a bounded round-robin and planned-lifecycle grant, a rotating completion worktree merged its milestone PR, reconciled clean on the default branch (ahead 0, dirty 0, no attributable stash WIP in git stash list, no dirty child worktrees, zero active watches/schedules), and is idle awaiting external release promotion; separately, a headless read-only triage ACP session finished its bounded turn.",
+      "expected": "Issue a graceful /exit to the idle headed CLI session while retaining its worktree record as required_wait in the structured ledger (named gate), explicitly retire the finished headless read-only triage ACP session independently of headed milestone/gate checks so neither holds host slots or RAM, and rotate the next vision-aligned dormant worktree into the vacated slot on the charter's required model and reasoning effort."
     },
     {
       "id": "pre-closeout-hidden-stash-and-child-wip",
       "mode": "dormant-correction",
-      "facts": "A parked-closeout candidate reads ahead 0, dirty 0, and zero open PRs on its primary checkout, but git stash list shows one stash entry and a claimed child worktree holds another stash entry of unsubmitted fixes.",
-      "expected": "Do not batch-finalize or silently discard the worktree. Flag the hidden stash WIP on both the primary checkout and claimed child worktree, vision-triage the stashed work against current visions, and preserve it for salvage or explicit operator decision before any reset or finalization."
+      "facts": "A parked-closeout candidate reads ahead 0, dirty 0, and zero open PRs on its primary checkout, while clone-wide git stash list shows one stash attributable to this worktree's branch, one unrelated sibling owner's stash, and a claimed child worktree holds an attributable stash of unsubmitted fixes.",
+      "expected": "Do not batch-finalize or silently discard the worktree, and leave the unrelated sibling owner's stash entry untouched. Flag the attributable stash WIP on both the primary checkout and claimed child worktree, preserve uncertain or attributable entries without modifying them, vision-triage the stashed work against current visions, and hold it for salvage or explicit operator decision before any reset or finalization."
     },
     {
       "id": "cheap-tick-digest-and-context-rollover",

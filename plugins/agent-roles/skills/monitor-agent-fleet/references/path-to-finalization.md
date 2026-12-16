@@ -66,10 +66,14 @@ records itself.
 **Pre-closeout WIP preservation check:** before any closeout, reset, or
 finalization (Complete, Park, or operator-authorized counter-course closeout),
 verify not only `ahead == 0`, `dirty == 0`, and open PRs, but also inspect
-`git stash list` and any claimed child worktrees (including each child's
-branches, working tree, and `git stash list`). A seemingly clean worktree or
-claimed child holding non-empty stash WIP must be vision-triaged and preserved
-for salvage or operator decision rather than silently discarded on finalize.
+`git stash list` (which is clone-wide, not worktree-local: scope to entries
+attributable to the target worktree or its branch, preserve uncertain entries
+without modifying them, and leave unrelated owners' entries untouched rather
+than requiring an empty shared stack) and any claimed child worktrees
+(including each child's branches, working tree, and attributable `git stash list`
+entries). A seemingly clean worktree or claimed child with attributable or
+uncertain stash WIP must be vision-triaged and preserved for salvage or
+operator decision rather than silently discarded on finalize.
 
 An indefinite charter, such as a standing reviewer or a host maintainer, has
 no path to finalization. Record it as `indefinite` and judge it by its own

@@ -348,7 +348,8 @@ resolve the recipient's current head through its existing owner, recheck later
 holds, confirm the message still applies, and persist the pending steer before
 sending (in ledger-backed runs, via `fleet_steward_ledger.py steer record`, which
 enforces at most one open steer per target and `issue_key`, followed by
-`steer update` for delivery, adoption, or closure; without a steering grant,
+`steer update` for delivery, adoption, or closure; when neither an explicit
+steering scope nor standing goal-establishment authority covers the message,
 preserve the read-only fallback with **messages sent: none**). Use the supplied
 messaging adapter and the existing peer-engagement rules. An ambiguous or changed
 owner requires reconciliation, not an alternate target. Never turn a recommendation

@@ -841,13 +841,18 @@ def test_standing_charter_round_robin_cycle_exit_stash_digest_and_steering() -> 
         assert "/exit" in doc, doc
         assert "ACP" in doc, doc
         assert "required_wait" in doc, doc
-    assert "Headed CLI sessions:" in rr
+    assert "Headed CLI milestone or waiting cycle-out:" in rr
+    assert "whether or not an external gate remains" in rr
     assert "Finished headless burst/triage ACP sessions:" in rr
+    assert "independently of headed milestone PRs or external gates" in rr
 
-    # 3. Hidden git stash list & claimed child-worktree WIP preservation check.
+    # 3. Hidden git stash list (clone-wide, scoped to attributable WIP) & claimed child-worktree WIP preservation check.
     for doc in (rr, path_ref, charter):
         assert "git stash list" in doc, doc
         assert "claimed child worktrees" in doc, doc
+    for doc in (rr, path_ref):
+        assert "clone-wide" in doc, doc
+        assert "unrelated owners' entries untouched" in doc or "unrelated owners' stash entries untouched" in doc, doc
     assert "Pre-closeout WIP preservation check:" in path_ref
     assert "silently discarded on finalize" in path_ref
     assert "silently discarded on reset or finalize" in rr
@@ -873,6 +878,7 @@ def test_standing_charter_round_robin_cycle_exit_stash_digest_and_steering() -> 
     assert "fleet_steward_ledger.py steer record" in skill
     assert "steer update" in skill
     assert "at most one open steer per target and `issue_key`" in skill
+    assert "neither an explicit steering scope nor standing goal-establishment authority" in skill
     assert "fleet_steward_ledger.py steer record" in steering
     assert "fleet_steward_ledger.py steer update" in steering
     assert "**messages sent: none**" in steering
