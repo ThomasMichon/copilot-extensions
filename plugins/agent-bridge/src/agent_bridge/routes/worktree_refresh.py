@@ -11,11 +11,10 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
-from ..reader_admission import ReaderAdmission
-
 if TYPE_CHECKING:
     from ..agent_registry import AgentResolver
     from ..agent_registry_common import AgentConfig
+    from ..reader_admission import ReaderAdmission
 
 log = logging.getLogger("agent-bridge")
 
@@ -235,16 +234,20 @@ class WorktreeRefreshOwner:
             previous = {source[0]: source for source in self.token[1]}
             kept = {source[0] for source in token[1] if previous.get(source[0]) == source}
         evidence = {name: value for name, value in self.sources.items() if name in kept}
-        admissions = {
-            name: ReaderAdmission(
-                consecutive_overruns=value.consecutive_overruns,
-                retry_at=value.retry_at,
-                probing=False,
-                suppressed=value.suppressed,
-            )
-            for name, value in self._admissions.items()
-            if name in kept
-        }
+        admissions: dict[str, ReaderAdmission] = {}
+        if self._admissions and kept:
+            from ..reader_admission import ReaderAdmission
+
+            admissions = {
+                name: ReaderAdmission(
+                    consecutive_overruns=value.consecutive_overruns,
+                    retry_at=value.retry_at,
+                    probing=False,
+                    suppressed=value.suppressed,
+                )
+                for name, value in self._admissions.items()
+                if name in kept
+            }
         if self.bind(token, [name for name, _ in eligible], available=resolver is not None):
             self.sources.update(evidence)
             self._admissions.update(admissions)
@@ -259,7 +262,7 @@ class WorktreeRefreshOwner:
         self.token = token
         self.epoch += 1
         self.sources = {name: SourceEvidence() for name in names}
-        self._admissions = {name: ReaderAdmission() for name in names}
+        self._admissions = {}
         self.available = available
         self.initialized = False
         self.last_attempt = None
@@ -270,6 +273,8 @@ class WorktreeRefreshOwner:
     def _admission(self, name: str) -> ReaderAdmission:
         admission = self._admissions.get(name)
         if admission is None:
+            from ..reader_admission import ReaderAdmission
+
             admission = ReaderAdmission()
             self._admissions[name] = admission
         return admission
