@@ -102,9 +102,16 @@ def _preparation_python(
             deadline=deadline, procutil=agent_procutil, construction_fd=None,
         )
         python = tools / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        install_env = {
+            key: value for key, value in environment.items()
+            if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
+        }
+        clamp = getattr(engine, "clamp_same_volume_uv_cache", None)
+        if callable(clamp):
+            install_env = clamp(install_env, python, cwd=str(root))
         with engine.retain_uv_install(
-            uv, ["--python", str(python), "packaging>=25"],
-            env=environment, cwd=root, deadline=deadline,
+            uv, ["--python", str(python), "--link-mode", "hardlink", "packaging>=25"],
+            env=install_env, cwd=root, deadline=deadline,
         ) as transaction:
             engine.run_owned(
                 list(transaction.argv), cwd=transaction.cwd, env=transaction.environment,

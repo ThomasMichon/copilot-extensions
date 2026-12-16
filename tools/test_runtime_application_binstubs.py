@@ -3814,3 +3814,42 @@ def test_qualification_accepts_slot_external_pycache_and_refuses_unprefixed(
         assert "isolated no-bytecode Python" in rejected.stderr
 
 
+@pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
+def test_stage_hardlinks_venv_packages_under_poisoned_uv_env(
+    application: tuple[Path, Path, Path, dict[str, str]], extension: str,
+) -> None:
+    """New-footprint staging always hard-links .venv packages even when UV_NO_CACHE/UV_LINK_MODE/uv.toml/cross-drive cache are poisoned."""
+    root, slot, caller, environment = application
+    poison_config = caller / "poison-uv.toml"
+    poison_config.write_text('no-cache = true\nlink-mode = "copy"\n', encoding="utf-8")
+    poisoned = dict(environment)
+    poisoned["UV_NO_CACHE"] = "1"
+    poisoned["UV_LINK_MODE"] = "copy"
+    poisoned["UV_CONFIG_FILE"] = str(poison_config)
+    if os.name == "nt":
+        slot_drive = os.path.splitdrive(str(slot.resolve()))[0].upper()
+        other_drive = "Q:" if slot_drive != "Q:" else "Z:"
+        poisoned["UV_CACHE_DIR"] = f"{other_drive}\\.tools\\uv-cache"
+    else:
+        poisoned["UV_CACHE_DIR"] = "   "
+
+    staged = invoke(slot / ("install" + extension), ["--stage"], caller, poisoned)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    assert "Failed to hardlink" not in staged.stderr, staged.stderr
+
+    site_packages = (
+        slot / ".venv" / "Lib" / "site-packages"
+        if os.name == "nt"
+        else next((slot / ".venv" / "lib").glob("python*/site-packages"))
+    )
+    installed_py = [
+        path for path in site_packages.rglob("*.py")
+        if path.is_file() and "fixture_app" in str(path)
+    ]
+    assert installed_py, f"expected fixture_app .py files in {site_packages}"
+    assert all(path.stat().st_nlink > 1 for path in installed_py), [
+        (str(path), path.stat().st_nlink) for path in installed_py
+    ]
+
+
+

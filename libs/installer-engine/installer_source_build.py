@@ -308,9 +308,10 @@ def retained_input_graph(
                 )
         return
     files = engine._source_files(inputs.packages, on_progress=on_progress)
-    environment = dict(os.environ)
-    for name in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"):
-        environment.pop(name, None)
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UV_NO_CACHE", "UV_LINK_MODE")
+    }
     from installer_engine_health import clamp_same_volume_uv_cache, resolve_uv_working_directory
     retention_cwd = resolve_uv_working_directory(inputs.plugin.resolve(), environment)
     environment = clamp_same_volume_uv_cache(environment, python, cwd=retention_cwd)
@@ -814,10 +815,19 @@ def retained_source_wheels(
                 environment=transaction.environment, cwd=transaction.cwd,
             )
             python = tooling / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+            from installer_engine_health import clamp_same_volume_uv_cache
+            tools_env = clamp_same_volume_uv_cache(
+                {
+                    key: value for key, value in transaction.environment.items()
+                    if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
+                },
+                python,
+                cwd=str(transaction.cwd) if transaction.cwd is not None else None,
+            )
             with retain_uv_install(
-                str(uv), ["--python", str(python), "--only-binary", ":all:", "--link-mode", "copy",
+                str(uv), ["--python", str(python), "--only-binary", ":all:", "--link-mode", "hardlink",
                           *requirements, *cutoffs],
-                env=transaction.environment, cwd=transaction.cwd, deadline=_source_deadline(progress),
+                env=tools_env, cwd=transaction.cwd, deadline=_source_deadline(progress),
             ) as admitted:
                 run(list(admitted.argv), environment=admitted.environment, cwd=admitted.cwd)
             observed = run(

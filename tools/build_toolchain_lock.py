@@ -735,11 +735,17 @@ def resolve_toolchain_lock(
                 os.write(fd, index_config_text.encode("utf-8"))
             finally:
                 os.close(fd)
-            install_env = dict(sanitized_env)
+            install_env = {
+                key: value for key, value in sanitized_env.items()
+                if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
+            }
             install_env["UV_CONFIG_FILE"] = str(index_config_path)
+            from installer_engine_health import clamp_same_volume_uv_cache
+            install_env = clamp_same_volume_uv_cache(install_env, staging_venv_python)
             install = _seasoned_install(
                 [
                     *(["--only-binary", ":all:"] if public else []),
+                    "--link-mode", "hardlink",
                     "--python", str(staging_venv_python),
                     *(public.install_args(staging_venv_dir) if public else _LOCKED_TOOLCHAIN_PACKAGES),
                 ], install_env, **execution,

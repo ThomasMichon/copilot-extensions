@@ -130,3 +130,76 @@ def test_relative_uv_working_dir_resolves_against_plugin_root() -> None:
     retention_cwd = resolve_uv_working_directory(plugin_root, env)
     result = clamp_same_volume_uv_cache(env, target, is_windows=True, cwd=retention_cwd)
     assert result["UV_CACHE_DIR"] == r"local\uv-cache"
+
+
+def test_clamp_overrides_unset_windows_cache_when_localappdata_on_other_drive() -> None:
+    slot = r"D:\apps\agent-dispatch\versions\0.26.2"
+    result = clamp_same_volume_uv_cache(
+        {"LOCALAPPDATA": r"C:\Users\alice\AppData\Local"},
+        slot,
+        is_windows=True,
+        cwd=r"C:\Users\alice",
+    )
+    assert result["UV_CACHE_DIR"] == r"D:\apps\agent-dispatch\cache\uv"
+
+    same_drive = clamp_same_volume_uv_cache(
+        {"LOCALAPPDATA": r"D:\Users\alice\AppData\Local"},
+        slot,
+        is_windows=True,
+        cwd=r"D:\Users\alice",
+    )
+    assert "UV_CACHE_DIR" not in same_drive
+
+
+def test_clamp_handles_case_insensitive_windows_uv_cache_dir_key() -> None:
+    slot = r"C:\Users\alice\.copilot-extensions\apps\agent-bridge\versions\0.22.0"
+    result = clamp_same_volume_uv_cache(
+        {"uv_cache_dir": r"Q:\.tools\uv-cache"},
+        slot,
+        is_windows=True,
+        cwd=r"C:\Users\alice",
+    )
+    assert "uv_cache_dir" not in result
+    assert result["UV_CACHE_DIR"] == r"C:\Users\alice\.copilot-extensions\apps\agent-bridge\cache\uv"
+
+
+def test_clamp_overrides_posix_cross_filesystem_and_whitespace_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slot = "/home/alice/.copilot-extensions/apps/agent-bridge/versions/0.22.0"
+    expected = "/home/alice/.copilot-extensions/apps/agent-bridge/cache/uv"
+
+    blank = clamp_same_volume_uv_cache(
+        {"UV_CACHE_DIR": "   "}, slot, is_windows=False, cwd="/home/alice",
+    )
+    assert blank["UV_CACHE_DIR"] == expected
+
+    monkeypatch.setattr(
+        "installer_engine_health._nearest_existing_stat_dev",
+        lambda path: 20 if str(path).startswith("/mnt/other") else 10,
+    )
+    cross = clamp_same_volume_uv_cache(
+        {"UV_CACHE_DIR": "/mnt/other/uv-cache"}, slot, is_windows=False, cwd="/home/alice",
+    )
+    assert cross["UV_CACHE_DIR"] == expected
+
+    same = clamp_same_volume_uv_cache(
+        {"UV_CACHE_DIR": "/home/alice/.cache/uv"}, slot, is_windows=False, cwd="/home/alice",
+    )
+    assert same["UV_CACHE_DIR"] == "/home/alice/.cache/uv"
+
+
+def test_application_staging_environment_neutralizes_no_cache_and_link_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app = tmp_path / "app"
+    app.mkdir()
+    (app / "install.sh").write_text("#!/bin/sh\n", encoding="utf-8")
+    uv = tmp_path / ("uv.exe" if sys.platform == "win32" else "uv")
+    py = tmp_path / ("python.exe" if sys.platform == "win32" else "python")
+    monkeypatch.setenv("UV_NO_CACHE", "1")
+    monkeypatch.setenv("UV_LINK_MODE", "copy")
+    env = application_staging_environment(app, uv, py, slot=app)
+    assert env["UV_NO_CACHE"] == "0"
+    assert "UV_LINK_MODE" not in env
+
