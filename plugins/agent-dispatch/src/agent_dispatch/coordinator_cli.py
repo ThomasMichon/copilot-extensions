@@ -230,6 +230,10 @@ def _cmd_control_readiness(args: argparse.Namespace) -> int:
             data_token = explicit_token or _config.client_token()
 
     probe = resolve_control_source(args, shared=use_shared_control)
+    if data_token and not (
+        data_token.isascii() and "\r" not in data_token and "\n" not in data_token
+    ):
+        data_token = None
     with cli.DispatchClient(url, token=data_token, control_token=None) as client:
         def request_probe(control_token: str | None) -> Any:
             headers = _auth_headers(control_token) if control_token is not None else None

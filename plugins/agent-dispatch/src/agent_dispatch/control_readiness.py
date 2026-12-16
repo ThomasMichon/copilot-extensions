@@ -40,6 +40,11 @@ class ControlSourceProbe:
         )
 
 
+def _is_valid_header_token(token: str) -> bool:
+    """True when ``token`` can be ASCII-encoded safely in an HTTP header."""
+    return bool(token) and token.isascii() and "\r" not in token and "\n" not in token
+
+
 def resolve_control_source(
     args: object,
     *,
@@ -60,6 +65,14 @@ def resolve_control_source(
     """
     explicit = getattr(args, "control_token", None)
     if isinstance(explicit, str) and explicit:
+        if not _is_valid_header_token(explicit):
+            return ControlSourceProbe(
+                source="direct",
+                configured=True,
+                present=False,
+                token=None,
+                diagnostic="configured control token is not valid ASCII HTTP bearer text",
+            )
         return ControlSourceProbe(
             source="direct",
             configured=True,
@@ -75,6 +88,14 @@ def resolve_control_source(
 
     direct = effective_env.get(direct_var)
     if direct:
+        if not _is_valid_header_token(direct):
+            return ControlSourceProbe(
+                source="direct",
+                configured=True,
+                present=False,
+                token=None,
+                diagnostic="configured control token is not valid ASCII HTTP bearer text",
+            )
         return ControlSourceProbe(
             source="direct",
             configured=True,
@@ -90,6 +111,16 @@ def resolve_control_source(
         except UnicodeDecodeError:
             token, reason = None, "invalid UTF-8 output"
         if token:
+            if not _is_valid_header_token(token):
+                return ControlSourceProbe(
+                    source="command",
+                    configured=True,
+                    present=False,
+                    token=None,
+                    diagnostic=(
+                        "control token command failed (non-ASCII or malformed bearer output)"
+                    ),
+                )
             return ControlSourceProbe(
                 source="command",
                 configured=True,
@@ -208,8 +239,29 @@ def evaluate_control_readiness(
             diagnostic=probe.diagnostic or "control token command failed",
         )
 
+    if probe.source == "direct" and not probe.present:
+        return _result(
+            probe,
+            ready=False,
+            authorized=False,
+            server_control_configured=None,
+            status="unauthorized",
+            retryable=False,
+            diagnostic=probe.diagnostic or "configured control token is invalid",
+        )
+
     try:
         response = request_probe(probe.token)
+    except (UnicodeEncodeError, ValueError):
+        return _result(
+            probe,
+            ready=False,
+            authorized=False,
+            server_control_configured=None,
+            status="unauthorized",
+            retryable=False,
+            diagnostic="configured credential could not be encoded as an HTTP header",
+        )
     except (httpx.HTTPError, OSError) as exc:
         return _result(
             probe,

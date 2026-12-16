@@ -364,6 +364,60 @@ def test_cli_command_undecodable_binary_output_returns_redacted_json(
     assert body["source"] == "command"
 
 
+def test_cli_non_ascii_direct_and_command_credentials_return_redacted_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_dispatch_env(monkeypatch)
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    app = create_app(queue, token="worker-tok", control_token="ctl-tok")
+
+    bad_direct = "secret-\u00e9-bearer"
+    monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN", bad_direct)
+    rc, body, stderr = _run_cli(["control-readiness"], app, monkeypatch, capsys)
+    assert rc == 1
+    assert body["ready"] is False
+    assert body["authorized"] is False
+    assert body["source"] == "direct"
+    assert body["configured"] is True
+    assert body["present"] is False
+    assert body["status"] == "unauthorized"
+    assert "ASCII" in body["diagnostic"]
+    assert bad_direct not in json.dumps(body, ensure_ascii=False)
+    assert stderr == ""
+
+    # Explicit --control-token with non-ASCII also fails cleanly without traceback
+    monkeypatch.delenv("AGENT_DISPATCH_CONTROL_TOKEN")
+    rc, body, stderr = _run_cli(
+        ["--control-token", bad_direct, "control-readiness"], app, monkeypatch, capsys
+    )
+    assert rc == 1
+    assert body["source"] == "direct"
+    assert body["present"] is False
+    assert body["status"] == "unauthorized"
+    assert bad_direct not in json.dumps(body, ensure_ascii=False)
+    assert stderr == ""
+
+    # Command-backed non-ASCII UTF-8 output -> client_command_failed JSON, no traceback
+    cmd = (
+        f'"{sys.executable}" -c '
+        '"import sys; sys.stdout.buffer.write(\'secret-\\u00e9-cmd\\n\'.encode(\'utf-8\'))"'
+    )
+    monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", cmd)
+    rc, body, stderr = _run_cli(["control-readiness"], app, monkeypatch, capsys)
+    assert rc == 1
+    assert body["ready"] is False
+    assert body["authorized"] is False
+    assert body["source"] == "command"
+    assert body["configured"] is True
+    assert body["present"] is False
+    assert body["status"] == "client_command_failed"
+    assert "non-ASCII" in body["diagnostic"]
+    assert "secret-\u00e9-cmd" not in json.dumps(body, ensure_ascii=False)
+    assert stderr == ""
+
+
 def test_cli_central_authority_control_only_without_data_token(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
