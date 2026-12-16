@@ -1717,3 +1717,48 @@ def test_source_kind_edit_mid_run_checkout_switch_and_distinct_retained_generati
         argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_a_to_b
     )
     assert rc_ab_div == 0
+
+    # 6. Non-default marketplace_dir (e.g. <B>/payloads): still detects promoted root B,
+    #    acquires B's read lease, and enforces B's interrupted-publication marker!
+    custom_b = _make_promoted_footprint(
+        tmp_path / "custom-mp-b",
+        plugins={"agent-dispatch": {"version": "0.28.7-dev1", "runtimeScope": "universal"}},
+        marketplace_rel="payloads",
+    )
+    repo_custom_b = tmp_path / "repo-custom-b"
+    (repo_custom_b / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        repo_custom_b / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": (custom_b / "payloads").as_posix()}
+                }
+            }
+        },
+    )
+    monkeypatch.setattr(update_auth_context, "_marketplace_context", lambda: repo_custom_b)
+    custom_b_locked: list[bool] = []
+
+    def _standalone_custom_b() -> int:
+        custom_b_locked.append(_rw_lock_free(custom_b))
+        step = update_runtime_plan.plan_registered(
+            "agent-dispatch", "linux", force=False, gate_context=repo_custom_b
+        )
+        assert step.payload == (custom_b / "payloads" / "plugins" / "agent-dispatch").resolve()
+        assert step.target_version == "0.28.7-dev1"
+        return 0
+
+    rc_custom = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, _standalone_custom_b
+    )
+    assert rc_custom == 0
+    assert custom_b_locked == [False]
+    assert _rw_lock_free(custom_b) is True
+
+    # Interrupted-publication marker on custom_b root fails closed!
+    (custom_b / ".local-promotion-in-progress.json").write_text("{}", encoding="utf-8")
+    rc_interrupted = project_update_controller.dispatch_update(
+        argparse.Namespace(), lambda _a: 0, lambda _a: None, lambda: 0
+    )
+    assert rc_interrupted == 1

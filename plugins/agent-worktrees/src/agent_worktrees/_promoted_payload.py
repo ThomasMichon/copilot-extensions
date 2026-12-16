@@ -143,17 +143,16 @@ def _external_repo_marketplace(
     return local_mp
 
 
+_INTERRUPTED_PROMOTION_MARKER = ".local-promotion-in-progress.json"
+
+
 def _external_promoted_root(marketplace_dir: Path) -> Path:
-    """Map an external local marketplace path to its candidate promoted footprint root."""
-    if marketplace_dir.name == "marketplace":
-        if os.path.lexists(marketplace_dir.parent / LOCAL_MANIFEST_NAME):
-            return marketplace_dir.parent
-        gen_parent = marketplace_dir.parent.parent
-        if (
-            gen_parent.name == "generations"
-            and os.path.lexists(gen_parent.parent / LOCAL_MANIFEST_NAME)
+    """Map an external local marketplace path to its containing promoted footprint root."""
+    for ancestor in (marketplace_dir, *marketplace_dir.parents):
+        if os.path.lexists(ancestor / LOCAL_MANIFEST_NAME) or os.path.lexists(
+            ancestor / _INTERRUPTED_PROMOTION_MARKER
         ):
-            return gen_parent.parent
+            return ancestor
     return marketplace_dir
 
 
@@ -238,7 +237,10 @@ def _lease_repo_override(
     root_key = _lexical_path(candidate_root)
     if _same_path(candidate_root, machine_root):
         resolved_external: PromotedMarketplaceOverride | None = machine_override
-    elif not os.path.lexists(candidate_root / LOCAL_MANIFEST_NAME):
+    elif not (
+        os.path.lexists(candidate_root / LOCAL_MANIFEST_NAME)
+        or os.path.lexists(candidate_root / _INTERRUPTED_PROMOTION_MARKER)
+    ):
         resolved_external = _resolve_ordinary_directory_marketplace(external, repo_dir=repo_dir)
     else:
         resolved_external = externals.get(root_key)
