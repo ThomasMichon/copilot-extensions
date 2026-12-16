@@ -273,12 +273,19 @@ class CoreV2SessionFacade(
         def _on_acp_session_id(created_id: str) -> None:
             self._registry.update_acp_session_id(session_id, created_id)
 
+        def _on_before_adopt_streams(client: Any) -> None:
+            from agent_bridge.session_activity import restore_client_activity_from_event_log
+            actor = self._engine.get_actor(session_id)
+            lid = actor.snapshot().launch_id if actor is not None else (record.launch_id if record is not None else None)
+            restore_client_activity_from_event_log(client, self._event_log_for(session_id), launch_id=lid)
+
         return AcpDriverConfig(
             cwd=cwd,
             acp_session_id=acp_sid,
             mcp_servers=mcp_servers,
             on_acp_event=_on_acp_event,
             on_acp_session_id=_on_acp_session_id,
+            on_before_adopt_streams=_on_before_adopt_streams,
             permission_callback=perm_cb,
             auto_approve=auto_approve,
             model_override=model_override,

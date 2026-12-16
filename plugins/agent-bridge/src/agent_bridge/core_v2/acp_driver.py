@@ -63,6 +63,7 @@ class AcpDriverConfig:
     mcp_servers: tuple[dict[str, Any], ...] | None = None
     on_acp_event: Callable[[str, dict[str, Any]], None] | None = None
     on_acp_session_id: Callable[[str], None] | None = None
+    on_before_adopt_streams: Callable[[Any], None] | None = None
     permission_callback: Any | None = None
     auto_approve: bool = True
     model_override: str | None = None
@@ -290,6 +291,13 @@ class AcpSessionDriver:
                     effort_override=self._config.effort_override,
                 )
                 self._connecting_client = client
+                if adopt and self._acp_session_id is not None:
+                    adopt_fn = getattr(client, "adopt_session", None)
+                    if callable(adopt_fn):
+                        adopt_fn(self._acp_session_id)
+                    if self._config.on_before_adopt_streams is not None:
+                        self._config.on_before_adopt_streams(client)
+                        setattr(client, "_activity_restored_pre_stream", True)
                 hello = getattr(self._connected.attachment, "hello", None)
                 child_pid = getattr(hello, "child_pid", None)
                 await client.start_streams(

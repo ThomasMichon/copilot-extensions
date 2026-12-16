@@ -241,9 +241,10 @@ async def complete_reattached_host_adoption(
     if client is not None:
         with contextlib.suppress(Exception):
             client.adopted_hosted_turn = True
-        restore_client_activity_from_event_log(
-            client, facade._event_log_for(sid), launch_id=actor.snapshot().launch_id,
-        )
+        if not getattr(client, "_activity_restored_pre_stream", False):
+            restore_client_activity_from_event_log(
+                client, facade._event_log_for(sid), launch_id=actor.snapshot().launch_id,
+            )
     facade._reattach_pending.discard(sid)
     return acp_sid, True
 

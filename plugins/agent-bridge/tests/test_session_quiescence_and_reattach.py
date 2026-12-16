@@ -1552,6 +1552,57 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     c_reuse_replay = AcpClient()
     restore_client_activity_from_event_log(c_reuse_replay, ev_reuse)
     assert c_reuse_replay.active_background_shells == ["sh-reuse"]
+
+    # 19. Real AcpSessionDriver.connect(adopt=True) binds acp_session_id & restores native_turn_active
+    # BEFORE start_streams(), so a buffered session.idle arriving during connect() clears it cleanly!
+    from agent_bridge.core_v2.acp_driver import AcpDriverConfig, AcpSessionDriver
+
+    ev_drv = EventLog()
+    ev_drv.append("native_turn_started", {})
+
+    def _rec_drv(k: str, d: dict[str, Any]) -> None:
+        ev_drv.append(k, d)
+
+    drv_client = AcpClient(on_event=_rec_drv)
+    observed_during_start: list[tuple[str | None, bool]] = []
+
+    async def _start_streams_with_buffered_idle(
+        _reader: Any, _writer: Any, *, child_pid: int | None = None, **_kw: Any,
+    ) -> None:
+        _ = child_pid
+        observed_during_start.append((drv_client.acp_session_id, drv_client._subagent_attr.native_turn_active))
+        drv_client._subagent_attr.handle_raw_event({
+            "sessionId": "acp-drv-1", "type": "session.idle", "data": {},
+        })
+
+    drv_client.start_streams = _start_streams_with_buffered_idle
+
+    async def _open_dummy_streams(_tracking: Any, **_kw: Any) -> Any:
+        return types.SimpleNamespace(
+            reader=None, writer=None, on_transport_lost=None, on_child_exit=None,
+            aclose=lambda: _asyncio.sleep(0),
+        )
+
+    drv_conn = ConnectedHost(
+        HostRegistration("v2-drv-adopt", _LAUNCH_A, 52055, 4285, 10, _BOOT_ID),
+        DirectTunnel("127.0.0.1", 52055),
+        _Attachment(client=host),
+    )
+    drv_cfg = AcpDriverConfig(
+        cwd=str(ho_dir),
+        acp_session_id="acp-drv-1",
+        on_before_adopt_streams=lambda cl: restore_client_activity_from_event_log(cl, ev_drv),
+    )
+    real_drv = AcpSessionDriver(
+        drv_conn, drv_cfg,
+        acp_client_factory=lambda **_kw: drv_client,
+        streams_opener=_open_dummy_streams,
+    )
+    assert await real_drv.connect(adopt=True) == "acp-drv-1"
+    assert observed_during_start == [("acp-drv-1", True)]
+    assert drv_client._subagent_attr.native_turn_active is False
+    assert drv_client._activity.native_turn_active is False
+    assert any(ev.event == "native_turn_ended" for ev in ev_drv.get_events(0))
     db_ho.close()
     db_13.close()
     db_p.close()
