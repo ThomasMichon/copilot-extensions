@@ -83,8 +83,14 @@ class TaskLogonObservation:
 def default_policy_path(home: Path | None = None) -> Path:
     """Return the canonical per-machine selector path under ``~/.copilot-extensions``."""
     override = os.environ.get("COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY", "").strip()
-    if override and home is None:
-        return Path(override)
+    if override:
+        if home is None:
+            return Path(override)
+        try:
+            if home.resolve() == Path.home().resolve():
+                return Path(override)
+        except OSError:
+            pass
     base = Path.home() if home is None else home
     return base / ".copilot-extensions" / POLICY_FILENAME
 

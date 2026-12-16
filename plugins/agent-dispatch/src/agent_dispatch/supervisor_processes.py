@@ -252,14 +252,16 @@ def _discover_registered_supervisors(
             candidate = opaque_candidates.get(pid_text)
             opaque = candidate is not None
         service = record.get("service")
-        allowed_services = (
-            _OPAQUE_SUPERVISOR_SERVICES
-            if opaque
-            else (_OPAQUE_SUPERVISOR_SERVICES | {"agent-dispatch"})
+        display = str(record.get("display") or "").strip()
+        is_legacy_supervisor_receipt = (
+            service == "agent-dispatch"
+            and (display == "agent_dispatch supervise" or display.startswith("agent_dispatch supervise "))
         )
+        allowed_opaque = service in _OPAQUE_SUPERVISOR_SERVICES or is_legacy_supervisor_receipt
+        allowed_visible = service in (_OPAQUE_SUPERVISOR_SERVICES | {"agent-dispatch"})
         if (
             candidate is None
-            or service not in allowed_services
+            or not (allowed_opaque if opaque else allowed_visible)
             or any(
                 record.get(key) != value
                 for key, value in {

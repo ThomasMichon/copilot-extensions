@@ -53,12 +53,13 @@ def write_retire_request(
     run_dir: Path,
     pid: int,
     *,
-    target_birth: str | None = None,
+    target_birth: str,
     reason: str = "update",
     now: float | None = None,
 ) -> Path | None:
-    """Atomically publish a retirement request for ``pid`` inside ``run_dir``."""
-    if pid <= 0:
+    """Atomically publish a birth-bound retirement request for ``pid`` inside ``run_dir``."""
+    birth = target_birth.strip() if isinstance(target_birth, str) else ""
+    if pid <= 0 or not birth:
         return None
     target = retire_signal_path(run_dir, pid)
     if not _is_ordinary_path(target):
@@ -73,12 +74,11 @@ def write_retire_request(
         "schema": RETIRE_SCHEMA,
         "version": RETIRE_VERSION,
         "pid": int(pid),
+        "target_birth": birth,
         "requester_pid": os.getpid(),
         "requested_at": time.time() if now is None else float(now),
         "reason": str(reason or "update")[:128],
     }
-    if isinstance(target_birth, str) and target_birth.strip():
-        payload["target_birth"] = target_birth.strip()
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     tmp_path: Path | None = None
     try:
@@ -138,17 +138,16 @@ def is_retire_requested(
         clear_retire_request(run_dir, target_pid)
         return False
     req_birth = raw.get("target_birth")
-    if req_birth is not None:
-        if not isinstance(req_birth, str) or not req_birth.strip():
+    if not isinstance(req_birth, str) or not req_birth.strip():
+        clear_retire_request(run_dir, target_pid)
+        return False
+    actual_birth = (
+        expected_birth if expected_birth is not None else _current_birth_identity(target_pid)
+    )
+    if not actual_birth or actual_birth != req_birth.strip():
+        if actual_birth:
             clear_retire_request(run_dir, target_pid)
-            return False
-        actual_birth = (
-            expected_birth if expected_birth is not None else _current_birth_identity(target_pid)
-        )
-        if not actual_birth or actual_birth != req_birth.strip():
-            if actual_birth:
-                clear_retire_request(run_dir, target_pid)
-            return False
+        return False
     return True
 
 
@@ -236,8 +235,11 @@ def request_graceful_retirement(
     births = target_births or {}
     signaled: list[int] = []
     for pid in targets:
+        birth = births.get(pid, "")
+        if not birth:
+            continue
         if write_retire_request(
-            run_dir, pid, target_birth=births.get(pid), reason=reason
+            run_dir, pid, target_birth=birth, reason=reason
         ) is not None:
             signaled.append(pid)
     if not signaled:

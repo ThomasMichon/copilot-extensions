@@ -870,9 +870,12 @@ def spawn_dispatch_daemon(
         if str(arg).startswith("-"):
             break
         words.append(str(arg))
+    service_name = (
+        "agent-dispatch-supervisor" if words[:1] == ["supervise"] else "agent-dispatch"
+    )
     options: _DispatchDaemonOptions = {
         "instance": DaemonInstanceSpec(
-            "agent-dispatch", root, Path(__file__).resolve(),
+            service_name, root, Path(__file__).resolve(),
             lifecycle="finite-worker" if finite_worker else "resident",
         ),
         "cwd": cwd or root,

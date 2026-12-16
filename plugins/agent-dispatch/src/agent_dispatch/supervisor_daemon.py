@@ -2002,7 +2002,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 log.info("another supervisor daemon already holds %s; standing down",
                          supervisor_lease_scope(self.machine, self.env))
                 return 3
-        from .supervisor_source import try_self_update, wait_or_handoff
+        from .supervisor_source import _sleep_checking_retire, try_self_update, wait_or_handoff
         daemon_audit(self, "start", "singleton-acquired" if single_instance else "unguarded-run", outcome="ok")
         reconnect_streak = 0
         try:
@@ -2032,7 +2032,10 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     )
                     if once:
                         break
-                    self.sleep(_GOVERNANCE_BACKOFF_SECONDS)
+                    try:
+                        _sleep_checking_retire(self, _GOVERNANCE_BACKOFF_SECONDS)
+                    except KeyboardInterrupt:
+                        break
                     continue
                 cycle_started = False
                 cycle_finished = False
@@ -2052,7 +2055,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                         )
                         if once:
                             break
-                        self.sleep(_GOVERNANCE_BACKOFF_SECONDS)
+                        _sleep_checking_retire(self, _GOVERNANCE_BACKOFF_SECONDS)
                         continue
                     self._cycle_count += 1
                     cycle_id = self._cycle_count

@@ -240,3 +240,17 @@ def test_find_mismatched_tasks() -> None:
     ]
     mismatched = find_mismatched_tasks(obs, "s4u")
     assert [m.name for m in mismatched] == ["Agent Bridge"]
+
+
+def test_default_policy_path_honors_env_override_for_current_home_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_machines.windows_task_policy import default_policy_path
+
+    override = tmp_path / "custom-policy.json"
+    monkeypatch.setenv("COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY", str(override))
+    assert default_policy_path(None) == override
+    assert default_policy_path(Path.home()) == override
+    alt_home = tmp_path / "alt-home"
+    alt_home.mkdir()
+    assert default_policy_path(alt_home) == alt_home / ".copilot-extensions" / "windows-task-policy.json"

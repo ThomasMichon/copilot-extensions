@@ -30,18 +30,44 @@ from agent_dispatch.supervisor_source import wait_or_handoff
 
 def test_retire_signal_round_trip_and_expiry(tmp_path: Path) -> None:
     run_dir = tmp_path / "run"
-    assert is_retire_requested(run_dir, pid=4242) is False
+    birth = "windows:134000000000000001"
+    assert is_retire_requested(run_dir, pid=4242, expected_birth=birth) is False
 
-    written = write_retire_request(run_dir, 4242, reason="update", now=1000.0)
+    # Birthless requests are refused so a recycled PID can never be targeted.
+    assert write_retire_request(run_dir, 4242, target_birth="", reason="update") is None
+
+    written = write_retire_request(
+        run_dir, 4242, target_birth=birth, reason="update", now=1000.0
+    )
     assert written == retire_signal_path(run_dir, 4242)
-    assert is_retire_requested(run_dir, pid=4242, now=1010.0) is True
-    assert is_retire_requested(run_dir, pid=9999, now=1010.0) is False
+    assert is_retire_requested(run_dir, pid=4242, expected_birth=birth, now=1010.0) is True
+    assert is_retire_requested(run_dir, pid=9999, expected_birth=birth, now=1010.0) is False
 
     # Stale requests expire and self-clean so recycled PIDs are never wedged.
-    assert is_retire_requested(run_dir, pid=4242, now=5000.0, max_age_s=60.0) is False
+    assert (
+        is_retire_requested(
+            run_dir, pid=4242, expected_birth=birth, now=5000.0, max_age_s=60.0
+        )
+        is False
+    )
     assert not retire_signal_path(run_dir, 4242).exists()
 
-    write_retire_request(run_dir, 4242, reason="update", now=1000.0)
+    # A forged birthless file on disk is rejected and cleared.
+    retire_signal_path(run_dir, 4242).write_text(
+        json.dumps(
+            {
+                "schema": "agent-dispatch.supervisor-retire",
+                "version": 1,
+                "pid": 4242,
+                "requested_at": 1000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert is_retire_requested(run_dir, pid=4242, expected_birth=birth, now=1005.0) is False
+    assert not retire_signal_path(run_dir, 4242).exists()
+
+    write_retire_request(run_dir, 4242, target_birth=birth, reason="update", now=1000.0)
     clear_retire_request(run_dir, 4242)
     assert not retire_signal_path(run_dir, 4242).exists()
 
@@ -97,8 +123,12 @@ def test_request_graceful_retirement_cleans_up_exited_and_timed_out_sentinels(
 
     exited = request_graceful_retirement(
         run_dir,
-        [5001, 5002],
+        [5001, 5002, 5003],
         is_alive=_is_alive,
+        target_births={
+            5001: "windows:134000000000000001",
+            5002: "windows:134000000000000002",
+        },
         timeout_s=0.5,
         poll_s=0.1,
         monotonic=_monotonic,
@@ -107,6 +137,8 @@ def test_request_graceful_retirement_cleans_up_exited_and_timed_out_sentinels(
     assert exited == {5001}
     assert not retire_signal_path(run_dir, 5001).exists()
     assert not retire_signal_path(run_dir, 5002).exists()
+    # 5003 had no captured birth identity so no sentinel was ever written.
+    assert not retire_signal_path(run_dir, 5003).exists()
 
 
 def test_retire_prefers_graceful_sentinel_before_terminate(
@@ -207,6 +239,7 @@ def test_opaque_coordinator_is_excluded_from_supervisor_retirement(
             {
                 "pid": "9201",
                 "service": "agent-dispatch",
+                "display": "agent_dispatch serve",
                 "purpose": "production",
                 "lifecycle": "resident",
                 "state": "running",
@@ -215,17 +248,33 @@ def test_opaque_coordinator_is_excluded_from_supervisor_retirement(
                 "runtime_device": "dev1",
                 "runtime_inode": "ino1",
                 "birth": "windows:134000000000000000",
-            }
+            },
+            {
+                "pid": "9202",
+                "service": "agent-dispatch",
+                "display": "agent_dispatch supervise serve",
+                "purpose": "production",
+                "lifecycle": "resident",
+                "state": "running",
+                "protected": "0",
+                "runtime_root": str(install_dir),
+                "runtime_device": "dev1",
+                "runtime_inode": "ino1",
+                "birth": "windows:134000000000000009",
+            },
         ],
     )
 
     opaque_coord = WindowsProcess(
         pid=9201, parent_pid=9000, executable="", command_line="", start_time=""
     )
-    verified, _, coop = supervisor_processes._discover_registered_supervisors(
-        [opaque_coord], install_dir
+    opaque_legacy_sup = WindowsProcess(
+        pid=9202, parent_pid=9000, executable="", command_line="", start_time=""
     )
-    assert verified == set()
+    verified, _, coop = supervisor_processes._discover_registered_supervisors(
+        [opaque_coord, opaque_legacy_sup], install_dir
+    )
+    assert verified == {9202}
     assert coop == {}
 
 
@@ -294,6 +343,10 @@ def test_event_backed_wait_exits_on_retirement_without_events(
 ) -> None:
     run_dir = tmp_path / "run"
     monkeypatch.setenv("AGENT_DISPATCH_RUN_DIR", str(run_dir))
+    from agent_dispatch import supervisor_retire_signal
+
+    birth = "windows:134000000000000111"
+    monkeypatch.setattr(supervisor_retire_signal, "_current_birth_identity", lambda _pid: birth)
 
     waits: list[float] = []
 
@@ -301,7 +354,7 @@ def test_event_backed_wait_exits_on_retirement_without_events(
         def wait(self, timeout: float) -> bool:
             waits.append(timeout)
             if len(waits) == 1:
-                write_retire_request(run_dir, os.getpid(), reason="update")
+                write_retire_request(run_dir, os.getpid(), target_birth=birth, reason="update")
             return False
 
     sup = Supervisor.__new__(Supervisor)
@@ -317,13 +370,17 @@ def test_wait_or_handoff_honors_retirement_when_self_update_disabled(
 ) -> None:
     run_dir = tmp_path / "run"
     monkeypatch.setenv("AGENT_DISPATCH_RUN_DIR", str(run_dir))
+    from agent_dispatch import supervisor_retire_signal
+
+    birth = "windows:134000000000000222"
+    monkeypatch.setattr(supervisor_retire_signal, "_current_birth_identity", lambda _pid: birth)
 
     sleeps: list[float] = []
 
     def _sleep(step: float) -> None:
         sleeps.append(step)
         if len(sleeps) == 1:
-            write_retire_request(run_dir, os.getpid(), reason="update")
+            write_retire_request(run_dir, os.getpid(), target_birth=birth, reason="update")
 
     fake_daemon = SimpleNamespace(
         _source_handoff=None,
