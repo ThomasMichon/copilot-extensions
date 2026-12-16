@@ -70,6 +70,14 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
   Structured ledger: <path/command for persistent per-worktree ledger
     (worktrees, grants_holds, threads, steers, sweeps, charter) so checkpoint.md
     stays < 2 KB; or flat supervisory notes>
+  Tick digest: <start every recurring ledger-backed tick with
+    fleet_steward_ledger.py tick digest (< 2 KB above-the-fold Attention +
+    cross-timezone/same-second deltas + below-the-fold SQL counts + targeted/
+    bulk drill-down handles; --full for on-demand audits); delegate deep target
+    analysis to bounded cheaper sub-agents so steady-state ticks stay minimal>
+  Context rollover ceiling: <configurable prompt-usage ceiling, e.g. ~60%,
+    triggering proactive native context rollover with a < 2 KB checkpoint.md
+    before context pressure degrades steady-state ticks>
   Active and parked cadences: <e.g. 30 minutes active, 2 hours parked>
   Adaptive cadence: <granted | not granted; when granted, switch by fleet
     health by replacing the single owned schedule, never running two>
@@ -78,9 +86,13 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
     limit, recorded deadline passed>
   End condition: <finite stop criterion or explicit indefinite service + owner;
     an open-ended assignment is never self-declared done>
-  Done state: <recurring fleet charter: every target reads FINAL or ACTIVE,
-    or none remain; held, not ended: keep every agent active and answer
-    in-charter form prompts. See references/path-to-finalization.md>
+  Done state: <recurring fleet charter: every target reads FINAL or ACTIVE
+    (or, under a bounded round-robin grant, the configured concurrency band
+    stays productively occupied with active unblocked work while clean merged
+    or externally-waiting sessions cycle out as required_wait/productive_wait
+    rather than exhausting host capacity or RAM), or none remain; held, not
+    ended: keep active slots productive and answer in-charter form prompts.
+    See references/path-to-finalization.md>
   Path to finalization: <recorded for every non-indefinite target in the
     fleet register: remaining acceptance, next step, owner, blocker,
     ending complete or park; park only after open PRs, effort transfer to a
@@ -92,9 +104,15 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
     then age; host CPU/memory limits; under the recovery or
     head-reactivation grant>
   Round-robin throughput: <disabled (default) | granted concurrency band
-    (target_active_min..target_active_max, max_slots) separating standing
-    specialists from rotating milestone-bounded slices with clean cycle-out;
-    see references/round-robin-throughput.md>
+    (target_active_min..target_active_max, max_slots) run as a continuous
+    automatic recurring-cycle step on every tick: separate standing specialists
+    from rotating milestone-bounded slices, check vacated/below-cap host slots,
+    process verified-clean parked-closeout candidates under closeout grant,
+    cycle clean idle merged/waiting headed sessions out via graceful /exit and
+    explicitly retire finished burst/triage headless ACP sessions while
+    retaining required_wait/productive_wait ledger records, and rotate the next
+    vision-triaged dormant or re-steered worktree in on the charter's required
+    model and reasoning effort; see references/round-robin-throughput.md>
   Vision-alignment triage gate: <pre-reactivation audit of dormant worktrees
     against current visions persisted in worktrees.triage_status (unreviewed |
     aligned | parked-resteer | parked-superseded | parked-closeout) while
@@ -266,5 +284,12 @@ Acceptance: <what a completed sweep or a healthy service period must show>
 - Every operator message was classified in the thread register; each reply
   named the threads that moved, side-quests were delegated with a recorded
   owner, and no thread closed without its exit criterion.
+- When bounded round-robin throughput is granted, every recurring tick checked
+  vacated/below-cap host slots, cycled clean idle merged/waiting headed
+  sessions out via graceful `/exit` (retaining `required_wait`/`productive_wait`
+  records) and retired finished burst/triage ACP sessions, verified
+  `git stash list` and claimed child worktrees before any closeout/finalization,
+  and enforced the charter's context rollover ceiling with a `< 2 KB`
+  `checkpoint.md`.
 - Static documentation tests do not qualify runtime behavior, delivery or
   rollout of this role.

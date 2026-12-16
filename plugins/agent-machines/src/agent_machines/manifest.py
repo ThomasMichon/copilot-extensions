@@ -73,6 +73,7 @@ BOOTSTRAP_CRITICAL_MARKETPLACES = ("copilot-extensions",)
 KNOWN_RESOURCE_TYPES = (
     "package", "file", "registry", "feature", "power-setting", "self-update",
     "fleet-update", "copilot-cli-update", "gh-account", "git-config", "health-job",
+    "windows-task-policy",
 )
 
 #: Minimal required identity fields per resource type (checked at load).
@@ -88,6 +89,7 @@ REQUIRED_FIELDS = {
     "copilot-cli-update": (),
     "gh-account": ("host", "login", "credential_source"),
     "git-config": ("entries",),
+    "windows-task-policy": ("logon_type",),
 }
 
 #: Accepted values for a resource's ``state`` / ``strategy`` selectors.
@@ -621,6 +623,20 @@ def load_package(
                 raise ManifestError(
                     f"{path}: copilot-cli-update 'pinned_version' must be a string "
                     "when declared"
+                )
+        if rtype == "windows-task-policy":
+            logon_type = res.get("logon_type")
+            if not isinstance(logon_type, str) or logon_type.strip().lower() not in (
+                "interactive",
+                "s4u",
+            ):
+                raise ManifestError(
+                    f"{path}: windows-task-policy 'logon_type' must be 'interactive' or 's4u'"
+                )
+            audit_tasks = res.get("audit_tasks")
+            if audit_tasks is not None and type(audit_tasks) is not bool:
+                raise ManifestError(
+                    f"{path}: windows-task-policy 'audit_tasks' must be a boolean when declared"
                 )
         process_guard = res.get("process_guard")
         if process_guard is not None:
