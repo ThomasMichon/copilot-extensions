@@ -1798,11 +1798,6 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         if now - self._self_update_last_check < self.self_update_poll_interval:
             return False
         self._self_update_last_check = now
-        if (
-            self._self_update_last_spawn is not None
-            and now - self._self_update_last_spawn < self.self_update_cooldown
-        ):
-            return False
         try:
             root = install_dir()
             target = stale_target(root, running_version)
@@ -1822,6 +1817,11 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         )
         if selected and is_profiled(root, selected, target):
             return advance(self, root, selected, target)
+        if (
+            self._self_update_last_spawn is not None
+            and now - self._self_update_last_spawn < self.self_update_cooldown
+        ):
+            return False
         if action_inhibited(
             "supervisor-self-update", logger=log, root=root, automatic=True,
         ):
@@ -2010,11 +2010,12 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 log.info("another supervisor daemon already holds %s; standing down",
                          supervisor_lease_scope(self.machine, self.env))
                 return 3
+        from .supervisor_source import try_self_update, wait_or_handoff
         daemon_audit(self, "start", "singleton-acquired" if single_instance else "unguarded-run", outcome="ok")
         try:
             while True:
                 if self._source_handoff is not None and self._source_handoff["phase"] == "withdrawing":
-                    if self._maybe_self_update():
+                    if try_self_update(self):
                         self.self_update_triggered = True
                         break
                     self.sleep(min(self.poll_interval, 1.0))
@@ -2101,7 +2102,6 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     log.exception("supervisor reconcile cycle failed")
                     if _is_connection_error(exc) or _is_coordinator_demoted(exc):
                         self._reconnect()
-                from .supervisor_source import try_self_update, wait_or_handoff
                 if try_self_update(self):
                     self.self_update_triggered = True
                     break
