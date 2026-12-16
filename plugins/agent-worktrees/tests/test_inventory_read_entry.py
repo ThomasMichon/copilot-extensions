@@ -33,6 +33,9 @@ from agent_worktrees import git_ops, invocation_project, inventory_read_entry, r
     ["list", "--passive", "--passive"],
     ["--project", "", "repos", "list"],
     ["--project", "p", "--project", "q", "related", "list"],
+    ["related", "list", "--project", "other", "--json"],
+    ["related", "remove", "sibling", "-p", "other"],
+    ["related", "list", "--project=other"],
     ["agent-worktrees", "repos", "list"],
 ])
 def test_inventory_selector_declines_without_import_or_path_effects(
@@ -182,3 +185,44 @@ def test_requested_source_anchors_with_explicit_repo_skips_unscoped_plugin_disco
         ("source_anchors", []),
         ("installed", tmp_path),
     ]
+
+
+def test_related_list_with_explicit_repo_avoids_importing_main(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_worktrees import repos
+
+    related.write_related(tmp_path, related.RelatedConfig())
+    saved_main = sys.modules.pop("agent_worktrees.__main__", None)
+    original_import = builtins.__import__
+
+    def guard_import(
+        name: str,
+        globals: dict[str, object] | None = None,
+        locals: dict[str, object] | None = None,
+        fromlist: tuple[str, ...] = (),
+        level: int = 0,
+    ) -> object:
+        if name in {"__main__", "agent_worktrees.__main__"} or "__main__" in (fromlist or ()):
+            raise AssertionError(f"related --repo path imported {name}")
+        return original_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(related_cli, "_related_config_source_anchors", lambda base, **_: [base])
+    monkeypatch.setattr(related, "installed_plugin_related_anchors", lambda **_: [])
+    monkeypatch.setattr(repos, "read_registry", lambda **_: repos.ReposRegistry())
+    monkeypatch.setattr(invocation_project, "_git_toplevel", lambda _path: None)
+
+    old_project = cfg.active_project()
+    cfg.set_active_project(None)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(builtins, "__import__", guard_import)
+            runner = entry.select_inventory_read(["related", "list", "--repo", str(tmp_path), "--json"])
+            assert callable(runner)
+            assert runner() == 0
+    finally:
+        cfg.set_active_project(old_project)
+        if saved_main is not None:
+            sys.modules["agent_worktrees.__main__"] = saved_main
+    capsys.readouterr()
+

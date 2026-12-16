@@ -13,7 +13,6 @@ from machine_transport import IdentityError, machine_identity_names, resolve_mac
 
 from . import config as cfg
 from . import output, state_root as state_root_mod  # noqa: F401 - legacy module patch seam
-from . import status_updater_cli
 from .related_availability import MachineMatch
 from .related_acquisition import (
     _related_config_source_anchors_report as _related_config_source_anchors_report,
@@ -470,7 +469,9 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
     if not cfg.active_project():
         explicit = _related_opt(rest, "--repo")
         if explicit:
-            status_updater_cli._activate_project_for_path(explicit)
+            from .identity_read_entry import _activate_project_for_path_lightweight
+
+            _activate_project_for_path_lightweight(explicit)
         else:
             from . import invocation_project
 

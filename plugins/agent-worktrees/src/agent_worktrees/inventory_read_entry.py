@@ -109,6 +109,13 @@ def select_inventory_read(argv: list[str]) -> Callable[[], int] | None:
         return lambda: _run_repos_list(captured_rest)
 
     if head == "related":
+        # Legacy _extract_project_flag consumes --project/-p anywhere before --;
+        # decline non-leading project flags so the legacy dispatcher handles them.
+        for token in rest:
+            if token == "--":
+                break
+            if token in ("--project", "-p") or token.startswith("--project="):
+                return None
         captured_rest = tuple(rest)
         return lambda: _run_related(explicit_project, captured_rest)
 
