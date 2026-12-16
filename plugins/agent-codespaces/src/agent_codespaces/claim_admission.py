@@ -2,24 +2,32 @@
 from __future__ import annotations
 
 import os
+import time
 
 from . import coordination, lease
 
 
-def _hold(codespace: str):
-    return lease._read_live_records(
+def _hold(codespace: str) -> lease.DeployHold | None:
+    hold = lease._read_live_records(
         lease._DEPLOY_HOLDS_FILE, lease.DeployHold, lease.DEPLOY_HOLD_TTL,
     ).get(codespace)
+    return hold if isinstance(hold, lease.DeployHold) else None
 
 
-def _held_error(codespace: str, hold) -> lease.ClaimAdmissionRejected:
+def _held_error(codespace: str, hold: lease.DeployHold) -> lease.ClaimAdmissionRejected:
     return lease.ClaimAdmissionRejected(
         f"CodeSpace '{codespace}' is unavailable while provider "
         f"{hold.operation} is in progress",
     )
 
 
-def _check_owner(codespace: str, held, owner: str, force: bool, active) -> bool:
+def _check_owner(
+    codespace: str,
+    held: lease.Lease | None,
+    owner: str,
+    force: bool,
+    active: set[str] | None,
+) -> bool:
     if held is None or lease._claim_owner(held) == owner:
         return False
     from .driving_worktrees import same_worktree_family
@@ -146,9 +154,9 @@ def _admit_claim(
                     codespace, lease._claim_owner(held), owner,
                     "forced" if force else "same worktree family" if family else "prior owner gone",
                 )
-            now = lease.time.time()
+            now = time.time()
             claimed = lease.Lease(
-                codespace=codespace, effort="", pid=lease.os.getpid(), host=lease._this_host(),
+                codespace=codespace, effort="", pid=os.getpid(), host=lease._this_host(),
                 acquired_at=held.acquired_at if held and lease._claim_owner(held) == owner else now,
                 heartbeat_at=now, worktree=owner, lease_token=lease_token,
             )

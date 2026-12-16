@@ -7,6 +7,7 @@ import math
 import os
 from dataclasses import asdict
 from datetime import datetime
+from typing import Any
 
 from . import coordination, lease
 from .claim_guard import claim_guard
@@ -14,7 +15,7 @@ from .claim_guard import claim_guard
 RETURN_KEY = "__agent_codespaces_returns_v1__"
 
 
-def validate_pending(value, raw: dict) -> dict:
+def validate_pending(value: Any, raw: dict[str, Any]) -> dict[str, Any]:
     try:
         if set(value) != {"version", "returns"} or type(value["version"]) is not int or value["version"] != 1:
             raise ValueError
@@ -52,7 +53,7 @@ def validate_pending(value, raw: dict) -> dict:
         raise lease.ProviderAdmissionError("Local CodeSpace return progress is malformed") from error
 
 
-def pending_returns() -> dict:
+def pending_returns() -> dict[str, Any]:
     if not lease.LEASE_FILE.exists():
         return {}
     try:
@@ -64,15 +65,15 @@ def pending_returns() -> dict:
     return validate_pending(raw[RETURN_KEY], raw) if RETURN_KEY in raw else {}
 
 
-def write_leases(records: dict, pending: dict) -> None:
-    raw = {name: asdict(held) for name, held in records.items()}
+def write_leases(records: dict[str, lease.Lease], pending: dict[str, Any]) -> None:
+    raw: dict[str, Any] = {name: asdict(held) for name, held in records.items()}
     if pending:
         raw[RETURN_KEY] = {"version": 1, "returns": pending}
         validate_pending(raw[RETURN_KEY], raw)
     lease._write_private_json(lease.LEASE_FILE, raw)
 
 
-def _generation(record: dict) -> str | None:
+def _generation(record: dict[str, Any]) -> str | None:
     value = record.get("lease_id")
     return value if (
         isinstance(value, str) and len(value) == 32
@@ -80,7 +81,7 @@ def _generation(record: dict) -> str | None:
     ) else None
 
 
-def _resource_matches(record: dict, name: str) -> bool:
+def _resource_matches(record: dict[str, Any], name: str) -> bool:
     item = record.get("resource")
     encoded = base64.urlsafe_b64encode(name.encode("utf-8")).decode("ascii").rstrip("=")
     return isinstance(item, dict) and item == {
@@ -104,7 +105,9 @@ def _receiver_holder(value: object) -> bool:
     )
 
 
-def _confirmed_generation_return(record: dict | None, name: str, generation: str | None, holder: str) -> bool:
+def _confirmed_generation_return(
+    record: dict[str, Any] | None, name: str, generation: str | None, holder: str,
+) -> bool:
     if not record or not generation or not _resource_matches(record, name):
         return False
     current = _generation(record)
@@ -151,7 +154,7 @@ def _confirmed_generation_return(record: dict | None, name: str, generation: str
         return False
 
 
-def _original_holder(name: str, held: lease.Lease, shared: dict) -> str | None:
+def _original_holder(name: str, held: lease.Lease, shared: dict[str, Any]) -> str | None:
     holder = shared.get("holder")
     if not isinstance(holder, str) or not lease._same_holder_ref(holder, holder):
         return None
@@ -228,7 +231,7 @@ def _release_claim(name: str, owner: str, expected: lease.Lease | None) -> bool:
             raise RuntimeError(f"Shared ownership of '{name}' changed; local claim is retained")
         if not progress:
             progress = {"holder": holder, "lease": asdict(held), "phase": "prepared"}
-            if _resource_matches(shared, name) and (generation := _generation(shared)):
+            if shared is not None and _resource_matches(shared, name) and (generation := _generation(shared)):
                 progress["lease_id"] = generation
             _save_progress(name, held, progress)
         if not released:
@@ -276,7 +279,7 @@ def _release_claim(name: str, owner: str, expected: lease.Lease | None) -> bool:
         return True
 
 
-def _save_progress(name: str, held: lease.Lease, progress: dict) -> None:
+def _save_progress(name: str, held: lease.Lease, progress: dict[str, Any]) -> None:
     with lease._lease_lock():
         records = lease._read_records(lease.LEASE_FILE, lease.Lease, fail_closed=True)
         if records.get(name) != held:

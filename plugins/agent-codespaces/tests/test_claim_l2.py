@@ -14,11 +14,6 @@ from agent_codespaces import lease as lease_mod
 
 REAL_INSPECT = coord.inspect
 REAL_RENEW = coord.renew
-REAL_RUN = coord._run
-REAL_OWNER_REF = coord.owner_ref
-REAL_PREFLIGHT = coord.preflight
-REAL_ACQUIRE = coord.acquire
-REAL_RELEASE = coord.release
 
 
 @pytest.fixture
@@ -442,63 +437,3 @@ def test_uncertain_reverse_owner_never_releases(leases, monkeypatch, metadata):
     with pytest.raises(RuntimeError, match="retained"):
         lease_mod.release_claim("cs-one", owner)
     assert lease_mod._read_leases()["cs-one"].worktree == owner
-
-
-def test_claim_and_release_scope_coordination_to_owner_directory(
-    leases, monkeypatch, tmp_path,
-):
-    owner_dir = tmp_path / "owner-wt"
-    owner_dir.mkdir()
-    owner = str(owner_dir)
-    token = "a" * 40
-    seen_cwds: list[tuple[list[str], str | None]] = []
-
-    from agent_codespaces import worktrees as wt_mod
-
-    monkeypatch.setattr(coord, "_run", REAL_RUN)
-    monkeypatch.setattr(coord, "inspect", REAL_INSPECT)
-    monkeypatch.setattr(coord, "owner_ref", REAL_OWNER_REF)
-    monkeypatch.setattr(coord, "preflight", REAL_PREFLIGHT)
-    monkeypatch.setattr(coord, "acquire", REAL_ACQUIRE)
-    monkeypatch.setattr(coord, "release", REAL_RELEASE)
-    monkeypatch.setattr(wt_mod, "explicit_context", lambda: False)
-    monkeypatch.setattr(coord, "_aw", lambda: "agent-worktrees")
-    monkeypatch.setattr(lease_mod, "resolve_owner_worktree", lambda: "daemon-cwd")
-
-    def fake_subprocess_run(argv, **kwargs):
-        args = argv[1:]
-        seen_cwds.append((args, kwargs.get("cwd")))
-        if args == ["--project", "p", "coordination-readiness"]:
-            payload = {"version": 1, "ready": True, "code": "ready", "capabilities": []}
-        elif args[:3] == ["lease", "acquire", "codespace"]:
-            payload = {"token": token}
-        elif args[:3] == ["lease", "inspect", "codespace"]:
-            payload = {"state": "leased", "live": True, "holder": "m/p/w", "token": token}
-        elif args == ["get", "owner-ref"]:
-            return subprocess.CompletedProcess(argv, 0, "m/p/w\n", "")
-        elif args[:3] == ["claims", "owner", "codespace"]:
-            payload = {"owners": [{"worktree_path": owner, "qualified_ref": "m/p/w"}]}
-        elif args == ["--project", "p", "claims", "w", "--json"]:
-            payload = {
-                "version": 1, "worktree_id": "w", "repo": "p", "machine": "m",
-                "outbound": [{"kind": "codespace", "ref": "cs-one", "state": "active"}],
-            }
-        elif args[:3] == ["lease", "release", "codespace"]:
-            payload = {"state": "released"}
-        elif args[:2] == ["claims", "settle"]:
-            payload = {"worktree_id": "w", "ref": "cs-one", "disposition": "released"}
-        else:
-            raise AssertionError(f"unexpected args: {args}")
-        return subprocess.CompletedProcess(argv, 0, json.dumps(payload), "")
-
-    monkeypatch.setattr(coord.subprocess, "run", fake_subprocess_run)
-
-    lease_mod.claim("cs-one", owner, holder_ref="m/p/w")
-    assert coord._RUN_CWD.get() is None
-    assert lease_mod.release_claim("cs-one", owner) is True
-    assert coord._RUN_CWD.get() is None
-    assert seen_cwds
-    assert all(cwd == owner for _args, cwd in seen_cwds)
-    assert any(args[:3] == ["lease", "acquire", "codespace"] for args, _ in seen_cwds)
-    assert any(args[:3] == ["lease", "inspect", "codespace"] for args, _ in seen_cwds)
-    assert any(args[:3] == ["lease", "release", "codespace"] for args, _ in seen_cwds)

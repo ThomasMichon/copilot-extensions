@@ -34,6 +34,7 @@ import logging
 import shutil
 import subprocess
 from dataclasses import dataclass
+from typing import Any
 
 from agent_procutil import no_window_flags
 
@@ -226,7 +227,8 @@ def _owner_project(holder_ref: str) -> str | None:
 
 def preflight(holder_ref: str) -> PreflightResult:
     """Query optional agent-worktrees readiness for the owning project."""
-    from .worktrees import ContextRefused, explicit_context, validate_context
+    from ._peer_launch import ContextRefused
+    from .worktrees import explicit_context, validate_context
 
     try:
         validate_context()
@@ -275,7 +277,7 @@ def preflight(holder_ref: str) -> PreflightResult:
         )
     ready = payload.get("ready")
     code = payload.get("code")
-    error = payload.get("error")
+    payload_error = payload.get("error")
     if ready is True and code == "ready" and proc.returncode == _EXIT_OK:
         capabilities = payload.get("capabilities")
         supported = (
@@ -289,10 +291,10 @@ def preflight(holder_ref: str) -> PreflightResult:
         ready is False
         and code in _PREFLIGHT_REJECTION_CODES
         and proc.returncode == _EXIT_CONFLICT
-        and isinstance(error, str)
-        and error
+        and isinstance(payload_error, str)
+        and payload_error
     ):
-        return PreflightResult("rejected", code=code, detail=error)
+        return PreflightResult("rejected", code=code, detail=payload_error)
     if explicit_context() and proc.returncode != _EXIT_OK:
         return PreflightResult(
             "rejected", code="context-refused", detail="Same-cell readiness probe failed",
@@ -301,7 +303,7 @@ def preflight(holder_ref: str) -> PreflightResult:
 
 
 def _bookkeeping_run(args: list[str]) -> subprocess.CompletedProcess[str] | None:
-    from .worktrees import ContextRefused
+    from ._peer_launch import ContextRefused
 
     try:
         return _run(args)
@@ -310,7 +312,12 @@ def _bookkeeping_run(args: list[str]) -> subprocess.CompletedProcess[str] | None
         return None
 
 
-def _confirmed_bookkeeping(proc, holder_ref: str, ref: str, **expected) -> bool:
+def _confirmed_bookkeeping(
+    proc: subprocess.CompletedProcess[str],
+    holder_ref: str,
+    ref: str,
+    **expected: Any,
+) -> bool:
     try:
         payload = json.loads(proc.stdout)
     except (TypeError, ValueError):
@@ -474,7 +481,7 @@ def _parse_token(proc: subprocess.CompletedProcess[str]) -> str:
     return token if isinstance(token, str) else ""
 
 
-def inspect(key: str, *, origin: str | None = None) -> dict | None:
+def inspect(key: str, *, origin: str | None = None) -> dict[str, Any] | None:
     """Return the current lease record for a CodeSpace, or None (absent/unavailable)."""
     args = ["lease", "inspect", KIND, key]
     if origin:
@@ -546,7 +553,9 @@ def list_leases(
     return result
 
 
-def _lease_conflict(key: str, proc, origin: str | None) -> L2Result:
+def _lease_conflict(
+    key: str, proc: subprocess.CompletedProcess[str], origin: str | None,
+) -> L2Result:
     record = inspect(key, origin=origin)
     held = record if record and record.get("state") == "leased" and record.get("live") is not False else {}
     token = held.get("token", "")
@@ -817,7 +826,8 @@ def list_cleanliness(*, origin: str | None = None) -> dict[str, CleanRecord] | N
         key = str(res.get("key", "")) if isinstance(res, dict) else ""
         if not key:
             continue
-        ctx = rec.get("context") if isinstance(rec.get("context"), dict) else {}
+        raw_ctx = rec.get("context")
+        ctx: dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
         result[key] = CleanRecord(
             key=key,
             known=_clean_bool(ctx.get("known")),
