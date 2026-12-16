@@ -34,7 +34,11 @@ from agent_bridge.db import Database
 from agent_bridge.deferred_cold_start import DeferredColdStart, maintenance_blocker
 from agent_bridge.events import EventLog
 from agent_bridge.models import ServiceConfig
-from agent_bridge.session_manager import SessionManager
+from agent_bridge.placement_admission import norm_path
+from agent_bridge.session_manager import SessionManager, session_manager_from_config
+from agent_bridge.session_state import publish
+from agent_bridge.session_status import SessionStatus
+from agent_bridge.transport import SpawnTarget
 
 PORT = 43210
 
@@ -329,11 +333,17 @@ def test_retried_load_keeps_each_sessions_original_restart_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     # Attempt 1 normalizes one STARTING session to STOPPED, then fails on the
-    # other's history. The retry must still resume both surviving Hosts.
+    # other's history. The retry must still resume both surviving Hosts when
+    # each occupies its own placement, reserving 'starting' under the placement
+    # guard and finalizing durable 'idle' status upon reattachment.
     db = Database(tmp_path / "two.db")
     for index, sid in enumerate(("s1", "s2")):
-        db.create_session(sid, "test", None, ".", "local", "starting", 100.0 + index,
-                          acp_session_id=f"acp-{sid}")
+        placement = tmp_path / sid
+        placement.mkdir()
+        db.create_session(
+            sid, "test", None, str(placement), "local", "starting", 100.0 + index,
+            acp_session_id=f"acp-{sid}",
+        )
     db.flush()
     mgr = SessionManager(db, defer_rehydrate=True, session_host_state_dir=str(tmp_path))
     monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: None)
@@ -356,9 +366,15 @@ def test_retried_load_keeps_each_sessions_original_restart_status(
         for sid in ("s1", "s2")
     ]
     resumed: dict[str, bool] = {}
+    reserved_status: dict[str, str | None] = {}
 
     async def attach(rec: Any, session: Any, **kwargs: Any) -> bool:
+        row_in_guard = db.get_session(rec.session_id)
+        reserved_status[rec.session_id] = row_in_guard["status"] if row_in_guard else None
         resumed[rec.session_id] = kwargs["send_resume"]
+        new_status = cast(SessionStatus, kwargs["new_status"])
+        publish(session, status=new_status)
+        db.update_session_status(rec.session_id, new_status.value, time.time())
         return True
 
     monkeypatch.setattr(mgr, "_recover_remote_host_records", AsyncMock(return_value=0))
@@ -368,23 +384,215 @@ def test_retried_load_keeps_each_sessions_original_restart_status(
     monkeypatch.setattr(mgr, "_reattach_one", attach)
     deferred = DeferredColdStart(mgr, Path("unused"), PORT)
 
-    async def attempts() -> tuple[list[bool], int]:
-        loaded = [await deferred.ensure_loaded(), await deferred.ensure_loaded()]
-        return loaded, await deferred.reattached()
+    async def attempts() -> tuple[bool, str | None, str | None, bool, int]:
+        first_loaded = await deferred.ensure_loaded()
+        db.flush()
+        row1_after_first = db.get_session("s1")
+        row2_after_first = db.get_session("s2")
+        second_loaded = await deferred.ensure_loaded()
+        return (
+            first_loaded,
+            row1_after_first["status"] if row1_after_first else None,
+            row2_after_first["status"] if row2_after_first else None,
+            second_loaded,
+            await deferred.reattached(),
+        )
 
     try:
-        assert asyncio.run(attempts()) == ([False, True], 2)
+        first_loaded, s1_mid, s2_mid, second_loaded, reattached = asyncio.run(attempts())
+        assert (first_loaded, second_loaded, reattached) == (False, True, 2)
+        mid = {"s1": s1_mid, "s2": s2_mid}
+        assert mid[histories[0]] == "stopped" and mid[histories[1]] == "starting"
         assert len(histories) == 4  # one session restored before the failure
+        assert reserved_status == {"s1": "starting", "s2": "starting"}
         for index, sid in enumerate(("s1", "s2")):
             session = mgr.get_session(sid)
             assert session is not None and session.restart_status == "starting"
             assert session.updated_at == 100.0 + index
+            assert session.status is SessionStatus.IDLE
             row = db.get_session(sid)
-            assert row is not None and row["status"] == "stopped"
+            assert row is not None and row["status"] == "idle"
             assert [e["data"] for e in db.get_events(sid)] == [
                 {"status": "stopped", "trigger": "daemon_restart"},
             ]
         assert resumed == {"s1": True, "s2": True}
+    finally:
+        db.close()
+
+
+def test_deferred_cold_start_enforces_single_placement_across_surviving_hosts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Two surviving Hosts sharing one placement directory must not both reattach:
+    # atomic placement admission accepts the first and leaves the second STOPPED.
+    db = Database(tmp_path / "shared.db")
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    for index, sid in enumerate(("s1", "s2")):
+        db.create_session(
+            sid, "test", None, str(shared), "local", "starting", 100.0 + index,
+            acp_session_id=f"acp-{sid}",
+        )
+    db.flush()
+    mgr = SessionManager(db, defer_rehydrate=True, session_host_state_dir=str(tmp_path))
+    monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: None)
+    records = [
+        SimpleNamespace(
+            session_id=sid, protocol_version=1, host_version="test", host_pid=123,
+            child_pid=456, created_at=time.time(), resume_on_reattach=False, boundary="local",
+        )
+        for sid in ("s1", "s2")
+    ]
+    resumed: dict[str, bool] = {}
+
+    async def attach(rec: Any, session: Any, **kwargs: Any) -> bool:
+        resumed[rec.session_id] = kwargs["send_resume"]
+        new_status = cast(SessionStatus, kwargs["new_status"])
+        publish(session, status=new_status)
+        db.update_session_status(rec.session_id, new_status.value, time.time())
+        return True
+
+    monkeypatch.setattr(mgr, "_recover_remote_host_records", AsyncMock(return_value=0))
+    monkeypatch.setattr(mgr, "_prune_dead_hosts", lambda: None)
+    monkeypatch.setattr(mgr, "_live_host_records", lambda: records)
+    monkeypatch.setattr(mgr, "_rec_child_alive", lambda _rec: True)
+    monkeypatch.setattr(mgr, "_reattach_one", attach)
+    deferred = DeferredColdStart(mgr, Path("unused"), PORT)
+
+    async def scenario() -> tuple[bool, int]:
+        loaded = await deferred.ensure_loaded()
+        return loaded, await deferred.reattached()
+
+    try:
+        assert asyncio.run(scenario()) == (True, 1)
+        assert resumed == {"s1": True}
+        first, second = mgr.get_session("s1"), mgr.get_session("s2")
+        assert first is not None and first.status is SessionStatus.IDLE
+        assert second is not None and second.status is SessionStatus.STOPPED
+        assert second.restart_status == "starting"
+        row1, row2 = db.get_session("s1"), db.get_session("s2")
+        assert row1 is not None and row1["status"] == "idle"
+        assert row2 is not None and row2["status"] == "stopped"
+        for sid in ("s1", "s2"):
+            assert [e["data"] for e in db.get_events(sid)] == [
+                {"status": "stopped", "trigger": "daemon_restart"},
+            ]
+    finally:
+        db.close()
+
+
+def test_deferred_cold_start_failed_reattach_releases_placement_and_restores_stopped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "fail-reattach.db")
+    work = tmp_path / "work"
+    work.mkdir()
+    db.create_session(
+        "s1", "test", None, str(work), "local", "starting", 100.0, acp_session_id="acp-s1",
+    )
+    db.flush()
+    mgr = SessionManager(db, defer_rehydrate=True, session_host_state_dir=str(tmp_path))
+    monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: None)
+    records = [
+        SimpleNamespace(
+            session_id="s1", protocol_version=1, host_version="test", host_pid=123,
+            child_pid=456, created_at=time.time(), resume_on_reattach=False, boundary="local",
+        )
+    ]
+    seen_in_guard: list[str | None] = []
+
+    async def fail_attach(rec: Any, _session: Any, **_kwargs: Any) -> bool:
+        row = db.get_session(rec.session_id)
+        seen_in_guard.append(row["status"] if row else None)
+        return False
+
+    monkeypatch.setattr(mgr, "_recover_remote_host_records", AsyncMock(return_value=0))
+    monkeypatch.setattr(mgr, "_prune_dead_hosts", lambda: None)
+    monkeypatch.setattr(mgr, "_live_host_records", lambda: records)
+    monkeypatch.setattr(mgr, "_rec_child_alive", lambda _rec: True)
+    monkeypatch.setattr(mgr, "_reattach_one", fail_attach)
+    deferred = DeferredColdStart(mgr, Path("unused"), PORT)
+
+    async def scenario() -> tuple[bool, int]:
+        loaded = await deferred.ensure_loaded()
+        return loaded, await deferred.reattached()
+
+    try:
+        assert asyncio.run(scenario()) == (True, 0)
+        assert seen_in_guard == ["starting"]
+        session = mgr.get_session("s1")
+        assert session is not None and session.status is SessionStatus.STOPPED
+        row = db.get_session("s1")
+        assert row is not None and row["status"] == "stopped"
+        owned = db.execute_read(
+            "SELECT worktree_id FROM worktree_ownership WHERE session_id=?", ("s1",),
+        )
+        assert owned == []
+    finally:
+        db.close()
+
+
+def test_deferred_cold_start_defers_core_v2_reservation_reconciliation_until_ownership(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AGENT_BRIDGE_CORE_V2", "1")
+    db_path = tmp_path / "v2-deferred.db"
+    db = Database(db_path)
+    legacy_dir = tmp_path / "legacy-work"
+    v2_dir = tmp_path / "v2-interrupted"
+    legacy_dir.mkdir()
+    v2_dir.mkdir()
+    now = time.time()
+    db.create_session("s1", "legacy", None, str(legacy_dir), "local", "running", now)
+    shadow = SpawnTarget(
+        type="local", cwd=str(v2_dir), project="example",
+        explicit_cwd=True, venue={"_core_v2_owned": True},
+    )
+    db.create_session(
+        "v2-interrupted-1", "v2-interrupted-1", "example", str(v2_dir),
+        "local", "starting", now, target_json=shadow.to_json(),
+        placement_explicit_dir=norm_path(str(v2_dir)),
+    )
+    db.flush()
+    cfg = ServiceConfig(
+        port=0, bind="127.0.0.1", db_path=str(db_path), enable_credential_relay=False,
+    )
+    mgr = session_manager_from_config(
+        db, cfg, session_host_state_dir=str(tmp_path / "hosts"), defer_rehydrate=True,
+    )
+    assert type(mgr).__name__ == "CoreV2SessionFacade"
+    blocker: list[str | None] = ["predecessor still running"]
+    monkeypatch.setattr(deferred_cold_start, "maintenance_blocker", lambda *_: blocker[0])
+    deferred = DeferredColdStart(mgr, Path("unused"), PORT)
+
+    async def scenario() -> tuple[bool, str | None, bool, bool, int]:
+        try:
+            while_blocked = await deferred.ensure_loaded()
+            db.flush()
+            legacy_mid = db.get_session("s1")
+            v2_mid_present = db.get_session("v2-interrupted-1") is not None
+            blocker[0] = None
+            after_ownership = await deferred.ensure_loaded()
+            reattached = await deferred.reattached()
+            return (
+                while_blocked,
+                legacy_mid["status"] if legacy_mid else None,
+                v2_mid_present,
+                after_ownership,
+                reattached,
+            )
+        finally:
+            shutdown = getattr(mgr, "shutdown_core_v2", None)
+            if callable(shutdown):
+                await shutdown()
+
+    try:
+        blocked, legacy_mid, v2_mid_present, loaded, reattached = asyncio.run(scenario())
+        assert (blocked, legacy_mid, v2_mid_present) == (False, "running", True)
+        assert (loaded, reattached) == (True, 0)
+        legacy_row = db.get_session("s1")
+        assert legacy_row is not None and legacy_row["status"] == "stopped"
+        assert db.get_session("v2-interrupted-1") is None
     finally:
         db.close()
 
