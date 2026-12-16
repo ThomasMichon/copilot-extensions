@@ -1698,6 +1698,33 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
     assert ctx_legacy_writes(process(supervisor, exe=base, pid=47701))
     assert not ctx_legacy_writes(process(supervisor, exe=base, pid=47702))
 
+    # Symlink aliases resolve through Path.resolve() before normpath (and POSIX resolves symlinks before '..').
+    legacy.mkdir(parents=True, exist_ok=True)
+    nested = home / "real-sub"
+    nested.mkdir(parents=True, exist_ok=True)
+    alias_parent = tmp_path / "other-tree"
+    alias_parent.mkdir(parents=True, exist_ok=True)
+    legacy_link = alias_parent / "link-to-legacy"
+    sub_link = alias_parent / "link-to-sub"
+    try:
+        legacy_link.symlink_to(legacy, target_is_directory=True)
+        sub_link.symlink_to(nested, target_is_directory=True)
+    except OSError:
+        symlink_ready = False
+    else:
+        symlink_ready = True
+    if symlink_ready:
+        symlink_envs: dict[int, Mapping[str, str]] = {
+            47703: {"AGENT_DISPATCH_INSTALL_DIR": str(legacy_link)},
+            47704: {"AGENT_DISPATCH_INSTALL_DIR": str(sub_link / ".." / ".agent-dispatch")},
+        }
+        symlink_writes = services.state_writers(
+            [legacy], env_reader=lambda proc: symlink_envs.get(proc.pid),
+        )
+        assert symlink_writes(process(supervisor, exe=base, pid=47703))
+        if os.name != "nt":
+            assert symlink_writes(process(supervisor, exe=base, pid=47704))
+
 
 def test_lifecycle_verbs_drop_every_footprint_pinned_runtime_location() -> None:
     legacy = r"C:\h\.agent-dispatch"

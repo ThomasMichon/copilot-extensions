@@ -91,14 +91,16 @@ def _canonical_candidates(raw: str, home: str, cwd: Path | None) -> tuple[str, .
         if cwd is None:
             return ()
         expanded = os.path.join(str(cwd), expanded)
-    normalized = os.path.normpath(expanded)
-    candidates = [normalized]
+    candidates: list[str] = []
     try:
-        resolved = str(Path(normalized).resolve())
+        resolved = str(Path(expanded).resolve())
     except OSError:
         resolved = ""
-    if resolved and resolved not in candidates:
+    if resolved:
         candidates.append(resolved)
+    normalized = os.path.normpath(expanded)
+    if normalized not in candidates:
+        candidates.append(normalized)
     return tuple(candidates)
 
 
