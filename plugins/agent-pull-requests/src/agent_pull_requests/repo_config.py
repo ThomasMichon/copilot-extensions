@@ -259,7 +259,12 @@ def _current_platform() -> str:
 
 
 def _platform_anchor_from_meta(meta: dict[str, Any], *, platform: str) -> Path | None:
-    """Resolve canonical platform path (`windows`/`wsl`/`linux`), then legacy path keys."""
+    """Resolve canonical nested ``paths.<platform>``, then top-level platform/legacy keys."""
+    paths_map = meta.get("paths")
+    if isinstance(paths_map, dict):
+        nested = paths_map.get(platform)
+        if isinstance(nested, str) and nested.strip():
+            return Path(nested.strip()).expanduser()
     for key in (platform, "anchor", "path", "local_path"):
         raw = meta.get(key)
         if isinstance(raw, str) and raw.strip():
@@ -267,36 +272,73 @@ def _platform_anchor_from_meta(meta: dict[str, Any], *, platform: str) -> Path |
     return None
 
 
-def _load_committed_inrepo_config(root: Path, *, default_branch: str) -> tuple[dict[str, Any], str]:
-    """Read committed in-repo config from the resolved default branch before disk fallback."""
-    refs: list[str] = []
-    branch = default_branch.strip()
-    if branch:
-        refs.extend([f"origin/{branch}", branch])
-    refs.append("HEAD")
-    for ref in refs:
-        for rel in _INREPO_CANDIDATES:
-            spec = f"{ref}:{rel.as_posix()}"
-            try:
-                proc = subprocess.run(
-                    ["git", "-C", str(root), "show", spec],
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    check=False,
-                    timeout=5.0,
-                    **no_window_kwargs(),
-                )
-            except (OSError, subprocess.SubprocessError):
-                return {}, ""
-            if proc.returncode == 0 and proc.stdout.strip():
-                try:
-                    loaded = yaml.safe_load(proc.stdout)
-                except yaml.YAMLError:
-                    continue
-                if isinstance(loaded, dict) and loaded:
-                    return loaded, "inrepo-committed"
+def _git_output(root: Path, *args: str) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+            timeout=5.0,
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    return str(proc.stdout)
+
+
+def _read_committed_config_from_ref(root: Path, ref: str) -> dict[str, Any]:
+    for rel in _INREPO_CANDIDATES:
+        text = _git_output(root, "show", f"{ref}:{rel.as_posix()}")
+        if text is None or not text.strip():
+            continue
+        try:
+            loaded = yaml.safe_load(text)
+        except yaml.YAMLError:
+            continue
+        if isinstance(loaded, dict) and loaded:
+            return loaded
+    return {}
+
+
+def _load_committed_inrepo_config(
+    root: Path, *, default_branch: str = "", remote: str = "origin",
+) -> tuple[dict[str, Any], str]:
+    """Two-hop offline committed-ref resolution mirroring ``inrepo_config_source.py``.
+
+    1. Start from ``<remote>/HEAD``'s branch (or ``<remote>/<default_branch>`` when
+       ``<remote>/HEAD`` is absent).
+    2. If that branch's committed config declares a different ``default_branch``
+       that exists at ``<remote>/<declared>``, follow that hop once more.
+    """
+    initial_ref = ""
+    sym = _git_output(root, "symbolic-ref", "--quiet", "--short", f"refs/remotes/{remote}/HEAD")
+    if sym and sym.strip():
+        initial_ref = sym.strip()
+    elif default_branch.strip():
+        candidate_ref = f"{remote}/{default_branch.strip()}"
+        if _git_output(root, "rev-parse", "--verify", "--quiet", f"refs/remotes/{candidate_ref}"):
+            initial_ref = candidate_ref
+
+    if not initial_ref:
+        return {}, ""
+
+    data = _read_committed_config_from_ref(root, initial_ref)
+    if data:
+        declared = data.get("default_branch")
+        if isinstance(declared, str) and declared.strip():
+            target_ref = f"{remote}/{declared.strip()}"
+            if target_ref != initial_ref and _git_output(
+                root, "rev-parse", "--verify", "--quiet", f"refs/remotes/{target_ref}",
+            ):
+                hopped = _read_committed_config_from_ref(root, target_ref)
+                if hopped:
+                    return hopped, "inrepo-committed"
+        return data, "inrepo-committed"
     return {}, ""
 
 
@@ -311,6 +353,67 @@ def _load_inrepo_config(root: Path, *, default_branch: str = "") -> tuple[dict[s
             if data:
                 return data, "inrepo"
     return {}, ""
+
+
+def _deep_merge_dicts(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
+    merged = dict(base)
+    for key, value in overlay.items():
+        if value is None:
+            continue
+        existing = merged.get(key)
+        if isinstance(existing, dict) and isinstance(value, dict):
+            merged[key] = _deep_merge_dicts(existing, value)
+        else:
+            merged[key] = value
+    return merged
+
+
+def _load_project_config(project_dir: Path) -> dict[str, Any]:
+    """Load machine-project layers: sorted ``config.d/*.yaml`` beneath ``config.yaml``."""
+    merged: dict[str, Any] = {}
+    dropin_dir = project_dir / "config.d"
+    if dropin_dir.is_dir():
+        try:
+            dropins = sorted(
+                path for path in dropin_dir.iterdir()
+                if path.is_file() and path.suffix.lower() in {".yaml", ".yml"}
+            )
+        except OSError:
+            dropins = []
+        for path in dropins:
+            data = _load_yaml(path)
+            if data:
+                merged = _deep_merge_dicts(merged, data)
+    top = _load_yaml(project_dir / "config.yaml")
+    if top:
+        merged = _deep_merge_dicts(merged, top)
+    return merged
+
+
+def _resolve_worktrees_root(home: Path, worktrees_home: Path | None) -> Path:
+    """Resolve installation-scoped Worktrees registry root before falling back to legacy home."""
+    if worktrees_home is not None:
+        return worktrees_home
+    env_wt = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
+    if env_wt:
+        return Path(os.path.abspath(env_wt))
+    context_raw = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
+    if context_raw:
+        ctx_path = Path(context_raw)
+        # Managed cell layout: <cell>/plugins/<plugin>/install.json -> <cell>/plugins/agent-worktrees/state
+        if ctx_path.is_absolute() and ctx_path.parent.parent.name == "plugins":
+            sibling_state = ctx_path.parent.parent / "agent-worktrees" / "state"
+            if sibling_state.is_dir():
+                return sibling_state
+    return home / ".agent-worktrees"
+
+
+def _project_config_dir(name: str, *, home: Path, worktrees_home: Path) -> Path:
+    """Prefer installation-scoped project config directory, falling back to legacy ``~/.<name>``."""
+    scoped = worktrees_home / "projects" / name
+    if scoped.is_dir():
+        return scoped
+    return home / f".{name}"
 
 
 def _merge_pr_section(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
@@ -384,7 +487,9 @@ def _match_registered_repo(
     best: tuple[int, str, Path | None, str, str] | None = None
 
     for name, meta in _iter_registered_repos(worktrees_home):
-        proj_cfg = _load_yaml(home / f".{name}" / "config.yaml")
+        proj_cfg = _load_project_config(
+            _project_config_dir(name, home=home, worktrees_home=worktrees_home),
+        )
         machine_repo = _repo_override_block(proj_cfg, repo=repo, project_name=name)
 
         anchor: Path | None = None
@@ -426,7 +531,9 @@ def _match_registered_repo(
     if best is not None:
         return best[1], best[2], best[3], best[4]
     if project:
-        proj_cfg = _load_yaml(home / f".{project}" / "config.yaml")
+        proj_cfg = _load_project_config(
+            _project_config_dir(project, home=home, worktrees_home=worktrees_home),
+        )
         machine_repo = _repo_override_block(proj_cfg, repo=repo, project_name=project)
         anchor_raw = machine_repo.get("anchor") or proj_cfg.get("anchor")
         anchor = Path(str(anchor_raw)).expanduser() if isinstance(anchor_raw, str) and anchor_raw else None
@@ -473,8 +580,8 @@ def resolve_repo_config(
     Never invokes ``agent-worktrees`` subprocesses or falls back to deprecated PR commands.
     """
     resolved_home = _home_dir(home)
-    wt_home = worktrees_home if worktrees_home is not None else resolved_home / ".agent-worktrees"
-    global_cfg = _load_yaml(wt_home / "config.yaml")
+    wt_home = _resolve_worktrees_root(resolved_home, worktrees_home)
+    global_cfg = _load_project_config(wt_home)
     gitea_hosts = _known_gitea_hosts(global_cfg)
 
     checkout = _find_git_root(cwd) if cwd is not None else _find_git_root(Path.cwd())
@@ -498,7 +605,12 @@ def resolve_repo_config(
         platform=_current_platform(),
     )
 
-    project_cfg = _load_yaml(resolved_home / f".{matched_project}" / "config.yaml") if matched_project else {}
+    project_cfg = (
+        _load_project_config(
+            _project_config_dir(matched_project, home=resolved_home, worktrees_home=wt_home),
+        )
+        if matched_project else {}
+    )
     machine_repo = _repo_override_block(
         project_cfg, repo=effective_repo, project_name=matched_project,
     )

@@ -927,8 +927,14 @@ def build_parser() -> argparse.ArgumentParser:
     version.set_defaults(handler=_cmd_version)
 
     from .dynamic_subscriptions_cli import add_dynamic_subscription_parsers
+    from .master_cli import installation_state_root
+    from .watch_storage import state_dir as _default_state_dir
 
-    add_dynamic_subscription_parsers(subparsers, watch_request=_watch_request)
+    add_dynamic_subscription_parsers(
+        subparsers,
+        watch_request=_watch_request,
+        state_root_resolver=lambda: installation_state_root(_WATCH_INVOCATION) or _default_state_dir(),
+    )
 
     return parser
 

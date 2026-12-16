@@ -33,15 +33,16 @@ DYNAMIC_MUTATION_KINDS = frozenset({
 
 
 def has_dynamic_pr_demand(store: DynamicSubscriptionStore, key: WatchKey) -> bool:
-    """Read-only check whether any active dynamic subscription covers ``key``."""
-    if key.worktrees_command:
+    """Read-only check whether any active dynamic subscription matches ``key``'s exact binding."""
+    if key.worktrees_command or not key.protocol:
         return False
     repo_cf = key.repo.casefold()
     norm_api = _normalize_api_base(key.api_base)
     return any(
         r.casefold() == repo_cf
         and n == key.number
-        and (not key.protocol or (proto == key.protocol and api == norm_api))
+        and proto == key.protocol
+        and api == norm_api
         for r, n, proto, api in store.active_pr_targets()
     )
 
@@ -224,6 +225,8 @@ def handle_dynamic_request(
                 raise ValueError("api_base must be a string")
             cached = store.cached_snapshot(repo.strip(), number, protocol=proto, api_base=api_raw)
             if cached is not None:
+                if payload.get("ensure_temp", False) or cached.get("scope") == "temp":
+                    store.touch_temp(repo.strip(), number, protocol=proto, api_base=api_raw)
                 return {"ok": True, "hit": True, **cached}
             if not payload.get("ensure_temp", False):
                 return {"ok": True, "hit": False, "snapshot": None}
@@ -249,10 +252,21 @@ def handle_dynamic_request(
                 repo=repo.strip(), number=number, protocol=enroll_proto, api_base=enroll_api,
             )
             if payload.get("fetch_on_miss", True):
-                snap = _fetch_for_binding(
-                    repo.strip(), number, enroll_proto, enroll_api,
-                    fetch=fetch, bound_fetch=bound_fetch,
-                )
+                try:
+                    snap = _fetch_for_binding(
+                        repo.strip(), number, enroll_proto, enroll_api,
+                        fetch=fetch, bound_fetch=bound_fetch,
+                    )
+                except Exception as exc:
+                    # Keep the enrolled temp subscription alive and schedule background retries.
+                    ensure_poller(key)
+                    return {
+                        "ok": False,
+                        "hit": False,
+                        "enrolled": True,
+                        "subscription": enrolled["subscription"],
+                        "error": str(exc),
+                    }
                 retired = store.observe_snapshot(
                     repo.strip(), number, snap, protocol=enroll_proto, api_base=enroll_api,
                 )

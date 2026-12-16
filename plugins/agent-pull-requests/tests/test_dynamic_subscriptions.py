@@ -73,9 +73,10 @@ def test_resolve_repo_config_layers_global_inrepo_and_project_overrides(tmp_path
         "\n".join([
             "repos:",
             "  demo-gitea:",
-            f"    windows: {anchor.as_posix()}",
-            f"    linux: {anchor.as_posix()}",
-            f"    wsl: {anchor.as_posix()}",
+            "    paths:",
+            f"      windows: {anchor.as_posix()}",
+            f"      linux: {anchor.as_posix()}",
+            f"      wsl: {anchor.as_posix()}",
             "    default_branch: registry-branch",
         ]) + "\n",
         encoding="utf-8",
@@ -85,12 +86,15 @@ def test_resolve_repo_config_layers_global_inrepo_and_project_overrides(tmp_path
         encoding="utf-8",
     )
     proj_dir = home / ".demo-gitea"
-    proj_dir.mkdir(parents=True)
+    (proj_dir / "config.d").mkdir(parents=True)
+    (proj_dir / "config.d" / "10-pr.yaml").write_text(
+        "pr:\n  merge_actor: consent-gate\n  reviewer: dropin-reviewer\n",
+        encoding="utf-8",
+    )
     (proj_dir / "config.yaml").write_text(
         "\n".join([
             "pr:",
             "  perspective: reviewer",
-            "  merge_actor: consent-gate",
             "repos:",
             "  demo-gitea:",
             "    default_branch: release",
@@ -107,7 +111,7 @@ def test_resolve_repo_config_layers_global_inrepo_and_project_overrides(tmp_path
     assert cfg.api_base == "https://gitea.internal.test"
     assert cfg.token_command == "vault get gitea-token"
     assert cfg.default_branch == "release"
-    assert cfg.reviewer == "bot-reviewer"
+    assert cfg.reviewer == "dropin-reviewer"
     assert cfg.review_blocking is True
     assert cfg.automerge_label == "auto-merge"
     assert cfg.hold_labels == ("do-not-merge", "wip")
@@ -151,6 +155,74 @@ def test_resolve_repo_config_infers_arbitrary_unregistered_repo_and_verb_perspec
     assert resolve_perspective(explicit="author", verb="review") == "author"
     assert resolve_perspective(verb="threads") == "reviewer"
     assert resolve_perspective(verb="merge") == "author"
+
+
+def test_resolve_repo_config_follows_committed_remote_head_and_declared_branch(
+    tmp_path: Path,
+) -> None:
+    import subprocess
+
+    bare = tmp_path / "remote.git"
+    work = tmp_path / "checkout"
+    subprocess.run(["git", "init", "--bare", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", "main", str(work)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work), "config", "user.email", "t@example.test"], check=True)
+    subprocess.run(["git", "-C", str(work), "config", "user.name", "Test"], check=True)
+    subprocess.run(
+        ["git", "-C", str(work), "remote", "add", "origin", str(bare)], check=True,
+    )
+
+    cfg_path = work / ".copilot-extensions" / "agent-worktrees" / "config.yaml"
+    cfg_path.parent.mkdir(parents=True)
+    cfg_path.write_text(
+        "default_branch: dev\npr:\n  provider: github\n  reviewer: main-reviewer\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(work), "commit", "-m", "main config"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work), "push", "origin", "main"], check=True, capture_output=True)
+
+    # Create `dev` branch with different committed PR policy and push to origin.
+    subprocess.run(["git", "-C", str(work), "checkout", "-b", "dev"], check=True, capture_output=True)
+    cfg_path.write_text(
+        "default_branch: dev\npr:\n  provider: gitea\n  api_base: https://gitea.dev.test/App\n  reviewer: dev-reviewer\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "-C", str(work), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(work), "commit", "-m", "dev config"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(work), "push", "origin", "dev"], check=True, capture_output=True)
+    subprocess.run(
+        ["git", "-C", str(work), "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"],
+        check=True,
+    )
+
+    # Switch working tree to an uncommitted feature branch with a completely different file.
+    subprocess.run(["git", "-C", str(work), "checkout", "-b", "feat/stale"], check=True, capture_output=True)
+    cfg_path.write_text("pr:\n  provider: azure-devops\n  reviewer: stale-feature\n", encoding="utf-8")
+
+    home = tmp_path / "home"
+    wt_home = home / ".agent-worktrees"
+    wt_home.mkdir(parents=True)
+    (wt_home / "repos.yaml").write_text(
+        "\n".join([
+            "repos:",
+            "  two-hop:",
+            "    remote: https://gitea.dev.test/org/two-hop.git",
+            "    paths:",
+            f"      windows: {work.as_posix()}",
+            f"      linux: {work.as_posix()}",
+            f"      wsl: {work.as_posix()}",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    resolved = resolve_repo_config(
+        "org/two-hop", home=home, worktrees_home=wt_home, cwd=tmp_path,
+    )
+    assert resolved.protocol == "gitea"
+    assert resolved.api_base == "https://gitea.dev.test/App"
+    assert resolved.reviewer == "dev-reviewer"
+    assert resolved.source == "inrepo-committed"
 
 
 def test_dynamic_subscriptions_three_tiers_lifecycle_and_persistence(tmp_path: Path) -> None:
@@ -296,6 +368,19 @@ def test_dynamic_subscriptions_three_tiers_lifecycle_and_persistence(tmp_path: P
         repo_sub["subscription"]["subscription_id"],
         peer_sub["subscription"]["subscription_id"],
     } <= active_ids
+    # Case-sensitive endpoint path must be preserved while scheme/host normalize.
+    sub_upper = store.ensure(
+        scope="pr", repo="org/case-app", number=5, protocol="gitea",
+        perspective="author", api_base="HTTPS://FORGE.Example.Test/Gitea/", now=t0 + 857.0,
+    )
+    sub_lower = store.ensure(
+        scope="pr", repo="org/case-app", number=5, protocol="gitea",
+        perspective="author", api_base="https://forge.example.test/gitea", now=t0 + 858.0,
+    )
+    assert sub_upper["subscription"]["api_base"] == "https://forge.example.test/Gitea"
+    assert sub_lower["subscription"]["api_base"] == "https://forge.example.test/gitea"
+    assert sub_upper["subscription"]["subscription_id"] != sub_lower["subscription"]["subscription_id"]
+
     # Listing is read-only and respects TTL without clobbering disk.
     assert reloaded.list_subscriptions(scope="repo", now=t0 + 5000.0) == []
 
@@ -339,14 +424,84 @@ def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path)
         assert miss["ok"] is True and miss["enrolled"] is True
         assert miss["snapshot"]["head_sha"] == "aaa111"
         calls_after_miss = calls
+        t_before_hit = time.time()
         hit = cache_daemon.compute("cached_snapshot", {
-            "repo": "octo/demo", "number": 7, "protocol": "github",
+            "repo": "octo/demo", "number": 7, "protocol": "github", "ensure_temp": True,
         })
         assert hit["ok"] is True and hit["hit"] is True
         assert hit["snapshot"]["head_sha"] == "aaa111"
         assert calls == calls_after_miss
+        # Cache hit refreshed the temp subscription's last_accessed_at.
+        listed_temp = cache_daemon.compute("list_subscriptions", {"repo": "octo/demo", "scope": "temp"})
+        assert listed_temp["subscriptions"][0]["last_accessed_at"] >= t_before_hit
     finally:
         cache_daemon.close()
+
+    # 1b. Transient initial fetch failure on ensure_temp still schedules background retries,
+    # and a legacy WatchKey (no protocol) coexists safely with a provider-bound Gitea subscription.
+    retry_dir = tmp_path / "retry-and-coexist"
+    flaky_attempts = 0
+    gitea_polled = threading.Event()
+
+    def _flaky_gh(repo: str, number: int) -> PRSnapshot:
+        nonlocal flaky_attempts
+        if repo == "flaky/repo" and number == 9:
+            flaky_attempts += 1
+            if flaky_attempts == 1:
+                raise RuntimeError("transient provider outage")
+            return PRSnapshot(pr_state="open", head_sha="recovered1", provider="github")
+        # Legacy GitHub watcher returns MERGED for org/coexist#1.
+        return PRSnapshot(pr_state="closed", merged=True, head_sha="gh-merged", provider="github")
+
+    def _coexist_bound(repo: str, number: int, protocol: str, api_base: str) -> PRSnapshot:
+        if protocol == "gitea":
+            gitea_polled.set()
+            return PRSnapshot(pr_state="open", head_sha="gitea-open", provider="gitea")
+        return _flaky_gh(repo, number)
+
+    retry_daemon = WatchDaemon(
+        fetch=_flaky_gh, bound_fetch=_coexist_bound, poll_interval=0.05, idle_exit=0.2,
+        persist=True, state_root=retry_dir,
+    )
+    try:
+        failed_miss = retry_daemon.compute("cached_snapshot", {
+            "repo": "flaky/repo", "number": 9, "ensure_temp": True, "protocol": "github",
+        })
+        assert failed_miss["ok"] is False and failed_miss["enrolled"] is True
+        deadline = time.monotonic() + 3.0
+        recovered: dict[str, Any] = {}
+        while time.monotonic() < deadline:
+            recovered = retry_daemon.compute("cached_snapshot", {
+                "repo": "flaky/repo", "number": 9, "protocol": "github",
+            })
+            if recovered.get("hit"):
+                break
+            time.sleep(0.05)
+        assert recovered.get("hit") is True
+        assert recovered["snapshot"]["head_sha"] == "recovered1"
+
+        # Enroll Gitea PR subscription + classic legacy GitHub watcher on same slug/number.
+        gitea_enr = retry_daemon.compute("ensure_subscription", {
+            "scope": "pr", "repo": "org/coexist", "number": 1,
+            "protocol": "gitea", "api_base": "https://gitea.example.test",
+            "perspective": "author",
+        })
+        assert gitea_enr["ok"] is True
+        assert gitea_polled.wait(3.0)
+        legacy_reg = retry_daemon.compute("register", {
+            "repo": "org/coexist", "number": 1, "subscriber_id": "legacy-gh",
+            "until": ["merged"], "notify": {"argv": ["true"]},
+        })
+        assert legacy_reg.get("registered") is True
+        time.sleep(0.2)
+        # Legacy GitHub MERGED snapshot must NOT retire the provider-bound Gitea subscription!
+        still_active = retry_daemon.compute("list_subscriptions", {
+            "repo": "org/coexist", "protocol": "gitea", "api_base": "https://gitea.example.test",
+        })
+        assert len(still_active["subscriptions"]) == 1
+        assert still_active["subscriptions"][0]["state"] == "active"
+    finally:
+        retry_daemon.close()
 
     # 2. Fast-polling daemon retires Author PR subscription on MERGED and resumes via
     # governed reload_state() + resume_effects() across cutover.
@@ -414,8 +569,13 @@ def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path)
 def test_cli_subscribe_and_subscriptions_commands_local_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(tmp_path))
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    monkeypatch.setenv("AGENT_HOME", str(empty_home))
+    monkeypatch.delenv("AGENT_WORKTREES_HOME", raising=False)
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(tmp_path / "apr-state"))
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.chdir(tmp_path)
 
     filter_arg = json.dumps({
         "protocol": "agent-pull-requests.filters/v1",

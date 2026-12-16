@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from .dynamic_subscriptions import (
@@ -19,14 +20,17 @@ from .repo_config import resolve_repo_config
 from .watch_storage import state_dir
 
 WatchRequest = Callable[..., dict[str, Any]]
+StateRootResolver = Callable[[], Path]
 
 
 def add_dynamic_subscription_parsers(
     subparsers: Any,
     *,
     watch_request: WatchRequest,
+    state_root_resolver: StateRootResolver | None = None,
 ) -> None:
     """Register ``subscribe`` and ``subscriptions`` subcommands on the CLI parser."""
+    resolve_root: StateRootResolver = state_root_resolver or state_dir
     sub = subparsers.add_parser(
         "subscribe",
         help="enroll a single-PR lifetime, temporary one-off, or whole-repo filter-intent subscription",
@@ -49,7 +53,7 @@ def add_dynamic_subscription_parsers(
     )
     sub.add_argument("--local-only", action="store_true", help="persist directly to local store without booting daemon")
     sub.add_argument("--json", action="store_true")
-    sub.set_defaults(handler=lambda args: _cmd_subscribe(args, watch_request))
+    sub.set_defaults(handler=lambda args: _cmd_subscribe(args, watch_request, resolve_root))
 
     manage = subparsers.add_parser(
         "subscriptions",
@@ -64,13 +68,13 @@ def add_dynamic_subscription_parsers(
     ls.add_argument("--include-retired", action="store_true")
     ls.add_argument("--local-only", action="store_true")
     ls.add_argument("--json", action="store_true")
-    ls.set_defaults(handler=lambda args: _cmd_list(args, watch_request))
+    ls.set_defaults(handler=lambda args: _cmd_list(args, watch_request, resolve_root))
 
     cancel = manage_sub.add_parser("cancel", help="cancel a dynamic subscription by ID")
     cancel.add_argument("subscription_id")
     cancel.add_argument("--local-only", action="store_true")
     cancel.add_argument("--json", action="store_true")
-    cancel.set_defaults(handler=lambda args: _cmd_cancel(args, watch_request))
+    cancel.set_defaults(handler=lambda args: _cmd_cancel(args, watch_request, resolve_root))
 
     abandon = manage_sub.add_parser("abandon", help="retire tracked subscriptions for an abandoned PR")
     abandon.add_argument("--repo", required=True)
@@ -80,7 +84,7 @@ def add_dynamic_subscription_parsers(
     abandon.add_argument("--api-base", default=None)
     abandon.add_argument("--local-only", action="store_true")
     abandon.add_argument("--json", action="store_true")
-    abandon.set_defaults(handler=lambda args: _cmd_abandon(args, watch_request))
+    abandon.set_defaults(handler=lambda args: _cmd_abandon(args, watch_request, resolve_root))
 
     cfg = manage_sub.add_parser("resolve-config", help="show resolved protocol and perspective from agent-worktrees config")
     cfg.add_argument("--repo", default=None)
@@ -103,7 +107,9 @@ def _emit(payload: dict[str, Any], *, json_mode: bool) -> int:
     return 0 if ok else 1
 
 
-def _cmd_subscribe(args: argparse.Namespace, watch_request: WatchRequest) -> int:
+def _cmd_subscribe(
+    args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
+) -> int:
     try:
         resolved = resolve_repo_config(
             args.repo,
@@ -134,7 +140,7 @@ def _cmd_subscribe(args: argparse.Namespace, watch_request: WatchRequest) -> int
             "max_staleness_seconds": args.max_staleness,
         }
         if args.local_only:
-            store = DynamicSubscriptionStore(state_root=state_dir(), persist=True)
+            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
             result = {
                 "ok": True,
                 **store.ensure(
@@ -158,7 +164,9 @@ def _cmd_subscribe(args: argparse.Namespace, watch_request: WatchRequest) -> int
     return _emit(result, json_mode=bool(args.json))
 
 
-def _cmd_list(args: argparse.Namespace, watch_request: WatchRequest) -> int:
+def _cmd_list(
+    args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
+) -> int:
     payload: dict[str, Any] = {
         "scope": args.scope,
         "perspective": args.perspective,
@@ -166,7 +174,7 @@ def _cmd_list(args: argparse.Namespace, watch_request: WatchRequest) -> int:
         "include_retired": bool(args.include_retired),
     }
     if args.local_only:
-        store = DynamicSubscriptionStore(state_root=state_dir(), persist=True)
+        store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
         result: dict[str, Any] = {
             "ok": True,
             "subscriptions": store.list_subscriptions(
@@ -184,7 +192,7 @@ def _cmd_list(args: argparse.Namespace, watch_request: WatchRequest) -> int:
     else:
         result = watch_request("list_subscriptions", payload, boot_wait_s=0.0, boot=False)
         if result.get("error"):
-            store = DynamicSubscriptionStore(state_root=state_dir(), persist=True)
+            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
             result = {
                 "ok": True,
                 "source": "disk",
@@ -203,9 +211,11 @@ def _cmd_list(args: argparse.Namespace, watch_request: WatchRequest) -> int:
     return _emit(result, json_mode=bool(args.json))
 
 
-def _cmd_cancel(args: argparse.Namespace, watch_request: WatchRequest) -> int:
+def _cmd_cancel(
+    args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
+) -> int:
     if args.local_only:
-        store = DynamicSubscriptionStore(state_root=state_dir(), persist=True)
+        store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
         cancelled = store.cancel(args.subscription_id)
         result: dict[str, Any] = {
             "ok": cancelled is not None,
@@ -219,7 +229,7 @@ def _cmd_cancel(args: argparse.Namespace, watch_request: WatchRequest) -> int:
             boot=False,
         )
         if result.get("error"):
-            store = DynamicSubscriptionStore(state_root=state_dir(), persist=True)
+            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
             cancelled = store.cancel(args.subscription_id)
             result = {
                 "ok": cancelled is not None,
@@ -228,7 +238,9 @@ def _cmd_cancel(args: argparse.Namespace, watch_request: WatchRequest) -> int:
     return _emit(result, json_mode=bool(args.json))
 
 
-def _cmd_abandon(args: argparse.Namespace, watch_request: WatchRequest) -> int:
+def _cmd_abandon(
+    args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
+) -> int:
     payload: dict[str, Any] = {
         "repo": args.repo,
         "number": args.number,
@@ -237,7 +249,7 @@ def _cmd_abandon(args: argparse.Namespace, watch_request: WatchRequest) -> int:
         "api_base": args.api_base,
     }
     if args.local_only:
-        store = DynamicSubscriptionStore(state_root=state_dir(), persist=True)
+        store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
         retired = store.abandon_pr(
             args.repo, args.number,
             protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,
@@ -246,7 +258,7 @@ def _cmd_abandon(args: argparse.Namespace, watch_request: WatchRequest) -> int:
     else:
         result = watch_request("retire_subscription", payload, boot_wait_s=0.0, boot=False)
         if result.get("error"):
-            store = DynamicSubscriptionStore(state_root=state_dir(), persist=True)
+            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
             retired = store.abandon_pr(
                 args.repo, args.number,
                 protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,

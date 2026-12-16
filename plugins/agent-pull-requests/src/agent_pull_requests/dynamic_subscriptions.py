@@ -30,6 +30,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import urlsplit, urlunsplit
 
 from pr_filters import Expression
 
@@ -88,9 +89,25 @@ def _validate_scope(raw: object) -> Scope:
 
 
 def _normalize_api_base(raw: object) -> str:
+    """Normalize scheme/host case while preserving case-sensitive URL path segments."""
     if not isinstance(raw, str):
         return ""
-    return raw.strip().rstrip("/").lower()
+    stripped = raw.strip().rstrip("/")
+    if not stripped:
+        return ""
+    if "://" not in stripped:
+        return stripped
+    parsed = urlsplit(stripped)
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    if parsed.username is not None:
+        auth = parsed.username if parsed.password is None else f"{parsed.username}:{parsed.password}"
+        netloc = f"{auth}@{netloc}"
+    path = parsed.path.rstrip("/")
+    return urlunsplit((scheme, netloc, path, parsed.query, parsed.fragment))
 
 
 def _validate_bound(value: object, *, label: str, minimum: int, maximum: int) -> int:
@@ -707,6 +724,31 @@ class DynamicSubscriptionStore:
             sub.retired_at = ts
             self._save_locked()
             return sub.to_dict()
+
+    def touch_temp(
+        self,
+        repo: str,
+        number: int,
+        *,
+        protocol: str | None = None,
+        api_base: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Refresh ``last_accessed_at`` on matching active ``temp`` subscriptions."""
+        ts = time.time() if now is None else float(now)
+        touched = False
+        with self._transaction():
+            self._sweep_locked(ts)
+            for sub in self._subscriptions.values():
+                if sub.state != "active" or sub.scope != "temp":
+                    continue
+                if not sub.matches_target(repo, number, protocol=protocol, api_base=api_base):
+                    continue
+                sub.last_accessed_at = ts
+                touched = True
+            if touched:
+                self._save_locked()
+        return touched
 
     def cached_snapshot(
         self,

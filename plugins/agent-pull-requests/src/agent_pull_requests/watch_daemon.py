@@ -864,12 +864,12 @@ class WatchDaemon:
                         self._observation_errors[str(key)] = "native_snapshot_unavailable"
                 if self._shutdown_event.is_set():
                     break
-                if snap is not None and not key.worktrees_command:
+                if snap is not None and key.protocol and not key.worktrees_command:
                     try:
                         self._dynamic.observe_snapshot(
                             key.repo, key.number, snap,
-                            protocol=key.protocol or None,
-                            api_base=key.api_base if key.protocol else None,
+                            protocol=key.protocol,
+                            api_base=key.api_base,
                         )
                     except OSError:
                         self._persistence_error = "dynamic_state_write_failed"
