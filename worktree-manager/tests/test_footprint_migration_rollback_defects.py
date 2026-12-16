@@ -3034,7 +3034,8 @@ def test_keep_refuses_service_restart_after_callback_failure_despite_published_m
     footprints = CallbackFailedFootprints(home, DISPATCH)
     steps = world.steps(footprints)
     # Force unswitch to fail so the migration must keep the incoming selector and invoke keep().
-    def fail_unswitch(_context: migration.Context) -> dict[str, Any]:
+    def fail_unswitch(context: migration.Context) -> dict[str, Any]:
+        del context
         raise receivers.StepFailed(["incoming writer still running"], {})
 
     steps.unswitch = fail_unswitch  # type: ignore[method-assign]
