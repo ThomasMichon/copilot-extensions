@@ -1473,6 +1473,69 @@ def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
     assert open_fb["pane_id"] == 7
     assert cold_launches_xdg == []
 
+    # 6. All-refused multi-GUI probe returns unavailable without an unpinned fallback call.
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    live_sock.unlink()
+    refused_a = wez_dir / "gui-sock-7001"
+    refused_b = wez_dir / "gui-sock-7002"
+    _make_mock_sock(refused_a)
+    _make_mock_sock(refused_b)
+    unpinned_calls: list[str | None] = []
+
+    def _all_refused_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sock = (kwargs.get("env") or {}).get("WEZTERM_UNIX_SOCKET")
+        unpinned_calls.append(sock)
+        return subprocess.CompletedProcess(
+            argv, 1, stdout="", stderr=f"failed to connect to Socket({sock}): connection refused",
+        )
+
+    all_refused = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_all_refused_runner,
+        pid_alive=lambda _pid: None,
+    )
+    with pytest.raises(terminal_control.TerminalControlError) as exc_refused:
+        all_refused.list_panes()
+    assert exc_refused.value.code == "unavailable"
+    assert len(unpinned_calls) == 2 and all(s is not None for s in unpinned_calls)
+
+    # 7. Stale GUI socket alongside a live native 'sock' endpoint falls back to native mux
+    #    (and skips focus enrichment when serving_inc is None even if a GUI socket appears).
+    refused_b.unlink()
+    native_sock = wez_dir / "sock"
+    _make_mock_sock(native_sock)
+    native_focus_calls: list[list[str]] = []
+
+    def _native_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sock = (kwargs.get("env") or {}).get("WEZTERM_UNIX_SOCKET", "")
+        if "list-clients" in argv:
+            native_focus_calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout='[{"focused_pane_id": 5}]', stderr="")
+        assert Path(sock).name == "sock"
+        # Simulate a concurrent unrelated GUI socket appearing mid-listing.
+        _make_mock_sock(wez_dir / "gui-sock-9991")
+        return subprocess.CompletedProcess(
+            argv, 0,
+            stdout='[{"pane_id": 5, "tab_id": 5, "window_id": 0, "title": "pwsh", "is_active": true}, {"pane_id": 6, "tab_id": 6, "window_id": 0, "title": "psmux", "is_active": true}]',
+            stderr="",
+        )
+
+    native_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_native_runner,
+        pid_alive=lambda pid: pid != 7001,
+    )
+    rt_nat = terminal_control.TerminalControlRuntime(backend=native_backend)
+    rt_nat.activate()
+    try:
+        nat_res = rt_nat.handle({"contract_version": 1, "op": "list"})
+        assert nat_res["ok"] is True, nat_res
+        assert [p["pane_id"] for p in nat_res["panes"]] == [5, 6]
+        assert "focused_pane_id" not in nat_res
+        assert native_focus_calls == []
+    finally:
+        rt_nat.close()
+
 
 
 

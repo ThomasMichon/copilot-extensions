@@ -600,30 +600,12 @@ class WezTermCliBackend:
         effective_use_pinned = use_pinned_env
         resolved_inc: str | None = None
         if not use_pinned_env and not os.environ.get("WEZTERM_UNIX_SOCKET", "").strip():
-            pruned_all, saw_dead_gui = self._discover_live_sockets()
-            if not pruned_all and saw_dead_gui:
-                raise TerminalControlError(
-                    "no live WezTerm GUI socket found (only stale exited gui-sock-* present)",
-                    code="unavailable",
-                )
-            sel_sock, _, _ = self._select_socket()
-            if sel_sock is not None and self._socket_key(sel_sock) in self._dead_sockets:
-                sel_sock = None
-            if sel_sock is None:
-                gui_cands = [c for c in pruned_all if self._is_gui_socket(c)]
-                if len(gui_cands) >= 2 and allow_socket_rediscovery:
-                    reused = self._probe_existing_gui_sockets(deadline=list_deadline)
-                    if reused is not None:
-                        sel_sock, resolved_inc = reused
-                        effective_pinned_env = dict(os.environ)
-                        effective_pinned_env["WEZTERM_UNIX_SOCKET"] = str(sel_sock.resolve())
-                        effective_use_pinned = True
-                elif len(gui_cands) == 1:
-                    sel_sock = gui_cands[0]
-                    resolved_inc = self._socket_key(sel_sock)
-                    effective_pinned_env = dict(os.environ)
-                    effective_pinned_env["WEZTERM_UNIX_SOCKET"] = str(sel_sock.resolve())
-                    effective_use_pinned = True
+            eff_env, eff_use, resolved_inc = _wez_launch.resolve_list_socket_env(
+                self, deadline=list_deadline, allow_socket_rediscovery=allow_socket_rediscovery,
+            )
+            if eff_use:
+                effective_pinned_env = eff_env
+                effective_use_pinned = True
         raw_out, serving_inc = self._run_cli_with_incarnation(
             ["list", "--format", "json"],
             no_auto_start=True,

@@ -845,7 +845,7 @@ class TerminalControlRuntime:
                     if payload.get("window_id") is not None else None
                 )
                 panes, serving_inc = self._list_panes_snapshot(backend)
-                fset = backend.focused_pane_ids(expected_incarnation=serving_inc, timeout_s=1.0) if len(panes) > 1 and isinstance(backend, WezTermCliBackend) else None
+                fset = backend.focused_pane_ids(expected_incarnation=serving_inc, timeout_s=1.0) if serving_inc and len(panes) > 1 and isinstance(backend, WezTermCliBackend) else None
                 if wt_filter is not None:
                     panes = [p for p in panes if p.worktree_id == wt_filter]
                 if ws_filter is not None:

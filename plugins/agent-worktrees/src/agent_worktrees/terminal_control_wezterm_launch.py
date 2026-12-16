@@ -165,6 +165,92 @@ def discover_live_sockets(backend: WezTermCliBackend) -> tuple[list[Path], bool]
     return [], saw_dead_gui
 
 
+def find_native_mux_socket() -> Path | None:
+    """Return a native WezTerm mux socket (``sock`` / ``default-org.wezfurlong.wezterm*``) if present."""
+    import stat as _stat
+
+    candidate_dirs: list[Path] = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        candidate_dirs.append(Path(xdg) / "wezterm")
+    candidate_dirs.append(Path.home() / ".local" / "share" / "wezterm")
+    for directory in candidate_dirs:
+        try:
+            if not directory.is_dir():
+                continue
+            entries = sorted(directory.iterdir())
+        except OSError:
+            continue
+        for p in entries:
+            name = p.name
+            if name != "sock" and not name.startswith("default-org.wezfurlong.wezterm"):
+                continue
+            if name.endswith((".txt", ".log")):
+                continue
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            if os.name != "nt":
+                if _stat.S_ISSOCK(st.st_mode):
+                    return p
+            elif not _stat.S_ISDIR(st.st_mode):
+                return p
+    return None
+
+
+def resolve_list_socket_env(
+    backend: WezTermCliBackend,
+    *,
+    deadline: float,
+    allow_socket_rediscovery: bool,
+) -> tuple[dict[str, str] | None, bool, str | None]:
+    """Resolve an unambiguous live GUI or native mux socket env for ``list_panes``."""
+    from .terminal_control_wezterm import TerminalControlError
+
+    pruned_all, saw_dead_gui = discover_live_sockets(backend)
+    if not pruned_all and saw_dead_gui:
+        native_sock = find_native_mux_socket()
+        if native_sock is None:
+            raise TerminalControlError(
+                "no live WezTerm GUI socket found (only stale exited gui-sock-* present)",
+                code="unavailable",
+            )
+        env = dict(os.environ)
+        env["WEZTERM_UNIX_SOCKET"] = str(native_sock.resolve())
+        return env, True, None
+
+    sel_sock, _, _ = backend._select_socket()
+    if sel_sock is not None and backend._socket_key(sel_sock) in backend._dead_sockets:
+        sel_sock = None
+    if sel_sock is not None:
+        return None, False, None
+
+    gui_cands = [c for c in pruned_all if is_gui_socket(c)]
+    if len(gui_cands) >= 2 and allow_socket_rediscovery:
+        reused = probe_existing_gui_sockets(backend, deadline=deadline)
+        if reused is not None:
+            env = dict(os.environ)
+            env["WEZTERM_UNIX_SOCKET"] = str(reused[0].resolve())
+            return env, True, reused[1]
+        rem_after, _ = discover_live_sockets(backend)
+        if not rem_after:
+            native_sock = find_native_mux_socket()
+            if native_sock is None:
+                raise TerminalControlError(
+                    "no live WezTerm GUI socket found (all gui-sock-* refused connection)",
+                    code="unavailable",
+                )
+            env = dict(os.environ)
+            env["WEZTERM_UNIX_SOCKET"] = str(native_sock.resolve())
+            return env, True, None
+    elif len(gui_cands) == 1:
+        env = dict(os.environ)
+        env["WEZTERM_UNIX_SOCKET"] = str(gui_cands[0].resolve())
+        return env, True, backend._socket_key(gui_cands[0])
+    return None, False, None
+
+
 def resolve_focused_pane_ids(
     backend: WezTermCliBackend,
     *,
