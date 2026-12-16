@@ -991,3 +991,40 @@ def test_source_restaging_with_a_missing_retained_input_does_not_fence_the_queue
     assert isinstance(requests, tuple) and len(requests) == len(submitted) + 1
     assert requests[-1].state == "completed" and requests[-1].exit_code == 0
     assert log.read_text(encoding="utf-8").splitlines() == ["example:stage"] * 2
+
+
+def test_install_clamps_uv_cache_and_neutralizes_no_cache_and_link_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = application_set(tmp_path, [("example", "1.0", [])])
+    target = tmp_path / "installed"
+    monkeypatch.setenv("FOOTPRINT_TEST_LOG", str(tmp_path / "setup-events"))
+    planned = footprints.plan(source, target)
+    observed_env: list[dict[str, str]] = []
+    installer, shell = footprints._preflight(planned)
+    real_run_owned = installer.engine.run_owned
+
+    def capture_run_owned(command: list[str], **kwargs: object) -> object:
+        raw_env = kwargs["env"]
+        assert isinstance(raw_env, dict)
+        observed_env.append(dict(raw_env))
+        return real_run_owned(command, **kwargs)
+
+    monkeypatch.setattr(installer.engine, "run_owned", capture_run_owned)
+    monkeypatch.setenv("UV_NO_CACHE", "1")
+    monkeypatch.setenv("UV_LINK_MODE", "copy")
+    if os.name == "nt":
+        slot_drive = os.path.splitdrive(str(planned[0].slot.resolve()))[0].upper()
+        other_drive = "Q:" if slot_drive != "Q:" else "Z:"
+        monkeypatch.setenv("UV_CACHE_DIR", f"{other_drive}\\.tools\\uv-cache")
+    else:
+        monkeypatch.setenv("UV_CACHE_DIR", "   ")
+
+    footprints.install(planned, stage=True, deadline=time.monotonic() + 60, prepared=(installer, shell))
+    assert len(observed_env) == 1
+    env = observed_env[0]
+    assert env["UV_NO_CACHE"] == "0"
+    assert "UV_LINK_MODE" not in env
+    expected_cache = str(planned[0].root / "cache" / "uv")
+    assert os.path.normcase(env["UV_CACHE_DIR"]) == os.path.normcase(expected_cache)
+

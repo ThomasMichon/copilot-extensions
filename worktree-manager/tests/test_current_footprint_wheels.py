@@ -164,7 +164,15 @@ def test_preparation_tools_are_governed_and_held_until_provider_settles(
     tmp_path: Path, failure: str | None,
 ) -> None:
     calls: list[str] = []
-    environment = {"UV_INDEX_URL": "https://configured.example/simple"}
+    environment = {
+        "UV_INDEX_URL": "https://configured.example/simple",
+        "UV_NO_CACHE": "1",
+        "UV_LINK_MODE": "copy",
+    }
+    expected_install_env = {
+        "UV_INDEX_URL": "https://configured.example/simple",
+        "UV_NO_CACHE": "0",
+    }
     deadline = time.monotonic() + 600
     python = tmp_path / "tools" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
@@ -180,13 +188,13 @@ def test_preparation_tools_are_governed_and_held_until_provider_settles(
     @contextmanager
     def retain(uv: str, arguments: list[str], **options: Any) -> Iterator[SimpleNamespace]:
         assert uv == "qualified-uv"
-        assert arguments == ["--python", str(python), "packaging>=25"]
+        assert arguments == ["--python", str(python), "--link-mode", "hardlink", "packaging>=25"]
         assert options == {
-            "env": environment, "cwd": tmp_path, "deadline": deadline,
+            "env": expected_install_env, "cwd": tmp_path, "deadline": deadline,
         }
         calls.append("policy-held")
         try:
-            yield SimpleNamespace(argv=("admitted-install",), cwd=tmp_path, environment=environment)
+            yield SimpleNamespace(argv=("admitted-install",), cwd=tmp_path, environment=expected_install_env)
         finally:
             calls.append("policy-released")
 
@@ -197,7 +205,10 @@ def test_preparation_tools_are_governed_and_held_until_provider_settles(
                 "qualified-uv", "venv", "--no-project", "--no-python-downloads",
                 "--python", sys.executable, str(tmp_path / "tools"),
             ]
-        assert options["cwd"] == tmp_path and options["env"] is environment
+            assert options["env"] is environment
+        else:
+            assert options["env"] == expected_install_env
+        assert options["cwd"] == tmp_path
         assert 0 < options["timeout"] <= 600 and options["deadline"] == deadline
         assert options["procutil"] is agent_procutil
         assert options["construction_fd"] is None
@@ -226,6 +237,50 @@ def test_preparation_tools_are_governed_and_held_until_provider_settles(
     assert calls[-1] == "tools-released"
     if failure != "venv":
         assert calls[-2] == "policy-released"
+
+
+def test_preparation_python_reuses_persistent_same_volume_cache_across_preparations(
+    tmp_path: Path,
+) -> None:
+    engine_dir = str(Path(__file__).resolve().parents[2] / "libs" / "installer-engine")
+    if engine_dir not in sys.path:
+        sys.path.insert(0, engine_dir)
+    from installer_engine_health import clamp_same_volume_uv_cache
+
+    persistent_cache = tmp_path / "manager-source" / "uv-cache"
+    persistent_cache.parent.mkdir(parents=True)
+    observed_caches: list[str] = []
+    attempt = 0
+
+    @contextmanager
+    def temporary(parent: Path | None) -> Iterator[str]:
+        nonlocal attempt
+        attempt += 1
+        d = tmp_path / f"temp-{attempt}"
+        d.mkdir()
+        yield str(d)
+
+    @contextmanager
+    def retain(uv: str, arguments: list[str], **options: Any) -> Iterator[SimpleNamespace]:
+        observed_caches.append(options["env"]["UV_CACHE_DIR"])
+        yield SimpleNamespace(argv=("admitted-install",), cwd=options["cwd"], environment=options["env"])
+
+    engine = SimpleNamespace(
+        _temporary_inputs=temporary,
+        _native_retained_path=str,
+        _private_retained_root=lambda path: path,
+        retain_uv_install=retain,
+        run_owned=lambda command, **options: None,
+        clamp_same_volume_uv_cache=clamp_same_volume_uv_cache,
+    )
+    deadline = time.monotonic() + 600
+    for _ in range(2):
+        with release._preparation_python(
+            engine, "qualified-uv", {"UV_INDEX_URL": "https://configured.example/simple"},
+            deadline, cache_dir=persistent_cache,
+        ):
+            pass
+    assert observed_caches == [str(persistent_cache), str(persistent_cache)]
 
 
 @pytest.mark.parametrize("absent", [False, True])

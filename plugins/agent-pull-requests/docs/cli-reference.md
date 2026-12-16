@@ -1,35 +1,60 @@
 # agent-pull-requests CLI reference
 
-`agent-pull-requests` is a new, separate plugin for **cross-repo** PR
-operations addressed directly by `--repo owner/repo`, even when the target repo
-has no local worktree checkout.
+`agent-pull-requests` is the canonical plugin for **author-side and cross-repo**
+PR operations — supporting both tracked local worktrees (zero-argument defaults
+and `<repo> pull-requests <verb>` front-door routing) and checkout-free
+`--repo owner/repo` targets across GitHub, Gitea, and Azure DevOps.
 
-## Status of this slice
+## Status & migration from `agent-worktrees`
 
-This is the runtime-backed extraction from `agent-worktrees`' existing PR
-verbs into a superset plugin:
-
-- `agent-worktrees` is unchanged in this slice.
-- Consumer/doc migration and deprecation are explicitly later steps.
-- All four verbs (`status`, `create`, `merge`, `wait`) are implemented.
+- `agent-pull-requests <verb>` (and `<repo> pull-requests <verb>`) is the
+  canonical author-side PR surface.
+- Legacy `agent-worktrees` PR verbs (`create-pr`, `pr-status`, `pr-watch`,
+  `pr-merge`, `pr-ready`, `pr-nudge`, `pr-complete`, `pr-diff`, `pr-comment`,
+  `pr-review`, `pr-abandon`, `pr-research`, `set-pr`, `pr <verb>`, and PR-mode
+  `push-changes`) remain available as deprecated compatibility aliases emitting
+  a one-line `stderr` notice (suppressed automatically on internal peer calls
+  from `agent-pull-requests`).
+- Top-level `-p` / `--project <name>` (or `AGENT_PULL_REQUESTS_PROJECT`) scopes
+  worktree-bound calls to a registered project without changing the caller's
+  working directory.
 - Marketplace install deploys a real `~/.local/bin/agent-pull-requests`
   binstub backed by the plugin's own versioned runtime.
 
 ## Verb surface
 
-The examples below describe the legacy GitHub route. For target-qualified
-native author operations and their optional delivered worker `--config`, see
+Inside a tracked worktree, omit `--repo` / `--number` to act on the active
+tracked PR (using the repo's configured provider binding — GitHub, Gitea, or
+Azure DevOps). Supply `--repo <owner/repo>` (and `--number <n>`) for explicit
+or checkout-free cross-repo targets. For target-qualified native author
+operations and their optional delivered worker `--config`, see
 [native author operations](author-operations.md). Native status, wait and merge
 retain the selected Worktrees peer's policy and do not accept that author-only
 configuration option.
 
 ```text
-agent-pull-requests list   --repo <owner/repo> [--state open|closed|merged|all] [--limit <1..100>] [--format table|json|jsonl] [--json]
-agent-pull-requests status --repo <owner/repo> --number <n> [--format table|json|jsonl] [--json]
-agent-pull-requests checks --repo <owner/repo> --number <n> [--format table|json|jsonl] [--json]
-agent-pull-requests create --repo <owner/repo> --head <branch> [--base <branch>] --title <t> [--body <b>] [--draft] [--dry-run] [--key <k>] [--allow-mentions] [--claimant-dir <abs-path>] [--json]
-agent-pull-requests merge  --repo <owner/repo> --number <n> [--squash|--merge|--rebase] [--auto] [--delete-branch] [--key <k>] [--json]
-agent-pull-requests wait   --repo <owner/repo> --number <n> [--interval <s>] [--timeout <s>] [--json]
+# Worktree-aware & cross-repo author workflow (also via `<repo> pull-requests <verb>`)
+agent-pull-requests [-p <project>] create   [--title <t>] [--body <b> | --body-file <f>] [--draft] [--new] [--no-open] [--repo <owner/repo> --head <branch>] [--dry-run] [--key <k>] [--json]
+agent-pull-requests [-p <project>] push     [--title <t>] [--dry-run] [--json]
+agent-pull-requests [-p <project>] update   [--title <t>] [--body <b> | --body-file <f>] [--push] [--json]
+agent-pull-requests [-p <project>] status   [--repo <owner/repo> --number <n>] [--all] [--no-live] [--threads] [--resolve-threads] [--format table|json|jsonl] [--json]
+agent-pull-requests [-p <project>] checks   [--repo <owner/repo> --number <n>] [--format table|json|jsonl] [--json]
+agent-pull-requests [-p <project>] list     --repo <owner/repo> [--state open|closed|merged|all] [--limit <1..100>] [--format table|json|jsonl] [--json]
+agent-pull-requests [-p <project>] wait     [--repo <owner/repo> --number <n>] [--until <list>] [--since <cursor>] [--interval <s>] [--timeout <s>] [--json]
+agent-pull-requests [-p <project>] cursor   [--repo <owner/repo> --number <n>]
+agent-pull-requests [-p <project>] merge    [--repo <owner/repo> --number <n>] [--now] [--squash|--merge|--rebase] [--auto] [--delete-branch] [--key <k>] [--json]
+agent-pull-requests [-p <project>] ready    [--repo <owner/repo> --number <n>] [--json]
+agent-pull-requests [-p <project>] nudge    [--json]
+agent-pull-requests [-p <project>] complete [--dry-run] [--json]
+agent-pull-requests [-p <project>] diff     [--repo <owner/repo> --number <n>] [--json]
+agent-pull-requests [-p <project>] threads  [--repo <owner/repo> --number <n>] [--json]
+agent-pull-requests [-p <project>] comment  (--body <b> | --body-file <f>) [--repo <owner/repo> --number <n> --expected-head <sha> --operation-id <id>] [--json]
+agent-pull-requests [-p <project>] review   (--approve | --request-changes | --comment) [--body <b>] [--json]
+agent-pull-requests [-p <project>] abandon  --reason <r> [--confirm] [--json]
+agent-pull-requests [-p <project>] set      [--url <u>] [--number <n>] [--state <s>] [--branch <b>] [--json]
+agent-pull-requests [-p <project>] research [--repo <owner/repo>] [--json]
+agent-pull-requests [-p <project>] bar      [args...]
+agent-pull-requests [-p <project>] rounds   [args...]
 agent-pull-requests attribution parse (--text <t> | --body-file <f>) [--json]
 agent-pull-requests attribution sweep --repo <owner/repo> --worktrees-command <path> [--fleet] [--commands <f>] [--author <u>] [--owner-machine <m>] [--unattributed-only] [--match-patch-id] [--timeout <s>] [--overall-timeout <s>] [--max-output-bytes <n>] [--json]
 agent-pull-requests attribution decode <token-or-marker> --worktrees-command <path> [--json]

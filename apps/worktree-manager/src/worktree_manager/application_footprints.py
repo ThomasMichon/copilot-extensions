@@ -487,6 +487,34 @@ def _preflight(applications: tuple[Application, ...]) -> tuple[Any, str]:
     return installer, shell
 
 
+def _clamp_slot_uv_cache(
+    process: Any, environment: dict[str, str], slot: Path, *, fallback_cache: Path, cwd: str,
+) -> dict[str, str]:
+    clamp = getattr(process, "clamp_same_volume_uv_cache", None)
+    if callable(clamp):
+        return cast(dict[str, str], clamp(
+            environment, slot, fallback_cache=fallback_cache, cwd=cwd,
+        ))
+    # Fallback for un-materialized dev checkouts whose local scripts/ copy predates clamping.
+    cache_keys = [key for key in environment if key.upper() == "UV_CACHE_DIR"]
+    if not cache_keys:
+        return environment
+    raw = environment.get("UV_CACHE_DIR", environment[cache_keys[-1]]).strip()
+    if os.name == "nt":
+        slot_drive = os.path.splitdrive(str(slot.resolve()))[0].lower()
+        cache_drive = os.path.splitdrive(str(Path(raw).resolve()) if raw else "")[0].lower() if raw else ""
+        if raw and slot_drive and cache_drive == slot_drive:
+            return environment
+        updated = {key: value for key, value in environment.items() if key.upper() != "UV_CACHE_DIR"}
+        updated["UV_CACHE_DIR"] = str(fallback_cache)
+        return updated
+    if not raw:
+        updated = dict(environment)
+        updated["UV_CACHE_DIR"] = str(fallback_cache)
+        return updated
+    return environment
+
+
 def install(
     applications: tuple[Application, ...], *, stage: bool, deadline: float,
     prepared: tuple[Any, str] | None = None,
@@ -548,13 +576,20 @@ def install(
                 )
                 if staging:
                     command.append("--stage")
+                child_cwd = Path(application.slot.anchor) if os.name == "nt" else application.slot
                 environment = {
                     key: value for key, value in os.environ.items()
                     if key.upper() not in {
                         *roots, "PYTHONPATH", "PYTHONHOME",
                         "VIRTUAL_ENV", "__PYVENV_LAUNCHER__",
+                        "UV_NO_CACHE", "UV_LINK_MODE",
                     }
                 }
+                environment["UV_NO_CACHE"] = "0"
+                environment = _clamp_slot_uv_cache(
+                    process, environment, application.slot,
+                    fallback_cache=application.root / "cache" / "uv", cwd=str(child_cwd),
+                )
                 environment.update(roots)
                 environment.update(participant_environment())
                 if not staging:
@@ -562,7 +597,7 @@ def install(
 
                 def invoke() -> subprocess.CompletedProcess[str]:
                     return cast(subprocess.CompletedProcess[str], process.run_owned(
-                        command, cwd=Path(application.slot.anchor) if os.name == "nt" else application.slot,
+                        command, cwd=child_cwd,
                         env=environment, timeout=remaining(), deadline=deadline, procutil=agent_procutil,
                         construction_fd=descriptors[application.name], runtime_root=application.root,
                         runtime_version=application.version, runtime_path=Path(runtime.__file__),
