@@ -2935,6 +2935,35 @@ def test_cli_only_grouping_age_sort_dedup_focus_cooldown_if_active_and_startup_t
     assert recycled_close_calls == []
     assert stale_close_out["errors"][0]["error"]["code"] == "stale-target"
 
+    # 1b2. Cross-origin survivor guard: if dev:windows keeper pane 11 disappears and only node-b:linux's
+    #      tab with the same worktree_id & [node-b/lin] badge remains, refuse to close pane 10!
+    cross_origin_closes: list[int] = []
+
+    def _cross_origin_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {
+                "ok": True,
+                "panes": [
+                    {"pane_id": 10, "tab_id": 10, "window_id": 0, "worktree_id": "older-cli-11aa", "tab_title": "older-cli-11aa [dev/win] ✚"},
+                    {"pane_id": 77, "tab_id": 77, "window_id": 0, "worktree_id": "older-cli-11aa", "tab_title": "older-cli-11aa [node-b/lin] ✚"},
+                ],
+            }
+        if payload["op"] == "close":
+            cross_origin_closes.append(int(payload["pane_id"]))
+        return {"ok": True}
+
+    cross_out = terminal_bridge.apply_tab_reconcile(
+        terminal_bridge.TabReconcilePlan(
+            (), (), (),
+            close_duplicate_tabs=plan.close_duplicate_tabs,
+            duplicate_wt_ids=frozenset({"older-cli-11aa"}),
+        ),
+        project="demo-proj", dry_run=False, terminal_caller=_cross_origin_caller,
+    )
+    assert cross_out["ok"] is False
+    assert cross_origin_closes == []
+    assert cross_out["errors"][0]["error"]["code"] == "stale-target"
+
     # 1c. CLI --dry-run uses top-level focused_pane_id consistently with --apply.
     monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **_k: {"ok": True, "entries": [e_local_old]})
     monkeypatch.setattr(

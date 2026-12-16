@@ -827,8 +827,9 @@ def plan_tab_reconcile(
 
                 kept_panes, dup_closes = select_duplicate_agent_closes(
                     existing, wt_id=wt_id, origin_env_id=origin_env_id,
-                    tab_pane_counts=tab_pane_counts, focused_pane_ids=focused_pane_ids,
-                    seen_dup_close_panes=seen_dup_close_panes,
+                    machine=str(entry.get("machine") or ""), env=str(entry.get("env") or ""),
+                    is_local=is_local, tab_pane_counts=tab_pane_counts,
+                    focused_pane_ids=focused_pane_ids, seen_dup_close_panes=seen_dup_close_panes,
                 )
                 close_duplicates.extend(dup_closes)
             from .terminal_bridge_sync import is_confirmed_agent_identity
