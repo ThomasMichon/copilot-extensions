@@ -21,7 +21,7 @@ log = logging.getLogger("agent-codespaces")
 _last_barrier: str | None = None
 
 
-def beacon_identity(raw: dict) -> str | None:
+def beacon_identity(raw: dict[str, Any]) -> str | None:
     """The writer identity recorded in a raw beacon payload, if any."""
     value = raw.get("process_identity")
     return value if isinstance(value, str) and value else None
@@ -60,7 +60,7 @@ def owner_identity_matches(live: Any, this_host: str) -> bool:
     current = owner_process_identity(live.pid)
     if current is None:
         return not _pid_gone(live.pid)
-    return current == recorded
+    return bool(current == recorded)
 
 
 def predecessor_still_running(live: Any) -> bool:
@@ -72,7 +72,7 @@ def predecessor_still_running(live: Any) -> bool:
     """
     current = owner_process_identity(live.pid)
     if live.process_identity and current:
-        return current == live.process_identity
+        return bool(current == live.process_identity)
     return not _pid_gone(live.pid)
 
 
@@ -87,11 +87,16 @@ class LegacyExclusion:
     process_identity: str | None
 
 
-def _exclusions_path() -> Path:
-    from agent_procutil._daemon_instance_store import _root
+def _runtime_dir() -> Path:
     from . import connection_owner as owner
 
-    root = _root(Path(owner.RUNTIME_DIR))
+    return Path(vars(owner)["RUNTIME_DIR"])
+
+
+def _exclusions_path() -> Path:
+    from agent_procutil._daemon_instance_store import _root
+
+    root = _root(_runtime_dir())
     if os.name != "nt" and root.stat().st_mode & 0o022:
         raise OSError("Legacy exclusion root permits untrusted writes")
     return root / _EXCLUSIONS_FILE
@@ -183,7 +188,7 @@ def _write_exclusions(entries: list[LegacyExclusion]) -> None:
             raise ValueError("Legacy exclusion evidence changed before publication")
         os.replace(pending, path)
         if os.name != "nt":
-            directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
+            directory = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
             try:
                 os.fsync(directory)
             finally:
@@ -204,7 +209,7 @@ def retain_legacy_exclusion(recorded: Any) -> None:
     except (OSError, ValueError):
         # Existing unreadable/foreign/corrupt evidence is itself a durable WORK
         # barrier. Preserve it; it does not prohibit incoming passive readiness.
-        if os.path.lexists(Path(owner.RUNTIME_DIR) / _EXCLUSIONS_FILE):
+        if os.path.lexists(_runtime_dir() / _EXCLUSIONS_FILE):
             return
         raise
     entry = LegacyExclusion(
@@ -216,17 +221,15 @@ def retain_legacy_exclusion(recorded: Any) -> None:
 
 def _barrier_message(root: Path, error: Exception) -> str:
     return (
-        f"Connection Owner runtime directory {root} failed ownership/barrier "
-        f"validation ({error}); ensure the current user owns it with private "
-        "permissions, then restart the owner"
+        f"Connection Owner runtime barrier failed validation ({error}); ensure "
+        f"the current user owns {root} with private permissions and that "
+        f"{root / _EXCLUSIONS_FILE} is valid or absent, then restart the owner"
     )
 
 
 def runtime_barrier_issue() -> str | None:
     """Read-only readiness check for the durable work barrier; never creates or prunes."""
-    from . import connection_owner as owner
-
-    root = Path(owner.RUNTIME_DIR)
+    root = _runtime_dir()
     if not os.path.lexists(root):
         return None
     try:
@@ -244,15 +247,13 @@ def legacy_work_blocked() -> bool:
     each distinct barrier failure is logged once so a blocked owner is visible.
     """
     global _last_barrier
-    from . import connection_owner as owner
-
     try:
         entries = _read_exclusions()
         remaining = [entry for entry in entries if predecessor_still_running(entry)]
         if remaining != entries:
             _write_exclusions(remaining)
     except (OSError, ValueError) as exc:
-        message = _barrier_message(Path(owner.RUNTIME_DIR), exc)
+        message = _barrier_message(_runtime_dir(), exc)
         if message != _last_barrier:
             _last_barrier = message
             log.warning("%s", message)
