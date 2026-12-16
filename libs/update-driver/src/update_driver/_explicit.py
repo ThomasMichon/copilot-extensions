@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import time
 from typing import Callable
 
 from single_instance_lease.operation import OperationLock, OperationLockedError
@@ -37,18 +38,18 @@ def run_explicit(
         if spec.repair:
             from . import _continuation
 
-            if authority.suite_request(spec):
-                try:
-                    refused = authority.refusal(root, spec)
-                except core.StateError:
-                    if authority.guarded(root):
-                        raise
-                    refused = None
-                if refused is not None:
-                    raise core.StateError(refused)
-            _continuation.continue_manual_state(root, custody=lock)
-            with core._database(root, create=True):
-                pass
+            gate = authority._wait_operation(
+                root / "authority.lock", time.monotonic() + 30, "update authority",
+            )
+            try:
+                if _continuation.needs_pre_authority_retention(root):
+                    _continuation.continue_manual_state(root, custody=lock, authority_held=True)
+                spec = authority.normalize_submission(root, spec)
+                _continuation.continue_manual_state(root, custody=lock, authority_held=True)
+                with core._database(root, create=True):
+                    pass
+            finally:
+                gate.release()
         core._assert_foundation_clear(root, include_running=True)
         with core._database(root, writable=True) as db:
             db.execute("BEGIN IMMEDIATE")

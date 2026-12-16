@@ -109,9 +109,15 @@ def _continue_queue(root: Path, lock: OperationLock, *, allow_retention: bool) -
             _retain_files(root, "queue", present_sidecars, "orphaned_queue_sidecars")
         return
     try:
-        with core._database(root, writable=True) as db:
+        with core._database(root, writable=True, allow_pristine=True) as db:
             db.execute("BEGIN IMMEDIATE")
             lock.assert_owned()
+            if (
+                db.execute("PRAGMA user_version").fetchone()[0] == 0
+                and not db.execute("SELECT name FROM sqlite_master").fetchall()
+            ):
+                db.commit()
+                return
             requests = tuple(core._request(row, root) for row in db.execute("SELECT * FROM requests"))
             unresolved = tuple(item for item in requests if item.unresolved)
             if not unresolved:
@@ -152,7 +158,7 @@ def _continue_queue(root: Path, lock: OperationLock, *, allow_retention: bool) -
                     )
             lock.assert_owned()
             db.commit()
-    except core.StateError as error:
+    except core.UnrecoverableQueueError as error:
         if not allow_retention or authority.guarded(root):
             raise
         to_retain = [queue_path, *[
@@ -163,23 +169,28 @@ def _continue_queue(root: Path, lock: OperationLock, *, allow_retention: bool) -
 
 
 def needs_pre_authority_retention(root: Path) -> bool:
-    """True only when an unguarded root has unreadable queue files blocking authority lookup."""
+    """True only when an unguarded root has structurally unrecoverable queue files."""
     if not os.path.lexists(root) or authority.guarded(root):
         return False
     queue_path = root / "queue.sqlite3"
     if not os.path.lexists(queue_path):
         return any(os.path.lexists(root / f"queue.sqlite3{suffix}") for suffix in _QUEUE_SIDECARS)
     try:
-        with core._database(root) as db:
+        with core._database(root, allow_pristine=True) as db:
+            if (
+                db.execute("PRAGMA user_version").fetchone()[0] == 0
+                and not db.execute("SELECT name FROM sqlite_master").fetchall()
+            ):
+                return False
             for row in db.execute("SELECT * FROM requests"):
                 core._request(row, root)
-    except core.StateError:
+    except core.UnrecoverableQueueError:
         return True
     return False
 
 
 def needs_manual_continuation(root: Path) -> bool:
-    """True when stale, fenced, or unrecoverable state would block explicit manual admission."""
+    """True when stale, fenced, or structurally unrecoverable state blocks explicit manual admission."""
     if not os.path.lexists(root):
         return False
     try:
@@ -192,16 +203,22 @@ def needs_manual_continuation(root: Path) -> bool:
     if not os.path.lexists(queue_path):
         return any(os.path.lexists(root / f"queue.sqlite3{suffix}") for suffix in _QUEUE_SIDECARS)
     try:
-        with core._database(root) as db:
+        with core._database(root, allow_pristine=True) as db:
+            if (
+                db.execute("PRAGMA user_version").fetchone()[0] == 0
+                and not db.execute("SELECT name FROM sqlite_master").fetchall()
+            ):
+                return False
             if core._has_fence(db, root):
                 return True
-    except core.StateError:
+    except core.UnrecoverableQueueError:
         return True
     return False
 
 
 def continue_manual_state(
     root: Path, *, custody: OperationLock | None = None, allow_queue_retention: bool = True,
+    authority_held: bool = False, allow_foundation: bool = True,
 ) -> None:
     """Preserve prior uncertain state without replay under exclusive custody, then clear fences."""
     root = core._root(root)
@@ -217,9 +234,17 @@ def continue_manual_state(
             ) from error
     else:
         lock.assert_owned()
+    gate: OperationLock | None = None
     try:
-        _continue_foundation(root, lock)
+        if not authority_held:
+            gate = authority._wait_operation(
+                root / "authority.lock", time.monotonic() + 30, "update authority",
+            )
+        if allow_foundation:
+            _continue_foundation(root, lock)
         _continue_queue(root, lock, allow_retention=allow_queue_retention)
     finally:
+        if gate is not None:
+            gate.release()
         if custody is None:
             lock.release()

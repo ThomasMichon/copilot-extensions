@@ -45,6 +45,10 @@ class StateError(DriverError):
     """Unsupported, malformed or inaccessible durable state."""
 
 
+class UnrecoverableQueueError(StateError):
+    """Structurally corrupt or unsupported queue database/record state."""
+
+
 class RequestNotFoundError(DriverError):
     """No durable request has this identifier."""
 
@@ -193,7 +197,7 @@ def _json(value: object) -> str:
 def _validate_db(db: sqlite3.Connection) -> None:
     version = db.execute("PRAGMA user_version").fetchone()[0]
     if version not in {2, 3, SCHEMA, authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION}:
-        raise StateError("unsupported update-driver schema")
+        raise UnrecoverableQueueError("unsupported update-driver schema")
     columns = {row[1] for row in db.execute("PRAGMA table_info(requests)")}
     expected = {
         "id", "identity", "spec", "runner", "state", "exit_code", "error",
@@ -204,12 +208,12 @@ def _validate_db(db: sqlite3.Connection) -> None:
     if version >= 4:
         expected.update({"recovery_authority", "released_at"})
     if columns != expected:
-        raise StateError("malformed update-driver schema")
+        raise UnrecoverableQueueError("malformed update-driver schema")
     if version in (authority.LEGACY_SCHEMA_VERSION, authority.SCHEMA_VERSION):
         try:
             authority.validate(db)
         except authority.AuthorityError as error:
-            raise StateError("malformed update authority state") from error
+            raise UnrecoverableQueueError("malformed update authority state") from error
 
 
 def _upgrade_schema(db: sqlite3.Connection, root: Path, custody: OperationLock) -> None:
@@ -286,7 +290,7 @@ def _database(
             _validate_db(db)
             db.commit()
         else:
-            if allow_pristine:
+            if allow_pristine and not writable:
                 # Observe first-writer initialization in one read-only snapshot.
                 db.execute("BEGIN")
             pristine = (
@@ -299,7 +303,18 @@ def _database(
         if expected_identity is not None:
             _assert_database_identity(path, expected_identity)
         yield db
-    except (sqlite3.Error, OSError, ValueError, TypeError, KeyError) as error:
+    except StateError:
+        raise
+    except sqlite3.DatabaseError as error:
+        message = str(error).lower()
+        if (
+            (isinstance(error, sqlite3.OperationalError)
+             and "not a database" not in message and "malformed" not in message)
+            or "locked" in message or "busy" in message
+        ):
+            raise StateError(f"update-driver state failure: {type(error).__name__}") from error
+        raise UnrecoverableQueueError(f"update-driver unrecoverable queue: {type(error).__name__}") from error
+    except (OSError, ValueError, TypeError, KeyError) as error:
         raise StateError(f"update-driver state failure: {type(error).__name__}") from error
     finally:
         if db is not None:
@@ -310,24 +325,24 @@ def _request(row: sqlite3.Row, root: Path) -> Request:
     try:
         identifier = row["id"]
         if not isinstance(identifier, str) or not re.fullmatch(r"[0-9a-f]{32}", identifier):
-            raise StateError("malformed request identifier")
+            raise UnrecoverableQueueError("malformed request identifier")
         spec = _spec(RequestSpec(**json.loads(row["spec"])))
         runner = _runner(TrustedRunner(**json.loads(row["runner"])))
         if row["state"] not in STATES:
-            raise StateError("malformed request state")
+            raise UnrecoverableQueueError("malformed request state")
         code = row["exit_code"]
         if code is not None and type(code) is not int:
-            raise StateError("malformed request exit status")
+            raise UnrecoverableQueueError("malformed request exit status")
         if (row["state"] == "completed") != (code is not None):
-            raise StateError("inconsistent request outcome")
+            raise UnrecoverableQueueError("inconsistent request outcome")
         for field in ("created_at", "started_at", "finished_at", "settled_at"):
             value = row[field]
             if value is None and field != "created_at":
                 continue
             if not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0:
-                raise StateError("malformed request timestamp")
+                raise UnrecoverableQueueError("malformed request timestamp")
         if row["error"] is not None and not isinstance(row["error"], str):
-            raise StateError("malformed request error")
+            raise UnrecoverableQueueError("malformed request error")
         kind = (
             row["settlement_kind"] if "settlement_kind" in row.keys()
             else ("kernel_restart" if row["settled_at"] is not None else None)
@@ -349,7 +364,7 @@ def _request(row: sqlite3.Row, root: Path) -> Request:
                 ))
             ))
         ):
-            raise StateError("malformed positive-settlement evidence")
+            raise UnrecoverableQueueError("malformed positive-settlement evidence")
         authority = row["recovery_authority"] if "recovery_authority" in row.keys() else None
         released: Any = row["released_at"] if "released_at" in row.keys() else None
         if (
@@ -362,23 +377,24 @@ def _request(row: sqlite3.Row, root: Path) -> Request:
                 or not math.isfinite(cast(float, released)) or cast(float, released) < 0
             ))
         ):
-            raise StateError("malformed recovery-authorization evidence")
+            raise UnrecoverableQueueError("malformed recovery-authorization evidence")
         expected = hashlib.sha256(
             (_json(_spec_document(spec)) + "\n" + _json(asdict(runner))).encode(),
         ).hexdigest()
         if row["identity"] != expected:
-            raise StateError("request identity does not match safe invocation")
+            raise UnrecoverableQueueError("request identity does not match safe invocation")
         return Request(
             identifier, spec, runner, row["state"], code, row["error"], row["created_at"],
             row["started_at"], row["finished_at"], root / f"{identifier}.log",
             row["boot_id"], row["settled_boot_id"], row["settled_at"], kind, authority, released,
         )
     except (ValueError, TypeError, InvalidRequestError) as error:
-        raise StateError("malformed durable request") from error
+        raise UnrecoverableQueueError("malformed durable request") from error
 
 
 UPDATE_AUTHORITY_CAPABILITY = authority.CAPABILITY
 QUEUED_NATIVE_WRITER_CAPABILITY = authority.QUEUED_NATIVE_WRITER_CAPABILITY
+MANUAL_CONTINUATION_CAPABILITY = "update-driver.manual-continuation/v1"
 current_authority = authority.current
 change_authority = authority.change
 
@@ -414,11 +430,18 @@ def enqueue(
 
                 try:
                     _reconcile_lost_owner(root)
-                except (InterruptedError, StateError):
-                    _continuation.continue_manual_state(root)
+                except (InterruptedError, UnrecoverableQueueError):
+                    _continuation.continue_manual_state(root, authority_held=True)
+                except StateError:
+                    try:
+                        foundation_state.read(root)
+                    except foundation_state.FoundationStateError:
+                        _continuation.continue_manual_state(root, authority_held=True)
+                    else:
+                        raise
                 else:
                     if _continuation.needs_manual_continuation(root):
-                        _continuation.continue_manual_state(root)
+                        _continuation.continue_manual_state(root, authority_held=True)
             else:
                 _reconcile_lost_owner(root)
         else:

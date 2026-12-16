@@ -487,3 +487,101 @@ def test_linux_native_foundation_reader_accepts_released_record_and_allows_begin
     assert result.returncode == 0, result.stdout + result.stderr
     assert "NATIVE_LINUX_PARITY_OK" in result.stdout
 
+
+def test_transient_sqlite_lock_timeout_never_archives_live_queue(
+    area: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = area / "locked"
+    create_queue_directory(root)
+    healthy = enqueue(RequestSpec("engine", cwd=str(area), repair=True), runner=_runner(area), root=root)
+    db_path = root / "queue.sqlite3"
+    before = db_path.read_bytes()
+
+    real_connect = sqlite3.connect
+
+    def locked_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr(sqlite3, "connect", locked_connect)
+    with pytest.raises(StateError):
+        core.current_authority(root=root, manual_continuation=True)
+    with pytest.raises(StateError):
+        enqueue(RequestSpec("engine", cwd=str(area), repair=True), runner=_runner(area), root=root)
+    monkeypatch.setattr(sqlite3, "connect", real_connect)
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
+    assert db_path.read_bytes() == before
+    assert status(healthy.id, root=root).state == "pending"
+
+
+def test_pristine_uncommitted_first_publication_queue_is_never_archived(area: Path) -> None:
+    root = area / "pristine"
+    create_queue_directory(root)
+    db_path = root / "queue.sqlite3"
+    # Empty newly created SQLite database before first CREATE TABLE commits.
+    with closing(sqlite3.connect(db_path)):
+        pass
+    assert db_path.exists()
+    assert not continuation.needs_pre_authority_retention(root)
+    assert not continuation.needs_manual_continuation(root)
+    assert not core.current_authority(root=root, manual_continuation=True).configured
+    continuation.continue_manual_state(root)
+    assert not (root / continuation.RETAINED_DIRECTORY).exists()
+    assert db_path.exists()
+    admitted = enqueue(
+        RequestSpec("engine", cwd=str(area), repair=True), runner=_runner(area), root=root,
+    )
+    assert status(admitted.id, root=root).state == "pending"
+
+
+def test_standalone_explicit_repair_normalizes_direct_writer_authority(area: Path) -> None:
+    root = area / "standalone"
+    create_queue_directory(root)
+    change_authority(
+        "standalone", root=root, timeout=1, verify_capabilities=lambda _d: True,
+    )
+    prior = enqueue(
+        RequestSpec("owning-plugin-provision", cwd=str(area), authority="standalone"),
+        runner=_runner(area), root=root,
+    )
+    with closing(sqlite3.connect(root / "queue.sqlite3")) as db, db:
+        db.execute(
+            "UPDATE requests SET state='interrupted',started_at=1,finished_at=2,error='crash' WHERE id=?",
+            (prior.id,),
+        )
+    executed: list[str] = []
+    # Empty authority="" must be normalized to "standalone" before refusal check.
+    result = run_explicit(
+        RequestSpec("owning-plugin-provision", cwd=str(area), repair=True),
+        runner=_runner(area), root=root, executor=lambda tx: _record(executed, tx),
+    )
+    assert executed == [result.id]
+    assert result.state == "completed" and result.exit_code == 0
+    assert result.spec.authority == "standalone"
+    assert not status(prior.id, root=root).unresolved
+    assert core.current_authority(root=root).mode == "standalone"
+
+
+def test_current_authority_manual_continuation_recovers_corrupt_unguarded_and_refuses_guarded(
+    area: Path,
+) -> None:
+    root = area / "corrupt-auth"
+    create_queue_directory(root)
+    db_path = root / "queue.sqlite3"
+    db_path.write_bytes(b"corrupt queue bytes")
+    with pytest.raises(StateError):
+        core.current_authority(root=root)
+    assert db_path.exists()
+    selected = core.current_authority(root=root, manual_continuation=True)
+    assert not selected.configured
+    assert not db_path.exists()
+    assert len(list((root / continuation.RETAINED_DIRECTORY).glob("queue-*"))) == 1
+
+    guarded_root = area / "guarded-corrupt-auth"
+    create_queue_directory(guarded_root)
+    change_authority(
+        "project", project="demo", root=guarded_root, timeout=1, verify_capabilities=lambda _d: True,
+    )
+    (guarded_root / "queue.sqlite3").write_bytes(b"corrupt guarded queue")
+    with pytest.raises(StateError):
+        core.current_authority(root=guarded_root, manual_continuation=True)
+    assert not (guarded_root / continuation.RETAINED_DIRECTORY).exists()

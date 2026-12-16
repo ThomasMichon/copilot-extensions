@@ -232,32 +232,48 @@ def _from_db(
         raise core.StateError("update authority state is unavailable or invalid") from error
 
 
-def current(*, root: Path | None = None, context: str = "", cwd: str = "") -> UpdateAuthority:
-    """Inspect one installation's mode without creating or changing state."""
+def current(
+    *, root: Path | None = None, context: str = "", cwd: str = "",
+    manual_continuation: bool = False,
+) -> UpdateAuthority:
+    """Inspect one installation's mode without creating or changing state unless manual continuation applies."""
     from . import core
 
     root = core._root(root)
     try:
         marker = guarded(root)
+        if manual_continuation and not marker:
+            from . import _continuation
+
+            if _continuation.needs_pre_authority_retention(root):
+                _continuation.continue_manual_state(root, allow_foundation=False)
         try:
             (root / "queue.sqlite3").lstat()
         except FileNotFoundError:
             if marker:
                 raise core.StateError("update authority database is missing")
             return UpdateAuthority()
-        with core._database(root, allow_pristine=True) as db:
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            selected_scope = (
-                _scope(context, root=root, cwd=cwd)
-                if version in (LEGACY_SCHEMA_VERSION, SCHEMA_VERSION) else ""
-            )
-            if version == LEGACY_SCHEMA_VERSION:
-                selected = _from_db(root, selected_scope, db, allow_incomplete=True)
-                if selected.mode == "project" and _legacy_project_reader(
-                    root, selected_scope, selected, db,
-                ):
-                    return selected
-            return _from_db(root, selected_scope, db)
+        try:
+            with core._database(root, allow_pristine=True) as db:
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                selected_scope = (
+                    _scope(context, root=root, cwd=cwd)
+                    if version in (LEGACY_SCHEMA_VERSION, SCHEMA_VERSION) else ""
+                )
+                if version == LEGACY_SCHEMA_VERSION:
+                    selected = _from_db(root, selected_scope, db, allow_incomplete=True)
+                    if selected.mode == "project" and _legacy_project_reader(
+                        root, selected_scope, selected, db,
+                    ):
+                        return selected
+                return _from_db(root, selected_scope, db)
+        except core.UnrecoverableQueueError:
+            if not manual_continuation or marker:
+                raise
+            from . import _continuation
+
+            _continuation.continue_manual_state(root, allow_foundation=False)
+            return current(root=root, context=context, cwd=cwd, manual_continuation=False)
     except (OSError, AuthorityError) as error:
         raise core.StateError("update authority state is unavailable or invalid") from error
 
@@ -323,7 +339,7 @@ def _selected_for_request(
 
     if db is None:
         if os.path.lexists(root / "queue.sqlite3"):
-            with core._database(root) as existing:
+            with core._database(root, allow_pristine=True) as existing:
                 return _selected_for_request(
                     root, spec, existing, allow_legacy_project=allow_legacy_project,
                 )
@@ -419,26 +435,29 @@ def _legacy_project_reader(
         raise core.StateError("update authority custody is unavailable or invalid") from error
 
 
-@contextmanager
-def submission(root: Path, spec: RequestSpec) -> Iterator[RequestSpec]:
+def normalize_submission(root: Path, spec: RequestSpec) -> RequestSpec:
     from . import core
 
     if not suite_request(spec):
-        yield spec
-        return
+        return spec
+    selected = _selected_for_request(root, spec)
+    if (
+        selected is not None and selected.configured and selected.mode == "standalone"
+        and spec.backend in _DIRECT_WRITER_BACKENDS and not spec.authority
+    ):
+        spec = replace(spec, authority="standalone")
+    reason = _refusal_for_selection(spec, selected)
+    if reason is not None:
+        raise core.StateError(reason)
+    return spec
+
+
+@contextmanager
+def submission(root: Path, spec: RequestSpec) -> Iterator[RequestSpec]:
     create_queue_directory(root)
     gate = _wait_operation(root / "authority.lock", time.monotonic() + 30, "update authority")
     try:
-        selected = _selected_for_request(root, spec)
-        if (
-            selected is not None and selected.configured and selected.mode == "standalone"
-            and spec.backend in _DIRECT_WRITER_BACKENDS and not spec.authority
-        ):
-            spec = replace(spec, authority="standalone")
-        reason = _refusal_for_selection(spec, selected)
-        if reason is not None:
-            raise core.StateError(reason)
-        yield spec
+        yield normalize_submission(root, spec)
     finally:
         gate.release()
 
