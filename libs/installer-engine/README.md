@@ -123,6 +123,19 @@ original hooks and clocks explicitly, preserving copied-entry and retained-helpe
 behavior. Both files ship through the same canonical installer inventory;
 the component adds no installer, launcher or lifecycle owner.
 
+`runtime_application_binstubs.py` generates relocatable slot-local `install`
+and application launchers. `install` runs through PATH `uv` with
+`--compile-bytecode` and a slot-scoped external `PYTHONPYCACHEPREFIX` under
+`<app_root>/cache/python/<slot>` (omitting `--compile-bytecode` only on Windows
+slot paths of 220+ characters where `uv`'s worker `cwd` would exceed
+`MAX_PATH`) so `.venv` bytecode is precompiled outside the immutable slot.
+Ordinary staged application launchers verify `uv.lock`, `.venv/pyvenv.cfg`, and
+the staged slot `.venv` interpreter, then execute that interpreter directly
+with `-I -X utf8 -X pycache_prefix=...` (no per-call `uv run`; PowerShell
+retains a `uv run --no-sync` fallback only for Windows executable paths of 250+
+characters). Ambient Python/UV variables including `PYTHONPYCACHEPREFIX` and
+`__PYVENV_LAUNCHER__` are cleared before dispatch.
+
 Applications may opt in with a Python `remove` entry point in their existing
 application declaration. Only their primary slot launcher routes `uninstall`
 to `install.py` under isolated, already available managed base Python, with

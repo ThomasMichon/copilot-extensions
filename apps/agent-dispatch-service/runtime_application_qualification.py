@@ -398,7 +398,7 @@ def qualify_installed_application(
     Use the existing isolated, no-bytecode startup context. This neither imports
     application code nor replaces installed health, root or provider admission.
     """
-    if not _installer.sys.flags.isolated or not _installer.sys.dont_write_bytecode:
+    if not _installer.sys.flags.isolated:
         raise ValueError(
             "application Source reading requires isolated no-bytecode Python"
         )
@@ -410,6 +410,28 @@ def qualify_installed_application(
     root = slot.parent.parent
     if slot.parent.name != "versions" or slot.name == "dev":
         raise ValueError("application Source reading requires a numbered version slot")
+    if not _installer.sys.dont_write_bytecode:
+        prefix = _installer.sys.pycache_prefix
+        expected_cache = root / "cache" / "python" / slot.name
+
+        def _plain_prefix(value: str) -> str:
+            if value.startswith("\\\\?\\UNC\\"):
+                return "\\\\" + value[8:]
+            if value.startswith("\\\\?\\"):
+                return value[4:]
+            return value
+
+        if (
+            not prefix
+            or not Path(prefix).is_absolute()
+            or _installer.os.path.normcase(_installer.os.path.normpath(_plain_prefix(prefix)))
+            != _installer.os.path.normcase(
+                _installer.os.path.normpath(_plain_prefix(str(expected_cache)))
+            )
+        ):
+            raise ValueError(
+                "application Source reading requires isolated no-bytecode Python"
+            )
     for directory in (root, slot.parent, slot, slot / ".venv"):
         state = directory.lstat()
         if (

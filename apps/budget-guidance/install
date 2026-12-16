@@ -2,16 +2,38 @@
 # installer-uv-selection: absolute/v1
 installer_uv="${COPILOT_INSTALLER_UV:-uv}"
 slot=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit
-unset UV_PROJECT UV_PROJECT_ENVIRONMENT UV_NO_SYNC UV_NO_PROJECT UV_WORKING_DIR UV_FROZEN PYTHONPATH PYTHONHOME VIRTUAL_ENV UV_PYTHON UV_PYTHON_PREFERENCE UV_MANAGED_PYTHON UV_NO_MANAGED_PYTHON
+unset UV_PROJECT UV_PROJECT_ENVIRONMENT UV_NO_SYNC UV_NO_PROJECT UV_WORKING_DIR UV_FROZEN PYTHONPATH PYTHONHOME VIRTUAL_ENV PYTHONPYCACHEPREFIX __PYVENV_LAUNCHER__ UV_PYTHON UV_PYTHON_PREFERENCE UV_MANAGED_PYTHON UV_NO_MANAGED_PYTHON
 if [ -z "${UV_CACHE_DIR:-}" ]; then
     root=$(CDPATH= cd -- "$slot/../.." && pwd) || exit
     UV_CACHE_DIR="$root/cache/uv"
 fi
+_slot_posix="$slot"
+_compile_arg=--compile-bytecode
+_pycache=""
+_slot_parent=$(basename -- "$(dirname -- "$_slot_posix")")
+case "$_slot_parent" in
+    [Vv][Ee][Rr][Ss][Ii][Oo][Nn][Ss])
+        _slot_ver=$(basename -- "$_slot_posix")
+        _cache_root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit
+        _pycache="$_cache_root/cache/python/$_slot_ver"
+        ;;
+esac
 if command -v cygpath >/dev/null 2>&1; then
-    _slot_posix="$slot"
     slot=$(cygpath -w "$slot") || exit
+    if [ "${#slot}" -ge 220 ]; then _compile_arg=""; fi
     _cache_abs=$(cygpath -wa "$UV_CACHE_DIR") || exit
     UV_CACHE_DIR=$(cygpath -w "$UV_CACHE_DIR") || exit
+    if [ -n "$_pycache" ]; then
+        _pycache=$(cygpath -w "$_pycache") || exit
+        case "$_pycache" in
+            \\\\[?]\\*) ;;
+            \\\\*)
+                _p=${_pycache#?}; _p=${_p#?}
+                _pycache='\\?\UNC\'"$_p"
+                ;;
+            *) _pycache='\\?\'"$_pycache" ;;
+        esac
+    fi
     _s="$slot"
     case "$_s" in
         \\\\[?]\\[Uu][Nn][Cc]\\*) _s="\\${_s#\\\\[?]\\[Uu][Nn][Cc]}" ;;
@@ -54,7 +76,11 @@ if command -v cygpath >/dev/null 2>&1; then
     fi
 fi
 export UV_CACHE_DIR
+if [ -n "$_pycache" ]; then
+    PYTHONPYCACHEPREFIX="$_pycache"
+    export PYTHONPYCACHEPREFIX
+fi
 if [ ! -f "$slot/uv.lock" ]; then
     "$installer_uv" lock --managed-python --project "$slot" || exit
 fi
-exec "$installer_uv" run --locked --no-dev --no-editable --link-mode hardlink --managed-python --project "$slot" python -I -X utf8 -B "$slot/install.py" "$@"
+exec "$installer_uv" run --locked --no-dev --no-editable --link-mode hardlink --managed-python ${_compile_arg:+"$_compile_arg"} --project "$slot" python -I -X utf8 -B "$slot/install.py" "$@"

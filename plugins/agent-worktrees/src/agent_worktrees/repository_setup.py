@@ -428,7 +428,11 @@ def _call(setup: Setup, mode: str) -> Outcome:
             "schema": "copilot-extensions.repository-setup-engine", "version": 1,
             "argv": [
                 environment[ENGINE_PYTHON], "-I",
-                *(["-B"] if sys.dont_write_bytecode else []),
+                *(
+                    ["-B"] if sys.dont_write_bytecode else
+                    ["-X", f"pycache_prefix={sys.pycache_prefix}"] if sys.pycache_prefix else
+                    []
+                ),
                 "-m", "agent_worktrees",
             ],
             "capabilities": {
