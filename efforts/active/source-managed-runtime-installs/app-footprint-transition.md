@@ -1262,30 +1262,68 @@ Known gaps _(agent-recommended)_:
   primary Windows host, plus live `worktree-manager update --detach --json`
   exit `0` on `selector=new` (`7205323422b0`), with active Copilot session
   and SSH service preserved throughout.
-- [ ] Fleet migration _(in progress; three zero-elevation Windows hosts
-  migrated to `selector=new` and soaking; five fleet-migration fixes landed
-  and promoted to `main` `863ca6ad93a0`: #16312 maintenance-admitted
-  `agent-index` stop/restart from `$HOME`, #16316 O(1) exclusion of disposable
-  `manager-source/` and `runtime-sources/` caches, #16324 exclusion of
-  transient project `telemetry/{spool,runtime,hook-runs}` subtrees and
-  `.mux-link-cache-*` temp files, #16326 classifying
-  `agent_worktrees.normalized_backend` as a hosted session, and #16331
-  preserving `agent-index` `["server", "store"]` host extras during
-  migration)_:
-  - **Three Windows hosts (migrated, `selector=new`):** primary dogfood host
-    (60+ hours soaking), second Windows host (all 13 non-SSH apps active,
-    33 live Copilot sessions and SSH preserved), and third Windows host
-    (`outcome: "applied"`, 1-second drain, 1m 43s copy, all 13 non-SSH apps
-    at `629c6e7f5d21`, 25 live Copilot sessions and SSH preserved).
-  - **Three Windows hosts with admin-owned scheduled tasks:** `quiesce` /
-    `--plan` refused safely on `O:BA` / `Highest`-privilege scheduled tasks
-    (Bridge and Dispatch tasks across the three hosts); unblock requires an
-    operator-elevated disable of those tasks before re-running `--plan` and
-    `--apply --detach`.
-  - **One WSL guest:** `footprint migrate` refused on an unregistered guest
-    identity; unblock requires registering the guest identity before migrating.
-  - **One Linux container host:** disk space is now free, but `update` requires
-    operator GitHub authentication for the adopted harness anchor plus `uv`
-    and `copilot` CLI on non-interactive `PATH`.
-  - **Remaining hosts:** one test host held by the operator; remaining hosts
-    have no `worktree-manager` installed or are unreachable over SSH.
+- [x] Fleet migration _(complete 2026-12-16: all 10/10 fleet hosts — 7 Windows
+  hosts including Windows ARM64 on uv-managed Python 3.12, plus 3 POSIX/WSL
+  hosts covering ARM64 WSL2, x86_64 WSL2, and x86_64 Linux container — are live
+  and verified on `selector=new` with rollback `--plan` `ready: true`, zero
+  live Copilot sessions stopped, and SSH preserved throughout)_:
+  - **Hardening fixes landed and promoted during the fleet wave:** #16312
+    (maintenance-admitted `agent-index` stop/restart from `$HOME`), #16316
+    (O(1) exclusion of disposable `manager-source/` and `runtime-sources/`),
+    #16324 (exclusion of transient project `telemetry/{spool,runtime,hook-runs}`
+    and `.mux-link-cache-*`), #16326 (classifying
+    `agent_worktrees.normalized_backend` as hosted), #16331 (preserving
+    `agent-index` `["server", "store"]` host extras), #16411 (excluding
+    disposable `managed-runtimes`/`mr` and `engine` trees), #16425 (automatic
+    pruning of disposable legacy runtime debris), #16434 (uv-managed Python
+    3.12 / `cpython@3.12.16` enabling binary-only ARM64 wheels), #16449 and
+    #16460 (stateless `agent_mcp` relative `--config` resolution via verified
+    process CWD + Windows venv trampolines), #16546 (activation ordering of
+    `agent-vault` after `agent-worktrees` when both activate together,
+    per-attempt `keep()` qualification after failed start callbacks, confirmed
+    missing-context Vault exit-3 skip without poisoning `unswitch()`, parsed
+    POSIX `agent-bridge` daemon classification, and `agent-pull-requests`
+    catalog coverage), and #16552 (bounded transient HTTP 429/5xx wheel-feed
+    retries with capped `Retry-After` and validated numeric HTTP status
+    propagation).
+
+### Trial self-maintenance loop and target auto-update architecture _(operator-directed, 2026-12-16)_
+
+With all 10 fleet hosts running on the unified application footprint, the
+remaining path to flipping the default and notifying downstream harness
+consumers has four explicit stages:
+
+- [ ] **Active trial reliability loop (in progress):** Host maintainers monitor
+  every new-footprint update across all 10 fleet hosts during soak. Any update
+  failure for any reason is diagnosed locally, filed as a tracked issue, and
+  dispatched for repair until consecutive fleet-wide update cycles complete
+  without manual intervention.
+- [ ] **Pre-switch-flip preflight hardening:** Land the remaining migration
+  preflight checks surfaced by the 10-host stock-take and design review:
+  1. Producer-aligned governed package-feed check (using the selected
+     producer's exact child environment and working directory, without printing
+     index URLs or weakening public-adopter paths).
+  2. Exact-pin `uv` Python capability probe (accepting a locally installed
+     exact interpreter or reporting when an older `uv` catalog lacks the pinned
+     platform build, without downloading or self-updating during `--plan`).
+  3. Volume-grouped disk-space floor check (state inventory plus staging
+     overhead, rechecked before copy).
+  4. Read-only WSL guest-identity preflight via the canonical guest resolver.
+- [ ] **Front-page README switch-flip (held on separate branches):** Clear,
+  self-evident **Install and Update** front-page `README.md` drafts are staged
+  on separate branches in `ThomasMichon/copilot-extensions`
+  (`docs/new-footprint-frontpage-readme-draft`) and the consuming harness
+  repository. Merge and flip the default only on explicit operator direction
+  once the trial loop proves the new-footprint install is healthy and
+  self-maintaining.
+- [ ] **Target end-state — fleet 2–4 hour self-promoted `dev` auto-update:**
+  Switch every machine in the operator's fleet onto Manager-owned automatic
+  updates (`worktree-manager automatic-updates` provider primitives +
+  `tools/local_promoted_footprint.py` constant-target self-promotion from
+  committed `origin/dev`) on a 2–4 hour interval, with transactional
+  `--restore` rollback and scheduled `--prune-only` retention.
+- [ ] **Target end-state — default pinned "blessed" release for consuming
+  harnesses:** Specify a pinned blessed `copilot-extensions` version in the
+  consuming harness repository's committed configuration so ordinary consumers
+  install and update to a verified release by default, while fleet hosts keep
+  their explicit local self-promoted `dev` override.
