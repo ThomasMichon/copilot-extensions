@@ -224,7 +224,7 @@ class _SessionHostReattachMixin:
                 # no prompt is written to the launch ahead of the owed cancel.
                 await cancel_owed(self, session, client, owed)
             publish(session, client=client, status=new_status)
-            self._clear_superseded_launch(rec.session_id)
+            self._note_adopted_launch(rec)
             self._db.update_session_status(
                 rec.session_id, new_status.value, time.time(), pid=session.pid,
             )

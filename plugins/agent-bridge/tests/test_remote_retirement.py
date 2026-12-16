@@ -1089,16 +1089,120 @@ async def test_idle_reap_and_end_read_durably_and_never_stop_a_readopted_host(
         assert manager.released == []
 
     # Once this daemon legitimately takes ownership again (reattach/claim),
-    # clearing the superseded state allows teardown of the owned Host.
+    # updating its adopted launch allows teardown of the owned Host.
     if fresh == "claimed":
-        manager._host_index.claim(
+        adopted = manager._host_index.claim(
             "s1", generation=manager._generation_id, owner_pid=999998,
             pid_alive=lambda _p: False,
         )
-    manager._clear_superseded_launch("s1")
+    else:
+        adopted = expected_durable
+    manager._note_adopted_launch(adopted)
     await _run_lifecycle_reap(manager, entry)
     assert len(far_side["commands"]) == 1 and _nonce_of(far_side["commands"][0])
     assert _other_writer(manager).get("s1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["idle_reap", "end_session"])
+@pytest.mark.parametrize("fresh", ["same_launch", "rebuilt", "claimed"])
+async def test_unrelated_session_admission_does_not_hide_readoption_before_first_attempt(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    entry: str, fresh: str,
+) -> None:
+    """An unrelated HostIndex.admit('s2') refreshes the cache without hiding s1's re-adoption."""
+    import time
+    from agent_bridge.session_status import SessionStatus
+
+    session = _session(manager)
+    session.status = SessionStatus.IDLE
+    manager._db.create_session("s1", "one", None, "/w", "codespace", "idle", time.time())
+    quiesced: list[str] = []
+
+    async def fake_quiesce(sess: Any, **_kwargs: Any) -> bool:
+        quiesced.append(sess.session_id)
+        return False
+
+    monkeypatch.setattr(manager, "_quiesce_session", fake_quiesce)
+    initial = _retiring(_record()) if fresh == "same_launch" else _record()
+    manager._host_index.register(initial)
+    manager._host_index.register(_record(session_id="s2", nonce="other-session"))
+    if fresh == "same_launch":
+        expected_durable = _record()
+        _other_writer(manager).register(expected_durable)
+    elif fresh == "rebuilt":
+        expected_durable = _record(created_at=2000.0)
+        _other_writer(manager).register(expected_durable)
+    else:
+        expected_durable = _other_writer(manager).claim(
+            "s1", generation="gen-other", owner_pid=999999, pid_alive=lambda _p: False,
+        )
+
+    # Unrelated session s2 runs a strict admission, refreshing the entire cache
+    # so index.get("s1") now holds expected_durable BEFORE s1's first stop/end.
+    assert await manager._admitted_record_off_loop("s2") is not None
+    assert manager._host_index.get("s1") == expected_durable
+
+    with pytest.raises(LaunchFencePendingError):
+        await _run_lifecycle_reap(manager, entry)
+
+    assert far_side["commands"] == []
+    assert quiesced == []
+    assert manager._sessions.get("s1") is session
+    assert session.status is SessionStatus.IDLE
+    assert _other_writer(manager).get("s1") == expected_durable
+    assert manager.released == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("predecessor", ["dead", "live", "replaced"])
+async def test_dormant_session_end_after_unclean_restart_recovers_only_dead_owner(
+    tmp_db: Any, tmp_path: Path, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    predecessor: str,
+) -> None:
+    """After an unclean restart, explicit end recovers a dead predecessor's unchanged claim."""
+    import os
+    import time
+    from agent_bridge.session_manager import SessionManager
+    from agent_bridge.session_status import SessionStatus
+
+    hosts_dir = tmp_path / "restart-hosts"
+    HostIndex.provision_root(hosts_dir)
+    owner_pid = os.getpid() if predecessor == "live" else 999999
+    prior = _record(owner_generation="gen-prior", owner_pid=owner_pid)
+    HostIndex(hosts_dir / "index.json").register(prior)
+
+    # Simulate a fresh daemon constructed after an unclean restart (loads prior
+    # from disk at HostIndex.__init__, skips dormant session during startup).
+    restarted = SessionManager(tmp_db, session_host_state_dir=str(hosts_dir))
+    released: list[str] = []
+    monkeypatch.setattr(restarted, "_release_launch_targets", released.append)
+    monkeypatch.setattr(restarted, "_kill_forward_sync", MagicMock())
+    session = _session(restarted)
+    session.status = SessionStatus.STOPPED
+    session.background_recovery_enabled = False
+    tmp_db.create_session("s1", "one", None, "/w", "codespace", "stopped", time.time())
+    monkeypatch.setattr(restarted, "_quiesce_session", AsyncMock(return_value=False))
+
+    if predecessor == "replaced":
+        replacement = _record(
+            created_at=2000.0, owner_generation="gen-prior", owner_pid=999999,
+        )
+        _other_writer(restarted).register(replacement)
+
+    if predecessor == "dead":
+        await restarted.end_session("s1")
+        assert len(far_side["commands"]) == 1 and _nonce_of(far_side["commands"][0])
+        assert _other_writer(restarted).get("s1") is None
+        assert "s1" not in restarted._sessions
+        return
+
+    for _attempt in range(2):
+        with pytest.raises(LaunchFencePendingError):
+            await restarted.end_session("s1")
+        assert far_side["commands"] == []
+        assert restarted._sessions.get("s1") is session
+        assert released == []
 
 
 @pytest.mark.asyncio

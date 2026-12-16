@@ -103,6 +103,7 @@ class HostIndex(_IndexCache):
         self._retiring_refusals: set[tuple[object, ...] | None] = set()
         if load:
             self._load()
+            self._seed_local_baselines()
 
     # -- persistence -------------------------------------------------------
     @classmethod
@@ -377,6 +378,7 @@ class HostIndex(_IndexCache):
                 record.owner_pid = existing.owner_pid
                 record.extra = _launch_posture_kept(existing, record)
             txn.records = {**txn.records, record.session_id: record}
+        self.set_local_baseline(record)
 
     def remove(self, session_id: str) -> bool:
         """Remove ``session_id``'s record; ``False`` when none was removed.
@@ -393,6 +395,8 @@ class HostIndex(_IndexCache):
                 self._refuse_retiring(current, "a removal")
                 return False
             txn.records = {sid: r for sid, r in txn.records.items() if sid != session_id}
+        if current is not None:
+            self._drop_local_baseline(session_id)
         return current is not None
 
     def _refuse_retiring(self, current: HostRecord, operation: str) -> None:
@@ -569,6 +573,9 @@ class HostIndex(_IndexCache):
                 replacement.resume_on_reattach = stored.resume_on_reattach
                 replacement.extra = stored.extra
                 remaining[session_id] = replacement
+                self.set_local_baseline(replacement)
+        if retire:
+            self._drop_local_baseline(session_id)
 
     def retire_matching(
         self, session_id: str, matches: Callable[[HostRecord], bool], *,
@@ -603,6 +610,7 @@ class HostIndex(_IndexCache):
                 self._refuse_retiring(current, "a removal")
                 return False
             self._commit(txn, {sid: r for sid, r in txn.read.items() if sid != session_id})
+        self._drop_local_baseline(session_id)
         return True
 
     def release_exited_local(
@@ -636,6 +644,7 @@ class HostIndex(_IndexCache):
             self._commit(
                 txn, {sid: r for sid, r in txn.read.items() if sid != expected.session_id},
             )
+        self._drop_local_baseline(expected.session_id)
         return True
 
     def set_resume_flag(self, session_id: str, value: bool) -> bool:
@@ -665,6 +674,8 @@ class HostIndex(_IndexCache):
             ]
             gone = {r.session_id for r in dead}
             txn.records = {sid: r for sid, r in txn.records.items() if sid not in gone}
+        for sid in gone:
+            self._drop_local_baseline(sid)
         return dead
 
     # -- generation-scoped claims (effort agent-bridge-unified-zdd-cutover,
@@ -725,6 +736,7 @@ class HostIndex(_IndexCache):
                 self._commit(txn, {**txn.read, session_id: rec})
         if acquired and on_acquired is not None:
             on_acquired(rec)
+        self.set_local_baseline(rec)
         return rec
 
     def release(self, session_id: str, generation: str, *, expected: HostRecord | None = None) -> bool:

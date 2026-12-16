@@ -53,9 +53,32 @@ class _IndexCache:
         # Rows the last lenient read could not decode, kept verbatim: they
         # are written back on every flush and fail every launch fence closed.
         self._undecodable: dict[str, Any] = {}
+        # Per-session launch baseline this HostIndex instance loaded, registered,
+        # claimed, or committed -- never overwritten by whole-file cache refreshes
+        # (``refresh`` / ``admit``), so an unrelated session's admission cannot
+        # hide a cross-writer re-adoption of another session's Host.
+        self._local_baselines: dict[str, HostRecord] = {}
         # Guards only the publication below (never held across IO).
         self._cache_lock = threading.Lock()
         self._generation = 0
+
+    def local_baseline(self, session_id: str) -> HostRecord | None:
+        """Return this instance's last known baseline for ``session_id``."""
+        with self._cache_lock:
+            return self._local_baselines.get(session_id)
+
+    def set_local_baseline(self, record: HostRecord) -> None:
+        """Record a launch this instance authored, claimed, or adopted."""
+        with self._cache_lock:
+            self._local_baselines[record.session_id] = record
+
+    def _drop_local_baseline(self, session_id: str) -> None:
+        with self._cache_lock:
+            self._local_baselines.pop(session_id, None)
+
+    def _seed_local_baselines(self) -> None:
+        with self._cache_lock:
+            self._local_baselines = dict(self._records)
 
     def _load_or_raise(
         self, *, require_file: bool = False, v2: bool = False,
