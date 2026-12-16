@@ -152,3 +152,52 @@ def test_reused_local_alias_names_across_functions_stay_scoped_and_terminate(
     problems = GUARD.verify(tmp_path)
     assert any("::first::Popen: unclassified" in problem for problem in problems)
     assert any("::second::fork: unclassified" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("body,expected_site", [
+    (
+        "import subprocess\n"
+        "def configure():\n"
+        "    global launch\n"
+        "    launch = subprocess.Popen\n"
+        "def go(argv):\n"
+        "    return launch(argv)\n",
+        "::go::Popen: unclassified",
+    ),
+    (
+        "def configure():\n"
+        "    global launch\n"
+        "    from subprocess import Popen as launch\n"
+        "def go(argv):\n"
+        "    return launch(argv)\n",
+        "::go::Popen: unclassified",
+    ),
+    (
+        "import subprocess\n"
+        "def outer(argv):\n"
+        "    launch = None\n"
+        "    def bind():\n"
+        "        nonlocal launch\n"
+        "        launch = subprocess.Popen\n"
+        "    bind()\n"
+        "    return launch(argv)\n",
+        "::outer::Popen: unclassified",
+    ),
+    (
+        "def outer(argv):\n"
+        "    launch = None\n"
+        "    class Helper:\n"
+        "        def bind(self):\n"
+        "            nonlocal launch\n"
+        "            from subprocess import Popen as launch\n"
+        "    def runner():\n"
+        "        return launch(argv)\n",
+        "::outer.runner::Popen: unclassified",
+    ),
+], ids=["global-assign", "global-import", "nonlocal-assign", "nonlocal-import-through-class"])
+def test_global_and_nonlocal_alias_bindings_propagate_to_declared_scope(
+    tmp_path: Path, body: str, expected_site: str,
+) -> None:
+    _write_repo(tmp_path, {"services/example/src/service.py": body})
+    problems = GUARD.verify(tmp_path)
+    assert any(expected_site in problem for problem in problems)

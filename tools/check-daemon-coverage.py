@@ -67,8 +67,39 @@ def python_sites(
         return Counter(), {}
     tree = ast.parse(text, filename=filename)
     scoped_aliases: dict[str, dict[str, str]] = {}
+    globals_by_scope: dict[str, set[str]] = {}
+    nonlocals_by_scope: dict[str, set[str]] = {}
+    local_defs: dict[str, set[str]] = {}
+    scope_kinds: dict[str, str] = {"": "module"}
+
+    def parent_scope(current_scope: str) -> str:
+        return current_scope.rsplit(".", 1)[0] if "." in current_scope else ""
+
+    def enclosing_function_scope(current_scope: str, identifier: str) -> str:
+        fallback = ""
+        prefix = parent_scope(current_scope)
+        while prefix:
+            if scope_kinds.get(prefix) == "function":
+                if not fallback:
+                    fallback = prefix
+                if identifier in local_defs.get(prefix, ()):
+                    return prefix
+            prefix = parent_scope(prefix)
+        return fallback
+
+    def binding_scope(current_scope: str, identifier: str) -> str:
+        if identifier in globals_by_scope.get(current_scope, ()):
+            return ""
+        if identifier in nonlocals_by_scope.get(current_scope, ()):
+            return enclosing_function_scope(current_scope, identifier)
+        return current_scope
 
     def resolve_alias(caller_scope: str, identifier: str) -> str:
+        if identifier in globals_by_scope.get(caller_scope, ()):
+            return scoped_aliases.get("", {}).get(identifier, identifier)
+        if identifier in nonlocals_by_scope.get(caller_scope, ()):
+            target_scope = enclosing_function_scope(caller_scope, identifier)
+            return scoped_aliases.get(target_scope, {}).get(identifier, identifier)
         prefix = caller_scope
         while True:
             bound = scoped_aliases.get(prefix)
@@ -76,7 +107,7 @@ def python_sites(
                 return bound[identifier]
             if not prefix:
                 return identifier
-            prefix = prefix.rsplit(".", 1)[0] if "." in prefix else ""
+            prefix = parent_scope(prefix)
 
     def api_name(value: ast.AST, caller_scope: str = "") -> str:
         node_type = type(value)
@@ -106,18 +137,36 @@ def python_sites(
             return value.args[1].value
         return ""
 
+    imports: list[tuple[str, str, str]] = []
     assigns: list[tuple[str, ast.Assign]] = []
     calls: list[tuple[str, ast.expr]] = []
     functions: dict[str, ast.AST] = {}
     scope: list[str] = []
+
+    def record_local_target(current_scope: str, target: ast.AST) -> None:
+        if type(target) is ast.Name:
+            assert isinstance(target, ast.Name)
+            local_defs.setdefault(current_scope, set()).add(target.id)
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for element in target.elts:
+                record_local_target(current_scope, element)
 
     def walk_node(node: ast.AST) -> None:
         node_type = type(node)
         if node_type is ast.FunctionDef or node_type is ast.AsyncFunctionDef:
             assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
             scope.append(node.name)
+            current = ".".join(scope)
+            scope_kinds[current] = "function"
+            params = local_defs.setdefault(current, set())
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                params.add(arg.arg)
+            if node.args.vararg is not None:
+                params.add(node.args.vararg.arg)
+            if node.args.kwarg is not None:
+                params.add(node.args.kwarg.arg)
             if collect_functions:
-                functions[".".join(scope)] = node
+                functions[current] = node
             for child in ast.iter_child_nodes(node):
                 walk_node(child)
             scope.pop()
@@ -125,22 +174,39 @@ def python_sites(
         if node_type is ast.ClassDef:
             assert isinstance(node, ast.ClassDef)
             scope.append(node.name)
+            scope_kinds[".".join(scope)] = "class"
             for child in ast.iter_child_nodes(node):
                 walk_node(child)
             scope.pop()
+            return
+        if node_type is ast.Global:
+            assert isinstance(node, ast.Global)
+            globals_by_scope.setdefault(".".join(scope), set()).update(node.names)
+            return
+        if node_type is ast.Nonlocal:
+            assert isinstance(node, ast.Nonlocal)
+            nonlocals_by_scope.setdefault(".".join(scope), set()).update(node.names)
             return
         if node_type is ast.ImportFrom:
             assert isinstance(node, ast.ImportFrom)
             current = ".".join(scope)
             for alias in node.names:
+                bound_name = alias.asname or alias.name
+                local_defs.setdefault(current, set()).add(bound_name)
                 if node.module == "uvicorn" and alias.name == "run":
-                    scoped_aliases.setdefault(current, {})[alias.asname or alias.name] = "uvicorn.run"
+                    imports.append((current, bound_name, "uvicorn.run"))
                 elif alias.name in APIS:
-                    scoped_aliases.setdefault(current, {})[alias.asname or alias.name] = alias.name
+                    imports.append((current, bound_name, alias.name))
             return
         if node_type is ast.Assign:
             assert isinstance(node, ast.Assign)
-            assigns.append((".".join(scope), node))
+            current = ".".join(scope)
+            for target in node.targets:
+                record_local_target(current, target)
+            assigns.append((current, node))
+        elif node_type is ast.AnnAssign:
+            assert isinstance(node, ast.AnnAssign)
+            record_local_target(".".join(scope), node.target)
         elif node_type is ast.Call:
             assert isinstance(node, ast.Call)
             calls.append((".".join(scope), node.func))
@@ -148,14 +214,21 @@ def python_sites(
             walk_node(child)
 
     walk_node(tree)
+    for current, names in local_defs.items():
+        names -= globals_by_scope.get(current, set())
+        names -= nonlocals_by_scope.get(current, set())
+    for import_scope, bound_name, api in imports:
+        target_scope = binding_scope(import_scope, bound_name)
+        scoped_aliases.setdefault(target_scope, {})[bound_name] = api
+
     def alias_state() -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]:
         return tuple(
             (key, tuple(sorted(mapping.items())))
             for key, mapping in sorted(scoped_aliases.items())
         )
 
-    # Resolve chained aliases per scope with guaranteed termination even on
-    # competing or cyclic assignments within the same scope.
+    # Resolve chained aliases per declared binding scope with guaranteed
+    # termination even on competing or cyclic assignments.
     seen_states = {alias_state()}
     for _ in range(len(assigns)):
         for assign_scope, assign in assigns:
@@ -163,7 +236,8 @@ def python_sites(
             if name in APIS:
                 for target in assign.targets:
                     if type(target) is ast.Name:
-                        scoped_aliases.setdefault(assign_scope, {})[target.id] = name
+                        target_scope = binding_scope(assign_scope, target.id)
+                        scoped_aliases.setdefault(target_scope, {})[target.id] = name
         state = alias_state()
         if state in seen_states:
             break
