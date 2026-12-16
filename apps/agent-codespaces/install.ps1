@@ -1,13 +1,13 @@
 $ErrorActionPreference = 'Stop'
 $slot = $PSScriptRoot
-foreach ($key in @('UV_PROJECT','UV_PROJECT_ENVIRONMENT','UV_NO_SYNC','UV_NO_PROJECT','UV_WORKING_DIR','UV_FROZEN','PYTHONPATH','PYTHONHOME','VIRTUAL_ENV','PYTHONPYCACHEPREFIX','__PYVENV_LAUNCHER__','UV_PYTHON','UV_PYTHON_PREFERENCE','UV_MANAGED_PYTHON','UV_NO_MANAGED_PYTHON')) {
+foreach ($key in @('UV_PROJECT','UV_PROJECT_ENVIRONMENT','UV_NO_SYNC','UV_NO_PROJECT','UV_WORKING_DIR','UV_FROZEN','UV_NO_CACHE','UV_LINK_MODE','PYTHONPATH','PYTHONHOME','VIRTUAL_ENV','PYTHONPYCACHEPREFIX','__PYVENV_LAUNCHER__','UV_PYTHON','UV_PYTHON_PREFERENCE','UV_MANAGED_PYTHON','UV_NO_MANAGED_PYTHON')) {
     Remove-Item "Env:$key" -ErrorAction SilentlyContinue
 }
 $slotNorm = $slot -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
 $slotRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($slotNorm))
 $cacheRoot = ''
-if ($env:UV_CACHE_DIR) {
-    $cacheNorm = $env:UV_CACHE_DIR -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
+if ($env:UV_CACHE_DIR -and $env:UV_CACHE_DIR.Trim()) {
+    $cacheNorm = $env:UV_CACHE_DIR.Trim() -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
     try {
         $baseDir = $PWD.ProviderPath
         $resolvedCache = if ($cacheNorm -match '^[A-Za-z]:' -or $cacheNorm -match '^[\\/]{2}') {
@@ -17,13 +17,43 @@ if ($env:UV_CACHE_DIR) {
         } else {
             [IO.Path]::GetFullPath([IO.Path]::Combine($baseDir, $cacheNorm))
         }
+        for ($hop = 0; $hop -lt 8; $hop++) {
+            $probe = $resolvedCache
+            $tail = ''
+            $rewritten = $false
+            while ($probe) {
+                if (Test-Path -LiteralPath $probe) {
+                    $item = Get-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+                    if ($item -and $item.LinkType -and $item.Target) {
+                        $linkTarget = [string](@($item.Target)[0]) -replace '^\\\?\?\\', '' -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
+                        if ($linkTarget) {
+                            $baseTarget = if ($linkTarget -match '^[A-Za-z]:' -or $linkTarget -match '^[\\/]{2}') {
+                                [IO.Path]::GetFullPath($linkTarget)
+                            } else {
+                                [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName($probe), $linkTarget))
+                            }
+                            $resolvedCache = if ($tail) { [IO.Path]::Combine($baseTarget, $tail) } else { $baseTarget }
+                            $rewritten = $true
+                            break
+                        }
+                    }
+                }
+                $parent = [IO.Path]::GetDirectoryName($probe)
+                if (-not $parent -or $parent -eq $probe) { break }
+                $leaf = [IO.Path]::GetFileName($probe)
+                $tail = if ($tail) { [IO.Path]::Combine($leaf, $tail) } else { $leaf }
+                $probe = $parent
+            }
+            if (-not $rewritten) { break }
+        }
         $cacheRoot = [IO.Path]::GetPathRoot($resolvedCache)
     } catch { $cacheRoot = '' }
 }
-if (-not $env:UV_CACHE_DIR -or ($slotRoot -match '^(?:[A-Za-z]:|\\\\)' -and (-not $cacheRoot -or ($cacheRoot -ine $slotRoot)))) {
+if (-not $env:UV_CACHE_DIR -or -not $env:UV_CACHE_DIR.Trim() -or ($slotRoot -match '^(?:[A-Za-z]:|\\\\)' -and (-not $cacheRoot -or ($cacheRoot -ine $slotRoot)))) {
     $root = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($slot))
     $env:UV_CACHE_DIR = [IO.Path]::Combine($root, 'cache', 'uv')
 }
+$env:UV_NO_CACHE = '0'
 $forwarded = @($args)
 if (Get-Variable PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue) {
     $PSNativeCommandArgumentPassing = 'Standard'

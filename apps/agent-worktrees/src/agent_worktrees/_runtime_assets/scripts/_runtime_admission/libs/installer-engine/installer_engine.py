@@ -60,6 +60,7 @@ from installer_source_build import (
 from installer_engine_health import (
     application_staging_environment as _application_staging_environment,
     application_uv_selection as application_uv_selection,
+    clamp_same_volume_uv_cache as clamp_same_volume_uv_cache,
     HealthRepairRequired as HealthRepairRequired,
     _PREPARE_INSTALLED_CHECK,
     verify_installed_inputs as verify_installed_inputs,

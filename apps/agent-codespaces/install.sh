@@ -2,10 +2,12 @@
 # installer-uv-selection: absolute/v1
 installer_uv="${COPILOT_INSTALLER_UV:-uv}"
 slot=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit
-unset UV_PROJECT UV_PROJECT_ENVIRONMENT UV_NO_SYNC UV_NO_PROJECT UV_WORKING_DIR UV_FROZEN PYTHONPATH PYTHONHOME VIRTUAL_ENV PYTHONPYCACHEPREFIX __PYVENV_LAUNCHER__ UV_PYTHON UV_PYTHON_PREFERENCE UV_MANAGED_PYTHON UV_NO_MANAGED_PYTHON
+unset UV_PROJECT UV_PROJECT_ENVIRONMENT UV_NO_SYNC UV_NO_PROJECT UV_WORKING_DIR UV_FROZEN UV_NO_CACHE UV_LINK_MODE PYTHONPATH PYTHONHOME VIRTUAL_ENV PYTHONPYCACHEPREFIX __PYVENV_LAUNCHER__ UV_PYTHON UV_PYTHON_PREFERENCE UV_MANAGED_PYTHON UV_NO_MANAGED_PYTHON
+_uv_cache_defaulted=""
 if [ -z "${UV_CACHE_DIR:-}" ]; then
     root=$(CDPATH= cd -- "$slot/../.." && pwd) || exit
     UV_CACHE_DIR="$root/cache/uv"
+    _uv_cache_defaulted=1
 fi
 _slot_posix="$slot"
 _compile_arg=--compile-bytecode
@@ -74,8 +76,32 @@ if command -v cygpath >/dev/null 2>&1; then
         root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit
         UV_CACHE_DIR=$(cygpath -w "$root/cache/uv") || exit
     fi
+else
+    if [ -z "$_uv_cache_defaulted" ]; then
+        _cp="$UV_CACHE_DIR"
+        case "$_cp" in
+            *[![:space:]]*)
+                while [ ! -e "$_cp" ] && [ "$_cp" != "/" ] && [ "$_cp" != "." ]; do
+                    _next=$(dirname -- "$_cp")
+                    [ "$_next" = "$_cp" ] && break
+                    _cp="$_next"
+                done
+                _slot_dev=$(stat -L -c "%d" -- "$_slot_posix" 2>/dev/null || stat -L -f "%d" -- "$_slot_posix" 2>/dev/null || true)
+                _cache_dev=$(stat -L -c "%d" -- "$_cp" 2>/dev/null || stat -L -f "%d" -- "$_cp" 2>/dev/null || true)
+                if [ -z "$_slot_dev" ] || [ -z "$_cache_dev" ] || [ "$_slot_dev" != "$_cache_dev" ]; then
+                    root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit
+                    UV_CACHE_DIR="$root/cache/uv"
+                fi
+                ;;
+            *)
+                root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit
+                UV_CACHE_DIR="$root/cache/uv"
+                ;;
+        esac
+    fi
 fi
-export UV_CACHE_DIR
+UV_NO_CACHE=0
+export UV_CACHE_DIR UV_NO_CACHE
 if [ -n "$_pycache" ]; then
     PYTHONPYCACHEPREFIX="$_pycache"
     export PYTHONPYCACHEPREFIX

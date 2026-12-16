@@ -10,7 +10,8 @@ _MODULE = re.compile(r"[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*")
 _ENVIRONMENT = re.compile(r"[A-Z][A-Z0-9_]*")
 _CLEAR = (
     "UV_PROJECT", "UV_PROJECT_ENVIRONMENT", "UV_NO_SYNC", "UV_NO_PROJECT",
-    "UV_WORKING_DIR", "UV_FROZEN", "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
+    "UV_WORKING_DIR", "UV_FROZEN", "UV_NO_CACHE", "UV_LINK_MODE",
+    "PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
     "PYTHONPYCACHEPREFIX", "__PYVENV_LAUNCHER__",
     "UV_PYTHON", "UV_PYTHON_PREFERENCE", "UV_MANAGED_PYTHON", "UV_NO_MANAGED_PYTHON",
 )
@@ -102,8 +103,8 @@ _PS_UV_CACHE_GUARD = (
     "$slotNorm = $slot -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', ''\n"
     "$slotRoot = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($slotNorm))\n"
     "$cacheRoot = ''\n"
-    "if ($env:UV_CACHE_DIR) {\n"
-    "    $cacheNorm = $env:UV_CACHE_DIR -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', ''\n"
+    "if ($env:UV_CACHE_DIR -and $env:UV_CACHE_DIR.Trim()) {\n"
+    "    $cacheNorm = $env:UV_CACHE_DIR.Trim() -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', ''\n"
     "    try {\n"
     "        $baseDir = $PWD.ProviderPath\n"
     "        $resolvedCache = if ($cacheNorm -match '^[A-Za-z]:' -or $cacheNorm -match '^[\\\\/]{2}') {\n"
@@ -113,22 +114,54 @@ _PS_UV_CACHE_GUARD = (
     "        } else {\n"
     "            [IO.Path]::GetFullPath([IO.Path]::Combine($baseDir, $cacheNorm))\n"
     "        }\n"
+    "        for ($hop = 0; $hop -lt 8; $hop++) {\n"
+    "            $probe = $resolvedCache\n"
+    "            $tail = ''\n"
+    "            $rewritten = $false\n"
+    "            while ($probe) {\n"
+    "                if (Test-Path -LiteralPath $probe) {\n"
+    "                    $item = Get-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue\n"
+    "                    if ($item -and $item.LinkType -and $item.Target) {\n"
+    "                        $linkTarget = [string](@($item.Target)[0]) -replace '^\\\\\\?\\?\\\\', '' -replace '^\\\\\\\\\\?\\\\UNC\\\\', '\\\\' -replace '^\\\\\\\\\\?\\\\', ''\n"
+    "                        if ($linkTarget) {\n"
+    "                            $baseTarget = if ($linkTarget -match '^[A-Za-z]:' -or $linkTarget -match '^[\\\\/]{2}') {\n"
+    "                                [IO.Path]::GetFullPath($linkTarget)\n"
+    "                            } else {\n"
+    "                                [IO.Path]::GetFullPath([IO.Path]::Combine([IO.Path]::GetDirectoryName($probe), $linkTarget))\n"
+    "                            }\n"
+    "                            $resolvedCache = if ($tail) { [IO.Path]::Combine($baseTarget, $tail) } else { $baseTarget }\n"
+    "                            $rewritten = $true\n"
+    "                            break\n"
+    "                        }\n"
+    "                    }\n"
+    "                }\n"
+    "                $parent = [IO.Path]::GetDirectoryName($probe)\n"
+    "                if (-not $parent -or $parent -eq $probe) { break }\n"
+    "                $leaf = [IO.Path]::GetFileName($probe)\n"
+    "                $tail = if ($tail) { [IO.Path]::Combine($leaf, $tail) } else { $leaf }\n"
+    "                $probe = $parent\n"
+    "            }\n"
+    "            if (-not $rewritten) { break }\n"
+    "        }\n"
     "        $cacheRoot = [IO.Path]::GetPathRoot($resolvedCache)\n"
     "    } catch { $cacheRoot = '' }\n"
     "}\n"
-    "if (-not $env:UV_CACHE_DIR -or ($slotRoot -match '^(?:[A-Za-z]:|\\\\\\\\)' -and (-not $cacheRoot -or ($cacheRoot -ine $slotRoot)))) {\n"
+    "if (-not $env:UV_CACHE_DIR -or -not $env:UV_CACHE_DIR.Trim() -or ($slotRoot -match '^(?:[A-Za-z]:|\\\\\\\\)' -and (-not $cacheRoot -or ($cacheRoot -ine $slotRoot)))) {\n"
     "    $root = [IO.Path]::GetDirectoryName([IO.Path]::GetDirectoryName($slot))\n"
     "    $env:UV_CACHE_DIR = [IO.Path]::Combine($root, 'cache', 'uv')\n"
     "}\n"
+    "$env:UV_NO_CACHE = '0'\n"
 )
 _CMD_UV_CACHE_GUARD = (
     'for %%I in ("%SLOT%\\..\\..") do set "_APP_ROOT=%%~fI"\r\n'
     'for %%B in ("%SLOT%") do set "_SLOT_DRV=%%~dB"\r\n'
     'set "_UV_DRV="\r\n'
+    'if defined UV_CACHE_DIR if "%UV_CACHE_DIR: =%"=="" set "UV_CACHE_DIR="\r\n'
     'if defined UV_CACHE_DIR for %%A in ("%UV_CACHE_DIR%") do set "_UV_DRV=%%~dA"\r\n'
     'if not defined UV_CACHE_DIR set "UV_CACHE_DIR=%_APP_ROOT%\\cache\\uv"\r\n'
     'if defined _UV_DRV if defined _SLOT_DRV if /I not "%_UV_DRV%"=="%_SLOT_DRV%" '
     'set "UV_CACHE_DIR=%_APP_ROOT%\\cache\\uv"\r\n'
+    'set "UV_NO_CACHE=0"\r\n'
     'set "_APP_ROOT="\r\n'
     'set "_SLOT_DRV="\r\n'
     'set "_UV_DRV="\r\n'
@@ -255,9 +288,11 @@ def slot_binstubs(
         'installer_uv="${COPILOT_INSTALLER_UV:-uv}"\n'
         'slot=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit\n'
         "unset " + " ".join(_CLEAR) + "\n"
+        '_uv_cache_defaulted=""\n'
         'if [ -z "${UV_CACHE_DIR:-}" ]; then\n'
         '    root=$(CDPATH= cd -- "$slot/../.." && pwd) || exit\n'
         '    UV_CACHE_DIR="$root/cache/uv"\n'
+        '    _uv_cache_defaulted=1\n'
         "fi\n"
         '_slot_posix="$slot"\n'
         '_compile_arg=--compile-bytecode\n'
@@ -308,8 +343,32 @@ def slot_binstubs(
         '        root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit\n'
         '        UV_CACHE_DIR=$(cygpath -w "$root/cache/uv") || exit\n'
         '    fi\n'
+        "else\n"
+        '    if [ -z "$_uv_cache_defaulted" ]; then\n'
+        '        _cp="$UV_CACHE_DIR"\n'
+        '        case "$_cp" in\n'
+        '            *[![:space:]]*)\n'
+        '                while [ ! -e "$_cp" ] && [ "$_cp" != "/" ] && [ "$_cp" != "." ]; do\n'
+        '                    _next=$(dirname -- "$_cp")\n'
+        '                    [ "$_next" = "$_cp" ] && break\n'
+        '                    _cp="$_next"\n'
+        '                done\n'
+        '                _slot_dev=$(stat -L -c "%d" -- "$_slot_posix" 2>/dev/null || stat -L -f "%d" -- "$_slot_posix" 2>/dev/null || true)\n'
+        '                _cache_dev=$(stat -L -c "%d" -- "$_cp" 2>/dev/null || stat -L -f "%d" -- "$_cp" 2>/dev/null || true)\n'
+        '                if [ -z "$_slot_dev" ] || [ -z "$_cache_dev" ] || [ "$_slot_dev" != "$_cache_dev" ]; then\n'
+        '                    root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit\n'
+        '                    UV_CACHE_DIR="$root/cache/uv"\n'
+        '                fi\n'
+        '                ;;\n'
+        '            *)\n'
+        '                root=$(CDPATH= cd -- "$_slot_posix/../.." && pwd) || exit\n'
+        '                UV_CACHE_DIR="$root/cache/uv"\n'
+        '                ;;\n'
+        '        esac\n'
+        '    fi\n'
         "fi\n"
-        "export UV_CACHE_DIR\n"
+        "UV_NO_CACHE=0\n"
+        "export UV_CACHE_DIR UV_NO_CACHE\n"
         'if [ -n "$_pycache" ]; then\n'
         '    PYTHONPYCACHEPREFIX="$_pycache"\n'
         '    export PYTHONPYCACHEPREFIX\n'

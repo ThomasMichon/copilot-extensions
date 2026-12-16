@@ -189,12 +189,17 @@ def _unchanged(
     allow_hardlinks: bool = False,
 ) -> os.stat_result:
     after = os.fstat(stream.fileno())
+    # Concurrent link/unlink on a shared cache inode updates POSIX ctime without mutating bytes.
+    key = (lambda info: _identity(info)[:4]) if allow_hardlinks else _identity
     changed = []
-    if _identity(after) != _identity(before):
+    if key(after) != key(before):
         changed.append("handle identity")
-    if os.name != "nt" and opened is not None and after.st_ctime_ns != opened.st_ctime_ns:
+    if (
+        not allow_hardlinks and os.name != "nt"
+        and opened is not None and after.st_ctime_ns != opened.st_ctime_ns
+    ):
         changed.append("handle change time")
-    if _identity(_ordinary(path, allow_hardlinks=allow_hardlinks)) != _identity(before):
+    if key(_ordinary(path, allow_hardlinks=allow_hardlinks)) != key(before):
         changed.append("path identity")
     if changed:
         raise WheelError("wheel snapshot input changed: " + ", ".join(changed))
