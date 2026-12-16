@@ -18,11 +18,9 @@ _CallableT = TypeVar("_CallableT", bound=Callable[..., Any])
 
 
 def __getattr__(name: str) -> Any:
-    if name in ("uvicorn", "asyncio"):
-        module = importlib.import_module(name)
-        globals()[name] = module
-        return module
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    if name not in ("uvicorn", "asyncio"):
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return globals().setdefault(name, importlib.import_module(name))
 
 
 class _DaemonDecorator(Protocol):
@@ -70,10 +68,8 @@ def _cmd_elevated(args: argparse.Namespace) -> None:
 
 def _cmd_session_host_agent(args: argparse.Namespace) -> None:
     from .session_host.agent_runner import run_agent_session_host
-
-    asyncio_mod = globals().get("asyncio") or importlib.import_module("asyncio")
     try:
-        asyncio_mod.run(
+        (globals().get("asyncio") or importlib.import_module("asyncio")).run(
             run_agent_session_host(
                 args.agent,
                 port=args.port,
@@ -437,13 +433,13 @@ def _run_start(
         from .windows_proactor import resilient_loop_factory
 
         config_kwargs["loop"] = resilient_loop_factory
-    uvicorn_mod = globals().get("uvicorn") or importlib.import_module("uvicorn")
-    config = uvicorn_mod.Config(app, **config_kwargs)
+    uv_mod = globals().get("uvicorn") or importlib.import_module("uvicorn")
+    config = uv_mod.Config(app, **config_kwargs)
     # Uvicorn's dictConfig closes existing handlers, so adopt the bounded
     # application writer only after that real configuration boundary.
     if logging_initializer is not None:
         logging_initializer()
-    server = uvicorn_mod.Server(config)
+    server = uv_mod.Server(config)
     app.state.uvicorn_server = server
 
     watchdog_kwargs: dict[str, Any] = {}

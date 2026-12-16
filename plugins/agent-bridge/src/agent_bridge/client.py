@@ -7,14 +7,13 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sys
 import urllib.error
 import urllib.parse
 import urllib.request
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, cast
 
+from .client_config import read_yaml_mapping_fast as _read_yaml_mapping_fast
 from .client_session_start import SessionStartClientMixin
 from .client_answers import AnswerClientMixin
 from .client_prompt import PromptClientMixin
@@ -153,57 +152,6 @@ class SseStream(Iterator[dict[str, Any]]):
             response.close()
 
 
-_SIMPLE_YAML_LINE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):[ \t]*(.*)$")
-_SIMPLE_YAML_UNQUOTED = re.compile(r"^[A-Za-z0-9_.:/+-]+$")
-
-
-def _read_yaml_mapping_fast(path: Path) -> dict[str, Any]:
-    """Read a flat YAML mapping without importing PyYAML when possible.
-
-    Falls back to ``yaml.safe_load`` for nested structures, anchors, inline
-    collections, multiline scalars, or comments after values.
-    """
-    text = path.read_text(encoding="utf-8")
-    result: dict[str, Any] = {}
-    for raw_line in text.splitlines():
-        stripped = raw_line.strip()
-        if not stripped or stripped.startswith("#"):
-            continue
-        if raw_line[0] in (" ", "\t", "-") or stripped in ("---", "..."):
-            import yaml
-
-            parsed = yaml.safe_load(text)
-            return parsed if isinstance(parsed, dict) else {}
-        match = _SIMPLE_YAML_LINE.match(raw_line)
-        if match is None:
-            import yaml
-
-            parsed = yaml.safe_load(text)
-            return parsed if isinstance(parsed, dict) else {}
-        key, raw_val = match.group(1), match.group(2).strip()
-        if not raw_val or raw_val in ("null", "~", "Null", "NULL"):
-            result[key] = None
-        elif raw_val in ("true", "True", "TRUE"):
-            result[key] = True
-        elif raw_val in ("false", "False", "FALSE"):
-            result[key] = False
-        elif len(raw_val) >= 2 and raw_val[0] == "'" and raw_val[-1] == "'" and "'" not in raw_val[1:-1]:
-            result[key] = raw_val[1:-1]
-        elif len(raw_val) >= 2 and raw_val[0] == '"' and raw_val[-1] == '"' and "\\" not in raw_val[1:-1] and '"' not in raw_val[1:-1]:
-            result[key] = raw_val[1:-1]
-        elif _SIMPLE_YAML_UNQUOTED.fullmatch(raw_val):
-            if re.fullmatch(r"-?[0-9]+", raw_val):
-                result[key] = int(raw_val)
-            else:
-                result[key] = raw_val
-        else:
-            import yaml
-
-            parsed = yaml.safe_load(text)
-            return parsed if isinstance(parsed, dict) else {}
-    return result
-
-
 class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, SessionStartClientMixin, CliModeClientMixin, LiveResultsClientMixin, SessionStopClientMixin, WorktreeRestartMixin, InventoryClientMixin, DrainClientMixin):
     """Sync HTTP client for the agent-bridge REST API."""
 
@@ -258,40 +206,18 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
 
     @classmethod
     def from_config(cls) -> BridgeClient:
-        """Build a client from the active agent-bridge config and auth files.
-
-        Fails clearly if the auth token is missing (unlike the server
-        path which auto-generates one). Avoids importing ``agent_bridge.config``
-        / ``agent_bridge.models`` (pydantic) unless already loaded so read-only
-        CLI startup stays lightweight.
-        """
+        """Build a client from the active agent-bridge config and auth files."""
         from .install_paths import default_port as _default_port, effective_config_dir
 
-        loaded_config = sys.modules.get("agent_bridge.config")
-        config_dir = (
-            getattr(loaded_config, "config_dir", effective_config_dir)
-            if loaded_config is not None
-            else effective_config_dir
-        )
-        loaded_models = sys.modules.get("agent_bridge.models")
-        default_port = (
-            getattr(loaded_models, "default_port", _default_port)
-            if loaded_models is not None
-            else _default_port
-        )
-
-        # Load config
-        cfg_dir = config_dir()
-        cfg_path = cfg_dir / "config.yaml"
-        port = default_port()
-        bind = "127.0.0.1"
-        data: dict[str, Any] = {}
+        loaded_cfg = sys.modules.get("agent_bridge.config")
+        config_dir = getattr(loaded_cfg, "config_dir", effective_config_dir) if loaded_cfg else effective_config_dir
+        loaded_mod = sys.modules.get("agent_bridge.models")
+        default_port = getattr(loaded_mod, "default_port", _default_port) if loaded_mod else _default_port
+        cfg_path = config_dir() / "config.yaml"
+        port, bind, data = default_port(), "127.0.0.1", {}
         if cfg_path.exists():
             try:
                 data = _read_yaml_mapping_fast(cfg_path)
-                # Port 0 is the dynamic sentinel (#694): treat as unset so the
-                # fallback stays default_port(); the routing table resolves the
-                # real (ephemeral) port below.
                 port = data.get("port") or port
                 bind = data.get("bind", bind)
             except Exception:
