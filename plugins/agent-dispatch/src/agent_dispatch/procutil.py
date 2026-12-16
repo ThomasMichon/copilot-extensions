@@ -323,10 +323,18 @@ def agent_pull_requests_launch_prefix() -> list[str] | None:
             return None
         from .peer_launch import launch_prefix
         return launch_prefix("agent-dispatch", install_dir(), explicit_context, "agent-pull-requests")
-    from .install_paths import sibling_install_dir
+    from .install_paths import sibling_install_dir, uses_application_install_dir
 
-    python = resolve_runtime_python(sibling_install_dir("agent-pull-requests"))
-    return [str(python), "-I", "-m", "agent_pull_requests"] if python is not None else None
+    own_root = install_dir()
+    root = sibling_install_dir("agent-pull-requests", own_root)
+    python = resolve_runtime_python(root)
+    if python is None:
+        return None
+    if uses_application_install_dir(own_root):
+        from ._app_sibling_launch import launch_prefix as app_launch_prefix
+
+        return app_launch_prefix(root, python, "agent_pull_requests", isolated=True)
+    return [str(python), "-I", "-m", "agent_pull_requests"]
 
 
 def sibling_absent(plugin_id: str) -> bool:
@@ -359,11 +367,16 @@ def _sibling_runtime_launch_prefix(
         from .peer_launch import launch_prefix
 
         return launch_prefix("agent-dispatch", install_dir(), explicit_context, plugin_id)
-    from .install_paths import sibling_install_dir
+    from .install_paths import sibling_install_dir, uses_application_install_dir
 
-    root = sibling_install_dir(plugin_id)
+    own_root = install_dir()
+    root = sibling_install_dir(plugin_id, own_root)
     py = resolve_runtime_python(root)
     if py is not None:
+        if uses_application_install_dir(own_root) and plugin_id == "agent-bridge":
+            from ._app_sibling_launch import launch_prefix as app_launch_prefix
+
+            return app_launch_prefix(root, py, module)
         return [str(py), "-m", module]
     if os.name != "nt":
         exe = shutil.which(path_command)

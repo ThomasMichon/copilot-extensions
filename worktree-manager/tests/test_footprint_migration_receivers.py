@@ -1588,7 +1588,7 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
     base = r"C:\Users\x\AppData\Roaming\uv\python\cpython-3.11\python.exe"
     supervisor = (
         f'"{base}" -m agent_dispatch supervise --supervisor-id '
-        "declared:agent-worker-pools@odsp-web-harness-local:general-task-worker"
+        "declared:agent-worker-pools@example-harness-local:general-task-worker"
     )
     coordinator = f'"{base}" -m agent_dispatch serve --host 127.0.0.1 --port 9847'
     envs: dict[int, Mapping[str, str]] = {
@@ -1604,6 +1604,18 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
             "HOME": str(home),
             "AGENT_DISPATCH_RUN_DIR": str(tmp_path / "external-run"),
         },
+        # Tilde-prefixed override expands against the observed process's home.
+        47693: {
+            "USERPROFILE": str(home),
+            "HOME": str(home),
+            "AGENT_DISPATCH_INSTALL_DIR": "~/.agent-dispatch",
+        },
+        # App-slot launch without explicit AGENT_DISPATCH_INSTALL_DIR targets app, never legacy.
+        47694: {
+            "USERPROFILE": str(home),
+            "HOME": str(home),
+            "VIRTUAL_ENV": str(app / "versions" / "0.28.18-dev1" / ".venv"),
+        },
     }
     reader: services.EnvReader = lambda proc: envs.get(proc.pid)
 
@@ -1612,8 +1624,10 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
     assert legacy_writes(process(supervisor, exe=base, pid=47689))
     assert legacy_writes(process(supervisor, exe=base, pid=47691))
     assert legacy_writes(process(supervisor, exe=base, pid=47692))
+    assert legacy_writes(process(supervisor, exe=base, pid=47693))
     assert not legacy_writes(process(supervisor, exe=base, pid=32512))
     assert not legacy_writes(process(supervisor, exe=base, pid=47690))
+    assert not legacy_writes(process(supervisor, exe=base, pid=47694))
     assert not legacy_writes(process(supervisor, exe=base, pid=99999))
     # Routing-record matching for Dispatch verifies process_start_time when recorded.
     assert legacy_writes(ProcessInfo(47695, None, base, coordinator, started=5555))
@@ -1622,9 +1636,11 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
     app_writes = services.state_writers([app], env_reader=reader)
     assert app_writes(process(supervisor, exe=base, pid=32512))
     assert app_writes(process(supervisor, exe=base, pid=47691))
+    assert app_writes(process(supervisor, exe=base, pid=47694))
     assert not app_writes(process(supervisor, exe=base, pid=47688))
     assert not app_writes(process(supervisor, exe=base, pid=47689))
     assert not app_writes(process(supervisor, exe=base, pid=47692))
+    assert not app_writes(process(supervisor, exe=base, pid=47693))
 
 
 def test_lifecycle_verbs_drop_every_footprint_pinned_runtime_location() -> None:

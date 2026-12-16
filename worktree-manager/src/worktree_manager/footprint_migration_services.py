@@ -258,6 +258,31 @@ def _env_value(env: Mapping[str, str], name: str) -> str:
     return ""
 
 
+def _expand_process_home(raw: str, home: str) -> str:
+    if raw == "~":
+        return home
+    if raw.startswith(("~/", "~\\")):
+        return os.path.join(home, raw[2:])
+    return raw
+
+
+_APP_SLOT_ROOT = re.compile(r"^(.*?[/\\]apps[/\\]agent-dispatch)[/\\]versions[/\\]", re.IGNORECASE)
+
+
+def _dispatch_app_slot_root(process: ProcessInfo, env: Mapping[str, str]) -> str | None:
+    for candidate in (
+        _env_value(env, "VIRTUAL_ENV"),
+        process.exe or "",
+        *(process.argv[:1] if process.argv else ()),
+    ):
+        if not candidate:
+            continue
+        match = _APP_SLOT_ROOT.match(candidate.strip("\"'"))
+        if match:
+            return match.group(1)
+    return None
+
+
 def _dispatch_env_matches(
     process: ProcessInfo, dispatch_roots: Sequence[Path], reader: EnvReader,
 ) -> bool:
@@ -265,15 +290,18 @@ def _dispatch_env_matches(
     if env is None:
         return False
     patterns = [_root_pattern(root) for root in dispatch_roots]
+    home = _env_value(env, "USERPROFILE" if os.name == "nt" else "HOME") or str(Path.home())
     run_dir = _env_value(env, "AGENT_DISPATCH_RUN_DIR")
-    if run_dir and _under(run_dir, patterns):
+    if run_dir and _under(_expand_process_home(run_dir, home), patterns):
         return True
     install = _env_value(env, "AGENT_DISPATCH_INSTALL_DIR")
     if install:
-        return _under(install, patterns)
+        return _under(_expand_process_home(install, home), patterns)
     if _env_value(env, "COPILOT_EXTENSIONS_CONTEXT"):
         return False
-    home = _env_value(env, "USERPROFILE" if os.name == "nt" else "HOME") or str(Path.home())
+    slot_root = _dispatch_app_slot_root(process, env)
+    if slot_root is not None:
+        return _under(slot_root, patterns)
     legacy = str(Path(home) / ".agent-dispatch")  # marketplace-isolation: allow legacy-compatibility
     return _under(legacy, patterns)
 

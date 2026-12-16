@@ -247,7 +247,7 @@ def _registered_supervisor_roots(
                 or ntpath.normcase(ntpath.abspath(recorded_root)) != root
             ):
                 continue
-        elif not _under_install_root(recorded_root, install_dir):
+        elif not _under_install_root(recorded_root, root):
             continue
         if record.get("birth") != "windows:" + candidate.start_time:
             continue
