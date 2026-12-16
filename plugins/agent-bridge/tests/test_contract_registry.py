@@ -705,8 +705,10 @@ def test_health_fixture_matches_route_serialization(
     # separately, then compare the rest of "slot" (and the whole body) exactly.
     actual_slot = actual.pop("slot")
     expected_slot = expected.pop("slot")
-    assert isinstance(actual_slot["pid"], int)
-    assert actual_slot == {**expected_slot, "pid": actual_slot["pid"]}
+    assert type(actual_slot["pid"]) is int
+    assert json.dumps(actual_slot, sort_keys=True) == json.dumps(
+        {**expected_slot, "pid": actual_slot["pid"]}, sort_keys=True,
+    )
     assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
