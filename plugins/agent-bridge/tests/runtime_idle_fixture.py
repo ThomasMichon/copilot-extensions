@@ -47,6 +47,7 @@ def capture_runtime(
     }
     manager = session_manager_from_config(
         db, config, read_only_rehydrate=True,
+        private_legacy_runtime=True,
         captured_sessions=SessionSnapshot(1, "metadata-events-native-host-observations-v1", []),
     )
     resolver = AgentResolver({"actual": AgentConfig("actual")}, {})

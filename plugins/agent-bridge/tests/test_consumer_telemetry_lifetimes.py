@@ -319,6 +319,7 @@ async def test_candidate_lifetime_settles_optional_writer(
     )
     manager = session_manager_from_config(
         db, cfg, session_host_state_dir=str(tmp_path / "hosts"),
+        read_only_rehydrate=True, private_legacy_runtime=True,
     )
     resolver = AgentResolver({}, {})
     manager.set_resolver(resolver)
