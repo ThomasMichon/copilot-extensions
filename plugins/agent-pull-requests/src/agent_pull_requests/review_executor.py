@@ -119,10 +119,15 @@ def _expected_discussions(
             expected[thread_id]["lastUpdatedDate"] = actual[thread_id]["lastUpdatedDate"]
         else:
             expected[thread_id].pop("lastUpdatedDate", None)
+    from agent_worktrees.providers import azure_owned_review
     from agent_worktrees.providers.azure_observation import identity as native_identity, property_value, thread_evidence
-    from agent_worktrees.providers.azure_owned_review import ADO_VERDICT_VOTES
+    verdict_votes: dict[str, int] = getattr(
+        azure_owned_review,
+        "ADO_VERDICT_VOTES",
+        {"APPROVED": 10, "CHANGES_REQUESTED": -10},
+    )
     votes = Counter(
-        ADO_VERDICT_VOTES[action["verdict"]]
+        verdict_votes[action["verdict"]]
         for action, state in zip(operation["intent"]["actions"], operation["actions"])
         if action["kind"] == "verdict" and state["state"] == "confirmed"
     )
