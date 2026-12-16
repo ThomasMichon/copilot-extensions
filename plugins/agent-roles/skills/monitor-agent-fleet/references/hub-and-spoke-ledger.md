@@ -114,6 +114,16 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   outbound claims conservatively while reporting `inbound` counts separately.
 - `checkpoint render` (`< 2 KB` default) and `tracker render` (`< 15 KB`
   default) enforce strict UTF-8 byte ceilings.
+- `tick digest` (`< 2 KB` default, `--since-sweep <id>`, `--full`, `--json`)
+  runs at the start of every recurring tick so each tick stays as cheap as
+  possible: it bubbles up **Attention** items (waste/unknown worktrees, open or
+  blocked non-main threads, open steers, unreviewed dormant worktrees) and
+  **Change From Last Time** deltas (cross-timezone comparison against the
+  baseline sweep) above the fold, emits compact **Below the Fold** discovery
+  counts and O(1) drill-down handles so nothing is overlooked, and supports
+  `tick digest --full` to assemble the complete un-truncated audit picture on
+  demand. Delegate deeper investigation of flagged deltas to a bounded cheaper
+  sub-agent rather than dumping raw tables into the coordinator's context.
 
 **Compact rollover checkpoint (`< 2 KB`):** keep `checkpoint.md` strictly under
 2 KB — storing only the ledger location, charter revision, open thread IDs,

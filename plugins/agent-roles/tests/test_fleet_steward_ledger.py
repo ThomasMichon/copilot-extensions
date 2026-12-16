@@ -523,3 +523,91 @@ def test_triage_status_round_trip_filter_and_legacy_db_migration(
         writer.rollback()
     finally:
         writer.close()
+
+
+def test_tick_digest_above_fold_delta_cross_tz_and_full_audit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "tick.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        store.upsert_worktree(
+            conn, "host-a-ok-1001", host="host-a", disposition="running",
+            triage_status="aligned", brief="steady", updated_at="2026-12-16T08:00:00+00:00",
+        )
+        store.upsert_worktree(
+            conn, "host-a-old-1002", host="host-a", disposition="dormant",
+            triage_status="unreviewed", brief="legacy dormant", updated_at="2026-12-16T08:00:00+00:00",
+        )
+        store.upsert_thread(
+            conn, thread_id="T-main", kind="main", origin="op", owner="steward",
+            status="open", next_check="30m", exit_criterion="indefinite",
+        )
+        store.upsert_thread(
+            conn, thread_id="T-soak", kind="charter", origin="op", owner="d853",
+            status="open", next_check="next sweep", exit_criterion="48h clean",
+        )
+        store.upsert_thread(
+            conn, thread_id="T-gate", kind="side-quest", origin="op", owner="operator",
+            status="waiting", next_check="on reply", exit_criterion="operator decision",
+        )
+        store.add_grant_hold(
+            conn, grant_id="h-1", target_or_class="fleet", kind="hold",
+            verbatim_text="Keep hold", origin_ref="op-1", created_at="2026-12-16T08:00:00+00:00",
+        )
+        conn.execute("UPDATE threads SET updated_at = '2026-12-16T08:00:00+00:00'")
+        conn.execute("UPDATE grants_holds SET updated_at = '2026-12-16T08:00:00+00:00'")
+        # Sweep #1 recorded with local -08:00 offset (= 2026-12-16T08:30:00+00:00 UTC).
+        conn.execute(
+            """
+            INSERT INTO sweeps (at, host_coverage_json, deltas_json, healthy_streak, coverage_gaps_count, waste_count, cadence)
+            VALUES ('2026-12-16T00:30:00-08:00', '{}', '[]', 5, 0, 0, '30m')
+            """
+        )
+        conn.commit()
+        # Mutate a worktree AFTER Sweep #1 in UTC (+00:00) to verify cross-TZ delta comparison.
+        store.upsert_worktree(
+            conn, "host-a-bad-1003", host="host-a", disposition="waste",
+            triage_status="aligned", blocker="looping", updated_at="2026-12-16T08:45:00+00:00",
+        )
+    finally:
+        conn.close()
+
+    # Compact default digest: strictly <= 2048 bytes, surfaces waste/open thread/unreviewed dormant + delta.
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["full"] is False
+    assert res["bytes"] <= 2048
+    assert res["baseline_sweep_id"] == 1
+    assert res["delta_counts"]["worktrees"] == 1
+    md = res["markdown"]
+    assert "ALERT `1003`" in md
+    assert "THREAD `T-soak`" in md
+    assert "TRIAGE NEEDED (1 unreviewed dormant): `1002`" in md
+    assert "THREAD `T-main`" not in md  # standing T-main stays below the fold
+    assert "## Below the Fold" in md
+    assert "tick digest --full" in md
+
+    # Tight byte cap strictly enforced, and Below the Fold stays pinned when budget allows.
+    assert cli.main(["--db", str(db), "tick", "digest", "--max-bytes", "350", "--json"]) == 0
+    tight = json.loads(capsys.readouterr().out)
+    assert tight["bytes"] <= 350
+
+    assert cli.main(["--db", str(db), "tick", "digest", "--max-bytes", "700", "--json"]) == 0
+    pinned = json.loads(capsys.readouterr().out)
+    assert pinned["bytes"] <= 700
+    assert "## Below the Fold" in pinned["markdown"]
+
+    # Full on-demand audit includes waiting threads, T-main, holds, and all non-finalized worktrees.
+    assert cli.main(["--db", str(db), "tick", "digest", "--full", "--json"]) == 0
+    full_res = json.loads(capsys.readouterr().out)
+    assert full_res["full"] is True
+    assert full_res["max_bytes"] is None
+    assert "T-gate" in full_res["markdown"]
+    assert "T-main" in full_res["markdown"]
+    assert "`h-1`" in full_res["markdown"]
+    assert "`1001`" in full_res["markdown"]
+
+    # Unknown --since-sweep exits non-zero cleanly.
+    assert cli.main(["--db", str(db), "tick", "digest", "--since-sweep", "999"]) == 2
+    capsys.readouterr()

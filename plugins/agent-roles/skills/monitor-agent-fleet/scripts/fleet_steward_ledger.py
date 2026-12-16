@@ -50,6 +50,7 @@ from fleet_steward_reports import (  # noqa: E402
     render_checkpoint,
     render_tracker_summary,
 )
+from fleet_steward_tick import render_tick_digest  # noqa: E402
 from fleet_steward_store import (  # noqa: E402
     add_grant_hold,
     build_decision_packet,
@@ -258,6 +259,17 @@ def build_parser() -> argparse.ArgumentParser:
     tr_ren.add_argument("--issue", default="")
     tr_ren.add_argument("--max-bytes", type=int, default=DEFAULT_TRACKER_MAX_BYTES)
     tr_ren.add_argument("--include-finalized", action="store_true")
+
+    tk = sub.add_parser("tick", help="Cheap above-the-fold tick digest and full on-demand audit")
+    tk_sub = tk.add_subparsers(dest="tk_cmd", required=True)
+    tk_dig = tk_sub.add_parser(
+        "digest",
+        parents=[common],
+        help="Emit byte-bounded attention + change-from-last-time + below-the-fold summary (or --full audit)",
+    )
+    tk_dig.add_argument("--since-sweep", type=int, default=None, help="Compare deltas against an explicit sweep ID")
+    tk_dig.add_argument("--max-bytes", type=int, default=DEFAULT_CHECKPOINT_MAX_BYTES)
+    tk_dig.add_argument("--full", action="store_true", help="Assemble the complete un-truncated audit picture on demand")
 
     cl = sub.add_parser("claims", help="Read-only outbound claim sweep planner")
     cl_sub = cl.add_subparsers(dest="cl_cmd", required=True)
@@ -496,6 +508,15 @@ def main(argv: list[str] | None = None) -> int:
                     include_finalized=args.include_finalized,
                 )
                 _emit({"bytes": len(text.encode("utf-8")), "markdown": text}, args.as_json, text)
+                return 0
+            if args.command == "tick" and args.tk_cmd == "digest":
+                result = render_tick_digest(
+                    conn,
+                    since_sweep_id=args.since_sweep,
+                    max_bytes=args.max_bytes,
+                    full=args.full,
+                )
+                _emit(result, args.as_json, result["markdown"])
                 return 0
             if args.command == "export":
                 _emit(export_ledger(conn), args.as_json)
