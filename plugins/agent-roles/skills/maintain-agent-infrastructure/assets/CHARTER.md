@@ -72,6 +72,11 @@ stricter owner gate; a charter entry alone is not consent.
 - Source/read/time/resource/spend bounds and unchanged/error backoff: `<limits>`.
 - One existing observation/wake owner, cadence and actual handles/cursors:
   `<native watch/events/schedule, or unavailable>`.
+- Durable cross-worktree SQLite ledger and 3-layer checklist overlays
+  ([checklist and ledger guide](../references/checklist-and-ledger.md)):
+  - Ledger path: `<default ~/.copilot-extensions/maintainer/<host>.sqlite3>`.
+  - Active layers: `<base checklist-base.json + harness addendum + knowledge addendum>`.
+  - Adaptive check tiers and bounded renders: `<Tier 1/2/3 intervals; <2 KiB checkpoint.md, <15 KiB rolling-summary.md, newest-first ledger.md; zero pre-existing dismissal; assigned_agent and commission_status tracked on every open action item>`.
 - Topology role ID/scope/minimum qualified coverage and expected versus
   accepted complete charter: `<existing assignment/materialization references>`.
 
