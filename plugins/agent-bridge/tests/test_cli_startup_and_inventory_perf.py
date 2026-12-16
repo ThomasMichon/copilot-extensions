@@ -12,7 +12,8 @@ from typing import Any
 
 import pytest
 
-from agent_bridge.client import BridgeClient, _read_yaml_mapping_fast
+from agent_bridge.client import BridgeClient
+from agent_bridge.client_config import read_yaml_mapping_fast as _read_yaml_mapping_fast
 from agent_bridge.routes import worktree_inventory
 
 

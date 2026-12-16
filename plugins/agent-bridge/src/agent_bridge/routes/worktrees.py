@@ -312,7 +312,12 @@ class WorktreeDiscoveryCache:
             # without disturbing sleep-monkeypatching tests.
             loop = asyncio.get_running_loop()
             turn: asyncio.Future[None] = loop.create_future()
-            loop.call_soon(lambda: not turn.done() and turn.set_result(None))
+
+            def _complete_turn() -> None:
+                if not turn.done():
+                    turn.set_result(None)
+
+            loop.call_soon(_complete_turn)
             await turn
         self._sync_sources(self._resolver if self._resolver is not None else resolver)
         if resolver is None or not self._refresh.current(epoch):
