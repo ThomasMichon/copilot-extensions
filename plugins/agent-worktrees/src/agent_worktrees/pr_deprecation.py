@@ -49,10 +49,11 @@ DEPRECATED_PR_WATCH_SUBVERBS: dict[str, tuple[str, str]] = {
 }
 
 #: ``pr <subverb>`` namespace -> ``(display_old, agent_pull_requests_verb)``.
+#: ``pr watch`` is handled separately so its nested subverb resolves through
+#: :data:`DEPRECATED_PR_WATCH_SUBVERBS`.
 DEPRECATED_PR_NAMESPACE_SUBVERBS: dict[str, tuple[str, str]] = {
     "create": ("pr create", "create"),
     "status": ("pr status", "status"),
-    "watch": ("pr watch", "wait"),
     "merge": ("pr merge", "merge"),
     "complete": ("pr complete", "complete"),
     "ready": ("pr ready", "ready"),
@@ -92,6 +93,11 @@ def resolve_deprecated_pr_command(args: Sequence[str]) -> tuple[str, str] | None
     if head == "pr-watch" and len(args) >= 2:
         return DEPRECATED_PR_WATCH_SUBVERBS.get(args[1])
     if head == "pr" and len(args) >= 2:
+        if args[1] == "watch":
+            if len(args) >= 3 and args[2] in DEPRECATED_PR_WATCH_SUBVERBS:
+                _, replacement = DEPRECATED_PR_WATCH_SUBVERBS[args[2]]
+                return f"pr watch {args[2]}", replacement
+            return None
         return DEPRECATED_PR_NAMESPACE_SUBVERBS.get(args[1])
     return None
 

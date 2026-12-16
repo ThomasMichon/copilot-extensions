@@ -37,7 +37,11 @@ from agent_worktrees import pr_deprecation, tracking
         (["pr-watch", "diff", "owner/repo", "7"], "pr-watch diff", "diff"),
         (["pr", "create", "--json"], "pr create", "create"),
         (["pr", "status", "--json"], "pr status", "status"),
-        (["pr", "watch", "owner/repo", "7"], "pr watch", "wait"),
+        (["pr", "watch", "wait", "owner/repo", "7"], "pr watch wait", "wait"),
+        (["pr", "watch", "cursor", "owner/repo", "7"], "pr watch cursor", "cursor"),
+        (["pr", "watch", "status", "owner/repo", "7"], "pr watch status", "status"),
+        (["pr", "watch", "threads", "owner/repo", "7"], "pr watch threads", "threads"),
+        (["pr", "watch", "diff", "owner/repo", "7"], "pr watch diff", "diff"),
         (["pr", "merge", "7", "--now"], "pr merge", "merge"),
         (["pr", "complete", "--json"], "pr complete", "complete"),
         (["pr", "ready", "--json"], "pr ready", "ready"),
@@ -79,6 +83,10 @@ def test_resolve_deprecated_pr_command_matches_author_verbs(
         ["pr-watch", "stop", "--notify", "me"],
         ["pr-watch", "ownerstatus", "--json"],
         ["pr-watch", "16266", "--json"],
+        ["pr", "watch"],
+        ["pr", "watch", "snapshot", "owner/repo", "7", "--json"],
+        ["pr", "watch", "population", "--contract", "--json"],
+        ["pr", "watch", "inventory", "--json"],
         ["create-pr", "--help"],
         ["pr-status", "-h"],
         ["pr", "--help"],
@@ -197,3 +205,82 @@ def test_help_text_marks_deprecated_pr_commands() -> None:
     assert "[Deprecated: use agent-pull-requests status]" in help_text
     assert "[Deprecated: use agent-pull-requests merge]" in help_text
     assert "[Deprecated: use agent-pull-requests wait]" in help_text
+
+
+@pytest.mark.parametrize(
+    ("subverb", "expect_warning"),
+    [
+        ("status", True),
+        ("threads", True),
+        ("diff", True),
+        ("snapshot", False),
+    ],
+)
+def test_fast_read_entry_emits_deprecation_only_for_author_subverbs(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    subverb: str,
+    expect_warning: bool,
+) -> None:
+    from agent_worktrees import current_roster_entry, pr_cli
+
+    monkeypatch.delenv(pr_deprecation.INTERNAL_PR_PEER_ENV, raising=False)
+    monkeypatch.delenv(pr_deprecation.QUIET_DEPRECATION_ENV, raising=False)
+
+    def _fake_watch(argv: list[str]) -> int:
+        print(json.dumps({"subverb": argv[0], "pr": 7}))
+        return 0
+
+    monkeypatch.setattr(pr_cli, "cmd_pr_watch_dispatch", _fake_watch)
+
+    runner = current_roster_entry.select_read(["pr-watch", subverb, "owner/repo", "7", "--json"])
+    assert runner is not None
+    assert runner() == 0
+    captured = capsys.readouterr()
+    assert json.loads(captured.out) == {"subverb": subverb, "pr": 7}
+    if expect_warning:
+        assert f"'agent-worktrees pr-watch {subverb}' is deprecated" in captured.err
+        assert f"agent-pull-requests {subverb}" in captured.err
+    else:
+        assert captured.err == ""
+
+    # Peer suppression still silences the fast-read path.
+    monkeypatch.setenv(pr_deprecation.INTERNAL_PR_PEER_ENV, "1")
+    runner_peer = current_roster_entry.select_read(["pr-watch", subverb, "owner/repo", "7", "--json"])
+    assert runner_peer is not None
+    assert runner_peer() == 0
+    captured_peer = capsys.readouterr()
+    assert json.loads(captured_peer.out) == {"subverb": subverb, "pr": 7}
+    assert captured_peer.err == ""
+
+
+def test_console_entry_fast_read_warns_without_importing_main() -> None:
+    import os
+    import subprocess
+    import sys
+
+    env = {
+        k: v for k, v in os.environ.items()
+        if k not in (pr_deprecation.INTERNAL_PR_PEER_ENV, pr_deprecation.QUIET_DEPRECATION_ENV)
+    }
+    code = (
+        "import json, sys; "
+        "from agent_worktrees import current_roster_entry, pr_cli; "
+        "pr_cli.cmd_pr_watch_dispatch = lambda argv: (print(json.dumps({'argv': argv})), 0)[1]; "
+        "sys.argv = ['agent-worktrees', 'pr-watch', 'diff', 'owner/repo', '7', '--json']; "
+        "rc = 0\n"
+        "try:\n"
+        "    current_roster_entry.console_entry()\n"
+        "except SystemExit as exc:\n"
+        "    rc = int(exc.code or 0)\n"
+        "assert 'agent_worktrees.__main__' not in sys.modules, 'unexpected __main__ import'\n"
+        "raise SystemExit(rc)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True, text=True, env=env, check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {"argv": ["diff", "owner/repo", "7", "--json"]}
+    assert "'agent-worktrees pr-watch diff' is deprecated" in proc.stderr
+    assert "agent-pull-requests diff" in proc.stderr
