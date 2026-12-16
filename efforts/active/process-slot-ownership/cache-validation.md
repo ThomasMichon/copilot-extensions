@@ -92,6 +92,13 @@ map, independently of live capture selection. A checkpoint-pinned retained spec
 uses the original baseline map; the live map is derived from a copy, never the
 reverse. Regressions cover later live additions, recaptured on-disk packets and
 malformed provenance delegated to shared validation without an adapter crash.
+The synthetic original-checkpoint test pins the complete original probe-map
+digest, not merely the replaced timeout entry, so it remains meaningful after
+the on-disk primary is recaptured. The manual qualification workflow's existing
+historical guard selection does not run this new tools test; automatic unit
+evidence and the bounded local execution are distinct from that manual lane.
+Extending manual-lane coverage is retained with full-capture acceptance, not
+silently claimed by fixing the live runner.
 
 The required whole-file typing ratchet also exposed legacy untyped helpers in
 the touched cache/contract test modules. Explicit fixture/callback annotations,

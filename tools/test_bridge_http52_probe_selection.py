@@ -19,6 +19,9 @@ def test_original_checkpoint_keeps_its_probe_map_when_live_selection_changes() -
         with patch.object(common, "validate") as validate:
             evidence.validate(Path("."), {}, {evidence.PRIMARY: ("unused", packet)}, [])
     spec = validate.call_args.args[0]
+    assert evidence.digest(evidence.encode(spec.probes)) == (
+        "06b0c7ca0e3be5d187d9378b04d4f12c7f8373d3bdb3c0d177fc9f9c58c92c6a"
+    )
     assert "new_live_probe" not in spec.probes
     assert spec.probes["test_unclaimed_timeout_withdraws_and_missing_required_field_refuses"] == 1
     assert "test_wait_timeout_keeps_answer_queued_and_missing_required_field_refuses" not in spec.probes
