@@ -24,6 +24,7 @@ from zdd.routing import Endpoint
 from .effective_runtime import CapturedRuntime, ServingRuntimeCapture
 from .db import Database, SCHEMA_VERSION
 from .db_adoption import open_existing_writable
+from .db_runtime_binding import verify_database_binding
 from .events import EventLog
 from .install_paths import effective_config_dir, install_dir
 from .launch_runtime import executing_executable
@@ -288,6 +289,7 @@ class PendingRuntime:
                 or state.runtime_executable != self._executable
                 or executing_executable() != self._executable
                 or type(state.db) is not Database
+                or state.db._read_only_file_id is None
                 or (
                     self._passive_database is not None and self._writable_database is None
                     and state.db is not self._passive_database
@@ -334,9 +336,7 @@ class PendingRuntime:
                     ))
                 ):
                     raise PrivateIPCError(Refusal.AUTHORITY)
-            stat = state.db.db_path.stat()
-            if (stat.st_dev, stat.st_ino) != state.db._read_only_file_id:
-                raise PrivateIPCError(Refusal.AUTHORITY)
+            verify_database_binding(state.db)
             schema = state.db.execute_read("SELECT version FROM schema_version")
             if len(schema) != 1 or schema[0]["version"] != SCHEMA_VERSION:
                 raise PrivateIPCError(Refusal.AUTHORITY)

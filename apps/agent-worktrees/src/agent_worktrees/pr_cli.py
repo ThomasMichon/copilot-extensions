@@ -30,14 +30,14 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     """Register help-surface parser stubs for the manual PR command family."""
     # pr-watch / pr -- dispatched pre-argparse (see cmd_pr_watch_dispatch /
     # cmd_pr_dispatch). Registered here only so they surface in --help.
-    sub.add_parser("pr-watch", help="Block until a PR moves (run 'pr-watch' for usage)")
+    sub.add_parser("pr-watch", help="[Deprecated: use agent-pull-requests wait] Block until a PR moves")
     sub.add_parser(
-        "pr-merge", help="Signal merge consent on an approved PR (run 'pr-merge' for usage)"
+        "pr-merge", help="[Deprecated: use agent-pull-requests merge] Signal merge consent / merge an approved PR"
     )
     sub.add_parser(
-        "pr-research", help="Inspect a repo's provider settings -> policy matrix (read-only)"
+        "pr-research", help="[Deprecated: use agent-pull-requests research] Inspect provider settings -> policy matrix"
     )
-    sub.add_parser("pr", help="Author-side PR command family (run 'pr' for usage)")
+    sub.add_parser("pr", help="[Deprecated: use agent-pull-requests] Author-side PR command family")
 
 
 def _pr_watch_usage() -> None:

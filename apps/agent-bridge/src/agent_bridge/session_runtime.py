@@ -47,6 +47,7 @@ def session_manager_from_config(
     read_only_rehydrate: bool = False,
     captured_sessions: SessionSnapshot | None = None,
     defer_rehydrate: bool = False,
+    private_legacy_runtime: bool = False,
 ) -> SessionManager:
     """Build a :class:`SessionManager` wired from service config.
 
@@ -60,7 +61,11 @@ def session_manager_from_config(
     Private successor restoration supplies captured manager-only settings and
     read-only hydration. Ordinary callers retain the existing defaults.
     ``defer_rehydrate`` builds an unloaded manager for a passive cutover start.
+    ``private_legacy_runtime`` restores only the legacy graph represented by the
+    private snapshot; it never creates or probes an uncaptured Core V2 registry.
     """
+    if private_legacy_runtime and not read_only_rehydrate:
+        raise ValueError("Private runtime restoration requires read-only hydration")
     from .session_manager import SessionManager
 
     from .consumer_telemetry import ConsumerTelemetry
@@ -104,6 +109,9 @@ def session_manager_from_config(
         consumer.attach_manager(manager)
         for session in manager.list_sessions():
             consumer.bind(session)
+
+        if private_legacy_runtime:
+            return manager
 
         from pathlib import Path
         from .core_v2.facade import (

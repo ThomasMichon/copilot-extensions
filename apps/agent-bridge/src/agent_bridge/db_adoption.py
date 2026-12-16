@@ -5,6 +5,7 @@ from __future__ import annotations
 import sqlite3
 
 from .db import Database, SCHEMA_VERSION
+from .db_runtime_binding import verify_database_binding
 from .runtime_custody import validate_schema
 from .inbox_custody import validate_schema as validate_inbox_schema
 from .inbox_consumer_schema import validate_schema as validate_consumer_schema
@@ -35,6 +36,7 @@ def open_existing_writable(source: Database) -> Database:
         or source._event_write_q.unfinished_tasks
     ):
         raise ValueError("Writable adoption requires a passive database owner")
+    verify_database_binding(source)
     before = source.db_path.stat()
     identity = (before.st_dev, before.st_ino)
     if identity != source._read_only_file_id:

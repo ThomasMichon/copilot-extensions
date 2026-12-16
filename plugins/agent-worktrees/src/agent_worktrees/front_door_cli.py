@@ -152,12 +152,14 @@ _CORE_SLUGS = frozenset(
         "logger",
         "vault",
         "mcp",
+        "pull-requests",
     }
 )
 
-# Bridge/CodeSpaces accept a project name. Vault accepts an already-resolved
-# configuration directory and preserves the caller's working directory.
-_PROJECT_ARG_SLUGS = frozenset({"bridge", "codespaces", "vault"})
+# Bridge/CodeSpaces/PullRequests accept a project name. Vault accepts an
+# already-resolved configuration directory and preserves the caller's working
+# directory.
+_PROJECT_ARG_SLUGS = frozenset({"bridge", "codespaces", "vault", "pull-requests"})
 
 # Slugs the router pins to the resolved project's checkout by chdir'ing the
 # child process, rather than forwarding ``--project`` for the sibling to
@@ -295,6 +297,217 @@ def _resolve_project_checkout(project: str) -> Path | None:
     return candidate if candidate.is_dir() else None
 
 
+def _sibling_command(stub: Path, forwarded: list[str]) -> list[str]:
+    if sys.platform == "win32":
+        pwsh = shutil.which("pwsh") or shutil.which("powershell") or "pwsh"
+        return [pwsh, "-NoProfile", "-NoLogo", "-File", str(stub), *forwarded]
+    return [str(stub), *forwarded]
+
+
+def _path_stat_token(path: Path) -> str:
+    try:
+        st = path.stat()
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return "missing"
+
+
+def _sibling_capability_cache_path() -> Path:
+    return inst.install_dir() / "cache" / "sibling-capabilities.json"
+
+
+def _extract_launcher_runtime_root(stub_text: str) -> Path | None:
+    """Extract the embedded runtime root (``_root=...`` or ``$_root = '...'``)
+    from a generated POSIX or PowerShell binstub, if present."""
+    import re as _re
+    import shlex as _shlex
+
+    ps_match = _re.search(r"(?m)^[ \t]*\$_root[ \t]*=[ \t]*'((?:''|[^'])*)'[ \t]*\r?$", stub_text)
+    if ps_match:
+        value = ps_match.group(1).replace("''", "'").strip()
+        return Path(value) if value else None
+    sh_match = _re.search(r"(?m)^[ \t]*_root=([^\r\n]+)\r?$", stub_text)
+    if sh_match:
+        raw = sh_match.group(1).strip()
+        try:
+            tokens = _shlex.split(raw, posix=True)
+        except ValueError:
+            tokens = []
+        if tokens and tokens[0].strip():
+            return Path(tokens[0].strip())
+    return None
+
+
+def _read_small_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+    except OSError:
+        return ""
+
+
+def _file_sha256(path: Path, *, limit: int = 65536) -> str:
+    import hashlib as _hashlib
+
+    try:
+        with path.open("rb") as fh:
+            return _hashlib.sha256(fh.read(limit)).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def _resolve_launcher_runtime_root(resolved_stub: Path, stub_text: str) -> Path:
+    """Resolve the runtime root the launcher actually selects from (distinct
+    from ``AGENT_PULL_REQUESTS_HOME``, which only configures state storage)."""
+    embedded = _extract_launcher_runtime_root(stub_text)
+    if embedded is not None:
+        return embedded
+    parent_root = resolved_stub.parent.parent
+    if (parent_root / "current-version").is_file() or (parent_root / "deploy-manifest.json").is_file():
+        return parent_root
+    return cfg._home() / ".agent-pull-requests"
+
+
+def _pull_requests_runtime_fingerprint(stub: Path, _env: dict[str, str]) -> str:
+    """Stable identity for the selected ``agent-pull-requests`` runtime generation.
+
+    Keyed to the binstub itself and the runtime root embedded in (or enclosing)
+    the launcher -- never ``AGENT_PULL_REQUESTS_HOME`` (which selects state
+    storage, not the runtime). Changes whenever the binstub is rewritten or the
+    selected runtime generation updates or rolls back.
+    """
+    import hashlib as _hashlib
+
+    resolved_stub = stub.resolve() if stub.exists() else stub
+    try:
+        stub_bytes = resolved_stub.read_bytes()[:65536]
+        stub_digest = _hashlib.sha256(stub_bytes).hexdigest()
+        stub_text = stub_bytes.decode("utf-8", errors="replace")
+    except OSError:
+        stub_digest = "missing"
+        stub_text = ""
+
+    runtime_root = _resolve_launcher_runtime_root(resolved_stub, stub_text)
+    current_file = runtime_root / "current-version"
+    lkg_file = runtime_root / "last-known-good"
+    root_manifest = runtime_root / "deploy-manifest.json"
+    current_ver = _read_small_text(current_file)
+    lkg_ver = _read_small_text(lkg_file)
+    active_ver = current_ver or lkg_ver
+    slot_manifest = (
+        _path_stat_token(runtime_root / "versions" / active_ver / "deploy-manifest.json")
+        if active_ver else "none"
+    )
+    slot_app = (
+        _path_stat_token(runtime_root / "versions" / active_ver / "application.json")
+        if active_ver else "none"
+    )
+    parts = (
+        f"stub={resolved_stub}",
+        f"stub_stat={_path_stat_token(resolved_stub)}",
+        f"stub_sha={stub_digest}",
+        f"runtime_root={runtime_root}",
+        f"current_stat={_path_stat_token(current_file)}",
+        f"current_ver={current_ver}",
+        f"lkg_stat={_path_stat_token(lkg_file)}",
+        f"lkg_ver={lkg_ver}",
+        f"root_manifest_stat={_path_stat_token(root_manifest)}",
+        f"root_manifest_sha={_file_sha256(root_manifest)}",
+        f"slot_manifest_stat={slot_manifest}",
+        f"slot_app_stat={slot_app}",
+    )
+    return _hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def _read_cached_pull_requests_project_support(stub_key: str, fingerprint: str) -> bool | None:
+    import json as _json
+
+    cache_path = _sibling_capability_cache_path()
+    try:
+        payload = _json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        return None
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    entry = entries.get(stub_key)
+    if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
+        return None
+    value = entry.get("supports_project")
+    return value if isinstance(value, bool) else None
+
+
+def _write_cached_pull_requests_project_support(
+    stub_key: str, fingerprint: str, supports_project: bool,
+) -> None:
+    import json as _json
+
+    cache_path = _sibling_capability_cache_path()
+    entries: dict[str, dict[str, object]] = {}
+    try:
+        existing = _json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict) and isinstance(existing.get("entries"), dict):
+            for k, v in existing["entries"].items():
+                if isinstance(k, str) and isinstance(v, dict):
+                    entries[k] = v
+    except (OSError, ValueError):
+        pass
+    entries[stub_key] = {
+        "fingerprint": fingerprint,
+        "supports_project": supports_project,
+    }
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(f".tmp-{os.getpid()}")
+        tmp.write_text(
+            _json.dumps({"version": 1, "entries": entries}, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+
+def _pull_requests_supports_project(stub: Path, env: dict[str, str]) -> bool:
+    """Return True iff the selected ``agent-pull-requests`` runtime advertises
+    top-level ``--project`` support in its ``--help`` output.
+
+    Reuses persisted capability evidence keyed to the selected runtime
+    generation so repeated CLI invocations do not pay a per-call preflight
+    subprocess while updates and rollbacks automatically invalidate the cache.
+    """
+    import re as _re
+
+    resolved_stub = stub.resolve() if stub.exists() else stub
+    stub_key = str(resolved_stub)
+    fingerprint = _pull_requests_runtime_fingerprint(resolved_stub, env)
+    cached = _read_cached_pull_requests_project_support(stub_key, fingerprint)
+    if cached is not None:
+        return cached
+
+    probe_env = dict(env)
+    probe_env.pop("AGENT_WORKTREES_PROJECT_ROUTED", None)
+    try:
+        done = subprocess.run(
+            _sibling_command(stub, ["--help"]),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+            env=probe_env,
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    supports = done.returncode == 0 and bool(
+        _re.search(r"(?:^|[\s,\[\(])--project(?:$|[\s=\],\)])", done.stdout or "")
+    )
+    if done.returncode == 0:
+        _write_cached_pull_requests_project_support(stub_key, fingerprint, supports)
+    return supports
+
+
 def _route_to_sibling_plugin(slug: str, project: str | None, rest: list[str]) -> int:
     """Re-dispatch ``<repo> <slug> …`` to the ``agent-<slug>`` binstub,
     project-pinned when a project is known. Returns the child's exit code."""
@@ -351,17 +564,29 @@ def _route_to_sibling_plugin(slug: str, project: str | None, rest: list[str]) ->
         worktree = _core_helper("_caller_project_worktree", _caller_project_worktree)(resolved)
         cwd = str(worktree or resolved)
         child_env.pop("AGENT_WORKTREES_PROJECT_ROUTED", None)
+    elif project and slug == "pull-requests":
+        supports_project = _core_helper(
+            "_pull_requests_supports_project", _pull_requests_supports_project
+        )(stub, child_env)
+        if not supports_project:
+            print(
+                "  \u2717 Repository-scoped 'pull-requests' requires an "
+                "agent-pull-requests runtime with --project support.\n"
+                "  \u2717 Update agent-pull-requests (or invoke "
+                "'agent-pull-requests ...' directly without project routing); "
+                "project scope was not dropped.",
+                file=sys.stderr,
+            )
+            return 2
+        forwarded += ["--project", project]
+        child_env["AGENT_WORKTREES_PROJECT_ROUTED"] = "1"
     elif project and slug in _PROJECT_ARG_SLUGS:
         forwarded += ["--project", project]
         child_env["AGENT_WORKTREES_PROJECT_ROUTED"] = "1"
     else:
         child_env.pop("AGENT_WORKTREES_PROJECT_ROUTED", None)
     forwarded += list(rest)
-    if sys.platform == "win32":
-        pwsh = shutil.which("pwsh") or shutil.which("powershell") or "pwsh"
-        cmd = [pwsh, "-NoProfile", "-NoLogo", "-File", str(stub), *forwarded]
-    else:
-        cmd = [str(stub), *forwarded]
+    cmd = _sibling_command(stub, forwarded)
     result = subprocess.run(cmd, env=child_env, cwd=cwd).returncode
     if project and slug == "vault" and result in (2, 3):
         print(
