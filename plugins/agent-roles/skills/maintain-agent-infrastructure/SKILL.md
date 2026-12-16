@@ -52,8 +52,14 @@ original authority names them.
 This is a runbook over existing owners, not a new daemon, scheduler, queue,
 launcher or grant of authority. Enabling the plugin activates nothing.
 Read [rollout and recovery checks](references/rollout-and-recovery.md) before
-an update or recovery pass. A missing optional capability blocks that action,
-not permission to install or replace its owner.
+an update or recovery pass, and use
+[checklist and durable SQLite ledger](references/checklist-and-ledger.md) with
+[assets/checklist-base.json](assets/checklist-base.json) and
+[scripts/host_maintainer_ledger.py](scripts/host_maintainer_ledger.py) to run
+composable 3-layer checklists (`base -> harness -> knowledge`) at
+reliability-adaptive frequencies across sessions and worktrees. A missing
+optional capability blocks that action, not permission to install or replace
+its owner.
 
 ## 1. Establish scope, custody and authority
 
@@ -234,8 +240,13 @@ selection and live consumer behavior distinct. Record missing capability,
 unsupported platform and unknown results honestly.
 
 For each failure, reconcile original effects, inspect the actual mode, selected
-and serving generations, logs and failing boundary. Test the smallest changed
-hypothesis through approved recovery; do not relabel an unproved cause as a hold.
+and serving generations, logs and failing boundary. Never dismiss a failed
+check as "pre-existing": record every failure in the host's durable SQLite
+ledger (`checks record <id> --status fail --symptom-key <key>`), linking a
+deduplicated `action_items` row with its issue URL, dispatch task, owner and
+fix-driver assignment (`assigned_agent` / `commission_status`) until a verified
+pass or explicit transfer closes it. Test the smallest changed hypothesis
+through approved recovery; do not relabel an unproved cause as a hold.
 Verify the original failed operation and consumer after repair. If approved
 strategies cannot resolve it, file a deduplicated blocker at the charter's
 authorized destination with evidence and the next required decision.
@@ -248,8 +259,12 @@ and private incident detail remain in the adopter's adapter/charter.
 ## 7. Sustain, hand off and end under the charter
 
 Use one already-adopted event/watch owner or native scheduled prompt with a
-chartered cadence, read/time budget and unchanged/error backoff. Do not add an
-OS scheduler, per-machine poller or resident helper. If no wake mechanism is
+chartered cadence, read/time budget and unchanged/error backoff. Persist check
+history, adaptive intervals, grants/holds and open action items in the
+cross-worktree SQLite ledger (`~/.copilot-extensions/maintainer/<host>.sqlite3`
+by default) and render bounded `<2 KiB` `checkpoint.md`, `<15 KiB`
+`rolling-summary.md` and newest-first `ledger.md` views into the authorized
+state home. Do not add an OS scheduler, per-machine poller or resident helper. If no wake mechanism is
 available, record the limitation rather than claim continuous coverage.
 
 Before restart/handoff, checkpoint the canonical charter pointer/revision,
