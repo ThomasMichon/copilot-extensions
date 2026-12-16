@@ -474,6 +474,21 @@ repr-redacted private bytes with opaque random identities; private comparisons
 invalidate the binding when captured state changes, without publishing a hash
 of credential values.
 
+The represented manager is the legacy `SessionManager` only. A current Core V2
+facade refuses this optional capture: its separate registry and actor state are
+not represented by the existing snapshot. Private restoration explicitly
+constructs the represented legacy manager without probing or creating a Core V2
+registry, even when the recipient's ordinary-launch default enables Core V2.
+Ordinary launch defaults and installer replacement remain unchanged.
+
+Capture, private manager construction, writable adoption and candidate
+attestation check the actual retained SQLite connection, not just `db_path`.
+Its main-file name must match the advertised database, its query-only policy
+must match the owner, and no uncaptured attached or temporary schema may exist.
+Missing or closed connections refuse rather than being reopened. Prepared
+file-identity checks remain separate; this is not native database-handle custody
+or complete application adoption.
+
 An explicit `include_resolver=True` expands coverage to the serving resolver's
 current topology, agent credentials/configuration, exact local identity, applied
 CLI namespaces, admission/cache state, and namespace/cold-store registry ledgers.
