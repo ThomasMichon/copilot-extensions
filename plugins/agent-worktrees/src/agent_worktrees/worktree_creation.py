@@ -576,11 +576,12 @@ def _create_worktree_core(
         facts = creation_requests.allocation_facts(config, **options)
         if seed_facts:
             facts = {**facts, "model_selection": seed_facts}
+        options["sparse_paths"] = None
+        options["sparse_mode"] = None
         return creation_requests.create(
             config, creation_key, facts,
             lambda reserve: _create_worktree_core(
-                config, **{**options, "sparse_paths": None, "sparse_mode": None},
-                sparse_spec=resolved_sparse, creation_intent=reserve,
+                config, **options, sparse_spec=resolved_sparse, creation_intent=reserve,
             ),
             validate_record=lambda record: require_record_mutation(record, config),
             validate_replay=lambda record, receipt: creation_replay.require_completed_record(
