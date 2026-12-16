@@ -736,7 +736,7 @@ def test_tick_digest_review_regressions(
     assert "`host-a-alpha-abcd`" in full_res["markdown"]
     assert "`host-b-beta-abcd`" in full_res["markdown"]
 
-    # 7) Invalid baseline sweep timestamp reports explicit warning instead of "No ledger mutations".
+    # 7) Invalid baseline sweep timestamp reports explicit warning instead of "No changes detected".
     conn = schema.open_ledger(db)
     try:
         conn.execute(
@@ -752,6 +752,60 @@ def test_tick_digest_review_regressions(
     assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
     bad_base = json.loads(capsys.readouterr().out)
     assert bad_base["baseline_valid"] is False
-    assert "No ledger mutations" not in bad_base["markdown"]
+    assert "No changes detected" not in bad_base["markdown"]
     assert "unparseable timestamp" in bad_base["markdown"] or "invalid timestamp" in bad_base["markdown"].lower()
+
+    # 8) Out-of-range --since-sweep (overflows SQLite signed int64 or <= 0) returns exit-2 cleanly.
+    for bad_id in ("0", "-1", "9223372036854775808"):
+        assert cli.main(["--db", str(db), "tick", "digest", "--since-sweep", bad_id]) == 2
+        capsys.readouterr()
+
+    # 9) Heavy alert backlog still reserves sweep summary + first actual change + footer at default cap,
+    # and a steer sent BEFORE the baseline but adopted AFTER it appears in the delta.
+    backlog_db = tmp_path / "tick_backlog.sqlite3"
+    conn = schema.open_ledger(backlog_db)
+    try:
+        pre_st = store.record_steer(
+            conn, worktree_id="host-a-old-0001", issue_key="pre-base-steer",
+            sent_at="2026-12-16T08:00:00+00:00",
+        )
+        for i in range(25):
+            store.upsert_worktree(
+                conn, f"host-a-alert-{3000 + i:04x}", host="host-a", disposition="waste",
+                triage_status="aligned", blocker=f"persistent backlog alert #{i} with long diagnostic context",
+                updated_at="2026-12-16T08:00:00+00:00",
+            )
+        conn.execute(
+            """
+            INSERT INTO sweeps (at, host_coverage_json, deltas_json, healthy_streak, coverage_gaps_count, waste_count, cadence)
+            VALUES ('2026-12-16T08:30:00+00:00', '{}', '[]', 7, 1, 25, '15m')
+            """
+        )
+        conn.commit()
+        # Adopt pre-baseline steer AFTER sweep #1, and add a new hold change.
+        store.update_steer(
+            conn, pre_st["id"], status="adopted", delivery_stage="adopted",
+            adopted_at="2026-12-16T08:40:00+00:00",
+        )
+        store.add_grant_hold(
+            conn, grant_id="h-new-change", target_or_class="fleet", kind="hold",
+            verbatim_text="New post-sweep hold", origin_ref="op-4",
+            created_at="2026-12-16T08:45:00+00:00",
+        )
+        conn.execute("UPDATE grants_holds SET updated_at = '2026-12-16T08:45:00+00:00' WHERE id = 'h-new-change'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(backlog_db), "tick", "digest", "--json"]) == 0
+    bk = json.loads(capsys.readouterr().out)
+    assert bk["bytes"] <= 2000
+    assert bk["delta_counts"]["grants_holds"] == 1
+    assert bk["delta_counts"]["steers"] == 1
+    assert "## Change From Last Time" in bk["markdown"]
+    assert "Sweep #1" in bk["markdown"]
+    assert "G5a streak=7" in bk["markdown"]
+    assert "HOLD `h-new-change`" in bk["markdown"]
+    assert "## Below the Fold" in bk["markdown"]
+
 

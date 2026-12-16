@@ -27,6 +27,7 @@ _DRILLDOWN_COMPACT = (
 )
 # ~8.6s buffer for SQLite julianday() pre-filtering; exact datetime checks follow in Python.
 _JULIANDAY_PREFILTER_EPSILON = 0.0001
+_SQLITE_MAX_INT64 = (1 << 63) - 1
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -70,6 +71,16 @@ def _worktree_delta_relation(wt: dict[str, Any], baseline: datetime | None) -> s
     return None
 
 
+def _steer_delta_relation(st: dict[str, Any], baseline: datetime | None) -> str | None:
+    rel_s = _compare_against_baseline(st.get("sent_at"), baseline)
+    rel_a = _compare_against_baseline(st.get("adopted_at"), baseline)
+    if rel_s == "after" or rel_a == "after":
+        return "after"
+    if rel_s == "same_second" or rel_a == "same_second":
+        return "same_second"
+    return None
+
+
 def _display_wt_id(wt: dict[str, Any], ambiguous_short_ids: set[str]) -> str:
     short_id = str(wt["short_id"])
     if short_id.lower() in ambiguous_short_ids:
@@ -90,21 +101,79 @@ def _markdown_fence(text: str) -> str:
     return "`" * max(3, longest + 1)
 
 
+def _fit_sections_with_delta_reserve(
+    header: list[str],
+    attention_lines: list[str],
+    delta_lines: list[str],
+    omission_tpl: str,
+    top_budget: int,
+) -> str:
+    """Fit header + attention + delta within *top_budget*, reserving sweep + first change when alerts crowd out deltas."""
+    body: list[str] = []
+    if attention_lines:
+        body.append("## Attention")
+        body.extend(attention_lines)
+    if delta_lines:
+        body.append("## Change From Last Time")
+        body.extend(delta_lines)
+    full_top = "\n".join(header + body)
+    if len(full_top.encode("utf-8")) <= top_budget:
+        return full_top
+
+    if attention_lines and delta_lines:
+        # Reserve "## Change From Last Time" plus up to the first 2 delta lines (sweep summary + first actual change).
+        pinned_count = min(len(delta_lines), 2)
+        extra_deltas = delta_lines[pinned_count:]
+        pinned_delta = ["## Change From Last Time", *delta_lines[:pinned_count]]
+        if extra_deltas:
+            pinned_delta.append(f"- (+{len(extra_deltas)} more delta lines)")
+        pinned_block = "\n".join(pinned_delta)
+        pinned_bytes = len(("\n" + pinned_block).encode("utf-8"))
+        attn_body = ["## Attention", *attention_lines]
+        min_attn = "\n".join(header + [omission_tpl.format(omitted=len(attn_body))])
+        if len(min_attn.encode("utf-8")) + pinned_bytes <= top_budget:
+            attn_budget = top_budget - pinned_bytes
+            attn_md = _fit_lines_budget(header, attn_body, omission_tpl, attn_budget)
+            # If extra budget remains after fitting alerts, expand remaining delta lines before falling back.
+            remaining_budget = top_budget - len(attn_md.encode("utf-8")) - 1
+            delta_md = _fit_lines_budget(
+                ["## Change From Last Time"],
+                delta_lines,
+                "- (+{omitted} more delta lines)",
+                remaining_budget,
+            )
+            candidate = f"{attn_md}\n{delta_md}"
+            if len(candidate.encode("utf-8")) <= top_budget:
+                return candidate
+            fallback = f"{attn_md}\n{pinned_block}"
+            if len(fallback.encode("utf-8")) <= top_budget:
+                return fallback
+
+    return _fit_lines_budget(header, body, omission_tpl, top_budget)
+
+
 def _try_with_footer(
     header: list[str],
-    body: list[str],
+    attention_lines: list[str],
+    delta_lines: list[str],
     omission_tpl: str,
     footer_lines: list[str],
     max_bytes: int,
 ) -> str | None:
+    body_count = (
+        (1 + len(attention_lines) if attention_lines else 0)
+        + (1 + len(delta_lines) if delta_lines else 0)
+    )
     footer_block = "\n".join(footer_lines)
     footer_bytes = len(("\n" + footer_block).encode("utf-8"))
-    min_top_lines = header + ([omission_tpl.format(omitted=len(body))] if body else [])
+    min_top_lines = header + ([omission_tpl.format(omitted=body_count)] if body_count else [])
     min_top_bytes = len("\n".join(min_top_lines).encode("utf-8"))
     if min_top_bytes + footer_bytes > max_bytes:
         return None
     top_budget = max_bytes - footer_bytes
-    top_md = _fit_lines_budget(header, body, omission_tpl, top_budget)
+    top_md = _fit_sections_with_delta_reserve(
+        header, attention_lines, delta_lines, omission_tpl, top_budget
+    )
     candidate = f"{top_md}\n{footer_block}"
     if len(candidate.encode("utf-8")) <= max_bytes:
         return candidate
@@ -113,7 +182,8 @@ def _try_with_footer(
 
 def _assemble_compact_digest(
     header: list[str],
-    body: list[str],
+    attention_lines: list[str],
+    delta_lines: list[str],
     below_lines: list[str],
     max_bytes: int,
 ) -> str:
@@ -125,13 +195,20 @@ def _assemble_compact_digest(
         (_SHORT_OMISSION_TPL, [_DRILLDOWN_COMPACT]),
     ]
     for omission_tpl, footer_lines in tiers:
-        fitted = _try_with_footer(header, body, omission_tpl, footer_lines, max_bytes)
+        fitted = _try_with_footer(
+            header, attention_lines, delta_lines, omission_tpl, footer_lines, max_bytes
+        )
         if fitted is not None:
             return fitted
     # Last resort when header itself leaves no room for an omission line + compact footer.
     minimal = "\n".join(header + [_DRILLDOWN_COMPACT])
     if len(minimal.encode("utf-8")) <= max_bytes:
         return minimal
+    body: list[str] = []
+    if attention_lines:
+        body.extend(["## Attention", *attention_lines])
+    if delta_lines:
+        body.extend(["## Change From Last Time", *delta_lines])
     return _fit_lines_budget(header, [_DRILLDOWN_COMPACT] + body, _SHORT_OMISSION_TPL, max_bytes)
 
 
@@ -330,13 +407,15 @@ def _fetch_digest_snapshot(
                 dict(r)
                 for r in conn.execute(
                     """
-                    SELECT id, worktree_id, issue_key, status, sent_at
+                    SELECT id, worktree_id, issue_key, status, sent_at, adopted_at
                     FROM steers
-                    WHERE sent_at IS NOT NULL
-                      AND (julianday(sent_at) IS NULL OR julianday(sent_at) >= julianday(?) - ?)
+                    WHERE (sent_at IS NOT NULL
+                           AND (julianday(sent_at) IS NULL OR julianday(sent_at) >= julianday(?) - ?))
+                       OR (adopted_at IS NOT NULL
+                           AND (julianday(adopted_at) IS NULL OR julianday(adopted_at) >= julianday(?) - ?))
                     ORDER BY id ASC
                     """,
-                    (base_iso, eps),
+                    (base_iso, eps, base_iso, eps),
                 ).fetchall()
             ]
 
@@ -430,6 +509,11 @@ def render_tick_digest(
     """
     if not full and max_bytes < 256:
         raise LedgerError("--max-bytes must be >= 256", exit_code=2)
+    if since_sweep_id is not None and (since_sweep_id < 1 or since_sweep_id > _SQLITE_MAX_INT64):
+        raise LedgerError(
+            f"--since-sweep must be between 1 and {_SQLITE_MAX_INT64} (got {since_sweep_id})",
+            exit_code=2,
+        )
 
     snap = _fetch_digest_snapshot(conn, since_sweep_id=since_sweep_id, full=full)
     recent_sweeps: list[dict[str, Any]] = snap["recent_sweeps"]
@@ -497,7 +581,7 @@ def render_tick_digest(
 
     new_steers: list[tuple[dict[str, Any], str]] = []
     for st in snap["delta_st_candidates"]:
-        rel = _compare_against_baseline(st.get("sent_at"), baseline_dt)
+        rel = _steer_delta_relation(st, baseline_dt)
         if rel is not None:
             new_steers.append((st, rel))
 
@@ -540,7 +624,9 @@ def render_tick_digest(
                 f"- STEER #{st['id']} `{st['worktree_id']}` [{st['issue_key']}] -> `{st['status']}`{tag}"
             )
         if baseline is not None and len(delta_lines) <= (1 if latest is not None else 0):
-            delta_lines.append(f"- No ledger mutations since Sweep #{baseline['id']}.")
+            delta_lines.append(
+                f"- No changes detected in tracked fields since Sweep #{baseline['id']}."
+            )
 
     # 3) Below-the-fold discovery counts & targeted/bulk drill-down handles.
     disp_counts: dict[str, int] = snap["disp_counts"]
@@ -639,14 +725,7 @@ def render_tick_digest(
                 f"wt={len(changed_worktrees)}, th={len(changed_threads)}, gh={len(changed_grants)}, st={len(new_steers)}"
             )
         header = ["# Fleet Steward Tick Digest", summary_line]
-        body: list[str] = []
-        if attention_lines:
-            body.append("## Attention")
-            body.extend(attention_lines)
-        if delta_lines:
-            body.append("## Change From Last Time")
-            body.extend(delta_lines)
-        md = _assemble_compact_digest(header, body, below_lines, max_bytes)
+        md = _assemble_compact_digest(header, attention_lines, delta_lines, below_lines, max_bytes)
 
     return {
         "markdown": md,
