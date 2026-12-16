@@ -176,6 +176,14 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         "steers",
         "sweeps",
     }
+    expected_indexes = {
+        "idx_worktrees_updated_at",
+        "idx_worktrees_last_delta_at",
+        "idx_threads_updated_at",
+        "idx_grants_holds_updated_at",
+        "idx_steers_sent_at",
+        "idx_steers_adopted_at",
+    }
     existing_tables = {
         str(r[0])
         for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
@@ -188,7 +196,11 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         has_version = (
             conn.execute("SELECT 1 FROM schema_meta WHERE key = 'version'").fetchone() is not None
         )
-        if "triage_status" in wt_cols and has_version:
+        existing_indexes = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'").fetchall()
+        }
+        if "triage_status" in wt_cols and has_version and expected_indexes <= existing_indexes:
             return
 
     ddl_statements = (
@@ -243,6 +255,14 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             ON worktrees (host, disposition)
         """,
         """
+        CREATE INDEX IF NOT EXISTS idx_worktrees_updated_at
+            ON worktrees (updated_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_worktrees_last_delta_at
+            ON worktrees (last_delta_at)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS grants_holds (
             id TEXT PRIMARY KEY,
             target_or_class TEXT NOT NULL,
@@ -260,6 +280,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             ON grants_holds (status, target_or_class)
         """,
         """
+        CREATE INDEX IF NOT EXISTS idx_grants_holds_updated_at
+            ON grants_holds (updated_at)
+        """,
+        """
         CREATE TABLE IF NOT EXISTS threads (
             id TEXT PRIMARY KEY,
             kind TEXT NOT NULL,
@@ -275,6 +299,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_threads_status
             ON threads (status)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_threads_updated_at
+            ON threads (updated_at)
         """,
         """
         CREATE TABLE IF NOT EXISTS steers (
@@ -297,6 +325,14 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_steers_dedup
             ON steers (worktree_id, issue_key, status)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_steers_sent_at
+            ON steers (sent_at)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_steers_adopted_at
+            ON steers (adopted_at)
         """,
         """
         CREATE TABLE IF NOT EXISTS sweeps (

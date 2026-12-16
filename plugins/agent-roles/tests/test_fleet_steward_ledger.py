@@ -642,13 +642,18 @@ def test_tick_digest_review_regressions(
             "1. Soak >= 48h | zero waste events\n"
             "2. Operator confirms sign-off & closes tracker " + ("y" * 140)
         )
+        long_next = "After soak check 2026-12-18T00:00:00-08:00 | verify logs & metrics " + ("n" * 80)
+        long_blocker = "Detailed blocker resolution steps: verify PR #1 | check host-a & host-b " + ("b" * 130)
         store.add_grant_hold(
             conn, grant_id="h-multiline", target_or_class="fleet", kind="hold",
             verbatim_text=long_hold, origin_ref="op-2", created_at="2026-12-16T09:00:00+00:00",
         )
         store.upsert_thread(
             conn, thread_id="T-multiline", kind="charter", origin="op", owner="steward",
-            status="open", next_check="next sweep", exit_criterion=long_exit,
+            status="open", next_check=long_next, exit_criterion=long_exit,
+        )
+        store.upsert_worktree(
+            conn, "host-b-beta-abcd", blocker=long_blocker, updated_at="2026-12-16T09:00:00+00:00",
         )
         conn.execute("UPDATE grants_holds SET updated_at = '2026-12-16T09:00:00+00:00'")
         conn.execute("UPDATE threads SET updated_at = '2026-12-16T09:00:00+00:00'")
@@ -728,11 +733,13 @@ def test_tick_digest_review_regressions(
         assert "worktree get <worktree_id>" in tight["markdown"]
         assert "tick digest --full" in tight["markdown"]
 
-    # 6) --full preserves full unclipped verbatim holds and thread exit criteria (line breaks + pipes).
+    # 6) --full preserves full unclipped verbatim holds, thread next_check/exit criteria, and worktree details.
     assert cli.main(["--db", str(db), "tick", "digest", "--full", "--json"]) == 0
     full_res = json.loads(capsys.readouterr().out)
     assert long_hold in full_res["markdown"]
     assert long_exit in full_res["markdown"]
+    assert long_next in full_res["markdown"]
+    assert long_blocker in full_res["markdown"]
     assert "`host-a-alpha-abcd`" in full_res["markdown"]
     assert "`host-b-beta-abcd`" in full_res["markdown"]
 
@@ -807,5 +814,51 @@ def test_tick_digest_review_regressions(
     assert "G5a streak=7" in bk["markdown"]
     assert "HOLD `h-new-change`" in bk["markdown"]
     assert "## Below the Fold" in bk["markdown"]
+
+    # 10) Shadowed short_id (another row's canonical worktree_id equals this row's short_id)
+    # surfaces the canonical worktree_id so `worktree get <handle>` resolves to the alerted row,
+    # and UTC-conversion OverflowError baseline timestamp yields invalid-baseline warning cleanly.
+    edge_db = tmp_path / "tick_edges.sqlite3"
+    conn = schema.open_ledger(edge_db)
+    try:
+        store.upsert_worktree(
+            conn, "1234", short_id="9999", host="host-a", disposition="running",
+            triage_status="aligned", brief="canonical 1234", updated_at="2026-12-16T08:00:00+00:00",
+        )
+        store.upsert_worktree(
+            conn, "host-a-1234", short_id="1234", host="host-a", disposition="waste",
+            triage_status="aligned", blocker="shadowed alert", updated_at="2026-12-16T08:00:00+00:00",
+        )
+        conn.execute(
+            """
+            INSERT INTO sweeps (at, host_coverage_json, deltas_json, healthy_streak, coverage_gaps_count, waste_count, cadence)
+            VALUES ('0001-01-01T00:00:00+01:00', '{}', '[]', 0, 0, 1, '15m')
+            """
+        )
+        conn.commit()
+        # Verify delta queries use B-tree index range scans (no full-table SCAN).
+        for sql, params in (
+            ("SELECT id FROM threads WHERE updated_at >= ?", ("2026-12-15",)),
+            ("SELECT id FROM grants_holds WHERE updated_at >= ?", ("2026-12-15",)),
+            ("SELECT worktree_id FROM worktrees WHERE updated_at >= ? OR last_delta_at >= ?", ("2026-12-15", "2026-12-15")),
+            ("SELECT id FROM steers WHERE sent_at >= ? OR adopted_at >= ?", ("2026-12-15", "2026-12-15")),
+        ):
+            plan = " ".join(str(r[3]) for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall())
+            assert "USING INDEX" in plan, plan
+            assert "SCAN " not in plan, plan
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(edge_db), "tick", "digest", "--json"]) == 0
+    edge = json.loads(capsys.readouterr().out)
+    assert edge["baseline_valid"] is False
+    assert "ALERT `host-a-1234`" in edge["markdown"]
+    conn = schema.open_ledger(edge_db)
+    try:
+        resolved = schema.resolve_worktree_row(conn, "host-a-1234")
+        assert resolved["worktree_id"] == "host-a-1234"
+    finally:
+        conn.close()
+
 
 

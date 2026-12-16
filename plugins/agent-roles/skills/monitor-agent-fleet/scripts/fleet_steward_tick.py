@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fleet_steward_reports import _fit_lines_budget, _md_cell
@@ -14,7 +14,6 @@ from fleet_steward_schema import (
     utc_now,
 )
 
-_FULL_OMISSION_TPL = "- (+{omitted} more lines; run `tick digest --full` for the complete picture)"
 _SHORT_OMISSION_TPL = "- (+{omitted} omitted)"
 _DRILLDOWN_FULL = (
     "- Targeted lookup: `worktree get <worktree_id>` | "
@@ -25,9 +24,8 @@ _DRILLDOWN_COMPACT = (
     "- Targeted: `worktree get <worktree_id>` | "
     "Bulk: `tick digest --full`, `thread list`, `worktree list`, `grant list`"
 )
-# ~8.6s buffer for SQLite julianday() pre-filtering; exact datetime checks follow in Python.
-_JULIANDAY_PREFILTER_EPSILON = 0.0001
 _SQLITE_MAX_INT64 = (1 << 63) - 1
+_MIN_SAFE_FLOOR_DT = datetime(1, 1, 3, tzinfo=timezone.utc)
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -40,11 +38,18 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
         text = text[:-1] + "+00:00"
     try:
         dt = datetime.fromisoformat(text)
-    except ValueError:
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+
+
+def _indexed_iso_floor(baseline_dt: datetime) -> str:
+    """Return a conservative YYYY-MM-DD lower bound safe for B-tree range scans across all RFC-3339 offsets."""
+    if baseline_dt <= _MIN_SAFE_FLOOR_DT:
+        return ""
+    return (baseline_dt - timedelta(hours=25)).strftime("%Y-%m-%d")
 
 
 def _compare_against_baseline(ts: str | None, baseline: datetime | None) -> str | None:
@@ -187,16 +192,16 @@ def _assemble_compact_digest(
     below_lines: list[str],
     max_bytes: int,
 ) -> str:
-    tiers: list[tuple[str, list[str]]] = [
-        (_FULL_OMISSION_TPL, below_lines),
-        (_SHORT_OMISSION_TPL, below_lines),
-        (_FULL_OMISSION_TPL, ["## Below the Fold", _DRILLDOWN_FULL]),
-        (_SHORT_OMISSION_TPL, [_DRILLDOWN_FULL]),
-        (_SHORT_OMISSION_TPL, [_DRILLDOWN_COMPACT]),
+    # Always use the concise omission notice because the footer already includes `tick digest --full`.
+    tiers: list[list[str]] = [
+        below_lines,
+        ["## Below the Fold", _DRILLDOWN_FULL],
+        [_DRILLDOWN_FULL],
+        [_DRILLDOWN_COMPACT],
     ]
-    for omission_tpl, footer_lines in tiers:
+    for footer_lines in tiers:
         fitted = _try_with_footer(
-            header, attention_lines, delta_lines, omission_tpl, footer_lines, max_bytes
+            header, attention_lines, delta_lines, _SHORT_OMISSION_TPL, footer_lines, max_bytes
         )
         if fitted is not None:
             return fitted
@@ -297,6 +302,12 @@ def _fetch_digest_snapshot(
                 FROM worktrees
                 GROUP BY lower(short_id)
                 HAVING COUNT(*) > 1
+                UNION
+                SELECT lower(w1.short_id) AS sid
+                FROM worktrees w1
+                JOIN worktrees w2
+                  ON lower(w2.worktree_id) = lower(w1.short_id)
+                 AND w2.worktree_id != w1.worktree_id
                 """
             ).fetchall()
         }
@@ -354,14 +365,14 @@ def _fetch_digest_snapshot(
             ).fetchall()
         ]
 
-        # Targeted Delta queries (SQL julianday pre-filter + minimal columns; exact datetime check in Python).
+        # Targeted Delta queries using indexed B-tree range scans (25h floor covers all RFC-3339 offsets)
+        # with exact cross-timezone datetime filtering in Python.
         delta_wt_candidates: list[dict[str, Any]] = []
         delta_th_candidates: list[dict[str, Any]] = []
         delta_gh_candidates: list[dict[str, Any]] = []
         delta_st_candidates: list[dict[str, Any]] = []
         if baseline_dt is not None:
-            base_iso = baseline_dt.isoformat()
-            eps = _JULIANDAY_PREFILTER_EPSILON
+            floor = _indexed_iso_floor(baseline_dt)
             delta_wt_candidates = [
                 dict(r)
                 for r in conn.execute(
@@ -369,12 +380,9 @@ def _fetch_digest_snapshot(
                     SELECT worktree_id, short_id, host, disposition, triage_status,
                            brief, blocker, root_goal, updated_at, last_delta_at
                     FROM worktrees
-                    WHERE (updated_at IS NOT NULL
-                           AND (julianday(updated_at) IS NULL OR julianday(updated_at) >= julianday(?) - ?))
-                       OR (last_delta_at IS NOT NULL
-                           AND (julianday(last_delta_at) IS NULL OR julianday(last_delta_at) >= julianday(?) - ?))
+                    WHERE updated_at >= ? OR last_delta_at >= ?
                     """,
-                    (base_iso, eps, base_iso, eps),
+                    (floor, floor),
                 ).fetchall()
             ]
             delta_th_candidates = [
@@ -383,11 +391,10 @@ def _fetch_digest_snapshot(
                     """
                     SELECT id, status, owner, updated_at
                     FROM threads
-                    WHERE updated_at IS NOT NULL
-                      AND (julianday(updated_at) IS NULL OR julianday(updated_at) >= julianday(?) - ?)
+                    WHERE updated_at >= ?
                     ORDER BY id ASC
                     """,
-                    (base_iso, eps),
+                    (floor,),
                 ).fetchall()
             ]
             delta_gh_candidates = [
@@ -396,11 +403,10 @@ def _fetch_digest_snapshot(
                     """
                     SELECT id, kind, status, updated_at
                     FROM grants_holds
-                    WHERE updated_at IS NOT NULL
-                      AND (julianday(updated_at) IS NULL OR julianday(updated_at) >= julianday(?) - ?)
+                    WHERE updated_at >= ?
                     ORDER BY kind ASC, id ASC
                     """,
-                    (base_iso, eps),
+                    (floor,),
                 ).fetchall()
             ]
             delta_st_candidates = [
@@ -409,13 +415,10 @@ def _fetch_digest_snapshot(
                     """
                     SELECT id, worktree_id, issue_key, status, sent_at, adopted_at
                     FROM steers
-                    WHERE (sent_at IS NOT NULL
-                           AND (julianday(sent_at) IS NULL OR julianday(sent_at) >= julianday(?) - ?))
-                       OR (adopted_at IS NOT NULL
-                           AND (julianday(adopted_at) IS NULL OR julianday(adopted_at) >= julianday(?) - ?))
+                    WHERE sent_at >= ? OR adopted_at >= ?
                     ORDER BY id ASC
                     """,
-                    (base_iso, eps, base_iso, eps),
+                    (floor, floor),
                 ).fetchall()
             ]
 
@@ -674,10 +677,15 @@ def render_tick_digest(
         ]
         for th in open_threads_full:
             exit_text = str(th["exit_criterion"] or "")
+            next_text = str(th["next_check"] or "due")
             full_lines.append(
-                f"- `{th['id']}` [{th['status']}] kind=`{th['kind']}` owner=`{th['owner']}` "
-                f"next={_md_cell(th['next_check'] or 'due', 50)}"
+                f"- `{th['id']}` [{th['status']}] kind=`{th['kind']}` owner=`{th['owner']}`"
             )
+            if "\n" in next_text:
+                fence = _markdown_fence(next_text)
+                full_lines.extend(["  next_check:", f"{fence}text", next_text, fence])
+            else:
+                full_lines.append(f"  next_check: {next_text}")
             if "\n" in exit_text:
                 fence = _markdown_fence(exit_text)
                 full_lines.extend(["  exit_criterion:", f"{fence}text", exit_text, fence])
@@ -687,10 +695,18 @@ def render_tick_digest(
         full_lines.extend(["", f"## All Non-Finalized Worktrees ({len(active_worktrees_full)})"])
         for wt in active_worktrees_full:
             label = _display_wt_id(wt, ambiguous_short_ids)
-            full_lines.append(
-                f"- `{label}` ({wt['host']}) `{wt['disposition']}` / `{wt.get('triage_status', 'unreviewed')}`: "
-                f"{_md_cell(wt['blocker'] or wt['brief'] or wt['root_goal'] or '-', 110)}"
-            )
+            detail_text = str(wt["blocker"] or wt["brief"] or wt["root_goal"] or "-")
+            if "\n" in detail_text:
+                fence = _markdown_fence(detail_text)
+                full_lines.append(
+                    f"- `{label}` ({wt['host']}) `{wt['disposition']}` / `{wt.get('triage_status', 'unreviewed')}`:"
+                )
+                full_lines.extend([f"{fence}text", detail_text, fence])
+            else:
+                full_lines.append(
+                    f"- `{label}` ({wt['host']}) `{wt['disposition']}` / `{wt.get('triage_status', 'unreviewed')}`: "
+                    f"{detail_text}"
+                )
 
         full_lines.extend(["", f"## Active Holds, Directives & Exclusions ({len(holds_and_dirs_full)})"])
         for gh in holds_and_dirs_full:

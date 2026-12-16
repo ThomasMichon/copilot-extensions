@@ -52,17 +52,17 @@ adding signal. At the start of each recurring cycle:
    without dumping full tables into coordinator context. Delegate deeper
    inspection of flagged deltas to a bounded sub-agent, and run
    `tick digest --full` when assembling a complete on-demand audit.
-4. **Evaluate independent roster and watchdog triggers before taking the
-   delta-only fast path.** The ledger digest complements — never replaces —
-   live host/roster observation and time- or repetition-based checks in
+4. **Evaluate watchdog triggers before taking the delta-only fast path.** The
+   ledger digest complements — never replaces — independent live host/roster
+   observation and time- or repetition-based checks in
    [watchdog checks](watchdog-checks.md) (two consecutive observations without
    progress, an elapsed validation or open-obligation deadline, or an overdue
-   question revisit time). Check those independent triggers before skipping
-   deeper inspection; only when the Delta Sweep Collector reports zero state
-   transitions, zero new `input_required` prompts, zero overdue steers or
-   threads, **and** zero elapsed watchdog triggers, record one compact sweep
-   observation row and finish the tick in one turn without spawning analyst
-   sub-agents.
+   question revisit time). Check those independent roster and watchdog triggers
+   before skipping deeper inspection; only when the Delta Sweep Collector
+   reports zero state transitions, zero new `input_required` prompts, zero
+   overdue steers or threads, **and** zero elapsed watchdog triggers, record
+   one compact sweep observation row and finish the tick in one turn without
+   spawning analyst sub-agents.
 
 ## G5a (Observed Health) vs G5b (Coverage Debt)
 
