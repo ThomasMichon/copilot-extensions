@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Stop'
 $slot = $PSScriptRoot
-foreach ($key in @('UV_PROJECT','UV_PROJECT_ENVIRONMENT','UV_NO_SYNC','UV_NO_PROJECT','UV_WORKING_DIR','UV_FROZEN','PYTHONPATH','PYTHONHOME','VIRTUAL_ENV','UV_PYTHON','UV_PYTHON_PREFERENCE','UV_MANAGED_PYTHON','UV_NO_MANAGED_PYTHON')) {
+foreach ($key in @('UV_PROJECT','UV_PROJECT_ENVIRONMENT','UV_NO_SYNC','UV_NO_PROJECT','UV_WORKING_DIR','UV_FROZEN','PYTHONPATH','PYTHONHOME','VIRTUAL_ENV','PYTHONPYCACHEPREFIX','__PYVENV_LAUNCHER__','UV_PYTHON','UV_PYTHON_PREFERENCE','UV_MANAGED_PYTHON','UV_NO_MANAGED_PYTHON')) {
     Remove-Item "Env:$key" -ErrorAction SilentlyContinue
 }
 $slotNorm = $slot -replace '^\\\\\?\\UNC\\', '\\' -replace '^\\\\\?\\', ''
@@ -38,8 +38,6 @@ if (Get-Variable PSNativeCommandArgumentPassing -ErrorAction SilentlyContinue) {
 for ($index = 0; $index -lt $forwarded.Count; $index++) {
     if ($forwarded[$index] -ceq '--%') { $forwarded[$index] = [Text.StringBuilder]::new('--%') }
 }
-# Resolve uv while errors still stop the launcher, so a missing command can
-# never fall through to a relaxed native call that reports a stale status.
 $uv = Get-Command uv -CommandType Application -ErrorAction SilentlyContinue |
     Select-Object -First 1 -ExpandProperty Source
 if (-not $uv) {
@@ -50,12 +48,28 @@ if (-not (Test-Path -LiteralPath (Join-Path $slot 'uv.lock'))) {
     & $uv lock --managed-python --project $slot
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
+$pycache = ''
+try {
+    $slotDir = [IO.Path]::GetDirectoryName($slot)
+    if ($slotDir -and ([IO.Path]::GetFileName($slotDir) -ieq 'versions')) {
+        $cacheRootDir = [IO.Path]::GetDirectoryName($slotDir)
+        if ($cacheRootDir) {
+            $candidate = [IO.Path]::Combine($cacheRootDir, 'cache', 'python', [IO.Path]::GetFileName($slot))
+            if ([IO.Path]::DirectorySeparatorChar -eq [char]'\' -and -not $candidate.StartsWith('\\?\')) {
+                $candidate = if ($candidate.StartsWith('\\')) { '\\?\UNC\' + $candidate.Substring(2) } else { '\\?\' + $candidate }
+            }
+            $pycache = $candidate
+        }
+    }
+} catch { $pycache = '' }
+if ($pycache) { $env:PYTHONPYCACHEPREFIX = $pycache }
+$compileArgs = @(if ([IO.Path]::DirectorySeparatorChar -ne [char]'\' -or $slot.Length -lt 220) { '--compile-bytecode' })
 $ErrorActionPreference = 'Continue'
 # launcher-capability: pipeline-input/v1
 if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {
     $OutputEncoding = [Text.UTF8Encoding]::new($false)
-    (Get-Variable input -ValueOnly) | & $uv run --locked --no-dev --no-editable --link-mode hardlink --managed-python --project $slot python -I -X utf8 -B (Join-Path $slot 'install.py') @forwarded
+    (Get-Variable input -ValueOnly) | & $uv run --locked --no-dev --no-editable --link-mode hardlink --managed-python @compileArgs --project $slot python -I -X utf8 -B (Join-Path $slot 'install.py') @forwarded
 } else {
-    & $uv run --locked --no-dev --no-editable --link-mode hardlink --managed-python --project $slot python -I -X utf8 -B (Join-Path $slot 'install.py') @forwarded
+    & $uv run --locked --no-dev --no-editable --link-mode hardlink --managed-python @compileArgs --project $slot python -I -X utf8 -B (Join-Path $slot 'install.py') @forwarded
 }
 exit $LASTEXITCODE
