@@ -29,8 +29,9 @@ def _atomic_write_text(path: Path, text: str, *, pid: int) -> None:
     temporary = path.with_suffix(f".{pid}.tmp")
     created = False
     try:
-        temporary.write_text(text, encoding="utf-8")
-        created = True
+        with temporary.open("w", encoding="utf-8") as stream:
+            created = True
+            stream.write(text)
         replace_with_retry(
             temporary,
             path,
