@@ -45,15 +45,24 @@ adding signal. At the start of each recurring cycle:
 2. **Lazy-load specialized references** (`repair-escalation.md`,
    `dormant-correction.md`, `path-to-finalization.md`, `pending-input.md`)
    only when that trigger fires or its committed revision changed.
-3. **Evaluate watchdog triggers before taking the delta-only fast path.** An
-   unchanged snapshot can still cross a time- or repetition-based threshold in
+3. **Run `tick digest` on ledger-backed cycles**
+   (`python <skill-base>/scripts/fleet_steward_ledger.py tick digest`) to get a
+   compact above-the-fold view of active alerts, changes since the last sweep,
+   and below-the-fold discovery counts + targeted/bulk drill-down handles
+   without dumping full tables into coordinator context. Delegate deeper
+   inspection of flagged deltas to a bounded sub-agent, and run
+   `tick digest --full` when assembling a complete on-demand audit.
+4. **Evaluate independent roster and watchdog triggers before taking the
+   delta-only fast path.** The ledger digest complements — never replaces —
+   live host/roster observation and time- or repetition-based checks in
    [watchdog checks](watchdog-checks.md) (two consecutive observations without
    progress, an elapsed validation or open-obligation deadline, or an overdue
-   question revisit time). Check those triggers first; only when the Delta Sweep
-   Collector reports zero state transitions, zero new `input_required` prompts,
-   zero overdue steers or threads, **and** zero elapsed watchdog triggers,
-   record one compact sweep observation row and finish the tick in one turn
-   without spawning analyst sub-agents.
+   question revisit time). Check those independent triggers before skipping
+   deeper inspection; only when the Delta Sweep Collector reports zero state
+   transitions, zero new `input_required` prompts, zero overdue steers or
+   threads, **and** zero elapsed watchdog triggers, record one compact sweep
+   observation row and finish the tick in one turn without spawning analyst
+   sub-agents.
 
 ## G5a (Observed Health) vs G5b (Coverage Debt)
 
@@ -114,16 +123,22 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   outbound claims conservatively while reporting `inbound` counts separately.
 - `checkpoint render` (`< 2 KB` default) and `tracker render` (`< 15 KB`
   default) enforce strict UTF-8 byte ceilings.
-- `tick digest` (`< 2 KB` default, `--since-sweep <id>`, `--full`, `--json`)
-  runs at the start of every recurring tick so each tick stays as cheap as
-  possible: it bubbles up **Attention** items (waste/unknown worktrees, open or
-  blocked non-main threads, open steers, unreviewed dormant worktrees) and
-  **Change From Last Time** deltas (cross-timezone comparison against the
-  baseline sweep) above the fold, emits compact **Below the Fold** discovery
-  counts and O(1) drill-down handles so nothing is overlooked, and supports
-  `tick digest --full` to assemble the complete un-truncated audit picture on
-  demand. Delegate deeper investigation of flagged deltas to a bounded cheaper
-  sub-agent rather than dumping raw tables into the coordinator's context.
+- `tick digest` (`--max-bytes` defaults to `2000` UTF-8 bytes and caps only the
+  rendered Markdown content — plain text adds a trailing newline and `--json`
+  adds metadata and escaping; supports `--since-sweep <id>`, `--full`,
+  `--json`) runs at the start of every recurring ledger-backed tick so each
+  tick stays as cheap as possible: it bubbles up **Attention** items
+  (waste/unknown worktrees, open or blocked non-main threads, open steers,
+  unreviewed dormant worktrees) and **Change From Last Time** deltas
+  (cross-timezone comparison against the baseline sweep, conservatively
+  flagging same-second writes and warning on invalid baseline timestamps) above
+  the fold, emits compact **Below the Fold** discovery counts plus a targeted
+  lookup (`worktree get <worktree_id>`) and labeled bulk views so nothing is
+  overlooked, and supports `tick digest --full` to assemble the complete
+  un-truncated audit picture (preserving full verbatim hold/directive/exclusion
+  text and thread exit criteria) on demand. Delegate deeper investigation of
+  flagged deltas to a bounded cheaper sub-agent rather than dumping raw tables
+  into the coordinator's context.
 
 **Compact rollover checkpoint (`< 2 KB`):** keep `checkpoint.md` strictly under
 2 KB — storing only the ledger location, charter revision, open thread IDs,

@@ -7,15 +7,26 @@ from datetime import datetime, timezone
 from typing import Any
 
 from fleet_steward_reports import _fit_lines_budget, _md_cell
-from fleet_steward_schema import DEFAULT_CHECKPOINT_MAX_BYTES, LedgerError, utc_now
-from fleet_steward_store import (
-    _row_to_sweep,
-    list_grants_holds,
-    list_steers,
-    list_threads,
-    list_worktrees,
-    sweep_history,
+from fleet_steward_schema import (
+    DEFAULT_CHECKPOINT_MAX_BYTES,
+    DISPOSITION_PRIORITY,
+    LedgerError,
+    utc_now,
 )
+
+_FULL_OMISSION_TPL = "- (+{omitted} more lines; run `tick digest --full` for the complete picture)"
+_SHORT_OMISSION_TPL = "- (+{omitted} omitted)"
+_DRILLDOWN_FULL = (
+    "- Targeted lookup: `worktree get <worktree_id>` | "
+    "Bulk views: `tick digest --full`, `thread list`, "
+    "`worktree list --triage-status <status>`, `grant list --kind hold`"
+)
+_DRILLDOWN_COMPACT = (
+    "- Targeted: `worktree get <worktree_id>` | "
+    "Bulk: `tick digest --full`, `thread list`, `worktree list`, `grant list`"
+)
+# ~8.6s buffer for SQLite julianday() pre-filtering; exact datetime checks follow in Python.
+_JULIANDAY_PREFILTER_EPSILON = 0.0001
 
 
 def _parse_iso_utc(raw: str | None) -> datetime | None:
@@ -35,11 +46,373 @@ def _parse_iso_utc(raw: str | None) -> datetime | None:
     return dt.astimezone(timezone.utc)
 
 
-def _is_after(ts: str | None, baseline: datetime | None) -> bool:
+def _compare_against_baseline(ts: str | None, baseline: datetime | None) -> str | None:
+    """Compare *ts* against *baseline*, preserving same-second mutations conservatively."""
     if baseline is None:
-        return False
+        return None
     parsed = _parse_iso_utc(ts)
-    return parsed is not None and parsed > baseline
+    if parsed is None:
+        return None
+    if parsed > baseline:
+        return "after"
+    if parsed == baseline:
+        return "same_second"
+    return None
+
+
+def _worktree_delta_relation(wt: dict[str, Any], baseline: datetime | None) -> str | None:
+    rel_u = _compare_against_baseline(wt.get("updated_at"), baseline)
+    rel_d = _compare_against_baseline(wt.get("last_delta_at"), baseline)
+    if rel_u == "after" or rel_d == "after":
+        return "after"
+    if rel_u == "same_second" or rel_d == "same_second":
+        return "same_second"
+    return None
+
+
+def _display_wt_id(wt: dict[str, Any], ambiguous_short_ids: set[str]) -> str:
+    short_id = str(wt["short_id"])
+    if short_id.lower() in ambiguous_short_ids:
+        return str(wt["worktree_id"])
+    return short_id
+
+
+def _markdown_fence(text: str) -> str:
+    longest = 0
+    current = 0
+    for ch in text:
+        if ch == "`":
+            current += 1
+            if current > longest:
+                longest = current
+        else:
+            current = 0
+    return "`" * max(3, longest + 1)
+
+
+def _try_with_footer(
+    header: list[str],
+    body: list[str],
+    omission_tpl: str,
+    footer_lines: list[str],
+    max_bytes: int,
+) -> str | None:
+    footer_block = "\n".join(footer_lines)
+    footer_bytes = len(("\n" + footer_block).encode("utf-8"))
+    min_top_lines = header + ([omission_tpl.format(omitted=len(body))] if body else [])
+    min_top_bytes = len("\n".join(min_top_lines).encode("utf-8"))
+    if min_top_bytes + footer_bytes > max_bytes:
+        return None
+    top_budget = max_bytes - footer_bytes
+    top_md = _fit_lines_budget(header, body, omission_tpl, top_budget)
+    candidate = f"{top_md}\n{footer_block}"
+    if len(candidate.encode("utf-8")) <= max_bytes:
+        return candidate
+    return None
+
+
+def _assemble_compact_digest(
+    header: list[str],
+    body: list[str],
+    below_lines: list[str],
+    max_bytes: int,
+) -> str:
+    tiers: list[tuple[str, list[str]]] = [
+        (_FULL_OMISSION_TPL, below_lines),
+        (_SHORT_OMISSION_TPL, below_lines),
+        (_FULL_OMISSION_TPL, ["## Below the Fold", _DRILLDOWN_FULL]),
+        (_SHORT_OMISSION_TPL, [_DRILLDOWN_FULL]),
+        (_SHORT_OMISSION_TPL, [_DRILLDOWN_COMPACT]),
+    ]
+    for omission_tpl, footer_lines in tiers:
+        fitted = _try_with_footer(header, body, omission_tpl, footer_lines, max_bytes)
+        if fitted is not None:
+            return fitted
+    # Last resort when header itself leaves no room for an omission line + compact footer.
+    minimal = "\n".join(header + [_DRILLDOWN_COMPACT])
+    if len(minimal.encode("utf-8")) <= max_bytes:
+        return minimal
+    return _fit_lines_budget(header, [_DRILLDOWN_COMPACT] + body, _SHORT_OMISSION_TPL, max_bytes)
+
+
+def _fetch_digest_snapshot(
+    conn: sqlite3.Connection,
+    *,
+    since_sweep_id: int | None,
+    full: bool,
+) -> dict[str, Any]:
+    """Read all digest inputs inside one short SQLite read snapshot, then release it."""
+    started_tx = False
+    if not conn.in_transaction:
+        conn.execute("BEGIN DEFERRED")
+        started_tx = True
+    try:
+        sweep_limit = 5 if full else 2
+        recent_sweeps = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, at, healthy_streak, coverage_gaps_count, waste_count, cadence
+                FROM sweeps
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (sweep_limit,),
+            ).fetchall()
+        ]
+        latest: dict[str, Any] | None = recent_sweeps[0] if recent_sweeps else None
+        prev: dict[str, Any] | None = recent_sweeps[1] if len(recent_sweeps) > 1 else None
+
+        baseline: dict[str, Any] | None
+        if since_sweep_id is not None:
+            row = conn.execute(
+                """
+                SELECT id, at, healthy_streak, coverage_gaps_count, waste_count, cadence
+                FROM sweeps
+                WHERE id = ?
+                """,
+                (since_sweep_id,),
+            ).fetchone()
+            if row is None:
+                raise LedgerError(f"Sweep #{since_sweep_id} not found", exit_code=2)
+            baseline = dict(row)
+        else:
+            baseline = latest
+
+        baseline_dt = _parse_iso_utc(baseline["at"]) if baseline is not None else None
+        baseline_valid = baseline is None or baseline_dt is not None
+
+        # Counts computed in SQL (avoids loading finalized/closed/inactive history rows).
+        disp_counts = {
+            str(r["disposition"]): int(r["cnt"])
+            for r in conn.execute(
+                "SELECT disposition, COUNT(*) AS cnt FROM worktrees GROUP BY disposition"
+            ).fetchall()
+        }
+        triage_counts = {
+            str(r["triage_status"]): int(r["cnt"])
+            for r in conn.execute(
+                """
+                SELECT triage_status, COUNT(*) AS cnt
+                FROM worktrees
+                WHERE disposition != 'finalized'
+                GROUP BY triage_status
+                """
+            ).fetchall()
+        }
+        thread_counts = {
+            str(r["status"]): int(r["cnt"])
+            for r in conn.execute(
+                "SELECT status, COUNT(*) AS cnt FROM threads GROUP BY status"
+            ).fetchall()
+        }
+        grant_counts = {
+            str(r["kind"]): int(r["cnt"])
+            for r in conn.execute(
+                "SELECT kind, COUNT(*) AS cnt FROM grants_holds WHERE status = 'active' GROUP BY kind"
+            ).fetchall()
+        }
+        ambiguous_short_ids = {
+            str(r["sid"])
+            for r in conn.execute(
+                """
+                SELECT lower(short_id) AS sid
+                FROM worktrees
+                GROUP BY lower(short_id)
+                HAVING COUNT(*) > 1
+                """
+            ).fetchall()
+        }
+
+        # Targeted Attention queries (only columns needed).
+        alert_worktrees = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT worktree_id, short_id, host, disposition, blocker, brief
+                FROM worktrees
+                WHERE disposition IN ('waste', 'unknown', 'unobserved')
+                """
+            ).fetchall()
+        ]
+        alert_worktrees.sort(
+            key=lambda w: (
+                DISPOSITION_PRIORITY.get(w["disposition"], 99),
+                w["host"],
+                w["short_id"],
+                w["worktree_id"],
+            )
+        )
+        unreviewed_dormant = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT worktree_id, short_id, host
+                FROM worktrees
+                WHERE disposition = 'dormant' AND triage_status = 'unreviewed'
+                ORDER BY host ASC, short_id ASC, worktree_id ASC
+                """
+            ).fetchall()
+        ]
+        open_steers = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, worktree_id, issue_key, delivery_stage, revisit_at
+                FROM steers
+                WHERE status = 'open'
+                ORDER BY id ASC
+                """
+            ).fetchall()
+        ]
+        attention_threads = [
+            dict(r)
+            for r in conn.execute(
+                """
+                SELECT id, status, owner, next_check
+                FROM threads
+                WHERE status IN ('open', 'blocked') AND kind != 'main'
+                ORDER BY CASE status WHEN 'blocked' THEN 0 ELSE 1 END, id ASC
+                """
+            ).fetchall()
+        ]
+
+        # Targeted Delta queries (SQL julianday pre-filter + minimal columns; exact datetime check in Python).
+        delta_wt_candidates: list[dict[str, Any]] = []
+        delta_th_candidates: list[dict[str, Any]] = []
+        delta_gh_candidates: list[dict[str, Any]] = []
+        delta_st_candidates: list[dict[str, Any]] = []
+        if baseline_dt is not None:
+            base_iso = baseline_dt.isoformat()
+            eps = _JULIANDAY_PREFILTER_EPSILON
+            delta_wt_candidates = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT worktree_id, short_id, host, disposition, triage_status,
+                           brief, blocker, root_goal, updated_at, last_delta_at
+                    FROM worktrees
+                    WHERE (updated_at IS NOT NULL
+                           AND (julianday(updated_at) IS NULL OR julianday(updated_at) >= julianday(?) - ?))
+                       OR (last_delta_at IS NOT NULL
+                           AND (julianday(last_delta_at) IS NULL OR julianday(last_delta_at) >= julianday(?) - ?))
+                    """,
+                    (base_iso, eps, base_iso, eps),
+                ).fetchall()
+            ]
+            delta_th_candidates = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, status, owner, updated_at
+                    FROM threads
+                    WHERE updated_at IS NOT NULL
+                      AND (julianday(updated_at) IS NULL OR julianday(updated_at) >= julianday(?) - ?)
+                    ORDER BY id ASC
+                    """,
+                    (base_iso, eps),
+                ).fetchall()
+            ]
+            delta_gh_candidates = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, kind, status, updated_at
+                    FROM grants_holds
+                    WHERE updated_at IS NOT NULL
+                      AND (julianday(updated_at) IS NULL OR julianday(updated_at) >= julianday(?) - ?)
+                    ORDER BY kind ASC, id ASC
+                    """,
+                    (base_iso, eps),
+                ).fetchall()
+            ]
+            delta_st_candidates = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, worktree_id, issue_key, status, sent_at
+                    FROM steers
+                    WHERE sent_at IS NOT NULL
+                      AND (julianday(sent_at) IS NULL OR julianday(sent_at) >= julianday(?) - ?)
+                    ORDER BY id ASC
+                    """,
+                    (base_iso, eps),
+                ).fetchall()
+            ]
+
+        # Full audit queries (only executed when full=True).
+        open_threads_full: list[dict[str, Any]] = []
+        active_worktrees_full: list[dict[str, Any]] = []
+        holds_and_dirs_full: list[dict[str, Any]] = []
+        if full:
+            open_threads_full = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, kind, owner, status, next_check, exit_criterion
+                    FROM threads
+                    WHERE status != 'closed'
+                    ORDER BY CASE status WHEN 'blocked' THEN 0 WHEN 'open' THEN 1 WHEN 'waiting' THEN 2 ELSE 3 END, id ASC
+                    """
+                ).fetchall()
+            ]
+            active_worktrees_full = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT worktree_id, short_id, host, disposition, triage_status, blocker, brief, root_goal
+                    FROM worktrees
+                    WHERE disposition != 'finalized'
+                    """
+                ).fetchall()
+            ]
+            active_worktrees_full.sort(
+                key=lambda w: (
+                    DISPOSITION_PRIORITY.get(w["disposition"], 99),
+                    w["host"],
+                    w["short_id"],
+                    w["worktree_id"],
+                )
+            )
+            holds_and_dirs_full = [
+                dict(r)
+                for r in conn.execute(
+                    """
+                    SELECT id, kind, target_or_class, verbatim_text
+                    FROM grants_holds
+                    WHERE status = 'active' AND kind IN ('hold', 'directive', 'exclusion')
+                    ORDER BY kind ASC, id ASC
+                    """
+                ).fetchall()
+            ]
+
+        return {
+            "recent_sweeps": recent_sweeps,
+            "latest": latest,
+            "prev": prev,
+            "baseline": baseline,
+            "baseline_dt": baseline_dt,
+            "baseline_valid": baseline_valid,
+            "disp_counts": disp_counts,
+            "triage_counts": triage_counts,
+            "thread_counts": thread_counts,
+            "grant_counts": grant_counts,
+            "ambiguous_short_ids": ambiguous_short_ids,
+            "alert_worktrees": alert_worktrees,
+            "unreviewed_dormant": unreviewed_dormant,
+            "open_steers": open_steers,
+            "attention_threads": attention_threads,
+            "delta_wt_candidates": delta_wt_candidates,
+            "delta_th_candidates": delta_th_candidates,
+            "delta_gh_candidates": delta_gh_candidates,
+            "delta_st_candidates": delta_st_candidates,
+            "open_threads_full": open_threads_full,
+            "active_worktrees_full": active_worktrees_full,
+            "holds_and_dirs_full": holds_and_dirs_full,
+        }
+    finally:
+        if started_tx and conn.in_transaction:
+            conn.rollback()
 
 
 def render_tick_digest(
@@ -52,75 +425,81 @@ def render_tick_digest(
     """Build a cheap, byte-bounded tick digest (or full on-demand audit report).
 
     Surfaces high-priority attention items and changes since the baseline sweep
-    above the fold, summarizes quiet counts and O(1) drill-down handles below
-    the fold, and assembles the complete picture when ``full=True``.
+    above the fold, summarizes quiet counts and targeted/bulk drill-down handles
+    below the fold, and assembles the complete picture when ``full=True``.
     """
     if not full and max_bytes < 256:
         raise LedgerError("--max-bytes must be >= 256", exit_code=2)
 
-    recent_sweeps = sweep_history(conn, limit=5)
-    latest = recent_sweeps[0] if recent_sweeps else None
-    prev = recent_sweeps[1] if len(recent_sweeps) > 1 else None
-
-    baseline: dict[str, Any] | None
-    if since_sweep_id is not None:
-        row = conn.execute("SELECT * FROM sweeps WHERE id = ?", (since_sweep_id,)).fetchone()
-        if row is None:
-            raise LedgerError(f"Sweep #{since_sweep_id} not found", exit_code=2)
-        baseline = _row_to_sweep(row)
-    else:
-        baseline = latest
-
-    baseline_dt = _parse_iso_utc(baseline["at"]) if baseline is not None else None
-
-    all_worktrees = list_worktrees(conn, include_finalized=True)
-    active_worktrees = [w for w in all_worktrees if w["disposition"] != "finalized"]
-    all_threads = list_threads(conn, include_closed=True)
-    open_threads = [t for t in all_threads if t["status"] != "closed"]
-    all_grants = list_grants_holds(conn, status="all")
-    active_grants = [g for g in all_grants if g["status"] == "active"]
-    open_steers = list_steers(conn, status="open")
+    snap = _fetch_digest_snapshot(conn, since_sweep_id=since_sweep_id, full=full)
+    recent_sweeps: list[dict[str, Any]] = snap["recent_sweeps"]
+    latest: dict[str, Any] | None = snap["latest"]
+    prev: dict[str, Any] | None = snap["prev"]
+    baseline: dict[str, Any] | None = snap["baseline"]
+    baseline_dt: datetime | None = snap["baseline_dt"]
+    baseline_valid: bool = snap["baseline_valid"]
+    ambiguous_short_ids: set[str] = snap["ambiguous_short_ids"]
 
     # 1) Above-the-fold attention items (ordered by urgency).
     attention_lines: list[str] = []
-    for wt in active_worktrees:
-        if wt["disposition"] in ("waste", "unknown", "unobserved"):
-            detail = wt["blocker"] or wt["brief"] or wt["disposition"]
-            attention_lines.append(
-                f"- ALERT `{wt['short_id']}` ({wt['host']}): `{wt['disposition']}` — {_md_cell(detail, 85)}"
-            )
-    for st in open_steers:
+    for wt in snap["alert_worktrees"]:
+        detail = wt["blocker"] or wt["brief"] or wt["disposition"]
+        label = _display_wt_id(wt, ambiguous_short_ids)
+        attention_lines.append(
+            f"- ALERT `{label}` ({wt['host']}): `{wt['disposition']}` — {_md_cell(detail, 85)}"
+        )
+    for st in snap["open_steers"]:
         attention_lines.append(
             f"- STEER #{st['id']} `{st['worktree_id']}` [{st['issue_key']}] "
             f"stage=`{st['delivery_stage']}` revisit={st['revisit_at'] or 'next-sweep'}"
         )
-    for th in open_threads:
-        if th["status"] in ("open", "blocked") and th["kind"] != "main":
-            attention_lines.append(
-                f"- THREAD `{th['id']}` ({th['status']}, owner=`{th['owner']}`): "
-                f"next={_md_cell(th['next_check'] or 'due', 45)}"
-            )
-    unreviewed_dormant = [
-        w
-        for w in active_worktrees
-        if w["disposition"] == "dormant" and w.get("triage_status", "unreviewed") == "unreviewed"
-    ]
+    for th in snap["attention_threads"]:
+        attention_lines.append(
+            f"- THREAD `{th['id']}` ({th['status']}, owner=`{th['owner']}`): "
+            f"next={_md_cell(th['next_check'] or 'due', 45)}"
+        )
+    unreviewed_dormant: list[dict[str, Any]] = snap["unreviewed_dormant"]
     if unreviewed_dormant:
-        ids = ", ".join(f"`{w['short_id']}`" for w in unreviewed_dormant[:6])
+        ids = ", ".join(
+            f"`{_display_wt_id(w, ambiguous_short_ids)}`" for w in unreviewed_dormant[:6]
+        )
         extra = f" +{len(unreviewed_dormant) - 6}" if len(unreviewed_dormant) > 6 else ""
         attention_lines.append(
             f"- TRIAGE NEEDED ({len(unreviewed_dormant)} unreviewed dormant): {ids}{extra}"
         )
 
-    # 2) Change from last time (cross-timezone instant comparison against baseline sweep).
-    changed_worktrees = [
-        w
-        for w in all_worktrees
-        if _is_after(w.get("updated_at"), baseline_dt) or _is_after(w.get("last_delta_at"), baseline_dt)
-    ]
-    changed_threads = [t for t in all_threads if _is_after(t.get("updated_at"), baseline_dt)]
-    changed_grants = [g for g in all_grants if _is_after(g.get("updated_at"), baseline_dt)]
-    new_steers = [s for s in open_steers if _is_after(s.get("sent_at"), baseline_dt)]
+    # 2) Change from last time (cross-timezone instant comparison, conservative on same-second writes).
+    changed_worktrees: list[tuple[dict[str, Any], str]] = []
+    for wt in snap["delta_wt_candidates"]:
+        rel = _worktree_delta_relation(wt, baseline_dt)
+        if rel is not None:
+            changed_worktrees.append((wt, rel))
+    changed_worktrees.sort(
+        key=lambda item: (
+            DISPOSITION_PRIORITY.get(item[0]["disposition"], 99),
+            item[0]["host"],
+            item[0]["short_id"],
+            item[0]["worktree_id"],
+        )
+    )
+
+    changed_threads: list[tuple[dict[str, Any], str]] = []
+    for th in snap["delta_th_candidates"]:
+        rel = _compare_against_baseline(th.get("updated_at"), baseline_dt)
+        if rel is not None:
+            changed_threads.append((th, rel))
+
+    changed_grants: list[tuple[dict[str, Any], str]] = []
+    for gh in snap["delta_gh_candidates"]:
+        rel = _compare_against_baseline(gh.get("updated_at"), baseline_dt)
+        if rel is not None:
+            changed_grants.append((gh, rel))
+
+    new_steers: list[tuple[dict[str, Any], str]] = []
+    for st in snap["delta_st_candidates"]:
+        rel = _compare_against_baseline(st.get("sent_at"), baseline_dt)
+        if rel is not None:
+            new_steers.append((st, rel))
 
     delta_lines: list[str] = []
     if latest is not None:
@@ -134,42 +513,47 @@ def render_tick_digest(
             f"- Sweep #{latest['id']} ({latest['at']}): G5a streak={streak_str}, "
             f"gaps={latest['coverage_gaps_count']}, waste={latest['waste_count']}, cadence=`{latest['cadence']}`"
         )
-    for wt in changed_worktrees:
-        triage = wt.get("triage_status", "unreviewed")
-        delta_lines.append(
-            f"- WT `{wt['short_id']}` -> `{wt['disposition']}`/`{triage}`: "
-            f"{_md_cell(wt['brief'] or wt['blocker'] or wt['root_goal'] or '-', 75)}"
-        )
-    for th in changed_threads:
-        delta_lines.append(f"- THREAD `{th['id']}` -> `{th['status']}` (owner=`{th['owner']}`)")
-    for gh in changed_grants:
-        delta_lines.append(f"- {gh['kind'].upper()} `{gh['id']}` -> `{gh['status']}`")
-    for st in new_steers:
-        delta_lines.append(f"- STEER #{st['id']} `{st['worktree_id']}` [{st['issue_key']}]")
-    if baseline is not None and len(delta_lines) <= (1 if latest is not None else 0):
-        delta_lines.append(f"- No ledger mutations since Sweep #{baseline['id']}.")
 
-    # 3) Below-the-fold discovery counts & drill-down handles.
-    disp_counts: dict[str, int] = {}
-    triage_counts: dict[str, int] = {}
-    for w in all_worktrees:
-        disp_counts[w["disposition"]] = disp_counts.get(w["disposition"], 0) + 1
-        if w["disposition"] != "finalized":
-            ts = w.get("triage_status", "unreviewed")
-            triage_counts[ts] = triage_counts.get(ts, 0) + 1
-    thread_counts: dict[str, int] = {}
-    for t in all_threads:
-        thread_counts[t["status"]] = thread_counts.get(t["status"], 0) + 1
-    grant_counts: dict[str, int] = {}
-    for g in active_grants:
-        grant_counts[g["kind"]] = grant_counts.get(g["kind"], 0) + 1
+    if baseline is not None and not baseline_valid:
+        delta_lines.append(
+            f"- WARNING: Baseline Sweep #{baseline['id']} has unparseable timestamp {baseline['at']!r}; "
+            "delta comparison skipped (pass `--since-sweep <id>` or run `tick digest --full`)."
+        )
+    else:
+        for wt, rel in changed_worktrees:
+            triage = wt.get("triage_status", "unreviewed")
+            label = _display_wt_id(wt, ambiguous_short_ids)
+            tag = " [same-second; possible change]" if rel == "same_second" else ""
+            delta_lines.append(
+                f"- WT `{label}` -> `{wt['disposition']}`/`{triage}`{tag}: "
+                f"{_md_cell(wt['brief'] or wt['blocker'] or wt['root_goal'] or '-', 75)}"
+            )
+        for th, rel in changed_threads:
+            tag = " [same-second; possible change]" if rel == "same_second" else ""
+            delta_lines.append(f"- THREAD `{th['id']}` -> `{th['status']}` (owner=`{th['owner']}`){tag}")
+        for gh, rel in changed_grants:
+            tag = " [same-second; possible change]" if rel == "same_second" else ""
+            delta_lines.append(f"- {gh['kind'].upper()} `{gh['id']}` -> `{gh['status']}`{tag}")
+        for st, rel in new_steers:
+            tag = " [same-second; possible change]" if rel == "same_second" else ""
+            delta_lines.append(
+                f"- STEER #{st['id']} `{st['worktree_id']}` [{st['issue_key']}] -> `{st['status']}`{tag}"
+            )
+        if baseline is not None and len(delta_lines) <= (1 if latest is not None else 0):
+            delta_lines.append(f"- No ledger mutations since Sweep #{baseline['id']}.")
+
+    # 3) Below-the-fold discovery counts & targeted/bulk drill-down handles.
+    disp_counts: dict[str, int] = snap["disp_counts"]
+    triage_counts: dict[str, int] = snap["triage_counts"]
+    thread_counts: dict[str, int] = snap["thread_counts"]
+    grant_counts: dict[str, int] = snap["grant_counts"]
 
     below_fold = {
         "worktrees_by_disposition": dict(sorted(disp_counts.items())),
         "active_worktrees_by_triage": dict(sorted(triage_counts.items())),
         "threads_by_status": dict(sorted(thread_counts.items())),
         "active_grants_by_kind": dict(sorted(grant_counts.items())),
-        "open_steers": len(open_steers),
+        "open_steers": len(snap["open_steers"]),
     }
 
     def _fmt_counts(counts: dict[str, int]) -> str:
@@ -179,13 +563,20 @@ def render_tick_digest(
         "## Below the Fold (Discovery & Drill-Down)",
         f"- Worktrees: {_fmt_counts(disp_counts)} | Triage: {_fmt_counts(triage_counts)}",
         f"- Threads: {_fmt_counts(thread_counts)} | Active authority: {_fmt_counts(grant_counts)}",
-        "- Drill down: `tick digest --full` | `thread list` | `worktree list --triage-status <status>` | `grant list --kind hold`",
+        _DRILLDOWN_FULL,
     ]
 
     if full:
+        baseline_label = f"#{baseline['id']}" if baseline else "none"
+        if baseline is not None and not baseline_valid:
+            baseline_label += " (INVALID TIMESTAMP)"
+        open_threads_full: list[dict[str, Any]] = snap["open_threads_full"]
+        active_worktrees_full: list[dict[str, Any]] = snap["active_worktrees_full"]
+        holds_and_dirs_full: list[dict[str, Any]] = snap["holds_and_dirs_full"]
+
         full_lines: list[str] = [
             "# Fleet Steward Full Audit Digest",
-            f"_Generated {utc_now()} | Baseline sweep: #{baseline['id'] if baseline else 'none'}_",
+            f"_Generated {utc_now()} | Baseline sweep: {baseline_label}_",
             "",
             f"## Attention ({len(attention_lines)})",
             *(attention_lines or ["- None."]),
@@ -193,25 +584,40 @@ def render_tick_digest(
             "## Change From Last Time",
             *(delta_lines or ["- None."]),
             "",
-            f"## All Non-Closed Threads ({len(open_threads)})",
+            f"## All Non-Closed Threads ({len(open_threads_full)})",
         ]
-        for th in open_threads:
+        for th in open_threads_full:
+            exit_text = str(th["exit_criterion"] or "")
             full_lines.append(
                 f"- `{th['id']}` [{th['status']}] kind=`{th['kind']}` owner=`{th['owner']}` "
-                f"next={_md_cell(th['next_check'] or 'due', 50)} | exit: {_md_cell(th['exit_criterion'] or '-', 120)}"
+                f"next={_md_cell(th['next_check'] or 'due', 50)}"
             )
-        full_lines.extend(["", f"## All Non-Finalized Worktrees ({len(active_worktrees)})"])
-        for wt in active_worktrees:
+            if "\n" in exit_text:
+                fence = _markdown_fence(exit_text)
+                full_lines.extend(["  exit_criterion:", f"{fence}text", exit_text, fence])
+            else:
+                full_lines.append(f"  exit_criterion: {exit_text or '-'}")
+
+        full_lines.extend(["", f"## All Non-Finalized Worktrees ({len(active_worktrees_full)})"])
+        for wt in active_worktrees_full:
+            label = _display_wt_id(wt, ambiguous_short_ids)
             full_lines.append(
-                f"- `{wt['short_id']}` ({wt['host']}) `{wt['disposition']}` / `{wt.get('triage_status', 'unreviewed')}`: "
+                f"- `{label}` ({wt['host']}) `{wt['disposition']}` / `{wt.get('triage_status', 'unreviewed')}`: "
                 f"{_md_cell(wt['blocker'] or wt['brief'] or wt['root_goal'] or '-', 110)}"
             )
-        holds_and_dirs = [g for g in active_grants if g["kind"] in ("hold", "directive", "exclusion")]
-        full_lines.extend(["", f"## Active Holds, Directives & Exclusions ({len(holds_and_dirs)})"])
-        for gh in holds_and_dirs:
-            full_lines.append(
-                f"- `{gh['id']}` ({gh['kind']}, target=`{gh['target_or_class']}`): {_md_cell(gh['verbatim_text'], 120)}"
-            )
+
+        full_lines.extend(["", f"## Active Holds, Directives & Exclusions ({len(holds_and_dirs_full)})"])
+        for gh in holds_and_dirs_full:
+            raw_text = str(gh["verbatim_text"] or "")
+            if "\n" in raw_text:
+                fence = _markdown_fence(raw_text)
+                full_lines.append(f"- `{gh['id']}` ({gh['kind']}, target=`{gh['target_or_class']}`):")
+                full_lines.extend([f"{fence}text", raw_text, fence])
+            else:
+                full_lines.append(
+                    f"- `{gh['id']}` ({gh['kind']}, target=`{gh['target_or_class']}`): {raw_text}"
+                )
+
         if recent_sweeps:
             full_lines.extend(["", f"## Recent Sweeps ({len(recent_sweeps)})"])
             for sw in recent_sweeps:
@@ -222,11 +628,17 @@ def render_tick_digest(
         full_lines.extend(["", *below_lines])
         md = "\n".join(full_lines)
     else:
-        header = [
-            "# Fleet Steward Tick Digest",
-            f"- Attention: {len(attention_lines)} | Changes since sweep #{baseline['id'] if baseline else 'none'}: "
-            f"wt={len(changed_worktrees)}, th={len(changed_threads)}, gh={len(changed_grants)}, st={len(new_steers)}",
-        ]
+        if baseline is not None and not baseline_valid:
+            summary_line = (
+                f"- Attention: {len(attention_lines)} | "
+                f"Baseline sweep #{baseline['id']} has invalid timestamp; delta skipped"
+            )
+        else:
+            summary_line = (
+                f"- Attention: {len(attention_lines)} | Changes since sweep #{baseline['id'] if baseline else 'none'}: "
+                f"wt={len(changed_worktrees)}, th={len(changed_threads)}, gh={len(changed_grants)}, st={len(new_steers)}"
+            )
+        header = ["# Fleet Steward Tick Digest", summary_line]
         body: list[str] = []
         if attention_lines:
             body.append("## Attention")
@@ -234,24 +646,7 @@ def render_tick_digest(
         if delta_lines:
             body.append("## Change From Last Time")
             body.extend(delta_lines)
-        below_block = "\n".join(below_lines)
-        below_bytes = len(("\n" + below_block).encode("utf-8"))
-        if max_bytes > below_bytes + 180:
-            top_budget = max_bytes - below_bytes
-            top_md = _fit_lines_budget(
-                header,
-                body,
-                "- (+{omitted} more lines; run `tick digest --full` for the complete picture)",
-                top_budget,
-            )
-            md = f"{top_md}\n{below_block}"
-        else:
-            md = _fit_lines_budget(
-                header,
-                body + below_lines,
-                "- (+{omitted} more lines; run `tick digest --full` for the complete picture)",
-                max_bytes,
-            )
+        md = _assemble_compact_digest(header, body, below_lines, max_bytes)
 
     return {
         "markdown": md,
@@ -259,6 +654,7 @@ def render_tick_digest(
         "max_bytes": None if full else max_bytes,
         "full": full,
         "baseline_sweep_id": baseline["id"] if baseline else None,
+        "baseline_valid": baseline_valid,
         "latest_sweep_id": latest["id"] if latest else None,
         "attention_count": len(attention_lines),
         "delta_counts": {

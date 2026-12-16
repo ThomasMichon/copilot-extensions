@@ -611,3 +611,147 @@ def test_tick_digest_above_fold_delta_cross_tz_and_full_audit(
     # Unknown --since-sweep exits non-zero cleanly.
     assert cli.main(["--db", str(db), "tick", "digest", "--since-sweep", "999"]) == 2
     capsys.readouterr()
+
+
+def test_tick_digest_review_regressions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "tick_regressions.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        # 1) Ambiguous short_id across two hosts -> canonical worktree_id must be surfaced.
+        store.upsert_worktree(
+            conn, "host-a-alpha-abcd", host="host-a", disposition="waste",
+            triage_status="aligned", blocker="looping on host-a",
+            updated_at="2026-12-16T09:00:00+00:00",
+        )
+        store.upsert_worktree(
+            conn, "host-b-beta-abcd", host="host-b", disposition="dormant",
+            triage_status="unreviewed", brief="dormant on host-b",
+            updated_at="2026-12-16T09:00:00+00:00",
+        )
+        # 2) Long multiline hold & thread exit criterion with pipes and punctuation (for --full verbatim check).
+        long_hold = (
+            "NEVER touch host-a | host-b without explicit approval.\n"
+            "Exceptions:\n"
+            "- Read-only probes (`status` | `list`) only\n"
+            "- Wait until 2026-12-20T00:00:00-08:00 & confirm with operator " + ("x" * 140)
+        )
+        long_exit = (
+            "Exit only when ALL conditions hold:\n"
+            "1. Soak >= 48h | zero waste events\n"
+            "2. Operator confirms sign-off & closes tracker " + ("y" * 140)
+        )
+        store.add_grant_hold(
+            conn, grant_id="h-multiline", target_or_class="fleet", kind="hold",
+            verbatim_text=long_hold, origin_ref="op-2", created_at="2026-12-16T09:00:00+00:00",
+        )
+        store.upsert_thread(
+            conn, thread_id="T-multiline", kind="charter", origin="op", owner="steward",
+            status="open", next_check="next sweep", exit_criterion=long_exit,
+        )
+        conn.execute("UPDATE grants_holds SET updated_at = '2026-12-16T09:00:00+00:00'")
+        conn.execute("UPDATE threads SET updated_at = '2026-12-16T09:00:00+00:00'")
+        # Sweep #1 at 09:30:00Z
+        conn.execute(
+            """
+            INSERT INTO sweeps (at, host_coverage_json, deltas_json, healthy_streak, coverage_gaps_count, waste_count, cadence)
+            VALUES ('2026-12-16T09:30:00+00:00', '{}', '[]', 2, 0, 0, '30m')
+            """
+        )
+        conn.commit()
+
+        # 3) Same-second mutations immediately after Sweep #1 (all 4 entity types).
+        store.upsert_worktree(
+            conn, "host-a-alpha-abcd", disposition="waste", blocker="still looping",
+            updated_at="2026-12-16T09:30:00+00:00",
+        )
+        store.upsert_thread(
+            conn, thread_id="T-same-sec", kind="one-shot", origin="op", owner="steward",
+            status="open", next_check="now", exit_criterion="done",
+        )
+        conn.execute(
+            "UPDATE threads SET updated_at = '2026-12-16T09:30:00+00:00' WHERE id = 'T-same-sec'"
+        )
+        store.add_grant_hold(
+            conn, grant_id="g-same-sec", target_or_class="fleet", kind="directive",
+            verbatim_text="Same-second directive", origin_ref="op-3",
+            created_at="2026-12-16T09:30:00+00:00",
+        )
+        conn.execute(
+            "UPDATE grants_holds SET updated_at = '2026-12-16T09:30:00+00:00' WHERE id = 'g-same-sec'"
+        )
+        st = store.record_steer(
+            conn, worktree_id="host-a-alpha-abcd", issue_key="loop-fix",
+            sent_at="2026-12-16T09:30:00+00:00",
+        )
+        # 4) Adopt the steer BEFORE the next tick -> absent from Attention, present in Delta with status!
+        store.update_steer(conn, st["id"], status="adopted", delivery_stage="adopted")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Check compact digest: same-second writes surfaced, adopted steer in delta (not attention),
+    # canonical IDs on short_id collision, targeted lookup + labeled bulk views in footer.
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    md = res["markdown"]
+    assert res["baseline_valid"] is True
+    assert res["delta_counts"] == {"worktrees": 1, "threads": 1, "grants_holds": 1, "steers": 1}
+    assert "ALERT `host-a-alpha-abcd`" in md
+    assert "TRIAGE NEEDED (1 unreviewed dormant): `host-b-beta-abcd`" in md
+    assert "WT `host-a-alpha-abcd`" in md
+    assert "[same-second; possible change]" in md
+    assert f"STEER #{st['id']} `host-a-alpha-abcd` [loop-fix] -> `adopted`" in md
+    # Adopted steer must NOT show under Attention.
+    attention_section = md.split("## Change From Last Time")[0]
+    assert f"STEER #{st['id']}" not in attention_section
+    assert "Targeted lookup: `worktree get <worktree_id>`" in md
+    assert "Bulk views:" in md
+
+    # 5) Tight-cap regression: drill-down commands survive even under heavy alerts and tight --max-bytes.
+    conn = schema.open_ledger(db)
+    try:
+        for i in range(12):
+            store.upsert_worktree(
+                conn, f"host-c-noise-{2000 + i:04x}", host="host-c", disposition="waste",
+                triage_status="aligned", blocker=f"noisy alert number {i} with plenty of detail",
+                updated_at="2026-12-16T09:35:00+00:00",
+            )
+    finally:
+        conn.close()
+
+    for cap in (256, 350, 500):
+        assert cli.main(["--db", str(db), "tick", "digest", "--max-bytes", str(cap), "--json"]) == 0
+        tight = json.loads(capsys.readouterr().out)
+        assert tight["bytes"] <= cap
+        assert "worktree get <worktree_id>" in tight["markdown"]
+        assert "tick digest --full" in tight["markdown"]
+
+    # 6) --full preserves full unclipped verbatim holds and thread exit criteria (line breaks + pipes).
+    assert cli.main(["--db", str(db), "tick", "digest", "--full", "--json"]) == 0
+    full_res = json.loads(capsys.readouterr().out)
+    assert long_hold in full_res["markdown"]
+    assert long_exit in full_res["markdown"]
+    assert "`host-a-alpha-abcd`" in full_res["markdown"]
+    assert "`host-b-beta-abcd`" in full_res["markdown"]
+
+    # 7) Invalid baseline sweep timestamp reports explicit warning instead of "No ledger mutations".
+    conn = schema.open_ledger(db)
+    try:
+        conn.execute(
+            """
+            INSERT INTO sweeps (at, host_coverage_json, deltas_json, healthy_streak, coverage_gaps_count, waste_count, cadence)
+            VALUES ('not-a-valid-timestamp', '{}', '[]', 0, 0, 0, '15m')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    bad_base = json.loads(capsys.readouterr().out)
+    assert bad_base["baseline_valid"] is False
+    assert "No ledger mutations" not in bad_base["markdown"]
+    assert "unparseable timestamp" in bad_base["markdown"] or "invalid timestamp" in bad_base["markdown"].lower()
+

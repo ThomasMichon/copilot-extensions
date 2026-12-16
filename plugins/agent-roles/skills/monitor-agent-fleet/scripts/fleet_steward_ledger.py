@@ -268,7 +268,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="Emit byte-bounded attention + change-from-last-time + below-the-fold summary (or --full audit)",
     )
     tk_dig.add_argument("--since-sweep", type=int, default=None, help="Compare deltas against an explicit sweep ID")
-    tk_dig.add_argument("--max-bytes", type=int, default=DEFAULT_CHECKPOINT_MAX_BYTES)
+    tk_dig.add_argument(
+        "--max-bytes",
+        type=int,
+        default=DEFAULT_CHECKPOINT_MAX_BYTES,
+        help="Max UTF-8 bytes for rendered Markdown content only (text mode adds a trailing newline; --json adds metadata and escaping)",
+    )
     tk_dig.add_argument("--full", action="store_true", help="Assemble the complete un-truncated audit picture on demand")
 
     cl = sub.add_parser("claims", help="Read-only outbound claim sweep planner")
