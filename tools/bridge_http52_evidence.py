@@ -526,14 +526,6 @@ def validate(
     captured = packet.get("captured_from") if isinstance(packet, dict) else None
     checkpoint = captured.get("commit") if isinstance(captured, dict) else None
     spec = _RETAINED_SPEC if checkpoint == _RETAINED_CHECKPOINT else SPEC
-    if isinstance(packet, dict) and "checked_probes" in packet:
-        probes = packet["checked_probes"]
-        if not isinstance(probes, dict) or any(
-            type(name) is not str or type(count) is not int
-            for name, count in probes.items()
-        ):
-            errors.append(f"{spec.label} invalid checked-probe JSON types")
-            return
     common.validate(spec, root, registry, loaded, errors, require_tree=require_tree)
 
 

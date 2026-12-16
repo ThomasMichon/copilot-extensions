@@ -5,10 +5,11 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+import agent_bridge_contract_registry as registry_codec
 import bridge_http52_evidence as evidence
 import bridge_http_retained_evidence as common
 
@@ -65,7 +66,25 @@ def test_probe_count_json_types_cannot_impersonate_integer_evidence(count: objec
         "checked_probes": {"probe": count},
     }
     errors: list[str] = []
-    with patch.object(common, "validate") as validate:
-        evidence.validate(Path("."), {}, {evidence.PRIMARY: ("unused", packet)}, errors)
-    validate.assert_not_called()
-    assert errors == ["HTTP-52 invalid checked-probe JSON types"]
+    evidence.validate(Path("."), {}, {evidence.PRIMARY: ("unused", packet)}, errors)
+    assert errors == ["HTTP-52 execution closure: HTTP-52 invalid checked-probe JSON types"]
+
+
+@pytest.mark.parametrize("count", [True, 1.0, None, "1"])
+def test_export_validation_rejects_coerced_probe_counts(count: object) -> None:
+    registry = {
+        "contracts": [{
+            "id": "agent-bridge.http-wire", "source_paths": [],
+            "fixtures": [], "provenance": [],
+        }],
+        "deferred_contracts": [],
+    }
+    snapshot = registry_codec.Snapshot({}, registry, {common.REGISTRY: b"{}"})
+    target = MagicMock()
+    target.exists.return_value = False
+    packet = {"checked_probes": {"probe": count}}
+    outputs = {common.REGISTRY: b"{}", evidence.PRIMARY: json.dumps(packet).encode()}
+    with patch.object(registry_codec, "load", return_value=snapshot):
+        with patch.object(common, "safe", return_value=target):
+            with pytest.raises(ValueError, match="invalid checked-probe JSON types"):
+                evidence.validate_outputs(Path("."), snapshot, outputs)
