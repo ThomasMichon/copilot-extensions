@@ -48,16 +48,21 @@ def has_dynamic_pr_demand(store: DynamicSubscriptionStore, key: WatchKey) -> boo
 
 
 def _supports_polling_binding(
+    repo: str,
     protocol: str,
     api_base: str,
     *,
     bound_fetch: BoundFetch | None,
 ) -> bool:
+    norm_api = _normalize_api_base(api_base)
     if bound_fetch is not None:
+        checker = getattr(bound_fetch, "supports_binding", None)
+        if callable(checker):
+            return bool(checker(repo, protocol, norm_api))
         return True
     # Without an explicit bound_fetch (or federated master wrapper), the default
     # WatchDaemon fetcher only speaks public GitHub.
-    return protocol == "github" and not _normalize_api_base(api_base)
+    return protocol == "github" and not norm_api
 
 
 def verify_snapshot_provider(snap: PRSnapshot, expected_protocol: str) -> PRSnapshot:
@@ -139,7 +144,7 @@ def handle_dynamic_request(
                 raise ValueError("api_base must be a string")
             norm_api = _normalize_api_base(api_base)
             if number is not None and not _supports_polling_binding(
-                protocol, norm_api, bound_fetch=bound_fetch,
+                repo.strip(), protocol, norm_api, bound_fetch=bound_fetch,
             ):
                 raise ValueError(
                     f"unsupported provider binding for polling: protocol={protocol!r}, api_base={norm_api!r}"
@@ -259,7 +264,9 @@ def handle_dynamic_request(
                 return {"ok": True, "hit": True, **cached}
             if not payload.get("ensure_temp", False):
                 return {"ok": True, "hit": False, "snapshot": None}
-            if not _supports_polling_binding(proto, exact_api, bound_fetch=bound_fetch):
+            if not _supports_polling_binding(
+                repo.strip(), proto, exact_api, bound_fetch=bound_fetch,
+            ):
                 raise ValueError(
                     f"unsupported provider binding for polling: protocol={proto!r}, api_base={exact_api!r}"
                 )

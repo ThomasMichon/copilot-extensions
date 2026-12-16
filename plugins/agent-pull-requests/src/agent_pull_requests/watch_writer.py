@@ -17,13 +17,13 @@ from typing import TYPE_CHECKING, Any
 
 from single_instance_lease import SingleInstance
 
-from .dynamic_subscriptions_daemon import BoundFetch
 from .watch_daemon import Fetch, NativeFetch, Notify, WatchDaemon
 from .watch_notification import default_notify, positive_seconds
 
 if TYPE_CHECKING:
     from zdd.cutover_lock import CutoverLock
 
+    from .dynamic_subscriptions_daemon import BoundFetch
     from .watch_installation import WatchInstallation
     from .watch_transition_active import ActiveAuthority
 

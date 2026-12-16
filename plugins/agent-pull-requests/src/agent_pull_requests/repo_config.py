@@ -295,7 +295,24 @@ def _platform_anchor_from_meta(meta: dict[str, Any], *, platform: str) -> Path |
     return None
 
 
+_GIT_ISOLATION_DROP = frozenset({
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+    "GIT_CONFIG",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+})
+
+
 def _git_output(root: Path, *args: str) -> str | None:
+    clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ISOLATION_DROP}
     try:
         proc = subprocess.run(
             ["git", "-C", str(root), *args],
@@ -303,6 +320,7 @@ def _git_output(root: Path, *args: str) -> str | None:
             text=True,
             encoding="utf-8",
             errors="replace",
+            env=clean_env,
             check=False,
             timeout=5.0,
             **no_window_kwargs(),
@@ -709,16 +727,20 @@ def resolve_repo_config(
             f"cannot resolve repository slug ({effective_repo!r}); pass --repo owner/name"
         )
 
+    explicit_proto = normalize_protocol(protocol)
+    explicit_api = _validate_api_base(api_base) if api_base else ""
+    checkout_norm_api = _validate_api_base(checkout_api) if checkout_api else ""
     checkout_matches_target = bool(
-        checkout is not None and checkout_slug and checkout_slug.casefold() == effective_repo.casefold()
+        checkout is not None
+        and checkout_slug
+        and checkout_slug.casefold() == effective_repo.casefold()
+        and (explicit_proto is None or checkout_proto is None or checkout_proto == explicit_proto)
+        and (not explicit_api or not checkout_norm_api or checkout_norm_api == explicit_api)
     )
-    expected_proto = normalize_protocol(protocol) or (
+    expected_proto = explicit_proto or (
         checkout_proto if checkout_matches_target else None
     )
-    expected_api = (
-        (api_base or "").strip()
-        or (checkout_api if checkout_matches_target else "")
-    )
+    expected_api = explicit_api or (checkout_norm_api if checkout_matches_target else "")
     matched_project, anchor, matched_remote, registry_default_branch = _match_registered_repo(
         effective_repo,
         home=resolved_home,
@@ -747,10 +769,10 @@ def resolve_repo_config(
         or ""
     ).strip()
 
-    # Prefer in-repo config from the active checkout when it matches the target repo,
-    # otherwise read the registered anchor's committed default-branch config.
+    # Use the active checkout ONLY when its slug AND provider/endpoint match the target;
+    # otherwise read the matched registered anchor's committed default-branch config.
     inrepo_root: Path | None = None
-    if checkout is not None and checkout_slug and checkout_slug.casefold() == effective_repo.casefold():
+    if checkout_matches_target and checkout is not None:
         inrepo_root = checkout
     elif anchor is not None and anchor.is_dir():
         inrepo_root = anchor
@@ -777,24 +799,24 @@ def resolve_repo_config(
         source = "project"
 
     remote_for_inference = matched_remote or (
-        checkout_remote if checkout_slug and checkout_slug.casefold() == effective_repo.casefold() else ""
+        checkout_remote if checkout_matches_target else ""
     )
     _, inferred_proto, inferred_api = parse_remote_slug_and_protocol(
         remote_for_inference, gitea_hosts=gitea_hosts,
     )
 
     resolved_protocol = (
-        normalize_protocol(protocol)
+        explicit_proto
         or normalize_protocol(merged_pr.get("provider"))
         or inferred_proto
-        or (checkout_proto if checkout_slug and checkout_slug.casefold() == effective_repo.casefold() else None)
+        or (checkout_proto if checkout_matches_target else None)
         or "github"
     )
     resolved_api = _validate_api_base(
-        (api_base or "").strip()
+        explicit_api
         or str(merged_pr.get("api_base") or "").strip()
         or inferred_api
-        or (checkout_api if checkout_slug and checkout_slug.casefold() == effective_repo.casefold() else "")
+        or (checkout_norm_api if checkout_matches_target else "")
     )
     default_branch = str(
         machine_repo.get("default_branch")

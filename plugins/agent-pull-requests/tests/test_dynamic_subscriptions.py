@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -216,9 +217,20 @@ def test_resolve_repo_config_follows_committed_remote_head_and_declared_branch(
         encoding="utf-8",
     )
 
-    resolved = resolve_repo_config(
-        "org/two-hop", home=home, worktrees_home=wt_home, cwd=tmp_path,
-    )
+    # Verify foreign GIT_DIR env var does not hijack git probes.
+    foreign_bare = tmp_path / "foreign.git"
+    subprocess.run(["git", "init", "--bare", str(foreign_bare)], check=True, capture_output=True)
+    monkeypatch_env_backup = os.environ.get("GIT_DIR")
+    os.environ["GIT_DIR"] = str(foreign_bare)
+    try:
+        resolved = resolve_repo_config(
+            "org/two-hop", home=home, worktrees_home=wt_home, cwd=tmp_path,
+        )
+    finally:
+        if monkeypatch_env_backup is None:
+            os.environ.pop("GIT_DIR", None)
+        else:
+            os.environ["GIT_DIR"] = monkeypatch_env_backup
     assert resolved.protocol == "gitea"
     assert resolved.api_base == "https://gitea.dev.test/App"
     assert resolved.reviewer == "dev-reviewer"
@@ -563,11 +575,28 @@ def test_same_slug_across_forges_disambiguates_by_checkout_or_protocol_and_refus
         resolve_repo_config("org/shared", home=home, worktrees_home=wt_home, cwd=tmp_path)
 
     # Checkout remote disambiguates to Gitea cleanly.
+    (gh_anchor / ".agent-worktrees.yaml").write_text(
+        "pr:\n  provider: github\n  reviewer: gh-bot\n", encoding="utf-8",
+    )
+    (gt_anchor / ".agent-worktrees.yaml").write_text(
+        "pr:\n  provider: gitea\n  api_base: https://gitea.example.test\n  reviewer: gt-bot\n",
+        encoding="utf-8",
+    )
     from_gitea = resolve_repo_config("org/shared", home=home, worktrees_home=wt_home, cwd=gt_anchor)
     assert from_gitea.protocol == "gitea"
     assert from_gitea.api_base == "https://gitea.example.test"
+    assert from_gitea.reviewer == "gt-bot"
 
-    # Explicit --protocol also disambiguates cleanly.
+    # Explicit --protocol github from inside the Gitea checkout must use GitHub anchor policy,
+    # NOT leak the Gitea checkout's api_base or reviewer.
+    by_proto_from_gt = resolve_repo_config(
+        "org/shared", protocol="github", home=home, worktrees_home=wt_home, cwd=gt_anchor,
+    )
+    assert by_proto_from_gt.protocol == "github"
+    assert by_proto_from_gt.api_base == ""
+    assert by_proto_from_gt.reviewer == "gh-bot"
+
+    # Explicit --protocol also disambiguates cleanly from unrelated cwd.
     by_proto = resolve_repo_config(
         "org/shared", protocol="github", home=home, worktrees_home=wt_home, cwd=tmp_path,
     )
@@ -575,10 +604,12 @@ def test_same_slug_across_forges_disambiguates_by_checkout_or_protocol_and_refus
     assert by_proto.api_base == ""
 
 
-def test_bound_fetch_rejects_mismatched_provider_snapshot_before_updating_ledger(
-    tmp_path: Path,
+def test_bound_fetch_rejects_unmastered_gitea_and_mismatched_master_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from agent_pull_requests import master_cli
     from agent_pull_requests.master_cli import wrap_daemon_bound_fetch
+    from agent_pull_requests.master_federation import _TargetBinding
 
     def _wrong_provider_fetch(repo: str, number: int) -> PRSnapshot:
         return PRSnapshot(pr_state="closed", merged=True, head_sha="wrong", provider="gitea")
@@ -592,6 +623,15 @@ def test_bound_fetch_rejects_mismatched_provider_snapshot_before_updating_ledger
         poll_interval=60.0, idle_exit=60.0, persist=True, state_root=tmp_path,
     )
     try:
+        # Unmastered Gitea subscription must be rejected at enrollment even with bound_fetch wired.
+        gitea_refused = daemon.compute("ensure_subscription", {
+            "scope": "pr", "repo": "org/unmastered", "number": 1,
+            "protocol": "gitea", "api_base": "https://gitea-b.example.test",
+            "perspective": "author",
+        })
+        assert gitea_refused["ok"] is False
+        assert "unsupported provider binding" in gitea_refused["error"]
+
         res = daemon.compute("cached_snapshot", {
             "repo": "octo/demo", "number": 1, "ensure_temp": True, "protocol": "github",
         })
@@ -603,6 +643,30 @@ def test_bound_fetch_rejects_mismatched_provider_snapshot_before_updating_ledger
         assert listed["subscriptions"][0]["state"] == "active"
     finally:
         daemon.close()
+
+    # Master serving Gitea forge A must NOT satisfy or fetch a subscription for Gitea forge B.
+    class _FakeMaster:
+        def resolve_target(self, repo: str) -> str | None:
+            return "forge-a" if repo.casefold() == "org/app" else None
+
+        def _binding(self, target: str) -> _TargetBinding:
+            return _TargetBinding(
+                protocol="agent-pull-requests.repository-cache/v1",
+                namespace="ns", repository_key="k", target=target,
+                repo="org/app", provider="gitea", endpoint="https://forge-a.example.test",
+            )
+
+        def fetch_pr(self, repo: str, number: int, *, expected_provider: str | None = None) -> tuple[PRSnapshot, dict[str, Any]]:
+            return PRSnapshot(pr_state="open", head_sha="a1", provider="gitea"), {}
+
+    monkeypatch.setattr(master_cli, "resolve_client", lambda **_kw: _FakeMaster())
+    master_bound = wrap_daemon_bound_fetch(_wrong_provider_fetch, state_root=tmp_path)
+    supports = getattr(master_bound, "supports_binding")
+    assert supports("org/app", "gitea", "https://forge-a.example.test") is True
+    assert supports("org/app", "gitea", "https://forge-b.example.test") is False
+    assert master_bound("org/app", 1, "gitea", "https://forge-a.example.test").head_sha == "a1"
+    with pytest.raises(ValueError, match="unsupported provider binding"):
+        master_bound("org/app", 1, "gitea", "https://forge-b.example.test")
 
 
 def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path) -> None:

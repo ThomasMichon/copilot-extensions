@@ -14,7 +14,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 from work_coalescing_singleton import CoalescingServer
@@ -23,7 +23,6 @@ from zdd import diagnostics
 from zdd.process_exit import ProcessExitReference
 
 from . import _installation_context as api
-from .dynamic_subscriptions_daemon import BoundFetch
 from .watch_daemon import Fetch, NativeFetch, Notify
 from .watch_installation import WatchInstallation
 from .watch_invocation import WatchInvocation
@@ -31,6 +30,9 @@ from .watch_journal import _passive_health, authorize_cleanup, authorize_control
 from .watch_notification import default_notify, positive_seconds
 from .watch_runtime import WatchInstance
 from .watch_writer import WatchWriter
+
+if TYPE_CHECKING:
+    from .dynamic_subscriptions_daemon import BoundFetch
 
 log = logging.getLogger(__name__)
 _INSTALLATION_CONTEXT_ERROR: type[BaseException] = cast(
