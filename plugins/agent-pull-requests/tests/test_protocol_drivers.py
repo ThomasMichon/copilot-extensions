@@ -1103,3 +1103,63 @@ def test_review_round2_fixes_ado_head_guard_guid_pagination_gh_fail_closed_multi
         ("octo/leg", 3, "github", ""),
         ("octo/leg", 4, "github", ""),
     ]
+
+    # 6. Ambient Azure DevOps PAT & AAD tokens must NOT reach unmatched or untrusted endpoints.
+    monkeypatch.setenv("AZURE_DEVOPS_EXT_PAT", "ambient-host-pat")
+    aad_calls = 0
+
+    def _counting_aad() -> str:
+        nonlocal aad_calls
+        aad_calls += 1
+        return "ambient-aad-tok"
+
+    monkeypatch.setattr("agent_pull_requests.protocol_base._az_aad_access_token", _counting_aad)
+    with pytest.raises(ProtocolError, match="unmatched or untrusted endpoint"):
+        resolve_driver_token(
+            ResolvedRepoConfig(
+                repo="Proj/Repo", protocol="azure-devops", perspective="author",
+                api_base="https://untrusted.example.test/org", source="inrepo",
+            ),
+        )
+    with pytest.raises(ProtocolError, match="unmatched or untrusted endpoint"):
+        resolve_driver_token(
+            ResolvedRepoConfig(
+                repo="Proj/Repo", protocol="azure-devops", perspective="author",
+                api_base="https://dev.azure.com/unmatched-org", source="inferred",
+            ),
+        )
+    monkeypatch.delenv("AZURE_DEVOPS_EXT_PAT", raising=False)
+    with pytest.raises(ProtocolError, match="unmatched or untrusted endpoint"):
+        resolve_driver_token(
+            ResolvedRepoConfig(
+                repo="Proj/Repo", protocol="azure-devops", perspective="author",
+                api_base="https://dev.azure.com/unmatched-org", source="inferred",
+            ),
+        )
+    assert aad_calls == 0
+    # Bound ADO repo on trusted dev.azure.com may use AAD fallback cleanly.
+    bound_ado_tok = resolve_driver_token(
+        ResolvedRepoConfig(
+            repo="Proj/Repo", protocol="azure-devops", perspective="author",
+            api_base="https://dev.azure.com/trusted-org", source="inrepo",
+        ),
+    )
+    assert bound_ado_tok.value == "ambient-aad-tok" and bound_ado_tok.auth_kind == "bearer"
+
+    # 7. Global Gitea credentials must NOT leak into a GitHub subscription at the same endpoint.
+    clear_binding_caches()
+    gh_home = tmp_path / "gitea-global-home"
+    gh_wt = gh_home / ".agent-worktrees"
+    gh_wt.mkdir(parents=True)
+    (gh_wt / "config.yaml").write_text(
+        "pr:\n  provider: gitea\n  api_base: https://shared.example.test\n  token_env: GITEA_GLOBAL_TOK\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("GITEA_GLOBAL_TOK", "gt-global-secret")
+    from agent_pull_requests.protocol_drivers import _config_for_binding
+
+    isolated_gh = _config_for_binding(
+        "org/unreg", "github", "https://shared.example.test", home=gh_home, worktrees_home=gh_wt,
+    )
+    assert isolated_gh.token_env == "" and isolated_gh.token_command == ""
+    clear_binding_caches()

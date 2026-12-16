@@ -50,6 +50,16 @@ _CACHE_LOCK = threading.Lock()
 _CONFIG_CACHE: dict[tuple[str, str, str, str, str, str], tuple[float, ResolvedRepoConfig]] = {}
 _TOKEN_CACHE: dict[tuple[str, str, str, str, str, str, str], tuple[float, ResolvedToken]] = {}
 _TOKEN_FAILURE_BACKOFF: dict[tuple[str, str, str, str, str, str, str], tuple[float, str]] = {}
+_KEY_LOCKS: dict[tuple[object, ...], threading.Lock] = {}
+
+
+def _lock_for_key(key: tuple[object, ...]) -> threading.Lock:
+    with _CACHE_LOCK:
+        lock = _KEY_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _KEY_LOCKS[key] = lock
+        return lock
 
 
 def clear_binding_caches() -> None:
@@ -58,6 +68,7 @@ def clear_binding_caches() -> None:
         _CONFIG_CACHE.clear()
         _TOKEN_CACHE.clear()
         _TOKEN_FAILURE_BACKOFF.clear()
+        _KEY_LOCKS.clear()
 
 
 def get_protocol_driver(protocol: str) -> PRProtocolDriver:
@@ -193,42 +204,49 @@ def _config_for_binding(
         if cached is not None and cached[0] > now:
             return cached[1]
 
-    bare = ResolvedRepoConfig(
-        repo=repo, protocol=protocol, perspective="author", api_base=norm_api,
-    )
-    matched = _resolve_matching_registered_binding(
-        repo,
-        protocol,
-        norm_api,
-        cwd=cwd,
-        home=home,
-        worktrees_home=worktrees_home,
-        worktrees_root=eff_wt,
-    )
-    if matched is not None:
-        result = matched
-    else:
-        try:
-            # Fallback for unregistered repos / global machine defaults: resolve WITHOUT
-            # api_base override so we verify the original configured endpoint matches.
-            resolved = resolve_repo_config(
-                repo=repo,
-                protocol=protocol,
-                cwd=cwd,
-                home=home,
-                worktrees_home=worktrees_home,
-            )
-            orig_api = _normalize_api_base(resolved.api_base)
-            if resolved.protocol != protocol or orig_api != norm_api:
-                result = bare
-            else:
-                result = replace(resolved, protocol=protocol, api_base=norm_api)
-        except ValueError:
-            result = bare
+    with _lock_for_key(("cfg", *cache_key)):
+        now = time.monotonic()
+        with _CACHE_LOCK:
+            cached = _CONFIG_CACHE.get(cache_key)
+            if cached is not None and cached[0] > now:
+                return cached[1]
 
-    with _CACHE_LOCK:
-        _CONFIG_CACHE[cache_key] = (time.monotonic() + cache_ttl_s, result)
-    return result
+        bare = ResolvedRepoConfig(
+            repo=repo, protocol=protocol, perspective="author", api_base=norm_api,
+            source="inferred",
+        )
+        matched = _resolve_matching_registered_binding(
+            repo,
+            protocol,
+            norm_api,
+            cwd=cwd,
+            home=home,
+            worktrees_home=worktrees_home,
+            worktrees_root=eff_wt,
+        )
+        if matched is not None:
+            result = matched
+        else:
+            try:
+                # Resolve WITHOUT protocol or api_base overrides so we verify the
+                # repository's genuine configured provider AND endpoint before retaining credentials.
+                resolved = resolve_repo_config(
+                    repo=repo,
+                    cwd=cwd,
+                    home=home,
+                    worktrees_home=worktrees_home,
+                )
+                orig_api = _normalize_api_base(resolved.api_base)
+                if resolved.protocol != protocol or orig_api != norm_api:
+                    result = bare
+                else:
+                    result = replace(resolved, protocol=protocol, api_base=norm_api)
+            except ValueError:
+                result = bare
+
+        with _CACHE_LOCK:
+            _CONFIG_CACHE[cache_key] = (time.monotonic() + cache_ttl_s, result)
+        return result
 
 
 def _cached_token_for_config(
@@ -258,16 +276,25 @@ def _cached_token_for_config(
         failed = _TOKEN_FAILURE_BACKOFF.get(token_key)
         if failed is not None and failed[0] > now:
             raise ProtocolError(failed[1], transient=True)
-    try:
-        tok = resolve_driver_token(config, home=home, worktrees_home=worktrees_home)
-    except ProtocolError as exc:
+    with _lock_for_key(("tok", *token_key)):
+        now = time.monotonic()
         with _CACHE_LOCK:
-            _TOKEN_FAILURE_BACKOFF[token_key] = (time.monotonic() + failure_backoff_s, str(exc))
-        raise
-    with _CACHE_LOCK:
-        _TOKEN_CACHE[token_key] = (time.monotonic() + cache_ttl_s, tok)
-        _TOKEN_FAILURE_BACKOFF.pop(token_key, None)
-    return tok
+            cached = _TOKEN_CACHE.get(token_key)
+            if cached is not None and cached[0] > now:
+                return cached[1]
+            failed = _TOKEN_FAILURE_BACKOFF.get(token_key)
+            if failed is not None and failed[0] > now:
+                raise ProtocolError(failed[1], transient=True)
+        try:
+            tok = resolve_driver_token(config, home=home, worktrees_home=worktrees_home)
+        except ProtocolError as exc:
+            with _CACHE_LOCK:
+                _TOKEN_FAILURE_BACKOFF[token_key] = (time.monotonic() + failure_backoff_s, str(exc))
+            raise
+        with _CACHE_LOCK:
+            _TOKEN_CACHE[token_key] = (time.monotonic() + cache_ttl_s, tok)
+            _TOKEN_FAILURE_BACKOFF.pop(token_key, None)
+        return tok
 
 
 def _invalidate_token_for_config(

@@ -623,6 +623,16 @@ def resolve_driver_token(
         )
 
     if config.protocol == "azure-devops":
+        parsed_ado = urlsplit(config.api_base) if config.api_base else None
+        ado_host = (parsed_ado.hostname or "").lower() if parsed_ado is not None else ""
+        trusted_ado_host = ado_host == "dev.azure.com" or ado_host.endswith(".visualstudio.com")
+        # Never send ambient host PAT or Azure CLI AAD tokens to an unmatched or untrusted endpoint.
+        if config.source == "inferred" or not trusted_ado_host:
+            raise ProtocolError(
+                f"refusing ambient Azure DevOps credentials for unmatched or untrusted endpoint "
+                f"{config.api_base!r} ({config.repo}); bind this repository in config or "
+                "configure explicit endpoint-scoped pr.token_command/pr.token_env"
+            )
         ext_pat = os.environ.get("AZURE_DEVOPS_EXT_PAT", "").strip()
         if ext_pat:
             return ResolvedToken(value=ext_pat, auth_kind="basic-pat")
