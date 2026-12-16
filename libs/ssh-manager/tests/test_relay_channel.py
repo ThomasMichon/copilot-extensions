@@ -668,3 +668,153 @@ async def test_preflight_redaction_withholds_private_error_values(
     assert secret not in str(err2.value)
     assert err2.value.__cause__ is None
     assert not spawned2
+
+
+async def test_repeated_start_on_live_forward_preserves_auth_deadline_and_enforces_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    outcomes: list[float | None] = [104.0, 200.0]
+
+    async def gate() -> float | None:
+        return outcomes.pop(0) if outcomes else 200.0
+
+    relay, spawned = _supervised(
+        monkeypatch, preflight_gate=gate, monitor_interval=15.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def advancing_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", advancing_sleep)
+
+    try:
+        await relay.start()
+        assert len(spawned) == 1
+        assert relay.auth_deadline == 104.0
+        first = spawned[0]
+
+        # Repeated start while still alive and before deadline must keep the deadline.
+        clock[0] = 101.0
+        await relay.start()
+        assert len(spawned) == 1
+        assert relay.auth_deadline == 104.0
+
+        await _settle(lambda: len(spawned) == 2 and relay.is_alive)
+        assert first.returncode == -9
+        assert relay.auth_deadline == 200.0
+
+        # Repeated start after deadline already passed must tear down and re-preflight.
+        second = spawned[1]
+        outcomes.append(350.0)
+        clock[0] = 250.0
+        await relay.start()
+        assert second.returncode == -9
+        assert len(spawned) == 3
+        assert relay.auth_deadline == 350.0
+    finally:
+        await relay.stop()
+
+
+async def test_pending_serving_probe_is_cancelled_at_auth_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    sleeps: list[float] = []
+    probe_started = asyncio.Event()
+    probe_cleaned = asyncio.Event()
+    outcomes: list[float | None] = [105.0, 200.0]
+
+    async def gate() -> float | None:
+        return outcomes.pop(0) if outcomes else 200.0
+
+    async def blocking_probe() -> bool:
+        probe_started.set()
+        try:
+            await asyncio.Event().wait()
+            return True
+        finally:
+            probe_cleaned.set()
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        preflight_gate=gate,
+        serving_probe=blocking_probe,
+        monitor_interval=2.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def advancing_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        sleeps.append(delay)
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", advancing_sleep)
+
+    try:
+        await relay.start()
+        assert len(spawned) == 1
+        first = spawned[0]
+        await _settle(lambda: len(spawned) == 2 and relay.is_alive)
+        assert probe_started.is_set()
+        assert probe_cleaned.is_set()
+        assert first.returncode == -9
+        assert relay.auth_deadline == 200.0
+        # First monitor sleep is monitor_interval=2.0, then probe timer bounds remaining 3.0s.
+        assert sleeps[:2] == [pytest.approx(2.0), pytest.approx(3.0)]
+    finally:
+        await relay.stop()
+
+
+async def test_failed_teardown_retains_auth_deadline_and_retries_with_backoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    sleeps: list[float] = []
+    terminate_attempts = 0
+    outcomes: list[float | None] = [104.0, 200.0]
+
+    async def gate() -> float | None:
+        return outcomes.pop(0) if outcomes else 200.0
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        preflight_gate=gate,
+        monitor_interval=15.0,
+        backoff_base=2.0,
+        backoff_max=10.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def advancing_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        sleeps.append(delay)
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    orig_terminate = relay._terminate
+
+    async def flaky_terminate(proc: asyncio.subprocess.Process) -> None:
+        nonlocal terminate_attempts
+        terminate_attempts += 1
+        if terminate_attempts <= 2:
+            assert relay.auth_deadline == 104.0
+            raise OSError("transient teardown failure")
+        await orig_terminate(proc)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", advancing_sleep)
+    monkeypatch.setattr(relay, "_terminate", flaky_terminate)
+
+    try:
+        await relay.start()
+        assert len(spawned) == 1
+        first = spawned[0]
+        await _settle(lambda: len(spawned) == 2 and relay.is_alive)
+        assert terminate_attempts == 3
+        assert first.returncode == -9
+        assert relay.auth_deadline == 200.0
+        # Initial wake at 4.0s, then exponential backoff 2.0s and 4.0s (never 0.0s spin).
+        assert sleeps[:3] == [pytest.approx(4.0), pytest.approx(2.0), pytest.approx(4.0)]
+    finally:
+        await relay.stop()
