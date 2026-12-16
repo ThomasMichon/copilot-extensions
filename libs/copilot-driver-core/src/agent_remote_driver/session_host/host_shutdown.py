@@ -281,15 +281,23 @@ def has_exited_child() -> bool | None:
     return info is not None and bool(getattr(info, "si_pid", 0))
 
 
-def reap_orphans(exclude: int | None, *, _probed: bool = False) -> None:
-    """Reap exited orphans by PID, leaving the asyncio-owned child alone."""
+def reap_orphans(exclude: int | None, *, _probed: bool = False) -> bool:
+    """Reap exited orphans by PID, leaving the asyncio-owned child alone.
+
+    Returns ``False`` when child enumeration failed (``list_children() is None``)
+    so callers can apply fallback rate-limiting before retrying.
+    """
     if not is_child_subreaper():
-        return
+        return True
     if not _probed and has_exited_child() is False:
-        return
-    for pid in list_children() or ():
+        return True
+    children = list_children()
+    if children is None:
+        return False
+    for pid in children:
         if pid != exclude:
             reap_child(pid)
+    return True
 
 
 async def drain(
@@ -561,13 +569,13 @@ class Shutdown:
         while self._task is None:
             await asyncio.sleep(ORPHAN_REAP_INTERVAL_S)
             exited = has_exited_child()
-            if exited is True:
-                reap_orphans(self._child.pid, _probed=True)
-            elif exited is None:
-                now = loop.time()
-                if now >= next_fallback_scan:
+            now = loop.time()
+            if exited is True and now >= next_fallback_scan:
+                if not reap_orphans(self._child.pid, _probed=True):
                     next_fallback_scan = now + ORPHAN_REAP_FALLBACK_INTERVAL_S
-                    reap_orphans(self._child.pid, _probed=True)
+            elif exited is None and now >= next_fallback_scan:
+                next_fallback_scan = now + ORPHAN_REAP_FALLBACK_INTERVAL_S
+                reap_orphans(self._child.pid, _probed=True)
             if self._child.returncode is not None:
                 self.start()
 

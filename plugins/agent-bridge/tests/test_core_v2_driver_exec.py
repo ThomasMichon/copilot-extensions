@@ -363,6 +363,27 @@ async def test_subreaper_watch_rate_limits_fallback_scans_and_reaps_post_scan_or
     assert scans == 2
     assert reaped == [7777]
 
+    # When waitid reports an exited child but /proc enumeration fails (list_children -> None),
+    # failed scans must also honor ORPHAN_REAP_FALLBACK_INTERVAL_S instead of spinning every tick.
+    failed_scans = 0
+
+    def _failing_list() -> set[int] | None:
+        nonlocal failed_scans
+        failed_scans += 1
+        return None
+
+    monkeypatch.setattr(host_shutdown, "has_exited_child", lambda: True)
+    monkeypatch.setattr(host_shutdown, "list_children", _failing_list)
+    monkeypatch.setattr(host_shutdown, "ORPHAN_REAP_FALLBACK_INTERVAL_S", 10.0)
+    watch2 = asyncio.create_task(shutdown.watch())
+    try:
+        await asyncio.sleep(0.06)
+    finally:
+        watch2.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await watch2
+    assert failed_scans == 1
+
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux subreaper orphan reaping")
 def test_subreaper_watch_reaps_native_capture_guardian_before_settlement_deadline() -> None:
