@@ -9,6 +9,7 @@ import select
 import signal
 import sys
 import threading
+import weakref
 from collections import deque
 from collections.abc import Callable, Iterable
 from ctypes import wintypes
@@ -379,7 +380,13 @@ def _start_pipe_reader(
     fd: int, loop: asyncio.AbstractEventLoop, *, limit: int,
 ) -> tuple[asyncio.StreamReader, _PipeReaderTransport]:
     reader = asyncio.StreamReader(limit=limit, loop=loop)
+    reader_ref = weakref.ref(reader)
     chunk_size = min(65536, max(1, limit))
+
+    def _feed_eof() -> None:
+        target = reader_ref()
+        if target is not None:
+            target.feed_eof()
 
     if sys.platform == "win32":
         import msvcrt
@@ -414,17 +421,18 @@ def _start_pipe_reader(
             try:
                 while True:
                     transport._reading_allowed.wait()
-                    if transport._closed:
+                    if transport._closed or reader_ref() is None:
                         break
                     chunk = _read_chunk(buf)
-                    if not chunk or transport._closed:
+                    if not chunk or transport._closed or reader_ref() is None:
                         break
                     transport._in_flight_done.clear()
 
                     def _deliver(data: bytes = chunk) -> None:
                         try:
-                            if not transport._closed:
-                                reader.feed_data(data)
+                            target = reader_ref()
+                            if target is not None and not transport._closed:
+                                target.feed_data(data)
                         finally:
                             transport._in_flight_done.set()
 
@@ -445,7 +453,7 @@ def _start_pipe_reader(
                     except OSError:
                         pass
                 try:
-                    loop.call_soon_threadsafe(reader.feed_eof)
+                    loop.call_soon_threadsafe(_feed_eof)
                 except RuntimeError:
                     pass
     else:
@@ -463,26 +471,27 @@ def _start_pipe_reader(
             try:
                 while True:
                     transport._reading_allowed.wait()
-                    if transport._closed:
+                    if transport._closed or reader_ref() is None:
                         break
                     try:
                         readable, _, _ = select.select([fd, wake_r], [], [])
                     except OSError:
                         break
-                    if transport._closed or wake_r in readable:
+                    if transport._closed or wake_r in readable or reader_ref() is None:
                         break
                     try:
                         chunk = os.read(fd, chunk_size)
                     except OSError:
                         break
-                    if not chunk or transport._closed:
+                    if not chunk or transport._closed or reader_ref() is None:
                         break
                     transport._in_flight_done.clear()
 
                     def _deliver(data: bytes = chunk) -> None:
                         try:
-                            if not transport._closed:
-                                reader.feed_data(data)
+                            target = reader_ref()
+                            if target is not None and not transport._closed:
+                                target.feed_data(data)
                         finally:
                             transport._in_flight_done.set()
 
@@ -503,11 +512,12 @@ def _start_pipe_reader(
                         except OSError:
                             pass
                 try:
-                    loop.call_soon_threadsafe(reader.feed_eof)
+                    loop.call_soon_threadsafe(_feed_eof)
                 except RuntimeError:
                     pass
 
     reader.set_transport(cast(asyncio.BaseTransport, transport))
+    weakref.finalize(reader, transport.close)
     thread = threading.Thread(target=_pump, name="agent-procutil-low-pipe", daemon=True)
     transport._thread = thread
     try:

@@ -605,6 +605,8 @@ def test_spawn_async_runs_off_event_loop_and_cleans_up_on_cancellation(
 
     started = threading.Event()
     release = threading.Event()
+    cleanup_entered = threading.Event()
+    cleanup_release = threading.Event()
     cleaned: list[tuple[int, tuple[int | None, int | None, int | None], pu.JobHandle]] = []
     fake_job = pu.JobHandle(None, name="fixture-job")
 
@@ -615,12 +617,16 @@ def test_spawn_async_runs_off_event_loop_and_cleans_up_on_cancellation(
         release.wait(timeout=2.0)
         return (901, 902, (None, None, None), fake_job)
 
+    def blocking_cleanup(
+        handle: int, fds: tuple[int | None, int | None, int | None], job: pu.JobHandle,
+    ) -> None:
+        cleanup_entered.set()
+        cleanup_release.wait(timeout=2.0)
+        cleaned.append((handle, fds, job))
+
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(wli, "_spawn_low_integrity_sync", slow_spawn)
-    monkeypatch.setattr(
-        wli, "_cleanup_spawned_handles",
-        lambda handle, fds, job: cleaned.append((handle, fds, job)),
-    )
+    monkeypatch.setattr(wli, "_cleanup_spawned_handles", blocking_cleanup)
 
     async def exercise() -> int:
         ticks = 0
@@ -633,8 +639,14 @@ def test_spawn_async_runs_off_event_loop_and_cleans_up_on_cancellation(
             ticks += 1
             await asyncio.sleep(0.005)
         task.cancel()
-        await asyncio.sleep(0.01)
+        await asyncio.sleep(0.02)
+        # Cancellation must stay pending until native launch AND cleanup finish.
+        assert not task.done()
         release.set()
+        assert await asyncio.to_thread(cleanup_entered.wait, 2.0)
+        await asyncio.sleep(0.02)
+        assert not task.done()
+        cleanup_release.set()
         with pytest.raises(asyncio.CancelledError):
             await task
         return ticks
@@ -885,5 +897,44 @@ def test_spawn_low_integrity_rejects_nul_in_args_and_executable_before_token(
     with pytest.raises(ValueError, match=match):
         wli._spawn_low_integrity_sync(argv, executable=executable)
     assert not token_called
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows abandoned paused output GC")
+def test_windows_abandoned_paused_output_stream_closes_worker_and_fd_on_gc() -> None:
+    import gc
+
+    async def exercise() -> None:
+        proc, job = await pu.spawn_in_kill_on_close_job(
+            sys.executable, "-c",
+            "import sys; sys.stdout.buffer.write(b'A' * (5 * 1024)); sys.stdout.buffer.flush()",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+            limit=1024,
+            low_integrity=True,
+            **pu.no_window_kwargs(),
+        )
+        assert job is not None
+        adapter = cast(wli_io.AsyncLowIntegrityProcess, proc)
+        out_transport = adapter._reader_transports[0]
+        try:
+            assert await asyncio.wait_for(proc.wait(), timeout=15.0) == 0
+            for _ in range(200):
+                if not out_transport.is_reading():
+                    break
+                await asyncio.sleep(0.01)
+            assert not out_transport.is_reading()
+            # Abandon the adapter and its stdout StreamReader without reading or closing.
+            del adapter
+            del proc
+            gc.collect()
+            gc.collect()
+            assert out_transport._thread is not None
+            out_transport._thread.join(timeout=3.0)
+            assert not out_transport._thread.is_alive()
+            assert out_transport._fd_closed
+        finally:
+            job.close()
+
+    asyncio.run(exercise())
 
 

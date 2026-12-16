@@ -692,6 +692,19 @@ async def spawn_async(
         with owner_lock:
             abandoned = True
             owned = spawned_result.pop() if spawned_result else None
+        # Wait for the executor worker to settle (including its abandoned cleanup)
+        # before propagating cancellation so callers like _ProxyBroker.close()
+        # never observe an in-flight native launch outliving cancellation.
+        while not spawn_future.done():
+            try:
+                await asyncio.shield(spawn_future)
+            except asyncio.CancelledError:
+                continue
+            except BaseException:
+                break
+        if owned is None:
+            with owner_lock:
+                owned = spawned_result.pop() if spawned_result else None
         if owned is not None:
             if loop.is_closed():
                 _cleanup_spawned_handles(owned[0], owned[2], owned[3])
