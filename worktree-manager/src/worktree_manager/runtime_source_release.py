@@ -89,6 +89,7 @@ def _provider(scripts: Path) -> Path:
 @contextmanager
 def _preparation_python(
     engine: Any, uv: str, environment: dict[str, str], deadline: float,
+    *, cache_dir: Path | None = None,
 ) -> Iterator[Path]:
     # Bootstrap Python has no Manager dependencies. Keep preparation tools out
     # of that interpreter and the runtime that this operation will install.
@@ -113,9 +114,14 @@ def _preparation_python(
                 (val for key, val in install_env.items() if key.upper() == "UV_WORKING_DIR"), "",
             ).strip()
             effective_cwd = str(root / uv_wd) if uv_wd else str(root)
-            install_env = clamp(
-                install_env, python, fallback_cache=root / "uv-cache", cwd=effective_cwd,
-            )
+            if cache_dir is not None:
+                install_env = clamp(
+                    install_env, python, fallback_cache=cache_dir, cwd=effective_cwd,
+                )
+            if not any(key.upper() == "UV_CACHE_DIR" for key in install_env):
+                install_env = clamp(
+                    install_env, python, fallback_cache=root / "uv-cache", cwd=effective_cwd,
+                )
         with engine.retain_uv_install(
             uv, ["--python", str(python), "--link-mode", "hardlink", "packaging>=25"],
             env=install_env, cwd=root, deadline=deadline,
@@ -158,6 +164,7 @@ def prepared(
         environment=environment, deadline=deadline, compact=os.name == "nt",
     ) as resolved, _preparation_python(
         installer.engine, selected_uv, _engine_environment(environment), deadline,
+        cache_dir=base / "uv-cache",
     ) as python:
         command = [
             str(python), "-I", "-B", "-X", "utf8", str(provider),

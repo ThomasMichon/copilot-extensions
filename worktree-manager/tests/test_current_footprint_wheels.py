@@ -239,6 +239,50 @@ def test_preparation_tools_are_governed_and_held_until_provider_settles(
         assert calls[-2] == "policy-released"
 
 
+def test_preparation_python_reuses_persistent_same_volume_cache_across_preparations(
+    tmp_path: Path,
+) -> None:
+    engine_dir = str(Path(__file__).resolve().parents[2] / "libs" / "installer-engine")
+    if engine_dir not in sys.path:
+        sys.path.insert(0, engine_dir)
+    from installer_engine_health import clamp_same_volume_uv_cache
+
+    persistent_cache = tmp_path / "manager-source" / "uv-cache"
+    persistent_cache.parent.mkdir(parents=True)
+    observed_caches: list[str] = []
+    attempt = 0
+
+    @contextmanager
+    def temporary(parent: Path | None) -> Iterator[str]:
+        nonlocal attempt
+        attempt += 1
+        d = tmp_path / f"temp-{attempt}"
+        d.mkdir()
+        yield str(d)
+
+    @contextmanager
+    def retain(uv: str, arguments: list[str], **options: Any) -> Iterator[SimpleNamespace]:
+        observed_caches.append(options["env"]["UV_CACHE_DIR"])
+        yield SimpleNamespace(argv=("admitted-install",), cwd=options["cwd"], environment=options["env"])
+
+    engine = SimpleNamespace(
+        _temporary_inputs=temporary,
+        _native_retained_path=str,
+        _private_retained_root=lambda path: path,
+        retain_uv_install=retain,
+        run_owned=lambda command, **options: None,
+        clamp_same_volume_uv_cache=clamp_same_volume_uv_cache,
+    )
+    deadline = time.monotonic() + 600
+    for _ in range(2):
+        with release._preparation_python(
+            engine, "qualified-uv", {"UV_INDEX_URL": "https://configured.example/simple"},
+            deadline, cache_dir=persistent_cache,
+        ):
+            pass
+    assert observed_caches == [str(persistent_cache), str(persistent_cache)]
+
+
 @pytest.mark.parametrize("absent", [False, True])
 def test_preparation_deadline_does_not_expire_after_consumption(
     release_case: SimpleNamespace, absent: bool,

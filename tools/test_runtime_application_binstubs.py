@@ -3938,5 +3938,25 @@ def test_ps1_install_overrides_existing_cache_dir_beneath_cross_drive_junction(
         assert facts["uv_no_cache"] == "0"
 
 
+def test_generated_install_sh_passes_posix_shell_syntax_check() -> None:
+    """Generated install.sh and extensionless install parse cleanly under sh -n."""
+    sh = (
+        str(Path(r"C:\Program Files\Git\bin\sh.exe"))
+        if os.name == "nt" and Path(r"C:\Program Files\Git\bin\sh.exe").is_file()
+        else (shutil.which("sh") or shutil.which("bash"))
+    )
+    if sh is None:
+        pytest.skip("POSIX shell unavailable for syntax check")
+    generated = slot_binstubs("fixture-app", "fixture_app")
+    for name in ("install.sh", "install"):
+        res = subprocess.run(
+            [sh, "-n"],
+            input=generated[name],
+            capture_output=True, text=True, timeout=15,
+            creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
+        )
+        assert res.returncode == 0, f"{name} failed sh -n:\n{res.stderr}"
+
+
 
 

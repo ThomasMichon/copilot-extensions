@@ -347,7 +347,7 @@ def slot_binstubs(
         '    if [ -z "$_uv_cache_defaulted" ]; then\n'
         '        _cp="$UV_CACHE_DIR"\n'
         '        case "$_cp" in\n'
-        '            *[! \t]*)\n'
+        '            *[![:space:]]*)\n'
         '                while [ ! -e "$_cp" ] && [ "$_cp" != "/" ] && [ "$_cp" != "." ]; do\n'
         '                    _next=$(dirname -- "$_cp")\n'
         '                    [ "$_next" = "$_cp" ] && break\n'

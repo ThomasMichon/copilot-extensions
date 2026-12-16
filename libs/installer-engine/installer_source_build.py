@@ -823,16 +823,15 @@ def retained_source_wheels(
             python = tooling / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             from installer_engine_health import clamp_same_volume_uv_cache
             tools_env = {
-                key: value for key, value in transaction.environment.items()
-                if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
-            }
-            tools_env["UV_NO_CACHE"] = "0"
-            tools_env = clamp_same_volume_uv_cache(
-                tools_env,
-                python,
-                fallback_cache=workspace / "uv-cache",
-                cwd=str(transaction.cwd) if transaction.cwd is not None else None,
-            )
+                k: v for k, v in transaction.environment.items()
+                if k.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
+            } | {"UV_NO_CACHE": "0"}
+            tools_cwd = str(transaction.cwd) if transaction.cwd is not None else None
+            tools_env = clamp_same_volume_uv_cache(tools_env, python, fallback_cache=cache, cwd=tools_cwd)
+            if "UV_CACHE_DIR" not in tools_env:
+                tools_env = clamp_same_volume_uv_cache(
+                    tools_env, python, fallback_cache=workspace / "uv-cache", cwd=tools_cwd,
+                )
             with retain_uv_install(
                 str(uv), ["--python", str(python), "--only-binary", ":all:", "--link-mode", "hardlink",
                           *requirements, *cutoffs],
