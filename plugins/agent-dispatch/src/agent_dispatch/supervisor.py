@@ -3569,6 +3569,18 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             raise ValueError("supervisor interval must be non-negative")
         if self.event_wake is not None:
             return self.event_wake.wait(timeout)
+        if sleep is time.sleep and timeout > 1.0:
+            from .config import run_dir as _run_dir
+            from .supervisor_retire_signal import is_retire_requested
+
+            remaining = timeout
+            while remaining > 0:
+                if is_retire_requested(_run_dir()):
+                    raise KeyboardInterrupt("supervisor retirement requested")
+                step = min(1.0, remaining)
+                sleep(step)
+                remaining -= step
+            return False
         sleep(timeout)
         return False
 
@@ -3778,7 +3790,9 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         fixed-interval reconciliation as the correctness floor. ``on_cycle_failure``
         publishes a cycle that ended before completion.
         """
+        from .config import run_dir as _run_dir
         from .diagnostic_logs import maintain_file_logging
+        from .supervisor_retire_signal import clear_retire_request, is_retire_requested
 
         with admit_daemon_instance(
             "agent-dispatch-lane", source=__file__, purpose="production",
@@ -3786,6 +3800,9 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
             event_wake = self.event_wake
             try:
                 while True:
+                    if is_retire_requested(_run_dir()):
+                        clear_retire_request(_run_dir())
+                        return
                     maintain_file_logging()
                     boundary = self._recheck_governance("iteration-boundary")
                     if boundary is not None and boundary.get("status") != "ready":

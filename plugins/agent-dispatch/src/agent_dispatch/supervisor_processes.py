@@ -201,11 +201,19 @@ def _registered_supervisor_roots(
     processes: Iterable[WindowsProcess], install_dir: str | Path,
 ) -> set[int]:
     candidates: dict[str, WindowsProcess] = {}
+    opaque_candidates: dict[str, WindowsProcess] = {}
     for process in processes:
+        if _is_supervisor_runtime(process, install_dir):
+            continue
+        if not process.executable and not process.command_line:
+            # Session-0 / S4U processes hide ExecutablePath and CommandLine from
+            # non-elevated Session-1 Win32_Process queries; match them strictly
+            # through the owner-verified daemon instance registry below.
+            opaque_candidates[str(process.pid)] = process
+            continue
         if (
             _basename(process.executable).lower() not in {"python.exe", "pythonw.exe"}
             or not process.start_time.isascii() or not process.start_time.isdigit()
-            or _is_supervisor_runtime(process, install_dir)
         ):
             continue
         argv = _agent_dispatch_argv(process.command_line)
@@ -213,7 +221,7 @@ def _registered_supervisor_roots(
             len(argv) == 1 or argv[1] == "serve" or argv[1].startswith("-")
         ):
             candidates[str(process.pid)] = process
-    if not candidates:
+    if not candidates and not opaque_candidates:
         return set()
     from agent_procutil._daemon_instance_identity import identity_state, path_identity
     from agent_procutil._daemon_instance_io import expanded_path as _expanded_path
@@ -223,11 +231,21 @@ def _registered_supervisor_roots(
     device, inode = path_identity(Path(install_dir))
     selected: set[int] = set()
     for record in inspect_instances():
-        candidate = candidates.get(record.get("pid", ""))
+        pid_text = record.get("pid", "")
+        candidate = candidates.get(pid_text)
+        opaque = False
+        if candidate is None:
+            candidate = opaque_candidates.get(pid_text)
+            opaque = candidate is not None
         service = record.get("service")
         if (
             candidate is None
-            or service not in {"agent-dispatch", "agent-dispatch-registration"}
+            or service not in {
+                "agent-dispatch",
+                "agent-dispatch-registration",
+                "agent-dispatch-supervisor",
+                "agent-dispatch-lane",
+            }
             or any(
                 record.get(key) != value
                 for key, value in {
@@ -240,7 +258,7 @@ def _registered_supervisor_roots(
         ):
             continue
         recorded_root = record.get("runtime_root", "")
-        if service == "agent-dispatch":
+        if service in {"agent-dispatch", "agent-dispatch-supervisor", "agent-dispatch-lane"}:
             if (
                 record.get("runtime_device") != device
                 or record.get("runtime_inode") != inode
@@ -249,13 +267,20 @@ def _registered_supervisor_roots(
                 continue
         elif not _under_install_root(recorded_root, root):
             continue
-        if record.get("birth") != "windows:" + candidate.start_time:
-            continue
-        state = identity_state(candidate.pid, record["birth"])
-        if state in {"dead", "reused"}:
-            continue
-        if state != "matching":
-            raise RuntimeError("registered supervisor native identity is unavailable")
+        if not opaque:
+            if record.get("birth") != "windows:" + candidate.start_time:
+                continue
+            state = identity_state(candidate.pid, record["birth"])
+            if state in {"dead", "reused"}:
+                continue
+            if state != "matching":
+                raise RuntimeError("registered supervisor native identity is unavailable")
+        else:
+            birth = record.get("birth", "")
+            if birth:
+                state = identity_state(candidate.pid, birth)
+                if state in {"dead", "reused"}:
+                    continue
         selected.add(candidate.pid)
     return selected
 
@@ -404,6 +429,7 @@ def retire_windows_supervisor_generations(
     *,
     list_processes: Callable[[], list[WindowsProcess]] = iter_windows_processes,
     terminate: Callable[[int], bool] = terminate_process,
+    graceful_retire: Callable[[Path, Iterable[int]], set[int]] | None = None,
     platform_name: str | None = None,
     run_dir: str | Path | None = None,
 ) -> SupervisorRetireResult:
@@ -412,6 +438,9 @@ def retire_windows_supervisor_generations(
     result = SupervisorRetireResult()
     if (platform_name or os.name) != "nt":
         return result
+    effective_run_dir = Path(
+        run_dir or os.environ.get("AGENT_DISPATCH_RUN_DIR") or (Path(install_dir) / "run")
+    )
     attempted: set[int] = set()
     for _ in range(3):
         try:
@@ -429,7 +458,7 @@ def retire_windows_supervisor_generations(
             for pid in select_supervisor_generation_pids(
                 processes,
                 install_dir,
-                run_dir=run_dir,
+                run_dir=effective_run_dir,
                 registered_roots=registered_roots,
             )
             if pid not in attempted
@@ -437,9 +466,24 @@ def retire_windows_supervisor_generations(
         if not selected:
             break
         result.selected.extend(selected)
-        for pid in selected:
-            attempted.add(pid)
-            if pid == os.getpid():
+        pending = [pid for pid in selected if pid != os.getpid()]
+        attempted.update(selected)
+        gracefully_retired: set[int] = set()
+        if pending:
+            if graceful_retire is not None:
+                gracefully_retired = set(graceful_retire(effective_run_dir, pending))
+            elif terminate is terminate_process:
+                from zdd.diagnostic_exit import pid_alive_windows
+                from .supervisor_retire_signal import request_graceful_retirement
+
+                gracefully_retired = request_graceful_retirement(
+                    effective_run_dir,
+                    pending,
+                    is_alive=pid_alive_windows,
+                )
+        for pid in pending:
+            if pid in gracefully_retired:
+                result.retired.append(pid)
                 continue
             if terminate is terminate_process:
                 snapshot = next(process for process in processes if process.pid == pid)

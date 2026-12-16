@@ -389,7 +389,12 @@ def wait_or_handoff(
         return False
     waited = 0.0
     uncertain_wake_deadline: float | None = None
+    from .config import run_dir as _run_dir
+    from .supervisor_retire_signal import is_retire_requested
+
     while waited < interval:
+        if is_retire_requested(_run_dir()):
+            raise KeyboardInterrupt("supervisor retirement requested")
         current = daemon._source_handoff
         current_phase = current.get("phase") if isinstance(current, dict) else None
         if current_phase != "withdrawing" and daemon._managed_uncertain:

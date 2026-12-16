@@ -1,0 +1,198 @@
+"""Tests for per-machine Windows Scheduled Task logon-type policy and resource handler."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from agent_machines.manifest import ManifestError, load_package
+from agent_machines.resources import ResourceContext, RunOutcome, resolve_resources
+from agent_machines.resource_windows_task_policy import WindowsTaskPolicyResourceHandler
+from agent_machines.windows_task_policy import (
+    POLICY_SCHEMA,
+    POLICY_VERSION,
+    TaskLogonObservation,
+    WindowsTaskPolicyError,
+    effective_logon_type,
+    find_mismatched_tasks,
+    read_windows_task_policy,
+    write_windows_task_policy,
+)
+
+
+def _ctx(home: Path, stdout: str = "[]", returncode: int = 0) -> ResourceContext:
+    def _runner(_cmd: list[str]) -> RunOutcome:
+        return RunOutcome(returncode, stdout, "")
+
+    return ResourceContext(
+        home=home,
+        repo_paths={},
+        platform="windows",
+        runner=_runner,
+    )
+
+
+def test_policy_defaults_to_interactive_when_absent(tmp_path: Path) -> None:
+    policy = tmp_path / ".copilot-extensions" / "windows-task-policy.json"
+    assert read_windows_task_policy(policy) is None
+    assert effective_logon_type(policy) == "interactive"
+
+
+def test_policy_write_and_read_round_trip(tmp_path: Path) -> None:
+    policy = tmp_path / ".copilot-extensions" / "windows-task-policy.json"
+    written = write_windows_task_policy("S4U", policy)
+    assert written == policy
+    raw = json.loads(policy.read_text(encoding="utf-8"))
+    assert raw == {
+        "schema": POLICY_SCHEMA,
+        "version": POLICY_VERSION,
+        "logon_type": "s4u",
+    }
+    assert read_windows_task_policy(policy) == "s4u"
+    assert effective_logon_type(policy) == "s4u"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"schema": "wrong", "version": 1, "logon_type": "s4u"},
+        {"schema": POLICY_SCHEMA, "version": 2, "logon_type": "s4u"},
+        {"schema": POLICY_SCHEMA, "version": 1, "logon_type": "password"},
+        {"schema": POLICY_SCHEMA, "version": 1, "logon_type": "s4u", "extra": True},
+    ],
+)
+def test_policy_rejects_invalid_documents(tmp_path: Path, payload: dict) -> None:
+    policy = tmp_path / "windows-task-policy.json"
+    policy.write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(WindowsTaskPolicyError):
+        read_windows_task_policy(policy)
+
+
+def test_manifest_validates_windows_task_policy_resource(tmp_path: Path) -> None:
+    good = tmp_path / "good.yaml"
+    good.write_text(
+        "schema_version: 3\n"
+        "package: test/windows-task-policy\n"
+        "gate: [host-a]\n"
+        "resources:\n"
+        "  - type: windows-task-policy\n"
+        "    logon_type: s4u\n"
+        "    platforms: [windows]\n",
+        encoding="utf-8",
+    )
+    pkg = load_package(good)
+    assert pkg.resources[0]["type"] == "windows-task-policy"
+    assert pkg.resources[0]["logon_type"] == "s4u"
+
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(
+        "schema_version: 3\n"
+        "package: test/bad-task-policy\n"
+        "gate: [host-a]\n"
+        "resources:\n"
+        "  - type: windows-task-policy\n"
+        "    logon_type: password\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ManifestError, match="logon_type"):
+        load_package(bad)
+
+
+def test_handler_applies_on_windows_only() -> None:
+    handler = WindowsTaskPolicyResourceHandler()
+    decl = {"type": "windows-task-policy", "logon_type": "s4u"}
+    assert handler.applies_on(decl, "windows") is True
+    assert handler.applies_on(decl, "linux") is False
+    assert handler.applies_on(decl, "wsl") is False
+
+
+def test_handler_detects_conflicting_logon_types(tmp_path: Path) -> None:
+    pkg_a = tmp_path / "a.yaml"
+    pkg_a.write_text(
+        "schema_version: 3\n"
+        "package: repo-a/tasks\n"
+        "gate: [host-a]\n"
+        "resources:\n"
+        "  - type: windows-task-policy\n"
+        "    logon_type: s4u\n",
+        encoding="utf-8",
+    )
+    pkg_b = tmp_path / "b.yaml"
+    pkg_b.write_text(
+        "schema_version: 3\n"
+        "package: repo-b/tasks\n"
+        "gate: [host-a]\n"
+        "resources:\n"
+        "  - type: windows-task-policy\n"
+        "    logon_type: interactive\n",
+        encoding="utf-8",
+    )
+    resolved, findings = resolve_resources(
+        [load_package(pkg_a), load_package(pkg_b)],
+        "host-a",
+        "windows",
+    )
+    assert resolved
+    assert any(f.level == "error" and f.code == "resource-conflict" for f in findings)
+
+
+def test_handler_dry_run_and_apply_with_task_drift_audit(tmp_path: Path) -> None:
+    policy_path = tmp_path / ".copilot-extensions" / "windows-task-policy.json"
+    tasks_json = json.dumps(
+        [
+            {"name": "Agent Bridge", "logon_type": "Interactive", "run_level": "Limited", "state": "Ready"},
+            {"name": "agent-dispatch", "logon_type": "S4U", "run_level": "Limited", "state": "Ready"},
+        ]
+    )
+    pkg_file = tmp_path / "policy.yaml"
+    pkg_file.write_text(
+        "schema_version: 3\n"
+        "package: repo-a/tasks\n"
+        "gate: [host-a]\n"
+        "resources:\n"
+        "  - type: windows-task-policy\n"
+        "    logon_type: s4u\n"
+        f"    policy_path: {json.dumps(str(policy_path))}\n",
+        encoding="utf-8",
+    )
+    resolved, findings = resolve_resources([load_package(pkg_file)], "host-a", "windows")
+    assert not findings
+    handler = WindowsTaskPolicyResourceHandler()
+    ctx = _ctx(tmp_path, stdout=tasks_json)
+
+    preview = handler.apply(resolved[0], ctx, dry_run=True)
+    assert preview.status == "changed"
+    assert preview.changed is True
+    assert not policy_path.exists()
+    assert "Agent Bridge (Interactive -> S4U)" in preview.detail
+
+    applied = handler.apply(resolved[0], ctx, dry_run=False)
+    assert applied.status == "changed"
+    assert applied.changed is True
+    assert applied.action == "write"
+    assert read_windows_task_policy(policy_path) == "s4u"
+    assert "one-time elevated re-registration required" in applied.detail
+
+    # Second run is idempotent on the policy file and reports clean alignment once tasks match.
+    aligned_json = json.dumps(
+        [
+            {"name": "Agent Bridge", "logon_type": "S4U", "run_level": "Limited", "state": "Ready"},
+            {"name": "agent-dispatch", "logon_type": "S4U", "run_level": "Limited", "state": "Ready"},
+        ]
+    )
+    second = handler.apply(resolved[0], _ctx(tmp_path, stdout=aligned_json), dry_run=False)
+    assert second.status == "ok"
+    assert second.changed is False
+    assert second.action == "none"
+    assert "all 2 observed suite task(s) match S4U" in second.detail
+
+
+def test_find_mismatched_tasks() -> None:
+    obs = [
+        TaskLogonObservation(name="Agent Bridge", logon_type="Interactive"),
+        TaskLogonObservation(name="agent-dispatch", logon_type="S4U"),
+    ]
+    mismatched = find_mismatched_tasks(obs, "s4u")
+    assert [m.name for m in mismatched] == ["Agent Bridge"]
