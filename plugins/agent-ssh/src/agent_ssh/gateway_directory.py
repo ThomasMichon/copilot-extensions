@@ -174,7 +174,7 @@ def apply_native_update(
     Requires no Fleet SDK or fabricated directory revision. Reuses the caller's
     existing local identity without enrollment, key rotation, or starting an sshd.
     """
-    from . import gateway_native
+    from . import gateway_native, ssh_profile
 
     if not isinstance(update, gateway_native.Observation):
         raise ValueError("An authenticated native Gateway observation is required")
@@ -189,14 +189,18 @@ def apply_native_update(
         )
         if authorization_dir is not None else None
     )
-    if authorization_dir is not None and authorization is not None and authorization_dir.exists():
-        gateway_authorization.validate_state(
-            authorization_dir, target=authorization["target"],
-            controller=authorization["controller"],
-        )
+    managed = (config_d or ssh_profile._ssh_dir() / "config.d").expanduser().absolute()
+    root_config = (ssh_config or ssh_profile._ssh_dir() / "config").expanduser().absolute()
+    validate_writer_destinations(
+        config_d=managed, ssh_config=root_config, authorization_dir=authorization_dir,
+        authorization_target=profiles["target"],
+        authorization_controller=profiles["controller"],
+        gateway=profiles["config"]["gateway"], identity_file=identity_file,
+    )
+    if authorization_dir is not None and authorization is not None:
         gateway_authorization.validate_native_projection(authorization, authorization_dir)
     fragment = gateway_provider.apply_projection(
-        profiles, config_d=config_d, ssh_config=ssh_config,
+        profiles, config_d=managed, ssh_config=root_config,
     )
     authorized, changed = (None, False)
     if authorization_dir is not None and authorization is not None:

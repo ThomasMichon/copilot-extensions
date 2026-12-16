@@ -11,6 +11,7 @@ from unittest.mock import Mock
 
 import pytest
 from agent_procutil import no_window_kwargs
+from dropin_registry import atomic_write_text
 from test_gateway_native import Provider, key, peer
 
 from agent_ssh import (
@@ -75,13 +76,20 @@ def test_native_outbound_profiles_converge_without_fleet_and_preserve_unrelated(
         if path.is_file() and (path.suffix == ".json" or path.name == "known_hosts")
     }
 
+    before_mtime = fragment.stat().st_mtime_ns
+    real_emit = gateway_profile.emit_profile
+    monkeypatch.setattr(
+        gateway_profile, "emit_profile",
+        Mock(side_effect=AssertionError("emit_profile invoked on unchanged native refresh")),
+    )
     repeated = gateway_provider.apply_projection(first, config_d=config_d, ssh_config=ssh_config)
     assert repeated == fragment
-    assert fragment.read_bytes() == original
+    assert fragment.read_bytes() == original and fragment.stat().st_mtime_ns == before_mtime
     assert all(
         (path.read_bytes(), path.stat().st_mtime_ns) == before
         for path, before in retained.items()
     )
+    monkeypatch.setattr(gateway_profile, "emit_profile", real_emit)
 
     # New peer joins the Gateway: existing consumer adds its SSH profile automatically.
     provider.descriptor["peers"].append({"machine": "fresh-devbox", "relay_port": 24003})
@@ -338,3 +346,83 @@ def test_apply_native_update_preflights_authorization_before_mutating_profiles(
     assert not config_d.exists()
     assert not (config_d.parent / ssh_profile._LOCK_DIR_NAME).exists()
     assert (auth_dir / "retained").read_bytes() == b"foreign owner content"
+
+
+def test_interrupted_first_native_receipt_write_allows_identical_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _provider, gateway, scope = admitted_consumer(tmp_path)
+    config_d = tmp_path / "ssh" / "config.d"
+    ssh_config = tmp_path / "ssh" / "config"
+    first = gateway_provider.projection_from_native(gateway.inspect(), **scope)
+
+    def fail_first_receipt(path: Path, content: str, *args: Any, **kwargs: Any) -> Any:
+        if path.name.startswith(gateway_provider._NATIVE_PROFILE_PREFIX):
+            raise OSError("interrupted receipt write")
+        return atomic_write_text(path, content, *args, **kwargs)
+
+    monkeypatch.setattr(gateway_provider, "atomic_write_text", fail_first_receipt)
+    with pytest.raises(OSError, match="interrupted receipt write"):
+        gateway_provider.apply_projection(first, config_d=config_d, ssh_config=ssh_config)
+
+    sources = config_d.parent / gateway_profile._SOURCE_DIR
+    assert not list(sources.glob("gateway-provider-input-*.json"))
+    assert not list(sources.glob(gateway_provider._NATIVE_PROFILE_PREFIX + "*.json"))
+    assert not config_d.exists()
+
+    monkeypatch.setattr(gateway_provider, "atomic_write_text", atomic_write_text)
+    fragment = gateway_provider.apply_projection(first, config_d=config_d, ssh_config=ssh_config)
+    assert b"Host controller" in fragment.read_bytes()
+
+
+def test_interrupted_first_native_emission_stays_retryable_with_same_receipt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _provider, gateway, scope = admitted_consumer(tmp_path)
+    config_d = tmp_path / "ssh" / "config.d"
+    ssh_config = tmp_path / "ssh" / "config"
+    first = gateway_provider.projection_from_native(gateway.inspect(), **scope)
+
+    real_emit = gateway_profile.emit_profile
+    monkeypatch.setattr(
+        gateway_profile, "emit_profile", Mock(side_effect=OSError("interrupted emission")),
+    )
+    with pytest.raises(OSError, match="interrupted emission"):
+        gateway_provider.apply_projection(first, config_d=config_d, ssh_config=ssh_config)
+    assert not (config_d / ssh_profile.fragment_name("gateway")).exists()
+
+    monkeypatch.setattr(gateway_profile, "emit_profile", real_emit)
+    fragment = gateway_provider.apply_projection(first, config_d=config_d, ssh_config=ssh_config)
+    assert b"Host controller" in fragment.read_bytes()
+
+
+@pytest.mark.parametrize(
+    "case", ["relative-auth", "overlap-config-d", "overlap-parent", "dangling-symlink"],
+)
+def test_apply_native_update_rejects_fresh_invalid_or_overlapping_destinations(
+    tmp_path: Path, case: str,
+) -> None:
+    _provider, gateway, scope = admitted_consumer(tmp_path)
+    config_d = tmp_path / "ssh" / "config.d"
+    ssh_config = tmp_path / "ssh" / "config"
+    if case == "relative-auth":
+        auth_dir = Path("relative-authorization")
+    elif case == "overlap-config-d":
+        auth_dir = config_d
+    elif case == "overlap-parent":
+        auth_dir = config_d.parent
+    else:
+        auth_dir = tmp_path / "dangling-auth"
+        try:
+            auth_dir.symlink_to(tmp_path / "missing-target", target_is_directory=True)
+        except OSError:
+            pytest.skip("Symlink creation unavailable")
+
+    with pytest.raises((ValueError, PermissionError, OSError)):
+        gateway_directory.apply_native_update(
+            gateway.inspect(), authorization_dir=auth_dir,
+            config_d=config_d, ssh_config=ssh_config, **scope,
+        )
+    assert not config_d.exists()
+    assert not ssh_config.exists()
+    assert not (config_d.parent / gateway_profile._SOURCE_DIR).exists()

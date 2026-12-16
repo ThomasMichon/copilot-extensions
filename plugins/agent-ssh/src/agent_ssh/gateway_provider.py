@@ -217,7 +217,46 @@ def accept_directory(value: dict[str, Any], sources: Path) -> None:
         atomic_write_text(floor, data)
 
 
-def apply_projection(value: dict[str, Any], *, config_d: Path | None, ssh_config: Path | None) -> Path:
+def _native_profiles_published(
+    selected: dict[str, Any], sources: Path, managed: Path, ssh_config: Path | None,
+) -> Path | None:
+    """Return the existing fragment only when snapshot, fragment and root Include match."""
+    if not managed.is_dir():
+        return None
+    canonical_managed = ssh_profile._regular_config_directory(managed)
+    fragment = managed / ssh_profile.fragment_name("gateway")
+    target_fragment = canonical_managed / fragment.name
+    if not os.path.lexists(target_fragment):
+        return None
+    snapshot, registry, files = gateway_profile.profile_sources(selected, sources)
+    if not snapshot.exists() or snapshot.is_symlink():
+        return None
+    ssh_profile._regular_config_directory(snapshot)
+    if {path.name for path in snapshot.iterdir()} != set(files):
+        return None
+    for name, content in files.items():
+        if gateway_profile._read_owned_file(snapshot / name) != content:
+            return None
+    expected_fragment = ssh_profile.render_fragment(
+        registry, gateway_profile._MODULE,
+        registry_path=snapshot / "registry.json", module_path=snapshot / "module.json",
+    )
+    if gateway_profile._read_owned_file(target_fragment) != expected_fragment:
+        return None
+    root = ssh_config or (ssh_profile._ssh_dir() / "config")
+    if not os.path.lexists(root):
+        return None
+    target_root = ssh_profile._root_config_target(root)
+    include_line = ssh_profile._include_line(managed)
+    existing_root = target_root.read_text(encoding="utf-8")
+    if not any(line.strip() == include_line for line in existing_root.splitlines()):
+        return None
+    return fragment
+
+
+def apply_projection(
+    value: dict[str, Any], *, config_d: Path | None, ssh_config: Path | None,
+) -> Path:
     """Accept a monotonic or additive native directory, then use the sole profile writer."""
     selected = gateway_profile.validate_config(value["config"])
     identity = Path(selected["identity_file"]).resolve(strict=True)
@@ -242,19 +281,31 @@ def apply_projection(value: dict[str, Any], *, config_d: Path | None, ssh_config
                 raise ValueError("Native profiles cannot become a versioned Fleet directory")
             _directory_floor(value, sources)
         data = gateway_profile._json(selected)
-        config = sources / ("gateway-provider-input-" + hashlib.sha256(data.encode()).hexdigest() + ".json")
+        config = sources / (
+            "gateway-provider-input-" + hashlib.sha256(data.encode()).hexdigest() + ".json"
+        )
         if config.exists() or config.is_symlink():
             if gateway_profile._read_owned_file(config) != data:
                 raise ValueError("Gateway retained provider input differs from its content address")
-        else:
-            atomic_write_text(config, data)
-        # Accepted input is not applied-state proof. A failed emitter can retry
-        # these exact bytes; it cannot roll back to a superseded directory.
+        # Accepted input is not applied-state proof. For native profiles, write
+        # the receipt before creating the input file so an interrupted first
+        # receipt write leaves no unreceipted input blocking an identical retry.
         if native_receipt is not None:
             receipt, receipt_data = native_receipt
-            if not receipt.exists() or gateway_profile._read_owned_file(receipt) != receipt_data:
+            receipt_unchanged = (
+                receipt.exists() and gateway_profile._read_owned_file(receipt) == receipt_data
+            )
+            if not receipt_unchanged:
                 atomic_write_text(receipt, receipt_data)
+            if not config.exists():
+                atomic_write_text(config, data)
+            if receipt_unchanged:
+                published = _native_profiles_published(selected, sources, managed, ssh_config)
+                if published is not None:
+                    return published
         else:
+            if not config.exists():
+                atomic_write_text(config, data)
             accept_directory(value, sources)
         return gateway_profile.emit_profile(config, config_d=managed, ssh_config=ssh_config)
 
