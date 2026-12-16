@@ -1320,6 +1320,114 @@ def test_wezterm_cold_launch_spawns_visible_gui_and_recovers_past_dead_socket(
     assert slow_backend._preferred_gui_socket is None
 
 
+def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dead gui-sock-<pid> files never wedge list/open, and runtime list exposes focused_pane_id."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cli_bin = bin_dir / ("wezterm.exe" if os.name == "nt" else "wezterm")
+    gui_bin = bin_dir / ("wezterm-gui.exe" if os.name == "nt" else "wezterm-gui")
+    cli_bin.write_text("", encoding="utf-8")
+    gui_bin.write_text("", encoding="utf-8")
+
+    wez_dir = tmp_path / ".local" / "share" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    dead_sock = wez_dir / "gui-sock-3476"
+    _make_mock_sock(dead_sock)
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+
+    # 1. Only a confirmed-dead gui-sock-<pid> on disk -> list_panes fails fast without spawning CLI.
+    cli_invocations: list[list[str]] = []
+
+    def _never_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cli_invocations.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    dead_only = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_never_run,
+        pid_alive=lambda pid: pid != 3476,
+    )
+    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+        dead_only.list_panes()
+    assert exc_info.value.code == "unavailable"
+    assert cli_invocations == []
+
+    # 2. open_pane(new_window=True) against an unconfirmed dead gui-sock-* uses --no-auto-start
+    #    (never spawning headless wezterm-mux-server --daemonize) and recovers via cold_launch_gui.
+    live_sock = wez_dir / "gui-sock-8888"
+    spawn_flags: list[list[str]] = []
+
+    class _FakeGui:
+        pid = 8888
+
+        def poll(self) -> int | None:
+            return None
+
+    def _spawner(argv: list[str], **_kw: Any) -> _FakeGui:
+        _make_mock_sock(live_sock)
+        return _FakeGui()
+
+    def _runner_open(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sock = (kwargs.get("env") or {}).get("WEZTERM_UNIX_SOCKET", "")
+        if "spawn" in argv:
+            spawn_flags.append(list(argv))
+        if Path(sock).name == dead_sock.name:
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr=f"failed to connect to Socket({dead_sock}): connection refused",
+            )
+        if "spawn" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="7\n", stderr="")
+        if "list-clients" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout='[{"focused_pane_id": 7}]', stderr="")
+        if "list" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=(
+                    '[{"pane_id": 5, "tab_id": 5, "window_id": 0, "title": "pwsh", "is_active": true},'
+                    ' {"pane_id": 7, "tab_id": 7, "window_id": 0, "title": "psmux", "is_active": true}]'
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    indeterminate_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner_open,
+        gui_spawner=_spawner,
+        pid_alive=lambda _pid: None,
+    )
+    opened = indeterminate_backend.open_pane(argv=["psmux"], new_window=True, tab_title="calm-otter-1a2b [dev/win]")
+    assert opened["pane_id"] == 7
+    assert spawn_flags and all("--no-auto-start" in call for call in spawn_flags)
+
+    # 3. Coexisting dead + live gui-sock-* on a fresh backend with indeterminate PID:
+    #    list_panes probes past dead_sock, selects live_sock, and runtime list exposes focused_pane_id.
+    fresh_coexist = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner_open,
+        pid_alive=lambda _pid: None,
+    )
+    rt = terminal_control.TerminalControlRuntime(backend=fresh_coexist)
+    rt.activate()
+    try:
+        listed = rt.handle({"contract_version": 1, "op": "list"})
+        assert listed["ok"] is True, listed
+        assert listed["focused_pane_id"] == 7
+        by_id = {p["pane_id"]: p for p in listed["panes"]}
+        assert by_id[7]["is_focused"] is True
+        assert by_id[5]["is_focused"] is False
+    finally:
+        rt.close()
+
+
+
 
 
 

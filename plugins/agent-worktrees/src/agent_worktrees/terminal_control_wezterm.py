@@ -155,6 +155,7 @@ class TerminalPane:
     origin_env_id: str | None = None
     worktree_from_tab_title: bool = False
     machine_from_tab_title: bool = False
+    is_focused: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -171,6 +172,8 @@ class TerminalPane:
         }
         if self.origin_env_id is not None:
             data["origin_env_id"] = self.origin_env_id
+        if self.is_focused is not None:
+            data["is_focused"] = self.is_focused
         return data
 
 
@@ -274,14 +277,21 @@ class WezTermCliBackend:
         runner: SubprocessRunner = subprocess.run,
         strip_pane_hint: bool = True,
         gui_spawner: Callable[..., Any] | None = None,
+        pid_alive: Callable[[int], bool | None] | None = None,
     ) -> None:
         self._executable = executable
         self._timeout_s = max(0.5, float(timeout_s))
         self._runner = runner
         self._strip_pane_hint = bool(strip_pane_hint)
         self._gui_spawner = gui_spawner
+        self._pid_alive: Callable[[int], bool | None] | None = (
+            pid_alive
+            if pid_alive is not None
+            else (_wez_launch.is_pid_alive if runner is subprocess.run else None)
+        )
         self._preferred_gui_socket: Path | None = None
         self._dead_sockets: set[str] = set()
+        self._saw_dead_gui_sockets: bool = False
 
     @property
     def name(self) -> str:
@@ -333,6 +343,9 @@ class WezTermCliBackend:
             if live:
                 return live
         return []
+
+    def _prune_dead_gui_sockets(self, candidates: Sequence[Path]) -> list[Path]:
+        return _wez_launch.prune_dead_gui_sockets(self, list(candidates))
 
     @staticmethod
     def _socket_key(sock_path: Path) -> str | None:
@@ -582,14 +595,39 @@ class WezTermCliBackend:
         pinned_env: dict[str, str] | None = None,
         use_pinned_env: bool = False,
     ) -> tuple[list[TerminalPane], str | None]:
+        budget = self._timeout_s if timeout_s is None else max(0.05, float(timeout_s))
+        list_deadline = time.monotonic() + budget
+        effective_pinned_env = pinned_env
+        effective_use_pinned = use_pinned_env
+        resolved_inc: str | None = None
+        if not use_pinned_env and not os.environ.get("WEZTERM_UNIX_SOCKET", "").strip():
+            self._saw_dead_gui_sockets = False
+            pruned_all = self._prune_dead_gui_sockets(self._discover_candidate_sockets())
+            if not pruned_all and self._saw_dead_gui_sockets:
+                raise TerminalControlError(
+                    "no live WezTerm GUI socket found (only stale exited gui-sock-* present)",
+                    code="unavailable",
+                )
+            sel_sock, _, _ = self._select_socket()
+            if sel_sock is None:
+                gui_cands = [c for c in pruned_all if self._is_gui_socket(c)]
+                if len(gui_cands) >= 2 and allow_socket_rediscovery:
+                    reused = self._probe_existing_gui_sockets(deadline=list_deadline)
+                    if reused is not None:
+                        sel_sock, resolved_inc = reused
+                        effective_pinned_env = dict(os.environ)
+                        effective_pinned_env["WEZTERM_UNIX_SOCKET"] = str(sel_sock.resolve())
+                        effective_use_pinned = True
         raw_out, serving_inc = self._run_cli_with_incarnation(
             ["list", "--format", "json"],
             no_auto_start=True,
-            timeout_s=timeout_s,
+            timeout_s=max(0.05, list_deadline - time.monotonic()),
             allow_socket_rediscovery=allow_socket_rediscovery,
-            pinned_env=pinned_env,
-            use_pinned_env=use_pinned_env,
+            pinned_env=effective_pinned_env,
+            use_pinned_env=effective_use_pinned,
         )
+        if serving_inc is None and resolved_inc is not None:
+            serving_inc = resolved_inc
         try:
             parsed = json.loads(raw_out) if raw_out.strip() else []
         except ValueError as exc:
@@ -640,6 +678,13 @@ class WezTermCliBackend:
             )
         panes.sort(key=lambda p: (p.window_id or 0, p.tab_id or 0, p.pane_id))
         return panes, serving_inc
+
+    def focused_pane_ids(
+        self, *, expected_incarnation: str | None = None, timeout_s: float | None = None,
+    ) -> set[int] | None:
+        return _wez_launch.resolve_focused_pane_ids(
+            self, expected_incarnation=expected_incarnation, timeout_s=timeout_s,
+        )
 
     def list_panes_with_incarnation(
         self, *, timeout_s: float | None = None,
@@ -721,24 +766,40 @@ class WezTermCliBackend:
             and not os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
         )
         raw_out: str | None = None
-        if not self._is_gui_socket(sock_path) and can_cold_launch_gui:
-            gui_cands = [c for c in self._discover_candidate_sockets() if self._is_gui_socket(c)]
-            if len(gui_cands) >= 2:
-                reused_gui = self._probe_existing_gui_sockets(deadline=deadline)
-                if reused_gui is not None:
-                    sock_path, creating_inc = reused_gui
+        if can_cold_launch_gui:
+            pruned_open = self._prune_dead_gui_sockets(self._discover_candidate_sockets())
+            if sock_path is not None and self._socket_key(sock_path) in self._dead_sockets:
+                sock_path, creating_inc, pinned_env = None, None, None
+            if not self._is_gui_socket(sock_path):
+                gui_cands = [c for c in pruned_open if self._is_gui_socket(c)]
+                if len(gui_cands) >= 2:
+                    reused_gui = self._probe_existing_gui_sockets(deadline=deadline)
+                    if reused_gui is not None:
+                        sock_path, creating_inc = reused_gui
+                        pinned_env = dict(os.environ)
+                        pinned_env["WEZTERM_UNIX_SOCKET"] = str(sock_path.resolve())
+                elif len(gui_cands) == 1:
+                    sock_path = gui_cands[0]
+                    creating_inc = self._socket_key(sock_path)
                     pinned_env = dict(os.environ)
                     pinned_env["WEZTERM_UNIX_SOCKET"] = str(sock_path.resolve())
-            if not self._is_gui_socket(sock_path):
-                cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
-                if cold_result is not None:
-                    raw_out, creating_inc, pinned_env = cold_result
+                if not self._is_gui_socket(sock_path):
+                    cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
+                    if cold_result is not None:
+                        raw_out, creating_inc, pinned_env = cold_result
 
         if raw_out is None:
+            # Never allow wezterm cli to auto-start a headless wezterm-mux-server --daemonize
+            # when targeting a discovered gui-sock-* under a cold-launch-capable open_pane.
+            use_no_auto_start = (
+                can_cold_launch_gui
+                and self._is_gui_socket(sock_path)
+                and (self._gui_spawner is not None or self._runner is subprocess.run)
+            )
             try:
                 raw_out = self._run_cli(
                     subargs,
-                    no_auto_start=False,
+                    no_auto_start=use_no_auto_start,
                     timeout_s=max(0.1, deadline - time.monotonic()),
                     allow_socket_rediscovery=False,
                     pinned_env=pinned_env,

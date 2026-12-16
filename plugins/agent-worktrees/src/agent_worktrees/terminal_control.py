@@ -844,19 +844,21 @@ class TerminalControlRuntime:
                     _require_nonneg_int(payload["window_id"], "window_id")
                     if payload.get("window_id") is not None else None
                 )
-                panes, _ = self._list_panes_snapshot(backend)
+                panes, serving_inc = self._list_panes_snapshot(backend)
+                fset = backend.focused_pane_ids(expected_incarnation=serving_inc, timeout_s=1.0) if len(panes) > 1 and isinstance(backend, WezTermCliBackend) else None
                 if wt_filter is not None:
                     panes = [p for p in panes if p.worktree_id == wt_filter]
                 if ws_filter is not None:
                     panes = [p for p in panes if p.workspace == ws_filter]
                 if win_filter is not None:
                     panes = [p for p in panes if p.window_id == win_filter]
-                return {
-                    "ok": True,
-                    "contract_version": CONTRACT_VERSION,
-                    "backend": backend.name,
-                    "panes": [p.to_dict() for p in panes],
+                list_res: dict[str, Any] = {
+                    "ok": True, "contract_version": CONTRACT_VERSION, "backend": backend.name,
+                    "panes": [{**p.to_dict(), "is_focused": p.pane_id in fset} if fset else p.to_dict() for p in panes],
                 }
+                if fset and len(matched := [p.pane_id for p in panes if p.pane_id in fset]) == 1:
+                    list_res["focused_pane_id"] = matched[0]
+                return list_res
 
             if op == "open":
                 return self._handle_open(backend, payload)

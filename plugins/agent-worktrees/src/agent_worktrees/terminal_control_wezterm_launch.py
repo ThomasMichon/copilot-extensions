@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import ctypes
+import json
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -13,6 +16,12 @@ from agent_procutil import detached_kwargs
 
 if TYPE_CHECKING:
     from .terminal_control_wezterm import WezTermCliBackend
+
+_GUI_SOCK_PID_RE = re.compile(r"^gui-sock-(\d+)$")
+_WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_WIN_STILL_ACTIVE = 259
+_WIN_ERROR_ACCESS_DENIED = 5
+_WIN_ERROR_INVALID_PARAMETER = 87
 
 NESTED_MUX_ENV_VARS: tuple[str, ...] = (
     "TMUX",
@@ -26,6 +35,136 @@ NESTED_MUX_ENV_VARS: tuple[str, ...] = (
 def is_gui_socket(sock_path: Path | None) -> bool:
     """Return True when *sock_path* names a visible WezTerm GUI socket (``gui-sock-*``)."""
     return sock_path is not None and sock_path.name.startswith("gui-sock-")
+
+
+def extract_gui_socket_pid(sock_path: Path) -> int | None:
+    """Extract the positive integer PID from a ``gui-sock-<pid>`` filename, or ``None``."""
+    match = _GUI_SOCK_PID_RE.fullmatch(sock_path.name)
+    if match is None:
+        return None
+    pid = int(match.group(1))
+    return pid if pid > 0 else None
+
+
+def is_pid_alive(pid: int) -> bool | None:
+    """Best-effort OS check: ``True`` running, ``False`` definitely exited, ``None`` indeterminate."""
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                err = ctypes.get_last_error()
+                if err == _WIN_ERROR_INVALID_PARAMETER:
+                    return False
+                if err == _WIN_ERROR_ACCESS_DENIED:
+                    return None
+                return None
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return bool(exit_code.value == _WIN_STILL_ACTIVE)
+                return None
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return None
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return None
+    except OSError:
+        return None
+
+
+def query_focused_pane_ids(
+    backend: WezTermCliBackend,
+    *,
+    pinned_env: dict[str, str] | None,
+    use_pinned_env: bool,
+    timeout_s: float,
+) -> set[int] | None:
+    """Query ``wezterm cli list-clients --format json`` best-effort for true focused pane IDs."""
+    from .terminal_control_wezterm import TerminalControlError
+
+    if timeout_s < 0.15:
+        return None
+    try:
+        raw_out = backend._run_cli(
+            ["list-clients", "--format", "json"],
+            no_auto_start=True,
+            timeout_s=min(timeout_s, 1.0),
+            allow_socket_rediscovery=False,
+            pinned_env=pinned_env,
+            use_pinned_env=use_pinned_env,
+        )
+    except TerminalControlError:
+        return None
+    if not raw_out.strip():
+        return None
+    try:
+        parsed = json.loads(raw_out)
+    except ValueError:
+        return None
+    if not isinstance(parsed, list):
+        return None
+    focused: set[int] = set()
+    for client in parsed:
+        if not isinstance(client, dict):
+            continue
+        pid = client.get("focused_pane_id")
+        if type(pid) is int and pid >= 0:
+            focused.add(pid)
+    return focused if focused else None
+
+
+def prune_dead_gui_sockets(
+    backend: WezTermCliBackend,
+    candidates: list[Path],
+) -> list[Path]:
+    """Filter out ``gui-sock-<pid>`` candidates whose OS PID is confirmed exited."""
+    if backend._pid_alive is None:
+        return list(candidates)
+    alive: list[Path] = []
+    for p in candidates:
+        if is_gui_socket(p):
+            pid = extract_gui_socket_pid(p)
+            if pid is not None and backend._pid_alive(pid) is False:
+                key = backend._socket_key(p)
+                if key is not None:
+                    backend._dead_sockets.add(key)
+                backend._saw_dead_gui_sockets = True
+                continue
+        alive.append(p)
+    return alive
+
+
+def resolve_focused_pane_ids(
+    backend: WezTermCliBackend,
+    *,
+    expected_incarnation: str | None = None,
+    timeout_s: float | None = None,
+) -> set[int] | None:
+    """Resolve active socket env and query focused pane IDs via ``list-clients``."""
+    focus_env: dict[str, str] | None = None
+    use_pinned = False
+    cur_sock, cur_inc, _ = backend._select_socket()
+    if cur_sock is not None:
+        if expected_incarnation is not None and cur_inc != expected_incarnation:
+            return None
+        focus_env = dict(os.environ)
+        focus_env["WEZTERM_UNIX_SOCKET"] = str(cur_sock.resolve())
+        use_pinned = True
+    return query_focused_pane_ids(
+        backend,
+        pinned_env=focus_env,
+        use_pinned_env=use_pinned,
+        timeout_s=backend._timeout_s if timeout_s is None else max(0.05, float(timeout_s)),
+    )
 
 
 def discover_gui_binary(backend: WezTermCliBackend) -> str | None:
