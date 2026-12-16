@@ -1186,12 +1186,15 @@ running and the new versioned slot differs from the active slot:
 - A selected ordinary cutover retains the lifecycle owner's recovery and
   bounded-retirement behavior; a healthy predecessor is not a new prerequisite.
   The shell adds neither implicit force nor the opt-in strict predecessor gate.
-  Its following read-only probe must confirm current local serving readiness.
-  Failure returns
+  Its following read-only probe must confirm current local serving readiness
+  and expected HTTP protocol version (older predecessors remain cutover-eligible
+  across protocol skew). Failure returns
   nonzero without fallback stop/start, garbage collection or a completed-update
   summary; installed runtime selection may already have changed. The drain grace
   is controlled by `AGENT_BRIDGE_DRAIN_TIMEOUT` (300s default for the POSIX deploy
-  seam). Non-cutover classic paths retain their existing behavior.
+  seam). Non-cutover classic and cold-start update paths likewise propagate
+  startup failures and confirm current local serving activation when they start
+  a local daemon.
 
 `AGENT_BRIDGE_ZERO_DOWNTIME` is still accepted by installers for compatibility
 but no longer enables a separate mode.
