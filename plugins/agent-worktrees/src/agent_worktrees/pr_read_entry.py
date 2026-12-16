@@ -23,10 +23,11 @@ def select_read(argv: list[str]) -> Callable[[], int] | None:
 
 
 def _run_read(argv: tuple[str, ...]) -> int:
-    from . import output
+    from . import output, pr_deprecation
     from .pr_cli import cmd_pr_watch_dispatch
 
     output.ensure_utf8_stdio()
+    pr_deprecation.maybe_warn(("pr-watch", *argv))
     try:
         return cmd_pr_watch_dispatch(list(argv))
     except KeyboardInterrupt:
