@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import random
 import subprocess
 import tempfile
@@ -427,9 +428,10 @@ class GitLeaseStore:
         cutoff = self._utc_now() - timedelta(days=retention_days)
         squashed: list[dict[str, str]] = []
         for snapshot in self.list_resources(kind=kind):
+            if not isinstance(snapshot, LeaseSnapshot) or snapshot.has_effect_history:
+                continue
             record = snapshot.record
-            if (not isinstance(snapshot, LeaseSnapshot) or snapshot.has_effect_history
-                    or record.state != "released"):
+            if record.state != "released":
                 continue
             if parse_timestamp(record.renewed_at) > cutoff:
                 continue
@@ -543,16 +545,20 @@ class GitLeaseStore:
 
     def inspect_resource(self, kind: str, key: str) -> ResourceSnapshot | None:
         """Read and validate the resource's current ref directly from the remote."""
-        selected = self._inspect_history(resource(kind, key))
+        item = resource(kind, key)
+        selected = self._inspect_history(item)
         if selected is None:
             return None
-        ref, oid, history = selected
+        return self._snapshot_from_history(item, *selected)
+
+    def _snapshot_from_history(self, item: Resource, ref: str, oid: str,
+                               history: ResourceHistory) -> ResourceSnapshot:
         record = history.current
         if isinstance(record, ServiceCustodyRecord):
             return ServiceCustodySnapshot(ref=ref, oid=oid, record=record)
         if isinstance(record, ProviderEffectRecord):
             return ProviderEffectSnapshot(ref=ref, oid=oid, record=record)
-        return self._snapshot(resource(kind, key), oid, record, self._utc_now(),
+        return self._snapshot(item, oid, record, self._utc_now(),
                               has_effect_history=bool(history.effects))
 
     def _inspect_history(self, item: Resource) -> tuple[str, str, ResourceHistory] | None:
@@ -570,7 +576,7 @@ class GitLeaseStore:
             return ref, oid, history
         raise AssertionError("unreachable")
 
-    def list(self, *, kind: str | None = None) -> list[LeaseSnapshot]:
+    def list(self, *, kind: str | None = None) -> builtins.list[LeaseSnapshot]:
         """Read task leases without silently omitting protected service records."""
         snapshots: list[LeaseSnapshot] = []
         for snapshot in self.list_resources(kind=kind):
@@ -581,22 +587,72 @@ class GitLeaseStore:
             snapshots.append(snapshot)
         return snapshots
 
-    def list_resources(self, *, kind: str | None = None) -> list[ResourceSnapshot]:
-        """List and strictly validate every resource ref in the namespace."""
+    def list_resources(self, *, kind: str | None = None) -> builtins.list[ResourceSnapshot]:
+        """List and strictly validate every resource ref from one fetched snapshot."""
         if kind is not None:
             resource(kind, "_validation_only")
         prefix = self.settings.ref_prefix
-        rows = self._ls_remote(f"{prefix}/*")
+        list_root = "refs/agent-leases/list"
+        scope = f"/{kind}/*" if kind is not None else "/*"
         snapshots: list[ResourceSnapshot] = []
-        for _oid, ref in rows:
-            item = resource_from_ref(prefix, ref)
-            if kind is not None and item.kind != kind:
-                continue
-            snapshot = self.inspect_resource(item.kind, item.key)
-            if snapshot is None:
-                raise LeaseLost(f"lease ref {ref} disappeared while listing")
-            snapshots.append(snapshot)
+        with tempfile.TemporaryDirectory(prefix="agent-leases-list-") as temp:
+            repo = Path(temp) / "repo.git"
+            self._git(["init", "--bare", str(repo)])
+            self._git([f"--git-dir={repo}", "fetch", "--quiet", "--no-tags",
+                       self.settings.origin, f"+{prefix}{scope}:{list_root}{scope}"])
+            listed = self._git([f"--git-dir={repo}", "for-each-ref",
+                                "--format=%(refname)\t%(objectname)", list_root]).stdout.splitlines()
+            if not listed:
+                return []
+            empty_tree = self._git(
+                [f"--git-dir={repo}", "hash-object", "-t", "tree", "--stdin"], input_text="",
+            ).stdout.strip()
+            commits = self._batch_commits(repo)
+            for line in listed:
+                local_ref, tab, oid_text = line.partition("\t")
+                if not tab:
+                    raise GitError("git for-each-ref returned malformed output")
+                oid = validate_oid(oid_text)
+                ref = prefix + local_ref.removeprefix(list_root)
+                item = resource_from_ref(prefix, ref)
+                history = self._validate_history(repo, oid, item, empty_tree=empty_tree,
+                                                 commits=commits)
+                snapshots.append(self._snapshot_from_history(item, ref, oid, history))
         return sorted(snapshots, key=lambda value: value.record.resource["identity"])
+
+    def _batch_commits(self, repo: Path) -> dict[str, str]:
+        """Read every fetched commit through one ``cat-file --batch`` process.
+
+        Text-mode pipes translate CRLF in commit messages (Windows writers emit
+        CRLF), so each payload ends at the next requested header and its length
+        must be consistent with the reported byte size.
+        """
+        invalid = "lease ref does not point to a valid commit"
+        oids = self._git([f"--git-dir={repo}", "rev-list", "--all"]).stdout.split()
+        if not oids:
+            return {}
+        raw = self._git([f"--git-dir={repo}", "cat-file", "--batch"],
+                        input_text="".join(f"{oid}\n" for oid in oids)).stdout
+        if not raw.isascii():
+            raise ProtocolError(invalid)
+        commits: dict[str, str] = {}
+        pos = 0
+        for index, oid in enumerate(oids):
+            header = f"{oid} commit "
+            line_end = raw.find("\n", pos)
+            size = raw[pos + len(header):line_end]
+            if line_end < 0 or not raw.startswith(header, pos) or not size.isdigit():
+                raise ProtocolError(invalid)
+            start = line_end + 1
+            stop = (raw.find(f"\n{oids[index + 1]} ", start) if index + 1 < len(oids)
+                    else len(raw) - 1)
+            payload = raw[start:stop]
+            if (stop < start or raw[stop:stop + 1] != "\n"
+                    or not len(payload) <= int(size) <= len(payload) + payload.count("\n")):
+                raise ProtocolError(invalid)
+            commits[oid] = payload
+            pos = stop + 1
+        return commits
 
     def begin_effect(self, kind: str, key: str, token: str, *,
                      effect_id: str, owner_id: str, provider_id: str,
@@ -727,7 +783,7 @@ class GitLeaseStore:
             raise GitError(f"remote returned an ambiguous result for {ref}")
         return validate_oid(rows[0][0])
 
-    def _ls_remote(self, pattern: str) -> list[tuple[str, str]]:
+    def _ls_remote(self, pattern: str) -> builtins.list[tuple[str, str]]:
         result = self._git(
             ["ls-remote", "--refs", self.settings.origin, pattern],
             check=True,
@@ -771,18 +827,25 @@ class GitLeaseStore:
         repo: Path,
         head_oid: str,
         item: Resource,
+        *,
+        empty_tree: str | None = None,
+        commits: dict[str, str] | None = None,
     ) -> ResourceHistory:
         """Validate the complete linear, empty-tree lease history."""
-        empty_tree = self._git(
-            [f"--git-dir={repo}", "hash-object", "-t", "tree", "--stdin"],
-            input_text="",
-        ).stdout.strip()
+        if empty_tree is None:
+            empty_tree = self._git(
+                [f"--git-dir={repo}", "hash-object", "-t", "tree", "--stdin"],
+                input_text="",
+            ).stdout.strip()
         chain: list[tuple[str, CoordinationRecord]] = []
         oid = head_oid
         while True:
-            raw = self._git(
-                [f"--git-dir={repo}", "cat-file", "commit", oid]
-            ).stdout
+            if commits is None:
+                raw = self._git([f"--git-dir={repo}", "cat-file", "commit", oid]).stdout
+            elif oid in commits:
+                raw = commits[oid]
+            else:
+                raise ProtocolError("lease ref does not point to a valid commit")
             marker = "\n\n"
             if marker not in raw or not raw.endswith("\n"):
                 raise ProtocolError("lease ref does not point to a valid commit")
@@ -890,7 +953,7 @@ class GitLeaseStore:
 
     def _git(
         self,
-        args: list[str],
+        args: builtins.list[str],
         *,
         input_text: str | None = None,
         check: bool = True,
