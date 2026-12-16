@@ -27,6 +27,7 @@ _WTS_ACTIVE = 0
 _WTS_VALID_STATES = range(10)
 _WTS_USER_NAME = 5
 _WTS_DOMAIN_NAME = 7
+_WTS_INFO = 24
 _TOKEN_QUERY = 0x0008
 _TOKEN_USER = 1
 _TOKEN_STATISTICS = 10
@@ -61,6 +62,7 @@ class SessionIdentity:
     authentication_id: str
     elevated: bool
     interactive: bool
+    logon_time: int | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,7 @@ class InteractiveSession:
     session: int
     sid: str
     state: str
+    logon_time: int | None = None
 
 
 def qualifies(
@@ -77,14 +80,27 @@ def qualifies(
     current: SessionIdentity,
     sessions: Sequence[InteractiveSession],
 ) -> bool:
-    """Require exactly one active interactive session matching the enrolled token.
+    """Require exactly one active interactive session matching the enrolled logon.
 
     A locked Windows desktop retains ``WTSActive`` (``state == "active"``) and
-    therefore qualifies; disconnected, logged-out, multi-user, elevated,
-    SYSTEM, or remote-SSH-only sessions are refused.
+    the same desktop logon instance and therefore qualifies; disconnected,
+    logged-out, replacement-logon (reused session ID with a different
+    ``logon_time``), multi-user, elevated, SYSTEM, or remote-SSH-only sessions
+    are refused.
     """
     if (
-        enrolled != current
+        (
+            enrolled.user, enrolled.sid, enrolled.session,
+            enrolled.authentication_id, enrolled.elevated, enrolled.interactive,
+        ) != (
+            current.user, current.sid, current.session,
+            current.authentication_id, current.elevated, current.interactive,
+        )
+        or (
+            enrolled.logon_time is not None
+            and current.logon_time is not None
+            and enrolled.logon_time != current.logon_time
+        )
         or current.elevated
         or not current.interactive
         or current.session <= 0
@@ -93,7 +109,14 @@ def qualifies(
     ):
         return False
     active = [item for item in sessions if item.state == "active"]
-    return active == [InteractiveSession(current.session, current.sid, "active")]
+    if len(active) != 1:
+        return False
+    matched = active[0]
+    if matched.session != current.session or matched.sid != current.sid:
+        return False
+    if enrolled.logon_time is not None and matched.logon_time != enrolled.logon_time:
+        return False
+    return True
 
 
 @dataclass
@@ -351,6 +374,26 @@ def windows_active_sessions() -> list[InteractiveSession]:
             ("State", ctypes.c_int),
         ]
 
+    class _WTSINFOW(ctypes.Structure):
+        _fields_ = [
+            ("State", ctypes.c_int),
+            ("SessionId", wintypes.DWORD),
+            ("IncomingBytes", wintypes.DWORD),
+            ("OutgoingBytes", wintypes.DWORD),
+            ("IncomingFrames", wintypes.DWORD),
+            ("OutgoingFrames", wintypes.DWORD),
+            ("IncomingCompressedBytes", wintypes.DWORD),
+            ("OutgoingCompressedBytes", wintypes.DWORD),
+            ("WinStationName", wintypes.WCHAR * 32),
+            ("Domain", wintypes.WCHAR * 17),
+            ("UserName", wintypes.WCHAR * 21),
+            ("ConnectTime", ctypes.c_int64),
+            ("DisconnectTime", ctypes.c_int64),
+            ("LastInputTime", ctypes.c_int64),
+            ("LogonTime", ctypes.c_int64),
+            ("CurrentTime", ctypes.c_int64),
+        ]
+
     kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
     advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
     wtsapi32 = ctypes.WinDLL("wtsapi32", use_last_error=True)
@@ -390,6 +433,24 @@ def windows_active_sessions() -> list[InteractiveSession]:
             raise ctypes.WinError(ctypes.get_last_error())
         try:
             return ctypes.wstring_at(buf.value) if buf.value else ""
+        finally:
+            if buf.value:
+                wtsapi32.WTSFreeMemory(buf)
+
+    def _query_logon_time(session_id: int) -> int:
+        buf = ctypes.c_void_p()
+        size = wintypes.DWORD(0)
+        if not wtsapi32.WTSQuerySessionInformationW(
+            None, session_id, _WTS_INFO, ctypes.byref(buf), ctypes.byref(size),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not buf.value or size.value < ctypes.sizeof(_WTSINFOW):
+                raise AdmissionDenied("Active session logon instance metadata is unavailable")
+            logon_time = int(ctypes.cast(buf, ctypes.POINTER(_WTSINFOW)).contents.LogonTime)
+            if logon_time <= 0:
+                raise AdmissionDenied("Active session logon instance time is unavailable")
+            return logon_time
         finally:
             if buf.value:
                 wtsapi32.WTSFreeMemory(buf)
@@ -439,7 +500,12 @@ def windows_active_sessions() -> list[InteractiveSession]:
                 raise AdmissionDenied("An active nonzero session has unknown user identity")
             domain = _query_str(int(entry.SessionId), _WTS_DOMAIN_NAME)
             account = f"{domain}\\{name}" if domain else name
-            result.append(InteractiveSession(int(entry.SessionId), _lookup_sid(account), "active"))
+            logon_time = _query_logon_time(int(entry.SessionId))
+            result.append(
+                InteractiveSession(
+                    int(entry.SessionId), _lookup_sid(account), "active", logon_time=logon_time,
+                ),
+            )
     finally:
         wtsapi32.WTSFreeMemory(sessions_ptr)
     return result
@@ -479,7 +545,19 @@ class WTSInteractiveSessionGate:
         if target is None:
             if not qualifies(current, current, sessions):
                 raise AdmissionDenied("Current session is not a qualifying interactive logon")
-            self.enrolled = current
+            active = [item for item in sessions if item.state == "active"]
+            pinned_logon = (
+                current.logon_time if current.logon_time is not None else active[0].logon_time
+            )
+            self.enrolled = SessionIdentity(
+                user=current.user,
+                sid=current.sid,
+                session=current.session,
+                authentication_id=current.authentication_id,
+                elevated=current.elevated,
+                interactive=current.interactive,
+                logon_time=pinned_logon,
+            )
             return
         if not qualifies(target, current, sessions):
             raise AdmissionDenied("Enrolled interactive session is not uniquely WTSActive")

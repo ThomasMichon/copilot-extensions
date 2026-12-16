@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 from datetime import datetime, timezone
 import math
@@ -52,9 +53,16 @@ async def _settle_preserving_cancel(task: asyncio.Future[T]) -> T:
 async def _local(
     call: Callable[..., T], *args: Any,
     preparation: gateway_sshd.Preparation | None = None,
+    executor: ThreadPoolExecutor | None = None,
 ) -> T:
     options = {} if preparation is None else {"preparation": preparation}
-    task = asyncio.create_task(asyncio.to_thread(call, *args, **options))
+    if executor is not None:
+        loop = asyncio.get_running_loop()
+        task: asyncio.Future[T] = loop.run_in_executor(
+            executor, lambda: call(*args, **options),
+        )
+    else:
+        task = asyncio.create_task(asyncio.to_thread(call, *args, **options))
     try:
         return await asyncio.shield(task)
     except asyncio.CancelledError:
@@ -126,6 +134,7 @@ class NativeReceiver:
         self._forward_active = False
         self._admission_lock = asyncio.Lock()
         self._reconnect_failure: asyncio.Future[None] | None = None
+        self._control_executor: ThreadPoolExecutor | None = None
         self._preparation = gateway_sshd.Preparation()
 
     async def _observation(self) -> gateway_native.Observation:
@@ -174,12 +183,21 @@ class NativeReceiver:
             return False
         return True
 
+    def _ensure_control_executor(self) -> ThreadPoolExecutor:
+        if self._control_executor is None:
+            self._control_executor = ThreadPoolExecutor(
+                max_workers=2, thread_name_prefix="agent-ssh-admission",
+            )
+        return self._control_executor
+
     async def _check_admission(self) -> None:
         if self.admission_gate is None:
             self.admitted = True
             return
         async with self._admission_lock:
-            await _local(self.admission_gate.check)
+            await _local(
+                self.admission_gate.check, executor=self._ensure_control_executor(),
+            )
             self.admitted = True
             self.last_denial_reason = None
 
@@ -205,7 +223,7 @@ class NativeReceiver:
         """Close the listener Job first so accepted commands cannot outlive denial."""
         try:
             if self.listener is not None:
-                await _local(self.listener.close)
+                await _local(self.listener.close, executor=self._ensure_control_executor())
                 self.listener = None
         finally:
             if self._forward_active:
@@ -353,6 +371,9 @@ class NativeReceiver:
         try:
             await _settle(asyncio.create_task(self._close()))
             self.running = False
+            if self._control_executor is not None:
+                self._control_executor.shutdown(wait=False)
+                self._control_executor = None
         finally:
             self._closing = False
 

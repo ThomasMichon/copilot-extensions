@@ -4,6 +4,7 @@ import asyncio
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -628,6 +629,77 @@ def test_native_receiver_revokes_transport_immediately_on_stall_while_preparatio
     asyncio.run(exercise())
 
 
+def test_qualifies_rejects_replacement_logon_reusing_same_sid_and_session_id() -> None:
+    enrolled = _identity(logon_time=1000)
+    current = _identity()
+    assert qualifies(enrolled, current, [InteractiveSession(2, enrolled.sid, "active", 1000)])
+    # A new desktop logon reusing session 2 with the same SID has a new logon_time.
+    assert not qualifies(enrolled, current, [InteractiveSession(2, enrolled.sid, "active", 2000)])
+    assert not qualifies(enrolled, current, [InteractiveSession(2, enrolled.sid, "active", None)])
+
+
+def test_wts_gate_pins_desktop_logon_time_and_rejects_reused_session_id() -> None:
+    enrolled = _identity()
+    state: dict[str, Any] = {
+        "sessions": [InteractiveSession(2, enrolled.sid, "active", logon_time=5555)],
+    }
+
+    gate = WTSInteractiveSessionGate(query=lambda: (enrolled, list(state["sessions"])))
+    gate.check()
+    assert gate.enrolled is not None and gate.enrolled.logon_time == 5555
+
+    # Replacement logon with same SID + same session ID but new logon_time is denied.
+    state["sessions"] = [InteractiveSession(2, enrolled.sid, "active", logon_time=6666)]
+    with pytest.raises(AdmissionDenied, match="WTSActive"):
+        gate.check()
+
+
+def test_native_receiver_revokes_when_default_executor_is_saturated_by_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted_flag = True
+    in_prepare = threading.Event()
+    release_prepare = threading.Event()
+
+    class ToggleGate:
+        def check(self) -> None:
+            if not admitted_flag:
+                raise AdmissionDenied("disconnected under executor saturation")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=ToggleGate(),
+        admission_interval=0.01,
+    )
+
+    def blocking_prepare(_cfg: Any, _update: Any, *, preparation: Any = None) -> None:
+        in_prepare.set()
+        release_prepare.wait(5)
+
+    monkeypatch.setattr(gateway_sshd, "prepare_update", blocking_prepare)
+
+    async def exercise() -> None:
+        nonlocal admitted_flag
+        loop = asyncio.get_running_loop()
+        tiny_default = ThreadPoolExecutor(max_workers=1, thread_name_prefix="saturated-default")
+        loop.set_default_executor(tiny_default)
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        try:
+            await reached(in_prepare.is_set)
+            # Sole default-executor worker is blocked in prepare_update; denial still revokes.
+            admitted_flag = False
+            await reached(lambda: "listener-close" in selected.events)
+            assert not selected.owner.admitted
+        finally:
+            release_prepare.set()
+            stop.set()
+            await asyncio.wait_for(running, 3)
+            tiny_default.shutdown(wait=False)
+
+    asyncio.run(exercise())
+
+
 def test_native_receiver_advertises_admission_gate_capability() -> None:
     assert receiver.ADMISSION_GATE_CAPABILITY == "gateway-native-receiver-admission-gate-v1"
 
@@ -643,6 +715,10 @@ def test_windows_ctypes_identity_and_sessions_smoke() -> None:
 
     sessions = admission.windows_active_sessions()
     assert all(
-        item.state == "active" and item.session > 0 and item.sid.startswith("S-1-")
+        item.state == "active"
+        and item.session > 0
+        and item.sid.startswith("S-1-")
+        and isinstance(item.logon_time, int)
+        and item.logon_time > 0
         for item in sessions
     )
