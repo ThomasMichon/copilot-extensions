@@ -410,15 +410,20 @@ def slot_binstubs(
         # application's exit status is the contract. Prepend the venv bin dir
         # (matching uv run) and seed LASTEXITCODE nonzero so a failed process
         # start never inherits the caller's prior zero exit status.
+        + "$previousPath = $env:PATH\n"
         + "$env:PATH = (Split-Path -Parent $python) + [IO.Path]::PathSeparator + $env:PATH\n"
         + "$global:LASTEXITCODE = 1\n"
         + "$ErrorActionPreference = 'Continue'\n"
         + PIPELINE_INPUT_CAPABILITY + "\n"
-        "if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
-        "    $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
-        f"    (Get-Variable input -ValueOnly) | & $python -I -X utf8 @cacheArgs {ps_app_target} @forwarded\n"
-        "} else {\n"
-        f"    & $python -I -X utf8 @cacheArgs {ps_app_target} @forwarded\n"
+        "try {\n"
+        "    if ($MyInvocation.ExpectingInput -and $MyInvocation.Line) {\n"
+        "        $OutputEncoding = [Text.UTF8Encoding]::new($false)\n"
+        f"        (Get-Variable input -ValueOnly) | & $python -I -X utf8 @cacheArgs {ps_app_target} @forwarded\n"
+        "    } else {\n"
+        f"        & $python -I -X utf8 @cacheArgs {ps_app_target} @forwarded\n"
+        "    }\n"
+        "} finally {\n"
+        "    $env:PATH = $previousPath\n"
         "}\n"
         "exit $LASTEXITCODE\n"
     )

@@ -3500,7 +3500,9 @@ def test_powershell_slot_launcher_forwards_pipeline_input(tmp_path: Path, host_n
     empty.mkdir()
     missing = dict(environment, PATH=str(empty))
     code, lines, output = run(
-        f"$global:LASTEXITCODE = 0; & {quote(launcher)} status 2>$null; exit $LASTEXITCODE", missing,
+        f"$before = $env:PATH; $global:LASTEXITCODE = 0; & {quote(launcher)} status 2>$null; "
+        f"$rc = $LASTEXITCODE; if ($env:PATH -cne $before) {{ throw 'PATH leaked' }}; exit $rc",
+        missing,
     )
     assert code == 37, output
     assert len(lines) == 1 and json.loads(lines[0])["args"] == ["status"]
