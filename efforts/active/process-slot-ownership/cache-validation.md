@@ -96,11 +96,13 @@ The synthetic original-checkpoint test pins the complete original probe-map
 digest, not merely the replaced timeout entry, so it remains meaningful after
 the on-disk primary is recaptured. The original required CI unit manifest and
 manual historical guard selection did not include this new tools test.
-The cases are now re-exported under `tools/promotion_unit_tests/` for the
-existing required unit runner and its coverage/effect contract. The manual
-capture job explicitly executes the seven cases under a two-minute step bound
-after recapturing the primary. No unsupported standalone PR pytest step, new
-job, matrix, secret, privilege or full-capture completion claim is introduced.
+The six synthetic cases are now re-exported under `tools/promotion_unit_tests/`
+for the existing required unit runner and its coverage/effect contract. The
+on-disk packet is release-excluded input, so its read is not admitted there.
+The manual capture job explicitly executes all seven cases, including that
+on-disk comparison, under a two-minute step bound after recapturing the primary.
+No unsupported standalone PR pytest step, widened release scope, new job,
+matrix, secret, privilege or full-capture completion claim is introduced.
 
 The required whole-file typing ratchet also exposed legacy untyped helpers in
 the touched cache/contract test modules. Explicit fixture/callback annotations,
