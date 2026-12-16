@@ -61,6 +61,12 @@ def default_suite_root() -> Path:
     return Path.home() / ".copilot-extensions"
 
 
+def has_interrupted_mirror(suite_root: Path | None = None) -> bool:
+    """Return True when the Manager-owned ``main-marketplace`` carries an in-progress marker."""
+    root = default_suite_root() if suite_root is None else Path(suite_root)
+    return os.path.lexists(root / MAIN_MARKETPLACE_DIR_NAME / IN_PROGRESS_MARKER_NAME)
+
+
 def _ordinary(path: Path) -> None:
     if ".." in path.parts:
         raise ValueError("main-marketplace path must not contain parent traversal")
