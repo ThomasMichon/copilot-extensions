@@ -10,14 +10,20 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING, Any
 
 from packaging.version import InvalidVersion, Version
 from zdd import diagnostics, process_exit, routing
 
+from .protocol import HTTP_PROTOCOL_VERSION
 from .routing_state import active_route_is_forward
 
+if TYPE_CHECKING:
+    from .client import BridgeClient
 
-def _core():
+
+def _core() -> ModuleType:
     from . import __main__ as core
 
     return core
@@ -80,7 +86,7 @@ def _local_bind_supported(bind: str) -> bool:
     return False
 
 
-def _previous_has_exited(previous: dict | None) -> bool:
+def _previous_has_exited(previous: dict[str, Any] | None) -> bool:
     endpoint = routing.Endpoint.from_dict(previous) if isinstance(previous, dict) else None
     if endpoint is None or endpoint.pid is None or not endpoint.process_start_time:
         return False
@@ -95,14 +101,32 @@ def _previous_has_exited(previous: dict | None) -> bool:
         raise
 
 
+def parse_protocol_version(health: object) -> int | None:
+    if not isinstance(health, dict):
+        return None
+    value = health.get("protocol_version")
+    return value if type(value) is int and value > 0 else None
+
+
+def verify_target_protocol(
+    protocol_version: int | None, expected: int = HTTP_PROTOCOL_VERSION,
+) -> None:
+    if type(protocol_version) is not int or protocol_version != expected:
+        raise ServingReconcileError(
+            f"serving protocol version ({protocol_version!r}) does not match "
+            f"expected HTTP protocol ({expected})"
+        )
+
+
 @dataclass
 class ServingRuntime:
     root: Path
-    route: dict
+    route: dict[str, Any]
     version: str
     process: process_exit.ProcessExitReference
+    protocol_version: int | None = None
 
-    def refuse(self, active: dict | None) -> str | None:
+    def refuse(self, active: dict[str, Any] | None) -> str | None:
         if active != self.route:
             return "serving predecessor route changed; rerun update from fresh evidence"
         if (
@@ -112,18 +136,20 @@ class ServingRuntime:
             return "serving predecessor process identity changed"
         return None
 
-    def verify_health(self, health: dict | None) -> None:
+    def verify_health(self, health: dict[str, Any] | None) -> None:
         slot = health.get("slot") if isinstance(health, dict) else None
+        version = health.get("version") if isinstance(health, dict) else None
         if (
             self.refuse(self.route)
             or not isinstance(health, dict)
             or health.get("status") != "ok"
             or health.get("service") != "agent-bridge"
             or health.get("ready") is not True
+            or not isinstance(version, str)
             or not isinstance(slot, dict)
             or type(slot.get("pid")) is not int
             or slot.get("pid") != self.process.pid
-            or compare_serving_version(health.get("version"), self.version) != "current"
+            or compare_serving_version(version, self.version) != "current"
         ):
             raise ServingReconcileError("serving predecessor no longer owns its observed endpoint")
 
@@ -182,7 +208,8 @@ def observe_serving(root: Path) -> Iterator[ServingRuntime | None]:
             return
         endpoint = routing.Endpoint.from_dict(active) if isinstance(active, dict) else None
         if (
-            endpoint is None
+            not isinstance(active, dict)
+            or endpoint is None
             or type(active.get("pid")) is not int
             or type(active.get("generation")) is not int
             or type(endpoint.pid) is not int
@@ -217,7 +244,10 @@ def observe_serving(root: Path) -> Iterator[ServingRuntime | None]:
         if not start or endpoint.process_start_time != start:
             raise ServingReconcileError("routed daemon native process identity is unverified")
         with process_exit.open_process(endpoint.pid, start) as reference:
-            observed = ServingRuntime(root, active.copy(), health["version"], reference)
+            observed = ServingRuntime(
+                root, active.copy(), health["version"], reference,
+                protocol_version=parse_protocol_version(health),
+            )
             refusal = observed.refuse((routing.read_table(root, strict=True) or {}).get("active"))
             if refusal:
                 raise ServingReconcileError(refusal)
@@ -228,11 +258,21 @@ def observe_serving(root: Path) -> Iterator[ServingRuntime | None]:
         ) from exc
 
 
-def guarded_client(serving: ServingRuntime, base_url: str, token: str, timeout: int):
+def guarded_client(serving: ServingRuntime, base_url: str, token: str, timeout: int) -> BridgeClient:
     from .client import BridgeClient
 
     class ServingClient(BridgeClient):
-        def _request(self, method, path, body=None, *, params=None, request_timeout=None):
+        def _request(
+            self,
+            method: str,
+            path: str,
+            body: dict[str, Any] | None = None,
+            *,
+            params: dict[str, Any] | list[tuple[str, Any]] | None = None,
+            request_timeout: float | None = None,
+            allow_retry: bool = True,
+            _endpoint: str | None = None,
+        ) -> dict[str, Any] | None:
             if method == "POST" and path in (
                 "/api/v1/drain", "/api/v1/undrain", "/api/v1/shutdown",
             ):
@@ -241,6 +281,7 @@ def guarded_client(serving: ServingRuntime, base_url: str, token: str, timeout: 
                 )
             response = super()._request(
                 method, path, body, params=params, request_timeout=request_timeout,
+                allow_retry=allow_retry, _endpoint=_endpoint,
             )
             if method == "POST" and path == "/api/v1/shutdown":
                 if not serving.process.wait(15.0):
@@ -269,6 +310,8 @@ def reconcile_serving(args: argparse.Namespace) -> None:
             )
             if state == "newer":
                 raise ServingReconcileError("serving daemon is newer than the selected runtime")
+            if state == "current" and serving is not None:
+                verify_target_protocol(getattr(serving, "protocol_version", None))
             if state in ("older", "different-source"):
                 if getattr(args, "probe_serving", False):
                     code = 10

@@ -4056,33 +4056,76 @@ function Invoke-ServingRuntimeReconcile {
     }
 }
 
-function Invoke-RequiredGracefulCutover {
-    param([switch]$Ordinary)
-    foreach ($probe in @($false, $true)) {
-        if ($probe -and -not $Ordinary) { break }
-        [string[]]$mode = if ($probe) { @('--reconcile-serving', '--probe-serving') }
-            elseif ($Ordinary) { @() } else { @('--require-live-predecessor') }
-        $output = & $LinkPython -m agent_bridge deploy @mode --json --health-timeout 180 | Out-String
+function Confirm-ServingActivation {
+    param([int]$WaitSeconds = 0)
+    $timeout = $WaitSeconds
+    if ($WaitSeconds -gt 0 -and (Test-Path Env:AGENT_BRIDGE_READINESS_WAIT_TIMEOUT)) {
+        $timeout = [int]$env:AGENT_BRIDGE_READINESS_WAIT_TIMEOUT
+    }
+    $pollMs = 1000
+    if (Test-Path Env:AGENT_BRIDGE_READINESS_POLL_MS) {
+        $pollMs = [int]$env:AGENT_BRIDGE_READINESS_POLL_MS
+    }
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $output = ''
+    while ($true) {
+        $output = & $LinkPython -m agent_bridge deploy --reconcile-serving --probe-serving --json --health-timeout 180 | Out-String
         $rc = $LASTEXITCODE
         $confirmed = $false
-        if ($rc -eq 0) {
-            try {
-                $result = ConvertFrom-Json -InputObject $output -ErrorAction Stop
-                $confirmed = $output.TrimStart().StartsWith('{') -and
-                    ($result -is [PSCustomObject]) -and
-                    ($result.PSObject.Properties.Name -contains 'ok') -and
-                    ($result.ok -is [bool]) -and $result.ok -and
+        $retryable = $false
+        try {
+            $result = ConvertFrom-Json -InputObject $output -ErrorAction Stop
+            $isObj = $output.TrimStart().StartsWith('{') -and ($result -is [PSCustomObject])
+            $hasOk = $isObj -and ($result.PSObject.Properties.Name -contains 'ok') -and ($result.ok -is [bool])
+            if ($rc -eq 0 -and $hasOk) {
+                $confirmed = $result.ok -and
                     (-not ($result.PSObject.Properties.Name -contains 'skipped') -or $result.skipped -ne $true)
-            } catch {
-                Write-Warn "Update cutover returned invalid JSON: $_"
+            } elseif ($rc -eq 1 -and $hasOk -and (-not $result.ok)) {
+                $errMsg = if ($result.PSObject.Properties.Name -contains 'error') { [string]$result.error } else { '' }
+                $retryable = -not (
+                    $errMsg.StartsWith('serving protocol version') -or
+                    $errMsg.StartsWith('serving daemon is newer') -or
+                    $errMsg.StartsWith('existing Bridge credential')
+                )
             }
+        } catch {
+            Write-Warn "Serving activation probe returned invalid JSON: $_"
         }
-        if (-not $confirmed) {
-            $label = if ($Ordinary) { 'Update activation' } else { 'Required graceful cutover' }
-            throw "$label was not confirmed: $output`nRuntime selection may already have changed; no fallback restart or garbage collection attempted."
+        if ($confirmed) {
+            Write-Ok 'Serving activation confirmed'
+            return
+        }
+        if (-not $retryable -or $timeout -le 0 -or $timer.Elapsed.TotalSeconds -ge $timeout) {
+            break
+        }
+        Start-Sleep -Milliseconds $pollMs
+    }
+    throw "Update activation was not confirmed: $output`nRuntime selection may already have changed; no fallback restart or garbage collection attempted."
+}
+
+function Invoke-RequiredGracefulCutover {
+    param([switch]$Ordinary)
+    [string[]]$mode = if ($Ordinary) { @() } else { @('--require-live-predecessor') }
+    $output = & $LinkPython -m agent_bridge deploy @mode --json --health-timeout 180 | Out-String
+    $rc = $LASTEXITCODE
+    $confirmed = $false
+    if ($rc -eq 0) {
+        try {
+            $result = ConvertFrom-Json -InputObject $output -ErrorAction Stop
+            $confirmed = $output.TrimStart().StartsWith('{') -and
+                ($result -is [PSCustomObject]) -and
+                ($result.PSObject.Properties.Name -contains 'ok') -and
+                ($result.ok -is [bool]) -and $result.ok -and
+                (-not ($result.PSObject.Properties.Name -contains 'skipped') -or $result.skipped -ne $true)
+        } catch {
+            Write-Warn "Update cutover returned invalid JSON: $_"
         }
     }
-    if ($Ordinary) { Write-Ok 'Serving activation confirmed' }
+    if (-not $confirmed) {
+        $label = if ($Ordinary) { 'Update activation' } else { 'Required graceful cutover' }
+        throw "$label was not confirmed: $output`nRuntime selection may already have changed; no fallback restart or garbage collection attempted."
+    }
+    if ($Ordinary) { Confirm-ServingActivation }
     else { Write-Ok 'Required graceful cutover confirmed' }
 }
 
@@ -4359,7 +4402,9 @@ function Invoke-Update {
         if ($RequireGracefulCutover) { Invoke-RequiredGracefulCutover }
         else { Invoke-RequiredGracefulCutover -Ordinary }
     } else {
-        Invoke-UpdateStart -Signature $predecessorSignature | Out-Null
+        if (Invoke-UpdateStart -Signature $predecessorSignature) {
+            Confirm-ServingActivation -WaitSeconds 180
+        }
     }
 
     # Versioned layout: prune old version slots now that the new one is healthy

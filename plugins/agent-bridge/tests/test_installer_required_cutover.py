@@ -101,6 +101,7 @@ def _helper_script(
             f'printf "%s" {shlex.quote(output)}',
             'fi',
             f"return {rc}; }}",
+            _function(shell, "_confirm_serving_activation"),
             _function(shell, "_required_graceful_cutover"),
             f"if _required_graceful_cutover {'ordinary' if ordinary else ''}; then echo accepted; else echo rejected; fi",
         ])
@@ -115,6 +116,7 @@ def _helper_script(
         "if ($args -contains '--probe-serving') { '" + (readiness if readiness is not None else output).replace("'", "''") + "' }",
         "else { '" + output.replace("'", "''") + "' }",
         "}",
+        _function(shell, "Confirm-ServingActivation"),
         _function(shell, "Invoke-RequiredGracefulCutover"),
         f"try {{ Invoke-RequiredGracefulCutover {'-Ordinary' if ordinary else ''}; 'accepted' }} catch {{ Write-Host $_; 'rejected' }}",
     ])
@@ -182,8 +184,22 @@ def test_ordinary_cutover_requires_current_serving_readiness(
     assert "rejected" in result.stdout.splitlines()
 
 
-def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> str:
+def _update_script(
+    tmp_path: Path, shell: str, strict: bool, outcome: str,
+    *, start_mode: str = "ok", probe_ok: bool = True,
+) -> str:
     if shell == "sh":
+        if start_mode == "failed":
+            start_fn = "_update_lifecycle_start() { _UPDATE_START_SKIPPED=0; echo UNSAFE-START; return 1; }"
+        elif start_mode == "skipped":
+            start_fn = "_update_lifecycle_start() { _UPDATE_START_SKIPPED=1; return 1; }"
+        else:
+            start_fn = "_update_lifecycle_start() { _UPDATE_START_SKIPPED=0; echo UNSAFE-START; return 0; }"
+        confirm_fn = (
+            "_confirm_serving_activation() { echo confirmed-serving; return 0; }"
+            if probe_ok else
+            "_confirm_serving_activation() { echo probe-rejected; return 1; }"
+        )
         return "\n".join([
             "set -euo pipefail",
             f"INSTALL_DIR={shlex.quote(str(tmp_path))}",
@@ -207,12 +223,24 @@ def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> st
             "_versioned_activate() { echo selected; }; _remove_venv_backup() { :; }",
             "deploy_binstub() { :; }; _install_systemd_unit() { :; }; _write_deploy_manifest() { echo manifest; }",
             f"_required_graceful_cutover() {{ echo strict-cutover; return {1 if outcome == 'failed' else 0}; }}",
+            confirm_fn,
             f"_bridge_cli() {{ echo legacy-cutover; return {1 if outcome == 'failed' else 0}; }}",
             "_update_lifecycle_drain_stop() { echo UNSAFE-STOP; }",
-            "_update_lifecycle_start() { echo UNSAFE-START; }; _versioned_gc() { echo gc; }",
+            f"{start_fn}; _versioned_gc() {{ echo gc; }}",
             _function(shell, "do_update"),
             "do_update",
         ])
+    if start_mode == "failed":
+        ps_start_fn = "function Invoke-UpdateStart { Write-Host UNSAFE-START; throw 'start failed' }"
+    elif start_mode == "skipped":
+        ps_start_fn = "function Invoke-UpdateStart { return $false }"
+    else:
+        ps_start_fn = "function Invoke-UpdateStart { Write-Host UNSAFE-START; return $true }"
+    ps_confirm_fn = (
+        "function Confirm-ServingActivation { Write-Host confirmed-serving }"
+        if probe_ok else
+        "function Confirm-ServingActivation { Write-Host probe-rejected; throw 'Update activation was not confirmed' }"
+    )
     return "\n".join([
         "Set-StrictMode -Version 2.0",
         "$ErrorActionPreference = 'Stop'",
@@ -249,9 +277,10 @@ def _update_script(tmp_path: Path, shell: str, strict: bool, outcome: str) -> st
         "function Invoke-RequiredGracefulCutover { Write-Host strict-cutover;",
         "throw 'Required graceful cutover was not confirmed'" if outcome == "failed" else "return",
         "}",
+        ps_confirm_fn,
         _function(shell, "Invoke-ServingRuntimeReconcile") if strict else "function Invoke-ServingRuntimeReconcile {}",
         "function Invoke-UpdateDrainStop { Write-Host UNSAFE-STOP; return $true }",
-        "function Invoke-UpdateStart { Write-Host UNSAFE-START }; function Invoke-VersionedGc { Write-Host gc }",
+        f"{ps_start_fn}; function Invoke-VersionedGc {{ Write-Host gc }}",
         _function(shell, "Invoke-Update"),
         "try { Invoke-Update } catch { Write-Host $_; exit 1 } finally { Exit-InstallLock }",
     ])
@@ -284,6 +313,111 @@ def test_update_preserves_required_cutover_without_fresh_slot_fallback(
         assert "gc" not in result.stdout.splitlines()
     if "marked" in result.stdout.splitlines():
         assert "cleared" in output, output
+
+
+@pytest.mark.parametrize("shell", ["sh", "ps1"])
+@pytest.mark.parametrize("outcome", ["stopped", "same-slot", "legacy"])
+@pytest.mark.parametrize("start_mode,probe_ok,succeeds", [
+    ("ok", True, True),
+    ("ok", False, False),
+    ("failed", True, False),
+    ("skipped", False, True),
+])
+def test_classic_and_cold_update_require_confirmed_serving_activation(
+    tmp_path: Path, shell: str, outcome: str, start_mode: str, probe_ok: bool, succeeds: bool,
+) -> None:
+    result = _run(
+        tmp_path, shell,
+        _update_script(tmp_path, shell, False, outcome, start_mode=start_mode, probe_ok=probe_ok),
+    )
+    output = result.stdout + result.stderr
+    lines = result.stdout.splitlines()
+    assert (result.returncode == 0) is succeeds, output
+    if succeeds:
+        assert "Update complete" in output, output
+        if start_mode == "ok":
+            assert "confirmed-serving" in lines, output
+        else:
+            assert "confirmed-serving" not in lines and "probe-rejected" not in lines, output
+    else:
+        assert "Update complete" not in output, output
+        assert "gc" not in lines, output
+        if start_mode == "ok":
+            assert "probe-rejected" in lines, output
+        else:
+            assert "confirmed-serving" not in lines and "probe-rejected" not in lines, output
+    if "marked" in lines:
+        assert "cleared" in output, output
+
+
+@pytest.mark.parametrize("shell", ["sh", "ps1"])
+@pytest.mark.parametrize("becomes_ready", [True, False])
+def test_cold_start_confirmation_waits_boundedly_for_unready_to_ready(
+    tmp_path: Path, shell: str, becomes_ready: bool,
+) -> None:
+    _shell_executable(shell)
+    counter = tmp_path / "attempts"
+    if shell == "sh":
+        (tmp_path / "bin").mkdir(exist_ok=True)
+        python = tmp_path / "bin" / "python"
+        if os.name == "nt":
+            python.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} \"$@\"\n",
+                encoding="utf-8", newline="\n",
+            )
+        else:
+            python.symlink_to(sys.executable)
+        script = "\n".join([
+            "set -euo pipefail",
+            f"VENV_DIR={shlex.quote(tmp_path.as_posix())}",
+            "export AGENT_BRIDGE_READINESS_WAIT_TIMEOUT=5",
+            "export AGENT_BRIDGE_READINESS_POLL_SECONDS=0.05",
+            '_ok() { echo "$1"; }; _fail() { echo "$1"; }',
+            f"COUNT_FILE={shlex.quote(counter.as_posix())}",
+            "_bridge_cli() {",
+            'n=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)',
+            'n=$((n + 1)); printf "%s" "$n" > "$COUNT_FILE"',
+            (
+                'if (( n >= 3 )); then printf \'{"ok":true,"serving_reconcile":"current","skipped":false}\'; return 0; fi'
+                if becomes_ready else
+                'true'
+            ),
+            'printf \'{"ok":false,"error":"routed daemon health, version or ownership is unverified"}\'; return 1',
+            "}",
+            _function(shell, "_confirm_serving_activation"),
+            "if _confirm_serving_activation 180; then echo accepted; else echo rejected; fi",
+        ])
+    else:
+        script = "\n".join([
+            "Set-StrictMode -Version 2.0",
+            "$ErrorActionPreference = 'Stop'; $LinkPython = 'FakePython'",
+            "$env:AGENT_BRIDGE_READINESS_WAIT_TIMEOUT = '1'",
+            "$env:AGENT_BRIDGE_READINESS_POLL_MS = '50'",
+            "$script:attempts = 0",
+            f"$script:countFile = '{counter}'",
+            "function Write-Ok { param($m) Write-Host $m }; function Write-Warn { param($m) Write-Host $m }",
+            "function FakePython {",
+            "$script:attempts++",
+            "Set-Content -LiteralPath $script:countFile -Value $script:attempts -NoNewline",
+            (
+                "if ($script:attempts -ge 3) { $global:LASTEXITCODE = 0; '{\"ok\":true,\"serving_reconcile\":\"current\",\"skipped\":false}'; return }"
+                if becomes_ready else ""
+            ),
+            "$global:LASTEXITCODE = 1",
+            "'{\"ok\":false,\"error\":\"routed daemon health, version or ownership is unverified\"}'",
+            "}",
+            _function(shell, "Confirm-ServingActivation"),
+            "try { Confirm-ServingActivation -WaitSeconds 180; 'accepted' } catch { Write-Host $_; 'rejected' }",
+        ])
+    result = _run(tmp_path, shell, script)
+    assert result.returncode == 0, result.stdout + result.stderr
+    attempts = int(counter.read_text(encoding="utf-8").strip())
+    if becomes_ready:
+        assert "accepted" in result.stdout.splitlines(), result.stdout + result.stderr
+        assert attempts == 3
+    else:
+        assert "rejected" in result.stdout.splitlines(), result.stdout + result.stderr
+        assert attempts >= 2
 
 
 @pytest.mark.parametrize("strict", [False, True])

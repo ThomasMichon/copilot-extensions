@@ -255,11 +255,14 @@ binstub/service manifest, and if a daemon is already live performs the
 installer-driven cutover through the ordinary lifecycle owner, without an
 implicit shell `--force` or strict-predecessor flag. Incoming startup retains
 that owner's recovery path rather than requiring a healthy old daemon.
-A read-only serving probe must then confirm the current ready local runtime.
-Failed or unconfirmed activation returns failure
+A read-only serving probe must then confirm the current ready local runtime,
+including its expected HTTP protocol version (an older predecessor may still
+cut over across protocol skew). Failed or unconfirmed activation returns failure
 without a drain/stop/start fallback, garbage collection or `Update complete`.
 Runtime selection may already have changed; failure does not imply rollback
-of the installed slot. Cold-start and non-cutover legacy paths are unchanged.
+of the installed slot. Cold-start and non-cutover classic update paths also
+confirm local serving activation when they start the daemon, skipping the probe
+only when a forwarded route or another daemon took over.
 
 For an explicitly authorized recovery that must not stop active work, use
 `install.sh update --require-graceful-cutover` or
