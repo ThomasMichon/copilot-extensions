@@ -267,10 +267,19 @@ def _expand_process_home(raw: str, home: str) -> str:
 
 
 _APP_SLOT_ROOT = re.compile(r"^(.*?[/\\]apps[/\\]agent-dispatch)[/\\]versions[/\\]", re.IGNORECASE)
+_DISPATCH_INSTALL_MARKER = re.compile(
+    r'(?:^|\s)-X\s+(?:"agent_dispatch_install_dir=([^"]+)"|agent_dispatch_install_dir=([^\s"]+))',
+    re.IGNORECASE,
+)
 
 
 def _dispatch_app_slot_root(process: ProcessInfo, env: Mapping[str, str]) -> str | None:
+    if process.cmdline:
+        marker = _DISPATCH_INSTALL_MARKER.search(process.cmdline)
+        if marker:
+            return marker.group(1) or marker.group(2)
     for candidate in (
+        _env_value(env, "__PYVENV_LAUNCHER__"),
         _env_value(env, "VIRTUAL_ENV"),
         process.exe or "",
         *(process.argv[:1] if process.argv else ()),

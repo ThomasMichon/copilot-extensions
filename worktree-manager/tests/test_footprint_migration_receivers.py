@@ -1628,7 +1628,19 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
             "HOME": str(home),
             "VIRTUAL_ENV": str(app / "versions" / "0.28.18-dev1" / ".venv"),
         },
+        # Windows shared-base spawn_instance() carries the slot via __PYVENV_LAUNCHER__ with VIRTUAL_ENV unset.
+        47696: {
+            "USERPROFILE": str(home),
+            "HOME": str(home),
+            "__PYVENV_LAUNCHER__": str(app / "versions" / "0.28.18-dev1" / ".venv" / "Scripts" / "python.exe"),
+        },
+        # Marked -X agent_dispatch_install_dir=... with neither env var set also attributes to app, not legacy.
+        47697: {"USERPROFILE": str(home), "HOME": str(home)},
     }
+    marked_app_supervisor = (
+        f'"{base}" -X "agent_dispatch_install_dir={app}" -m agent_dispatch supervise '
+        "--supervisor-id declared:agent-worker-pools@example-harness-local:general-task-worker"
+    )
     reader: services.EnvReader = lambda proc: envs.get(proc.pid)
 
     legacy_writes = services.state_writers([legacy], env_reader=reader)
@@ -1640,6 +1652,8 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
     assert not legacy_writes(process(supervisor, exe=base, pid=32512))
     assert not legacy_writes(process(supervisor, exe=base, pid=47690))
     assert not legacy_writes(process(supervisor, exe=base, pid=47694))
+    assert not legacy_writes(process(supervisor, exe=base, pid=47696))
+    assert not legacy_writes(process(marked_app_supervisor, exe=base, pid=47697))
     assert not legacy_writes(process(supervisor, exe=base, pid=99999))
     # Routing-record matching for Dispatch verifies process_start_time when recorded.
     assert legacy_writes(ProcessInfo(47695, None, base, coordinator, started=5555))
@@ -1649,6 +1663,8 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
     assert app_writes(process(supervisor, exe=base, pid=32512))
     assert app_writes(process(supervisor, exe=base, pid=47691))
     assert app_writes(process(supervisor, exe=base, pid=47694))
+    assert app_writes(process(supervisor, exe=base, pid=47696))
+    assert app_writes(process(marked_app_supervisor, exe=base, pid=47697))
     assert not app_writes(process(supervisor, exe=base, pid=47688))
     assert not app_writes(process(supervisor, exe=base, pid=47689))
     assert not app_writes(process(supervisor, exe=base, pid=47692))
