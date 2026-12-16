@@ -234,3 +234,29 @@ def test_retained_active_review_inspection_round_trips_expanded_verdict(tmp_path
             {"scope": scope, "result": op},
             {"operation_id": selected["operation_id"]},
         ) is True
+
+
+def test_expanded_verdicts_state_treats_prepared_preview_as_not_admitted() -> None:
+    from agent_pull_requests.review_intent import expanded_verdicts_state
+
+    _, scope = _sample_generation()
+    base_row: dict[str, Any] = {
+        "intent": {"operation_id": "op-prepared-only", "scope": scope},
+    }
+
+    class _StubStore:
+        def __init__(self, row: dict[str, Any]) -> None:
+            self._doc: dict[str, Any] = {"review_verdict_version": 1, "reviews": [row]}
+
+        def _review_transaction(
+            self, fn: Any, *, expires_at: int, checkpoint: Any = None, persist: bool = True,
+        ) -> Any:
+            return fn(self._doc)
+
+    assert expanded_verdicts_state(_StubStore({**base_row}), "op-prepared-only", scope, expires_at=100) == (True, True)
+    assert expanded_verdicts_state(
+        _StubStore({**base_row, "selection": {"stage": "admitted"}}), "op-prepared-only", scope, expires_at=100,
+    ) == (True, True)
+    assert expanded_verdicts_state(
+        _StubStore({**base_row, "selection": {"stage": "prepared"}}), "op-prepared-only", scope, expires_at=100,
+    ) == (True, False)

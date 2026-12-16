@@ -79,6 +79,10 @@ def expanded_verdicts_state(
         exists = any(
             row["intent"]["operation_id"] == operation_id
             and row["intent"]["scope"] == canonical
+            and (
+                not isinstance(row.get("selection"), dict)
+                or row["selection"].get("stage") != "prepared"
+            )
             for row in document["reviews"]
         )
         return adopted, exists
