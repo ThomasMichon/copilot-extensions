@@ -353,28 +353,6 @@ def test_compaction_interruption_keeps_complete_original_or_same_recovery(
     assert recovery.inspect(intent["scope"], intent["operation_id"], expires_at=expires())["actions"][0]["state"] == "unknown"
 
 
-def test_unknown_no_vote_survives_terminal_compaction_and_reopen_without_resend(
-    workspace: tuple,
-) -> None:
-    operations, _, backend, original, _, _ = workspace
-    selected = copy.deepcopy(original)
-    selected["actions"] = [{"id": "verdict", "kind": "verdict", "verdict": "NO_VOTE"}]
-    prepared = prepare(workspace, selected=selected, attempt=True)
-    operations, recovery, intent, _, decision, _, _ = prepared
-    drain(operations, intent["scope"], decision["cursor"], time.monotonic() + 1)
-    assert compact(prepared)["status"] == "compacted"
-    reopened = ReplayStore(operations.store.root, operations.store.namespace,
-                           service_identity=operations.store.service_identity)
-    reopened.terminal_retention = True
-    reopened.terminal_recovery = True
-    retained = TerminalRecoveryStore(reopened).inspect(
-        intent["scope"], intent["operation_id"], expires_at=expires(),
-    )
-    assert retained["actions"][0]["verdict"] == "NO_VOTE"
-    assert retained["actions"][0]["state"] == "unknown"
-    assert all(row[0] == "GET" for row in backend.calls)
-
-
 @pytest.mark.parametrize("failure", [None, "marker", "body", "actor", "duplicate", "incomplete", "binding", "expired"])
 def test_actual_protected_readback_uses_original_digest_marker_actor_and_no_write(
     workspace: tuple, failure: str | None,

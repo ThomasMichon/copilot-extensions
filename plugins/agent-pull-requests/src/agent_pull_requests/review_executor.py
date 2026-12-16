@@ -22,6 +22,7 @@ _ADO_VERDICT_VOTES: dict[str, int] = {
     "CHANGES_REQUESTED": -10,
     "REJECTED": -10,
 }
+_LEGACY_VERDICTS: frozenset[str] = frozenset({"APPROVED", "CHANGES_REQUESTED"})
 
 
 class ReviewCandidateChanged(RuntimeError):
@@ -297,6 +298,17 @@ def execute_review(
                 break
             with protected_review_context(context_factory, scope, remaining) as context:
                 result["stage"] = "preflight"
+                raw_supported = getattr(context, "supported_verdicts", None)
+                supported_verdicts = (
+                    frozenset(raw_supported)
+                    if isinstance(raw_supported, (frozenset, set, tuple, list))
+                    else _LEGACY_VERDICTS
+                )
+                for planned in selected["actions"]:
+                    if planned["kind"] == "verdict" and planned["verdict"] not in supported_verdicts:
+                        raise ReviewContextUnavailable(
+                            f"selected review context does not support verdict {planned['verdict']!r}"
+                        )
                 current = context.read_state()
                 if tracking is not None and tracking.capture is not None and state["state"] != "unknown":
                     tracking.check_target(current)

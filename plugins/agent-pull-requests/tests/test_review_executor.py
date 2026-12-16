@@ -609,6 +609,45 @@ def test_no_vote_ambiguous_reply_stays_unknown_even_with_vote_thread(
     assert len(writes(backend)) == 1
 
 
+def test_legacy_context_without_supported_verdicts_refuses_expanded_vote_before_any_write(
+    environment: Environment,
+) -> None:
+    from contextlib import contextmanager
+    from collections.abc import Iterator
+    from agent_worktrees.providers.azure_owned_review import AdoReviewContext
+
+    class LegacyAdoReviewContext(AdoReviewContext):
+        supported_verdicts = None  # type: ignore[assignment]
+
+    store, selected, generation, attachment, backend, _ = environment
+    selected["actions"] = [
+        {"id": "finding", "kind": "comment", "body": "Must not post on legacy context"},
+        {"id": "verdict", "kind": "verdict", "verdict": "WAITING_FOR_AUTHOR"},
+    ]
+
+    @contextmanager
+    def legacy_factory() -> Iterator[AdoReviewContext]:
+        yield LegacyAdoReviewContext(
+            selected["scope"],
+            request=backend.request,
+            credential_binding=lambda: backend.credential,
+            checkpoint=backend.checkpoint,
+            review_check=backend.review_check,
+        )
+
+    result = execute_review(
+        store, selected, generation, attachment,
+        context_factory=legacy_factory, checkpoint=backend.checkpoint,
+        expires_at=int(time.time()) + 600, budget_seconds=30,
+    )
+    assert result["status"] == "unknown"
+    assert result["entered_writes"] == 0
+    assert result["actions"][0]["state"] == "unattempted"
+    assert result["actions"][1]["state"] == "unattempted"
+    assert backend.calls == []
+    assert backend.vote is None
+
+
 
 @pytest.mark.parametrize("ids,retained", [
     ((100, 0), {"thread_id": 100}),

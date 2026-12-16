@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import asyncio
 import copy
+from typing import Any
 
 from .review_intent import SUPPORTED_VERDICTS, intent
 from .review_workspace import _scope
 from .workspace_operations import PROTOCOL, supports_prepared_review
 from .workspace_selection import supports_selection
 from .workspace_tools import WorkspaceTools, WorkspaceToolUnavailable
+
+Document = dict[str, Any]
 
 
 class TrackedPublication:
@@ -24,7 +27,7 @@ class TrackedPublication:
 
     def __init__(
         self, host: WorkspaceTools, *, phase: str, worktree_id: str,
-        target: dict, native_scope: dict, request: dict,
+        target: Document, native_scope: Document, request: Document,
     ) -> None:
         if (
             not isinstance(host, WorkspaceTools) or phase not in ("preview", "submit", "recover")
@@ -48,7 +51,7 @@ class TrackedPublication:
         self.request = copy.deepcopy(request)
 
     @staticmethod
-    def _surface(selected: dict, command: str, body: str, event: str, *, recover: bool) -> None:
+    def _surface(selected: Document, command: str, body: str, event: str, *, recover: bool) -> None:
         actions = selected["actions"]
         kinds = [action["kind"] for action in actions]
         if command == "pr-comment":
@@ -71,7 +74,7 @@ class TrackedPublication:
             if text != body or vote != (event if event in SUPPORTED_VERDICTS else ""):
                 raise ValueError("tracked input differs from the exact selected body or verdict")
 
-    def _retained(self, response: dict, operation_id: str) -> dict:
+    def _retained(self, response: Document, operation_id: str) -> Document:
         if (
             not isinstance(response, dict) or response.get("protocol") != PROTOCOL
             or response.get("scope") != self.scope or type(response.get("result")) is not dict
@@ -87,7 +90,7 @@ class TrackedPublication:
             raise ValueError("retained tracked operation differs")
         return selected
 
-    async def _invoke(self, *, command: str, body: str, event: str, request: dict) -> dict:
+    async def _invoke(self, *, command: str, body: str, event: str, request: Document) -> Document:
         host = self.host.for_one_shot()
         capabilities = await host.capabilities()
         backend = capabilities.get("backend_contract") or {}
@@ -131,9 +134,9 @@ class TrackedPublication:
         return out
 
     def execute(
-        self, *, worktree_id: str, target: dict | None,
+        self, *, worktree_id: str, target: Document | None,
         command: str, body: str, event: str,
-    ) -> dict:
+    ) -> Document:
         if target is not None:
             target = {**target, "api_base": target["api_base"].rstrip("/")}
         if worktree_id != self.worktree_id or (
