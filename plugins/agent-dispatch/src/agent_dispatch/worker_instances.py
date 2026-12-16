@@ -126,7 +126,9 @@ def _atomic(path: Path, value: dict[str, Any]) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(staging, path)
+        from .windows_replace_retry import replace_with_retry
+
+        replace_with_retry(staging, path, attempts=8, backoff_seconds=0.025)
     finally:
         if created:
             with contextlib.suppress(FileNotFoundError):
