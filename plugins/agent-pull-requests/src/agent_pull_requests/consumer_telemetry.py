@@ -146,7 +146,6 @@ def _versioned_slot(environment: Path) -> Path | None:
         environment == base
         or slot.parent.name != "versions"
         or slot.parent.parent == slot.parent
-        or not (environment / "pyvenv.cfg").is_file()
     ):
         return None
     return slot

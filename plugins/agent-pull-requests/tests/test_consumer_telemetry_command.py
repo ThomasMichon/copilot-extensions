@@ -619,6 +619,13 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
     )
     assert consumer_telemetry.install_dir() == custom_root.resolve()
 
+    # Missing `pyvenv.cfg` after startup also skips telemetry without default-profile fallback.
+    (unverified_slot / "pyvenv.cfg").unlink()
+    monkeypatch.setattr(sys, "prefix", str(unverified_slot))
+    assert consumer_telemetry.install_dir() is None
+    assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
+    assert _readback(default_harness) == []
+
     # 3. Non-venv base interpreter under versions/ (e.g. pyenv) uses OS account profile.
     monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: default_home)
     monkeypatch.setattr(sys, "prefix", str(custom_slot))
