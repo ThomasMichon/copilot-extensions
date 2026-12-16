@@ -100,6 +100,8 @@ CODE_GUARD_COMMANDS = (
     "python tools/check-hook-process-hygiene.py",
     "python tools/check-hook-architecture.py",
     "python tools/check-feed-neutrality.py",
+    "python tools/check-gh-aw-action-pins.py",
+    "python tools/check-gh-aw-compiler-version.py",
     "ruff check --select F,E9 --output-format=github .",
 )
 UNIT_GATE_SCRIPT = """python - <<'PY'

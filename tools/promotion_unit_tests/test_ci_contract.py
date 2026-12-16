@@ -352,6 +352,8 @@ def test_unavailable_code_impact_diff_does_not_emit_no_overlap(tmp_path: Path) -
 @pytest.mark.parametrize("command", [
     "python tools/check-agent-bridge-contracts.py --base " + "a" * 40,
     "python tools/check-install-contract.py",
+    "python tools/check-gh-aw-action-pins.py",
+    "python tools/check-gh-aw-compiler-version.py",
 ])
 def test_code_guards_cannot_run_without_prior_coverage_impact(tmp_path: Path, command: str) -> None:
     routing, ci = declarations()

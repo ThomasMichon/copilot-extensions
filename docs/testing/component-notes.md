@@ -56,6 +56,10 @@ Required CI runs that compilation after its existing conservative code-impact
 decision: narrative-only diffs avoid provisioning Python 3.9, while executable,
 shared, unknown and manual inputs retain the three-minute required check.
 Missing or failed impact evidence cannot make the aggregate pass.
+The gh-aw action-pin and compiler-version scans use the same code-impact gate:
+compiled lock files, the compiler pin and guard implementation changes still
+select them. Narrative-only diffs avoid the unchanged scans; other code changes
+remain conservatively selected rather than introducing a separate path planner.
 
 Dispatch's `tests/test_managed_ready_ingress_ps1.py` exercises the actual payload
 and installed compatibility PowerShell command gates with inert CPython 3.10.20
