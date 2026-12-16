@@ -104,8 +104,9 @@ def register_worktree_author_parsers(
         help="close a tracked PR without merging (two-step: --reason + explicit --confirm)",
     )
     abandon.add_argument("--repo", default=None, type=repo_type, help="target repo slug (default: tracked repo)")
-    abandon.add_argument("--number", default=None, type=int, help="PR number (default: active tracked PR)")
-    abandon.add_argument("--creation", default=None, help="cancel one unpublished local attempt by PR ID")
+    abandon_selector = abandon.add_mutually_exclusive_group()
+    abandon_selector.add_argument("--number", default=None, type=int, help="PR number (default: active tracked PR)")
+    abandon_selector.add_argument("--creation", default=None, help="cancel one unpublished local attempt by PR ID")
     abandon.add_argument("--expected-revision", default=None, type=int, help="exact creation revision being confirmed")
     abandon.add_argument("--reason", required=True, help="why this PR is being abandoned")
     abandon.add_argument("--confirm", action="store_true", help="confirm closing past the first-call warning")

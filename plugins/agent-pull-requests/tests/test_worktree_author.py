@@ -606,3 +606,13 @@ def test_round3_create_no_open_with_head_config_refusal_ready_abandon_mismatch_a
 
     assert cli.main(["pr-research", "org/app", "--json"]) == 0
     assert seen[-1][1:] == ["pr-research", "org/app", "--json"]
+    capsys.readouterr()
+
+    monkeypatch.setattr(worktree_author, "run_command", lambda *_a, **_k: pytest.fail("must refuse"))
+    assert cli.main(["update", "--push", "--number", "7", "--json"]) == 2
+    assert "--number" in json.loads(capsys.readouterr().out)["error"]
+    assert cli.main(["abandon", "--creation", "", "--reason", "dup", "--confirm", "--json"]) == 2
+    assert "--creation" in json.loads(capsys.readouterr().out)["error"]
+    with pytest.raises(SystemExit) as exc_info:
+        cli.main(["abandon", "--number", "7", "--creation", "abc", "--reason", "dup", "--confirm"])
+    assert exc_info.value.code == 2

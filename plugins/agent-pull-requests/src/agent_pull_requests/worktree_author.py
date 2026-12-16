@@ -501,6 +501,8 @@ def run_worktree_push_captured(
     unsupported: list[str] = []
     if getattr(args, "repo", None) is not None:
         unsupported.append("--repo")
+    if getattr(args, "number", None) is not None:
+        unsupported.append("--number")
     if getattr(args, "expected_remote_head", None) is not None:
         unsupported.append("--expected-remote-head")
     if getattr(args, "publication_origin", None) is not None:
@@ -606,11 +608,17 @@ def _build_simple_argv(
         return [*argv, *json_flag]
     if cmd == "abandon":
         argv = [*prefix, "pr-abandon", "--reason", str(args.reason)]
-        if getattr(args, "creation", None):
+        creation = getattr(args, "creation", None)
+        number_arg = getattr(args, "number", None)
+        if creation is not None and number_arg is not None:
+            raise ValueError("--number and --creation are mutually exclusive")
+        if creation is not None:
+            if not isinstance(creation, str) or not creation.strip():
+                raise ValueError("--creation must be a non-empty immutable PR ID")
             if getattr(args, "repo", None):
                 argv.extend(["--repo", str(args.repo)])
-            argv.extend(["--creation", str(args.creation)])
-        elif getattr(args, "repo", None) is not None or getattr(args, "number", None) is not None:
+            argv.extend(["--creation", creation])
+        elif getattr(args, "repo", None) is not None or number_arg is not None:
             repo, number = resolve_target_pr(args, prefix, run_kwargs)
             argv.extend(["--repo", repo, "--pr", str(number)])
         if getattr(args, "expected_revision", None) is not None:
