@@ -351,6 +351,15 @@ def prepare_suite(
             environment=environment,
             extras=extras_map,
         )
+        if (
+            _on_profile_new_footprint()
+            and selected_footprint is None
+            and effective.branch == "main"
+            and (environment or os.environ).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
+        ):
+            from . import main_marketplace
+
+            main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
     records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in names}
     packet = json.dumps({
         "schema": SCHEMA, "version": CONTRACT,
