@@ -74,10 +74,7 @@ from .installer_capabilities import posix_zero_downtime_flag_supported
 from .installation_probe import (
     run_context_resolution, run_installation_probe, strict_json_object as _strict_json_object,
 )
-from .reconcile_application_footprint import (
-    application_deployed_slot_manifest as application_deployed_slot_manifest,
-    is_application_footprint_managed,
-)
+from .reconcile_application_footprint import application_deployed_slot_manifest as application_deployed_slot_manifest, application_deployed_version, is_application_footprint_managed
 from .reconcile_deployment import (
     HOOK_SHIM_FILES, execution_diagnostic, publication_diagnostic,
     hook_shims_drifted as _deployed_hook_shims_drifted, run_plan_step as _run_plan_step,
@@ -467,15 +464,13 @@ def runtime_deployed_version(
 ) -> str | None:
     """Version recorded in the plugin's runtime deploy manifest or app slot, if present."""
     selected_root = root or runtime_dir(name, home)
-    data = _read_json(selected_root / "deploy-manifest.json")
+    manifest_path = selected_root / "deploy-manifest.json"
+    data = _read_json(manifest_path)
     if data:
         src = data.get("source")
-        if isinstance(src, dict) and src.get("version"):
-            return str(src["version"])
-        v = data.get("version")
+        v = src.get("version") if isinstance(src, dict) and src.get("version") else data.get("version")
         return str(v) if v else None
-    from .reconcile_application_footprint import application_deployed_version
-    return application_deployed_version(name, selected_root)
+    return None if os.path.lexists(manifest_path) else application_deployed_version(name, selected_root)
 
 
 def _explicit_context_receipt() -> tuple[Path, dict[str, Any]] | None:

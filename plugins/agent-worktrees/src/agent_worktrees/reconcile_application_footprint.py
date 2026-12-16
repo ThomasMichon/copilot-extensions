@@ -60,6 +60,30 @@ def _parse_json_object(raw: bytes, label: str) -> dict[str, Any]:
     return value
 
 
+def _validate_completion_marker(
+    marker: dict[str, Any], slot: str, expected_hash: str | None,
+) -> None:
+    """Match ``versioned_runtime.validate_marker`` plus optional payload-hash binding."""
+    allowed = {"version", "completed_at", "pid", "payload_hash"}
+    required = {"version", "completed_at", "pid"}
+    if not required.issubset(marker) or not set(marker).issubset(allowed):
+        raise ValueError("The selected application completion marker is invalid")
+    if not isinstance(marker["version"], str) or marker["version"] != slot:
+        raise ValueError("The selected application completion marker names another slot")
+    if not isinstance(marker["completed_at"], str) or not marker["completed_at"]:
+        raise ValueError("The selected application completion marker timestamp is invalid")
+    if (
+        not isinstance(marker["pid"], int)
+        or isinstance(marker["pid"], bool)
+        or marker["pid"] < 0
+    ):
+        raise ValueError("The selected application completion marker pid is invalid")
+    if "payload_hash" in marker and not isinstance(marker["payload_hash"], str):
+        raise ValueError("The selected application completion marker payload_hash is invalid")
+    if expected_hash is not None and marker.get("payload_hash") != expected_hash:
+        raise ValueError("The selected application completion marker payload_hash differs")
+
+
 def application_deployed_slot_manifest(plugin: str, root: Path) -> dict[str, Any] | None:
     """Build a canonical deployment manifest from an installed application-footprint slot.
 
@@ -87,13 +111,17 @@ def application_deployed_slot_manifest(plugin: str, root: Path) -> dict[str, Any
     complete_bytes = _read_ordinary_file(slot_dir / ".install-complete.json", limit=_META_LIMIT)
     if complete_bytes is None:
         raise ValueError("The selected application slot is incomplete")
-    _parse_json_object(complete_bytes, ".install-complete.json")
+    marker = _parse_json_object(complete_bytes, ".install-complete.json")
     app = _parse_json_object(app_bytes, "application.json")
     if app.get("name") != plugin:
         raise ValueError("The selected application declaration names another runtime")
     construction = app.get("construction")
     if not isinstance(construction, dict):
         raise ValueError("The selected application declaration has no construction metadata")
+    payload_hash = construction.get("payload_hash")
+    if payload_hash is not None and (not isinstance(payload_hash, str) or not payload_hash):
+        raise ValueError("The selected application declaration payload_hash is invalid")
+    _validate_completion_marker(marker, slot, payload_hash)
     runtime_version = construction.get("runtime_version")
     if (
         not isinstance(runtime_version, str)
@@ -133,6 +161,25 @@ def application_deployed_slot_manifest(plugin: str, root: Path) -> dict[str, Any
         or not _HEX64.fullmatch(assembly_hash)
     ):
         raise ValueError("The selected application runtime source receipt is invalid")
+    separator = "." if "+" in package_version else "+"
+    expected_source_version = (
+        f"{package_version}{separator}source.{source_commit}.{assembly_hash[:16]}"
+    )
+    if runtime_source.get("runtime_version") != expected_source_version:
+        raise ValueError("The selected application source receipt runtime_version is invalid")
+    if (
+        isinstance(identity, dict)
+        and "runtime_version" in identity
+        and identity["runtime_version"] != expected_source_version
+    ):
+        raise ValueError("The selected application identity runtime_version differs from receipt")
+    if runtime_version != expected_source_version and not re.fullmatch(
+        re.escape(expected_source_version) + r"\.profile\.[0-9a-f]{16}",
+        runtime_version,
+    ):
+        raise ValueError(
+            "The selected application runtime_version differs from its source receipt"
+        )
     manifest: dict[str, Any] = {
         "service": plugin,
         "version": package_version,
@@ -143,13 +190,12 @@ def application_deployed_slot_manifest(plugin: str, root: Path) -> dict[str, Any
             "plugin": plugin,
             "version": package_version,
             "commit": source_commit,
-            "runtime_version": runtime_source.get("runtime_version", slot),
+            "runtime_version": expected_source_version,
             "runtime_source": runtime_source,
         },
         "runtime_source": runtime_source,
     }
-    payload_hash = construction.get("payload_hash")
-    if isinstance(payload_hash, str) and payload_hash:
+    if payload_hash is not None:
         manifest["payload_hash"] = payload_hash
     return manifest
 

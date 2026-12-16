@@ -262,7 +262,12 @@ def _write_promoted_app_slot(
     (slot_dir / "runtime-source.json").write_text(json.dumps(runtime_source), encoding="utf-8")
     if complete:
         (slot_dir / ".install-complete.json").write_text(
-            json.dumps({"version": slot_name, "completed_at": "fixture", "pid": 0}),
+            json.dumps({
+                "version": slot_name,
+                "completed_at": "2026-12-16T00:00:00Z",
+                "pid": 0,
+                "payload_hash": "e" * 64,
+            }),
             encoding="utf-8",
         )
     (app_root / "current-version").write_text(slot_name + "\n", encoding="utf-8")
@@ -379,4 +384,81 @@ def test_check_runtime_freshness_supports_promoted_app_slot_and_fails_closed_on_
     assert diag is not None
     assert diag["reason"] == "runtime-freshness-unavailable"
     assert "no deployment manifest" in diag["message"]
+
+
+def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Present invalid deploy-manifest.json, bad markers, or receipt/slot mismatches fail closed."""
+    from agent_worktrees.reconcile_freshness import check_runtime_freshness
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    repo = tmp_path / "repo"
+    (repo / ".github" / "copilot").mkdir(parents=True)
+    (repo / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {f"agent-codespaces@{reconcile.MARKETPLACE}": True}}),
+        encoding="utf-8",
+    )
+    payload = _fake_plugin(tmp_path, "agent-codespaces", version="0.8.41-dev1")
+    _copy_versioned_runtime_helpers(payload)
+    monkeypatch.setattr(
+        reconcile,
+        "core_installed_payload_dir",
+        lambda name: payload if name == "agent-codespaces" else None,
+    )
+
+    # 1. Present corrupt deploy-manifest.json must NOT fall back to app-slot metadata.
+    app_root, slot_name, _rs = _write_promoted_app_slot(
+        tmp_path, "agent-codespaces", "0.8.41-dev1",
+    )
+    (app_root / "deploy-manifest.json").write_text("{corrupt json", encoding="utf-8")
+    assert reconcile.runtime_deployed_version("agent-codespaces", root=app_root) is None
+    plan = reconcile.build_plan(repo, machine="test", cache={}, save=False)
+    assert plan["diagnostics"][0]["reason"] == "runtime-freshness-unavailable"
+    (app_root / "deploy-manifest.json").unlink()
+
+    # 2. Malformed/wrong-slot/mismatched-hash .install-complete.json must fail closed.
+    marker_path = app_root / "versions" / slot_name / ".install-complete.json"
+    for bad_marker in (
+        {},
+        {"version": "0.9.0", "completed_at": "2026-12-16T00:00:00Z", "pid": 0},
+        {
+            "version": slot_name,
+            "completed_at": "2026-12-16T00:00:00Z",
+            "pid": 0,
+            "payload_hash": "f" * 64,
+        },
+    ):
+        marker_path.write_text(json.dumps(bad_marker), encoding="utf-8")
+        assert reconcile.runtime_deployed_version("agent-codespaces", root=app_root) is None
+        _snap, diag = check_runtime_freshness("agent-codespaces", payload, app_root)
+        assert diag is not None
+        assert diag["reason"] == "runtime-freshness-unavailable"
+
+    # 3. Mismatched package_version or source_commit vs construction.runtime_version fails closed.
+    for field, bad_value in (("package_version", "0.9.99-dev1"), ("source_commit", "9" * 40)):
+        mismatch_home = tmp_path / f"mismatch-{field}"
+        m_root, m_slot, m_rs = _write_promoted_app_slot(
+            mismatch_home, "agent-codespaces", "0.8.41-dev1",
+        )
+        m_rs[field] = bad_value
+        m_sep = "." if "+" in str(m_rs["package_version"]) else "+"
+        m_rs["runtime_version"] = (
+            f"{m_rs['package_version']}{m_sep}source."
+            f"{m_rs['source_commit']}.{str(m_rs['assembly_hash'])[:16]}"
+        )
+        slot_dir = m_root / "versions" / m_slot
+        app_doc = json.loads((slot_dir / "application.json").read_text(encoding="utf-8"))
+        app_doc["construction"]["identity"]["runtime_source"] = m_rs
+        app_doc["construction"]["identity"]["runtime_version"] = m_rs["runtime_version"]
+        (slot_dir / "application.json").write_text(json.dumps(app_doc), encoding="utf-8")
+        (slot_dir / "runtime-source.json").write_text(json.dumps(m_rs), encoding="utf-8")
+        assert reconcile.runtime_deployed_version("agent-codespaces", root=m_root) is None
+        _snap, diag = check_runtime_freshness("agent-codespaces", payload, m_root)
+        assert diag is not None
+        assert diag["reason"] == "runtime-freshness-unavailable"
+
 
