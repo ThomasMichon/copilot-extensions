@@ -594,32 +594,6 @@ def test_http_protocol_constant_fixture_matches_production() -> None:
 def test_health_fixture_matches_route_serialization(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_bridge import managed_stop_state
-    from agent_bridge.acquisition_worktree_writer import CAPABILITY as RETAINED_WRITER_CAPABILITY
-    from agent_bridge.acquisition_writer_inspection import CAPABILITY as WRITER_INSPECTION_CAPABILITY
-    from agent_bridge.client_worktree_exact_resume import CAPABILITY as WORKTREE_EXACT_RESUME_CAPABILITY
-    from agent_bridge.creation_worktree_writer import (
-        CAPABILITY as CREATION_WRITER_CAPABILITY,
-        RESUME_CAPABILITY as CREATION_WRITER_RESUME_CAPABILITY,
-    )
-    from agent_bridge.creation_writer_inspection import CAPABILITY as CREATION_WRITER_INSPECTION_CAPABILITY
-    from agent_bridge.dispatch_cli_origin import CAPABILITY as DISPATCH_CLI_ORIGIN_CAPABILITY
-    from agent_bridge.dispatch_origin import CAPABILITY as DISPATCH_ORIGIN_CAPABILITY
-    from agent_bridge.hosting_admission_cli import HOSTING_CAPABILITY, HOSTING_CAPABILITY_VERSION
-    from agent_bridge.live_delivery_state import CAPABILITY as LIVE_DELIVERY_OBSERVATION_CAPABILITY
-    from agent_bridge.live_exact_notify import CAPABILITY as LIVE_EXACT_NOTIFY_CAPABILITY
-    from agent_bridge.live_keyed_receipt import CAPABILITY as LIVE_KEYED_RECEIPT_CAPABILITY
-    from agent_bridge.live_questions import CAPABILITY as LIVE_QUESTION_ANSWERS_CAPABILITY
-    from agent_bridge.managed_exact_end import CAPABILITY as MANAGED_EXACT_END_CAPABILITY
-    from agent_bridge.managed_messages import CAPABILITY as MANAGED_MESSAGES_CAPABILITY
-    from agent_bridge.mux_questions import CAPABILITY as MUX_QUESTION_ANSWERS_CAPABILITY
-    from agent_bridge.native_send_settlement import CAPABILITY as NATIVE_SEND_SETTLEMENT_CAPABILITY
-    from agent_bridge.owner_membership import CAPABILITY as OWNER_MEMBERSHIP
-    from agent_bridge.placement_admission import CAPABILITY as PLACEMENT_ADMISSION_CAPABILITY
-    from agent_bridge.queued_resume import CAPABILITY as STATE_GATED_SEND_RESUME_CAPABILITY
-    from agent_bridge.session_observation_contract import CURRENT_REQUESTS, HISTORY, OBSERVATIONS, TOOL_STATISTICS
-    from agent_bridge.status_schema import CAPABILITY as HOST_STATUS_CAPABILITY
-
     fixture = _fixture("fixtures/http/current/health.json")
     expected = fixture["response"]["json"]
 
@@ -648,35 +622,33 @@ def test_health_fixture_matches_route_serialization(
     )
     actual = asyncio.run(health_route.health(cast(Request, request)))
     assert actual.pop("capabilities") == {
-        HOSTING_CAPABILITY: HOSTING_CAPABILITY_VERSION,
-        bridge_protocol.NATIVE_SEND_RECEIPT_CAPABILITY:
-            bridge_protocol.NATIVE_SEND_RECEIPT_CAPABILITY_VERSION,
-        bridge_protocol.NATIVE_SEND_NO_RESUME_CAPABILITY:
-            bridge_protocol.NATIVE_SEND_NO_RESUME_CAPABILITY_VERSION,
-        LIVE_KEYED_RECEIPT_CAPABILITY: 1,
-        LIVE_EXACT_NOTIFY_CAPABILITY: 1,
-        OBSERVATIONS: 1,
-        HISTORY: 1,
-        CURRENT_REQUESTS: 1,
-        OWNER_MEMBERSHIP: 1,
-        TOOL_STATISTICS: 1,
-        bridge_protocol.PORTABLE_MUX_CAPABILITY: 1,
-        bridge_protocol.READONLY_PLUGIN_CONTROLS_CAPABILITY: 1,
-        bridge_protocol.PORTABLE_INBOX_CAPABILITY: 1,
+        "repository_agent_hosting": 1,
+        "native_send_receipt": 1,
+        "native_send_no_resume": 1,
+        "live_keyed_receipt": 1,
+        "live_exact_notify": 1,
+        "bridge-session-observations-v1": 1,
+        "bridge-session-observation-history-v1": 1,
+        "bridge-session-current-requests-v1": 1,
+        "bridge-owner-membership-v1": 1,
+        "bridge-session-tool-statistics-v1": 1,
+        "portable_mux": 1,
+        "readonly_plugin_controls": 1,
+        "portable_inbox": 1,
         "worktree_record_delegation": 1,
-        RETAINED_WRITER_CAPABILITY: 1,
-        WRITER_INSPECTION_CAPABILITY: 1,
-        CREATION_WRITER_CAPABILITY: 1,
-        CREATION_WRITER_RESUME_CAPABILITY: 1,
-        CREATION_WRITER_INSPECTION_CAPABILITY: 1,
+        "retained_acquisition_worktree_writer": 1,
+        "retained_acquisition_writer_inspection": 1,
+        "retained_workspace_creation_writer": 1,
+        "retained_workspace_creation_writer_resume": 1,
+        "retained_workspace_creation_writer_inspection": 1,
         "retained_native_session_recovery": 1,
-        LIVE_QUESTION_ANSWERS_CAPABILITY: 1,
-        LIVE_DELIVERY_OBSERVATION_CAPABILITY: 1,
-        MUX_QUESTION_ANSWERS_CAPABILITY: 1,
-        HOST_STATUS_CAPABILITY: 1,
-        NATIVE_SEND_SETTLEMENT_CAPABILITY: 1,
-        MANAGED_MESSAGES_CAPABILITY: 1,
-        STATE_GATED_SEND_RESUME_CAPABILITY: 1,
+        "live_question_answers": 1,
+        "live_delivery_observation": 1,
+        "mux_question_answers": 1,
+        "host_status_feed": 1,
+        "native_send_settlement": 1,
+        "durable_managed_messages": 1,
+        "state_gated_send_resume": 1,
         "retained_native_metadata_adoption": 1,
         "retained_worktree_resume": 1,
         "retained_keyed_native_admission": 1,
@@ -692,12 +664,12 @@ def test_health_fixture_matches_route_serialization(
         "remote_native_prompt": 1,
         "remote_exact_live_prompt": 1,
         "worktree_metadata_hydration": 1,
-        WORKTREE_EXACT_RESUME_CAPABILITY: 1,
-        managed_stop_state.READ_CAPABILITY: 1,
-        MANAGED_EXACT_END_CAPABILITY: 1,
-        PLACEMENT_ADMISSION_CAPABILITY: 1,
-        DISPATCH_ORIGIN_CAPABILITY: 1,
-        DISPATCH_CLI_ORIGIN_CAPABILITY: 1,
+        "worktree_exact_resume": 1,
+        "managed_exact_stop_reader": 1,
+        "managed_exact_end": 1,
+        "guarded_placement_admission": 1,
+        "dispatch_acp_session_origin": 1,
+        "dispatch_cli_session_origin": 1,
         "compatible_native_inbox": 1,
         "durable_live_inbox": 1,
         "retained_delivery_reattempt": 1,
