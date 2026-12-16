@@ -19,9 +19,7 @@ remain outside the core.
 
 from __future__ import annotations
 
-from agent_procutil.daemon_instances import (
-    daemon_entrypoint,
-)
+from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV, daemon_entrypoint
 
 import argparse
 import asyncio
@@ -573,7 +571,8 @@ async def _spawn_child(
     # Host-only payload and attach context must be re-established by the
     # Copilot child's own plugin hooks, never inherited from this launcher.
     for key in (_NONCE_ENV, _STARTUP_ENV, "COPILOT_PLUGIN_ROOT",
-                "AGENT_BRIDGE_REMOTE_DRIVER_ROOT", "COPILOT_DRIVER_HEADED_CLIENT"):
+                "AGENT_BRIDGE_REMOTE_DRIVER_ROOT", "COPILOT_DRIVER_HEADED_CLIENT",
+                *(k for k in tuple(child_env) if (k.upper() if os.name == "nt" else k) in {INSTANCE_ENV, REGISTRY_ENV})):
         child_env.pop(key, None)
     child_env["AGENT_BRIDGE_ACP_SESSION"] = "1"
     stderr_log = take_child_options(child_env)

@@ -21,6 +21,10 @@ OPERATIONS: dict[str, tuple[set[str], set[str]]] = {
     "next-actions": ({"reviewer"}, {"after", "limit", "cursor", "max_age_seconds", "exclude_authors"}),
     "audit": (set(), {"number", "reviewer", "max_age_seconds"}),
     "worklists": ({"role"}, {"reviewer", "after", "limit", "cursor", "max_age_seconds", "exclude_authors"}),
+    "stale-reminders": (
+        set(),
+        {"thresholds", "exclude_authors", "actions", "not_before", "max_age_seconds", "ignore_bot_reviewers"},
+    ),
     "subscribe": ({"request_id", "ttl"}, {"after", "not_after", "exclude_authors"}),
     "inspect-request": ({"request_id"}, set()),
     "inspect": ({"registration_id"}, set()),
@@ -152,6 +156,17 @@ class RepositorySubscriptions:
             return self.projection._transaction(
                 lambda state: worklist_page(
                     state, identity, consumer, now=int(self.store.clock()), **payload,
+                ),
+                **authority,
+            )
+        if operation == "stale-reminders":
+            if not self.store.repository_activity:
+                raise ValueError("stale reminders require selected activity storage")
+            from .repository_stale_reminders import StaleReminderPolicy, evaluate_repository
+            policy = StaleReminderPolicy.parse(payload, provider=identity.provider)
+            return self.projection._transaction(
+                lambda state: evaluate_repository(
+                    state, identity, consumer, now=int(self.store.clock()), policy=policy,
                 ),
                 **authority,
             )
@@ -316,13 +331,15 @@ def contract(*, reviewer_actions: bool = False) -> dict[str, object]:
     result["author_exclusions"] = {
         "protocol": "agent-pull-requests.author-exclusions/v1",
         "max_authors": MAX_EXCLUDE_AUTHORS,
-        "operations": ["query", "worklists", "next-actions", "subscribe"],
+        "operations": ["query", "worklists", "next-actions", "stale-reminders", "subscribe"],
     }
     from .repository_audit import capability as audit_capability
     result["audit"] = audit_capability()
     if reviewer_actions:
         from .repository_reviewer import capability
+        from .repository_stale_reminders import capability as stale_reminders_capability
         from .repository_worklists import capability as worklists_capability
         result["reviewer_actions"] = capability()
         result["worklists"] = worklists_capability()
+        result["stale_reminders"] = stale_reminders_capability()
     return result

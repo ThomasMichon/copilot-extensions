@@ -146,7 +146,11 @@ def admit_for_process(
         if store._expire(record, store._wall_clock()):
             raise ValueError("daemon instance admission refused")
         if record.get("pid") and not process.matches(record):
-            raise ValueError("daemon instance admission process differs")
+            raise ValueError(
+                "daemon instance admission process differs "
+                f"(instance={record.get('instance_id')}, service={record.get('service')}, "
+                f"bound_pid={record.get('pid')}, current_pid={process.pid})"
+            )
         if before_admit is not None:
             before_admit(record)
             if store._expire(record, store._wall_clock()):

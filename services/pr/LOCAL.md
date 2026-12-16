@@ -235,7 +235,36 @@ The separately selected [reviewer-action capability](REVIEWER.md) adds
 Every continuing target also accepts the read-only
 [`audit` operation](REVIEWER.md#operator-audit).
 Activity-enabled targets additionally advertise read-only
-[`worklists`](REVIEWER.md#dispatcher-worklists) for scoped actor and dispatcher views.
+[`worklists`](REVIEWER.md#dispatcher-worklists) for scoped actor and dispatcher views,
+and read-only `stale-reminders` for evaluating configurable author-wait staleness
+milestones (`thresholds`, `exclude_authors`, `actions`, `not_before`).
+
+### Native stale-PR reminders and opt-in comment writes
+
+When `reviewer_actions: true` and top-level `stale_reminders_storage: true` are
+set, a repository entry may configure an optional `stale_reminders` block
+(`thresholds`, `exclude_authors`, `actions`, `not_before`) so `WatchService`
+evaluates due author-wait milestones after each observation cycle and publishes
+durable `stale_reminder_due` events onto the continuing event stream.
+Per-subscription `exclude_authors` filters `stale_reminder_due` events as well.
+Removing per-repository `stale_reminders` while keeping `stale_reminders_storage: true`
+disables new reminder production while preserving read compatibility and retained
+subscription events. To explicitly roll back storage to `repository_activity_version:1`
+once subscribers have acknowledged reminder events, preview with
+`agent-pull-requests-service retire-stale-reminders --config <path> --dry-run`
+and then run `agent-pull-requests-service retire-stale-reminders --config <path>`.
+
+By default, PR observation remains strictly read-only (`forge_comment_status: "disabled"`).
+Enabling in-PR `@mention` comments requires an explicit `stale_reminders.comments`
+block with `enabled: true` and its own separate `credential_command` (plus an
+explicit `not_before` backlog activation boundary for live writes, and optional
+`dry_run: true`, `attribution_header`, and `auth_scheme`). Before posting, the service
+inspects complete PR conversation history for the canonical durable marker
+(`<!-- agent-pull-requests:stale-reminder v=1 milestone=<label> review=<id> due=<YYYY-MM-DD> -->`),
+refuses to post if comment history is truncated, skips duplicates even after local
+state loss, and persists a single-writer ledger at `<root>/stale-reminders.json`.
+The unfiltered `repository-local/v1` observer profile supports GitHub and Gitea
+targets (Azure DevOps repository-cache observation is tracked separately).
 
 ### Original-request recovery
 

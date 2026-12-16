@@ -750,6 +750,9 @@ class MasterClient:
     def audit(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._repository_operation(target, "audit", payload)
 
+    def stale_reminders(self, target: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        return self._repository_operation(target, "stale-reminders", payload or {})
+
     def subscribe(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._repository_operation(target, "subscribe", payload)
 

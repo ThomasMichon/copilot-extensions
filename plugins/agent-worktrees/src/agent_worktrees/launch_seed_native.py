@@ -138,6 +138,7 @@ def prepare(
     }
     try:
         if headed and (selected := _headed_command(prepared.argv)) is not None:
+            from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV
             from agent_remote_driver.headed.launcher import prepare_headed_command
             from agent_remote_driver.headed.receipt import NONCE_ENV
 
@@ -148,7 +149,13 @@ def prepare(
                 argv, session_id=session_id, attempt_directory=attempt,
                 state_file=state_file, cwd=os.getcwd(),
             )
-            result["environment"] = {**(prepared.environment or os.environ), NONCE_ENV: secrets.token_hex(32)}
+            daemon_env = {INSTANCE_ENV, REGISTRY_ENV}
+            source_env = prepared.environment or os.environ
+            result["environment"] = {
+                key: value for key, value in source_env.items()
+                if (key.upper() if os.name == "nt" else key) not in daemon_env
+            }
+            result["environment"][NONCE_ENV] = secrets.token_hex(32)
             result["headed"] = {
                 "version": 1, "argv": argv, "session_id": session_id,
                 "state_file": str(state_file), "cwd": os.getcwd(),

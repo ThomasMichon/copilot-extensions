@@ -118,6 +118,7 @@ class ReplayStore:
         repository_continuing: bool = False,
         repository_filtered: bool = False,
         repository_activity: bool = False,
+        repository_stale_reminders: bool = False,
         github_snapshot_batches: bool = False,
         stale_pending_cooldown_seconds: int | None = None,
         workspace_generation_associations: bool = False,
@@ -147,7 +148,7 @@ class ReplayStore:
             terminal_recovery and not recorded_terminal_cache,
             terminal_cache_retirement and not recorded_terminal_cache,
             terminal_comment_mapping, repository_cache, repository_continuing,
-            repository_filtered, repository_activity,
+            repository_filtered, repository_activity, repository_stale_reminders,
         )):
             raise ValueError("generation associations require an unextended baseline owner")
         self.workspace_generation_associations = workspace_generation_associations
@@ -165,6 +166,11 @@ class ReplayStore:
         ):
             raise ValueError("repository activity requires its unfiltered continuing cache owner")
         self.repository_activity = repository_activity
+        if type(repository_stale_reminders) is not bool or repository_stale_reminders and (
+            not repository_activity or repository_filtered
+        ):
+            raise ValueError("repository stale reminders require unfiltered activity cache owner")
+        self.repository_stale_reminders = repository_stale_reminders
         if type(github_snapshot_batches) is not bool or github_snapshot_batches and (
             not repository_continuing or repository_filtered
         ):
@@ -299,6 +305,9 @@ class ReplayStore:
                 raise ReplayStoreInvalid("repository activity reader unavailable for adopted owner")
             if activity:
                 names.add("repository_activity_version")
+            from .repository_stale_reminders import validate_extension as validate_stale_extension
+            stale_fields = validate_stale_extension(document, selected=self.repository_stale_reminders, activity=activity)
+            names.update(stale_fields)
             if self.repository_filtered:
                 from .filtered_state import validate as validate_filtered
                 validate_filtered(
@@ -309,7 +318,7 @@ class ReplayStore:
                 from .repository_state import validate as validate_cache
                 validate_cache(
                     document.get("repository_cache"), self.namespace,
-                    version=document["repository_cache_version"], activity=activity,
+                    version=document["repository_cache_version"], activity=activity, stale_reminders=bool(stale_fields),
                 )
         elif self.repository_cache:
             raise ReplayStoreInvalid("repository cache requires explicit fresh provisioning")
@@ -812,6 +821,8 @@ class ReplayStore:
                     )
                     if self.repository_activity:
                         document["repository_activity_version"] = 1
+                    if self.repository_stale_reminders:
+                        document["repository_stale_reminders_version"] = 1
                     if self.github_snapshot_batches:
                         from .snapshot_batch_state import VERSION_FIELD, STATE_FIELD
                         document.update({VERSION_FIELD: 1, STATE_FIELD: {"scopes": []}})

@@ -12,6 +12,7 @@ import sys
 from typing import TYPE_CHECKING, Any, Callable, cast
 
 from agent_procutil import contained_test_mode, no_window_kwargs
+from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV
 
 from .backend import HeadedBackend
 from .staging import (
@@ -358,6 +359,12 @@ async def _run_headed_once(
     startup = StartupAdmissionClient(startup_context) if startup_context is not None else None
     for key in ("COPILOT_PLUGIN_ROOT", _NONCE_ENV, _ACQUISITION_ENV, _STARTUP_ENV):
         child_env.pop(key, None)
+    daemon_env = {INSTANCE_ENV, REGISTRY_ENV}
+    for key in [
+        name for name in child_env
+        if (name.upper() if os.name == "nt" else name) in daemon_env
+    ]:
+        child_env.pop(key, None)
     host, websocket = None, None
     tasks: list[asyncio.Task[Any]] = []
     state: dict[str, Any] = {}
@@ -378,6 +385,10 @@ async def _run_headed_once(
         publish("auth_wait" if auth_receiver.hold is None else "auth_held")
 
     try:
+        # Headed pane execution is self-admitted, never launched through a
+        # spawn_daemon reservation; drop any leaked ancestor reservation pair.
+        if os.environ.pop(INSTANCE_ENV, None) is not None:
+            os.environ.pop(REGISTRY_ENV, None)
         await backend.serve()
         child_env[BINDING_ENV] = json.dumps(backend.declaration())
         child_env[CLIENT_ENV] = json.dumps({

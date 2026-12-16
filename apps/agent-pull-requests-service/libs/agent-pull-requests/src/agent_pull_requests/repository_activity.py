@@ -181,8 +181,20 @@ def advance(
     if activity is None or candidate_changed:
         if event_id is None:
             raise ValueError("candidate cause requires its atomic publication event")
+        preserved_conflict = (
+            activity["conflict"]
+            if (
+                activity is not None
+                and previous is not None
+                and previous["head_sha"] == facts["head_sha"]
+                and facts["mergeable"] is False
+                and activity.get("conflict") is not None
+            )
+            else None
+        )
         activity = {
-            "candidate": {"event_id": event_id, "since": observed_at}, "conflict": None,
+            "candidate": {"event_id": event_id, "since": observed_at},
+            "conflict": preserved_conflict,
             "observed_reviews": sorted(observed_reviews),
             "candidate_reviews": sorted(observed_reviews),
         }
