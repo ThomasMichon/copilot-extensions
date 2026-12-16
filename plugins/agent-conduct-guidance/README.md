@@ -27,7 +27,7 @@ guidance into consuming repositories.
 | Consented Windows elevation | [`elevation-fallback`](rules/elevation-fallback.mdc) | [`requesting-windows-elevation`](skills/requesting-windows-elevation/SKILL.md) | One reviewed administrator operation through a temporary limited interactive task, genuine RunAs consent, specified private output log, matching terminal marker and scoped task cleanup; no persistent elevation grant |
 | Multi-agent rules of engagement | [`multi-agent-rules-of-engagement`](rules/multi-agent-rules-of-engagement.mdc) | [`using-multi-agent-rules-of-engagement`](skills/using-multi-agent-rules-of-engagement/SKILL.md) | In-scope same-operator peer authority without redundant approval, scope attenuation, real custody and gates, collective decisions/handoff, authoritative countermand, external ingress and minimal provenance |
 | Process-spawn hygiene | [`process-hygiene-fallback`](rules/process-hygiene-fallback.mdc) | [`spawning-headless-processes`](skills/spawning-headless-processes/SKILL.md) | Spawn every ad hoc CMD/PowerShell/Python/Node/etc. child process headlessly — especially on Windows, where a naive spawn allocates a visible, focus-stealing console window per invocation |
-| Scratch-space hygiene | [`scratch-space-fallback`](rules/scratch-space-fallback.mdc) | [`using-scratch-space`](skills/using-scratch-space/SKILL.md) | Resolve a portable scratch root and a dated, worktree-stamped task folder with an ownership breadcrumb; keep ad hoc outputs attributable without treating names, age or receipts as deletion permission |
+| Scratch-space hygiene | [`scratch-space-fallback`](rules/scratch-space-fallback.mdc) | [`using-scratch-space`](skills/using-scratch-space/SKILL.md) | Prohibit disorganized ad hoc `notes/` in git or knowledge worktrees; route durable notes to timestamped or structured effort folders (committed/PR'd via repo flow) and transient notes/briefs to native session state or a dated, worktree-stamped scratch folder with an ownership breadcrumb without treating names, age or receipts as deletion permission |
 | Secret-pattern masking avoidance | [`secret-masking-fallback`](rules/secret-masking-fallback.mdc) | [`avoiding-secret-pattern-masking`](skills/avoiding-secret-pattern-masking/SKILL.md) | Never construct an auth header as one scheme-plus-secret literal or f-string (e.g. a bearer-scheme word concatenated or interpolated directly with a token variable) -- Copilot's own content pipeline can silently rewrite that shape into a masked placeholder, with no error and no diff marker; split the scheme word across its own concatenation instead, and verify with a non-rendering byte/boolean check, never a plain read-back |
 | Skeptical blocker review | [`blocker-review-fallback`](rules/blocker-review-fallback.mdc) | [`reviewing-blockers-skeptically`](skills/reviewing-blockers-skeptically/SKILL.md) | A failed preferred route is not a blocker: before declaring work blocked, parking it, escalating a prerequisite, or asking a human/owner about a failure, state the blocker precisely, enumerate the alternate tools, routes, already-authorized credentials, and narrower changes actually available, and test each cheaply -- while explicit safety, policy, content-exclusion, and access denials still stop immediately with no bypass attempt; report the surviving human-only action with evidence |
 
@@ -262,11 +262,16 @@ lists the remaining payload configuration and operational state.
   cycles, forced timeout);
 - explicitly requested bounded assignment prompt/contract authoring, non-recursion,
   edit ownership, integration and result verification;
-- (scratch-space module) a portable scratch-root resolution order (explicit
-  override, operator-configured default, falling back to the operating
-  system's own preferred temporary-folder system), owner-stamped dated task
-  folders and discovery-only ownership breadcrumbs, a boundary against using session-managed
-  state folders as a checkout/build/sensitive-data scratch root, and
+- (scratch-space module) an explicit prohibition against disorganized ad hoc
+  `notes/` directories or loose untracked working files inside git or knowledge
+  worktrees (routing durable notes to timestamped or structured effort
+  `docs/`/`journal/` folders via normal repo flow, and transient notes, prompt
+  copies, and briefs to native session state or task scratch), plus a portable
+  scratch-root resolution order (explicit override, operator-configured
+  default, falling back to the operating system's own preferred
+  temporary-folder system), owner-stamped dated task folders and discovery-only
+  ownership breadcrumbs, a boundary against using session-managed state folders
+  as a checkout/build/sensitive-data scratch root, and
   reuse/cleanup/durable-filing guidance — with no hardcoded path for any
   operator or machine;
 - (blocker-review module) a hard-stop versus assumed-stop split that keeps

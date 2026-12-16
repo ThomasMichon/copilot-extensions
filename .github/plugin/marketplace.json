@@ -6,13 +6,13 @@
   },
   "metadata": {
     "description": "Copilot CLI plugins for worktree isolation, service lifecycle, inter-agent communication, GitHub Codespaces management, local container fleets, MCP bridging, session logging, context-window handoff, effort planning, budget posture, coordinator-first delegation, publication safety, WSL environment setup, and CLI customization",
-    "version": "1.48.9-dev1"
+    "version": "1.48.10-dev1"
   },
   "plugins": [
     {
       "name": "agent-worktrees",
       "description": "Worktree isolation system for concurrent Copilot CLI sessions - lifecycle management, finalization, cleanup, service discovery, and deployment patterns for monorepos",
-      "version": "1.48.9-dev1",
+      "version": "1.48.10-dev1",
       "source": "plugins/agent-worktrees"
     },
     {
@@ -153,13 +153,13 @@
     {
       "name": "agent-conduct-guidance",
       "description": "Independent ambient conduct modules and scoped task-time procedures: useful autonomy and operator pre-clearance, decision-scoped operator questions, maintenance standby, consented elevation, multi-agent authority and custody, headless process hygiene, scratch-space hygiene, secret-pattern masking avoidance and skeptical blocker review. Optional assignment prompt/contract authoring imposes no delegation strategy.",
-      "version": "0.2.4-dev1",
+      "version": "0.2.5-dev1",
       "source": "plugins/agent-conduct-guidance"
     },
     {
       "name": "agent-roles",
       "description": "Sustained agent role charters over existing owners: a fleet monitor (task master) for progress audits and separately authorized corrective steers, and a pull-request reviewer role with independent lanes. Guidance-only, with no task queue, scheduler, daemon or required companion plugin.",
-      "version": "0.8.2-dev1",
+      "version": "0.8.3-dev1",
       "source": "plugins/agent-roles"
     }
   ]

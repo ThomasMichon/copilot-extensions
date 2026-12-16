@@ -87,12 +87,23 @@ def prepare(
         preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
     ):
         raise ValueError("Backend launch policy refused preparation")
+    standalone_native = native_resume_session is not None and correlation is None
     execution = launch_execution.Execution(
         record_path, correlation or launch_execution.Correlation(uuid4().hex, uuid4().hex),
     )
     execution.append("execution-requested")
+    planned_status = (
+        execution.planned_status
+        if native_resume_session is None or standalone_native
+        else launch_seed_exec.read_resolution_planned_status(
+            record_path,
+            cast(str, execution.subject["attempt_id"]),
+            cast(str, execution.subject["resolution_id"]),
+        )
+    )
     try:
-        _retain_planned_status(record_path, execution)
+        if planned_status is not None:
+            _retain_planned_status(record_path, execution, status=planned_status)
     except (*_ERRORS, KeyboardInterrupt):
         execution.observed("unknown")
         raise
@@ -104,6 +115,7 @@ def prepare(
                 record_path, command, invoke=invoke, seed_id=seed_id,
                 admission_only=admission_only, preserve_seed_id=preserve_seed_id,
                 native_resume_session=native_resume_session, execution=execution,
+                planned_status=planned_status,
             )
         if execution.failed:
             raise ValueError("Backend handoff observation is unconfirmed")
@@ -249,13 +261,15 @@ def _planned_status_path(record_path: Path, attempt_id: str, operation_id: str) 
     return receipt.with_name(receipt.name.removesuffix(".execution.json") + ".planned-status.json")
 
 
-def _retain_planned_status(record_path: Path, execution: launch_execution.Execution) -> None:
+def _retain_planned_status(
+    record_path: Path, execution: launch_execution.Execution, *, status: str | None = None,
+) -> None:
     """Persist the preparation-time status for separate native admission callbacks."""
     path = _planned_status_path(
         record_path, cast(str, execution.subject["attempt_id"]), cast(str, execution.subject["operation_id"]),
     )
     launch_attempt._mkdir(path.parent)
-    launch_attempt._write(path, {"version": 1, "status": execution.planned_status})
+    launch_attempt._write(path, {"version": 1, "status": execution.planned_status if status is None else status})
 
 
 def _read_planned_status(record_path: Path, attempt_id: str, operation_id: str) -> str | None:
@@ -275,9 +289,15 @@ def _read_planned_status(record_path: Path, attempt_id: str, operation_id: str) 
     return value["status"]
 
 
-def _status_refused(status: str, planned_status: str | None) -> bool:
+def _status_refused(
+    status: str, planned_status: str | None, *, kind: str | None = None,
+) -> bool:
+    from . import tracking
+
     if status not in _TERMINAL_STATUSES:
         return False
+    if kind in tracking.MANAGED_KINDS:
+        return True
     return not (planned_status == status and status in _RESUMABLE_STATUSES)
 
 
@@ -337,11 +357,12 @@ def _admission_check(
             prepared = launch_seed_exec._prepare(
                 record_path, ["admission-check"], invoke=False, seed_id=None, admission_only=True,
                 preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
+                planned_status=planned,
             )
             if isinstance(prepared, int):
                 raise ValueError("Original admission-only launch intent changed before creation")
         current = tracking.load_record(record_path)
-        if _status_refused(current.status, planned):
+        if _status_refused(current.status, planned, kind=getattr(current, "kind", None)):
             raise ValueError(
                 f"Original headed launch intent changed before creation: "
                 f"worktree status is {current.status!r}"

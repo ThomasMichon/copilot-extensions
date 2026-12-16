@@ -94,6 +94,7 @@ def plain_live_open(args: argparse.Namespace, verdict: LiveVerdict | None) -> bo
         not getattr(args, "seed", None) and not getattr(args, "seed_id", None)
         and not getattr(args, "stage_launch_seed", False)
         and getattr(args, "preserve_seed_id", None) is None
+        and not getattr(args, "native_resume_session", None)
         and verdict is not None and (verdict.active or verdict.mux_live)
     )
 

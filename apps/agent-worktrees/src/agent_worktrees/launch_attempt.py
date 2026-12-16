@@ -11,6 +11,7 @@ import sys
 import tempfile
 import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,13 @@ _SCHEMA = "worktree-launch-resolution"
 _PHASES = {"resolution-requested", "plan-ready", "forwarded", "remote-admission-returned", "unknown"}
 _IDS = {"worktree_id", "seed_id", "request_id"}
 _MAX_BYTES = 16384
+_ACTIVE_RESOLUTION: ContextVar[tuple[str, str] | None] = ContextVar(
+    "agent_worktrees_active_launch_resolution", default=None,
+)
+
+
+def active_resolution() -> tuple[str, str] | None:
+    return _ACTIVE_RESOLUTION.get()
 
 
 def identity(value: object) -> str:
@@ -232,8 +240,12 @@ def resolve(args: argparse.Namespace, work: Callable[[], int]) -> int:
         return output._json_error("Launch receipt is unconfirmed; no resolution started", exit_code=3)
     outcome_attempted = False
     try:
-        with output.capture_json_output() as captured:
-            result = work()
+        token = _ACTIVE_RESOLUTION.set((attempt_id, operation_id))
+        try:
+            with output.capture_json_output() as captured:
+                result = work()
+        finally:
+            _ACTIVE_RESOLUTION.reset(token)
         plan = json.loads(captured.getvalue())
         if not isinstance(plan, dict):
             raise ValueError("Invalid launch plan")
