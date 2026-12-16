@@ -184,7 +184,11 @@ general-purpose caller-identity override is introduced.
    both stages; do not discover a missing Python receiver only after building
    it. Bind both declarations to the actual selected immutable generations,
    not a newer payload. Recheck the constructed receiver against that admitted
-   selection before handoff; that recheck is not deferred initial discovery.
+   selection before publishing or changing the current foundation selector,
+   not merely before handoff. On mismatch, leave the prior selector unchanged
+   (or absent), refuse provisioning and service acceptance, and retain any
+   construction effects with the original operation without replay. This
+   recheck is not deferred initial discovery.
    Python-provision-only and independent native-bootstrap declarations alone
    are insufficient for the complete chain. Preserve old/new and rollback
    behavior; reject a required unsupported form before enrollment or mutable work.
@@ -197,8 +201,13 @@ general-purpose caller-identity override is introduced.
    staging/publication and service acceptance retain their existing owners.
    Do not inject a test interpreter, assume PATH Python, require a healthy old
    runtime or use a raw source footprint as a real install-source. Preserve the
-   actual root's foundation/queue fences and positive identity-bound recovery;
-   never rotate a root or fabricate receipt absence to avoid uncertain work.
+   actual root's foundation/queue identities and exclude conflicting writes
+   through bounded internal wait/join or replacement. Attempt identity-bound
+   recovery as an optimization, not a prerequisite: if prior state is
+   unrecoverable, preserve its outcome as unknown without replay and establish
+   bounded fresh incoming execution in the same addressed root. Never rotate
+   a root, fabricate receipt absence or admit parallel writers to avoid
+   uncertain work.
 4. **Migrate consumers separately.** Keep the completed #9026 original
    background/caller-loss contract and its evidence. A subsequent contribution
    may conditionally select the verified foreground form and add its caller/test
@@ -224,6 +233,10 @@ old/new peers and rollback in both directions. Unsupported required chains
 refuse before enrollment, interpreter construction or other installation
 effects; assert that no service acceptance occurs. Do not send an unsupported
 request through service-lifetime acceptance to satisfy another test.
+Include a contained constructed-receiver mismatch after passive admission:
+assert that the current selector remains unchanged or absent, provisioning and
+service acceptance do not start, and construction effects retain their
+original operation identity without replay.
 
 A separate lifetime matrix uses only complete, passively admitted supported
 chains. Exercise cancellation before service acceptance and after the service
@@ -245,7 +258,7 @@ and does not exempt a legacy route from that target.
 | Boundary | Required outcome and remaining acceptance |
 |---|---|
 | Incoming readiness and complete selection | Admit both selected receiving stages before installation effects, then prove the complete finite chain and actual ready/current selections. The broader required-app stage barrier remains the parent Goal's gate. Metadata or a plan merge is not readiness. |
-| Incumbent recovery and manual continuation | Healthy old executables, old provenance and outgoing cleanup are not prerequisites for staging incoming inputs. The existing owner still owes bounded manual continuation through stale/unsupported state without replay or overlapping writes; uncertain queue/foundation effects need positive identity-bound recovery, not root rotation or a permanent incumbent veto. This implementation/adoption work remains open. |
+| Incumbent recovery and manual continuation | Healthy old executables, old provenance and outgoing cleanup are not prerequisites for staging incoming inputs. The existing owner still owes bounded manual continuation through stale/unsupported state: exclude conflicting writes with bounded internal wait/join or replacement, attempt identity-bound recovery only as an optimization, preserve unrecoverable prior outcomes as unknown without replay, and establish fresh incoming execution in the same addressed root. No parallel writer, root rotation or permanent incumbent veto is permitted. This implementation/adoption work remains open. |
 | Automatic/manual classification | Preserve the actual request's trigger and mode through construction and handoff. Automatic-only holds stay scoped to automatic work, not silently imposed on explicit manual requests. This plan enables no new automatic caller or scheduling. |
 | State and sessions | Preserve configuration, authoritative data, durable outcomes, original operation identities, sessions and connectivity. Cancellation does not discard uncertain effects or authorize another writer. Actual state/consumer controls remain required. |
 | Separate retirement | Only the existing central lifecycle/cleanup owner retires outgoing slots after its identity, live-reference and rollback checks. Incoming readiness does not wait on delayed retirement; the finite caller may settle only its own admitted tree. Accepted service work keeps its separate owner. No general deletion, process retirement or migration authority is added. |
