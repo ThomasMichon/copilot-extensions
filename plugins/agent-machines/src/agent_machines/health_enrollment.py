@@ -483,10 +483,16 @@ class Enrollment:
                     recorded_logon = node.text
             except ET.ParseError:
                 pass
-        expected = installation.definition(
-            record["desired"], self.owner, enabled=record["desired"]["enabled"],
-            logon_type=recorded_logon,
-        )
+        import inspect
+        if recorded_logon is not None and "logon_type" in inspect.signature(installation.definition).parameters:
+            expected = installation.definition(
+                record["desired"], self.owner, enabled=record["desired"]["enabled"],
+                logon_type=recorded_logon,
+            )
+        else:
+            expected = installation.definition(
+                record["desired"], self.owner, enabled=record["desired"]["enabled"],
+            )
         if self._signature(record["definition"]) != self._signature(expected):
             raise slots.HealthError("health-task-recovery-closure-changed")
         self._policy(record["desired"], native)
