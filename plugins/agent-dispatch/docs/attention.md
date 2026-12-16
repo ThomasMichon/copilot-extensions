@@ -78,9 +78,9 @@ on a remote target (an SSH read each; see `bridge` below).
   for task attribution. An empty list means no matching starved pool was
   observed, not that the task is ready or all capacity is healthy.
 - **`bridge`** (built in, when agent-bridge is installed; otherwise `disabled`):
-  sessions parked on the operator. Candidates are the bridge-managed sessions
-  (`agent-bridge --json sessions`, not stopped or ended) and the live registered
-  interactive ones (`agent-bridge --json live-sessions list`), keyed by their
+  sessions parked on the operator. Candidates are the active bridge-managed and
+  represented interactive conversations (`agent-bridge list --active
+  --all-projects --json`), keyed by their
   logical reference `wt:<machine>/<project>/<worktree-id>`: a session in both
   registries, or a successor after a restart, takeover or handoff, is one item
   that keeps its place, and its `show` action (`agent-bridge result <session>`)

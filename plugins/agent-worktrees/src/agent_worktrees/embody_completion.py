@@ -200,8 +200,9 @@ def complete_launch(
             ),
         } if verification_error else {}),
         "verify_hint": (
-            f"agent-bridge live-sessions | grep {wt_id}  "
-            "(the embodied Copilot auto-registers with the local bridge)"
+            f"agent-bridge show {wt_id} --all-projects --json  "
+            "(or `agent-bridge list --active --all-projects --json`; "
+            "the embodied Copilot auto-registers with the local bridge)"
         ),
     }
     if selection.assignment is not None:

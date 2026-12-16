@@ -55,7 +55,9 @@ Use the filter or view that matches the question:
 
 | To find | Command |
 |---|---|
-| Conversations with confirmed process activity across declared sources | `list --active --fleet --json` |
+| Active conversations across all projects on this host | `list --active --all-projects --json` |
+| Active conversations across the fleet (this host + configured remote hosts) | `list --active --fleet --json` |
+| One exact conversation by session ID or worktree handle | `show <id> --all-projects --json` |
 | Cached placements, including sessionless workspaces | `potential-targets --json` |
 | Retained history outside the ordinary roster | `list --archived --json` |
 
@@ -305,7 +307,12 @@ identity and custody; never replace a session to apply a changed preference.
 
 For `list`, `show` and `potential-targets`, see
 [Find and inspect a conversation](#find-and-inspect-a-conversation).
-Plain `stop` and `end` retain their existing selectors during this transition.
+Plain `stop` and `end` retain their existing selectors during this transition;
+add `--bridge` (with optional `--all-projects`, `--machine`, `--namespace`) for
+exact local managed selection, `--dry-run` to preview plans, `--reap-host` on
+legacy `stop`, or `--if-idle` on `end`. `sessions` supports
+`--format {table,json,jsonl}`, `feed <session_id>` streams turn events, and
+`send --key <k>` / `--dry-run` provide WAL-locked idempotency and previews.
 
 Use `resume ID` to select a workspace conversation through that same
 project scope and pin its native identity during resume. The serving daemon
@@ -399,13 +406,16 @@ running (`agent-bridge start`). <!-- marketplace-isolation: allow service-manage
 The essential one is **send**:
 
 ```bash
+agent-bridge list --active --all-projects --json  # active conversations across projects
+agent-bridge list --active --fleet --json         # active conversations across the fleet
+agent-bridge show <id> --all-projects --json      # inspect one exact conversation
 agent-bridge send <exact-workspace-or-conversation-id> "<prompt>"
 agent-bridge send <agent-profile> "<prompt>" --legacy-selector
 agent-bridge agents              # list cwd-project agents
 agent-bridge machines            # list cwd-project machines + SSH readiness
-agent-bridge --json agents       # --json is a TOP-LEVEL flag -- it must come
-agent-bridge --json machines     # BEFORE the subcommand, not after it; `agents --json` fails
-agent-bridge --project <repo> agents
+agent-bridge --json agents       # agents/machines/sessions/send/read/create/stop/end/resume
+agent-bridge --json machines     # take global --json BEFORE the subcommand; list/show/status/
+agent-bridge --project <repo> agents  # wait/result/attention/peek/feed also accept trailing --json
 agent-bridge agents --all-projects
 ```
 
@@ -453,13 +463,15 @@ agent-bridge stop <session-id>
 
 ### Checking What's Running
 
-Use the active view in [Find and inspect a conversation](#find-and-inspect-a-conversation).
+Use `agent-bridge list --active --all-projects --json` (local host) or
+`agent-bridge list --active --fleet --json` (fleet-wide), and
+`agent-bridge show <id> --all-projects --json` for one conversation (see
+[Find and inspect a conversation](#find-and-inspect-a-conversation)).
 An explicit `--project` retains that scope; otherwise `--fleet` spans projects.
 Keep required exclusions with `--exclude-host NAME`. Excluded, unreachable and
 unsupported sources remain explicit.
-`live-sessions` listing is deprecated. Its registered-only JSON and control
-operations remain compatible during the supported transition; the old
-`--all-sources` adapter still uses the common projection.
+`agent-bridge live-sessions` CLI listing and resolve are retired in favor of
+`list` and `show`.
 
 ### Reading liveness -- `stalled` is usually deep thinking, NOT a wedge
 
@@ -608,12 +620,15 @@ Do not bypass the payload command with a legacy venv path for inline prompts.
 Use `--prompt-file` with a file or stdin so payload ownership and argument
 boundaries are both preserved.
 
-### 2. You cannot steer a running session — front-load everything
+### 2. Front-load autonomous ACP prompts (and know when steering applies)
 
-- `send` to a **running** session is **rejected**; the only way to end a stuck
-  turn is to kill its tool call, which wedges/collapses the session. So the
-  *initial* prompt must be **complete and autonomous**: all rules, env caveats,
-  and the finish line (commit / push / PR). Don't plan to "correct it later".
+- For **ACP** sessions without `--queue`, `send` to a **running** session is
+  **rejected**; the only way to end a stuck ACP turn is to cancel/stop it.
+  (Interactive **CLI** sessions do support steering via `send --steer` /
+  `--delivery queue|steer|interrupt` — see [references/agent-messages.md](references/agent-messages.md).)
+  So the *initial* autonomous dispatch prompt should still be **complete and
+  autonomous**: all rules, env caveats, and the finish line (commit / push / PR).
+  Don't plan to "correct it later".
 - Make the prompt **idempotent / resumable**: "inspect git state and any existing
   PR first and continue from there; don't redo finished steps."
 - Tell the agent to **push early and often** (after build, after tests) so
@@ -932,46 +947,46 @@ two capabilities without the destructive take-over:
   [question answer contract](../../docs/live-question-answers.md) for identity,
   audit, unsupported-runtime and unknown-outcome rules. This never approves
   represented tool permissions or establishes trusted-human evidence.
-- **Addressing by worktree handle.** `resolve` maps a worktree handle → its
+- **Addressing by worktree handle.** `show <worktree-handle> --all-projects --json`
+  and `send <live:machine:project:worktree>` resolve a worktree handle to its
   currently-live session, so `reply-to` survives a session handoff (an agent is
   a *series of sessions in one worktree*).
 - **Supervised venue workers.** A detached venue launch records its launching
-  worktree as `venue.supervisor_ref`, so a successor (after a handoff) finds
-  its workers with `live-sessions list --supervisor <machine/project/worktree_id>`.
-- **Reading the registry (CLI).**
-  `agent-bridge live-sessions list
-  [--worktree-id <id>] [--supervisor <machine/project/worktree_id>]` and
-  `agent-bridge live-sessions resolve --handle
-  <session-id|worktree-handle>` expose the registry from the shell (add global
-  `--json` for machine-readable output). Beyond registration/liveness the view
-  carries **turn-state** derived from the represented event tail --
-  `turn_state` (`running`/`idle`) plus a computed `liveness` label
-  (`active`/`stalled`/`idle`); only the main agent's own events drive it, so a
-  busy background sub-agent never makes an idle session read `stalled` -- and an operator session's **`latest_progress`**
-  beat (see below). This is the surface **agent-dispatch** joins against to track
-  a CLI-embodied task: a leased task's owner is `<machine>/<worktree>`, so it
+  worktree as `venue.supervisor_ref`, surfaced in `agent-bridge list --active --all-projects --json`
+  and `agent-bridge show <id> --all-projects --json` so a successor after a
+  handoff finds its workers without legacy `live-sessions` commands.
+- **Reading conversations uniformly (CLI).**
+  `agent-bridge list --active --all-projects --json`,
+  `agent-bridge list --active --fleet --json`, and
+  `agent-bridge show <session-id|worktree-handle> --all-projects --json`
+  are the canonical CLI commands across both CLI and ACP conversations (replacing
+  the retired `agent-bridge live-sessions` listing/resolve commands). Beyond
+  registration/liveness the view carries **turn-state** derived from the
+  represented event tail -- `turn_state` (`running`/`idle`) plus a computed
+  `liveness` label (`active`/`stalled`/`idle`); only the main agent's own events
+  drive it, so a busy background sub-agent never makes an idle session read
+  `stalled` -- and an operator session's **`latest_progress`** beat (see below).
+  This is the same surface **agent-dispatch** joins against to track a
+  CLI-embodied task: a leased task's owner is `<machine>/<worktree>`, so it
   resolves the worktree to its live session and overlays
   liveness/turn-state/`driven_by` on `agent-dispatch show`/`list` <!-- marketplace-isolation: allow agent-dispatch-management -->
-  (best-effort;
-  degrades to status+lease when the bridge is absent).
-- **Progress beat for an operator session (Phase 7 7c).**
-  `agent-bridge live-sessions progress --handle
-  <session-id|worktree-handle> --summary "<one
-  line>" [--phase <p> --pr <ref> --blocker <why>]` records a **bounded,
-  latest-only** status beat on the live-session record -- the operator-session
-  analogue of a dispatched task's `latest_progress` (a dispatched worker uses
-  `agent-dispatch progress` against its task instead). <!-- marketplace-isolation: allow agent-dispatch-management -->
-  Every field is hard-capped
-  so the beat stays a status line, never a chat log. The bundled extension nudges
-  an operator-driven session to emit one at a gentle cadence.
+  (best-effort; degrades to status+lease when the bridge is absent).
+- **Progress beat for an operator session.**
+  The internal `live-sessions progress --handle <session-id|worktree-handle>
+  --summary "<one line>" [--phase <p> --pr <ref> --blocker <why>]` helper
+  records a **bounded, latest-only** status beat on a represented session record
+  (a dispatched worker uses `agent-dispatch progress` against its task instead). <!-- marketplace-isolation: allow agent-dispatch-management -->
+  Every field is hard-capped so the beat stays a status line, never a chat log.
+  The bundled extension nudges an operator-driven session to emit one at a gentle
+  cadence.
 - **A detached CLI-mode session on a CodeSpace, trusted container, or SSH target** (`create
   codespace:<name> --cli --detach` / `create container:<name> --cli --detach` /
   `create ssh:<name> --cli --detach`,
   see [cli-commands.md](references/cli-commands.md#detached-cli-mode-session-on-a-codespace-trusted-container-or-ssh-target-observable-steerable))
   is this same surface: it registers here with its venue recorded, so an
-  orchestrator observes it with `live-sessions resolve` / bounded `result`
-  reads and steers it with `send`, while a human can attach its real terminal
-  or use `ui` to watch it in a browser.
+  orchestrator observes it with `show <sid> --all-projects --json` / bounded
+  `read` or `result` reads and steers it with `send`, while a human can attach
+  its real terminal or use `ui` to watch it in a browser.
 
 **Durable work retains its launch owner.** When you *dispatch* work
 meant to outlive its caller, consult the new-session preference above. A

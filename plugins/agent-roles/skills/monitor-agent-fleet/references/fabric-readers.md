@@ -143,8 +143,9 @@ the audit owner's private scratch.
 When the selected Bridge client/service has a documented no-wake read path:
 
 ```text
-<bridge-argv> --json live-sessions list
-<bridge-argv> --json live-sessions resolve --handle <worktree-or-session>
+<bridge-argv> list --active --all-projects --json
+<bridge-argv> list --active --fleet --json
+<bridge-argv> show <worktree-or-session> --all-projects --json
 <bridge-argv> session-usage <session>
 <bridge-argv> read <session> --range <first>:<last>
 <bridge-argv> read <session> --tail <count>

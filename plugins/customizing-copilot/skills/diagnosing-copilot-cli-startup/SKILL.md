@@ -131,8 +131,8 @@ Before stopping anything, inspect the live-session registry with the exact
 payload-local Agent Bridge command:
 
 ```powershell
-agent-bridge --json live-sessions list
-agent-bridge --json live-sessions resolve --handle <session-or-worktree>
+agent-bridge list --active --all-projects --json
+agent-bridge show <session-or-worktree> --all-projects --json
 ```
 
 Record `status`, `turn_state`, `liveness`, `pid`, `cwd`, and `worktree_id`.
