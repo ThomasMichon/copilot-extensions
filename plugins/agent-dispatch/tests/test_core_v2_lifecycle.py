@@ -69,8 +69,8 @@ class _MultiRoundFakeBridge:
             session_id=bridge_session_id, state=state, pending_queue_count=0
         )
 
-    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
-        _ = dedup_key
+    def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
+        _ = (dedup_key, if_quiescent)
         self.park_calls.append(bridge_session_id)
         if bridge_session_id in self.sessions:
             self.sessions[bridge_session_id] = "stopped"
@@ -581,7 +581,7 @@ def test_http_bridge_client_park_resume_and_submit_prompt() -> None:
     def fake_opener(req: urllib.request.Request, _timeout: float) -> _FakeHttpResponse:
         body = json.loads(req.data.decode("utf-8")) if isinstance(req.data, bytes) else None
         recorded.append((req.get_method(), req.full_url, body))
-        if req.full_url.endswith("/stop?force=true&reap_host=true"):
+        if req.full_url.endswith("/stop?force=false&reap_host=true"):
             return _FakeHttpResponse(204, b"")
         if req.full_url.endswith("/missing/resume") or req.full_url.endswith("/missing/turns"):
             raise urllib.error.HTTPError(
@@ -610,7 +610,7 @@ def test_http_bridge_client_park_resume_and_submit_prompt() -> None:
     with pytest.raises(BridgeSessionNotFoundError):
         client.submit_prompt("missing", "hello")
 
-    assert recorded[0] == ("POST", "http://127.0.0.1:45865/api/v1/sessions/v2-s1/stop?force=true&reap_host=true", None)
+    assert recorded[0] == ("POST", "http://127.0.0.1:45865/api/v1/sessions/v2-s1/stop?force=false&reap_host=true", None)
     assert recorded[1] == ("POST", "http://127.0.0.1:45865/api/v1/sessions/v2-s1/resume", {})
     assert recorded[2] == (
         "POST",

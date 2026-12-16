@@ -61,8 +61,8 @@ class _FakeBridge:
             pending_queue_count=0,
         )
 
-    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
-        _ = dedup_key
+    def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
+        _ = (dedup_key, if_quiescent)
         if bridge_session_id in self.sessions:
             self.sessions[bridge_session_id] = "stopped"
 
@@ -3050,9 +3050,9 @@ def test_round18_no_default_review_cutoff_park_race_uncertain_rejection_backoff_
             self.target_task_id = ""
             self.sub_rec: Task | None = None
 
-        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
             self.park_attempts += 1
-            super().park_session(bridge_session_id, dedup_key=dedup_key)
+            super().park_session(bridge_session_id, dedup_key=dedup_key, if_quiescent=if_quiescent)
 
         def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
             if not self.race_fired and self.sub_rec is not None:
@@ -3266,10 +3266,10 @@ def test_round19_local_flag_unparked_slot_terminal_closeout_rej_budget_held_clos
             super().__init__()
             self.fail_park = True
 
-        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
             if self.fail_park:
                 raise RuntimeError("bridge park 503")
-            super().park_session(bridge_session_id, dedup_key=dedup_key)
+            super().park_session(bridge_session_id, dedup_key=dedup_key, if_quiescent=if_quiescent)
 
     b2 = _FailParkBridge()
     w2 = _FakeWorkspaces()
@@ -4012,7 +4012,7 @@ def test_round26_external_resume_clears_stale_submitted_parked_at_and_reparks(tm
             super().__init__()
             self.fail_next_park = False
 
-        def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+        def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
             if self.fail_next_park:
                 self.fail_next_park = False
                 raise RuntimeError("transient park failure")

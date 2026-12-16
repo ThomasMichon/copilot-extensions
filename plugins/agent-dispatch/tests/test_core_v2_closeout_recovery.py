@@ -112,7 +112,8 @@ class _CloseoutFakeBridge:
         self.sessions[bridge_session_id] = "running"
         return BridgeSessionRef(session_id=bridge_session_id)
 
-    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
+    def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
+        _ = (dedup_key, if_quiescent)
         self.parked.append(bridge_session_id)
         self.sessions[bridge_session_id] = "stopped"
 
@@ -216,6 +217,7 @@ def test_suspended_task_with_stalled_closeout_wakes_and_redelivers_to_agent(tmp_
     assert att is not None
 
     # Suspend + park the session (matching PR #10237's post-idle_turn state).
+    bridge.sessions[att.bridge_session_id] = "idle"
     store.suspend_task(t.id, "sup-1", reason="idle_turn", now=200.0)
     sup.run_cycle(now=205.0)
     assert bridge.sessions[att.bridge_session_id] == "stopped"

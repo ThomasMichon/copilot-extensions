@@ -62,8 +62,8 @@ class _SharedDbFakeBridge:
             pending_queue_count=0,
         )
 
-    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
-        _ = dedup_key
+    def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
+        _ = (dedup_key, if_quiescent)
         self.park_calls.append(bridge_session_id)
         if bridge_session_id in self.sessions:
             self.sessions[bridge_session_id] = "stopped"

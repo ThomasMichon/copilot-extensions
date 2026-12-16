@@ -64,39 +64,18 @@ class CoreV2SessionView:
     """``Session``-compatible view of a ``core_v2`` session for existing HTTP/CLI routes."""
 
     def __init__(
-        self,
-        *,
-        session_id: str,
-        name: str,
-        target: SpawnTarget,
-        status: SessionStatus,
-        state: SessionState,
-        venue_id: str,
-        launch_id: str | None,
-        acp_session_id: str | None,
-        cwd: str,
-        last_acked: int,
-        queued_prompts: int,
-        last_error: str | None,
-        created_at: float,
-        updated_at: float,
-        turn_count: int = 0,
-        agent_name: str | None = None,
-        caller_id: str | None = None,
-        caller_session_id: str | None = None,
-        pid: int | None = None,
-        event_log: EventLog | None = None,
-        client: Any = None,
-        prompt_task: Any = None,
-        progress: dict[str, Any] | None = None,
-        context_size: int | None = None,
-        context_used: int | None = None,
-        usage_model: str | None = None,
-        last_usage_at: float | None = None,
-        last_output_at: float | None = None,
-        subscriber_state: SessionSubscriberState | None = None,
-        stopping: bool = False,
-        resume_queued: bool = False,
+        self, *, session_id: str, name: str, target: SpawnTarget, status: SessionStatus,
+        state: SessionState, venue_id: str, launch_id: str | None, acp_session_id: str | None,
+        cwd: str, last_acked: int, queued_prompts: int, last_error: str | None,
+        created_at: float, updated_at: float, turn_count: int = 0,
+        agent_name: str | None = None, caller_id: str | None = None, caller_session_id: str | None = None,
+        pid: int | None = None, event_log: EventLog | None = None, client: Any = None,
+        prompt_task: Any = None, progress: dict[str, Any] | None = None,
+        context_size: int | None = None, context_used: int | None = None,
+        usage_model: str | None = None, last_usage_at: float | None = None,
+        last_output_at: float | None = None, subscriber_state: SessionSubscriberState | None = None,
+        stopping: bool = False, resume_queued: bool = False,
+        adopted_turn: bool = False, reattach_pending: bool = False,
     ) -> None:
         self.session_id = session_id
         self.name = name
@@ -128,8 +107,8 @@ class CoreV2SessionView:
         self.client = client
         self._prompt_task = prompt_task
         self.progress: dict[str, Any] = dict(progress or {})
-        self.stopping = bool(stopping)
-        self.resume_queued = bool(resume_queued)
+        self.stopping, self.resume_queued = bool(stopping), bool(resume_queued)
+        self.adopted_turn, self.reattach_pending = bool(adopted_turn), bool(reattach_pending)
         self.engine_kind = "core_v2"
 
     @property
@@ -142,15 +121,22 @@ class CoreV2SessionView:
 
     @property
     def active_background_tasks(self) -> list[str]:
-        if self.client is not None:
-            tasks = getattr(self.client, "active_background_tasks", None)
-            if isinstance(tasks, list):
-                return list(tasks)
-        return []
+        tasks = getattr(self.client, "active_background_tasks", None) if self.client is not None else None
+        return list(tasks) if isinstance(tasks, list) else []
+
+    @property
+    def active_background_shells(self) -> list[str]:
+        shells = getattr(self.client, "active_background_shells", None) if self.client is not None else None
+        return list(shells) if isinstance(shells, list) else []
+
+    @property
+    def active_schedules(self) -> list[str]:
+        scheds = getattr(self.client, "active_schedules", None) if self.client is not None else None
+        return list(scheds) if isinstance(scheds, list) else []
 
     @property
     def has_active_background_tasks(self) -> bool:
-        return bool(self.active_background_tasks)
+        return bool(self.active_background_tasks or self.active_background_shells or self.active_schedules)
 
     @property
     def context_pct(self) -> float | None:
@@ -193,6 +179,7 @@ def build_session_view(
     starting: bool = False,
     resume_queued: bool = False,
     adopted_turn: bool = False,
+    reattach_pending: bool = False,
 ) -> CoreV2SessionView:
     """Build a ``CoreV2SessionView`` from durable record + optional live actor snapshot."""
     meta = record.metadata
@@ -203,7 +190,10 @@ def build_session_view(
         status = SessionStatus.IDLE
     elif is_starting:
         status = SessionStatus.STARTING
-    elif adopted_turn and state in (SessionState.IDLE, SessionState.DISCONNECTED):
+    elif (adopted_turn or reattach_pending) and (
+        state in (SessionState.IDLE, SessionState.DISCONNECTED)
+        or (reattach_pending and state is SessionState.STOPPED and record.background_recovery_enabled)
+    ):
         status = SessionStatus.RUNNING
     else:
         status = STATE_TO_STATUS[state]
@@ -254,6 +244,8 @@ def build_session_view(
         subscriber_state=subscriber_state,
         stopping=is_stopping,
         resume_queued=resume_queued,
+        adopted_turn=adopted_turn,
+        reattach_pending=reattach_pending,
     )
 
 

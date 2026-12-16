@@ -100,6 +100,9 @@ SUBAGENT_EVENT_TYPES: tuple[str, ...] = (
     "subagent.failed",
     "assistant.message",
     "assistant.reasoning",
+    "assistant.turn_start",
+    "assistant.turn_end",
+    "session.idle",
     "tool.execution_start",
 )
 # Upper bound on buffered, not-yet-attributed text chunks per stream. A run that
@@ -199,6 +202,8 @@ class SubagentAttribution:
         self.tool_call_agents: dict[str, tuple[str, str | None]] = {}
         # Text of chunks streamed since the last raw boundary (None: overflowed).
         self.runs: dict[str, list[str] | None] = {"message": [], "thought": []}
+        # True between main-agent ``assistant.turn_start`` and ``assistant.turn_end``/``session.idle``.
+        self.native_turn_active = False
 
     # -- Wiring ---------------------------------------------------------------
 
@@ -259,6 +264,7 @@ class SubagentAttribution:
     def reset(self) -> None:
         self.subagents.clear()
         self.tool_call_agents.clear()
+        self.native_turn_active = False
         self.reset_text_runs()
 
     def reset_text_runs(self) -> None:
@@ -356,6 +362,14 @@ class SubagentAttribution:
             tool_call_id = _str_or_none(data.get("toolCallId"))
             if agent_id is not None and tool_call_id:
                 self._remember(self.tool_call_agents, tool_call_id, (agent_id, parent))
+        elif event_type == "assistant.turn_start":
+            if agent_id is None and parent is None and not self.native_turn_active:
+                self.native_turn_active = True
+                self._emit("native_turn_started", {})
+        elif event_type in {"assistant.turn_end", "session.idle"}:
+            if agent_id is None and parent is None and self.native_turn_active:
+                self.native_turn_active = False
+                self._emit("native_turn_ended", {"reason": event_type})
         elif event_type == "assistant.message":
             self._close_text_run("message", data.get("content"), agent_id, parent)
         elif event_type == "assistant.reasoning":

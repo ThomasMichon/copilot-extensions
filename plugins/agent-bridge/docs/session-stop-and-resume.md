@@ -24,6 +24,28 @@ worktrees; Worktrees is not required for an anchor or arbitrary working director
    conclusion, catalog edits or fabricated lock files as process cleanup.
    Recover a stale lock only through its owner after its holder is confirmed gone.
 
+## Turn-idle vs. quiescent (safe to park)
+
+A session whose foreground turn has ended (`status == "idle"`) is **not**
+automatically safe to park, auto-suspend, or idle-reap. An agent can still
+hold live asynchronous obligations that are lost if the Copilot child exits:
+background sub-agents (`active_background_tasks`), attached async shells
+(`active_background_shells`), native scheduled prompts (`active_schedules`),
+Bridge status subscriptions (`active_subscriptions`), queued inbound prompts,
+parked `ask_user`/permission waiters, or an unsettled post-restart Host
+reattachment (`reattach_pending` / `adopted_turn`).
+
+`GET /api/v1/sessions/{id}` and `/status` expose `quiescent` and
+`busy_reasons` alongside those concrete lists. Automated callers (such as
+Dispatch supervisors) must gate parking on `quiescent == true` and call
+`POST /api/v1/sessions/{id}/stop?force=false&reap_host=true&if_quiescent=true`
+rather than `force=true`; Bridge re-checks quiescence atomically under the
+turn lock and returns HTTP `409 Conflict` if work is still active. Across
+daemon restarts and zero-downtime cutovers, Bridge marks recoverable
+sessions `reattach_pending` before serving HTTP and preserves durable
+`RUNNING` state until the surviving Host explicitly confirms
+`turn_in_flight=False` with `turn_tracking_reliable=True`.
+
 ## Resume the same native conversation
 
 For a managed worktree, use its authoritative head through the Worktrees owner
