@@ -1,15 +1,17 @@
-"""Guards for the POSIX binstub locating the installer of its own payload.
+"""Guards for the POSIX binstub's first-use installer selection contract.
 
-A binstub that still lives inside its plugin payload (a staged or repo-local
-plugin with no ``installed-plugins`` copy and no recorded ``payload-dir``)
-must self-provision from the ``scripts/install.sh`` beside it instead of
-falling through to the PATH ``python`` last resort (exit 127).
+Without a runtime, the binstub provisions only from the host's recorded
+snapshot (``~/.agent-worktrees/payload-dir``) or an installed plugin. A stale
+or unreadable recorded snapshot fails closed (exit 126); a host with no
+installer fails fast with guidance (exit 127). Neither falls through to PATH
+``python``, which is reserved for the explicit opt-out.
 """
 
 from __future__ import annotations
 
 import os
 import shutil
+import stat
 import subprocess
 from pathlib import Path
 
@@ -24,6 +26,7 @@ pytestmark = [
     ),
 ]
 _SENTINELS = ("SNAPSHOT", "OWN", "MARKETPLACE", "DIRECT")
+_GUIDANCE = "run explicit bootstrap or '<repo> update'."
 
 
 def _installer(root: Path, sentinel: str) -> None:
@@ -35,22 +38,40 @@ def _installer(root: Path, sentinel: str) -> None:
     )
 
 
-def _payload(root: Path, *, manifest: bool) -> Path:
-    """Copy the POSIX front door into ``root/bin`` beside an OWN installer."""
+def _payload(root: Path) -> Path:
+    """Copy the POSIX front door into a payload that carries its own installer."""
     bin_dir = root / "bin"
     bin_dir.mkdir(parents=True)
     for name in ("agent-worktrees", "agent-worktrees-update-entry.sh"):
         shutil.copy2(PLUGIN / "bin" / name, bin_dir / name)
-    if manifest:
-        (root / "plugin.json").write_text("{}\n", encoding="utf-8")
+    (root / "plugin.json").write_text("{}\n", encoding="utf-8")
     _installer(root, "OWN")
     return bin_dir / "agent-worktrees"
 
 
-def _run(binstub: Path, home: Path) -> subprocess.CompletedProcess[str]:
+def _home(tmp_path: Path, *, installed: bool) -> Path:
+    home = tmp_path / "home"
+    (home / ".agent-worktrees").mkdir(parents=True)
+    if installed:
+        plugins = home / ".copilot" / "installed-plugins"
+        _installer(plugins / "example" / "agent-worktrees", "MARKETPLACE")
+        _installer(plugins / "_direct" / "Owner--repo--plugins-agent-worktrees", "DIRECT")
+    return home
+
+
+def _run(
+    tmp_path: Path, binstub: Path, home: Path, *, opt_out: str = ""
+) -> subprocess.CompletedProcess[str]:
+    """Run the binstub with a fake PATH ``python`` that reports any fallthrough."""
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir(exist_ok=True)
+    python = fake_bin / "python"
+    python.write_text('#!/bin/sh\necho "PYTHON $*"\n', encoding="utf-8")
+    python.chmod(python.stat().st_mode | stat.S_IEXEC)
     env = os.environ.copy()
     env["HOME"] = str(home)
-    env["AGENT_WORKTREES_NO_SELFPROVISION"] = ""
+    env["PATH"] = str(fake_bin) + os.pathsep + env.get("PATH", "")
+    env["AGENT_WORKTREES_NO_SELFPROVISION"] = opt_out
     for name in (
         "AGENT_RT_ROOT",
         "AGENT_WORKTREES_INTERNAL_REQUIRE_RUNTIME",
@@ -70,48 +91,114 @@ def _selected(proc: subprocess.CompletedProcess[str]) -> list[str]:
     return [name for name in _SENTINELS if f"{name} provision" in proc.stderr]
 
 
-def test_staged_payload_provisions_from_its_own_installer(tmp_path: Path) -> None:
-    """The original failure: a payload staged inside a repository's git
-    directory, on a host with an empty HOME, exited 127 from PATH python."""
-    home = tmp_path / "home"
-    home.mkdir()
+def _fell_through(proc: subprocess.CompletedProcess[str]) -> bool:
+    return "PYTHON " in proc.stdout + proc.stderr
+
+
+def test_staged_payload_without_installer_fails_fast_with_guidance(tmp_path: Path) -> None:
+    """A payload staged inside a repository's git directory never provisions
+    from its own installer and never reaches PATH python."""
     payload = (
         tmp_path / "work repo" / ".git" / "copilot-venue-plugins" / "marketplaces"
         / "example" / "snapshots" / "abc" / "plugins" / "agent-worktrees"
     )
-    proc = _run(_payload(payload, manifest=True), home)
+    proc = _run(tmp_path, _payload(payload), _home(tmp_path, installed=False))
 
-    assert _selected(proc) == ["OWN"], proc.stderr
-    # The stub installer succeeds without creating a runtime, so the binstub
-    # reports that explicitly instead of exec-ing PATH python.
-    assert proc.returncode == 1, proc.stderr
-    assert "provisioning reported success but no marker-resolved runtime" in proc.stderr
+    assert proc.returncode == 127, proc.stderr
+    assert "no installed plugin installer was found" in proc.stderr
+    assert _GUIDANCE in proc.stderr
+    assert _selected(proc) == [], proc.stderr
+    assert not _fell_through(proc), proc.stdout
 
 
 @pytest.mark.parametrize(
-    ("snapshot", "manifest", "expected"),
+    ("pointer", "message"),
     [
-        pytest.param("valid", True, "SNAPSHOT", id="recorded-snapshot-wins"),
-        pytest.param("stale", True, "OWN", id="stale-snapshot-falls-back-to-own"),
-        pytest.param("absent", True, "OWN", id="own-wins-over-installed-plugins"),
-        pytest.param("absent", False, "MARKETPLACE", id="published-copy-uses-installed"),
+        pytest.param("missing", "selected snapshot installer is unavailable", id="missing-dir"),
+        pytest.param("bare", "selected snapshot installer is unavailable", id="no-installer"),
+        pytest.param("empty", "selected snapshot is unreadable", id="empty-file"),
+        pytest.param("directory", "selected snapshot is unreadable", id="unreadable"),
     ],
 )
-def test_installer_discovery_precedence(
-    tmp_path: Path, snapshot: str, manifest: bool, expected: str
+def test_unusable_recorded_snapshot_fails_closed(
+    tmp_path: Path, pointer: str, message: str
 ) -> None:
-    home = tmp_path / "home"
-    plugins = home / ".copilot" / "installed-plugins"
-    _installer(plugins / "example" / "agent-worktrees", "MARKETPLACE")
-    _installer(plugins / "_direct" / "Owner--repo--plugins-agent-worktrees", "DIRECT")
-    runtime = home / ".agent-worktrees"
-    runtime.mkdir(parents=True)
-    if snapshot != "absent":
-        selected = tmp_path / "snapshot"
-        if snapshot == "valid":
-            _installer(selected, "SNAPSHOT")
-        (runtime / "payload-dir").write_text(selected.as_posix(), encoding="utf-8")
+    home = _home(tmp_path, installed=True)
+    record = home / ".agent-worktrees" / "payload-dir"
+    snapshot = tmp_path / "snapshot"
+    if pointer == "directory":
+        record.mkdir()
+    elif pointer == "empty":
+        record.write_text("", encoding="utf-8")
+    else:
+        if pointer == "bare":
+            snapshot.mkdir()
+        record.write_text(snapshot.as_posix() + "\n", encoding="utf-8")
 
-    proc = _run(_payload(tmp_path / "own", manifest=manifest), home)
+    proc = _run(tmp_path, _payload(tmp_path / "own"), home)
+
+    assert proc.returncode == 126, proc.stderr
+    assert f"{message}; {_GUIDANCE}" in proc.stderr
+    assert _selected(proc) == [], proc.stderr
+    assert not _fell_through(proc), proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("recorded", "expected"),
+    [
+        pytest.param(True, "SNAPSHOT", id="recorded-snapshot-wins"),
+        pytest.param(False, "MARKETPLACE", id="installed-plugin-without-record"),
+    ],
+)
+def test_available_installer_is_selected(tmp_path: Path, recorded: bool, expected: str) -> None:
+    home = _home(tmp_path, installed=True)
+    if recorded:
+        snapshot = tmp_path / "snapshot"
+        _installer(snapshot, "SNAPSHOT")
+        (home / ".agent-worktrees" / "payload-dir").write_text(
+            snapshot.as_posix(), encoding="utf-8"
+        )
+
+    proc = _run(tmp_path, _payload(tmp_path / "own"), home)
 
     assert _selected(proc) == [expected], proc.stderr
+    # The stub installer creates no runtime, so the binstub reports that
+    # explicitly instead of exec-ing PATH python.
+    assert proc.returncode == 1, proc.stderr
+    assert "provisioning reported success but no marker-resolved runtime" in proc.stderr
+    assert not _fell_through(proc), proc.stdout
+
+
+def test_snapshot_removed_while_waiting_for_lock_fails_closed(tmp_path: Path) -> None:
+    """A snapshot selected before the provision lock must not be replaced by an
+    installed-plugin installer when its pointer disappears while waiting."""
+    home = _home(tmp_path, installed=True)
+    snapshot = tmp_path / "snapshot"
+    _installer(snapshot, "SNAPSHOT")
+    record = home / ".agent-worktrees" / "payload-dir"
+    record.write_text(snapshot.as_posix(), encoding="utf-8")
+    # A stub `flock` (first on PATH, so also used where native flock exists)
+    # simulates another process removing the pointer during the wait.
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    flock = fake_bin / "flock"
+    flock.write_text(f"#!/bin/sh\nrm -f '{record.as_posix()}'\nexit 0\n", encoding="utf-8")
+    flock.chmod(flock.stat().st_mode | stat.S_IEXEC)
+
+    proc = _run(tmp_path, _payload(tmp_path / "own"), home)
+
+    assert not record.exists()
+    assert proc.returncode == 126, proc.stderr
+    assert "selected snapshot changed while waiting; retry." in proc.stderr
+    assert _selected(proc) == [], proc.stderr
+    assert not _fell_through(proc), proc.stdout
+
+
+def test_opt_out_still_falls_through_to_path_python(tmp_path: Path) -> None:
+    proc = _run(
+        tmp_path, _payload(tmp_path / "own"), _home(tmp_path, installed=True), opt_out="1"
+    )
+
+    assert proc.returncode == 0, proc.stderr
+    assert "PYTHON -m agent_worktrees --version" in proc.stdout
+    assert _selected(proc) == [], proc.stderr
