@@ -68,17 +68,25 @@ class _IndexCache:
             return self._local_baselines.get(session_id)
 
     def set_local_baseline(self, record: HostRecord) -> None:
-        """Record a launch this instance authored, claimed, or adopted."""
+        """Record a snapshot of a launch this instance authored, claimed, or adopted."""
+        from dataclasses import replace
+
+        snapshot = replace(record, extra=dict(record.extra))
         with self._cache_lock:
-            self._local_baselines[record.session_id] = record
+            self._local_baselines[record.session_id] = snapshot
 
     def _drop_local_baseline(self, session_id: str) -> None:
         with self._cache_lock:
             self._local_baselines.pop(session_id, None)
 
     def _seed_local_baselines(self) -> None:
+        from dataclasses import replace
+
         with self._cache_lock:
-            self._local_baselines = dict(self._records)
+            self._local_baselines = {
+                sid: replace(rec, extra=dict(rec.extra))
+                for sid, rec in self._records.items()
+            }
 
     def _load_or_raise(
         self, *, require_file: bool = False, v2: bool = False,

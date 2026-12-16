@@ -376,22 +376,24 @@ class _RemoteRetirementMixin:
                     generation=owner,
                     owner_pid=os.getpid(),
                     pid_alive=pid_alive,
+                    expected=expected,
                 ),
                 f"Session Host dead-owner claim recovery for {session_id}",
             )
         except ClaimConflict:
             self._note_superseded_launch(session_id, expected)
             raise LaunchFencePendingError(session_id, "superseded", standing=expected) from None
+        except HostInventoryError as exc:
+            if "changed before claim" in str(exc):
+                self._note_superseded_launch(session_id, expected)
+                raise LaunchFencePendingError(
+                    session_id, "superseded", standing=index.get(session_id),
+                ) from None
+            raise LaunchFencePendingError(session_id, "read") from None
         except KeyError:
             return None
-        except (HostIndexFenceError, HostInventoryError, AlreadyRunningError, OSError):
+        except (HostIndexFenceError, AlreadyRunningError, OSError):
             raise LaunchFencePendingError(session_id, "lock") from None
-        if (
-            launch_identity(claimed) != launch_identity(expected)
-            or (is_retiring(expected) and not is_retiring(claimed))
-        ):
-            self._note_superseded_launch(session_id, expected)
-            raise LaunchFencePendingError(session_id, "superseded", standing=claimed)
         return claimed
 
     async def _admit_lifecycle_launch(self, session_id: str, *, strict: bool = True) -> Any:

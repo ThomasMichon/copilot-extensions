@@ -1155,7 +1155,7 @@ async def test_unrelated_session_admission_does_not_hide_readoption_before_first
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("predecessor", ["dead", "live", "replaced"])
+@pytest.mark.parametrize("predecessor", ["dead", "live", "replaced", "replaced_before_claim"])
 async def test_dormant_session_end_after_unclean_restart_recovers_only_dead_owner(
     tmp_db: Any, tmp_path: Path, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
     predecessor: str,
@@ -1184,11 +1184,27 @@ async def test_dormant_session_end_after_unclean_restart_recovers_only_dead_owne
     tmp_db.create_session("s1", "one", None, "/w", "codespace", "stopped", time.time())
     monkeypatch.setattr(restarted, "_quiesce_session", AsyncMock(return_value=False))
 
+    replacement: HostRecord | None = None
     if predecessor == "replaced":
         replacement = _record(
             created_at=2000.0, owner_generation="gen-prior", owner_pid=999999,
         )
         _other_writer(restarted).register(replacement)
+    elif predecessor == "replaced_before_claim":
+        replacement = _record(
+            created_at=2000.0, owner_generation="gen-prior", owner_pid=999999,
+        )
+        admit_orig = restarted._admitted_record_off_loop
+        injected: list[bool] = []
+
+        async def admit_then_replace(sid: str) -> Any:
+            row = await admit_orig(sid)
+            if not injected and replacement is not None:
+                injected.append(True)
+                await asyncio.to_thread(_other_writer(restarted).register, replacement)
+            return row
+
+        monkeypatch.setattr(restarted, "_admitted_record_off_loop", admit_then_replace)
 
     if predecessor == "dead":
         await restarted.end_session("s1")
@@ -1203,6 +1219,10 @@ async def test_dormant_session_end_after_unclean_restart_recovers_only_dead_owne
         assert far_side["commands"] == []
         assert restarted._sessions.get("s1") is session
         assert released == []
+        if replacement is not None:
+            durable = _other_writer(restarted).get("s1")
+            assert durable == replacement
+            assert durable is not None and durable.owner_generation == "gen-prior"
 
 
 @pytest.mark.asyncio
