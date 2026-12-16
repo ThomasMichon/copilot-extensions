@@ -104,6 +104,35 @@ def _safe_cwd() -> Path | None:
         return None
 
 
+def _git_show_toplevel_uncached(path: Path) -> Path | None:
+    import subprocess
+
+    from agent_procutil import no_window_kwargs
+
+    from . import git_ops
+
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=5,
+            env=git_ops.repository_identity_env(), stdin=subprocess.DEVNULL,
+            **_override("no_window_kwargs", no_window_kwargs)(),
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            return Path(result.stdout.strip()).resolve()
+    except Exception:
+        pass
+    return None
+
+
+def _git_show_toplevel(path: Path | None) -> Path | None:
+    if path is None:
+        return None
+    from .config_cache import memoize_in_scope
+
+    return memoize_in_scope(_git_show_toplevel_uncached, path)
+
+
 def _git_toplevel(path: Path | None) -> Path | None:
     override = _override("_git_toplevel", _git_toplevel)
     if override is not _git_toplevel:
@@ -117,22 +146,16 @@ def _git_toplevel(path: Path | None) -> Path | None:
 
     from . import git_ops
 
-    def rev_parse(*args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(
-            ["git", "-C", str(path), "rev-parse", *args],
+    top = _git_show_toplevel(path)
+    if top is not None:
+        return Path(git_ops.resolve_to_anchor(top))
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(path), "rev-parse", "--is-bare-repository", "--git-dir"],
             capture_output=True, text=True, timeout=5,
             env=git_ops.repository_identity_env(), stdin=subprocess.DEVNULL,
             **_override("no_window_kwargs", no_window_kwargs)(),
         )
-
-    try:
-        result = rev_parse("--show-toplevel")
-        if result.returncode == 0 and result.stdout.strip():
-            return Path(git_ops.resolve_to_anchor(Path(result.stdout.strip()).resolve()))
-    except Exception:
-        pass
-    try:
-        result = rev_parse("--is-bare-repository", "--git-dir")
         lines = result.stdout.strip().splitlines()
         if result.returncode == 0 and len(lines) == 2 and lines[0].strip() == "true":
             git_dir = Path(lines[1].strip())
