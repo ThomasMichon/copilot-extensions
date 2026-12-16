@@ -566,20 +566,25 @@ def test_deferred_cold_start_defers_core_v2_reservation_reconciliation_until_own
     deferred = DeferredColdStart(mgr, Path("unused"), PORT)
 
     async def scenario() -> tuple[bool, str | None, bool, bool, int]:
-        while_blocked = await deferred.ensure_loaded()
-        db.flush()
-        legacy_mid = db.get_session("s1")
-        v2_mid_present = db.get_session("v2-interrupted-1") is not None
-        blocker[0] = None
-        after_ownership = await deferred.ensure_loaded()
-        reattached = await deferred.reattached()
-        return (
-            while_blocked,
-            legacy_mid["status"] if legacy_mid else None,
-            v2_mid_present,
-            after_ownership,
-            reattached,
-        )
+        try:
+            while_blocked = await deferred.ensure_loaded()
+            db.flush()
+            legacy_mid = db.get_session("s1")
+            v2_mid_present = db.get_session("v2-interrupted-1") is not None
+            blocker[0] = None
+            after_ownership = await deferred.ensure_loaded()
+            reattached = await deferred.reattached()
+            return (
+                while_blocked,
+                legacy_mid["status"] if legacy_mid else None,
+                v2_mid_present,
+                after_ownership,
+                reattached,
+            )
+        finally:
+            shutdown = getattr(mgr, "shutdown_core_v2", None)
+            if callable(shutdown):
+                await shutdown()
 
     try:
         blocked, legacy_mid, v2_mid_present, loaded, reattached = asyncio.run(scenario())
@@ -589,9 +594,6 @@ def test_deferred_cold_start_defers_core_v2_reservation_reconciliation_until_own
         assert legacy_row is not None and legacy_row["status"] == "stopped"
         assert db.get_session("v2-interrupted-1") is None
     finally:
-        registry = getattr(mgr, "_registry", None)
-        if registry is not None:
-            registry.close()
         db.close()
 
 
