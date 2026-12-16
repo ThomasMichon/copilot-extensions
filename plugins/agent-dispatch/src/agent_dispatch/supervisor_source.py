@@ -21,6 +21,8 @@ log = logging.getLogger("agent-dispatch.supervisor-source")
 _CANDIDATE_HANDOFF_POLL_MIN_S = 0.5
 _CANDIDATE_HANDOFF_POLL_MAX_S = 5.0
 _SOURCE_HANDOFF_WAIT_SLICE_S = 1.0
+_SUPERSESSION_WATCH_SLICE_S = 2.0
+_SUPERSESSION_RETRY_S = 5.0
 
 
 def _directory(root: Path) -> Path:
@@ -303,27 +305,99 @@ def try_self_update(daemon: Any) -> bool:
         return False
 
 
+def _supersession_marker_changed(daemon: Any) -> bool:
+    """Cheap local-marker check: True only when current-version or master profile changed."""
+    if not getattr(daemon, "self_update_enabled", False):
+        return False
+    install_dir = getattr(daemon, "_self_update_install_dir", None)
+    running_version = getattr(daemon, "_self_update_running_version", None)
+    if not callable(install_dir) or not isinstance(running_version, str) or not running_version:
+        return False
+    from .self_update import read_current_version
+
+    try:
+        root = install_dir()
+        if root is None:
+            return False
+        selected = read_current_version(Path(root))
+    except Exception:
+        return False
+    if selected and selected != running_version:
+        return True
+    binding = getattr(daemon, "_master_profile", None)
+    if binding is not None and not _profile_current(binding.preparation()):
+        return True
+    return False
+
+
+def _self_update_inhibited(daemon: Any) -> bool:
+    """Silent kill-switch probe used to avoid repeated log spam during idle watch."""
+    install_dir = getattr(daemon, "_self_update_install_dir", None)
+    if not callable(install_dir):
+        return False
+    from .action_controls import action_decision
+
+    try:
+        root = install_dir()
+        if root is None:
+            return False
+        return bool(
+            action_decision("supervisor-self-update", root=Path(root), automatic=True).inhibited
+        )
+    except Exception:
+        return False
+
+
 def wait_or_handoff(daemon: Any, interval: float) -> bool:
-    """Poll active source handoff preparation without accelerating reconcile cadence."""
+    """Poll active handoff or watch for supersession without speeding up reconcile."""
+    if interval <= 0:
+        daemon.sleep(interval)
+        return False
     state = daemon._source_handoff
-    if (
-        state is None
-        or state.get("phase") != "preparing"
-        or daemon._managed_uncertain
-        or interval <= 0
-    ):
+    phase = state.get("phase") if isinstance(state, dict) else None
+    if phase != "withdrawing" and daemon._managed_uncertain:
+        daemon.sleep(interval)
+        return False
+    watching = bool(getattr(daemon, "self_update_enabled", False))
+    if phase not in {"preparing", "withdrawing"} and not watching:
         daemon.sleep(interval)
         return False
     waited = 0.0
+    last_supersession_probe: float | None = None
     while waited < interval:
-        step = min(interval - waited, _SOURCE_HANDOFF_WAIT_SLICE_S)
+        current = daemon._source_handoff
+        current_phase = current.get("phase") if isinstance(current, dict) else None
+        if current_phase != "withdrawing" and daemon._managed_uncertain:
+            daemon.sleep(interval - waited)
+            return False
+        if current_phase in {"preparing", "withdrawing"}:
+            slice_s = _SOURCE_HANDOFF_WAIT_SLICE_S
+        elif watching:
+            slice_s = _SUPERSESSION_WATCH_SLICE_S
+        else:
+            return False
+        step = min(interval - waited, slice_s)
         daemon.sleep(step)
         waited += step
-        if try_self_update(daemon):
-            return True
         current = daemon._source_handoff
-        if current is None or current.get("phase") != "preparing":
-            return False
+        current_phase = current.get("phase") if isinstance(current, dict) else None
+        if current_phase in {"preparing", "withdrawing"}:
+            if try_self_update(daemon):
+                return True
+            after = daemon._source_handoff
+            after_phase = after.get("phase") if isinstance(after, dict) else None
+            if after_phase not in {"preparing", "withdrawing"} and not watching:
+                return False
+            continue
+        if watching and _supersession_marker_changed(daemon):
+            if last_supersession_probe is None or (
+                waited - last_supersession_probe >= _SUPERSESSION_RETRY_S
+                and not _self_update_inhibited(daemon)
+            ):
+                last_supersession_probe = waited
+                daemon._self_update_last_check = float("-inf")
+                if try_self_update(daemon):
+                    return True
     return False
 
 
@@ -675,6 +749,12 @@ def advance_handoff(daemon: Any, root: Path, version: str, target: str | Path) -
     state = daemon._source_handoff
     if ready is None:
         if state is None:
+            last_spawn = getattr(daemon, "_self_update_last_spawn", None)
+            if (
+                last_spawn is not None
+                and now - float(last_spawn) < float(daemon.self_update_cooldown)
+            ):
+                return False
             from agent_procutil import DaemonSpawnError
             from agent_procutil.daemon_instances import cleanup_instance
 
