@@ -176,10 +176,10 @@ def _has_verified_deploy_manifest(root: Path, slot: Path) -> bool:
         return False
     try:
         resolved_venv = venv_path.resolve()
-        versions_dir = (root / "versions").resolve()
     except OSError:
         return False
-    return resolved_venv == slot or resolved_venv.parent == versions_dir
+    manifest_slot = resolved_venv.parent if resolved_venv.name == ".venv" else resolved_venv
+    return manifest_slot == slot
 
 
 def _has_verified_application_install(slot: Path) -> bool:

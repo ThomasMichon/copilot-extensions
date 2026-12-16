@@ -594,6 +594,31 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
     assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
     assert _readback(default_harness) == []
 
+    # 2d. A deploy-manifest naming one slot must NOT authorize a sibling slot unless
+    # the sibling slot carries its own verified application-install metadata.
+    sibling_slot = custom_root / "versions" / "0.9.9"
+    sibling_slot.mkdir(parents=True)
+    (sibling_slot / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (sibling_slot / ".install-complete.json").write_text(
+        json.dumps({"version": "0.9.9"}), encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "prefix", str(sibling_slot))
+    assert consumer_telemetry.install_dir() is None
+    assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
+    assert _readback(default_harness) == []
+    assert len(_readback(custom_harness)) == (
+        1 if sys.platform.startswith("linux") or sys.platform == "win32" else 0
+    )
+
+    # Giving the sibling slot its own verified application metadata authorizes it.
+    (sibling_slot / "install-success.json").write_text(
+        json.dumps({"state": "installed", "version": "0.9.9"}), encoding="utf-8",
+    )
+    (sibling_slot / "application.json").write_text(
+        json.dumps({"name": "agent-pull-requests"}), encoding="utf-8",
+    )
+    assert consumer_telemetry.install_dir() == custom_root.resolve()
+
     # 3. Non-venv base interpreter under versions/ (e.g. pyenv) uses OS account profile.
     monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: default_home)
     monkeypatch.setattr(sys, "prefix", str(custom_slot))
