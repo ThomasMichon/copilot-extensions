@@ -107,8 +107,10 @@ def serve_governed(
         state_root = installation_state_root(invocation)
         effective = effective_master_config_path(state_root=state_root)
         wrapped = wrap_daemon_fetch(fetch, state_root=state_root)
+        bound = wrap_daemon_bound_fetch(fetch, state_root=state_root)
         return serve_passive(
-            invocation, args, fetch=wrapped, native_fetch=native_fetch, master_config=effective,
+            invocation, args, fetch=wrapped, native_fetch=native_fetch,
+            bound_fetch=bound, master_config=effective,
         )
     ensure(invocation, poll_interval=args.poll_interval)
     return 0
@@ -124,6 +126,80 @@ def wrap_daemon_fetch(
     if client is None:
         return fallback_fetch
     return federated_fetch(client, fallback_fetch)
+
+
+def _master_binding_matches(
+    client: MasterClient,
+    repo: str,
+    expected_proto: str,
+    norm_api: str,
+) -> bool:
+    """Return True iff the upstream master serves ``repo`` at the exact provider and endpoint."""
+    from .dynamic_subscriptions import _normalize_api_base
+    from .repo_config import normalize_protocol
+
+    target = client.resolve_target(repo)
+    if target is None:
+        return False
+    binding = client._binding(target)
+    if normalize_protocol(binding.provider) != expected_proto:
+        return False
+    bound_endpoint = _normalize_api_base(binding.endpoint)
+    if expected_proto == "github" and not norm_api:
+        return bound_endpoint in {"", "https://github.com", "https://api.github.com"}
+    return bool(bound_endpoint) and bound_endpoint == norm_api
+
+
+def wrap_daemon_bound_fetch(
+    fallback_github_fetch: Callable[[str, int], PRSnapshot],
+    *,
+    explicit: str | Path | None = None,
+    state_root: Path | None = None,
+) -> Callable[[str, int, str, str], PRSnapshot]:
+    """Return an exact provider/endpoint-checked fetcher for dynamic PR subscriptions."""
+    from .dynamic_subscriptions import _normalize_api_base
+    from .repo_config import normalize_protocol
+
+    client = resolve_client(explicit=explicit, state_root=state_root)
+
+    def _supports_binding(repo: str, protocol: str, api_base: str) -> bool:
+        expected_proto = normalize_protocol(protocol)
+        if expected_proto is None:
+            return False
+        norm_api = _normalize_api_base(api_base)
+        if client is not None:
+            try:
+                if _master_binding_matches(client, repo, expected_proto, norm_api):
+                    return True
+            except (MasterUnavailableError, ValueError, OSError):
+                pass
+        return expected_proto == "github" and not norm_api
+
+    def _bound_fetch(repo: str, number: int, protocol: str, api_base: str) -> PRSnapshot:
+        expected_proto = normalize_protocol(protocol)
+        if expected_proto is None:
+            raise ValueError(f"unsupported protocol: {protocol!r}")
+        norm_api = _normalize_api_base(api_base)
+        if client is not None and _master_binding_matches(client, repo, expected_proto, norm_api):
+            snap, _status = client.fetch_pr(repo, number, expected_provider=expected_proto)
+            if snap.provider and normalize_protocol(snap.provider) != expected_proto:
+                raise ValueError(
+                    f"master snapshot provider mismatch: expected {expected_proto!r}, got {snap.provider!r}"
+                )
+            return snap
+        if expected_proto == "github" and not norm_api:
+            snap = fallback_github_fetch(repo, number)
+            if snap.provider and normalize_protocol(snap.provider) != "github":
+                raise ValueError(
+                    f"fallback snapshot provider mismatch: expected 'github', got {snap.provider!r}"
+                )
+            return snap
+        raise ValueError(
+            f"unsupported provider binding for polling: protocol={expected_proto!r}, api_base={norm_api!r}"
+        )
+
+    setattr(_bound_fetch, "supports_binding", _supports_binding)
+    return _bound_fetch
 
 
 def _require_client(
