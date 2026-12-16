@@ -159,10 +159,11 @@ Always read the repo's `CONTRIBUTING.md` / `AGENTS.md` and its narrative
 > *Mind cross-repo plan/effort state on a venue*.
 
 > **A cross-repo PR you open is an obligation on your worktree -- journal it.**
-> A PR opened in *another* repo is **not** auto-journaled the way
-> `agent-worktrees create-pr` is here, so `finalize` won't
-> know it's still open. Record it as a claim
-> (`claims add pr <pr-url> --owner-ref ...`) and settle it when it merges.
+> Prefer `agent-pull-requests create --repo <owner/repo> ...` (or `<repo> pull-requests create ...`),
+> which auto-journals a `pr`-kind claim onto your claimant worktree. A PR opened
+> outside `agent-pull-requests` in *another* repo is **not** auto-journaled, so
+> `finalize` won't know it's still open — record it explicitly with
+> `agent-worktrees claims add pr <pr-url> --owner-ref ...` and settle it when it merges.
 > Investigating someone *else's* PR in a target repo instead? Use
 > `tracing-claimant-graphs`. Commands and the full model:
 > [`references/venue-and-claims.md`](references/venue-and-claims.md) §

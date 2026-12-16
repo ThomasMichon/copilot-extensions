@@ -61,6 +61,12 @@ distinguishes the contract from installed finalization/removal coupling.
 > retained as a fallback when `PATH` was not inherited). See
 > [references/reference.md](references/reference.md) § Payload Command
 > Resolution when command lookup fails.
+>
+> **PR authorship has moved to `agent-pull-requests`.** For PR-mode repositories,
+> use `agent-pull-requests <verb>` (or `<repo> pull-requests <verb>`) — see the
+> `pull-requests` skill. Legacy `agent-worktrees` PR verbs (`create-pr`,
+> `pr-status`, `pr-watch`, `pr-merge`, `pr-complete`, `pr-ready`, PR-mode
+> `push-changes`, etc.) remain available as deprecated compatibility aliases.
 
 This system uses **git worktrees** to isolate concurrent Copilot CLI
 sessions. Each session creates or resumes a worktree — a lightweight copy
