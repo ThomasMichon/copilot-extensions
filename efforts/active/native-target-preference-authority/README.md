@@ -118,13 +118,7 @@ database, credential broker or general attestation service.
 
 ## Journal
 
-### 2026-12-15 - Provider-first native receipt reader
-- #16459 merged as `4466fbd26a` after current-head approval and required CI.
-  Core's next packet adds a strict launch-bound v3 reader and focused tests.
-- No adapter, declaration, capability advertisement or HELLO acceptance is
-  enabled; existing readers reject v3. Caller/container behavior is unchanged.
-- Receiving/lifecycle coordination and native proof remain integration gates.
-- New packet: 37 passed; wider packet: 147 passed, 6 skipped, 3 closure/materialization failures tracked in #5708, not waived.
+- [2026-12-15 - Provider-first native receipt reader](journal/2026/12.15-native-receipt-reader.md)
 
 ### 2026-12-15 - Current Host trace and concrete native contract
 
