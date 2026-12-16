@@ -768,3 +768,58 @@ Write-Output "ELAPSED_MS:$($sw.ElapsedMilliseconds)"
     # Comfortably under the holder's 25s sleep and under the 20s default
     # lock timeout -- proves the lock was never actually acquired for this.
     assert elapsed_ms < 10_000, f"took {elapsed_ms}ms -- blocked behind the held lock"
+
+
+def test_install_pkg_scopes_process_cwd_to_build_snapshot_and_restores(
+    tmp_path: Path,
+) -> None:
+    """When Install-Runtime builds from $BuildSrcDir while the caller process
+    CWD is a staged payload or unrelated repository with its own pyproject.toml,
+    $installPkg must switch both PowerShell's filesystem location and the .NET
+    process CWD to $BuildSrcDir so native child processes (the dependency policy
+    helper) observe $BuildSrcDir as their CWD, then restore both in finally."""
+    caller_dir = tmp_path / "caller-repo"
+    build_dir = tmp_path / "build-snapshot"
+    caller_dir.mkdir()
+    build_dir.mkdir()
+
+    text = _INSTALL_PS1.read_text(encoding="utf-8")
+    install_pkg_src = text[
+        text.index("$installPkg = {") : text.index("$mcpResult = & $installPkg")
+    ]
+    probe_script = build_dir / "probe_cwd.py"
+    probe_script.write_text(
+        "import os; print('CHILD_CWD:' + os.getcwd())\n", encoding="utf-8"
+    )
+    script = f"""
+$ErrorActionPreference = 'Stop'
+$BuildSrcDir = '{str(build_dir).replace("'", "''")}'
+$VenvPython = '{sys.executable.replace("'", "''")}'
+$UvCommand = 'uv'
+$StaleCacheRefreshPackages = @()
+function Remove-PluginBuildArtifacts {{ param($PluginDir) }}
+function Invoke-UvPipInstallResilient {{
+    param([string]$UvCommand, [string[]]$Arguments)
+    $out = & $VenvPython -I '{str(probe_script).replace("'", "''")}' 2>&1 | Out-String
+    return [pscustomobject]@{{ ExitCode = $LASTEXITCODE; Output = $out }}
+}}
+Set-Location -LiteralPath '{str(caller_dir).replace("'", "''")}'
+[IO.Directory]::SetCurrentDirectory('{str(caller_dir).replace("'", "''")}')
+{install_pkg_src}
+$res = & $installPkg "$($BuildSrcDir)[mcp]"
+Write-Output $res.Output.Trim()
+Write-Output ("AFTER_PS_LOC:" + (Get-Location).ProviderPath)
+Write-Output ("AFTER_NET_CWD:" + [IO.Directory]::GetCurrentDirectory())
+"""
+    result = _run_native_script(script)
+    assert result.returncode == 0, result.stdout + result.stderr
+    lines = {
+        line.split(":", 1)[0]: line.split(":", 1)[1].strip()
+        for line in result.stdout.splitlines()
+        if ":" in line
+    }
+    assert Path(lines["CHILD_CWD"]).resolve() == build_dir.resolve()
+    assert Path(lines["AFTER_PS_LOC"]).resolve() == caller_dir.resolve()
+    assert Path(lines["AFTER_NET_CWD"]).resolve() == caller_dir.resolve()
+
+

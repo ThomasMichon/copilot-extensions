@@ -2380,7 +2380,15 @@ function Install-Runtime {
         # way on POSIX and crash-looped a production daemon for ~8h; the
         # Windows path had the identical gap.
         & $scrubArtifacts
+        $savedBuildCwd = [IO.Directory]::GetCurrentDirectory()
+        Push-Location -LiteralPath $BuildSrcDir -ErrorAction Stop
         try {
+            # Scope both PowerShell's filesystem location (used by `&` when
+            # spawning native commands) and the .NET process CWD to
+            # $BuildSrcDir so installer_dependency_policy.py resolves
+            # pyproject.toml inside the snapshot's trusted root rather than
+            # a staged $PluginDir or unrelated caller repository.
+            [IO.Directory]::SetCurrentDirectory($BuildSrcDir)
             if ($UvCommand) {
                 $refreshFlags = @()
                 foreach ($pkg in $StaleCacheRefreshPackages) {
@@ -2406,6 +2414,8 @@ function Install-Runtime {
             }
             [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
         } finally {
+            Pop-Location
+            [IO.Directory]::SetCurrentDirectory($savedBuildCwd)
             & $scrubArtifacts
         }
     }
