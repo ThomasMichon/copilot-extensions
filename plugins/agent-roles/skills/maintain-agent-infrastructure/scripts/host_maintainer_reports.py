@@ -13,6 +13,7 @@ from host_maintainer_schema import (
     DEFAULT_SUMMARY_MAX_BYTES,
     SCHEMA_VERSION,
     LedgerError,
+    read_tx,
     row_to_action_item,
     row_to_charter,
     row_to_check,
@@ -20,6 +21,7 @@ from host_maintainer_schema import (
     row_to_grant,
     row_to_sweep,
     utc_now,
+    write_tx,
 )
 from host_maintainer_store import (
     get_charter,
@@ -315,34 +317,35 @@ def render_ledger_md(
 
 
 def export_ledger(conn: sqlite3.Connection) -> dict[str, Any]:
-    return {
-        "schema_version": SCHEMA_VERSION,
-        "exported_at": utc_now(),
-        "charter": [
-            row_to_charter(r)
-            for r in conn.execute("SELECT * FROM charter ORDER BY host ASC").fetchall()
-        ],
-        "grants_holds": [
-            row_to_grant(r)
-            for r in conn.execute("SELECT * FROM grants_holds ORDER BY id ASC").fetchall()
-        ],
-        "checks": [
-            row_to_check(r)
-            for r in conn.execute("SELECT * FROM checks ORDER BY check_id ASC").fetchall()
-        ],
-        "sweeps": [
-            row_to_sweep(r)
-            for r in conn.execute("SELECT * FROM sweeps ORDER BY id ASC").fetchall()
-        ],
-        "action_items": [
-            row_to_action_item(r)
-            for r in conn.execute("SELECT * FROM action_items ORDER BY id ASC").fetchall()
-        ],
-        "check_runs": [
-            row_to_check_run(r)
-            for r in conn.execute("SELECT * FROM check_runs ORDER BY id ASC").fetchall()
-        ],
-    }
+    with read_tx(conn):
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "exported_at": utc_now(),
+            "charter": [
+                row_to_charter(r)
+                for r in conn.execute("SELECT * FROM charter ORDER BY host ASC").fetchall()
+            ],
+            "grants_holds": [
+                row_to_grant(r)
+                for r in conn.execute("SELECT * FROM grants_holds ORDER BY id ASC").fetchall()
+            ],
+            "checks": [
+                row_to_check(r)
+                for r in conn.execute("SELECT * FROM checks ORDER BY check_id ASC").fetchall()
+            ],
+            "sweeps": [
+                row_to_sweep(r)
+                for r in conn.execute("SELECT * FROM sweeps ORDER BY id ASC").fetchall()
+            ],
+            "action_items": [
+                row_to_action_item(r)
+                for r in conn.execute("SELECT * FROM action_items ORDER BY id ASC").fetchall()
+            ],
+            "check_runs": [
+                row_to_check_run(r)
+                for r in conn.execute("SELECT * FROM check_runs ORDER BY id ASC").fetchall()
+            ],
+        }
 
 
 def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str, int]:
@@ -362,11 +365,19 @@ def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str
         "action_items": 0,
         "check_runs": 0,
     }
-    with conn:
+    with write_tx(conn):
+        for table in ("charter", "grants_holds", "checks", "sweeps", "action_items", "check_runs"):
+            existing = conn.execute(f"SELECT COUNT(*) AS cnt FROM {table}").fetchone()
+            if existing is not None and int(existing["cnt"]) > 0:
+                raise LedgerError(
+                    f"Refusing to import into nonempty ledger (table {table!r} already has "
+                    f"{existing['cnt']} row(s)); target a fresh database path to avoid destructive overwrites",
+                    exit_code=2,
+                )
         for ch in payload.get("charter", []):
             conn.execute(
                 """
-                INSERT OR REPLACE INTO charter (
+                INSERT INTO charter (
                     host, owner_worktree_id, layers_json, base_cadence,
                     wake_handle, charter_ref, revision, updated_at
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -386,7 +397,7 @@ def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str
         for gr in payload.get("grants_holds", []):
             conn.execute(
                 """
-                INSERT OR REPLACE INTO grants_holds (
+                INSERT INTO grants_holds (
                     id, target_or_class, kind, verbatim_text, origin_ref,
                     created_at, updated_at, status, superseded_by
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -407,7 +418,7 @@ def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str
         for chk in payload.get("checks", []):
             conn.execute(
                 """
-                INSERT OR REPLACE INTO checks (
+                INSERT INTO checks (
                     check_id, layer, name, description, plugin_gate, os_gate, mode, tier,
                     base_interval_s, current_interval_s, min_interval_s, max_interval_s,
                     consecutive_passes, consecutive_failures, recovery_hold_remaining,
@@ -446,7 +457,7 @@ def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str
         for sw in payload.get("sweeps", []):
             conn.execute(
                 """
-                INSERT OR REPLACE INTO sweeps (
+                INSERT INTO sweeps (
                     id, at, host, checks_due, checks_run, checks_passed, checks_failed,
                     checks_unknown, open_action_items, healthy_streak, coverage_gaps_count, summary
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -470,7 +481,7 @@ def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str
         for act in payload.get("action_items", []):
             conn.execute(
                 """
-                INSERT OR REPLACE INTO action_items (
+                INSERT INTO action_items (
                     id, check_id, symptom_key, status, severity, first_seen_at, last_seen_at,
                     resolved_at, issue_url, dispatch_task_id, notified_at, owner,
                     assigned_agent, commission_status, evidence_ref, notes, transferred_to
@@ -500,7 +511,7 @@ def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str
         for rn in payload.get("check_runs", []):
             conn.execute(
                 """
-                INSERT OR REPLACE INTO check_runs (
+                INSERT INTO check_runs (
                     id, sweep_id, check_id, run_at, status, duration_ms,
                     summary, evidence_ref, action_item_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)

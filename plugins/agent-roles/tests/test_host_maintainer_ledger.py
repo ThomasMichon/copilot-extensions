@@ -375,3 +375,112 @@ def test_cli_renders_byte_capped_views_and_export_import_roundtrip(
         assert reports.export_ledger(conn2)["sweeps"][0]["healthy_streak"] == 0
     finally:
         conn2.close()
+
+
+def test_review_regressions_atomicity_clamping_streak_and_import_guard(tmp_path: Path) -> None:
+    # Tuple expected_type error formatting (no AttributeError on --layer base:null).
+    with pytest.raises(schema.LedgerError, match="dict or list"):
+        schema.parse_json_arg("--layer(base)", "null", (dict, list))
+
+    db = tmp_path / "regressions.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        # enabled: false without not_applicable_reason must fail for new check and overlay.
+        with pytest.raises(schema.LedgerError, match="not_applicable_reason"):
+            store.sync_checks(
+                conn,
+                [
+                    (
+                        "base",
+                        [
+                            {
+                                "check_id": "chk_a",
+                                "name": "Check A",
+                                "base_interval_s": 3600,
+                                "min_interval_s": 900,
+                                "max_interval_s": 43200,
+                                "enabled": False,
+                            }
+                        ],
+                    )
+                ],
+            )
+
+        store.sync_checks(
+            conn,
+            [
+                (
+                    "base",
+                    [
+                        {
+                            "check_id": "chk_a",
+                            "name": "Check A",
+                            "base_interval_s": 43200,
+                            "min_interval_s": 900,
+                            "max_interval_s": 43200,
+                        }
+                    ],
+                )
+            ],
+        )
+        with pytest.raises(schema.LedgerError, match="not_applicable_reason"):
+            store.sync_checks(
+                conn,
+                [
+                    ("base", [{"check_id": "chk_a", "name": "Check A", "base_interval_s": 43200, "min_interval_s": 900, "max_interval_s": 43200}]),
+                    ("knowledge", [{"check_id": "chk_a", "enabled": False}]),
+                ],
+            )
+
+        # Clamping current_interval_s recomputes next_due_at from last_run_at.
+        store.record_check_run(conn, check_id="chk_a", status="pass", run_at="2026-01-01T00:00:00Z")
+        before = store.list_checks(conn)[0]
+        assert before["next_due_at"] == "2026-01-01T12:00:00+00:00"
+        store.sync_checks(
+            conn,
+            [
+                ("base", [{"check_id": "chk_a", "name": "Check A", "base_interval_s": 3600, "min_interval_s": 900, "max_interval_s": 3600}]),
+            ],
+        )
+        after = store.list_checks(conn)[0]
+        assert after["current_interval_s"] == 3600
+        assert after["next_due_at"] == "2026-01-01T01:00:00+00:00"
+
+        # Failed run insert (invalid sweep_id FK) rolls back the opened action_item atomically.
+        with pytest.raises(schema.LedgerError):
+            store.record_check_run(
+                conn,
+                check_id="chk_a",
+                status="fail",
+                symptom_key="fk-rollback-test",
+                sweep_id=99999,
+            )
+        assert store.list_action_items(conn, status="all") == []
+
+        # Partial sweep (due=5, run=0) must NOT advance healthy_streak.
+        sw_partial = store.record_sweep(
+            conn,
+            host="host-a",
+            checks_due=5,
+            checks_run=0,
+            checks_passed=0,
+            checks_failed=0,
+        )
+        assert sw_partial["healthy_streak"] == 0
+        sw_full = store.record_sweep(
+            conn,
+            host="host-a",
+            checks_due=5,
+            checks_run=5,
+            checks_passed=5,
+            checks_failed=0,
+        )
+        assert sw_full["healthy_streak"] == 1
+
+        # Importing into a nonempty database refuses without modifying existing data.
+        exported = reports.export_ledger(conn)
+        with pytest.raises(schema.LedgerError, match="nonempty"):
+            reports.import_ledger(conn, exported)
+        assert len(store.list_checks(conn)) == 1
+    finally:
+        conn.close()
