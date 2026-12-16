@@ -72,7 +72,7 @@ Preserve error text privately and route a minimal neutral finding to its owner.
   locally or via `--ssh <alias>`, bounded <=5 min: binstub aliases across
   contexts, service readiness and post-update version convergence past grace
   while exempting drift-spanning session processes, read-only vault continuity,
-  dispatch/handoff health, bridge live-sessions vs local mux sessions,
+  dispatch/handoff health, active bridge conversations (`agent-bridge list --active --all-projects --json`) vs local mux sessions,
   disposable-Mux Picker TUI rendering/`MUX(?)` check, and launch-plan / opt-in
   prompt-free resume readiness). Adopter repositories may layer a thin adapter
   or additional local checks on top.

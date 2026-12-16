@@ -361,7 +361,7 @@ transient tunnel resets, errors), run
 over the last 10 minutes and hour, the last failure, and the newest attempts. It
 reads the shared ssh-manager's bounded, redacted dial log and never dials.
 Observe and steer it through agent-bridge
-(`live-sessions resolve`, `result`, `send`, `ui`). A detached launch keeps the
+(`show`, `read`, `result`, `send`, `ui`). A detached launch keeps the
 CodeSpace claim active; `--stop` settles it like any finished connection and
 deregisters the stopped session from the host bridge at once. When close-out
 continues on the box (for example `finalize` to recover its session state),

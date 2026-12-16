@@ -68,7 +68,7 @@ something is stuck, not the verdict's mere presence once. It also won't
 catch a task that simply never got a reservation at all, and `doctor` can
 still report "healthy" while the supervised lane itself has stalled. Use
 `agent-bridge status <session>` /
-`agent-bridge live-sessions` for ground truth on a
+`agent-bridge list --active --all-projects --json` for ground truth on a
 suspected-dead body instead of trusting a task's recorded status alone.
 
 ---

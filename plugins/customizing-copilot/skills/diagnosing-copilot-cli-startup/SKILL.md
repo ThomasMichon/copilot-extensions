@@ -127,15 +127,22 @@ when its timestamp and lifecycle effect explain the missing transition.
 
 ## 5. Use Agent Bridge as a differential
 
-Before stopping anything, inspect the live-session registry with the exact
-payload-local Agent Bridge command:
+Before stopping anything, inspect the unified conversation inventory with the
+exact payload-local Agent Bridge command:
 
 ```powershell
-agent-bridge --json live-sessions list
-agent-bridge --json live-sessions resolve --handle <session-or-worktree>
+agent-bridge list --active --all-projects --json
+agent-bridge show <session-or-worktree> --all-projects --json
 ```
 
-Record `status`, `turn_state`, `liveness`, `pid`, `cwd`, and `worktree_id`.
+Record `status`, `hosting`, `control`, `active`/`activity_reason`,
+`disposition.activity`, `controller`, `session_id`, and `worktree_id`. Because
+`list`/`show` omit registration-only process diagnostics (`pid`, `cwd`,
+`turn_state`, `liveness`), read the Bridge's read-only registration endpoint
+(`GET /api/v1/live-sessions/<session-id>`) for represented interactive CLI
+sessions before stopping anything (`agent-bridge status <session-id> --full
+--json` reads managed ACP sessions and cold storage, not represented-only live
+registrations).
 
 - A live registration can receive a bounded `--status-check`; do not send new
   work to a session whose startup state is unclear.

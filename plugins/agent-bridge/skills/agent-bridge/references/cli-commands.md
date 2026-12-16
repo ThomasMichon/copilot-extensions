@@ -6,19 +6,16 @@ Full command catalog for the `agent-bridge` CLI. See [SKILL.md](../SKILL.md)
 for the overview, when to use the bridge vs internal sub-agents, and common
 patterns. Client commands connect to the local agent-bridge HTTP API; the service
 must be running (the `start` management operation). `version`, including its
-contract-disclosure mode, is local and needs no daemon.
-
-`agent-bridge` is a logical command name throughout this reference. Replace each
-leading token with the exact `argv[0]` from the agent-bridge session command
-catalog; never resolve it through ambient `PATH`.
+contract-disclosure mode, and `config session-mode` are local and need no daemon.
 
 ## Contents
+- Conversation Inventory & Discovery (`list`, `show`, `potential-targets`, `targets`)
 - List Available Agents / Machines
-- Send a Prompt to an Agent (sync / async, sessions, timeouts)
-- Session management
-- Detached CLI-mode session on a CodeSpace; browser view (`ui`)
-- Config (adopt / show)
-- Service control
+- Observe One Exact Conversation (`read`, `wait`, `feed`)
+- Send a Prompt to an Agent (sync / async, sessions, timeouts, `--key`, `--dry-run`)
+- Create a Fresh Session / Detached CLI-mode session; browser view (`ui`)
+- Session management (`sessions`, `status`, `attention`, `stop`, `resume`, `end`, `gc`)
+- Service control & Config (adopt / show / validate / migrate / session-mode)
 
 ---
 ## CLI Commands
@@ -34,6 +31,38 @@ receiver-local notice coverage remain explicit unknowns.
 
 The service must be running (the `start` management operation) for HTTP client
 commands to work. Local version/contract disclosure does not contact it.
+
+### Conversation Inventory & Discovery (`list`, `show`, `potential-targets`)
+
+`list` and `show` are the canonical unified inventory commands across both CLI
+and ACP conversations (replacing the retired `agent-bridge live-sessions`
+listing and resolve commands):
+
+```bash
+# Active conversations across all projects on this host
+agent-bridge list --active --all-projects --json
+
+# Active conversations across the fleet (this host + configured remote hosts)
+agent-bridge list --active --fleet --json
+
+# Project-scoped roster (defaults to current directory's project)
+agent-bridge --project <repo> list --json
+agent-bridge list --project <repo> --status <state> --live --archived --json
+agent-bridge list --host <host> --json
+agent-bridge list --fleet --exclude-host <other-host> --json
+
+# Inspect one exact conversation by session ID or worktree handle
+agent-bridge show <target> --all-projects --json
+agent-bridge show <target> --project <repo> --host <host> --json
+
+# Cached placements, including sessionless workspaces (requires contract v1)
+agent-bridge potential-targets --all-projects --json
+```
+
+`list`, `show`, and `potential-targets` accept `--project`/`-p`, `--all-projects`,
+`--machine`, `--namespace`, and trailing `--json`. `list` and `show` accept
+repeatable `--host`; `list` also supports `--active`, `--live`, `--status`,
+`--fleet`, `--archived`, and `--exclude-host`.
 
 ### List Available Agents
 
@@ -297,7 +326,9 @@ The session is an ordinary **live session** from then on -- observe and steer it
 with bounded reads instead of streaming its transcript into your context:
 
 ```bash
-agent-bridge --json live-sessions resolve --handle <sid>   # status, liveness, turn_state, latest_progress
+agent-bridge show <sid> --all-projects --json                # unified inventory: status, hosting, control, active, activity_reason, disposition.activity, controller, route
+agent-bridge list --active --all-projects --json             # active conversations on this host
+agent-bridge list --active --fleet --json                    # active conversations across the fleet
 agent-bridge result <sid> --json --max-items 5 --max-text-chars 2000 [--position <p>]
 agent-bridge send <sid> "focus on the failing test first" --json  # immediate admission receipt
 agent-bridge send <sid> "check the next test step" --steer --no-wait  # join the running turn at its next step
@@ -396,9 +427,18 @@ the skill for the cause.
 ### Session Management
 
 ```bash
-# List all sessions (includes CONTEXT column showing usage %)
+# List all sessions (includes CONTEXT column showing usage %; supports --format table|json|jsonl)
 agent-bridge sessions
-agent-bridge sessions --status idle
+agent-bridge sessions --status idle --format jsonl
+
+# Stream structured turn events as NDJSON, JSON, or table
+agent-bridge feed <session-id> [--after <id>] [--limit <n>] [--follow] [--format jsonl]
+
+# Preview exact or legacy lifecycle/prompt plans without executing side effects
+agent-bridge send <session-id> "prompt" --key <idempotency-key> --dry-run
+agent-bridge create <agent-name> "prompt" --dry-run
+agent-bridge stop <session-id> [--bridge] [--reap-host] --dry-run
+agent-bridge end <session-id> [--bridge] [--if-idle] --dry-run
 
 # Check context window usage for a session
 agent-bridge session-usage <session-id>
@@ -870,13 +910,17 @@ agent-bridge config show
 agent-bridge --json config show
 
 # Add/update a topology profile for a repo
-agent-bridge config adopt --repo /path/to/repo --profile multi-machine system
+agent-bridge config adopt --repo /path/to/repo --profile my-profile
 
 # Remove a topology profile
 agent-bridge config remove my-profile
 
-# Validate config (checks file paths, topology completeness)
+# Validate or migrate config (checks file paths, topology completeness, schema)
 agent-bridge config validate
+agent-bridge config migrate
+
+# Read or set offline new-session mode preference (acp / cli)
+agent-bridge config session-mode --json
 ```
 
 Explicit `--machines-yaml` and `--agents-config` arguments remain exact even

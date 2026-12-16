@@ -7,16 +7,41 @@ from contextlib import contextmanager
 import json
 import math
 import os
+import sys
 import threading
 import time
 from pathlib import Path
 from typing import Any, cast
+
+from .windows_replace_retry import replace_with_retry
 
 _STATUS_WRITE_LOCK = threading.Lock()
 _STATUS_PROCESS_START_LOCK = threading.Lock()
 _STATUS_PROCESS_START_PID: int | None = None
 _STATUS_PROCESS_START_PROVIDER: Callable[[int], str | None] | None = None
 _STATUS_PROCESS_START_TOKEN: str | None = None
+_STATUS_REPLACE_ATTEMPTS = 8
+_STATUS_REPLACE_BACKOFF_SECONDS = 0.025
+
+
+def _atomic_write_text(path: Path, text: str, *, pid: int) -> None:
+    """Write ``text`` via a same-directory temp file and Windows-safe atomic replace."""
+    temporary = path.with_suffix(f".{pid}.tmp")
+    created = False
+    try:
+        with temporary.open("w", encoding="utf-8") as stream:
+            created = True
+            stream.write(text)
+        replace_with_retry(
+            temporary,
+            path,
+            attempts=_STATUS_REPLACE_ATTEMPTS,
+            backoff_seconds=_STATUS_REPLACE_BACKOFF_SECONDS,
+        )
+        created = False
+    finally:
+        if created:
+            temporary.unlink(missing_ok=True)
 
 
 @contextmanager
@@ -65,9 +90,7 @@ def write_runtime_status(
             "completed_at": payload["updated_at"], "generation": payload["generation"],
             "runtime_version": __version__,
         }
-        temporary = path.with_suffix(f".{os.getpid()}.tmp")
-        temporary.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(temporary, path)
+        _atomic_write_text(path, json.dumps(payload), pid=os.getpid())
 
 
 def status_process_start_token(pid: int) -> str | None:
@@ -139,9 +162,7 @@ def write_cycle_start(
                 payload["first_cycle_failed"] = True
             elif type(payload.get("first_cycle_failed")) is not bool:
                 payload["first_cycle_failed"] = "completed_cycle" not in payload
-        temporary = path.with_suffix(f".{pid}.tmp")
-        temporary.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(temporary, path)
+        _atomic_write_text(path, json.dumps(payload), pid=pid)
 
 
 def completed_cycle_ready(payload: dict[str, Any]) -> bool:
@@ -246,9 +267,7 @@ def write_cycle_failure(
             raise RuntimeError("supervisor progress cycle is superseded")
         payload["cycle_state"] = "failed"
         payload["first_cycle_failed"] = "completed_cycle" not in payload
-        temporary = path.with_suffix(f".{pid}.tmp")
-        temporary.write_text(json.dumps(payload, allow_nan=False), encoding="utf-8")
-        os.replace(temporary, path)
+        _atomic_write_text(path, json.dumps(payload, allow_nan=False), pid=pid)
 
 
 def runtime_status_path(scope: str, *, directory: Path | None = None) -> Path:
@@ -258,9 +277,44 @@ def runtime_status_path(scope: str, *, directory: Path | None = None) -> Path:
     return lock_path_for(run_dir() if directory is None else directory, scope).with_suffix(".status.json")
 
 
+def _read_text_shared(path: Path) -> str:
+    """Read UTF-8 text while permitting concurrent Windows atomic replacement."""
+    if sys.platform != "win32":
+        return path.read_text(encoding="utf-8")
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p,
+        wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+    ]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    # GENERIC_READ (0x80000000), FILE_SHARE_READ|WRITE|DELETE (7), OPEN_EXISTING (3), NORMAL (0x80)
+    handle = kernel.CreateFileW(str(path), 0x80000000, 7, None, 3, 0x80, None)
+    invalid = ctypes.c_void_p(-1).value
+    if handle is None or handle == invalid:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY | os.O_NOINHERIT)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
+    try:
+        stream = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
+        return stream.read().decode("utf-8")
+
+
 def read_status(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = json.loads(_read_text_shared(path))
     except FileNotFoundError:
         return None, None
     except OSError:
@@ -289,6 +343,4 @@ def write_progress(
         ):
             raise RuntimeError("supervisor progress generation is superseded")
         payload["progress"] = {**progress, "generation": generation}
-        temporary = path.with_suffix(f".{pid}.tmp")
-        temporary.write_text(json.dumps(payload), encoding="utf-8")
-        os.replace(temporary, path)
+        _atomic_write_text(path, json.dumps(payload), pid=pid)
