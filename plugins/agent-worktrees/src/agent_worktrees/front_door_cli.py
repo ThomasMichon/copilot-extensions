@@ -297,6 +297,37 @@ def _resolve_project_checkout(project: str) -> Path | None:
     return candidate if candidate.is_dir() else None
 
 
+def _sibling_command(stub: Path, forwarded: list[str]) -> list[str]:
+    if sys.platform == "win32":
+        pwsh = shutil.which("pwsh") or shutil.which("powershell") or "pwsh"
+        return [pwsh, "-NoProfile", "-NoLogo", "-File", str(stub), *forwarded]
+    return [str(stub), *forwarded]
+
+
+def _pull_requests_supports_project(stub: Path, env: dict[str, str]) -> bool:
+    """Return True iff the selected ``agent-pull-requests`` runtime advertises
+    top-level ``--project`` support in its ``--help`` output."""
+    import re as _re
+
+    probe_env = dict(env)
+    probe_env.pop("AGENT_WORKTREES_PROJECT_ROUTED", None)
+    try:
+        done = subprocess.run(
+            _sibling_command(stub, ["--help"]),
+            capture_output=True,
+            text=True,
+            timeout=15,
+            stdin=subprocess.DEVNULL,
+            env=probe_env,
+            **no_window_kwargs(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if done.returncode != 0:
+        return False
+    return bool(_re.search(r"(?:^|[\s,\[\(])--project(?:$|[\s=\],\)])", done.stdout or ""))
+
+
 def _route_to_sibling_plugin(slug: str, project: str | None, rest: list[str]) -> int:
     """Re-dispatch ``<repo> <slug> …`` to the ``agent-<slug>`` binstub,
     project-pinned when a project is known. Returns the child's exit code."""
@@ -353,17 +384,29 @@ def _route_to_sibling_plugin(slug: str, project: str | None, rest: list[str]) ->
         worktree = _core_helper("_caller_project_worktree", _caller_project_worktree)(resolved)
         cwd = str(worktree or resolved)
         child_env.pop("AGENT_WORKTREES_PROJECT_ROUTED", None)
+    elif project and slug == "pull-requests":
+        supports_project = _core_helper(
+            "_pull_requests_supports_project", _pull_requests_supports_project
+        )(stub, child_env)
+        if not supports_project:
+            print(
+                "  \u2717 Repository-scoped 'pull-requests' requires an "
+                "agent-pull-requests runtime with --project support.\n"
+                "  \u2717 Update agent-pull-requests (or invoke "
+                "'agent-pull-requests ...' directly without project routing); "
+                "project scope was not dropped.",
+                file=sys.stderr,
+            )
+            return 2
+        forwarded += ["--project", project]
+        child_env["AGENT_WORKTREES_PROJECT_ROUTED"] = "1"
     elif project and slug in _PROJECT_ARG_SLUGS:
         forwarded += ["--project", project]
         child_env["AGENT_WORKTREES_PROJECT_ROUTED"] = "1"
     else:
         child_env.pop("AGENT_WORKTREES_PROJECT_ROUTED", None)
     forwarded += list(rest)
-    if sys.platform == "win32":
-        pwsh = shutil.which("pwsh") or shutil.which("powershell") or "pwsh"
-        cmd = [pwsh, "-NoProfile", "-NoLogo", "-File", str(stub), *forwarded]
-    else:
-        cmd = [str(stub), *forwarded]
+    cmd = _sibling_command(stub, forwarded)
     result = subprocess.run(cmd, env=child_env, cwd=cwd).returncode
     if project and slug == "vault" and result in (2, 3):
         print(

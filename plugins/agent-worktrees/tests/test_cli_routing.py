@@ -1096,6 +1096,7 @@ def test_route_to_sibling_pull_requests_forwards_project_and_preserves_cwd(
     stub = tmp_path / "agent-pull-requests.ps1"
     stub.write_text("", encoding="utf-8")
     monkeypatch.setattr(m, "_sibling_binstub", lambda slug: stub)
+    monkeypatch.setattr(_fdc, "_pull_requests_supports_project", lambda _stub, _env: True)
     seen: _ProcessCapture = {}
 
     class _R:
@@ -1115,6 +1116,105 @@ def test_route_to_sibling_pull_requests_forwards_project_and_preserves_cwd(
     cmd = [str(c) for c in seen["cmd"]]
     assert "--project" in cmd and "demo" in cmd
     assert cmd[-3:] == ["create", "--body-file", "body.md"]
+
+
+def _write_fake_pull_requests_stub(
+    tmp_path: Path, *, supports_project: bool, receipt_path: Path,
+) -> Path:
+    script = tmp_path / "fake_apr.py"
+    project_line = (
+        'parser.add_argument("-p", "--project", default=None)\n' if supports_project else ""
+    )
+    script.write_text(
+        "import argparse, json, os, sys\n"
+        "parser = argparse.ArgumentParser(prog='agent-pull-requests')\n"
+        "parser.add_argument('--version', action='version', version='agent-pull-requests 0.1.0')\n"
+        f"{project_line}"
+        "sub = parser.add_subparsers(dest='command', required=True)\n"
+        "st = sub.add_parser('status')\n"
+        "st.add_argument('--repo', required=True)\n"
+        "st.add_argument('--number', type=int, required=True)\n"
+        "st.add_argument('--json', action='store_true')\n"
+        "args = parser.parse_args()\n"
+        f"with open({str(receipt_path)!r}, 'w', encoding='utf-8') as f:\n"
+        "    json.dump({'cwd': os.getcwd(), 'project': getattr(args, 'project', None), "
+        "'repo': args.repo, 'number': args.number, "
+        "'routed': os.environ.get('AGENT_WORKTREES_PROJECT_ROUTED')}, f)\n",
+        encoding="utf-8",
+    )
+    if sys.platform == "win32":
+        if not (shutil.which("pwsh") or shutil.which("powershell")):
+            pytest.skip("native PowerShell is unavailable")
+        stub = tmp_path / "agent-pull-requests.ps1"
+        py_esc = str(sys.executable).replace("'", "''")
+        sc_esc = str(script).replace("'", "''")
+        stub.write_text(
+            f"& '{py_esc}' '{sc_esc}' @args\nexit $LASTEXITCODE\n",
+            encoding="utf-8",
+        )
+    else:
+        stub = tmp_path / "agent-pull-requests"
+        stub.write_text(
+            f"#!/bin/sh\nexec {shlex.quote(sys.executable)} {shlex.quote(str(script))} \"$@\"\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+    return stub
+
+
+def test_pull_requests_router_refuses_legacy_runtime_without_dropping_project(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A pre-#16500 agent-pull-requests runtime lacks top-level --project.
+    Project-pinned routing refuses with an upgrade message instead of dropping
+    project scope, while bare cwd-addressed invocations still work."""
+    receipt = tmp_path / "receipt.json"
+    stub = _write_fake_pull_requests_stub(tmp_path, supports_project=False, receipt_path=receipt)
+    monkeypatch.setattr(m, "_sibling_binstub", lambda slug: stub)
+
+    rc = m.main([
+        "--project", "demo", "pull-requests", "status",
+        "--repo", "owner/repo", "--number", "7", "--json",
+    ])
+    assert rc == 2
+    assert not receipt.exists()
+    err = capsys.readouterr().err
+    assert "Update agent-pull-requests" in err
+    assert "project scope was not dropped" in err
+
+    # Unpinned invocation requires no --project support and succeeds against the same legacy stub.
+    rc_unpinned = m.main([
+        "pull-requests", "status", "--repo", "owner/repo", "--number", "7", "--json",
+    ])
+    assert rc_unpinned == 0
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    assert payload["project"] is None
+    assert payload["repo"] == "owner/repo"
+    assert payload["number"] == 7
+    assert payload["routed"] is None
+
+
+def test_pull_requests_router_forwards_project_to_capable_runtime(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    caller = tmp_path / "caller-worktree"
+    caller.mkdir()
+    receipt = tmp_path / "receipt.json"
+    stub = _write_fake_pull_requests_stub(tmp_path, supports_project=True, receipt_path=receipt)
+    monkeypatch.chdir(caller)
+    monkeypatch.setattr(m, "_sibling_binstub", lambda slug: stub)
+
+    rc = m.main([
+        "--project", "demo", "pull-requests", "status",
+        "--repo", "owner/repo", "--number", "7", "--json",
+    ])
+    assert rc == 0
+    payload = json.loads(receipt.read_text(encoding="utf-8"))
+    assert Path(payload["cwd"]) == caller
+    assert payload["project"] == "demo"
+    assert payload["repo"] == "owner/repo"
+    assert payload["number"] == 7
+    assert payload["routed"] == "1"
 
 
 def test_picker_status_reports_manager_availability(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
