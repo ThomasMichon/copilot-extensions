@@ -152,6 +152,51 @@ def is_retire_requested(
     return True
 
 
+def wait_with_retire_check(
+    run_dir: Path,
+    timeout: float,
+    *,
+    event_wake: object | None,
+    sleep: Callable[[float], None],
+    slice_s: float = 1.0,
+) -> bool:
+    """Wait up to ``timeout`` seconds, waking on event or cooperative retirement."""
+    wait_fn = getattr(event_wake, "wait", None) if event_wake is not None else None
+    if callable(wait_fn):
+        if timeout <= slice_s:
+            if is_retire_requested(run_dir):
+                raise KeyboardInterrupt("supervisor retirement requested")
+            return bool(wait_fn(timeout))
+        remaining = timeout
+        while remaining > 0:
+            if is_retire_requested(run_dir):
+                raise KeyboardInterrupt("supervisor retirement requested")
+            step = min(slice_s, remaining)
+            if wait_fn(step):
+                return True
+            remaining -= step
+        return False
+    if sleep is time.sleep and timeout > slice_s:
+        remaining = timeout
+        while remaining > 0:
+            if is_retire_requested(run_dir):
+                raise KeyboardInterrupt("supervisor retirement requested")
+            step = min(slice_s, remaining)
+            sleep(step)
+            remaining -= step
+        return False
+    sleep(timeout)
+    return False
+
+
+def consume_retire_request(run_dir: Path, pid: int | None = None) -> bool:
+    """Return ``True`` and clear the sentinel when retirement is requested for ``pid``."""
+    if not is_retire_requested(run_dir, pid):
+        return False
+    clear_retire_request(run_dir, pid)
+    return True
+
+
 def clear_retire_request(run_dir: Path, pid: int | None = None) -> None:
     """Best-effort remove the retirement request file for ``pid``."""
     target_pid = os.getpid() if pid is None else int(pid)
