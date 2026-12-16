@@ -768,3 +768,20 @@ Write-Output "ELAPSED_MS:$($sw.ElapsedMilliseconds)"
     # Comfortably under the holder's 25s sleep and under the 20s default
     # lock timeout -- proves the lock was never actually acquired for this.
     assert elapsed_ms < 10_000, f"took {elapsed_ms}ms -- blocked behind the held lock"
+
+
+def test_install_pkg_scopes_process_cwd_to_build_snapshot_and_restores() -> None:
+    """When Install-Runtime builds from $BuildSrcDir while the caller process
+    CWD is a staged payload or unrelated repository with its own pyproject.toml,
+    $installPkg must switch the process CWD to $BuildSrcDir for dependency
+    policy resolution and restore the original CWD in its finally block."""
+    text = _INSTALL_PS1.read_text(encoding="utf-8")
+    block = text.split("$installPkg = {", 1)[1].split("$mcpResult = & $installPkg", 1)[0]
+    assert "$savedBuildCwd = [IO.Directory]::GetCurrentDirectory()" in block
+    assert "[IO.Directory]::SetCurrentDirectory($BuildSrcDir)" in block
+    assert "[IO.Directory]::SetCurrentDirectory($savedBuildCwd)" in block
+    assert block.index("SetCurrentDirectory($BuildSrcDir)") < block.index(
+        "Invoke-UvPipInstallResilient"
+    )
+    assert block.index("finally {") < block.index("SetCurrentDirectory($savedBuildCwd)")
+

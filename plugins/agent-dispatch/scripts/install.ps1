@@ -2380,7 +2380,12 @@ function Install-Runtime {
         # way on POSIX and crash-looped a production daemon for ~8h; the
         # Windows path had the identical gap.
         & $scrubArtifacts
+        $savedBuildCwd = [IO.Directory]::GetCurrentDirectory()
         try {
+            # Set process CWD to $BuildSrcDir so installer_dependency_policy.py
+            # resolves pyproject.toml inside the snapshot's trusted root rather
+            # than a staged $PluginDir or unrelated caller repository.
+            [IO.Directory]::SetCurrentDirectory($BuildSrcDir)
             if ($UvCommand) {
                 $refreshFlags = @()
                 foreach ($pkg in $StaleCacheRefreshPackages) {
@@ -2406,6 +2411,7 @@ function Install-Runtime {
             }
             [pscustomobject]@{ Code = $LASTEXITCODE; Output = $out }
         } finally {
+            [IO.Directory]::SetCurrentDirectory($savedBuildCwd)
             & $scrubArtifacts
         }
     }
