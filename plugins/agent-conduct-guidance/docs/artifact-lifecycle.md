@@ -7,7 +7,8 @@ This is the generic agent procedure, not a new storage service or claims API.
 
 | Class | Default home | Responsibility |
 |-------|--------------|----------------|
-| Disposable scratch | Private, worktree/task-stamped allocation under the resolved scratch root (or native session state `session_artifacts` / session `files/` for lightweight transient working notes, prompt copies, and handoff/assignment briefs) | Consume and clean as work progresses; otherwise record an explicit disposition; never drop loose `notes/` in a worktree |
+| Disposable scratch | Private, worktree/task-stamped allocation under the resolved scratch root outside any checkout | Consume and clean as work progresses; otherwise record an explicit disposition; never drop loose `notes/` in a worktree |
+| Session-local working state | Native session state (`session_artifacts` / session `files/`) when its retention and sharing policy permits the content (session sync may archive session `files/`), or the owning handoff framework's store for handoff briefs | Keep lightweight transient notes and prompt copies out of checkouts; leave framework-owned handoff briefs under their session or handoff owner's retention and cleanup lifecycle rather than deleting them as disposable scratch |
 | Execution history | Owner-resolved worktree-data home, or actual session state for session-specific records | Preserve agendas, execution plans and journals independently of a checkout |
 | Durable knowledge | Timestamped folder (for example `<YYYY-MM-DD>-<topic>/` or a dated directory) or structured canonical effort folder (`docs/` or `journal/`) in the user's knowledge repository | Commit and publish text and bounded graphics through that repository's normal flow |
 | User deliverable | Segmented user-managed OneDrive or Downloads destination | Verify delivery, close the producing obligation and retain a history receipt |
@@ -17,11 +18,13 @@ Never create disorganized ad hoc `notes/` directories or loose untracked
 working files (such as `notes/*.md`, prompt copies, or one-off assignment or
 handoff briefs) inside a git repository or knowledge worktree. Untracked ad hoc
 notes pollute the checkout and block `finalize` on dirty untracked files.
-Transient working notes and briefs belong in native session state
-(`session_artifacts` / session `files/`) or the task's timestamped scratch
-subfolder (`using-scratch-space`); durable notes belong in a timestamped folder
-or structured effort folder (`docs/`/`journal/`) in the knowledge repository
-and land via its normal commit/PR flow.
+Transient working notes and prompt copies belong in native session state
+(`session_artifacts` / session `files/`) only when its retention and sharing
+policy permits the content, or otherwise in the task's timestamped scratch
+subfolder (`using-scratch-space`) outside any checkout; framework-owned handoff
+briefs stay under their owning framework's retention lifecycle; durable notes
+belong in a timestamped folder or structured effort folder (`docs/`/`journal/`)
+in the knowledge repository and land via its normal commit/PR flow.
 
 Reference prototype source can accompany an effort; a usable report, mockup or
 presentation belongs in user-managed storage. An ongoing source project belongs

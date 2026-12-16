@@ -37,11 +37,17 @@ Route each class to its real home before writing:
   or a dated directory) or a **structured effort folder** (`docs/` or
   `journal/`), and commit/PR them through that repository's normal publication
   flow.
-- **Transient working notes, prompt copies, and handoff/assignment briefs**:
+- **Transient working notes, prompt copies, and assignment briefs**:
   keep lightweight session-local notes in **native session state**
-  (`session_artifacts` or the session's private `files/` folder), or write them
-  into this task's **owner-stamped, timestamped scratch subfolder** below —
-  never as loose `notes/` inside a worktree checkout.
+  (`session_artifacts` or the session's private `files/` folder) only when the
+  session's retention and sharing policy permits the content (when session sync
+  is enabled, Agent Logger can copy session `files/` to a shared archive; keep
+  local-only or sensitive material out of session state), or write them into
+  this task's **owner-stamped, timestamped scratch subfolder** outside any
+  checkout below — never as loose `notes/` inside a worktree checkout. Leave
+  framework-owned handoff briefs under their owning session or handoff
+  framework's location and retention lifecycle rather than treating them as
+  disposable task scratch.
 
 A file written directly at a filesystem/drive root (`C:\`, `D:\`, `/`, `~`)
 with no enclosing structure gives nobody -- a human glancing at the root, or a
@@ -64,10 +70,13 @@ symlinked, or overly permissive directory as the OS-temp fallback is.
 
 1. **`AGENT_SCRATCH_ROOT` environment variable**, if set -- an operator's or
    session's explicit choice. **The value itself is the scratch root** --
-   create it as-is if it doesn't exist yet (don't second-guess its
-   location, and don't add any extra subfolder beneath it), but still
-   verify its ownership and effective permissions before writing anything
-   sensitive into it, using the same checks described under step 3; an
+   verify that it sits **outside** any git repository or knowledge worktree
+   checkout (if an explicit override points inside a checkout, report the
+   conflict instead of writing untracked scratch files there that would dirty
+   the tree and block `finalize`), create it as-is if it doesn't exist yet
+   (don't second-guess its location, and don't add any extra subfolder beneath
+   it), and verify its ownership and effective permissions before writing
+   anything sensitive into it, using the same checks described under step 3; an
    operator-set variable is not automatically private.
 2. **A machine-local convention the current context already resolves**, if
    one is available and documented for this environment (e.g. a harness's
@@ -271,11 +280,14 @@ scratch root or another owner's siblings.
 ## Never stage checkouts, builds, or sensitive data in session state
 
 Native session state (`session_artifacts` and the session's private `files/`
-folder) is an appropriate home for lightweight transient working notes, prompt
-copies, and framework-managed handoff briefs, but it is **not** a
-general-purpose scratch root. Do not clone or check out a repository into it,
-run a build inside it, or extract PII, secrets, or other sensitive data into it
--- those belong in an approved scratch location (resolved above) instead. If a
+folder) is an appropriate home for lightweight transient working notes and
+prompt copies only when the session's retention and sharing policy permits the
+content (session sync can copy session `files/` into an archive), and for
+framework-managed handoff briefs kept under their owning framework's retention
+lifecycle. It is **not** a general-purpose scratch root. Do not clone or check
+out a repository into it, run a build inside it, or extract PII, secrets, or
+other sensitive or local-only data into it -- those belong in an approved
+scratch location outside any checkout (resolved above) instead. If a
 task genuinely needs an ongoing, reusable checkout of another repository, that
 is a sign it should become a tracked, registered repository rather than a
 disposable scratch artifact: ask the operator to register it as a related
@@ -285,17 +297,19 @@ than quietly growing a throwaway checkout inside session state.
 
 ## Boundaries
 
-- Applies to ad hoc working files outside committed repository structure,
-  including transient notes, prompt copies, and assignment/handoff briefs that
-  must never be dropped as loose `notes/` inside a repository or knowledge
-  worktree. A file that legitimately belongs in version control (source code, a
-  test fixture, a repo-declared build output, or durable notes filed in a
+- Applies to ad hoc working files outside repository-defined structure,
+  including transient notes, prompt copies, and assignment briefs that must
+  never be dropped as loose `notes/` inside a repository or knowledge worktree.
+  Repository-defined files -- source code, test fixtures, repo-declared build
+  outputs (whether tracked or gitignored), and durable notes filed in a
   timestamped folder or structured effort `docs/`/`journal/` and published via
-  repo flow) gets that normal repo-relative path instead.
+  repo flow -- keep their normal repo-relative paths instead.
 - Not a replacement for native session state (`session_artifacts` / session
   `files/`) when that is the more natural home for lightweight transient notes
-  or an artifact the session framework already manages (e.g. a context-handoff
-  brief) -- use that mechanism's own conventions first when one already applies.
+  permitted by the session's sharing policy, or for an artifact the session
+  framework already manages (e.g. a context-handoff brief) -- leave
+  framework-owned handoff briefs under their own owner's location and
+  retention lifecycle.
 - Does not cover a package manager's or tool's own cache/data directories
   (those have their own configuration surface, e.g. `UV_CACHE_DIR`,
   `npm config get cache`) -- this skill is about an agent's own ad hoc

@@ -20,7 +20,21 @@ commands below.
 shared capability; its bound knowledge repo contains personal state. Never
 hardcode either checkout and never fall back to writing state in the harness.
 
+## Route transient notes before resolving knowledge binding
+
+Only durable personal state requires a bound knowledge repository. Keep
+transient working notes, prompt copies, and one-off assignment briefs out of
+repositories and knowledge worktrees altogether: place them in native session
+state (`session_artifacts` / session `files/`, when its retention and sharing
+policy permits the content) or in a timestamped scratch folder outside any
+checkout (`using-scratch-space`), without requiring knowledge-repo binding or
+setup. Leave framework-owned handoff briefs under their owning framework's
+location and retention lifecycle.
+
 ## Resolve binding and writable workspace
+
+Follow these steps when the write is durable personal state that belongs in
+the knowledge repository:
 
 1. Run `state-root --json`.
    - `bound: false` with an empty `repo` means no knowledge repo is configured.
@@ -43,11 +57,6 @@ hardcode either checkout and never fall back to writing state in the harness.
 | Shared harness instructions, topology, skills, agents, plugins, docs | harness worktree |
 | Efforts, logs, durable notes (in a timestamped folder or structured effort `docs/`/`journal/`), weekly updates, personal visions, artifacts, preferences, personal plugins, ambiguous/rootless durable writes | knowledge worktree (commit/PR via repo flow; never loose untracked `notes/`) |
 | Product code/configuration | resolved product repo |
-
-Keep transient working notes, prompt copies, and one-off assignment/handoff
-briefs in native session state (`session_artifacts` / session `files/`) or a
-timestamped scratch folder (`using-scratch-space`), never as disorganized
-`notes/` inside a repository or knowledge worktree.
 
 For another repo, run `related resolve <name>` and honor its management class,
 locus, and delegate. A target may be local, on another machine, in a CodeSpace,
