@@ -27,9 +27,12 @@ This plugin replaces the author-side PR command surface formerly housed under
 - **Canonical author surface:** `create`, `push`, `update` (including `--push`),
   `list`, `status`, `checks`, `wait`, `cursor`, `merge`, `ready`, `nudge`,
   `complete`, `diff`, `threads`, `comment`, `review`, `abandon`, `set`,
-  `research`, `bar`, and `rounds` work both inside a tracked worktree (omitting
-  `--repo`/`--number`) and for explicit `--repo owner/repo` targets, and are
-  reachable via `<repo> pull-requests <verb>` through project binstubs.
+  `research`, `bar`, and `rounds` are reachable via `agent-pull-requests <verb>`
+  and `<repo> pull-requests <verb>` through project binstubs. Targeting
+  requirements are verb-specific (for example, `list` always requires `--repo`,
+  `set` operates only on the active tracked worktree, and cross-repo `push`
+  requires pinned workspace arguments) — see [docs/cli-reference.md](docs/cli-reference.md)
+  and [docs/author-operations.md](docs/author-operations.md) for per-verb flags.
 - **Backward compatibility:** legacy `agent-worktrees` PR verbs (`create-pr`,
   `pr-status`, `pr-watch`, `pr-merge`, etc.) remain available as deprecated
   aliases that emit a suppressible stderr notice; internal peer calls from

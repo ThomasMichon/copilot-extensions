@@ -87,7 +87,7 @@ agent-worktrees finalize --json
 | Verb | Purpose |
 |------|---------|
 | `create` | Open a PR from the current worktree (`--title`, `--body`/`--body-file`, `--draft`, `--new`, `--no-open`, `--dry-run`) or cross-repo (`--repo`, `--head`, `--base`, `--key`) |
-| `push` | Push local feedback/rebase commits to the active worktree's open PR branch (`--rewrite-pr`, `--dry-run`) |
+| `push` | Push local feedback/rebase commits to the active worktree's open PR branch (`--title`, `--dry-run`) |
 | `update` | Update PR title/body metadata (and push commits in one call with `--push`) |
 | `status` | One-shot live PR state, verdict, mergeability, checks, and effective flow profile (`--all`, `--no-live`, `--threads`, `--resolve-threads`, `--format table\|json\|jsonl`) |
 | `checks` | List CI check runs and commit statuses (`--format table\|json\|jsonl`) |
