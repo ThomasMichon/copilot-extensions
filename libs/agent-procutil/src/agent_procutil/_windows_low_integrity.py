@@ -605,6 +605,8 @@ def _cleanup_spawned_handles(
     process_handle: int,
     fds: tuple[int | None, int | None, int | None],
     job: JobHandle,
+    *,
+    join_threads: Sequence[threading.Thread] = (),
 ) -> None:
     """Terminate an unreturned low-integrity child and release all native handles."""
     kernel, _ = _win32()
@@ -621,15 +623,46 @@ def _cleanup_spawned_handles(
                 except OSError:
                     pass
         job.close()
+        for worker in join_threads:
+            worker.join(timeout=2.0)
 
 
-async def _await_shielded(task: asyncio.Task[Any]) -> Any:
-    while not task.done():
-        try:
-            await asyncio.shield(task)
-        except asyncio.CancelledError:
-            continue
-    return task.result()
+async def _run_cleanup_off_loop(
+    loop: asyncio.AbstractEventLoop,
+    process_handle: int,
+    fds: tuple[int | None, int | None, int | None],
+    job: JobHandle,
+    *,
+    join_threads: Sequence[threading.Thread] = (),
+) -> None:
+    """Run native cleanup off the event loop while guaranteeing execution on shutdown."""
+    lock = threading.Lock()
+    started = False
+
+    def _do_cleanup() -> None:
+        nonlocal started
+        with lock:
+            if started:
+                return
+            started = True
+        if join_threads:
+            _cleanup_spawned_handles(process_handle, fds, job, join_threads=join_threads)
+        else:
+            _cleanup_spawned_handles(process_handle, fds, job)
+
+    if loop.is_closed():
+        _do_cleanup()
+        return
+    future = loop.run_in_executor(None, _do_cleanup)
+    try:
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+    finally:
+        if future.cancelled():
+            _do_cleanup()
 
 
 async def spawn_async(
@@ -706,18 +739,13 @@ async def spawn_async(
             with owner_lock:
                 owned = spawned_result.pop() if spawned_result else None
         if owned is not None:
-            if loop.is_closed():
-                _cleanup_spawned_handles(owned[0], owned[2], owned[3])
-            else:
-                cleanup = asyncio.create_task(
-                    asyncio.to_thread(_cleanup_spawned_handles, owned[0], owned[2], owned[3]),
-                )
-                await _await_shielded(cleanup)
+            await _run_cleanup_off_loop(loop, owned[0], owned[2], owned[3])
         raise
 
     with owner_lock:
         process_handle, pid, fds, job = spawned_result.pop()
     stdin_fd, stdout_fd, stderr_fd = fds
+    rollback_threads: list[threading.Thread] = []
     try:
         proc = AsyncLowIntegrityProcess(
             process_handle,
@@ -729,13 +757,14 @@ async def spawn_async(
             win32_provider=_win32,
             win_error=_win_error,
             limit=limit,
+            rollback_threads=rollback_threads,
         )
     except BaseException:
-        # AsyncLowIntegrityProcess.__init__ transactionally stops any started
-        # pipe workers and closes any unowned fds; only process/Job remain here.
-        cleanup = asyncio.create_task(
-            asyncio.to_thread(_cleanup_spawned_handles, process_handle, (None, None, None), job),
+        # AsyncLowIntegrityProcess.__init__ transactionally signals any started
+        # pipe workers and closes any unowned fds; join workers and release
+        # process/Job off the event loop.
+        await _run_cleanup_off_loop(
+            loop, process_handle, (None, None, None), job, join_threads=rollback_threads,
         )
-        await _await_shielded(cleanup)
         raise
     return cast(asyncio.subprocess.Process, proc), job

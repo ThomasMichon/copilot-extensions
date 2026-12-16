@@ -840,16 +840,24 @@ def test_adapter_init_failure_stops_started_workers_without_double_closing_fds(
     cleaned: list[tuple[int, tuple[int | None, int | None, int | None], pu.JobHandle]] = []
     fake_job = pu.JobHandle(None, name="init-fail-job")
 
+    def record_cleanup(
+        handle: int,
+        fds: tuple[int | None, int | None, int | None],
+        job: pu.JobHandle,
+        *,
+        join_threads: Any = (),
+    ) -> None:
+        for worker in join_threads:
+            worker.join(timeout=2.0)
+        cleaned.append((handle, fds, job))
+
     monkeypatch.setattr(threading, "Thread", FailingWaitThread)
     monkeypatch.setattr(os, "close", tracking_close)
     monkeypatch.setattr(
         wli, "_spawn_low_integrity_sync",
         lambda *_a, **_kw: (801, 802, (stdin_w, stdout_r, stderr_r), fake_job),
     )
-    monkeypatch.setattr(
-        wli, "_cleanup_spawned_handles",
-        lambda handle, fds, job: cleaned.append((handle, fds, job)),
-    )
+    monkeypatch.setattr(wli, "_cleanup_spawned_handles", record_cleanup)
 
     try:
         with pytest.raises(RuntimeError, match="can't start wait thread"):
@@ -936,5 +944,26 @@ def test_windows_abandoned_paused_output_stream_closes_worker_and_fd_on_gc() -> 
             job.close()
 
     asyncio.run(exercise())
+
+
+def test_run_cleanup_off_loop_runs_synchronously_if_executor_future_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cleaned: list[tuple[int, tuple[int | None, int | None, int | None], pu.JobHandle]] = []
+    fake_job = pu.JobHandle(None, name="busy-exec-job")
+    monkeypatch.setattr(
+        wli, "_cleanup_spawned_handles",
+        lambda handle, fds, job, **_kw: cleaned.append((handle, fds, job)),
+    )
+
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        cancelled_future: asyncio.Future[None] = loop.create_future()
+        cancelled_future.cancel()
+        monkeypatch.setattr(loop, "run_in_executor", lambda _exec, _fn: cancelled_future)
+        await wli._run_cleanup_off_loop(loop, 951, (None, None, None), fake_job)
+
+    asyncio.run(exercise())
+    assert cleaned == [(951, (None, None, None), fake_job)]
 
 

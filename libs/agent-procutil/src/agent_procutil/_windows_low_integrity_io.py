@@ -559,6 +559,7 @@ class AsyncLowIntegrityProcess:
         win32_provider: Callable[[], tuple[Any, Any]],
         win_error: Callable[[int | None], OSError],
         limit: int = 65536,
+        rollback_threads: list[threading.Thread] | None = None,
     ) -> None:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
             raise ValueError("limit must be a positive integer")
@@ -596,11 +597,12 @@ class AsyncLowIntegrityProcess:
         except BaseException:
             if self.stdin is not None:
                 self.stdin._abort()
-                self.stdin._thread.join(timeout=2.0)
+                if rollback_threads is not None:
+                    rollback_threads.append(self.stdin._thread)
             for transport in self._reader_transports:
                 transport.close()
-                if transport._thread is not None:
-                    transport._thread.join(timeout=2.0)
+                if rollback_threads is not None and transport._thread is not None:
+                    rollback_threads.append(transport._thread)
             for fd in unowned_fds:
                 try:
                     os.close(fd)
