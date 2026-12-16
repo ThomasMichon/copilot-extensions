@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import Any, AsyncIterator
 
-from fastapi import FastAPI, Query, Request
+from fastapi import Depends, FastAPI, Query, Request
 from fastapi.responses import StreamingResponse
 
 from . import __version__
+from .coordinator_auth import _make_control_auth
 from .coordinator_loops import DrainGate, LoopHealth
 from .events import EventBus, sse_format
 from .queue import TaskQueue
@@ -157,10 +158,31 @@ def register_status_routes(
             "task_relevance": relevance_contract(control_token),
             "pool_starvation": 1,
             "pool_starvation_exact_task": 1,
+            "control_readiness": 1,
             "delegated_run_waiters": {
                 "protocol": "delegated_run_waiters/v1",
                 "coordinator_id": queue.run_waiter_coordinator_id(),
             },
+        }
+
+    control_readiness_auth = _make_control_auth(
+        control_token,
+        lambda *_args: None,
+        operation="control-readiness",
+        rejection_event="control_readiness.rejected",
+        code_prefix="control_readiness",
+        unavailable_message="control readiness requires configured control authority",
+        forbidden_message="control readiness probe requires control authority",
+    )
+
+    @app.get("/control-readiness", dependencies=[Depends(control_readiness_auth)])
+    def control_readiness() -> dict[str, Any]:
+        return {
+            "schema": "agent-dispatch.control-readiness/v1",
+            "ready": True,
+            "authorized": True,
+            "read_only": True,
+            "operation": "control-readiness",
         }
 
     @app.get("/pool-starvation")
