@@ -59,7 +59,9 @@ def _binstub_payload(payload: Path, environment: Mapping[str, str]) -> Path:
         from ._promoted_payload import incumbent_legacy_owner
     except ImportError:
         return payload
-    incumbent = incumbent_legacy_owner("agent-worktrees", payload, installer.install_dir())
+    with _selected_payload(payload, environment):
+        runtime_root = installer.install_dir()
+    incumbent = incumbent_legacy_owner("agent-worktrees", payload, runtime_root)
     return incumbent if incumbent is not None else payload
 
 

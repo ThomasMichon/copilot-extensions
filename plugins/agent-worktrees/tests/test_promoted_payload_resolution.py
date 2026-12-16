@@ -2240,7 +2240,13 @@ def test_update_integration_preserves_incumbent_legacy_binstub_owner(
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(reconcile, "_home", lambda: home)
     monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
-    monkeypatch.setattr(installer, "install_dir", lambda: home / ".agent-worktrees")
+    seen_install_dir_contexts: list[str | None] = []
+
+    def _fake_install_dir() -> Path:
+        seen_install_dir_contexts.append(os.environ.get("COPILOT_EXTENSIONS_CONTEXT"))
+        return home / ".agent-worktrees"
+
+    monkeypatch.setattr(installer, "install_dir", _fake_install_dir)
 
     _make_stale_installed_plugins(copilot_home, {"agent-worktrees": "1.47.6-dev1"})
     footprint = _make_promoted_footprint(
@@ -2273,8 +2279,12 @@ def test_update_integration_preserves_incumbent_legacy_binstub_owner(
     )
 
     with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
-        # Legacy scope preserves incumbent installed-plugins owner for binstub receipts.
+        # Legacy scope preserves incumbent installed-plugins owner for binstub receipts
+        # even when the caller process has an inherited COPILOT_EXTENSIONS_CONTEXT.
+        monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "inherited-cell-context")
         assert update_integration._binstub_payload(promoted_aw, {}) == incumbent_aw
+        assert seen_install_dir_contexts == [None]
+        monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
         # Namespaced cell scope retains the selected promoted payload.
         assert (
             update_integration._binstub_payload(
