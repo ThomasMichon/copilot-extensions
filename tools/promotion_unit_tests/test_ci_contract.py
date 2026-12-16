@@ -187,6 +187,51 @@ def test_pre_uv_compilation_cannot_disappear_duplicate_or_precede_admission(
     )
 
 
+def _eval_ci_expr(
+    expression: str,
+    *,
+    event: str,
+    action: str = "",
+    state: str = "open",
+    base: str = "dev",
+    changes: dict[str, Any] | None = None,
+    cancelled: bool = False,
+) -> Any:
+    translated = expression.removeprefix("${{").removesuffix("}}").strip()
+    translated = (
+        translated.replace("always()", "True")
+        .replace("!cancelled()", "not cancelled")
+        .replace("cancelled()", "cancelled")
+        .replace("&&", " and ")
+        .replace("||", " or ")
+        .replace("!(", "not (")
+        .replace(" null", " None")
+    )
+    changes_ns = (
+        None
+        if changes is None
+        else SimpleNamespace(
+            base=changes.get("base"),
+            title=changes.get("title"),
+            body=changes.get("body"),
+        )
+    )
+    return eval(translated, {"__builtins__": {}}, {
+        "cancelled": cancelled,
+        "github": SimpleNamespace(
+            event_name=event,
+            event=SimpleNamespace(
+                action=action,
+                changes=changes_ns,
+                pull_request=SimpleNamespace(
+                    state=state,
+                    base=SimpleNamespace(ref=base),
+                ),
+            ),
+        ),
+    })
+
+
 @pytest.mark.parametrize("event,allocated", [
     ("push", False), ("pull_request", True), ("workflow_dispatch", True),
     ("future-event", True), ("", True),
@@ -195,11 +240,44 @@ def test_unit_job_preserves_nonclosed_event_allocation(tmp_path: Path, event: st
     routing, ci = declarations()
     assert validate(tmp_path, routing, ci) == []
     condition = ci["jobs"]["unit-tests"]["if"]
-    assert eval(condition.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}}, {
-        "github": SimpleNamespace(event_name=event, event=SimpleNamespace(
-            pull_request=SimpleNamespace(state="open"),
-        )),
-    }) is allocated
+    assert _eval_ci_expr(condition, event=event) is allocated
+
+
+@pytest.mark.parametrize("action,changes,expected,gate_name", [
+    ("opened", None, True, "PR gate (required check)"),
+    ("reopened", None, True, "PR gate (required check)"),
+    ("synchronize", None, True, "PR gate (required check)"),
+    ("edited", {"base": {"ref": {"from": "main"}}}, True, "PR gate (required check)"),
+    ("edited", {"base": {"ref": {"from": "main"}}, "body": {"from": "old"}}, True, "PR gate (required check)"),
+    ("edited", {"title": {"from": "old"}}, False, "Non-PR CI summary"),
+    ("edited", {"body": {"from": ""}}, False, "Non-PR CI summary"),
+    ("edited", {"title": {"from": "old"}, "body": {"from": "old"}}, False, "Non-PR CI summary"),
+    ("edited", None, True, "PR gate (required check)"),
+    ("edited", {}, True, "PR gate (required check)"),
+    ("edited", {"unknown": {"from": "x"}}, True, "PR gate (required check)"),
+], ids=[
+    "opened", "reopened", "synchronize", "base-retarget", "base-and-body",
+    "title-only", "body-only", "title-and-body", "missing-changes", "empty-changes", "unknown-change",
+])
+def test_metadata_only_pr_edits_skip_without_emitting_required_gate(
+    tmp_path: Path,
+    action: str,
+    changes: dict[str, Any] | None,
+    expected: bool,
+    gate_name: str,
+) -> None:
+    routing, ci = declarations()
+    assert validate(tmp_path, routing, ci) == []
+    assert _eval_ci_expr(ci["jobs"]["checks"]["if"], event="pull_request", action=action, changes=changes) is expected
+    assert _eval_ci_expr(ci["jobs"]["unit-tests"]["if"], event="pull_request", action=action, changes=changes) is expected
+    assert _eval_ci_expr(ci["jobs"]["pr-gate"]["if"], event="pull_request", action=action, changes=changes) is expected
+    assert _eval_ci_expr(ci["jobs"]["pr-gate"]["name"], event="pull_request", action=action, changes=changes) == gate_name
+
+
+def test_pr_gate_name_cannot_emit_required_context_for_skipped_metadata_edits(tmp_path: Path) -> None:
+    routing, ci = declarations()
+    ci["jobs"]["pr-gate"]["name"] = "${{ github.event_name == 'pull_request' && 'PR gate (required check)' || 'Non-PR CI summary' }}"
+    assert "only PR events may publish the required PR check context" in validate(tmp_path, routing, ci)
 
 
 @pytest.mark.parametrize("job,condition,error", [

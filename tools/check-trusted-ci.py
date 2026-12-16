@@ -19,16 +19,24 @@ TRUSTED_JOB_CONDITION = (
     "vars.TRUSTED_SELF_HOSTED_CI == 'enabled'"
 )
 UNIT_CONDITION = "steps.impact.outputs.run == 'true'"
+METADATA_ONLY_PR_EDIT = (
+    "github.event.action == 'edited' && github.event.changes != null && "
+    "github.event.changes.base == null && "
+    "(github.event.changes.title != null || github.event.changes.body != null)"
+)
+NOT_METADATA_ONLY_PR_EDIT = f"!({METADATA_ONLY_PR_EDIT})"
 SOURCE_JOB_CONDITION = (
-    "github.event_name != 'pull_request' || github.event.pull_request.state != 'closed'"
+    "github.event_name != 'pull_request' || "
+    f"(github.event.pull_request.state != 'closed' && {NOT_METADATA_ONLY_PR_EDIT})"
 )
 UNIT_JOB_CONDITION = "github.event_name != 'push' && (" + SOURCE_JOB_CONDITION + ")"
 UNIT_GATE_CONDITION = (
     "always() && !cancelled() && github.event_name == 'pull_request' && "
-    "github.event.pull_request.state != 'closed' && github.event.pull_request.base.ref != 'main'"
+    "github.event.pull_request.state != 'closed' && "
+    f"github.event.pull_request.base.ref != 'main' && {NOT_METADATA_ONLY_PR_EDIT}"
 )
 UNIT_GATE_NAME = (
-    "${{ github.event_name == 'pull_request' && "
+    f"${{{{ github.event_name == 'pull_request' && {NOT_METADATA_ONLY_PR_EDIT} && "
     "'PR gate (required check)' || 'Non-PR CI summary' }}"
 )
 UNIT_COMMAND = (
