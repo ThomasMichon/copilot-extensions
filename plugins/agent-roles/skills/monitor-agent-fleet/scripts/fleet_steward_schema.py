@@ -380,10 +380,25 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         raise
 
 
-def open_ledger(db_path: Path, create_parent: bool = True) -> sqlite3.Connection:
-    if create_parent:
-        db_path.parent.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(str(db_path), timeout=5.0)
+def open_ledger(
+    db_path: Path,
+    create_parent: bool = True,
+    *,
+    must_exist: bool = False,
+) -> sqlite3.Connection:
+    if must_exist:
+        uri = f"{db_path.resolve().as_uri()}?mode=rw"
+        try:
+            conn = sqlite3.connect(uri, timeout=5.0, uri=True)
+        except sqlite3.Error as exc:
+            raise LedgerError(
+                f"Unable to open ledger database {db_path}: {exc}",
+                exit_code=1,
+            ) from exc
+    else:
+        if create_parent:
+            db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(str(db_path), timeout=5.0)
     try:
         conn.row_factory = sqlite3.Row
         _ensure_schema(conn)

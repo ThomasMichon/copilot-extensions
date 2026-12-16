@@ -937,5 +937,13 @@ def test_tick_digest_review_regressions(
     assert "WT `4321`" in ws_res["markdown"]
     assert "THREAD `T-ws`" in ws_res["markdown"]
 
+    # 12) Missing --db path fails cleanly via mode=rw without creating a fresh database or parent dir.
+    missing_db = tmp_path / "nonexistent_dir" / "typo.sqlite3"
+    assert cli.main(["--db", str(missing_db), "tick", "digest"]) == 1
+    err = capsys.readouterr().err
+    assert "Unable to open ledger database" in err
+    assert not missing_db.exists()
+    assert not missing_db.parent.exists()
+
 
 

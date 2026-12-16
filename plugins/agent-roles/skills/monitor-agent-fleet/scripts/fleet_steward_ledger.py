@@ -321,7 +321,10 @@ def main(argv: list[str] | None = None) -> int:
             _emit(plan, args.as_json, summary_md)
             return 0
 
-        conn = open_ledger(db_path)
+        conn = open_ledger(
+            db_path,
+            must_exist=(args.command == "tick" and args.tk_cmd == "digest"),
+        )
         try:
             if args.command == "init":
                 _emit(
