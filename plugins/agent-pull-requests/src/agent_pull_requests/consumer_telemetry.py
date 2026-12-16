@@ -138,8 +138,8 @@ def _os_account_profile() -> Path | None:
         return None
 
 
-def _verified_legacy_slot_root(environment: Path) -> Path | None:
-    """Return ``<root>`` only when installer metadata binds ``<root>`` to this slot."""
+def _versioned_slot(environment: Path) -> Path | None:
+    """Return ``<root>/versions/<version>`` when running inside a versioned venv."""
     base = Path(sys.base_prefix).resolve()
     slot = environment.parent if environment.name == ".venv" else environment
     if (
@@ -149,6 +149,58 @@ def _verified_legacy_slot_root(environment: Path) -> Path | None:
         or not (environment / "pyvenv.cfg").is_file()
     ):
         return None
+    return slot
+
+
+def _has_verified_deploy_manifest(root: Path, slot: Path) -> bool:
+    from process_telemetry.command_config import read_object
+
+    try:
+        manifest = read_object(root / "deploy-manifest.json", 16384)
+    except Exception:
+        return False
+    if type(manifest) is not dict:
+        return False
+    source = manifest.get("source")
+    venv_raw = manifest.get("venv")
+    if (
+        manifest.get("service") != SOURCE
+        or type(source) is not dict
+        or source.get("plugin") != SOURCE
+        or type(venv_raw) is not str
+        or not venv_raw
+    ):
+        return False
+    venv_path = Path(venv_raw)
+    if not venv_path.is_absolute():
+        return False
+    try:
+        resolved_venv = venv_path.resolve()
+        versions_dir = (root / "versions").resolve()
+    except OSError:
+        return False
+    return resolved_venv == slot or resolved_venv.parent == versions_dir
+
+
+def _has_verified_application_install(slot: Path) -> bool:
+    from process_telemetry.command_config import read_object
+
+    try:
+        success = read_object(slot / "install-success.json", 16384)
+        if (
+            type(success) is not dict
+            or success.get("state") != "installed"
+            or success.get("version") != slot.name
+        ):
+            return False
+        application = read_object(slot / "application.json", 4 << 20)
+    except Exception:
+        return False
+    return type(application) is dict and application.get("name") == SOURCE
+
+
+def _verify_legacy_slot_root(slot: Path) -> Path | None:
+    """Return ``<root>`` only when installer metadata binds ``agent-pull-requests`` to ``slot``."""
     root = slot.parent.parent
     try:
         from process_telemetry.command_config import read_object
@@ -156,47 +208,29 @@ def _verified_legacy_slot_root(environment: Path) -> Path | None:
         marker = read_object(slot / ".install-complete.json", 16384)
         if type(marker) is not dict or marker.get("version") != slot.name:
             return None
-        manifest = read_object(root / "deploy-manifest.json", 16384)
-        if type(manifest) is not dict:
-            return None
-        source = manifest.get("source")
-        venv_raw = manifest.get("venv")
-        if (
-            manifest.get("service") != SOURCE
-            or type(source) is not dict
-            or source.get("plugin") != SOURCE
-            or type(venv_raw) is not str
-            or not venv_raw
-        ):
-            return None
-        venv_path = Path(venv_raw)
-        if not venv_path.is_absolute():
-            return None
-        resolved_venv = venv_path.resolve()
-        versions_dir = (root / "versions").resolve()
-        if resolved_venv != slot and resolved_venv.parent != versions_dir:
-            return None
+        if _has_verified_deploy_manifest(root, slot) or _has_verified_application_install(slot):
+            return root
     except Exception:
         return None
-    return root
+    return None
 
 
 def install_dir() -> Path | None:
     """Legacy owner-local admission directory for the executing installation.
 
-    Resolves ``<root>`` when executing inside a verified versioned legacy
-    runtime slot (``<root>/versions/<version>`` or ``.../.venv`` whose
-    ``.install-complete.json`` and ``<root>/deploy-manifest.json`` bind
-    ``agent-pull-requests`` to the slot) so custom ``--install-dir`` /
-    ``-InstallDir`` installations read their own policy instead of inheriting
-    ``~/.agent-pull-requests``. Outside a verified versioned slot, resolves
+    When executing inside a versioned venv (``<root>/versions/<version>`` or
+    ``<root>/versions/<version>/.venv``), returns ``<root>`` only if installer
+    metadata (``.install-complete.json`` plus ``deploy-manifest.json`` or
+    source-application ``install-success.json`` + ``application.json``) binds
+    ``agent-pull-requests`` to that slot; an unverified versioned slot returns
+    ``None`` (skipping telemetry rather than falling back to the default
+    profile). Outside a versioned venv, resolves
     ``<os_profile>/.agent-pull-requests`` from the OS account profile (never
-    honoring ``HOME`` / ``USERPROFILE``), or returns ``None`` if no trusted
-    profile is available.
+    honoring ``HOME`` / ``USERPROFILE``), or ``None`` if unavailable.
     """
-    verified = _verified_legacy_slot_root(Path(sys.prefix).resolve())
-    if verified is not None:
-        return verified
+    slot = _versioned_slot(Path(sys.prefix).resolve())
+    if slot is not None:
+        return _verify_legacy_slot_root(slot)
     profile = _os_account_profile()
     return None if profile is None else profile / ".agent-pull-requests"
 

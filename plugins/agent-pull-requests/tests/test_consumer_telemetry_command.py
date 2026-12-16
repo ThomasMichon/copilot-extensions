@@ -528,8 +528,40 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
         assert len(records) == 1
         assert records[0]["event"]["action"] == "list"
 
-    # 2b. Unverified versions/ venv (no installer metadata, or wrong plugin/service)
-    # must NOT read policy from that checkout/directory.
+    # 2b. Source-application install layout (`versions/<ver>/.venv` + `install-success.json`
+    # + `application.json`) honors its own policy and never inherits the default one.
+    app_root = tmp_path / "app-install"
+    app_slot = app_root / "versions" / "0.2.0"
+    app_venv = app_slot / ".venv"
+    app_venv.mkdir(parents=True)
+    (app_venv / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (app_slot / ".install-complete.json").write_text(
+        json.dumps({"version": "0.2.0"}), encoding="utf-8",
+    )
+    (app_slot / "install-success.json").write_text(
+        json.dumps({"state": "installed", "version": "0.2.0"}), encoding="utf-8",
+    )
+    (app_slot / "application.json").write_text(
+        json.dumps({"name": "agent-pull-requests"}), encoding="utf-8",
+    )
+    monkeypatch.setattr(sys, "prefix", str(app_venv))
+    assert consumer_telemetry.install_dir() == app_root.resolve()
+    assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
+    assert _readback(default_harness) == []
+
+    app_harness = _make_harness("app-harness")
+    (app_root / "consumer-telemetry.json").write_text(json.dumps({
+        "schema_version": 1, "root": str(app_harness),
+    }), encoding="utf-8")
+    assert _run(monkeypatch, ["checks", "--json"], lambda: 0) == 0
+    assert _readback(default_harness) == []
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        app_records = _readback(app_harness)
+        assert len(app_records) == 1
+        assert app_records[0]["event"]["action"] == "checks"
+
+    # 2c. Unverified versioned slots (missing/unreadable/wrong-service metadata) skip
+    # telemetry even while the default ~/.agent-pull-requests policy is enabled.
     unverified_root = tmp_path / "unverified-checkout"
     unverified_slot = unverified_root / "versions" / "3.12"
     unverified_slot.mkdir(parents=True)
@@ -539,21 +571,28 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
         "schema_version": 1, "root": str(unverified_harness),
     }), encoding="utf-8")
     monkeypatch.setattr(sys, "prefix", str(unverified_slot))
-    monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: None)
     assert consumer_telemetry.install_dir() is None
     assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
     assert _readback(unverified_harness) == []
+    assert _readback(default_harness) == []
 
-    # Wrong-service manifest also fails verification.
+    # Unreadable/malformed or wrong-service manifests also skip telemetry.
     (unverified_slot / ".install-complete.json").write_text(
         json.dumps({"version": "3.12"}), encoding="utf-8",
     )
+    (unverified_root / "deploy-manifest.json").write_text("{corrupt", encoding="utf-8")
+    assert consumer_telemetry.install_dir() is None
+    assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
+    assert _readback(default_harness) == []
+
     (unverified_root / "deploy-manifest.json").write_text(json.dumps({
         "service": "agent-worktrees",
         "source": {"plugin": "agent-worktrees"},
         "venv": str(unverified_slot.resolve()),
     }), encoding="utf-8")
     assert consumer_telemetry.install_dir() is None
+    assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
+    assert _readback(default_harness) == []
 
     # 3. Non-venv base interpreter under versions/ (e.g. pyenv) uses OS account profile.
     monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: default_home)
