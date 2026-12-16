@@ -96,7 +96,25 @@ _HELP = frozenset({"-h", "--help"})
 
 
 def install_dir() -> Path:
-    """Legacy owner-local admission directory (never selected by env var, flag, or CWD)."""
+    """Legacy owner-local admission directory for the executing installation.
+
+    Resolves ``<root>`` when executing inside a versioned legacy runtime slot
+    (``<root>/versions/<version>`` or ``<root>/versions/<version>/.venv``) so
+    custom ``--install-dir`` / ``-InstallDir`` installations read their own
+    policy instead of inheriting ``~/.agent-pull-requests``. Otherwise falls
+    back to ``~/.agent-pull-requests`` (never selected by env var, flag, or
+    CWD).
+    """
+    environment = Path(sys.prefix).resolve()
+    base = Path(sys.base_prefix).resolve()
+    slot = environment.parent if environment.name == ".venv" else environment
+    if (
+        environment != base
+        and slot.parent.name == "versions"
+        and slot.parent.parent != slot.parent
+        and (environment / "pyvenv.cfg").is_file()
+    ):
+        return slot.parent.parent
     return Path.home() / ".agent-pull-requests"
 
 

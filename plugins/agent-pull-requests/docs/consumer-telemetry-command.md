@@ -9,9 +9,12 @@ It does not install a receiver, observability SDK or service.
 ## Admission
 
 Managed installations read `consumer-telemetry.json` from their validated
-installation state root; legacy runs read `~/.agent-pull-requests/consumer-telemetry.json`
-(if an explicit managed context such as `COPILOT_EXTENSIONS_CONTEXT` fails
-validation, telemetry is skipped rather than falling back to the legacy path):
+installation state root; legacy runs read `consumer-telemetry.json` from the
+executing legacy installation root (`~/.agent-pull-requests/` by default, or
+the custom `--install-dir` / `-InstallDir` root when running from its versioned
+runtime slot). If an explicit managed context such as
+`COPILOT_EXTENSIONS_CONTEXT` fails validation, telemetry is skipped rather than
+falling back to the legacy path:
 
 ```json
 {"schema_version": 1, "root": "/absolute/approved/harness"}

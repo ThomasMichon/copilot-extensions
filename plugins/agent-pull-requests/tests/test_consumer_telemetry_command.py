@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -335,7 +336,7 @@ def test_native_command_clears_inherited_handoff_marker_and_peer_launch_forwards
     ) == 0
     assert seen_envs[-1].get(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV) == "1"
 
-    monkeypatch.setattr(native_command.shutil, "which", lambda _name: "pwsh")
+    monkeypatch.setattr(shutil, "which", lambda _name: "pwsh")
     assert _run(
         monkeypatch, ["create", "--json"],
         lambda: (native_command.run_command(["agent-worktrees.ps1", "create-pr"], timeout=5.0), 0)[1],
@@ -453,6 +454,62 @@ def test_invalid_policy_fails_open_and_preserves_exit_code(
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(consumer_telemetry, "install_dir", lambda: install)
     assert _run(monkeypatch, ["merge", "--now"], lambda: 0) == 0
+
+
+def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _make_harness(name: str) -> Path:
+        root = tmp_path / name
+        root.mkdir()
+        (root / "receiver.py").write_text(_RECEIVER, encoding="utf-8")
+        (root / ".agent-telemetry").mkdir()
+        (root / ".agent-telemetry" / "config.json").write_text(json.dumps({
+            "schema_version": 1, "mode": "command",
+            "command": {"argv": [sys.executable, "-I", "receiver.py"]},
+        }), encoding="utf-8")
+        return root
+
+    default_home = tmp_path / "default-home"
+    default_install = default_home / ".agent-pull-requests"
+    default_install.mkdir(parents=True)
+    default_harness = _make_harness("default-harness")
+    (default_install / "consumer-telemetry.json").write_text(json.dumps({
+        "schema_version": 1, "root": str(default_harness),
+    }), encoding="utf-8")
+
+    custom_root = tmp_path / "custom-install"
+    custom_slot = custom_root / "versions" / "0.1.0"
+    custom_slot.mkdir(parents=True)
+    (custom_slot / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    base_prefix = tmp_path / "base-python"
+    base_prefix.mkdir()
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: default_home)
+    monkeypatch.setattr(sys, "prefix", str(custom_slot))
+    monkeypatch.setattr(sys, "base_prefix", str(base_prefix))
+
+    # 1. Custom installation without a policy does NOT inherit ~/.agent-pull-requests.
+    assert consumer_telemetry.install_dir() == custom_root.resolve()
+    assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
+    assert _readback(default_harness) == []
+
+    # 2. Custom installation with its own policy exports only to its own harness.
+    custom_harness = _make_harness("custom-harness")
+    (custom_root / "consumer-telemetry.json").write_text(json.dumps({
+        "schema_version": 1, "root": str(custom_harness),
+    }), encoding="utf-8")
+    assert _run(monkeypatch, ["list", "--json"], lambda: 0) == 0
+    assert _readback(default_harness) == []
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        records = _readback(custom_harness)
+        assert len(records) == 1
+        assert records[0]["event"]["action"] == "list"
+
+    # 3. Non-venv base interpreter under versions/ (e.g. pyenv) keeps default root.
+    monkeypatch.setattr(sys, "base_prefix", str(custom_slot))
+    assert consumer_telemetry.install_dir() == default_install
 
 
 def test_contract_metadata_matches_process_telemetry_capability() -> None:
