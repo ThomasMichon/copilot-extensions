@@ -56,3 +56,16 @@ def test_malformed_provenance_reaches_shared_validation(captured: object) -> Non
         evidence.validate(Path("."), {}, {evidence.PRIMARY: ("unused", packet)}, errors)
     assert validate.call_args.args[0] is evidence.SPEC
     assert validate.call_args.args[4] is errors
+
+
+@pytest.mark.parametrize("count", [True, 1.0, None, "1"])
+def test_probe_count_json_types_cannot_impersonate_integer_evidence(count: object) -> None:
+    packet = {
+        "captured_from": {"commit": "e1857617f2581808e95450c10d8e1d97f99494e4"},
+        "checked_probes": {"probe": count},
+    }
+    errors: list[str] = []
+    with patch.object(common, "validate") as validate:
+        evidence.validate(Path("."), {}, {evidence.PRIMARY: ("unused", packet)}, errors)
+    validate.assert_not_called()
+    assert errors == ["HTTP-52 invalid checked-probe JSON types"]

@@ -1037,6 +1037,25 @@ def test_session_host_fixture_matches_generation_one(
     assert fixture["messages"] == _message_frames(protocol)
 
 
+def test_bridge_session_host_compatibility_exports_resolve_to_driver() -> None:
+    from agent_bridge import session_host
+
+    assert session_host.protocol is host_protocol
+    for compatibility_export, driver_export in (
+        (session_host.MsgType, host_protocol.MsgType),
+        (session_host.ProtocolError, host_protocol.ProtocolError),
+        (session_host.pack_frame, host_protocol.pack_frame),
+        (session_host.pack_liveness, host_protocol.pack_liveness),
+        (session_host.pack_u64, host_protocol.pack_u64),
+        (session_host.read_message, host_protocol.read_message),
+        (session_host.unpack_frame, host_protocol.unpack_frame),
+        (session_host.unpack_liveness, host_protocol.unpack_liveness),
+        (session_host.unpack_u64, host_protocol.unpack_u64),
+        (session_host.write_message, host_protocol.write_message),
+    ):
+        assert compatibility_export is driver_export
+
+
 def test_session_host_version_mux_fixture_matches_production() -> None:
     from agent_bridge.session_host import version_mux
 
