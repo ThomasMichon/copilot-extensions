@@ -216,10 +216,21 @@ def test_read_object_rejects_non_regular_files_without_blocking(tmp_path: Path) 
         read_object(directory, 16384)
 
     if hasattr(os, "mkfifo"):
+        import subprocess
+
         fifo = tmp_path / "consumer-telemetry.json"
         os.mkfifo(fifo)
-        with pytest.raises(ValueError, match="regular file required"):
-            read_object(fifo, 16384)
+        code = (
+            "from pathlib import Path; "
+            "from process_telemetry.command_config import read_object; "
+            f"read_object(Path({str(fifo)!r}), 16384)"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            capture_output=True, text=True, timeout=5, check=False,
+        )
+        assert proc.returncode != 0
+        assert "regular file required" in proc.stderr
 
 
 def test_hook_journal_reports_an_earlier_run_that_never_finished(tmp_path: Path) -> None:

@@ -325,12 +325,20 @@ def test_native_command_clears_inherited_handoff_marker_and_peer_launch_forwards
     ) == 0
     assert consumer_telemetry.PEER_TELEMETRY_OWNED_ENV not in seen_envs[-1]
 
-    # 2. Admitted Pull Requests replaces an inherited `0` marker with `1`.
+    # 2. Admitted Pull Requests replaces an inherited `0` marker with `1`,
+    # including when Windows wraps a `.ps1` Worktrees shim into a PowerShell host argv.
     _admit(tmp_path, monkeypatch)
     monkeypatch.setenv(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV, "0")
     assert _run(
         monkeypatch, ["create", "--json"],
         lambda: (native_command.run_command(["wt", "create-pr"], timeout=5.0), 0)[1],
+    ) == 0
+    assert seen_envs[-1].get(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV) == "1"
+
+    monkeypatch.setattr(native_command.shutil, "which", lambda _name: "pwsh")
+    assert _run(
+        monkeypatch, ["create", "--json"],
+        lambda: (native_command.run_command(["agent-worktrees.ps1", "create-pr"], timeout=5.0), 0)[1],
     ) == 0
     assert seen_envs[-1].get(consumer_telemetry.PEER_TELEMETRY_OWNED_ENV) == "1"
 
