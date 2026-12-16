@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import os
 import time
+from typing import cast
 
 from . import coordination, lease
 
 
 def _hold(codespace: str) -> lease.DeployHold | None:
-    hold = lease._read_live_records(
-        lease._DEPLOY_HOLDS_FILE, lease.DeployHold, lease.DEPLOY_HOLD_TTL,
-    ).get(codespace)
-    return hold if isinstance(hold, lease.DeployHold) else None
+    return cast(
+        "lease.DeployHold | None",
+        lease._read_live_records(
+            lease._DEPLOY_HOLDS_FILE, lease.DeployHold, lease.DEPLOY_HOLD_TTL,
+        ).get(codespace),
+    )
 
 
 def _held_error(codespace: str, hold: lease.DeployHold) -> lease.ClaimAdmissionRejected:
