@@ -41,8 +41,13 @@ hardcode either checkout and never fall back to writing state in the harness.
 | Change | Destination |
 |--------|-------------|
 | Shared harness instructions, topology, skills, agents, plugins, docs | harness worktree |
-| Efforts, logs, notes, weekly updates, personal visions, artifacts, preferences, personal plugins, ambiguous/rootless writes | knowledge worktree |
+| Efforts, logs, durable notes (in a timestamped folder or structured effort `docs/`/`journal/`), weekly updates, personal visions, artifacts, preferences, personal plugins, ambiguous/rootless durable writes | knowledge worktree (commit/PR via repo flow; never loose untracked `notes/`) |
 | Product code/configuration | resolved product repo |
+
+Keep transient working notes, prompt copies, and one-off assignment/handoff
+briefs in native session state (`session_artifacts` / session `files/`) or a
+timestamped scratch folder (`using-scratch-space`), never as disorganized
+`notes/` inside a repository or knowledge worktree.
 
 For another repo, run `related resolve <name>` and honor its management class,
 locus, and delegate. A target may be local, on another machine, in a CodeSpace,

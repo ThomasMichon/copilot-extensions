@@ -2,15 +2,17 @@
 name: using-scratch-space
 description: >
   Resolves a portable scratch root and a per-task, owner-stamped dated subfolder
-  convention before an agent writes an ad hoc working file outside a
-  repository checkout -- a downloaded artifact, an intermediate log, a draft
-  PR/issue body, a one-off JSON/text dump, captured command output. Use
-  whenever such a file is about to be written and no repository or session
-  working directory already covers it. Not for files that belong inside a
-  repository (those get a normal repo-relative path, no scratch root
-  involved), and not a replacement for this session's own session-state
-  folder when that is the more natural home (e.g. a handoff brief, a
-  long-running task's own artifacts the session already manages).
+  convention before an agent writes an ad hoc working file -- a downloaded
+  artifact, an intermediate log, a draft PR/issue body, a one-off JSON/text
+  dump, captured command output, or transient working notes, prompt copies, and
+  assignment/handoff briefs that must never be dropped into a disorganized
+  notes/ directory inside a repository or knowledge worktree. Use whenever such
+  a file is about to be written and no structured repo path or session-state
+  artifact already covers it. Not for committed repository content (source,
+  structured effort docs/journal, or durable notes filed in a timestamped
+  folder and published via repo flow), and not a replacement for native session
+  state (`session_artifacts` / session `files/`) for lightweight session-local
+  working notes or framework-managed handoff briefs.
 ---
 
 # Using Scratch Space
@@ -20,6 +22,26 @@ knowledge, user deliverables and reusable caches using the
 [artifact lifecycle guide](../../docs/artifact-lifecycle.md).
 This compatibility entrypoint owns scratch mechanics only; a durable report or
 agenda must not be assigned to scratch merely because this skill was invoked.
+
+## Never create disorganized `notes/` inside a worktree
+
+Do **not** create ad hoc `notes/` directories or loose untracked working files
+(such as `notes/*.md`, prompt copies, or one-off assignment/handoff briefs)
+inside a git repository or paired knowledge worktree. Untracked ad hoc notes
+clutter the repository and block `finalize` on dirty untracked files.
+
+Route each class to its real home before writing:
+
+- **Durable notes and artifacts** (worth keeping in the knowledge repository):
+  file them inside a **timestamped folder** (for example `YYYY-MM-DD-<topic>/`
+  or a dated directory) or a **structured effort folder** (`docs/` or
+  `journal/`), and commit/PR them through that repository's normal publication
+  flow.
+- **Transient working notes, prompt copies, and handoff/assignment briefs**:
+  keep lightweight session-local notes in **native session state**
+  (`session_artifacts` or the session's private `files/` folder), or write them
+  into this task's **owner-stamped, timestamped scratch subfolder** below —
+  never as loose `notes/` inside a worktree checkout.
 
 A file written directly at a filesystem/drive root (`C:\`, `D:\`, `/`, `~`)
 with no enclosing structure gives nobody -- a human glancing at the root, or a
@@ -248,29 +270,32 @@ scratch root or another owner's siblings.
 
 ## Never stage checkouts, builds, or sensitive data in session state
 
-A session-state folder (wherever the active session/extension framework
-keeps its own managed state) is not a general-purpose scratch root. Do not
-clone or check out a repository into it, run a build inside it, or extract
-PII, secrets, or other sensitive data into it -- those belong in an
-approved scratch location (resolved above) instead. If a task genuinely
-needs an ongoing, reusable checkout of another repository, that is a sign
-it should become a tracked, registered repository rather than a disposable
-scratch artifact: ask the operator to register it as a related repository
-checked out under their normal source-checkout root, where it can later be
-promoted to a full worktree project if the work continues -- rather than
-quietly growing a throwaway checkout inside session state.
+Native session state (`session_artifacts` and the session's private `files/`
+folder) is an appropriate home for lightweight transient working notes, prompt
+copies, and framework-managed handoff briefs, but it is **not** a
+general-purpose scratch root. Do not clone or check out a repository into it,
+run a build inside it, or extract PII, secrets, or other sensitive data into it
+-- those belong in an approved scratch location (resolved above) instead. If a
+task genuinely needs an ongoing, reusable checkout of another repository, that
+is a sign it should become a tracked, registered repository rather than a
+disposable scratch artifact: ask the operator to register it as a related
+repository checked out under their normal source-checkout root, where it can
+later be promoted to a full worktree project if the work continues -- rather
+than quietly growing a throwaway checkout inside session state.
 
 ## Boundaries
 
-- Applies to ad hoc files an agent creates **outside** a repository
-  checkout. A file that belongs inside a repo (generated output committed to
-  the repo, a test fixture, a build artifact the repo's own tooling expects
-  at a repo-relative path) gets that normal path instead -- this skill is not
-  about repo-internal file placement.
-- Not a replacement for this session's own session-state folder when that is
-  the more natural home for an artifact the session framework already
-  manages (e.g. a context-handoff brief) -- use that mechanism's own
-  conventions first when one already applies.
+- Applies to ad hoc working files outside committed repository structure,
+  including transient notes, prompt copies, and assignment/handoff briefs that
+  must never be dropped as loose `notes/` inside a repository or knowledge
+  worktree. A file that legitimately belongs in version control (source code, a
+  test fixture, a repo-declared build output, or durable notes filed in a
+  timestamped folder or structured effort `docs/`/`journal/` and published via
+  repo flow) gets that normal repo-relative path instead.
+- Not a replacement for native session state (`session_artifacts` / session
+  `files/`) when that is the more natural home for lightweight transient notes
+  or an artifact the session framework already manages (e.g. a context-handoff
+  brief) -- use that mechanism's own conventions first when one already applies.
 - Does not cover a package manager's or tool's own cache/data directories
   (those have their own configuration surface, e.g. `UV_CACHE_DIR`,
   `npm config get cache`) -- this skill is about an agent's own ad hoc

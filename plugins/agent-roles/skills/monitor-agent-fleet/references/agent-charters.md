@@ -109,10 +109,12 @@ correction) still need the charter's steering scope.
 ## Keep a summarized charter for every target
 
 For every observed target, keep one private summary in the monitor's own
-state (for example `notes/agents/<workspace-id>/charter.md`, referenced from
-the supervisory record), filled in from [the agent charter
-template](../assets/AGENT-CHARTER.md). Key it by stable workspace identity, not
-session or title. Update it when a sweep observes a material delta: a new
+state (for example in native session state via `session_artifacts` under
+`notes/agents/<workspace-id>/charter.md` or the session's private `files/`
+folder — private session state, never inside a repository or knowledge
+worktree), referenced from the supervisory record, filled in from [the agent
+charter template](../assets/AGENT-CHARTER.md). Key it by stable workspace
+identity, not session or title. Update it when a sweep observes a material delta: a new
 operator source, a changed acceptance criterion, a completed slice or a
 changed blocker. Keep it short, because it is the index the monitor reads
 first every cycle, before deeper history.

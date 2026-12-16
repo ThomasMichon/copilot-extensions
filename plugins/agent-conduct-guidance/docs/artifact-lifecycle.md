@@ -7,11 +7,21 @@ This is the generic agent procedure, not a new storage service or claims API.
 
 | Class | Default home | Responsibility |
 |-------|--------------|----------------|
-| Disposable scratch | Private, worktree/task-stamped allocation under the resolved scratch root | Consume and clean as work progresses; otherwise record an explicit disposition |
+| Disposable scratch | Private, worktree/task-stamped allocation under the resolved scratch root (or native session state `session_artifacts` / session `files/` for lightweight transient working notes, prompt copies, and handoff/assignment briefs) | Consume and clean as work progresses; otherwise record an explicit disposition; never drop loose `notes/` in a worktree |
 | Execution history | Owner-resolved worktree-data home, or actual session state for session-specific records | Preserve agendas, execution plans and journals independently of a checkout |
-| Durable knowledge | Associated files in a canonical effort in the user's knowledge repository | Publish text and bounded graphics through that repository's policy |
+| Durable knowledge | Timestamped folder (for example `<YYYY-MM-DD>-<topic>/` or a dated directory) or structured canonical effort folder (`docs/` or `journal/`) in the user's knowledge repository | Commit and publish text and bounded graphics through that repository's normal flow |
 | User deliverable | Segmented user-managed OneDrive or Downloads destination | Verify delivery, close the producing obligation and retain a history receipt |
 | Reusable cache | The producing tool's declared cache home | Follow its consumer, retention and eviction contract rather than treating it as task scratch |
+
+Never create disorganized ad hoc `notes/` directories or loose untracked
+working files (such as `notes/*.md`, prompt copies, or one-off assignment or
+handoff briefs) inside a git repository or knowledge worktree. Untracked ad hoc
+notes pollute the checkout and block `finalize` on dirty untracked files.
+Transient working notes and briefs belong in native session state
+(`session_artifacts` / session `files/`) or the task's timestamped scratch
+subfolder (`using-scratch-space`); durable notes belong in a timestamped folder
+or structured effort folder (`docs/`/`journal/`) in the knowledge repository
+and land via its normal commit/PR flow.
 
 Reference prototype source can accompany an effort; a usable report, mockup or
 presentation belongs in user-managed storage. An ongoing source project belongs
