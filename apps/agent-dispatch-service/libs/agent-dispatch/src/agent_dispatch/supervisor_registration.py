@@ -627,9 +627,28 @@ class SubprocessLauncher:
         self.cwd = cwd
 
     def launch(self, reg: dict[str, Any], cmd: list[str]) -> ProcHandle:
+        from .install_paths import install_dir
+
         root = Path(os.path.abspath(self.cwd or Path(__file__).parent))
+        command = list(cmd)
+        if (
+            os.name == "nt"
+            and len(command) >= 3
+            and Path(command[0]).name.lower() in ("python.exe", "pythonw.exe")
+            and "-m" in command
+            and not any(
+                isinstance(arg, str) and arg.startswith("agent_dispatch_install_dir=")
+                for arg in command
+            )
+        ):
+            module_index = command.index("-m")
+            if module_index + 1 < len(command) and command[module_index + 1] == "agent_dispatch":
+                command[1:1] = [
+                    "-X",
+                    "agent_dispatch_install_dir=" + str(Path(os.path.abspath(install_dir()))),
+                ]
         handle: ProcHandle = spawn_instance(
-            cmd,
+            command,
             instance=DaemonInstanceSpec(
                 "agent-dispatch-registration", root,
                 Path(__file__).resolve(),

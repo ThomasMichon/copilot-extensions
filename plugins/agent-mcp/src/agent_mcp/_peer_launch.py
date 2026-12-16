@@ -291,7 +291,9 @@ def _vault_service_suffix(root: str) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:12]
 
 
-def peer_environment(context: dict[str, Any], inherited: dict[str, str]) -> dict[str, str]:
+def peer_environment(
+    context: dict[str, Any], inherited: dict[str, str], *, owner: str = "",
+) -> dict[str, str]:
     """Rebind installation routing, retaining non-routing caller/session data."""
     environment = legacy_peer_environment(inherited)
     plugin = context["pluginId"]
@@ -345,6 +347,14 @@ def peer_environment(context: dict[str, Any], inherited: dict[str, str]) -> dict
                 environment[key] = value
     elif plugin == "agent-pull-requests":
         environment["AGENT_PULL_REQUESTS_HOME"] = context["stateRoot"]
+    elif plugin == "agent-worktrees" and owner == "agent-pull-requests":
+        for key in (
+            "AGENT_WORKTREES_INTERNAL_PR_PEER",
+            "AGENT_WORKTREES_INTERNAL_PR_TELEMETRY_OWNED",
+        ):
+            value = inherited.get(key)
+            if value:
+                environment[key] = value
     elif plugin == "agent-vault":
         root = str(Path(context["pluginRoot"]).absolute())
         suffix = _vault_service_suffix(root)
@@ -557,7 +567,7 @@ def _resolve_peer_observation(
     primitive = _packaged_primitive()
     peer_receipt = Path(own["cellRoot"]) / "plugins" / plugin / "install.json"
     peer = _active_context(primitive, peer_receipt, durable, plugin, cell, {})
-    environment = peer_environment(peer, dict(os.environ))
+    environment = peer_environment(peer, dict(os.environ), owner=owner)
     support: ModuleType | None = None
     if "COPILOT_EXTENSIONS_READONLY_PROBE" in environment:
         support = _readiness_support(own)

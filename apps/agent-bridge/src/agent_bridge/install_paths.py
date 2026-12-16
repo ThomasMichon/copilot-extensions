@@ -44,8 +44,12 @@ def install_dir() -> Path:
     prefix = Path(sys.prefix).resolve()
     layout = runtime_slot_paths(prefix)
     if (
-        layout is not None and is_source_build_version(layout[0])
+        layout is not None
         and Path(__file__).resolve().is_relative_to(prefix)
+        and (
+            is_source_build_version(layout[0])
+            or (prefix.name == ".venv" and uses_application_install_dir(Path(layout[2])))
+        )
     ):
         return Path(layout[2])
 

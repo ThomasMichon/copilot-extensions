@@ -98,7 +98,8 @@ It does not enroll other record families or import a receiver package.
 
 `process_telemetry.command.SOURCES` is the closed registry pairing each source
 with its schemas: Bridge and Dispatch as above, `agent-worktrees`
-(`worktrees.lifecycle.v1`, `hook.lifecycle.v1`), `agent-codespaces`
+(`worktrees.lifecycle.v1`, `hook.lifecycle.v1`), `agent-pull-requests`
+(`pull_requests.lifecycle.v1`), `agent-codespaces`
 (`codespaces.lifecycle.v1`) and `agent-containers` (`containers.lifecycle.v1`).
 `configure_commands(source=..., source_schema=...)` defaults to a source's first
 schema and refuses an unregistered pair. `stage_projection` owns the closed

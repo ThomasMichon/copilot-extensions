@@ -51,7 +51,7 @@ from .manager import (
     get_default_manager,
 )
 from .platform import MultiplexMode, PlatformInfo, detect_platform
-from .relay_channel import SupervisedRelayForward
+from .relay_channel import RelayPreflightDenied, SupervisedRelayForward
 
 __all__ = [
     "EXEC_COMMAND_CLEANUP_TIMEOUT",
@@ -77,6 +77,7 @@ __all__ = [
     "MultiplexMode",
     "PlatformInfo",
     "PersistentCarrier",
+    "RelayPreflightDenied",
     "SSHConfig",
     "SSHProfileResolutionError",
     "SSHProfileSource",

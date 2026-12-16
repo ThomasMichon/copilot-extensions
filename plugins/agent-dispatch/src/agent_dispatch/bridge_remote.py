@@ -14,6 +14,8 @@ from typing import Any
 
 import yaml
 
+from .install_paths import sibling_install_dir
+
 REMOTE_COMMAND_PROTOCOL_VERSION = 14
 #: Minimum local agent-bridge HTTP protocol that honors an optional
 #: copilot_args field on a remote session.create request (a charter overlay);
@@ -81,10 +83,12 @@ class LocalBridgeRemoteClient:
         return value.rstrip("/")
 
     def _connection(self) -> tuple[str, str]:
-        _default_dir = "~/.agent-bridge"  # marketplace-isolation: allow registry
-        config_dir = self._config_dir or Path(
-            os.environ.get("AGENT_BRIDGE_CONFIG_DIR", _default_dir)
-        ).expanduser()
+        override = os.environ.get("AGENT_BRIDGE_CONFIG_DIR") or os.environ.get(
+            "AGENT_BRIDGE_INSTALL_DIR"
+        )
+        config_dir = self._config_dir or (
+            Path(override).expanduser() if override else sibling_install_dir("agent-bridge")
+        )
         explicit = os.environ.get("AGENT_BRIDGE_BASE_URL")
         if explicit:
             base_url = self._explicit_base_url(explicit)

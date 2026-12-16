@@ -139,7 +139,7 @@ def wait(args: argparse.Namespace) -> None:
     payload: dict[str, Any] | None = None
     with command_deadline(timeout):
         try:
-            client = core._get_client(ensure=False)
+            client = core._get_client()
             remaining()
             target = _resolve(client, args)
             while True:

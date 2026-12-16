@@ -160,7 +160,10 @@ def boundary(
     discovered: list[bool] = []
 
     def get_client(**kwargs: Any) -> Any:
-        assert kwargs in ({}, {"ensure": False}, {"ensure": False, "propagate_errors": True})
+        assert kwargs in (
+            {}, {"ensure": True}, {"propagate_errors": True},
+            {"ensure": False}, {"ensure": False, "propagate_errors": True},
+        )
         discovered.append(True)
         return client
 
@@ -424,7 +427,7 @@ def test_bridge_resume_real_response_read_failure_is_json_without_resume_or_retr
     )
     scope: dict[str, Any] = {
         "__package__": PACKAGE, "BridgeClient": boundary.errors.BridgeClient,
-        "_ensure_daemon": unavailable,
+        "_ensure_daemon": lambda: True,
     }
     exec(compile(ast.Module(body=[node], type_ignores=[]), str(path), "exec"), scope)
     monkeypatch.setattr(sys.modules[f"{PACKAGE}.__main__"], "_get_client", scope["_get_client"])

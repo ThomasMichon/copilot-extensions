@@ -50,6 +50,11 @@ This plugin replaces the author-side PR command surface formerly housed under
 - Optional [existing-owner HTTP reports](docs/watch-gateway.md#optional-existing-owner-report-reads)
   preserve those native bodies and exits through the admitted Gateway; source
   host injection is not installed HTTP adoption or principal-bound review evidence.
+- Optional [consumer telemetry command v1](docs/consumer-telemetry-command.md)
+  emits content-free `pull_requests.lifecycle.v1` invocation records when
+  explicitly admitted by `consumer-telemetry.json` in the validated
+  installation state root (managed installs) or `~/.agent-pull-requests`
+  (legacy installs).
 
 ## Installation
 

@@ -48,6 +48,8 @@ copy	libs/agent-procutil/src/agent_procutil/_suspended_handoff.py	libs/agent-pro
 copy	libs/agent-procutil/src/agent_procutil/_terminal_offer.py	libs/agent-procutil/src/agent_procutil/_terminal_offer.py
 copy	libs/agent-procutil/src/agent_procutil/_windows_caller_owned.py	libs/agent-procutil/src/agent_procutil/_windows_caller_owned.py
 copy	libs/agent-procutil/src/agent_procutil/_windows_job_types.py	libs/agent-procutil/src/agent_procutil/_windows_job_types.py
+copy	libs/agent-procutil/src/agent_procutil/_windows_low_integrity.py	libs/agent-procutil/src/agent_procutil/_windows_low_integrity.py
+copy	libs/agent-procutil/src/agent_procutil/_windows_low_integrity_io.py	libs/agent-procutil/src/agent_procutil/_windows_low_integrity_io.py
 copy	libs/agent-procutil/src/agent_procutil/_windows_owned_output.py	libs/agent-procutil/src/agent_procutil/_windows_owned_output.py
 copy	libs/agent-procutil/src/agent_procutil/_windows_parent_job.py	libs/agent-procutil/src/agent_procutil/_windows_parent_job.py
 copy	libs/agent-procutil/src/agent_procutil/async_foreground.py	libs/agent-procutil/src/agent_procutil/async_foreground.py
@@ -237,6 +239,7 @@ copy	libs/agent-procutil/tests/test_windows_broker_installation.py	libs/agent-pr
 copy	libs/agent-procutil/tests/test_windows_broker_protocol.py	libs/agent-procutil/tests/test_windows_broker_protocol.py
 copy	libs/agent-procutil/tests/test_windows_broker_retention.py	libs/agent-procutil/tests/test_windows_broker_retention.py
 copy	libs/agent-procutil/tests/test_windows_job_retirement.py	libs/agent-procutil/tests/test_windows_job_retirement.py
+copy	libs/agent-procutil/tests/test_windows_low_integrity.py	libs/agent-procutil/tests/test_windows_low_integrity.py
 copy	libs/agent-procutil/tests/test_windows_observation_spawn.py	libs/agent-procutil/tests/test_windows_observation_spawn.py
 copy	libs/agent-procutil/tests/test_windows_owned_stdio.py	libs/agent-procutil/tests/test_windows_owned_stdio.py
 copy	libs/agent-procutil/tests/test_windows_parent_job.py	libs/agent-procutil/tests/test_windows_parent_job.py

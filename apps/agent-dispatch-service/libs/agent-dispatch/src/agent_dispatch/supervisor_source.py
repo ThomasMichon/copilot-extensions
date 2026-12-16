@@ -348,28 +348,79 @@ def _self_update_inhibited(daemon: Any) -> bool:
         return False
 
 
-def wait_or_handoff(daemon: Any, interval: float) -> bool:
+def _backoff_cap(attempt: int, interval: float) -> float:
+    """Exponentially back off prompt retries (1s, 2s, 4s, ...) up to ``interval``."""
+    step = _SOURCE_HANDOFF_WAIT_SLICE_S * (2.0 ** min(max(0, attempt - 1), 6))
+    return min(interval, step)
+
+
+def _should_probe_supersession(daemon: Any, now: float) -> bool:
+    """Throttle supersession probes across both inner slices and serve() iterations."""
+    last = getattr(daemon, "_supersession_last_probe_at", None)
+    if last is not None and now - float(last) < _SUPERSESSION_RETRY_S:
+        return False
+    setattr(daemon, "_supersession_last_probe_at", now)
+    return True
+
+
+def wait_or_handoff(
+    daemon: Any,
+    interval: float,
+    *,
+    reconnected: bool = False,
+    reconnect_attempt: int = 0,
+) -> bool:
     """Poll active handoff or watch for supersession without speeding up reconcile."""
     if interval <= 0:
         daemon.sleep(interval)
         return False
+    if reconnected or reconnect_attempt > 0:
+        interval = _backoff_cap(max(1, reconnect_attempt), interval)
     state = daemon._source_handoff
     phase = state.get("phase") if isinstance(state, dict) else None
-    if phase != "withdrawing" and daemon._managed_uncertain:
+    watching = bool(getattr(daemon, "self_update_enabled", False))
+    if not daemon._managed_uncertain:
+        setattr(daemon, "_uncertain_supersession_streak", 0)
+    if phase != "withdrawing" and daemon._managed_uncertain and not watching:
         daemon.sleep(interval)
         return False
-    watching = bool(getattr(daemon, "self_update_enabled", False))
     if phase not in {"preparing", "withdrawing"} and not watching:
         daemon.sleep(interval)
         return False
     waited = 0.0
-    last_supersession_probe: float | None = None
+    uncertain_wake_deadline: float | None = None
     while waited < interval:
         current = daemon._source_handoff
         current_phase = current.get("phase") if isinstance(current, dict) else None
         if current_phase != "withdrawing" and daemon._managed_uncertain:
-            daemon.sleep(interval - waited)
-            return False
+            if not watching:
+                daemon.sleep(interval - waited)
+                return False
+            if _supersession_marker_changed(daemon) and not _self_update_inhibited(daemon):
+                now = float(daemon.clock())
+                if _should_probe_supersession(daemon, now):
+                    daemon._self_update_last_check = float("-inf")
+                    if try_self_update(daemon):
+                        return True
+                if uncertain_wake_deadline is None:
+                    streak = int(getattr(daemon, "_uncertain_supersession_streak", 0)) + 1
+                    setattr(daemon, "_uncertain_supersession_streak", streak)
+                    uncertain_wake_deadline = min(interval, waited + _backoff_cap(streak, interval))
+                remaining = uncertain_wake_deadline - waited
+                if remaining <= 0:
+                    return False
+                step = min(remaining, _SUPERSESSION_WATCH_SLICE_S)
+                daemon.sleep(step)
+                waited += step
+                if waited >= uncertain_wake_deadline:
+                    return False
+                continue
+            setattr(daemon, "_uncertain_supersession_streak", 0)
+            step = min(interval - waited, _SUPERSESSION_WATCH_SLICE_S)
+            daemon.sleep(step)
+            waited += step
+            continue
+        setattr(daemon, "_uncertain_supersession_streak", 0)
         if current_phase in {"preparing", "withdrawing"}:
             slice_s = _SOURCE_HANDOFF_WAIT_SLICE_S
         elif watching:
@@ -390,11 +441,9 @@ def wait_or_handoff(daemon: Any, interval: float) -> bool:
                 return False
             continue
         if watching and _supersession_marker_changed(daemon):
-            if last_supersession_probe is None or (
-                waited - last_supersession_probe >= _SUPERSESSION_RETRY_S
-                and not _self_update_inhibited(daemon)
-            ):
-                last_supersession_probe = waited
+            now = float(daemon.clock())
+            last = getattr(daemon, "_supersession_last_probe_at", None)
+            if (last is None or not _self_update_inhibited(daemon)) and _should_probe_supersession(daemon, now):
                 daemon._self_update_last_check = float("-inf")
                 if try_self_update(daemon):
                     return True

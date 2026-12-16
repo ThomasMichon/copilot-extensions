@@ -394,6 +394,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
 
     def _resolve_companion_desired(self, desired: dict[str, dict[str, Any]]) -> None:
         current: dict[str, CompanionResolution] = {}
+        unmanaged_uncertain: set[str] = set()
         self._managed_uncertain.clear()
         present = {
             rid
@@ -420,8 +421,8 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 ):
                     raise CompanionError("resolved companion changed declaration authority")
             except CompanionIndeterminate as exc:
-                self._managed_uncertain.add(rid)
                 if registration.get("spec", {}).get("managed_runtime"):
+                    self._managed_uncertain.add(rid)
                     unit = self._units.get(rid)
                     snapshot = (
                         unit.companion_resolution.managed_snapshot
@@ -446,23 +447,14 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                             "or unconfirmed authority; withholding it: error_type=%s", rid, type(exc).__name__,
                         )
                     continue
+                unmanaged_uncertain.add(rid)
                 previous = self._last_companion_desired.get(rid)
                 if previous is not None and previous[0] == authority:
                     resolution = previous[1]
-                    log.warning(
-                        "companion %s configuration is indeterminate; "
-                        "retaining its last confirmed desired state: error_type=%s",
-                        rid,
-                        type(exc).__name__,
-                    )
+                    log.warning("companion %s configuration is indeterminate; retaining its last confirmed desired state: error_type=%s", rid, type(exc).__name__)
                 else:
                     desired.pop(rid, None)
-                    log.warning(
-                        "companion %s configuration is indeterminate without "
-                        "matching confirmed authority; withholding it: error_type=%s",
-                        rid,
-                        type(exc).__name__,
-                    )
+                    log.warning("companion %s configuration is indeterminate without matching confirmed authority; withholding it: error_type=%s", rid, type(exc).__name__)
                     continue
             except CompanionError as exc:
                 desired.pop(rid, None)
@@ -484,7 +476,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
         }
         self._phase("receipts")
         try:
-            adopted = set(current) | managed_companions | (self._managed_uncertain & present)
+            adopted = set(current) | managed_companions | ((self._managed_uncertain | unmanaged_uncertain) & present)
             self._reconcile_companion_receipts(adopted)
         except (CompanionError, CompanionIndeterminate, OSError) as exc:
             log.warning("companion receipt reconciliation is incomplete: error_type=%s", type(exc).__name__)
@@ -2012,6 +2004,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 return 3
         from .supervisor_source import try_self_update, wait_or_handoff
         daemon_audit(self, "start", "singleton-acquired" if single_instance else "unguarded-run", outcome="ok")
+        reconnect_streak = 0
         try:
             while True:
                 if self._source_handoff is not None and self._source_handoff["phase"] == "withdrawing":
@@ -2036,6 +2029,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     continue
                 cycle_started = False
                 cycle_finished = False
+                reconnected = False
                 cycle_id: int | None = None
                 try:
                     before_reconcile = self._recheck_governance("pre-mutation:reconcile")
@@ -2075,6 +2069,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     if on_cycle is not None:
                         on_cycle(summary)
                     cycle_finished = True
+                    reconnect_streak = 0
                 except KeyboardInterrupt:
                     break
                 except CompanionIndeterminate:
@@ -2095,13 +2090,11 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                         try:
                             on_cycle_failure(cycle_id)
                         except Exception as failure_error:
-                            log.error(
-                                "supervisor cycle failure status could not be published (%s)",
-                                type(failure_error).__name__,
-                            )
+                            log.error("supervisor cycle failure status could not be published (%s)", type(failure_error).__name__)
                     log.exception("supervisor reconcile cycle failed")
                     if _is_connection_error(exc) or _is_coordinator_demoted(exc):
-                        self._reconnect()
+                        reconnected = self._reconnect()
+                        reconnect_streak = reconnect_streak + 1 if reconnected else 0
                 if try_self_update(self):
                     self.self_update_triggered = True
                     break
@@ -2109,7 +2102,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     break
                 try:
                     interval = min(self.poll_interval, 5.0) if self.pool_publication_enabled else self.poll_interval
-                    if wait_or_handoff(self, interval):
+                    if wait_or_handoff(self, interval, reconnected=reconnected, reconnect_attempt=reconnect_streak):
                         self.self_update_triggered = True
                         break
                 except KeyboardInterrupt:

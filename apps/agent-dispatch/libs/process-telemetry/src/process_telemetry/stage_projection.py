@@ -54,6 +54,11 @@ REASONS: dict[str, frozenset[str]] = {
 }
 
 PR_ACTIONS = frozenset({"create", "push", "label", "merge", "abandon"})
+PULL_REQUESTS_ACTIONS = PR_ACTIONS | {
+    "update", "ready", "nudge", "complete", "comment", "review",
+    "status", "checks", "list", "wait", "cursor", "diff", "threads",
+    "set", "research", "bar", "rounds",
+}
 PR_REASONS = _COMMON_REASONS | {
     "auth_failed", "provider_rejected", "conflict", "checks_pending",
     "review_required", "gate_refused", "nothing_to_publish", "unavailable",
@@ -89,7 +94,9 @@ _HOOK_FIELDS = frozenset({
 def _field_set(schema: str, kind: Any) -> frozenset[str]:
     if schema == "hook.lifecycle.v1":
         return _HOOK_FIELDS
-    if type(kind) is str and kind == "pr" and schema == "worktrees.lifecycle.v1":
+    if type(kind) is str and kind == "pr" and schema in (
+        "worktrees.lifecycle.v1", "pull_requests.lifecycle.v1",
+    ):
         return _PR_FIELDS
     return _STAGE_FIELDS
 
@@ -154,12 +161,14 @@ def _project_stage(schema: str, event: dict[str, Any]) -> dict[str, Any]:
     return result
 
 
-def _project_pr(event: dict[str, Any]) -> dict[str, Any]:
+def _project_pr(
+    event: dict[str, Any], *, actions: frozenset[str] = PR_ACTIONS,
+) -> dict[str, Any]:
     outcome = _enum(event, "outcome", _OUTCOMES - {"retry"}, required=True)
     reason = _enum(event, "reason", PR_REASONS, required=True)
     if (outcome == "success") != (reason == "none"):
         raise ValueError("inconsistent outcome")
-    action = _enum(event, "action", PR_ACTIONS, required=True)
+    action = _enum(event, "action", actions, required=True)
     result: dict[str, Any] = {
         "kind": "pr", "action": action, "outcome": outcome, "reason": reason,
     }
@@ -207,7 +216,9 @@ def _projector(schema: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
         kind = event.get("kind")
         if type(kind) is not str:
             raise ValueError("unadmitted record")
-        if kind == "stage":
+        if kind == "pr" and schema == "pull_requests.lifecycle.v1":
+            return _project_pr(event, actions=PULL_REQUESTS_ACTIONS)
+        if kind == "stage" and schema in STAGES:
             return _project_stage(schema, event)
         if kind == "pr" and schema == "worktrees.lifecycle.v1":
             return _project_pr(event)
@@ -216,7 +227,7 @@ def _projector(schema: str) -> Callable[[dict[str, Any]], dict[str, Any]]:
     return project
 
 
-SCHEMAS = frozenset(STAGES) | {"hook.lifecycle.v1"}
+SCHEMAS = frozenset(STAGES) | {"pull_requests.lifecycle.v1", "hook.lifecycle.v1"}
 
 
 def for_schema(schema: str) -> tuple[

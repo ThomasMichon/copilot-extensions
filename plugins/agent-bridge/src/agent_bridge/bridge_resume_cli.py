@@ -56,7 +56,7 @@ def resume(args: argparse.Namespace, target: str, *, worktree_only: bool) -> Non
 
     try:
         scope = _scope(args)
-        client = core._get_client(ensure=False, propagate_errors=True)
+        client = core._get_client(propagate_errors=True)
         configure_client(client, args)
         row = client.resolve_bridge(target, local_only=True, **scope)["bridge"]
         worktree_id, native = row.get("worktree_id"), row.get("session_id")
