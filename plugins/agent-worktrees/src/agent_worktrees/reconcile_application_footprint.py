@@ -34,7 +34,7 @@ def _read_ordinary_file(path: Path, *, limit: int) -> bytes | None:
         info = path.lstat()
     except FileNotFoundError:
         return None
-    if not stat.S_ISREG(info.st_mode) or _is_reparse(info):
+    if not stat.S_ISREG(info.st_mode) or _is_reparse(info) or info.st_nlink != 1:
         raise ValueError(f"{path.name} must be an ordinary file")
     if info.st_size > limit:
         raise ValueError(f"{path.name} exceeds the metadata size limit")

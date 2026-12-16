@@ -480,6 +480,20 @@ def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
     assert diag is not None
     assert diag["reason"] == "runtime-freshness-unavailable"
 
+    # 5. Hard-linked completion marker must fail closed (st_nlink != 1).
+    hl_home = tmp_path / "hardlinked-marker"
+    hl_root, hl_slot, _hl_rs = _write_promoted_app_slot(
+        hl_home, "agent-codespaces", "0.8.41-dev1",
+    )
+    os.link(
+        hl_root / "versions" / hl_slot / ".install-complete.json",
+        hl_home / "marker-hardlink.json",
+    )
+    assert reconcile.runtime_deployed_version("agent-codespaces", root=hl_root) is None
+    _snap, diag = check_runtime_freshness("agent-codespaces", payload, hl_root)
+    assert diag is not None
+    assert diag["reason"] == "runtime-freshness-unavailable"
+
 
 def test_plan_pre_launch_never_schedules_legacy_installer_for_promoted_agent_worktrees(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -544,6 +558,14 @@ def test_plan_pre_launch_never_schedules_legacy_installer_for_promoted_agent_wor
     assert plan_with_manifest["action"] == "continue"
     assert "updates" not in plan_with_manifest
     assert plan_with_manifest["diagnostics"][0]["reason"] == "application-footprint-managed"
+
+    # Even if application.json is deleted while deploy-manifest.json coexists,
+    # application-root ownership still blocks legacy self-update.
+    (app_root / "versions" / _slot / "application.json").unlink()
+    plan_missing_app_json = update_cli.plan_pre_launch()
+    assert plan_missing_app_json["action"] == "continue"
+    assert "updates" not in plan_missing_app_json
+    assert plan_missing_app_json["diagnostics"][0]["reason"] == "application-footprint-managed"
 
 
 

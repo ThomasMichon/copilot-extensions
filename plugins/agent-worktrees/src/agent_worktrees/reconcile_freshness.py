@@ -261,6 +261,16 @@ def check_runtime_freshness(
             raise ValueError("The deployed runtime source kind is unsupported")
         if not app_slot_manifest and selected is not None and callable(app_slot_reader):
             app_slot_manifest = app_slot_reader(plugin, root) is not None
+        if not app_slot_manifest:
+            app_managed = getattr(reconcile, "is_application_footprint_managed", None)
+            app_dir = getattr(reconcile, "application_runtime_dir", None)
+            home_fn = getattr(reconcile, "_home", None)
+            if callable(app_managed) and callable(app_dir):
+                resolved_home = home_fn() if callable(home_fn) else None
+                if app_managed(plugin, resolved_home) and reconcile._same_path(
+                    root, app_dir(plugin, resolved_home),
+                ):
+                    app_slot_manifest = True
         if app_slot_manifest:
             return denied(
                 "application-footprint-managed",
