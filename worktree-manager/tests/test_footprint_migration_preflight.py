@@ -11,6 +11,7 @@ import pytest
 from _footprint_migration_fixtures import isolate_home, legacy_profile, run, write
 from test_footprint_migration_receivers import FakeFootprints, World, dispatch_profile
 from worktree_manager import footprint_migration as migration
+from worktree_manager import footprint_migration_copy as copying
 from worktree_manager import footprint_migration_preflight as preflight
 from worktree_manager import footprint_migration_state as states
 
@@ -207,6 +208,7 @@ def test_disk_space_refusals_groups_shared_volumes_and_checks_separate_temp_volu
 
     # 3. Mapped destination on a separate full volume refuses even when suite root has plenty of space.
     dispatch_new = home / ".copilot-extensions" / "apps" / "agent-dispatch"
+    dispatch_new.mkdir(parents=True, exist_ok=True)
     monkeypatch.setattr(
         preflight, "_volume_key",
         lambda p: "mount-vol" if str(p).startswith(str(dispatch_new)) else "main-vol",
@@ -241,7 +243,7 @@ def test_rollback_disk_space_budgets_only_changed_and_new_files(
         home / ".copilot-extensions" / "apps" / "agent-dispatch" / "config.yaml",
         "a" * 4096,
     )
-    digest = states.sha256(new_file)
+    digest = copying.sha256(new_file)
     states.write_journal(home, {
         "schema": states.JOURNAL_SCHEMA,
         "version": 1,
