@@ -226,6 +226,20 @@ def configuration_prefix(processes: Sequence[ProcessInfo]) -> tuple[str, ...]:
     return ("--configuration-root", roots.pop()) if len(roots) == 1 else ()
 
 
+def vault_start_skip_reason(
+    code: int, options: tuple[str, ...], was_stopped: bool, tail: str,
+) -> str | None:
+    """Return a non-fatal skip reason for ``agent-vault start`` when confirmed, else ``None``."""
+    if code == 2 and "agent vault is inactive" in tail:
+        return "exit 2: runtime not opted in"
+    if code == 3 and not options:
+        if not was_stopped:
+            return "exit 3: configuration root unavailable for owed vault"
+        if "repository context is missing" in tail:
+            return "exit 3: repository context unavailable without --configuration-root"
+    return None
+
+
 _INDEX_HOST_PACKAGES = ("fastapi", "uvicorn", "numpy", "pyarrow", "lancedb")
 
 

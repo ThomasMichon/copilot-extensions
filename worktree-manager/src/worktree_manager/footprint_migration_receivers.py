@@ -324,6 +324,7 @@ class ReceiverSteps:
         self.owed: list[str] = []
         self.started: list[str] = []
         self.activated = False
+        self.activation_failed = False
         self.incoming_snapshot: Path | None = None
 
     def _registrations(self, home: Path) -> registrations_mod.Registrations:
@@ -579,23 +580,12 @@ class ReceiverSteps:
                 continue
             if code != 0:
                 if app == "agent-vault":
-                    tail = self._log_tail(log, offset).lower()
-                    confirmed_inactive = code == 2 and "agent vault is inactive" in tail
-                    owed_missing_context = (
-                        code == 3 and app not in self.stopped and not options
+                    skip = lifecycle.vault_start_skip_reason(
+                        code, options, app in self.stopped, self._log_tail(log, offset).lower(),
                     )
-                    if confirmed_inactive or owed_missing_context:
-                        # Confirmed skipped attempt: remove from self.started so unswitch
-                        # does not later attempt to stop a vault that never started.
+                    if skip is not None:
                         self.started.pop()
-                        reason = (
-                            "exit 2: runtime not opted in"
-                            if confirmed_inactive
-                            else "exit 3: configuration root unavailable for owed vault"
-                        )
-                        advice.append(
-                            f"agent-vault start skipped ({reason}); start it manually if needed"
-                        )
+                        advice.append(f"agent-vault start skipped ({skip}); start it manually if needed")
                         continue
                 failures.append(f"{app} start exited {code}")
                 continue
@@ -733,6 +723,7 @@ class ReceiverSteps:
             commands = sorted({command for app in self.apps for command in app.commands})
             services.snapshot(home, commands, folder)
             self.activated = True
+            self.activation_failed = True
             names = tuple(app.name for app in self.apps)
             if self.footprint is None:
                 raise RuntimeError("switch requires the staged footprint")
@@ -740,6 +731,7 @@ class ReceiverSteps:
                 self.footprint, states.suite_root(home) / "apps", names, stage=False,
                 deadline=time.monotonic() + self.stage_deadline, log=self._setup_log(context),
             )
+            self.activation_failed = False
             result: dict[str, Any] = {"activated": list(names), "deferred": DEFERRED}
         else:
             applied = states.latest_applied(home)
@@ -862,14 +854,15 @@ class ReceiverSteps:
         return {"manager": manager}
 
     def _unqualified(self, context: Context) -> list[dict[str, Any]]:
-        """Why the incoming footprint cannot run yet: incomplete or mixed with the outgoing.
-
-        A partial activation leaves some outgoing launchers in place, so services started
-        through them would write outgoing state while the incoming selector stands.
-        """
+        """Why the incoming footprint cannot run yet: incomplete or mixed with the outgoing."""
         try:
             problems = self.verify(context)
             if context.direction == FORWARD:
+                if self.activation_failed:
+                    problems.append({
+                        "reason": "activation-incomplete",
+                        "detail": "forward activation did not complete in this attempt",
+                    })
                 record = services.read_snapshot(
                     self._snapshot_dir(context.home, context.migration_id),
                 )

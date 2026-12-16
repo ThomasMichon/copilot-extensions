@@ -3008,3 +3008,120 @@ def test_e36b_windows_peb_cwd_and_linux_proc_cwd_parsing(tmp_path: Path) -> None
         4242, expected_start=500, proc_root=proc_root, ticks_per_second=100,
         readlink=_mutate_stat_on_readlink,
     ) is None
+
+
+def test_keep_refuses_service_restart_after_callback_failure_despite_published_markers_and_launchers(
+    home: Path,
+) -> None:
+    """Publication before a failed start callback must never qualify keep() to start services."""
+    dispatch_profile(home)
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    world = World(home)
+    world.start("agent-dispatch", "legacy")
+
+    class CallbackFailedFootprints(FakeFootprints):
+        def install(
+            self, footprint: Path, apps_root: Path, names: tuple[str, ...], *, stage: bool,
+            deadline: float, log: Path | None = None,
+        ) -> None:
+            # Write every current-version marker and incoming launcher (simulating
+            # runtime_application_install.py publishing before running start), then
+            # raise as if agent-vault's start callback failed with ApplicationStartupUncertain.
+            super().install(footprint, apps_root, names, stage=stage, deadline=deadline, log=log)
+            if not stage:
+                raise subprocess.CalledProcessError(3, ["agent-vault", "__source-start"])
+
+    footprints = CallbackFailedFootprints(home, DISPATCH)
+    steps = world.steps(footprints)
+    # Force unswitch to fail so the migration must keep the incoming selector and invoke keep().
+    def fail_unswitch(context: migration.Context) -> dict[str, Any]:
+        del context
+        raise receivers.StepFailed(["incoming writer still running"], {})
+
+    steps.unswitch = fail_unswitch  # type: ignore[method-assign]
+    result = run(migration.apply, home, steps, enumerator=world.enumerate)
+    assert result["outcome"] == "failed", result
+    assert (home / ".copilot-extensions" / "install-footprint").read_text(encoding="utf-8").strip() == "new"
+    keep_step = next(step for step in result["steps"] if step["step"] == "keep")
+    assert "activation-incomplete" in str(keep_step), keep_step
+    assert keep_step.get("result", {}).get("started") == []
+    # No incoming service start verb may have been invoked on the unqualified keep().
+    assert not any(side == "new" and verb[-1] in ("_ensure-coordinator", "start") for _app, verb, side in world.verbs)
+
+
+def test_stopped_vault_without_config_root_skips_missing_context_exit_3_and_untracks(
+    home: Path,
+) -> None:
+    """A stopped systemd/daemon vault without --configuration-root skips exit 3 missing-context cleanly."""
+    dispatch_profile(home)
+    install_launcher(home, "agent-vault", "legacy agent-vault\n")
+    footprints = FakeFootprints(home, DISPATCH)
+    world = World(home)
+    world.start("agent-vault", "legacy")
+    steps = world.steps(footprints)
+    real_runner = steps.runner
+
+    def missing_context_start(argv: Any, env: Any, timeout: float, log: Path) -> int:
+        if any("agent-vault" in str(part) for part in argv) and argv[-1] == "start":
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a", encoding="utf-8") as handle:
+                handle.write(
+                    "Error: Agent Vault repository context is missing. "
+                    "Run from an adopted repository or use '<repo> vault unlock' from any directory.\n"
+                )
+            return 3
+        return real_runner(argv, env, timeout, log)
+
+    steps.runner = missing_context_start
+    applied = run(migration.apply, home, steps, enumerator=world.enumerate)
+    assert applied["outcome"] == "applied", applied
+    switch_step = next(step for step in applied["steps"] if step["step"] == "switch")
+    assert any("repository context unavailable" in note for note in switch_step["result"].get("notes", []))
+    assert "agent-vault" not in steps.started
+
+
+def test_bridge_daemon_classifier_handles_posix_console_script_and_rejects_non_daemons(
+    home: Path,
+) -> None:
+    """POSIX /bin/agent-bridge start classifies as bridge-daemon; helpers/carriers/wrappers do not."""
+    posix_console = ProcessInfo(
+        pid=375, parent=1,
+        exe="/home/user/.local/share/uv/python/cpython-3.10.20-linux-aarch64-gnu/bin/python3.10",
+        cmdline="/home/user/.agent-bridge/versions/0.9.93-dev1/bin/python "
+                "/home/user/.agent-bridge/versions/0.9.93-dev1/bin/agent-bridge start",
+        argv=(
+            "/home/user/.agent-bridge/versions/0.9.93-dev1/bin/python",
+            "/home/user/.agent-bridge/versions/0.9.93-dev1/bin/agent-bridge",
+            "start",
+        ),
+    )
+    module_start = ProcessInfo(
+        pid=376, parent=1, exe="/usr/bin/python3",
+        cmdline="/usr/bin/python3 -m agent_bridge start",
+    )
+    main_source_start = ProcessInfo(
+        pid=377, parent=1, exe="/usr/bin/python3",
+        cmdline="/usr/bin/python3 /home/user/.agent-bridge/src/agent_bridge/__main__.py __source-start",
+    )
+    inline_start = ProcessInfo(
+        pid=378, parent=1, exe="C:\\uv\\python.exe",
+        cmdline='C:\\uv\\python.exe -c "import runpy; runpy.run_module(\'agent_bridge\')" start',
+    )
+    helper_proc = ProcessInfo(
+        pid=379, parent=1, exe="/usr/bin/python3",
+        cmdline="/usr/bin/python3 /home/user/.local/bin/agent-bridge-helper start",
+    )
+    wrapper_proc = ProcessInfo(
+        pid=380, parent=1, exe="/usr/bin/python3",
+        cmdline="/usr/bin/python3 /usr/local/bin/other-tool --note agent-bridge start",
+    )
+    carrier_proc = ProcessInfo(
+        pid=381, parent=1, exe="/usr/bin/python3",
+        cmdline="/usr/bin/python3 -m agent_bridge carrier --stdio",
+    )
+    for daemon in (posix_console, module_start, main_source_start, inline_start):
+        assert services.classify(daemon, home=home)["class"] == "bridge-daemon", daemon
+    assert services.classify(helper_proc, home=home)["class"] == "unclassified"
+    assert services.classify(wrapper_proc, home=home)["class"] == "unclassified"
+    assert services.classify(carrier_proc, home=home)["class"] == "bridge-carrier"
+
