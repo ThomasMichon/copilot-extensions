@@ -2,18 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shlex
 import sys
 from collections.abc import Mapping
 from typing import Any
 
-from agent_bridge.transport import SpawnTarget
+from agent_bridge.transport import (
+    _CONTAINERS_POLICY_CONTEXT_ENV,
+    _declares_driver_exec_policy,
+    _is_agent_containers_target,
+    SpawnTarget,
+)
 
 from .driver_transport import DriverRemoteVenueTransport
 from .local_driver_transport import LocalDriverVenueTransport
 from .session_view import deserialize_spawn_target
 from .transports import VenueCapabilities, VenueTransport
+
+_CONTAINERS_COPILOT_ARGS_ENV = "AGENT_CONTAINERS_EXEC_COPILOT_ARGS"
 
 _LEGACY_ONLY_START_KWARGS = frozenset({
     "creation_session_id",
@@ -121,6 +129,9 @@ def _remote_guest_argv(
 def _local_child_argv(target: SpawnTarget, metadata: Mapping[str, Any]) -> list[str]:
     if target.spawn_command:
         base = [str(item) for item in target.spawn_command]
+        if _is_agent_containers_target(target):
+            # Forwarded via AGENT_CONTAINERS_EXEC_COPILOT_ARGS instead of trailing argv.
+            return base
     elif target.copilot_path:
         base = [str(target.copilot_path), "--acp"]
     else:
@@ -263,6 +274,14 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             str(controller_origin),
             caller_session_id=normalize_caller_session_id(caller_session_id),
         )
+    merged_env.pop(_CONTAINERS_POLICY_CONTEXT_ENV, None)
+    merged_env.pop(_CONTAINERS_COPILOT_ARGS_ENV, None)
+    if target.spawn_command and _is_agent_containers_target(target):
+        extra_args = _extra_copilot_args(target, metadata)
+        if extra_args:
+            merged_env[_CONTAINERS_COPILOT_ARGS_ENV] = json.dumps(extra_args)
+        if _declares_driver_exec_policy(target):
+            merged_env[_CONTAINERS_POLICY_CONTEXT_ENV] = policy_context
     return LocalDriverVenueTransport(
         child_argv=_local_child_argv(target, metadata),
         venue_id="local",

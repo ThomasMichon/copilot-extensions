@@ -197,11 +197,20 @@ def acquire(
     cwd: Path | None = None, engine: bool = False,
 ) -> str:
     """Recover original activation before selecting or running either acquisition verb."""
-    from . import activation_preservation
+    from . import activation_preservation, promoted_footprint_overlay, update_runtime
 
     started = monotonic()
     try:
         with activation_preservation.activation_custody() as custody:
+            if engine and marketplace == "copilot-extensions":
+                with promoted_footprint_overlay.promoted_acquisition_contexts(
+                    [cwd], fallback_resolver=update_runtime._project_update_context,
+                ) as effective_contexts:
+                    return _acquire(
+                        name, marketplace, copilot,
+                        cwd=effective_contexts.get(cwd, cwd), engine=engine,
+                        started=started, custody=custody,
+                    )
             return _acquire(
                 name, marketplace, copilot, cwd=cwd, engine=engine,
                 started=started, custody=custody,

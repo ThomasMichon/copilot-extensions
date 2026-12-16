@@ -181,6 +181,21 @@ def dispatch_update(
 ) -> int:
     if getattr(args, "auth_report", False):
         return auth(args)
+    from . import reconcile as _reconcile
+    from ._promoted_payload import run_with_promoted_marketplace_scope
+    _raw_standalone = standalone
+
+    def _leased_standalone() -> int:
+        from ._promoted_payload import effective_repo_context
+
+        return run_with_promoted_marketplace_scope(
+            _raw_standalone,
+            home=_reconcile._home(),
+            copilot_home=cfg.copilot_home(fallback_home=_reconcile._home()),
+            repo_dir=effective_repo_context(),
+        )
+
+    standalone = _leased_standalone
     request = getattr(args, "_controller_request", None)
     selected = getattr(args, "_controller_authority", None)
     requested = getattr(request, "authority", "standalone")

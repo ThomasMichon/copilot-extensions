@@ -896,51 +896,48 @@ def promoted_acquisition_contexts(
     fallback_resolver: Callable[[], Path | None],
 ) -> Iterator[dict[Path | None, Path | None]]:
     """Hold the shared promoted-footprint read lease and materialize acquisition contexts."""
-    from contextlib import ExitStack
-    from plugin_resolve.promoted_override import resolve_leased_promoted_marketplace_override
+    from contextlib import ExitStack, suppress
+    from ._promoted_payload import (
+        acquire_promoted_override, lease_acquisition_targets,
+        materialize_leased_context, record_acquisition_overrides,
+    )
 
     with ExitStack() as stack:
-        # Lock, recheck selection on concurrent lease expiry/release, and validate fail-closed
-        # so acquisition never reads a mutating target or silently falls back to GitHub.
-        override = stack.enter_context(resolve_leased_promoted_marketplace_override())
-        if override is None:
-            # When a temporary lease expired or was released and no standing override exists,
-            # retire ledger-owned checkout overlays (including the fallback checkout for user-
-            # global None contexts) before payload acquisition, preserving operator edits.
-            retire_targets: list[Path] = []
-            has_none_ctx = False
-            for raw_ctx in dict.fromkeys(contexts):
-                if raw_ctx is None:
-                    has_none_ctx = True
-                elif raw_ctx.is_dir():
-                    retire_targets.append(raw_ctx)
-            if has_none_ctx:
-                try:
-                    fb = fallback_resolver()
-                except Exception:
-                    fb = None
-                if fb is not None and fb.is_dir():
-                    retire_targets.append(fb)
-                try:
-                    cwd_path = Path.cwd().resolve()
-                except OSError:
-                    cwd_path = None
-                if cwd_path is not None and cwd_path.is_dir():
-                    retire_targets.append(cwd_path)
-            for target_ctx in dict.fromkeys(retire_targets):
-                sync_checkout_overlay(target_ctx, override=None, ensure_trust=False)
+        suppressed, override = stack.enter_context(acquire_promoted_override())
+        if suppressed:
             yield {}
             return
+        unique_contexts = list(dict.fromkeys(contexts))
         try:
             fallback = fallback_resolver()
         except Exception:
             fallback = None
-        iso_path = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="ce-promoted-acq-")))
-        mapping: dict[Path | None, Path | None] = {}
-        for raw_ctx in dict.fromkeys(contexts):
-            mapping[raw_ctx] = materialize_acquisition_context(
-                raw_ctx, override=override, fallback=fallback, isolated_dir=iso_path,
-            )
+        if override is None:
+            retire_targets = [c for c in unique_contexts if c is not None and c.is_dir()]
+            if any(c is None for c in unique_contexts):
+                if fallback is not None and fallback.is_dir():
+                    retire_targets.append(fallback)
+                with suppress(OSError):
+                    if (cwd_path := Path.cwd().resolve()).is_dir():
+                        retire_targets.append(cwd_path)
+            for target_ctx in dict.fromkeys(retire_targets):
+                sync_checkout_overlay(target_ctx, override=None, ensure_trust=False)
+            yield {}
+            return
+        target_overrides = lease_acquisition_targets(
+            stack, unique_contexts, machine_override=override, fallback=fallback,
+        )
+        iso_by_root: dict[str, Path] = {}
+        mapping: dict[Path | None, Path | None] = {
+            raw_ctx: materialize_leased_context(
+                raw_ctx, machine_override=override, fallback=fallback,
+                target_overrides=target_overrides, iso_by_root=iso_by_root,
+                stack=stack, materialize_fn=materialize_acquisition_context,
+            ) for raw_ctx in unique_contexts
+        }
+        record_acquisition_overrides(
+            mapping, fallback=fallback, target_overrides=target_overrides,
+        )
         yield mapping
 
 

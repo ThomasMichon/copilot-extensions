@@ -973,27 +973,10 @@ def _refresh_module_payload(name: str) -> None:
 
 
 def _find_installed_plugin_dir() -> Path | None:
-    """Locate the agent-worktrees plugin in the Copilot CLI install tree."""
-    plugins_root = cfg.copilot_home() / "installed-plugins"
+    """Locate the agent-worktrees plugin (active promoted scope or Copilot CLI install tree)."""
+    from . import reconcile as _reconcile
+    from ._promoted_payload import find_installed_worktrees_plugin_dir
 
-    candidate = plugins_root / "copilot-extensions" / "agent-worktrees"
-    if candidate.is_dir() and (candidate / "plugin.json").exists():
-        return candidate
-
-    direct = plugins_root / "_direct"
-    if direct.is_dir():
-        for d in direct.iterdir():
-            if d.is_dir() and "agent-worktrees" in d.name:
-                if (d / "plugin.json").exists():
-                    return d
-
-    if plugins_root.is_dir():
-        for pj in plugins_root.rglob("plugin.json"):
-            try:
-                data = json.loads(pj.read_text(encoding="utf-8"))
-                if data.get("name") == "agent-worktrees":
-                    return pj.parent
-            except Exception:
-                continue
-
-    return None
+    return find_installed_worktrees_plugin_dir(
+        home=_reconcile._home(), copilot_home=cfg.copilot_home(), marketplace=_reconcile.MARKETPLACE,
+    )

@@ -44,10 +44,16 @@ from .transports import (
     VenueCapabilities,
 )
 
+_RESERVED_CONTAINER_ENV = frozenset({
+    "AGENT_CONTAINERS_EXEC_COPILOT_ARGS",
+    "AGENT_CONTAINERS_EXEC_REPOSITORY_POLICY_CONTEXT",
+})
+
 _SCRUBBED_LOCAL_ENV = frozenset({
     "AGENT_BRIDGE_ORIGINAL_ACQUISITION",
     "AGENT_BRIDGE_STARTUP_CONTEXT",
     "AGENT_BRIDGE_LAUNCH_ID",
+    *_RESERVED_CONTAINER_ENV,
 })
 
 
@@ -268,7 +274,8 @@ class LocalDriverVenueTransport:
         if self._base_env is not None:
             env.update(self._base_env)
         for key, value in _validate_env_overrides(extra):
-            env[key] = value
+            if key not in _RESERVED_CONTAINER_ENV:
+                env[key] = value
         return env
 
     async def _run_bundle(

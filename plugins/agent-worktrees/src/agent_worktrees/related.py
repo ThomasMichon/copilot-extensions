@@ -207,6 +207,8 @@ class RelatedEntry:
     # source. Consumed by agent-bridge, which injects them into the dispatched
     # agent's launch (``--plugin-dir`` / user-settings), never by agent-worktrees.
     plugins: list[dict[str, Any]] = field(default_factory=list)
+    # Retain explicit plugin-selection intent across composed layers, including empty clears.
+    plugins_declared: bool = field(default=False, compare=False, repr=False)
     # PR-workflow config for THIS related repo, supplied by the control plane
     # (this repo's checked-in ``related.yaml``) or by a ``<repo>-harness`` plugin
     # that contributes a related entry. Same schema as a repo's own in-repo /
@@ -620,6 +622,8 @@ def write_related(anchor: str | Path, cfg: RelatedConfig) -> None:
                         lines.append(f"      - {{ source: {src} }}")
                     else:
                         lines.append(f"      - {{ source: {src}, enable: false }}")
+            elif entry.plugins_declared:
+                lines.append("    plugins: []")
             if entry.pr:
                 _emit_pr(lines, entry.pr, "    ")
             elif entry.pr_declared:

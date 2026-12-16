@@ -46,10 +46,10 @@ def settings(context: Path | None) -> RepoPluginSettings:
     # unless the checkout explicitly overrides it with an external local directory.
     # Acquire the shared rw lease before validation so concurrent promotions never
     # trigger spurious interrupted-mirror errors during auth inspection.
-    from plugin_resolve.promoted_override import resolve_leased_promoted_marketplace_override
+    from ._promoted_payload import acquire_promoted_override
 
-    with resolve_leased_promoted_marketplace_override() as promoted:
-        if promoted is not None:
+    with acquire_promoted_override() as (suppressed, promoted):
+        if not suppressed and promoted is not None:
             existing_local = local_marketplace_path(
                 PROMOTED_MARKETPLACE_NAME,
                 RepoPluginSettings(enabled=enabled, marketplaces=marketplaces),

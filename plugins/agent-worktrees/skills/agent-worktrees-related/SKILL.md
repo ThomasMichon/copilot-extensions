@@ -118,6 +118,9 @@ related:
   an empty block or disablement; explicit retargets never inherit old credentials
   or hosting identity.
 - **`plugins`** -- plugins staged into the related repo's dispatched agent.
+  A higher entry that omits `plugins` inherits contributed plugin defaults even
+  when it replaces relationship metadata; an explicit `plugins` list (including
+  `[]`) replaces the lower selection.
   For CodeSpace/container venues, the dispatch path copies each plugin from the
   host's installed payload and passes the extracted destination as
   `--plugin-dir` (no marketplace fetch in the venue). Git-backed and repo-local
