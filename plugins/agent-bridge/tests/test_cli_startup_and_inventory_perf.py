@@ -38,23 +38,30 @@ def test_read_yaml_mapping_fast_handles_flat_and_nested_yaml(tmp_path: Path) -> 
     nested.write_text("port: 8420\nnested:\n  key: value\n", encoding="utf-8")
     assert _read_yaml_mapping_fast(nested) == {"port": 8420, "nested": {"key": "value"}}
 
-    # Ambiguous YAML 1.1 scalars (hex, float, yes/no/on/off) must match yaml.safe_load.
+    # Ambiguous YAML 1.1 scalars (hex, float, yes/no/on/off, dates, underscored ints) must match yaml.safe_load.
     import yaml
 
     ambiguous = tmp_path / "ambiguous.yaml"
     ambiguous.write_text(
-        "port: 0x2440\nclient_timeout: 30.0\ntoken: yes\nflag: off\noctal: 0755\n",
+        "port: 0x2440\nclient_timeout: 30.0\ntoken: yes\nflag: off\noctal: 0755\n"
+        "underscored: 1_000\nneg_hex: -0x10\nday: 2026-12-15\nsexagesimal: 12:34\n",
         encoding="utf-8",
     )
     assert _read_yaml_mapping_fast(ambiguous) == yaml.safe_load(ambiguous.read_text(encoding="utf-8"))
 
 
-def test_cli_list_startup_avoids_importing_server_and_pydantic_modules(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "token",
+    ["test-token-123", "9_test-token", "_test-token-123", "-test-token-123"],
+)
+def test_cli_list_startup_avoids_importing_server_and_pydantic_modules(
+    tmp_path: Path, token: str,
+) -> None:
     """Importing __main__ and constructing BridgeClient.from_config skips uvicorn/pydantic/yaml."""
     cfg_dir = tmp_path / "bridge-cfg"
     cfg_dir.mkdir()
     (cfg_dir / "config.yaml").write_text("port: 9280\nbind: 127.0.0.1\nclient_timeout: 30\n", encoding="utf-8")
-    (cfg_dir / "auth.yaml").write_text("token: test-token-123\n", encoding="utf-8")
+    (cfg_dir / "auth.yaml").write_text(f"token: {token}\n", encoding="utf-8")
 
     probe = (
         "import json, sys\n"
@@ -64,7 +71,7 @@ def test_cli_list_startup_avoids_importing_server_and_pydantic_modules(tmp_path:
         "parser = m._build_fast_read_parser('list')\n"
         "args = parser.parse_args(['list', '--all-projects', '--json'])\n"
         "forbidden = [mod for mod in ('uvicorn', 'pydantic', 'fastapi', 'starlette', 'yaml', 'credential_relay', 'click') if mod in sys.modules]\n"
-        "print(json.dumps({'url': client._base, 'timeout': client._timeout, 'all_projects': args.all_projects, 'forbidden': forbidden}))\n"
+        "print(json.dumps({'url': client._base, 'token': client._token, 'timeout': client._timeout, 'all_projects': args.all_projects, 'forbidden': forbidden}))\n"
     )
     env = {
         **dict(__import__("os").environ),
@@ -77,6 +84,7 @@ def test_cli_list_startup_avoids_importing_server_and_pydantic_modules(tmp_path:
     )
     facts = json.loads(completed.stdout)
     assert facts["url"] == "http://127.0.0.1:9280"
+    assert facts["token"] == token
     assert facts["timeout"] == 30
     assert facts["all_projects"] is True
     assert facts["forbidden"] == []
