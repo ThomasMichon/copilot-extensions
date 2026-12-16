@@ -307,9 +307,13 @@ class WorktreeDiscoveryCache:
         and fenced against source replacement or shutdown.
         """
         if not fresh:
-            # Yield one loop turn so a caller-triggered warm_if_stale() /
-            # render_snapshot() response flushes before crawl subprocesses start.
-            await asyncio.sleep(0)
+            # Yield one loop turn without calling asyncio.sleep so caller-triggered
+            # warm_if_stale()/render_snapshot() HTTP responses flush immediately
+            # without disturbing sleep-monkeypatching tests.
+            loop = asyncio.get_running_loop()
+            turn: asyncio.Future[None] = loop.create_future()
+            loop.call_soon(lambda: not turn.done() and turn.set_result(None))
+            await turn
         self._sync_sources(self._resolver if self._resolver is not None else resolver)
         if resolver is None or not self._refresh.current(epoch):
             return
@@ -318,31 +322,37 @@ class WorktreeDiscoveryCache:
             if cfg.project and cfg.worktree_discovery
         ]
         inventory_only_names = getattr(resolver, "inventory_sources", None) or {}
-        shared_prefix: list[str] | None = None
-        shared_env: dict[str, str] | None = None
+        from .worktree_inventory import _CRAWL_SELECTION
+
+        selection_token = None
         if any(name in inventory_only_names and not cfg.host for name, cfg in eligible):
             from ..session_lifecycle_cli import (
                 _agent_worktrees_environment, _agent_worktrees_launch_prefix,
             )
 
             try:
-                shared_prefix = await asyncio.to_thread(
+                resolved_prefix = await asyncio.to_thread(
                     _agent_worktrees_launch_prefix, allow_path_fallback=False,
                 )
-                if shared_prefix:
-                    shared_env = await asyncio.to_thread(_agent_worktrees_environment)
+                shared_env = (
+                    await asyncio.to_thread(_agent_worktrees_environment)
+                    if resolved_prefix else None
+                )
+                selection_token = _CRAWL_SELECTION.set((
+                    tuple(resolved_prefix) if resolved_prefix else (),
+                    shared_env,
+                ))
             except (OSError, ValueError, RuntimeError):
-                shared_prefix = None
-                shared_env = None
-        results = await asyncio.gather(
-            *(self._crawl_agent(
-                name, cfg, resolver, epoch=epoch, classify=classify,
-                shared_inventory_prefix=shared_prefix, shared_inventory_env=shared_env,
-                **({"fresh": True} if fresh else {}),
+                selection_token = _CRAWL_SELECTION.set(((), None))
+        try:
+            results = await asyncio.gather(
+                *(self._crawl_agent(name, cfg, resolver, epoch=epoch, classify=classify, **({"fresh": True} if fresh else {}))
+                  for name, cfg in eligible),
+                return_exceptions=True,
             )
-              for name, cfg in eligible),
-            return_exceptions=True,
-        )
+        finally:
+            if selection_token is not None:
+                _CRAWL_SELECTION.reset(selection_token)
         governance = self._governance.recheck("pre-mutation:update-worktree-cache") if self._governance else None
         if governance is not None and governance.get("status") != "ready":
             raise RuntimeError(
@@ -366,8 +376,6 @@ class WorktreeDiscoveryCache:
         epoch: int | None = None,
         classify: bool = True,
         fresh: bool = False,
-        shared_inventory_prefix: list[str] | None = None,
-        shared_inventory_env: dict[str, str] | None = None,
     ) -> list[_WorktreeEntry]:
         """List worktrees for a single agent via subprocess or SSH.
 
@@ -415,8 +423,6 @@ class WorktreeDiscoveryCache:
                     return await read(
                         project, args,
                         timeout=_CMD_TIMEOUT if timeout is None else timeout,
-                        prefix=shared_inventory_prefix,
-                        environment=shared_inventory_env,
                     )
                 return await _run_local_ex(project, args, timeout=timeout)
             return await _run_ssh_ex(

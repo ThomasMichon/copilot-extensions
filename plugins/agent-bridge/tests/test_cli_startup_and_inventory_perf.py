@@ -37,6 +37,16 @@ def test_read_yaml_mapping_fast_handles_flat_and_nested_yaml(tmp_path: Path) -> 
     nested.write_text("port: 8420\nnested:\n  key: value\n", encoding="utf-8")
     assert _read_yaml_mapping_fast(nested) == {"port": 8420, "nested": {"key": "value"}}
 
+    # Ambiguous YAML 1.1 scalars (hex, float, yes/no/on/off) must match yaml.safe_load.
+    import yaml
+
+    ambiguous = tmp_path / "ambiguous.yaml"
+    ambiguous.write_text(
+        "port: 0x2440\nclient_timeout: 30.0\ntoken: yes\nflag: off\noctal: 0755\n",
+        encoding="utf-8",
+    )
+    assert _read_yaml_mapping_fast(ambiguous) == yaml.safe_load(ambiguous.read_text(encoding="utf-8"))
+
 
 def test_cli_list_startup_avoids_importing_server_and_pydantic_modules(tmp_path: Path) -> None:
     """Importing __main__ and constructing BridgeClient.from_config skips uvicorn/pydantic/yaml."""
@@ -128,3 +138,25 @@ def test_worktree_inventory_read_reuses_pre_resolved_prefix_without_reprobing(
     ))
     assert stdout == '{"ok": true, "worktrees": []}'
     assert stderr == ""
+
+
+def test_worktree_inventory_read_caches_unavailable_owner_within_crawl_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import session_lifecycle_cli
+
+    monkeypatch.setattr(
+        session_lifecycle_cli,
+        "_agent_worktrees_launch_prefix",
+        lambda **_: pytest.fail("unavailable crawl selection should not re-probe"),
+    )
+    token = worktree_inventory._CRAWL_SELECTION.set(((), None))
+    try:
+        stdout, stderr = asyncio.run(
+            worktree_inventory.read("demo", ["list", "--json", "--passive"], timeout=5.0)
+        )
+    finally:
+        worktree_inventory._CRAWL_SELECTION.reset(token)
+    assert stdout is None
+    assert stderr == "worktree_owner_unavailable"
+

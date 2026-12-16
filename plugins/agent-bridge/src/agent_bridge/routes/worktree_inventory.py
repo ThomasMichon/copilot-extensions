@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import os
 import subprocess
 import threading
@@ -10,6 +11,13 @@ from typing import cast
 
 from agent_procutil import no_window_kwargs, spawn_in_kill_on_close_job
 from agent_procutil.owned_process import OwnedCleanupError, run_owned
+
+# Per-crawl shared Worktrees launch selection: ``(prefix, env)`` where an empty
+# ``prefix`` caches an already-observed unavailable Worktrees owner so N local
+# inventory sources do not trigger N+1 redundant selection probes.
+_CRAWL_SELECTION: contextvars.ContextVar[
+    tuple[tuple[str, ...], dict[str, str] | None] | None
+] = contextvars.ContextVar("agent_bridge_worktree_inventory_crawl_selection", default=None)
 
 
 async def _read_posix(
@@ -65,9 +73,15 @@ async def read(
 
     try:
         if prefix is None:
-            prefix = await asyncio.to_thread(
-                _agent_worktrees_launch_prefix, allow_path_fallback=False,
-            )
+            scoped = _CRAWL_SELECTION.get()
+            if scoped is not None:
+                prefix, scoped_env = scoped
+                if environment is None and scoped_env is not None:
+                    environment = scoped_env
+            else:
+                prefix = await asyncio.to_thread(
+                    _agent_worktrees_launch_prefix, allow_path_fallback=False,
+                )
         if not prefix:
             return None, "worktree_owner_unavailable"
         if environment is None:
