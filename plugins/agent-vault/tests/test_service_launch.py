@@ -276,9 +276,10 @@ def test_dead_pending_start_record_is_cleared_so_next_caller_retries(
     monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     (tmp_path / "startup-pending.json").write_text(
-        json.dumps({"pid": os.getpid(), "birth": "stale-nonmatching-birth"}),
+        json.dumps({"pid": os.getpid(), "birth": "stale-nonmatching-birth", "generation": "1.0.0"}),
         encoding="utf-8",
     )
+    (tmp_path / "current-version").write_text("1.0.0\n", encoding="utf-8")
 
     spawns: list[list[str]] = []
     monkeypatch.setattr(launch, "spawn_service", lambda args: spawns.append(list(args)))
@@ -286,6 +287,48 @@ def test_dead_pending_start_record_is_cleared_so_next_caller_retries(
 
     assert cli.start_service(0) is True
     assert spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
+def test_pending_start_from_displaced_generation_does_not_suppress_successor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _AliveChild:
+        pid = os.getpid()
+
+        def poll(self) -> None:
+            return None
+
+    spawns: list[list[str]] = []
+
+    def fake_spawn(args: Sequence[str]) -> _AliveChild:
+        spawns.append(list(args))
+        return _AliveChild()
+
+    monkeypatch.setattr(launch, "spawn_service", fake_spawn)
+
+    # Generation A starts, times out, and remains alive without publishing an endpoint.
+    (tmp_path / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    monkeypatch.setattr(cli, "_startup_ping", lambda: None)
+    assert cli.start_service(0) is False
+    assert len(spawns) == 1
+    recorded = json.loads((tmp_path / "startup-pending.json").read_text(encoding="utf-8"))
+    assert recorded["generation"] == "1.0.0"
+
+    # An interrupted update selects generation B; B must not be suppressed by A's
+    # live pending record, and must spawn and become ready cleanly.
+    (tmp_path / "current-version").write_text("2.0.0\n", encoding="utf-8")
+    monkeypatch.setattr(
+        cli, "_startup_ping",
+        lambda: {"ok": True, "accepting_work": True} if len(spawns) >= 2 else None,
+    )
+    assert cli.ensure_service(0) is True
+    assert len(spawns) == 2
     assert not (tmp_path / "startup-pending.json").exists()
 
 

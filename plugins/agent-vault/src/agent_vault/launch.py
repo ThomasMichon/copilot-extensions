@@ -58,7 +58,19 @@ def _clear_pending_start(root: Path) -> None:
         pass
 
 
-def _read_pending_start(root: Path) -> tuple[int, str] | None:
+def _intended_generation(root: Path) -> str:
+    from .service_generation import PROCESS_GENERATION, slot_generation
+
+    try:
+        name = (root / "current-version").read_text(encoding="utf-8").strip()
+    except OSError:
+        return PROCESS_GENERATION
+    if name and name not in {".", ".."} and "/" not in name and "\\" not in name:
+        return slot_generation(root / "versions" / name)
+    return PROCESS_GENERATION
+
+
+def _read_pending_start(root: Path) -> tuple[int, str, str] | None:
     path = _pending_start_path(root)
     try:
         if path.is_symlink() or not path.is_file():
@@ -71,15 +83,21 @@ def _read_pending_start(root: Path) -> tuple[int, str] | None:
         return None
     if not isinstance(data, dict):
         return None
-    pid, birth = data.get("pid"), data.get("birth")
-    if type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth:
+    pid, birth, generation = data.get("pid"), data.get("birth"), data.get("generation")
+    if (
+        type(pid) is not int or pid <= 0
+        or not isinstance(birth, str) or not birth
+        or not isinstance(generation, str) or not generation
+    ):
         return None
-    return pid, birth
+    return pid, birth, generation
 
 
-def _write_pending_start(root: Path, pid: int, birth: str) -> None:
+def _write_pending_start(root: Path, pid: int, birth: str, generation: str) -> None:
     path = _pending_start_path(root)
-    payload = json.dumps({"pid": pid, "birth": birth}, ensure_ascii=True).encode("utf-8")
+    payload = json.dumps(
+        {"pid": pid, "birth": birth, "generation": generation}, ensure_ascii=True,
+    ).encode("utf-8")
     tmp = root / f".{_PENDING_START_FILE}.{os.getpid()}.tmp"
     try:
         tmp.write_bytes(payload)
@@ -106,13 +124,16 @@ def _process_identity(process: object) -> tuple[int, str] | None:
         return None
 
 
-def _pending_start_live(root: Path) -> bool:
+def _pending_start_live(root: Path, generation: str) -> bool:
     from agent_procutil._daemon_instance_identity import identity_state
 
     pending = _read_pending_start(root)
     if pending is None:
         return False
-    if identity_state(pending[0], pending[1]) == "matching":
+    pid, birth, recorded_generation = pending
+    if recorded_generation != generation:
+        return False
+    if identity_state(pid, birth) == "matching":
         return True
     _clear_pending_start(root)
     return False
@@ -162,6 +183,7 @@ def start_serialized(
     from single_instance_lease.operation import OperationLockedError
 
     root = service_root()
+    generation = _intended_generation(root)
     try:
         with startup_lock():
             resp = ping()
@@ -170,18 +192,18 @@ def start_serialized(
                     _clear_pending_start(root)
                     return True
                 return False
-            if _pending_start_live(root):
+            if _pending_start_live(root, generation):
                 if wait_for_ready(ping, ready):
                     _clear_pending_start(root)
                     return True
-                if _pending_start_live(root):
+                if _pending_start_live(root, generation):
                     return False
             # spawn_daemon already detaches; --foreground avoids POSIX self-daemonize,
             # --persistent disables the 10m inactivity timeout for managed starts.
             process = spawn_service(["--tcp-port", str(tcp_port), "--foreground", "--persistent"])
             identity = _process_identity(process)
             if identity is not None:
-                _write_pending_start(root, identity[0], identity[1])
+                _write_pending_start(root, identity[0], identity[1], generation)
             if wait_for_ready(ping, ready):
                 _clear_pending_start(root)
                 return True
@@ -190,7 +212,7 @@ def start_serialized(
                 if callable(polled) and polled() is not None:
                     _clear_pending_start(root)
                 else:
-                    _pending_start_live(root)
+                    _pending_start_live(root, generation)
             return False
     except OperationLockedError:
         return ready(ping())
