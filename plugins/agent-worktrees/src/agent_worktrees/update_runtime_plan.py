@@ -265,6 +265,62 @@ def _deployed_version(step: RuntimeUpdateStep) -> str | None:
     return reconcile.runtime_deployed_version(step.name, root=step.runtime_root)
 
 
+def _active_promoted_commit(name: str, payload: Path) -> str:
+    try:
+        from ._promoted_payload import active_promoted_commit
+    except ImportError:
+        return ""
+    return active_promoted_commit(name, payload)
+
+
+def _apply_promoted_command_binding(step: RuntimeUpdateStep) -> RuntimeUpdateStep:
+    """Wrap promoted legacy installers with command_binding.py so incumbent ownership is preserved."""
+    if (
+        step.source is not None
+        or step.status
+        or not step.argv
+        or step.runtime_root is None
+        or step.environment.get("COPILOT_EXTENSIONS_CONTEXT") is not None
+    ):
+        return step
+    try:
+        from ._promoted_payload import incumbent_legacy_owner
+    except ImportError:
+        return step
+    incumbent = incumbent_legacy_owner(step.name, step.payload, step.runtime_root)
+    if incumbent is None:
+        return step
+    project_root = step.project_root or Path.cwd()
+
+    def _wrap(raw: tuple[str, ...]) -> tuple[str, ...]:
+        import os
+
+        exe = raw[0] if Path(raw[0]).is_file() else shutil.which(raw[0])
+        if exe is None:
+            raise ValueError(f"Runtime installer executable not found: {raw[0]}")
+        return (
+            sys.executable, "-I", "-B",
+            str(step.payload / "scripts" / "command_binding.py"),
+            "--payload-root", str(step.payload),
+            "--source-payload-root", str(incumbent),
+            "--plugin-id", step.name,
+            "--legacy-root", str(step.runtime_root),
+            "--project-root", str(project_root),
+            "--run-lifecycle", "--managed-deployment",
+            "--", os.path.abspath(exe), *raw[1:],
+        )
+
+    try:
+        wrapped_argv = _wrap(step.argv)
+        wrapped_fallback = _wrap(step.fallback_argv) if step.fallback_argv else ()
+    except ValueError as error:
+        return dataclasses.replace(step, status=str(error), argv=(), fallback_argv=())
+    environment = {**step.environment, "COPILOT_PLUGIN_STAGED_FROM": str(incumbent.resolve())}
+    return dataclasses.replace(
+        step, argv=wrapped_argv, fallback_argv=wrapped_fallback, environment=environment,
+    )
+
+
 def _runtime_footprint_current(step: RuntimeUpdateStep) -> bool:
     """A manifest alone cannot certify an absent or incomplete selected runtime."""
     from agent_procutil import no_window_kwargs
@@ -273,6 +329,7 @@ def _runtime_footprint_current(step: RuntimeUpdateStep) -> bool:
         return False
     if step.source is not None and step.source.application is not None:
         return _deployed_version(step) == step.target_version
+    promoted_commit = "" if step.source is not None else _active_promoted_commit(step.name, step.payload)
     probe = """
 import json, sys
 from pathlib import Path
@@ -280,7 +337,7 @@ sys.path.insert(0, sys.argv[1])
 import versioned_runtime as runtime
 from versioned_runtime_readiness import deployment_runtime_version
 payload, root = Path(sys.argv[2]), Path(sys.argv[3])
-package, plugin, prepared = sys.argv[4:]
+package, plugin, prepared, promoted_commit = sys.argv[4:]
 deployment = json.loads((root / "deploy-manifest.json").read_text(encoding="utf-8-sig"))
 if prepared == "1":
     expected = deployment.get("runtime_version")
@@ -294,6 +351,23 @@ elif plugin == "agent-containers":
                runtime_profile.source.manifest_fields(target.identity).get("runtime_source")):
         sys.exit(1)
     expected = target.runtime_version
+elif promoted_commit:
+    rs = deployment.get("runtime_source")
+    if (
+        isinstance(rs, dict)
+        and rs.get("plugin") == plugin
+        and rs.get("package_version") == package
+        and rs.get("source_commit") == promoted_commit
+        and isinstance(deployment.get("runtime_version"), str)
+        and rs.get("runtime_version") == deployment.get("runtime_version")
+    ):
+        import versioned_runtime_source as vrs
+        if rs.get("assembly_hash") == vrs.assembly_hash(payload):
+            expected = deployment["runtime_version"]
+        else:
+            expected = deployment_runtime_version(payload, package, plugin, deployment)
+    else:
+        expected = deployment_runtime_version(payload, package, plugin, deployment)
 else:
     expected = deployment_runtime_version(payload, package, plugin, deployment)
 marker = root / "current-version"
@@ -311,7 +385,7 @@ sys.exit(0 if ready else 1)
         result = subprocess.run(
             [sys.executable, "-I", "-B", "-c", probe, str(step.payload / "scripts"),
              str(step.artifact), str(step.runtime_root), step.target_version or "",
-             step.name, "1" if step.source is not None else "0"],
+             step.name, "1" if step.source is not None else "0", promoted_commit],
             stdin=subprocess.DEVNULL, capture_output=True, text=True,
             env=dict(step.environment), timeout=15, check=False, **no_window_kwargs(),
         )
@@ -455,7 +529,9 @@ def _plan_registered_scoped(
         deadline = _installer_timeout("update_runtime", name, environment, pdir)
     except (OSError, ValueError) as error:
         return dataclasses.replace(step, status=_installer_deadline_status("update_runtime", error))
-    return dataclasses.replace(step, argv=tuple(argv), deadline_s=deadline)
+    return _apply_promoted_command_binding(
+        dataclasses.replace(step, argv=tuple(argv), deadline_s=deadline)
+    )
 
 
 def _shell_prefix(
@@ -568,7 +644,7 @@ def plan_module(
         deadline = _installer_timeout("update_runtime", name, environment, pdir)
     except (OSError, ValueError) as error:
         return dataclasses.replace(step, status=_installer_deadline_status("update_runtime", error))
-    return dataclasses.replace(
+    return _apply_promoted_command_binding(dataclasses.replace(
         step, argv=tuple([*shell_prefix, *update_args]),
         fallback_argv=() if name == "agent-bridge" or (
             source is not None and source.install_source is not None
@@ -577,7 +653,7 @@ def plan_module(
             *(source.installer_arguments(platform_name) if source else []),
         ]),
         deadline_s=deadline,
-    )
+    ))
 
 
 def plan_modules(
@@ -748,4 +824,6 @@ def plan_engine(
         )
     except (OSError, ValueError) as error:
         return dataclasses.replace(step, status=_installer_deadline_status("update_cli", error))
-    return dataclasses.replace(step, argv=tuple(argv), deadline_s=deadline)
+    return _apply_promoted_command_binding(
+        dataclasses.replace(step, argv=tuple(argv), deadline_s=deadline)
+    )

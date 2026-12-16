@@ -622,6 +622,77 @@ def namespaced_cell_active(name: str) -> bool:
     return result
 
 
+def _matching_leased_override(
+    name: str, payload: Path
+) -> PromotedMarketplaceOverride | None:
+    """Return the active scope's leased override owning ``(name, payload)``, if any."""
+    existing = _ACTIVE_SCOPE.get()
+    if existing is None or existing.suppressed:
+        return None
+    candidates: list[PromotedMarketplaceOverride] = []
+    if existing.override is not None:
+        candidates.append(existing.override)
+    if existing.machine_override is not None:
+        candidates.append(existing.machine_override)
+    if existing.global_override is not None:
+        candidates.append(existing.global_override)
+    candidates.extend(existing.acquired_overrides.values())
+    candidates.extend(existing.external_overrides.values())
+    for candidate in candidates:
+        pdir = candidate.plugin_dir(name)
+        if pdir is not None:
+            try:
+                if _same_path(pdir, payload):
+                    return candidate
+            except OSError:
+                continue
+    return None
+
+
+def active_promoted_commit(name: str, payload: Path) -> str:
+    """Return the leased promoted override's ``source_commit`` when ``payload`` belongs to it."""
+    matched = _matching_leased_override(name, payload)
+    if matched is None or not matched.source_commit:
+        return ""
+    return matched.source_commit
+
+
+def incumbent_legacy_owner(
+    name: str, payload: Path, runtime_root: Path
+) -> Path | None:
+    """Return incumbent installed-plugins payload when a promoted legacy install must preserve ownership."""
+    if _matching_leased_override(name, payload) is None:
+        return None
+    if not (payload / "scripts" / "command_binding.py").is_file():
+        return None
+    from . import reconcile
+
+    incumbent = reconcile.core_installed_payload_dir(name)
+    if incumbent is None:
+        return None
+    try:
+        if _same_path(incumbent, payload):
+            return None
+    except OSError:
+        return None
+    manifest_path = runtime_root / "deploy-manifest.json"
+    if manifest_path.is_file():
+        try:
+            data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+        except (OSError, UnicodeError, ValueError):
+            data = None
+        if isinstance(data, dict):
+            binding = data.get("commandBinding")
+            cb_root = binding.get("payloadRoot") if isinstance(binding, dict) else None
+            if isinstance(cb_root, str) and cb_root:
+                try:
+                    if _same_path(Path(cb_root), payload):
+                        return None
+                except OSError:
+                    pass
+    return incumbent
+
+
 def effective_core_payload_dir(
     name: str, *, repo_dir: Path | None = None
 ) -> Path | None:

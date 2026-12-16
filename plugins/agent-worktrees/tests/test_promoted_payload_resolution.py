@@ -1762,3 +1762,179 @@ def test_source_kind_edit_mid_run_checkout_switch_and_distinct_retained_generati
         argparse.Namespace(), lambda _a: 0, lambda _a: None, lambda: 0
     )
     assert rc_interrupted == 1
+
+
+def test_plan_engine_skips_current_when_promoted_source_commit_and_assembly_hash_match(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """After engine_repair installs a source-qualified promoted slot, plan_engine skips only on exact commit+hash match."""
+    import shutil
+
+    repo_root = Path(__file__).resolve().parents[3]
+    real_scripts = repo_root / "plugins" / "agent-worktrees" / "scripts"
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(reconcile, "hook_shims_drifted", lambda *_a, **_kw: False)
+
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted",
+        plugins={"agent-worktrees": {"version": "1.47.8-dev1", "runtimeScope": "universal"}},
+    )
+    aw_promoted = footprint / "marketplace" / "plugins" / "agent-worktrees"
+    (aw_promoted / "pyproject.toml").write_text(
+        '[project]\nname = "agent-worktrees"\nversion = "1.47.8-dev1"\n', encoding="utf-8"
+    )
+    src_mod = aw_promoted / "src" / "agent_worktrees" / "__init__.py"
+    src_mod.parent.mkdir(parents=True, exist_ok=True)
+    src_mod.write_text('__version__ = "1.47.8-dev1"\n', encoding="utf-8")
+    for src_script in real_scripts.glob("versioned_runtime*.py"):
+        if src_script.is_file():
+            shutil.copy2(src_script, aw_promoted / "scripts" / src_script.name)
+    _write_override_file(home, footprint)
+
+    # Compute exact assembly_hash using versioned_runtime_source directly.
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "_test_vrs", aw_promoted / "scripts" / "versioned_runtime_source.py"
+    )
+    assert spec is not None and spec.loader is not None
+    vrs = importlib.util.module_from_spec(spec)
+    sys.modules["_test_vrs"] = vrs
+    sys.path.insert(0, str(aw_promoted / "scripts"))
+    try:
+        spec.loader.exec_module(vrs)
+        digest = str(vrs.assembly_hash(aw_promoted))
+        rt_ver = str(vrs.runtime_version("1.47.8-dev1", "a" * 40, digest))
+    finally:
+        sys.modules.pop("_test_vrs", None)
+        sys.path.remove(str(aw_promoted / "scripts"))
+
+    # Create a complete deployed ~/.agent-worktrees slot matching rt_ver (as written by engine_repair).
+    rt_root = home / ".agent-worktrees"
+    slot_dir = rt_root / "versions" / rt_ver
+    py_bin = slot_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+    py_bin.parent.mkdir(parents=True, exist_ok=True)
+    py_bin.write_text("", encoding="utf-8")
+    _write_json(
+        slot_dir / ".install-complete.json",
+        {"version": rt_ver, "completed_at": "2026-12-16T00:00:00Z", "pid": os.getpid()},
+    )
+    (rt_root / "current-version").write_text(rt_ver + "\n", encoding="utf-8")
+    _write_json(
+        rt_root / "deploy-manifest.json",
+        {
+            "schema_version": 3,
+            "service": "agent-worktrees",
+            "source": {"kind": "marketplace", "version": "1.47.8-dev1"},
+            "venv": str(slot_dir),
+            "runtime_version": rt_ver,
+            "runtime_source": {
+                "schema": "copilot-extensions.runtime-source",
+                "version": 1,
+                "plugin": "agent-worktrees",
+                "package_version": "1.47.8-dev1",
+                "source_commit": "a" * 40,
+                "source_tree": "b" * 40,
+                "assembly_hash": digest,
+                "runtime_version": rt_ver,
+            },
+        },
+    )
+
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+        step_match = update_runtime_plan.plan_engine(aw_promoted, "linux", force=False)
+        assert step_match.status == "SKIPPED (current)"
+
+        # Mutate payload bytes (same commit & version, different assembly_hash) -> must NOT skip!
+        src_mod.write_text('__version__ = "1.47.8-dev1"\nCHANGED = True\n', encoding="utf-8")
+        step_changed = update_runtime_plan.plan_engine(aw_promoted, "linux", force=False)
+        assert step_changed.status == ""
+        assert step_changed.argv
+
+        # Restore bytes, advance promoted footprint source_commit -> must NOT skip!
+        src_mod.write_text('__version__ = "1.47.8-dev1"\n', encoding="utf-8")
+
+    _write_json(
+        footprint / "promoted-footprint.json",
+        {
+            "schema": "copilot-extensions.promoted-footprint",
+            "version": 1,
+            "kind": "local-promotion",
+            "source_commit": "c" * 40,
+            "source_tree": "b" * 40,
+            "marketplace_dir": "marketplace",
+        },
+    )
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+        step_new_commit = update_runtime_plan.plan_engine(aw_promoted, "linux", force=False)
+        assert step_new_commit.status == ""
+        assert step_new_commit.argv
+
+
+def test_promoted_legacy_installers_wrap_command_binding_with_incumbent_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promoted legacy installers wrap argv with command_binding.py --source-payload-root <incumbent>."""
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+
+    _make_stale_installed_plugins(
+        copilot_home,
+        {"agent-worktrees": "1.47.4-dev1", "agent-mcp": "0.4.26-dev1"},
+    )
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted",
+        plugins={
+            "agent-worktrees": {"version": "1.47.8-dev1", "runtimeScope": "universal"},
+            "agent-mcp": {"version": "0.4.28-dev1", "runtimeScope": "universal"},
+        },
+    )
+    for name in ("agent-worktrees", "agent-mcp"):
+        cb = footprint / "marketplace" / "plugins" / name / "scripts" / "command_binding.py"
+        cb.write_text("# stub command_binding\n", encoding="utf-8")
+    _write_override_file(home, footprint)
+
+    incumbent_aw = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    incumbent_mcp = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-mcp"
+    promoted_aw = (footprint / "marketplace" / "plugins" / "agent-worktrees").resolve()
+    promoted_mcp = (footprint / "marketplace" / "plugins" / "agent-mcp").resolve()
+
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+        eng = update_runtime_plan.plan_engine(promoted_aw, "linux", force=True)
+        assert eng.status == ""
+        assert str(promoted_aw / "scripts" / "command_binding.py") in eng.argv
+        assert "--source-payload-root" in eng.argv
+        assert eng.argv[eng.argv.index("--source-payload-root") + 1] == str(incumbent_aw)
+        assert "--run-lifecycle" in eng.argv
+        assert eng.environment.get("COPILOT_PLUGIN_STAGED_FROM") == str(incumbent_aw.resolve())
+
+        reg = update_runtime_plan.plan_registered("agent-mcp", "linux", force=True)
+        assert reg.status == ""
+        assert str(promoted_mcp / "scripts" / "command_binding.py") in reg.argv
+        assert reg.argv[reg.argv.index("--source-payload-root") + 1] == str(incumbent_mcp)
+        assert reg.environment.get("COPILOT_PLUGIN_STAGED_FROM") == str(incumbent_mcp.resolve())
+
+        # If deploy-manifest.json is already bound directly to the promoted payload, do NOT override back to incumbent!
+        _write_json(
+            home / ".agent-mcp" / "deploy-manifest.json",
+            {
+                "schema_version": 3,
+                "service": "agent-mcp",
+                "commandBinding": {"payloadRoot": str(promoted_mcp)},
+            },
+        )
+        reg_direct = update_runtime_plan.plan_registered("agent-mcp", "linux", force=True)
+        assert reg_direct.status == ""
+        assert str(promoted_mcp / "scripts" / "command_binding.py") not in reg_direct.argv
+        assert "COPILOT_PLUGIN_STAGED_FROM" not in reg_direct.environment
