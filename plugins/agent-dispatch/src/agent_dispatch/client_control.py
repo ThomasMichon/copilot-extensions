@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import threading
 from collections.abc import Callable
+from typing import Any, cast
 
 #: A resolved control bearer, a zero-argument resolver deferred until first
 #: use, or ``None`` for no control authority.
@@ -72,3 +73,14 @@ class LazyControlTokenMixin:
             return {}
         scheme = "Bear" + "er "
         return {"Authorization": scheme + token}
+
+    def control_readiness(self, *, timeout: float | None = None) -> dict[str, Any]:
+        """Verify control authority against the read-only ``GET /control-readiness`` guard."""
+        options: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
+        client = cast(Any, self)
+        return cast(
+            dict[str, Any],
+            client._unwrap(
+                client._http.get("/control-readiness", headers=self._control_headers(), **options)
+            ),
+        )

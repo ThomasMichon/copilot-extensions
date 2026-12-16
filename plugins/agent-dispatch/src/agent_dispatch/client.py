@@ -104,18 +104,6 @@ class DispatchClient(HandoffClaimClientMixin, RelevanceCloseoutClientMixin, Rele
         options: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}  # repo scopes `backlog`
         return cast(dict[str, Any], self._unwrap(self._http.get("/health", params={"repo": repo} if repo else None, **options)))
 
-    def control_readiness(self, *, timeout: float | None = None) -> dict[str, Any]:
-        """Verify control authority against the read-only ``GET /control-readiness`` guard."""
-        options: dict[str, Any] = {"timeout": timeout} if timeout is not None else {}
-        return cast(
-            dict[str, Any],
-            self._unwrap(
-                self._http.get(
-                    "/control-readiness", headers=self._control_headers(), **options
-                )
-            ),
-        )
-
     def get(
         self, task_id: str, *, native_restart_policy: bool = False,
         obligation_assignment_event_id: int | None = None,

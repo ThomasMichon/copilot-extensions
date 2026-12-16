@@ -327,6 +327,71 @@ def test_cli_command_failures_nonzero_empty_timeout_unparseable_redact_output(
     assert "timed out" in body["diagnostic"]
 
 
+def test_cli_command_undecodable_binary_output_returns_redacted_json(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_dispatch_env(monkeypatch)
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    app = create_app(queue, token="worker-tok", control_token="ctl-tok")
+
+    # Undecodable UTF-8 on stdout with exit 0 -> JSON failure, never a traceback
+    bad_stdout_cmd = (
+        f'"{sys.executable}" -c "import sys; sys.stdout.buffer.write(b\'\\xff\\xfe\\xfd\')"'
+    )
+    monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", bad_stdout_cmd)
+    rc, body, stderr = _run_cli(["control-readiness"], app, monkeypatch, capsys)
+    assert rc == 1
+    assert body["ready"] is False
+    assert body["authorized"] is False
+    assert body["source"] == "command"
+    assert body["present"] is False
+    assert body["status"] == "client_command_failed"
+    assert "invalid UTF-8 output" in body["diagnostic"]
+    assert stderr == ""
+
+    # Undecodable bytes on stderr with valid UTF-8 token on stdout -> still succeeds
+    good_with_bad_stderr_cmd = (
+        f'"{sys.executable}" -c '
+        '"import sys; sys.stderr.buffer.write(b\'\\xff\\xfe\'); print(\'ctl-tok\')"'
+    )
+    monkeypatch.setenv("AGENT_DISPATCH_CONTROL_TOKEN_COMMAND", good_with_bad_stderr_cmd)
+    rc, body, _ = _run_cli(["control-readiness"], app, monkeypatch, capsys)
+    assert rc == 0
+    assert body["ready"] is True
+    assert body["authorized"] is True
+    assert body["source"] == "command"
+
+
+def test_cli_central_authority_control_only_without_data_token(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _clear_dispatch_env(monkeypatch)
+    queue = TaskQueue(str(tmp_path / "tasks.db"))
+    app = create_app(queue, token="shared-worker-tok", control_token="shared-ctl-only")
+
+    monkeypatch.setenv("AGENT_DISPATCH_TASK_AUTHORITY", "central")
+    monkeypatch.setenv("AGENT_DISPATCH_SHARED_URL", "http://testserver")
+    monkeypatch.setenv("AGENT_DISPATCH_SHARED_CONTROL_TOKEN", "shared-ctl-only")
+    # Deliberately omit AGENT_DISPATCH_SHARED_TOKEN: control bearer alone suffices.
+    tc, factory = _asgi_client(app)
+    monkeypatch.setattr(cli_main, "DispatchClient", factory)
+    with tc:
+        rc = cli_main.main(["control-readiness"])
+    captured = capsys.readouterr()
+    body = json.loads(captured.out)
+    assert rc == 0
+    assert body["ready"] is True
+    assert body["authorized"] is True
+    assert body["source"] == "direct"
+    assert body["status"] == "ready"
+    assert captured.err == ""
+    assert "shared-ctl-only" not in captured.out
+
+
 def test_cli_shared_flag_uses_shared_control_env_and_never_reads_service_env(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

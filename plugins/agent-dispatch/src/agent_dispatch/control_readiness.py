@@ -85,7 +85,10 @@ def resolve_control_source(
     command = effective_env.get(command_var)
     if command:
         runner = _config.run_token_command_detailed if run_command is None else run_command
-        token, reason = runner(command)
+        try:
+            token, reason = runner(command)
+        except UnicodeDecodeError:
+            token, reason = None, "invalid UTF-8 output"
         if token:
             return ControlSourceProbe(
                 source="command",

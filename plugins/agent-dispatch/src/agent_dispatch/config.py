@@ -704,7 +704,6 @@ def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
             stdin=subprocess.DEVNULL,
             check=False,
             capture_output=True,
-            text=True,
             timeout=30,
             **no_window_kwargs(),
         )
@@ -712,7 +711,17 @@ def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
         return None, "timed out"
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"could not run ({type(exc).__name__})"
-    return token_from_output(proc.returncode, proc.stdout)
+    if proc.returncode != 0:
+        return None, f"exited {proc.returncode}"
+    raw_stdout: bytes | str | None = proc.stdout
+    if isinstance(raw_stdout, bytes):
+        try:
+            decoded_stdout: str | None = raw_stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "invalid UTF-8 output"
+    else:
+        decoded_stdout = raw_stdout
+    return token_from_output(proc.returncode, decoded_stdout)
 
 
 def token_from_output(returncode: int | None, stdout: str | None) -> tuple[str | None, str | None]:
