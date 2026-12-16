@@ -621,6 +621,14 @@ def test_health_fixture_matches_route_serialization(
         )
     )
     actual = asyncio.run(health_route.health(cast(Request, request)))
+    assert type(actual["protocol_version"]) is int
+    assert type(actual["min_protocol_version"]) is int
+    from process_telemetry.command_config import supports
+
+    (tmp_path / "consumer-telemetry-contract.json").write_text(
+        json.dumps(actual["consumer_telemetry_contract"]), encoding="utf-8",
+    )
+    assert supports(tmp_path)
     capabilities = actual.pop("capabilities")
     assert all(type(version) is int for version in capabilities.values())
     assert capabilities == {
