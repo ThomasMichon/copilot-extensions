@@ -5,10 +5,11 @@
 [Lifetime amendment](update-service-lifetimes.md) |
 [Execution owner](execution-driver.md)
 
-**State:** Reviewed receiving contract; the opt-in Python-only source candidate
-has local contained validation. Whole-chain implementation and qualification
-remain pending.
-**Coordination:** #7758 under #7028; prospective caller/test migration in #9026.
+**State:** Reviewed receiving contract; #14011 merged the opt-in Python-only
+receiver after current-head approval and required CI. Whole-chain implementation
+and qualification remain pending.
+**Coordination:** #7758 under #7028; future caller/test migration preserves the
+separately completed original #9026 qualification.
 
 **Receiving implementation slice:** the source now contains an additive,
 opt-in Python provisioning receiver with the revision-1 identity below and
@@ -18,10 +19,11 @@ This is not native construction support or activation of legacy `-Wait`.
 The delivery and validation items below retain their whole-chain meaning;
 none is closed by this narrower source slice.
 
-The candidate was integrated with Dev source
-`9467a6db8016970aa880eba48e48ed2f9d5352ec` and its unchanged original
-22-control selection passed on Windows then Linux, serially, through the
-canonical contained runner and original default limits. This proves the
+The final source passes 40 receiver, authority and self-wait controls on each of
+Windows and Linux through the canonical contained runner at original limits.
+Linux validation uses an immutable committed snapshot on native storage.
+The [source and validation journal](journal/2026/11.20%20first-use-foreground-contract.md)
+retains the exact merge, earlier runs and unknown-cause failures. This proves the
 bounded Python receiving/parser/store/process controls at that source, not
 native foundation construction, installed-peer rollback, legacy `-Wait`
 activation or accepted-service independence. Historical timeout causes remain
@@ -60,16 +62,22 @@ explicitly non-durable; the ordinary receipt appears after enqueue, following
 foundation construction. A finite foundation operation under execution-lock
 custody is not an accepted Dispatch service-start operation.
 
-The exposed caller-loss failure occurs after a birth-verified first-use owner
-has exited, while its ordinary receipt log contains no complete receipt. That
+The earlier caller-loss failure occurred after a birth-verified first-use owner
+had exited, while its ordinary receipt log contained no complete receipt. That
 parser outcome precedes DB/count/history checks; it does not prove a missing or
 corrupt database. Returning `False` after terminal owner exit or dropping the
 receipt/history invariant would hide the failure.
 
-The current Dispatch job enters ordinary containment, not the canonical
-native-lifetime admission owner. Its eligibility environment selector does not
+The then-current Dispatch job entered ordinary containment, not the canonical
+native-lifetime admission owner. Its eligibility environment selector did not
 grant escape. This plan neither clears containment nor changes caller Jobs to
 make that diagnostic green.
+
+Those observations describe the earlier source, not the current result of
+#9026. The bounded cold-bootstrap receiver merged in #15500, followed by
+#9026's complete original 24-cell native result and the scoped #15565 closeout.
+That credit remains intact. Its independently owned cold lifetime does not
+establish the separate ordinary foreground contract below.
 
 ## Receiving proposal (agent-recommended)
 
@@ -142,6 +150,75 @@ record. Unsupported caller-Job/cgroup independence remains explicit. The
 separate resident Python WMI proof is not qualification of this Python-free
 finite path.
 
+### Pre-interpreter receiving dependency (agent-recommended increment)
+
+The current native fronts still launch an independent owner and wait as an
+observer. Windows `Start-NativeFoundationProducer` also launches an independent
+producer. The prepared `Invoke-NativeOwnedProcess` facade provides finite
+caller-owned execution, but requires a selected Python helper. It therefore
+cannot, by itself, own the preceding Python acquisition/construction phase.
+The `copilot-daemon-native-bootstrap-v1` receiver delivered by #15500 admits a
+bounded cold worker with independent instance custody; it must not be relabeled
+as caller-owned or inferred from a successfully prepared handoff.
+
+The next increment must establish the missing pre-interpreter capability before
+changing a native consumer. Reuse the shared process and foundation owners:
+no second installer, interpreter downloader, queue, native-code compilation or
+general-purpose caller-identity override is introduced.
+
+1. **Establish the provider contract.** Reconcile a bounded source assignment
+   with the existing shared process/native owner through #7758 and #6234.
+   The selected provider must retain the actual original caller and its cleanup
+   boundary, own the finite construction tree before Python exists, and report
+   genuine exit/settlement or uncertainty. Absence of the caller, a reused PID
+   or an unavailable ownership observation is not permission to signal a
+   candidate. Do not prescribe a new OS activation mechanism to fill an
+   unsupported receiving boundary.
+2. **Expand selected-generation discovery.** Advertise the actual
+   pre-interpreter caller-owned semantics through that owner's passive,
+   versioned descriptor. Python-provision-only and independent native-bootstrap
+   declarations are insufficient. Preserve old/new and rollback behavior;
+   reject a required unsupported form before enrollment or mutable work.
+   No package-version equality, effectful probe followed by replay, implicit
+   background fallback or per-call discovery process is added.
+3. **Connect one complete finite chain.** Only after provider support is
+   established, compose native front, foundation producer, selected managed
+   interpreter and the Python foreground receiver under the same caller-owned
+   lifetime. Acquisition/configuration, toolchain selection, immutable inputs,
+   staging/publication and service acceptance retain their existing owners.
+   Do not inject a test interpreter, assume PATH Python, require a healthy old
+   runtime or use a raw source footprint as a real install-source. Preserve the
+   actual root's foundation/queue fences and positive identity-bound recovery;
+   never rotate a root or fabricate receipt absence to avoid uncertain work.
+4. **Migrate consumers separately.** Keep the completed #9026 original
+   background/caller-loss contract and its evidence. A subsequent contribution
+   may conditionally select the verified foreground form and add its caller/test
+   expectations; it does not rewrite a merged qualification or treat it as
+   superseded by Python-only receiving. Bridge and Vault remain part of the
+   compatibility inventory. Service setup/start becomes independent only at
+   its existing owner's actual acceptance boundary.
+
+Provider review and coordination precede implementation of shared primitives.
+If no existing provider can represent pre-interpreter caller custody, retain
+this exact dependency and its owner rather than substituting WMI, breakaway,
+a scheduler/service, helper-owned Python acquisition or weaker containment.
+This proposal grants no such effects and transfers no source/resource custody.
+
+Focused validation first uses pure or inert contained children at existing
+budgets. Observe cancellation before admission, during managed-Python
+acquisition/construction, after foundation publication, at queue commit/start
+and during provisioning. Preserve original durable identities, receipt/history,
+strict argument parsing, peer isolation and no replay after an uncertain exit.
+Actual successful consumer flow, not a lifecycle flag, proves the full chain.
+Exercise missing/partial/old/new providers and rollback in both directions,
+both before and after the service owner's actual independent acceptance.
+Root/parent exit alone is not whole-tree settlement or proof about all caller
+cleanup Jobs. Preserve existing lease, birth-pin, output, timeout and cleanup
+owners; do not extend deadlines, clear containment or omit a negative control.
+Real first-touch, installed-peer and native-lifetime evidence still requires
+its separately admitted venue/packet. A contained pass is not deployment or
+permission to rerun an earlier failed native request.
+
 ## Delivery plan (agent-recommended)
 
 - [x] Review and merge this receiving contract and operator capture before
@@ -156,13 +233,16 @@ finite path.
 - [ ] Deliver receiving foreground support, including admission/start crash
   handling and truthful outcome/recovery, through existing owners. No healthy
   incumbent or second bootstrap engine becomes a prerequisite.
+  #14011 delivers the Python-provisioning subset; native construction and the
+  complete receiving chain remain open.
 - [ ] Qualify the receiver through the actual finite first-use entrypoints,
   then migrate dependent native fronts and callers conditionally. Inventory
   Bridge and Vault runtime-gate consumers rather than assuming Dispatch is the
   sole consumer or deploying the suite in lockstep.
-- [ ] Update #9026's caller-loss expectation prospectively: foreground finite
-  work stops and its original outcome/recovery remains honest. Preserve real
-  ordinary receipt/history/runtime-consumer checks for successful completion;
+- [ ] Add and qualify a conditional foreground caller/test migration in a
+  subsequent contribution, preserving #9026's completed original contract.
+  Foreground finite work stops and its original outcome/recovery remains
+  honest. Preserve real ordinary receipt/history/runtime-consumer checks;
   do not call a missing receipt a completed request.
 - [ ] Record source/release and separately authorized adoption at their actual
   scope. Native-lifetime admission and the complete parent L1-L6/Plan/Validation
