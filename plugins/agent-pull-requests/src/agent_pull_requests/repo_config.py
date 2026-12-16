@@ -623,28 +623,27 @@ def _match_registered_repo(
         except ValueError:
             entry_api = ""
 
+        slug_matches = (
+            (explicit_repo and explicit_repo.casefold() == target_cf)
+            or (slug and slug.casefold() == target_cf)
+        )
+        if not slug_matches:
+            continue
+        if expected_protocol is not None and entry_proto is not None and entry_proto != expected_protocol:
+            continue
+        if norm_expected_api and entry_api and entry_api != norm_expected_api:
+            continue
         if project and name.casefold() == project.casefold():
             score = 5
+        elif (
+            (expected_protocol is not None and entry_proto == expected_protocol)
+            and (not norm_expected_api or entry_api == norm_expected_api)
+        ):
+            score = 4
+        elif norm_expected_api and entry_api == norm_expected_api:
+            score = 4
         else:
-            slug_matches = (
-                (explicit_repo and explicit_repo.casefold() == target_cf)
-                or (slug and slug.casefold() == target_cf)
-            )
-            if not slug_matches:
-                continue
-            if expected_protocol is not None and entry_proto is not None and entry_proto != expected_protocol:
-                continue
-            if norm_expected_api and entry_api and entry_api != norm_expected_api:
-                continue
-            if (
-                (expected_protocol is not None and entry_proto == expected_protocol)
-                and (not norm_expected_api or entry_api == norm_expected_api)
-            ):
-                score = 4
-            elif norm_expected_api and entry_api == norm_expected_api:
-                score = 4
-            else:
-                score = 3
+            score = 3
 
         candidate = (name, anchor, remote, reg_branch)
         if score > best_score:
@@ -668,8 +667,33 @@ def _match_registered_repo(
         machine_repo = _repo_override_block(proj_cfg, repo=repo, project_name=project)
         anchor_raw = machine_repo.get("anchor") or proj_cfg.get("anchor")
         anchor = Path(str(anchor_raw)).expanduser() if isinstance(anchor_raw, str) and anchor_raw else None
-        remote = _read_git_origin_url(anchor) if anchor is not None and anchor.is_dir() else ""
-        return project, anchor, remote, ""
+        remote = str(machine_repo.get("remote") or "")
+        if not remote and anchor is not None and anchor.is_dir():
+            remote = _read_git_origin_url(anchor)
+        slug, remote_proto, remote_api = parse_remote_slug_and_protocol(
+            remote, gitea_hosts=gitea_hosts,
+        )
+        raw_proj_pr = proj_cfg.get("pr")
+        proj_pr_fb: dict[str, Any] = raw_proj_pr if isinstance(raw_proj_pr, dict) else {}
+        raw_repo_pr = machine_repo.get("pr")
+        repo_pr_fb: dict[str, Any] = raw_repo_pr if isinstance(raw_repo_pr, dict) else {}
+        explicit_repo = str(repo_pr_fb.get("repository") or proj_pr_fb.get("repository") or "")
+        entry_proto = (
+            normalize_protocol(repo_pr_fb.get("provider"))
+            or normalize_protocol(proj_pr_fb.get("provider"))
+            or remote_proto
+        )
+        entry_api_raw = str(repo_pr_fb.get("api_base") or proj_pr_fb.get("api_base") or remote_api or "")
+        try:
+            entry_api = _validate_api_base(entry_api_raw) if entry_api_raw else ""
+        except ValueError:
+            entry_api = ""
+        if (
+            ((explicit_repo and explicit_repo.casefold() == target_cf) or (slug and slug.casefold() == target_cf))
+            and (expected_protocol is None or entry_proto is None or entry_proto == expected_protocol)
+            and (not norm_expected_api or not entry_api or entry_api == norm_expected_api)
+        ):
+            return project, anchor, remote, ""
     return "", None, "", ""
 
 
