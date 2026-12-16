@@ -838,13 +838,26 @@ def test_tick_digest_review_regressions(
         conn.commit()
         # Verify delta queries use B-tree index range scans (no full-table SCAN).
         for sql, params in (
-            ("SELECT id FROM threads WHERE updated_at >= ?", ("2026-12-15",)),
-            ("SELECT id FROM grants_holds WHERE updated_at >= ?", ("2026-12-15",)),
-            ("SELECT worktree_id FROM worktrees WHERE updated_at >= ? OR last_delta_at >= ?", ("2026-12-15", "2026-12-15")),
-            ("SELECT id FROM steers WHERE sent_at >= ? OR adopted_at >= ?", ("2026-12-15", "2026-12-15")),
+            ("SELECT id FROM threads WHERE updated_at >= ? OR updated_at < '0'", ("2026-12-15",)),
+            ("SELECT id FROM grants_holds WHERE updated_at >= ? OR updated_at < '0'", ("2026-12-15",)),
+            (
+                "SELECT worktree_id FROM worktrees WHERE updated_at >= ? OR updated_at < '0' "
+                "UNION SELECT worktree_id FROM worktrees WHERE last_delta_at >= ? OR last_delta_at < '0'",
+                ("2026-12-15", "2026-12-15"),
+            ),
+            (
+                "SELECT id FROM steers WHERE sent_at >= ? OR sent_at < '0' "
+                "UNION SELECT id FROM steers WHERE adopted_at >= ? OR adopted_at < '0'",
+                ("2026-12-15", "2026-12-15"),
+            ),
+            (
+                "SELECT lower(short_id) FROM worktrees WHERE lower(short_id) IN (?) GROUP BY lower(short_id) HAVING COUNT(*) > 1",
+                ("1234",),
+            ),
+            ("SELECT worktree_id FROM worktrees WHERE worktree_id IN (?)", ("1234",)),
         ):
             plan = " ".join(str(r[3]) for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall())
-            assert "USING INDEX" in plan, plan
+            assert "USING INDEX" in plan or "USING COVERING INDEX" in plan, plan
             assert "SCAN " not in plan, plan
     finally:
         conn.close()
@@ -859,6 +872,59 @@ def test_tick_digest_review_regressions(
         assert resolved["worktree_id"] == "host-a-1234"
     finally:
         conn.close()
+
+    # 11) Imported timestamps with leading whitespace still surface in indexed delta queries.
+    ws_db = tmp_path / "tick_import_ws.sqlite3"
+    conn = schema.open_ledger(ws_db)
+    try:
+        reports.import_ledger(
+            conn,
+            {
+                "sweeps": [
+                    {
+                        "at": "2026-12-16T08:30:00+00:00",
+                        "host_coverage": {"host-a": "read"},
+                        "deltas": [],
+                        "healthy_streak": 1,
+                        "coverage_gaps_count": 0,
+                        "waste_count": 0,
+                        "cadence": "30m",
+                    }
+                ],
+                "worktrees": [
+                    {
+                        "worktree_id": "host-a-ws-4321",
+                        "short_id": "4321",
+                        "host": "host-a",
+                        "disposition": "running",
+                        "triage_status": "aligned",
+                        "brief": "imported with leading space",
+                        "updated_at": " 2026-12-16T08:45:00+00:00",
+                    }
+                ],
+                "threads": [
+                    {
+                        "id": "T-ws",
+                        "kind": "one-shot",
+                        "origin": "op",
+                        "owner": "steward",
+                        "status": "open",
+                        "next_check": "now",
+                        "exit_criterion": "done",
+                        "updated_at": " 2026-12-16T08:46:00+00:00",
+                    }
+                ],
+            },
+        )
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(ws_db), "tick", "digest", "--json"]) == 0
+    ws_res = json.loads(capsys.readouterr().out)
+    assert ws_res["delta_counts"]["worktrees"] == 1
+    assert ws_res["delta_counts"]["threads"] == 1
+    assert "WT `4321`" in ws_res["markdown"]
+    assert "THREAD `T-ws`" in ws_res["markdown"]
 
 
 

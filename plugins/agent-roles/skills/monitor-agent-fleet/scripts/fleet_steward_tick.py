@@ -217,6 +217,61 @@ def _assemble_compact_digest(
     return _fit_lines_budget(header, [_DRILLDOWN_COMPACT] + body, _SHORT_OMISSION_TPL, max_bytes)
 
 
+def _resolve_ambiguous_short_ids(
+    conn: sqlite3.Connection,
+    displayed_worktrees: list[dict[str, Any]],
+) -> set[str]:
+    """Find displayed short_ids that are non-unique or shadowed by another row's canonical worktree_id.
+
+    Probes only the displayed worktrees using the ``lower(short_id)`` expression index
+    and ``worktree_id`` primary key (O(K log N)), avoiding O(N^2) or full-history scans.
+    """
+    if not displayed_worktrees:
+        return set()
+    # Map each displayed short_id (exact + lower) to the worktree_ids displaying it.
+    exact_sids = sorted({str(w["short_id"]) for w in displayed_worktrees})
+    lower_sids = sorted({s.lower() for s in exact_sids})
+    by_exact_sid: dict[str, set[str]] = {}
+    for w in displayed_worktrees:
+        by_exact_sid.setdefault(str(w["short_id"]), set()).add(str(w["worktree_id"]))
+
+    ambiguous: set[str] = set()
+    chunk_size = 400
+    for i in range(0, len(lower_sids), chunk_size):
+        chunk = lower_sids[i : i + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"""
+            SELECT lower(short_id) AS sid
+            FROM worktrees
+            WHERE lower(short_id) IN ({placeholders})
+            GROUP BY lower(short_id)
+            HAVING COUNT(*) > 1
+            """,
+            chunk,
+        ).fetchall():
+            ambiguous.add(str(r["sid"]))
+
+    for i in range(0, len(exact_sids), chunk_size):
+        chunk = exact_sids[i : i + chunk_size]
+        placeholders = ",".join("?" for _ in chunk)
+        for r in conn.execute(
+            f"""
+            SELECT worktree_id
+            FROM worktrees
+            WHERE worktree_id IN ({placeholders})
+            """,
+            chunk,
+        ).fetchall():
+            exact_wid = str(r["worktree_id"])
+            # Shadowed if any displayed row uses exact_wid as its short_id while having a different worktree_id.
+            owners = by_exact_sid.get(exact_wid, set())
+            if any(wid != exact_wid for wid in owners):
+                ambiguous.add(exact_wid.lower())
+
+    return ambiguous
+
+
 def _fetch_digest_snapshot(
     conn: sqlite3.Connection,
     *,
@@ -294,23 +349,6 @@ def _fetch_digest_snapshot(
                 "SELECT kind, COUNT(*) AS cnt FROM grants_holds WHERE status = 'active' GROUP BY kind"
             ).fetchall()
         }
-        ambiguous_short_ids = {
-            str(r["sid"])
-            for r in conn.execute(
-                """
-                SELECT lower(short_id) AS sid
-                FROM worktrees
-                GROUP BY lower(short_id)
-                HAVING COUNT(*) > 1
-                UNION
-                SELECT lower(w1.short_id) AS sid
-                FROM worktrees w1
-                JOIN worktrees w2
-                  ON lower(w2.worktree_id) = lower(w1.short_id)
-                 AND w2.worktree_id != w1.worktree_id
-                """
-            ).fetchall()
-        }
 
         # Targeted Attention queries (only columns needed).
         alert_worktrees = [
@@ -365,7 +403,8 @@ def _fetch_digest_snapshot(
             ).fetchall()
         ]
 
-        # Targeted Delta queries using indexed B-tree range scans (25h floor covers all RFC-3339 offsets)
+        # Targeted Delta queries using indexed B-tree range scans (25h floor covers all RFC-3339 offsets;
+        # `< '0'` branch catches legacy/imported leading-whitespace timestamps via the same index)
         # with exact cross-timezone datetime filtering in Python.
         delta_wt_candidates: list[dict[str, Any]] = []
         delta_th_candidates: list[dict[str, Any]] = []
@@ -380,7 +419,12 @@ def _fetch_digest_snapshot(
                     SELECT worktree_id, short_id, host, disposition, triage_status,
                            brief, blocker, root_goal, updated_at, last_delta_at
                     FROM worktrees
-                    WHERE updated_at >= ? OR last_delta_at >= ?
+                    WHERE updated_at >= ? OR updated_at < '0'
+                    UNION
+                    SELECT worktree_id, short_id, host, disposition, triage_status,
+                           brief, blocker, root_goal, updated_at, last_delta_at
+                    FROM worktrees
+                    WHERE last_delta_at >= ? OR last_delta_at < '0'
                     """,
                     (floor, floor),
                 ).fetchall()
@@ -391,7 +435,7 @@ def _fetch_digest_snapshot(
                     """
                     SELECT id, status, owner, updated_at
                     FROM threads
-                    WHERE updated_at >= ?
+                    WHERE updated_at >= ? OR updated_at < '0'
                     ORDER BY id ASC
                     """,
                     (floor,),
@@ -403,7 +447,7 @@ def _fetch_digest_snapshot(
                     """
                     SELECT id, kind, status, updated_at
                     FROM grants_holds
-                    WHERE updated_at >= ?
+                    WHERE updated_at >= ? OR updated_at < '0'
                     ORDER BY kind ASC, id ASC
                     """,
                     (floor,),
@@ -415,7 +459,11 @@ def _fetch_digest_snapshot(
                     """
                     SELECT id, worktree_id, issue_key, status, sent_at, adopted_at
                     FROM steers
-                    WHERE sent_at >= ? OR adopted_at >= ?
+                    WHERE sent_at >= ? OR sent_at < '0'
+                    UNION
+                    SELECT id, worktree_id, issue_key, status, sent_at, adopted_at
+                    FROM steers
+                    WHERE adopted_at >= ? OR adopted_at < '0'
                     ORDER BY id ASC
                     """,
                     (floor, floor),
@@ -467,6 +515,11 @@ def _fetch_digest_snapshot(
                     """
                 ).fetchall()
             ]
+
+        displayed_worktrees = (
+            alert_worktrees + unreviewed_dormant[:6] + delta_wt_candidates + active_worktrees_full
+        )
+        ambiguous_short_ids = _resolve_ambiguous_short_ids(conn, displayed_worktrees)
 
         return {
             "recent_sweeps": recent_sweeps,

@@ -177,6 +177,7 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         "sweeps",
     }
     expected_indexes = {
+        "idx_worktrees_short_id_lower",
         "idx_worktrees_updated_at",
         "idx_worktrees_last_delta_at",
         "idx_threads_updated_at",
@@ -249,6 +250,10 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
         """
         CREATE INDEX IF NOT EXISTS idx_worktrees_short_id
             ON worktrees (short_id)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_worktrees_short_id_lower
+            ON worktrees (lower(short_id))
         """,
         """
         CREATE INDEX IF NOT EXISTS idx_worktrees_host_disp
