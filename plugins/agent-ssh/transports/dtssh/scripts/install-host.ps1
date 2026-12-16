@@ -692,24 +692,47 @@ function Install-Shortcut {
 
 function Register-LogonTask {
     <#
-      Start the launcher at this user's logon from a per-user scheduled task.
-      Explorer runs Run-key and Startup-folder entries one after another, waiting
-      on each, so on a busy logon a Startup shortcut can fire many minutes after
-      sign-in -- the host stays unreachable all that time. A logon trigger fires
-      as the session starts. The task runs with the user's interactive token in
-      that session, as the shortcut did. A task whose trigger and principal name
-      this user needs no elevation (an any-user logon trigger does); where
-      policy still refuses it, this returns $false and the caller keeps the
-      Startup shortcut.
+      Start the launcher at this user's logon from a per-user scheduled task
+      (or at boot + logon under S4U when opted in via per-machine
+      ~/.copilot-extensions/windows-task-policy.json).
     #>
     param([Parameter(Mandatory)][string]$Execute, [Parameter(Mandatory)][string]$Argument)
     try {
         $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+        $logonType = 'Interactive'
+        $dtsshPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+            $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+        } elseif ($env:USERPROFILE) {
+            Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+        } else { '' }
+        if ($dtsshPolicyPath -and (Test-Path -LiteralPath $dtsshPolicyPath)) {
+            $dpItem = Get-Item -LiteralPath $dtsshPolicyPath -Force -ErrorAction Stop
+            if ($dpItem.PSIsContainer -or ($dpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $dpItem.Length -gt 16384) {
+                throw 'Windows task policy must be a bounded ordinary file'
+            }
+            $dpDoc = [IO.File]::ReadAllText($dpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($dpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+                $dpDoc.version -ne 1 -or
+                ($dpDoc.version -isnot [int] -and $dpDoc.version -isnot [long])) {
+                throw 'Unsupported windows-task-policy document'
+            }
+            $dpVal = ([string]$dpDoc.logon_type).Trim().ToLowerInvariant()
+            if ($dpVal -ceq 's4u') { $logonType = 'S4U' }
+            elseif ($dpVal -ceq 'interactive') { $logonType = 'Interactive' }
+            else { throw "Unsupported windows-task-policy logon_type: $($dpDoc.logon_type)" }
+        }
+        if ($logonType -ceq 'S4U') {
+            $trigger = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn -User $user))
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+        } else {
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+            $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+        }
         $task = @{
             TaskName  = $LogonTaskName
             Action    = New-ScheduledTaskAction -Execute $Execute -Argument $Argument -WorkingDirectory $InstallDir
-            Trigger   = New-ScheduledTaskTrigger -AtLogOn -User $user
-            Principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+            Trigger   = $trigger
+            Principal = $principal
             Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
                 -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew
             Description = 'agent-ssh-dtssh host launcher'
@@ -755,13 +778,34 @@ function Test-LogonTaskCurrent {
     }
     $actions = @($Task.Actions)
     $triggers = @($Task.Triggers)
-    # A disabled task or trigger never fires: it isn't a working launcher to keep.
-    return $Task.Settings.Enabled -and $triggers.Count -eq 1 -and $triggers[0].Enabled -and
+    $desiredLogon = 'Interactive'
+    $dtsshPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+        $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+    } elseif ($env:USERPROFILE) {
+        Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+    } else { '' }
+    if ($dtsshPolicyPath -and (Test-Path -LiteralPath $dtsshPolicyPath)) {
+        $dpItem = Get-Item -LiteralPath $dtsshPolicyPath -Force -ErrorAction Stop
+        if (-not $dpItem.PSIsContainer -and -not ($dpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $dpItem.Length -le 16384) {
+            $dpDoc = [IO.File]::ReadAllText($dpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($dpDoc.schema -ceq 'copilot-extensions.windows-task-policy' -and $dpDoc.version -eq 1 -and
+                (([string]$dpDoc.logon_type).Trim().ToLowerInvariant() -ceq 's4u')) {
+                $desiredLogon = 'S4U'
+            }
+        }
+    }
+    $logonTrigger = @($triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and $_.Enabled })
+    $bootTrigger = @($triggers | Where-Object { $_.CimClass.CimClassName -eq 'MSFT_TaskBootTrigger' -and $_.Enabled })
+    $triggersMatch = if ($desiredLogon -ceq 'S4U') {
+        $triggers.Count -eq 2 -and $logonTrigger.Count -eq 1 -and $bootTrigger.Count -eq 1 -and (& $isMe $logonTrigger[0].UserId)
+    } else {
+        $triggers.Count -eq 1 -and $logonTrigger.Count -eq 1 -and (& $isMe $logonTrigger[0].UserId)
+    }
+    return $Task.Settings.Enabled -and $triggersMatch -and
         $actions.Count -eq 1 -and $actions[0].Execute -eq $Execute -and $actions[0].Arguments -eq $Argument -and
         $actions[0].WorkingDirectory -eq $InstallDir -and
-        $triggers[0].CimClass.CimClassName -eq 'MSFT_TaskLogonTrigger' -and
-        (& $isMe $triggers[0].UserId) -and (& $isMe $Task.Principal.UserId) -and
-        "$($Task.Principal.LogonType)" -eq 'Interactive'
+        (& $isMe $Task.Principal.UserId) -and
+        "$($Task.Principal.LogonType)" -eq $desiredLogon
 }
 
 function Get-LogonTask {

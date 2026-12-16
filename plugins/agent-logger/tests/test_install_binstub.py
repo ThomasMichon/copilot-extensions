@@ -1019,7 +1019,11 @@ def test_windows_update_rebinds_existing_sync_task_runtime() -> None:
     assert "$action = New-SyncTaskAction" in update_binding
     assert "-Action $action" in update_binding
     assert "no provisioned runtime" in update_binding
-    assert "-Trigger" not in update_binding
+    # Action-only Set-ScheduledTask rebinding must never rewrite triggers;
+    # principal migration preserves the incumbent task's existing triggers.
+    set_line = next(line for line in update_binding.splitlines() if "Set-ScheduledTask" in line)
+    assert "-Trigger" not in set_line
+    assert "-Trigger $existingTask.Triggers" in update_binding
     assert "Sync-LoggerScheduledTask -LifecycleAction update" in update_action
     policy = (_INSTALL_PS1.parent / "windows-scheduled-task.ps1").read_text(encoding="utf-8")
     assert "$task -and $LifecycleAction -eq 'update'" in policy

@@ -218,6 +218,17 @@ def task_definition_matches(
 ) -> bool:
     if not snapshot.present:
         return False
+    from .windows_task_policy import (
+        default_policy_path,
+        effective_logon_type,
+        expected_principal_logon_type,
+    )
+
+    expected_logon = expected_principal_logon_type(
+        effective_logon_type(default_policy_path(home))
+    )
+    if snapshot.logon_type != expected_logon:
+        return False
     try:
         arguments = shlex.split(snapshot.arguments or "", posix=False)
         expected = shlex.split(task_action_arguments(tier, home=home), posix=False)

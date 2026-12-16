@@ -1699,19 +1699,54 @@ function Register-SyncTask {
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
         -DontStopIfGoingOnBatteries -StartWhenAvailable `
         -ExecutionTimeLimit (New-TimeSpan -Minutes 30) -MultipleInstances IgnoreNew
-    # Interactive logon: runs as the current user when logged on, and -- unlike
-    # an S4U principal -- registers without elevation. Right default for a
-    # per-user roaming workstation. (Run-when-logged-off would need admin.)
-    $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    # Optional per-machine S4U logon policy (~/.copilot-extensions/windows-task-policy.json).
+    # Defaults to Interactive (no elevation); honors s4u when explicitly opted in.
+    $loggerPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+        $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+    } elseif ($env:USERPROFILE) {
+        Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+    } else { '' }
+    $loggerLogonType = 'Interactive'
+    if ($loggerPolicyPath -and (Test-Path -LiteralPath $loggerPolicyPath)) {
+        $lpItem = Get-Item -LiteralPath $loggerPolicyPath -Force -ErrorAction Stop
+        if ($lpItem.PSIsContainer -or ($lpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $lpItem.Length -gt 16384) {
+            throw 'Windows task policy must be a bounded ordinary file'
+        }
+        $lpDoc = [IO.File]::ReadAllText($lpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+        if ($lpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+            $lpDoc.version -ne 1 -or
+            ($lpDoc.version -isnot [int] -and $lpDoc.version -isnot [long])) {
+            throw 'Unsupported windows-task-policy document'
+        }
+        $lpVal = ([string]$lpDoc.logon_type).Trim().ToLowerInvariant()
+        if ($lpVal -ceq 's4u') { $loggerLogonType = 'S4U' }
+        elseif ($lpVal -ceq 'interactive') { $loggerLogonType = 'Interactive' }
+        else { throw "Unsupported windows-task-policy logon_type: $($lpDoc.logon_type)" }
+    }
+    if ($loggerLogonType -ceq 'S4U') {
+        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Limited
+    } else {
+        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+    }
 
-    if (Get-LoggerScheduledTask) {
-        if (Test-SyncTaskActionCurrent -Action $action) {
+    $existingLoggerTask = Get-LoggerScheduledTask
+    if ($existingLoggerTask) {
+        $existingLogon = if ($existingLoggerTask.Principal) { "$($existingLoggerTask.Principal.LogonType)" } else { '' }
+        $logonMatches = (-not $existingLogon) -or ($existingLogon -eq $loggerLogonType)
+        if ((Test-SyncTaskActionCurrent -Action $action) -and $logonMatches) {
             Write-Ok "scheduled task already correct (every 4h) -- left registered as-is"
             return
         }
         try {
-            Set-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
-                -Settings $settings -Principal $principal -ErrorAction Stop | Out-Null
+            if (-not $logonMatches) {
+                Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+                    -Settings $settings -Principal $principal `
+                    -Description 'Agent Logger -- push Copilot session data to the configured target every 4 hours.' `
+                    -Force -ErrorAction Stop | Out-Null
+            } else {
+                Set-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger `
+                    -Settings $settings -Principal $principal -ErrorAction Stop | Out-Null
+            }
             Write-Changed "scheduled task updated (every 4h)"
         } catch {
             Write-TaskAccessDeniedWarning $_ 'update'
@@ -1759,18 +1794,51 @@ function Write-TaskAccessDeniedWarning {
 }
 
 function Update-SyncTaskBinding {
-    if (Get-LoggerScheduledTask) {
+    $existingTask = Get-LoggerScheduledTask
+    if ($existingTask) {
         $action = New-SyncTaskAction
         if (-not $action) {
             Write-Warn2 "scheduled task left unchanged: no provisioned runtime"
             return
         }
-        if (Test-SyncTaskActionCurrent -Action $action) {
+        $desiredLogon = 'Interactive'
+        $loggerPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+            $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+        } elseif ($env:USERPROFILE) {
+            Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+        } else { '' }
+        if ($loggerPolicyPath -and (Test-Path -LiteralPath $loggerPolicyPath)) {
+            $lpItem = Get-Item -LiteralPath $loggerPolicyPath -Force -ErrorAction Stop
+            if ($lpItem.PSIsContainer -or ($lpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $lpItem.Length -gt 16384) {
+                throw 'Windows task policy must be a bounded ordinary file'
+            }
+            $lpDoc = [IO.File]::ReadAllText($lpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($lpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+                $lpDoc.version -ne 1 -or
+                ($lpDoc.version -isnot [int] -and $lpDoc.version -isnot [long])) {
+                throw 'Unsupported windows-task-policy document'
+            }
+            $lpVal = ([string]$lpDoc.logon_type).Trim().ToLowerInvariant()
+            if ($lpVal -ceq 's4u') { $desiredLogon = 'S4U' }
+            elseif ($lpVal -ceq 'interactive') { $desiredLogon = 'Interactive' }
+            else { throw "Unsupported windows-task-policy logon_type: $($lpDoc.logon_type)" }
+        }
+        $existingLogon = if ($existingTask.Principal) { "$($existingTask.Principal.LogonType)" } else { '' }
+        $logonMatches = (-not $existingLogon) -or ($existingLogon -eq $desiredLogon)
+        if ((Test-SyncTaskActionCurrent -Action $action) -and $logonMatches) {
             Write-Ok "scheduled task already current -- not re-registering"
             return
         }
         try {
-            Set-ScheduledTask -TaskName $TaskName -Action $action -ErrorAction Stop | Out-Null
+            if (-not $logonMatches) {
+                $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType $desiredLogon -RunLevel Limited
+                Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $existingTask.Triggers `
+                    -Settings $existingTask.Settings -Principal $principal `
+                    -Description 'Agent Logger -- push Copilot session data to the configured target every 4 hours.' `
+                    -Force -ErrorAction Stop | Out-Null
+            } else {
+                Set-ScheduledTask -TaskName $TaskName -Action $action -ErrorAction Stop | Out-Null
+            }
             Write-Changed "scheduled task runtime updated"
         } catch {
             Write-TaskAccessDeniedWarning $_ 'update'
