@@ -124,6 +124,8 @@ class NativeReceiver:
         self._serving = False
         self._closing = False
         self._forward_active = False
+        self._admission_lock = asyncio.Lock()
+        self._reconnect_failure: asyncio.Future[None] | None = None
         self._preparation = gateway_sshd.Preparation()
 
     async def _observation(self) -> gateway_native.Observation:
@@ -153,14 +155,22 @@ class NativeReceiver:
                 pass
             raise
 
+    def _signal_reconnect_failure(self, exc: BaseException) -> None:
+        failure = self._reconnect_failure
+        if failure is not None and not failure.done():
+            failure.set_exception(exc)
+
     async def _forward_reconnect_allowed(self) -> bool:
         if self.admission_gate is None:
             return True
         if not self.admitted:
             return False
         try:
-            await _local(self.admission_gate.check)
-        except AdmissionDenied:
+            await self._check_admission()
+        except (AdmissionDenied, BaseException) as exc:
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            self._signal_reconnect_failure(exc)
             return False
         return True
 
@@ -168,14 +178,39 @@ class NativeReceiver:
         if self.admission_gate is None:
             self.admitted = True
             return
-        await _local(self.admission_gate.check)
-        self.admitted = True
-        self.last_denial_reason = None
+        async with self._admission_lock:
+            await _local(self.admission_gate.check)
+            self.admitted = True
+            self.last_denial_reason = None
 
     async def _watch_admission(self) -> None:
         while True:
-            await asyncio.sleep(self.admission_interval)
+            sleep = asyncio.create_task(asyncio.sleep(self.admission_interval))
+            waiters: set[asyncio.Future[Any]] = {sleep}
+            failure = self._reconnect_failure
+            if failure is not None:
+                waiters.add(failure)
+            try:
+                done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                sleep.cancel()
+                await _settle_preserving_cancel(
+                    asyncio.ensure_future(asyncio.gather(sleep, return_exceptions=True)),
+                )
+            if failure is not None and failure in done:
+                await failure
             await self._check_admission()
+
+    async def _revoke_transport(self) -> None:
+        """Close the reverse forward and any owned listener immediately."""
+        try:
+            if self._forward_active:
+                self._forward_active = False
+                await self.forward.stop()
+        finally:
+            if self.listener is not None:
+                listener, self.listener = self.listener, None
+                await _local(listener.close)
 
     async def _revoke_for_denial(self, reason: str) -> None:
         self.admitted = False
@@ -248,6 +283,7 @@ class NativeReceiver:
                 await asyncio.sleep(self.admission_interval)
                 continue
             self._preparation = gateway_sshd.Preparation()
+            self._reconnect_failure = asyncio.get_running_loop().create_future()
             serving = asyncio.create_task(self._serve_once())
             watchdog = asyncio.create_task(self._watch_admission())
             try:
@@ -257,8 +293,15 @@ class NativeReceiver:
                 for task in done:
                     await task
             except AdmissionDenied as exc:
+                self.admitted = False
+                self.last_denial_reason = str(exc)
+                self.started.clear()
+                self.membership_current = False
                 serving.cancel()
                 watchdog.cancel()
+                # Revoke active forward & owned listener immediately, without
+                # waiting for a blocked synchronous preparation writer to exit.
+                await _settle_preserving_cancel(asyncio.create_task(self._revoke_transport()))
                 joined = asyncio.ensure_future(
                     asyncio.gather(serving, watchdog, return_exceptions=True),
                 )
@@ -268,6 +311,13 @@ class NativeReceiver:
                     return
                 await asyncio.sleep(self.admission_interval)
             finally:
+                if (
+                    self._reconnect_failure is not None
+                    and self._reconnect_failure.done()
+                    and not self._reconnect_failure.cancelled()
+                ):
+                    self._reconnect_failure.exception()
+                self._reconnect_failure = None
                 serving.cancel()
                 watchdog.cancel()
                 joined = asyncio.ensure_future(

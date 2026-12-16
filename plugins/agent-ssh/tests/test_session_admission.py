@@ -403,6 +403,137 @@ def test_native_receiver_revokes_during_blocked_forward_startup(
     asyncio.run(exercise())
 
 
+def test_native_receiver_revokes_transport_immediately_while_preparation_is_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted_flag = True
+    in_prepare = threading.Event()
+    release_prepare = threading.Event()
+
+    class ToggleGate:
+        def check(self) -> None:
+            if not admitted_flag:
+                raise AdmissionDenied("disconnected while ingress.lock held")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=ToggleGate(),
+        admission_interval=0.01,
+    )
+
+    def locked_prepare(_cfg: Any, _update: Any, *, preparation: Any = None) -> None:
+        in_prepare.set()
+        # Simulate a synchronous lock wait that ignores preparation.cancelled until released.
+        release_prepare.wait(5)
+
+    monkeypatch.setattr(gateway_sshd, "prepare_update", locked_prepare)
+
+    async def exercise() -> None:
+        nonlocal admitted_flag
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        try:
+            await reached(in_prepare.is_set)
+            admitted_flag = False
+            # Forward and listener close immediately even while prepare_update stays blocked.
+            await reached(lambda: "listener-close" in selected.events)
+            assert "forward-stop" in selected.events
+            assert selected.events.index("forward-stop") < selected.events.index("listener-close")
+            assert not selected.owner.admitted
+            # Re-admission MUST NOT start a new listener until the blocked writer settles.
+            admitted_flag = True
+            await asyncio.sleep(0.05)
+            assert selected.events.count("listener-start") == 1
+            release_prepare.set()
+            await reached(lambda: selected.events.count("forward-start") >= 2)
+        finally:
+            release_prepare.set()
+            stop.set()
+            await asyncio.wait_for(running, 3)
+
+    asyncio.run(exercise())
+
+
+def test_native_receiver_handles_reconnect_only_denial_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    deny_next = False
+
+    class OneShotDenyGate:
+        def check(self) -> None:
+            nonlocal deny_next
+            if deny_next:
+                deny_next = False
+                raise AdmissionDenied("transient reconnect denial")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=OneShotDenyGate(),
+        admission_interval=5.0,
+    )
+
+    async def exercise() -> None:
+        nonlocal deny_next
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        try:
+            await reached(lambda: selected.owner.started.is_set())
+            reconnect_gate = selected.forwards[0][2]["reconnect_gate"]
+            deny_next = True
+            # Only the reconnect callback sees the transient denial; watchdog sleep is 5s.
+            assert await reconnect_gate() is False
+            # Supervisor wakes immediately on the reconnect signal and revokes access.
+            await reached(lambda: "listener-close" in selected.events)
+            assert not selected.owner.admitted
+            assert not selected.owner.started.is_set()
+        finally:
+            stop.set()
+            await asyncio.wait_for(running, 3)
+
+    asyncio.run(exercise())
+
+
+def test_native_receiver_serializes_overlapping_admission_gate_evaluations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    enrolled = _identity()
+    active_queries = 0
+    max_concurrent = 0
+    lock = threading.Lock()
+
+    def slow_healthy_query() -> tuple[SessionIdentity, list[InteractiveSession]]:
+        nonlocal active_queries, max_concurrent
+        with lock:
+            active_queries += 1
+            max_concurrent = max(max_concurrent, active_queries)
+        try:
+            time.sleep(0.04)
+            return enrolled, [InteractiveSession(2, enrolled.sid, "active")]
+        finally:
+            with lock:
+                active_queries -= 1
+
+    gate = WTSInteractiveSessionGate(
+        enrolled=enrolled, query=slow_healthy_query, query_timeout=0.5, stall_timeout=5.0,
+    )
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=gate,
+        admission_interval=0.05,
+    )
+
+    async def exercise() -> None:
+        await asyncio.gather(
+            selected.owner._check_admission(),
+            selected.owner._check_admission(),
+            selected.owner._forward_reconnect_allowed(),
+        )
+        assert max_concurrent == 1
+        assert selected.owner.admitted
+
+    asyncio.run(exercise())
+
+
 def test_native_receiver_advertises_admission_gate_capability() -> None:
     assert receiver.ADMISSION_GATE_CAPABILITY == "gateway-native-receiver-admission-gate-v1"
 
