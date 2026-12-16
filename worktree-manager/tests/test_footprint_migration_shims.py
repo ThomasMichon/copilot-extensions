@@ -1275,3 +1275,136 @@ def test_rollback_direct_canonical_resolver_stays_until_unforward(tmp_path: Path
     assert not (legacy_bin / "resolve-runtime.sh").exists()
 
 
+def test_install_batches_ledger_save_and_skips_unchanged_shims(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """install() saves legacy-shims.json once before target writes and skips unchanged targets on re-runs."""
+    _set_selector(tmp_path, "new")
+    _seed_new_app(tmp_path, "worktree-manager", "0.9.17-dev1")
+    _seed_new_app(tmp_path, "agent-worktrees", "0.9.17-dev1")
+    (tmp_path / ".agent-worktrees" / "bin").mkdir(parents=True)
+    legacy_bin = tmp_path / ".local" / "bin"
+    legacy_bin.mkdir(parents=True)
+    stale_door = legacy_bin / "worktree-manager.ps1"
+    stale_door.write_bytes(b"& '$env:USERPROFILE\\.worktree-manager\\versions\\0.9.16-dev1\\worktree-manager.ps1'\r\n")
+
+    events: list[tuple[str, Path]] = []
+    real_save_ledger = shims._save_ledger
+    real_atomic_write = shims._atomic_write
+    ledger_file = shims.ledger_path(tmp_path)
+
+    def spy_save_ledger(home: Path, entries: dict[str, dict[str, Any]]) -> None:
+        events.append(("ledger", shims.ledger_path(home)))
+        real_save_ledger(home, entries)
+
+    def spy_atomic_write(path: Path, data: bytes) -> None:
+        if path != ledger_file:
+            events.append(("write", path))
+        real_atomic_write(path, data)
+
+    monkeypatch.setattr(shims, "_save_ledger", spy_save_ledger)
+    monkeypatch.setattr(shims, "_atomic_write", spy_atomic_write)
+
+    first = shims.install(tmp_path)
+    assert first["status"] == "installed"
+    assert first["installed"] > 1
+    ledger_saves = [i for i, (kind, _p) in enumerate(events) if kind == "ledger"]
+    target_writes = [
+        i for i, (kind, p) in enumerate(events)
+        if kind == "write" and p.parent != shims.backup_dir(tmp_path)
+    ]
+    assert len(ledger_saves) == 1
+    assert target_writes and ledger_saves[0] < target_writes[0]
+
+    # Idempotent re-run must not rewrite legacy-shims.json or any already-current shim.
+    events.clear()
+    second = shims.install(tmp_path)
+    assert second == {"status": "installed", "installed": 0, "tracked": first["tracked"]}
+    assert events == []
+
+    # Deleting one tracked shim rewrites only that target without rewriting the unchanged ledger.
+    missing_target = tmp_path / ".worktree-manager" / "versions" / "0.9.17-dev1" / "worktree-manager.ps1"
+    missing_target.unlink()
+    events.clear()
+    third = shims.install(tmp_path)
+    assert third == {"status": "installed", "installed": 1, "tracked": first["tracked"]}
+    assert events == [("write", missing_target)]
+    assert shims.is_shim_bytes(missing_target.read_bytes())
+
+
+def test_atomic_write_and_write_private_retry_transient_windows_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient Windows WinError 5/32 PermissionError during os.replace() retries and cleans up temp files."""
+    import time
+
+    from worktree_manager import footprint_migration_copy as copying
+
+    class _WinPermissionError(PermissionError):
+        winerror: int
+
+        def __init__(self, winerror: int, message: str) -> None:
+            super().__init__(13, message)
+            self.winerror = winerror
+
+    err5 = _WinPermissionError(5, "Access is denied")
+    err32 = _WinPermissionError(32, "Sharing violation")
+    err_other = _WinPermissionError(19, "Other error")
+
+    assert copying._is_transient_windows_replace_error(err5, platform_name="nt") is True
+    assert copying._is_transient_windows_replace_error(err32, platform_name="nt") is True
+    assert copying._is_transient_windows_replace_error(err_other, platform_name="nt") is False
+    assert copying._is_transient_windows_replace_error(err5, platform_name="posix") is False
+
+    # Force transient-Windows classification on both Linux and Windows CI runners.
+    monkeypatch.setattr(copying, "_is_transient_windows_replace_error", lambda _err: True)
+    sleeps: list[float] = []
+    monkeypatch.setattr(time, "sleep", sleeps.append)
+
+    real_replace = os.replace
+    failures_remaining: list[PermissionError] = [err5, err32]
+
+    def flaky_replace(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        if failures_remaining:
+            raise failures_remaining.pop(0)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky_replace)
+
+    ledger = tmp_path / "legacy-shims.json"
+    shims._atomic_write(ledger, b'{"version": 1}\n')
+    assert ledger.read_bytes() == b'{"version": 1}\n'
+    assert len(sleeps) == 2
+    assert list(tmp_path.glob("*.tmp")) == []
+
+    # Same retry protection covers footprint_migration_copy.write_private().
+    failures_remaining.extend([err5])
+    sleeps.clear()
+    private_file = tmp_path / "state.json"
+    copying.write_private(private_file, b'{"ok": true}\n')
+    assert private_file.read_bytes() == b'{"ok": true}\n'
+    assert len(sleeps) == 1
+    assert list(tmp_path.glob("*.tmp*")) == []
+
+
+def test_atomic_write_cleans_up_temp_file_on_persistent_replace_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When os.replace() fails persistently, _atomic_write() removes its temp file instead of leaking it."""
+    from worktree_manager import footprint_migration_copy as copying
+
+    monkeypatch.setattr(copying, "_is_transient_windows_replace_error", lambda _err: False)
+
+    def always_deny(_src: str | os.PathLike[str], _dst: str | os.PathLike[str]) -> None:
+        raise PermissionError(13, "Access is denied")
+
+    monkeypatch.setattr(os, "replace", always_deny)
+
+    target = tmp_path / "legacy-shims.json"
+    with pytest.raises(PermissionError):
+        shims._atomic_write(target, b'{"version": 1}\n')
+    assert not target.exists()
+    assert list(tmp_path.glob("*.tmp")) == []
+
+
+

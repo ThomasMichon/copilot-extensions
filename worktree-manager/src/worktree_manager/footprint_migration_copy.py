@@ -19,6 +19,7 @@ import secrets
 import shutil
 import sqlite3
 import stat
+import time
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ SQLITE_HEADER = b"SQLite format 3\0"
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 _BINARY = getattr(os, "O_BINARY", 0)
 _POSIX = os.name != "nt"
+_WINDOWS_TRANSIENT_REPLACE_ERRORS = frozenset({5, 32})
 
 
 def indirect(path: Path) -> bool:
@@ -117,11 +119,50 @@ def _write_staged(path: Path, data: bytes) -> Path:
     return staged
 
 
+def _is_transient_windows_replace_error(
+    error: PermissionError, *, platform_name: str | None = None,
+) -> bool:
+    if (os.name if platform_name is None else platform_name) != "nt":
+        return False
+    winerror: object = getattr(error, "winerror", None)
+    return winerror is None or winerror in _WINDOWS_TRANSIENT_REPLACE_ERRORS
+
+
+def replace_with_retry(
+    source: Path,
+    destination: Path,
+    *,
+    attempts: int = 12,
+    initial_delay_s: float = 0.01,
+    max_delay_s: float = 0.25,
+) -> None:
+    """``os.replace(source, destination)`` retrying transient Windows lock errors.
+
+    Windows ``MoveFileExW`` briefly raises ``PermissionError`` (``WinError 5``
+    ``ERROR_ACCESS_DENIED`` or ``WinError 32`` ``ERROR_SHARING_VIOLATION``) when
+    antivirus scanners, indexers, or concurrent readers hold ``destination``.
+    """
+    total = max(1, attempts)
+    last: PermissionError | None = None
+    for attempt in range(total):
+        try:
+            os.replace(source, destination)
+            return
+        except PermissionError as error:
+            if not _is_transient_windows_replace_error(error):
+                raise
+            last = error
+            if attempt + 1 < total:
+                time.sleep(min(max_delay_s, initial_delay_s * (2 ** min(attempt, 5))))
+    assert last is not None
+    raise last
+
+
 def write_private(path: Path, data: bytes) -> None:
     """Atomically replace ``path`` with an owner-only file holding ``data``."""
     staged = _write_staged(path, data)
     try:
-        os.replace(staged, path)
+        replace_with_retry(staged, path)
         _sync_directory(path.parent)
     finally:
         staged.unlink(missing_ok=True)
