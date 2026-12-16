@@ -185,12 +185,18 @@ def test_windows_service_start_waits_for_27s_scheduled_task_without_double_spawn
     monkeypatch.setattr(m, "_read_pid_file", lambda: None)
     monkeypatch.setattr(m, "_reconcile_live_dynamic_daemon", lambda: False)
     monkeypatch.setattr(m, "_service_process_is_live", lambda **_kw: False)
-    monkeypatch.setattr(service_process_state, "_win_task_is_running", lambda **_kw: clock[0] < 27.0)
+    com_queries: list[int] = []
+
+    def _record_com(**_kw: Any) -> bool:
+        com_queries.append(1)
+        return clock[0] < 27.0
+
+    monkeypatch.setattr(service_process_state, "_win_task_is_running", _record_com)
     monkeypatch.setattr(
         subprocess, "run",
         lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
     )
-    # Daemon comes up at t=27s (well past the old 15s launch_grace).
+    # Daemon comes up at t=27s (within the 45s win_task launch_grace, with zero per-poll COM queries).
     monkeypatch.setattr(m, "_service_is_running", lambda: clock[0] >= 27.0)
 
     spawned: list[int] = []
@@ -198,6 +204,7 @@ def test_windows_service_start_waits_for_27s_scheduled_task_without_double_spawn
 
     m._service_start()
     assert spawned == []
+    assert com_queries == []
     assert clock[0] >= 27.0
 
 

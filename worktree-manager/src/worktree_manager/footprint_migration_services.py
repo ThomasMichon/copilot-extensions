@@ -134,7 +134,7 @@ SERVICES = (
 RESTORE_SERVICES = (
     Service(
         "agent-bridge", ("service", "stop"), ("service", "start"), _bridge_daemon,
-        verify=("service", "status"), verify_env=(("AGENT_BRIDGE_NO_ENSURE", "1"),),
+        verify=("installer-readiness",), verify_env=(("AGENT_BRIDGE_NO_ENSURE", "1"),),
     ),
 )
 RETIRE_ADVICE = (

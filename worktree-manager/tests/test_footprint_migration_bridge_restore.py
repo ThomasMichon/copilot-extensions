@@ -58,7 +58,8 @@ def test_footprint_migrate_restores_agent_bridge_on_switch_and_resume(
         if any("agent-bridge" in part for part in argv):
             notice_path = home / ".copilot-extensions" / "maintenance.json"
             status = json.loads(notice_path.read_text(encoding="utf-8")).get("status", "") if notice_path.exists() else "absent"
-            observed_envs.append((tuple(argv[-2:]), dict(env), str(status)))
+            verb = ("installer-readiness",) if argv[-1] == "installer-readiness" else tuple(argv[-2:])
+            observed_envs.append((verb, dict(env), str(status)))
         return orig_runner(argv, env, timeout, log)
 
     steps.runner = _recording_run
@@ -70,13 +71,13 @@ def test_footprint_migrate_restores_agent_bridge_on_switch_and_resume(
     assert restored["failures"] == []
     bridge_verbs = [(verb, side) for app, verb, side in world.verbs if app == "agent-bridge"]
     assert (("service", "start"), "new") in bridge_verbs
-    assert (("service", "status"), "new") in bridge_verbs
+    assert (("installer-readiness",), "new") in bridge_verbs
     # Maintenance notice is already released ('complete') when agent-bridge starts (compatible with older gates).
     assert observed_envs and all(status == "complete" for _v, _e, status in observed_envs)
-    status_envs = [env for verb, env, _s in observed_envs if verb == ("service", "status")]
-    assert status_envs and status_envs[0].get("AGENT_BRIDGE_NO_ENSURE") == "1"
+    readiness_envs = [env for verb, env, _s in observed_envs if verb == ("installer-readiness",)]
+    assert readiness_envs and readiness_envs[0].get("AGENT_BRIDGE_NO_ENSURE") == "1"
 
-    # 3. Unready daemon (service start exits 0, passive service status exits 1) fails outcome & summary without undoing switch.
+    # 3. Reachable-but-unready daemon (service start exits 0, installer-readiness exits 1) fails outcome & summary without undoing switch.
     home2 = tmp_path / "home-unready"
     home2.mkdir()
     dispatch_profile(home2)
@@ -87,7 +88,7 @@ def test_footprint_migrate_restores_agent_bridge_on_switch_and_resume(
     orig_runner2 = steps2.runner
 
     def _unready_run(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
-        if any("agent-bridge" in part for part in argv) and tuple(argv[-2:]) == ("service", "status"):
+        if any("agent-bridge" in part for part in argv) and argv[-1] == "installer-readiness":
             return 1
         return orig_runner2(argv, env, timeout, log)
 
