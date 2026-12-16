@@ -36,6 +36,10 @@ class _NativeReadSelection(TypedDict, total=False):
     native_read_concurrency: int
 
 
+class _StaleRemindersSelection(TypedDict, total=False):
+    stale_reminders: dict[str, Any]
+
+
 class UnsettledService:
     """Retain this exact writer and its recoverable work until close succeeds."""
 
@@ -233,6 +237,10 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
             {"native_read_concurrency": config.native_read_concurrency}
             if config.native_read_concurrency is not None else {}
         )
+        stale_options: _StaleRemindersSelection = (
+            {"stale_reminders": config.repositories.stale_reminders_map}
+            if config.repositories.stale_reminders else {}
+        )
         service = WatchService(
             store, fleet=None, gateway=None, slot=None,
             bindings=config.bindings, observations=config.observations,
@@ -244,6 +252,7 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
                 "filter_definitions": config.repositories.definitions,
                 "filter_sponsors": config.repositories.sponsors,
             } if config.filtered else {}),
+            **stale_options,
             **native_options,
         )
     else:

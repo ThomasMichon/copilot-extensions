@@ -119,7 +119,14 @@ def facts(value: object, *, activity: bool = False) -> None:
         raise ValueError("normalized facts exceed byte bound")
 
 
-def validate(value: object, namespace: str, *, version: int = 1, activity: bool = False) -> None:
+def validate(
+    value: object,
+    namespace: str,
+    *,
+    version: int = 1,
+    activity: bool = False,
+    stale_reminders: bool = False,
+) -> None:
     """Refuse foreign/newer state rather than silently rebuilding a projection."""
     value = _fields(value, "repositories registrations events next_sequence")
     _integer(value["next_sequence"], 1)
@@ -216,16 +223,24 @@ def validate(value: object, namespace: str, *, version: int = 1, activity: bool 
         if row["sequence"] <= previous or row["sequence"] >= value["next_sequence"]:
             raise ValueError("invalid durable event ordering")
         previous = row["sequence"]
+        allowed_kinds = (
+            "baseline", "entry", "change", "departure", "terminal", "coverage",
+            *(("stale_reminder_due",) if stale_reminders else ()),
+        )
         if (
-            row["target"] not in targets or row["kind"] not in (
-                "baseline", "entry", "change", "departure", "terminal", "coverage",
-            ) or not isinstance(row["event_id"], str) or len(row["event_id"]) != 32
+            row["target"] not in targets or row["kind"] not in allowed_kinds
+            or not isinstance(row["event_id"], str) or len(row["event_id"]) != 32
             or row["facts"] is not None and not isinstance(row["facts"], dict)
         ):
             raise ValueError("invalid durable repository event")
         if row["number"] is not None:
             _integer(row["number"], 1)
-        if row["facts"] is not None:
+        if row["kind"] == "stale_reminder_due":
+            if row["number"] is None or row["facts"] is None:
+                raise ValueError("invalid stale_reminder_due event")
+            from .repository_stale_reminders import validate_event_facts
+            validate_event_facts(row["facts"])
+        elif row["facts"] is not None:
             if row["kind"] == "coverage":
                 _fields(row["facts"], "outcome error")
                 if row["facts"]["outcome"] not in ("complete", "partial", "unavailable") or (

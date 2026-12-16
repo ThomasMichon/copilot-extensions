@@ -44,7 +44,7 @@ MAX_RESPONSE_BYTES = 1_048_576
 DEFAULT_READ_DEADLINE_SECONDS = 25.0
 DEFAULT_HEADER_TIMEOUT_SECONDS = 5.0
 DEFAULT_AUTH_HEADER = "Authorization"
-FEDERATED_READS = frozenset({"query", "audit", "worklists", "next-actions"})
+FEDERATED_READS = frozenset({"query", "audit", "worklists", "next-actions", "stale-reminders"})
 FEDERATED_SUBSCRIPTIONS = frozenset(
     {"subscribe", "inspect-request", "inspect", "events", "acknowledge", "cancel"}
 )

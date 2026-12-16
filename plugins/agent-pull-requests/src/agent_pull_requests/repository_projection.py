@@ -414,3 +414,48 @@ class RepositoryProjection:
                 exclude_authors=excluded,
             )
         return self._transaction(query, **authority)
+
+    def emit_stale_reminder(
+        self, key: str, number: int, event_facts: dict[str, Any], **authority: Any,
+    ) -> dict[str, Any]:
+        """Atomically append one durable ``stale_reminder_due`` event, deduplicated by review+milestone."""
+        if not self.store.repository_stale_reminders:
+            raise ValueError("stale_reminder_due events require selected stale-reminders storage")
+        if key not in self.identities or type(number) is not int or number < 1:
+            raise ValueError("invalid stale-reminder event target")
+        from .repository_stale_reminders import validate_event_facts
+        validate_event_facts(event_facts)
+        milestone = event_facts["milestone"]
+        waiting_review_id = event_facts["waiting_review_id"]
+
+        def emit(state: dict[str, Any]) -> dict[str, Any]:
+            now = int(self.store.clock())
+            for existing in state["events"]:
+                if (
+                    existing["kind"] == "stale_reminder_due"
+                    and existing["target"] == key
+                    and existing["number"] == number
+                    and isinstance(existing.get("facts"), dict)
+                    and existing["facts"].get("waiting_review_id") == waiting_review_id
+                    and existing["facts"].get("milestone") == milestone
+                ):
+                    return {
+                        "status": "already_emitted",
+                        "event_id": existing["event_id"],
+                        "sequence": existing["sequence"],
+                    }
+            if not any(
+                RepositoryIdentity.parse(row["identity"]).key == key
+                for row in state["repositories"]
+            ):
+                state["repositories"].append(_new_repository(self.identities[key]))
+            first_new = state["next_sequence"]
+            event_id = _event(state, key, number, "stale_reminder_due", event_facts, now)
+            _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
+            return {
+                "status": "emitted",
+                "event_id": event_id,
+                "sequence": state["next_sequence"] - 1,
+            }
+
+        return self._transaction(emit, persist=True, **authority)

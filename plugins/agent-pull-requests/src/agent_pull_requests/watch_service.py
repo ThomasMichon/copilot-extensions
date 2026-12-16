@@ -81,6 +81,7 @@ class WatchService:
         filter_sponsors: Iterable[Document] = (),
         native_read_concurrency: int | None = None,
         min_wake_interval: float = 5.0,
+        stale_reminders: Mapping[str, Any] | None = None,
     ) -> None:
         if not callable(authority) or not callable(checkpoint):
             raise ValueError("current service authority is required")
@@ -104,11 +105,22 @@ class WatchService:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_cycle: Document | None = None
         self._disk: asyncio.Task[Document | None] | None = None
+        self._reminder_task: asyncio.Task[Document | None] | None = None
         self._tasks: tuple[asyncio.Task[None], ...] = ()
         native_options: _NativeReadSelection = (
             {"native_read_concurrency": native_read_concurrency} if native_read_concurrency is not None else {}
         )
         self.observer = ReplayObserver(store, bindings=observations, **native_options)
+        self._stale_reminders: Any = None
+        if stale_reminders:
+            if self.observer.repositories is None or store.repository_filtered:
+                raise ValueError("stale reminders require unfiltered continuing repository storage")
+            from .repository_stale_comments import StaleReminderRunner
+            from .repository_projection import RepositoryProjection
+            self._stale_reminders = StaleReminderRunner(
+                cast(RepositoryProjection, self.observer.repositories),
+                stale_reminders,
+            )
         self.filter_sponsors = tuple(filter_sponsors)
         if filter_definitions is not None:
             if not store.repository_filtered:
@@ -220,6 +232,12 @@ class WatchService:
                 raise
             if self._last_cycle is not None and self._last_cycle["status"] != "observed":
                 raise RuntimeError("watch observation outcome uncertain")
+            if (
+                self._stale_reminders is not None
+                and not self._stop.is_set()
+                and (self._reminder_task is None or self._reminder_task.done())
+            ):
+                self._reminder_task = asyncio.create_task(self._run_stale_reminders())
             poll_deadline = time.monotonic() + self.interval
             stop_task = asyncio.create_task(self._stop.wait())
             wake_task = asyncio.create_task(self._wake.wait())
@@ -249,6 +267,21 @@ class WatchService:
                         await asyncio.wait_for(self._stop.wait(), cooldown)
                     except asyncio.TimeoutError:
                         pass
+
+    async def _run_stale_reminders(self) -> Document | None:
+        if self._stale_reminders is None or self._stop.is_set():
+            return None
+        try:
+            return cast(
+                Document,
+                await asyncio.to_thread(
+                    self._stale_reminders.process_cycle,
+                    expires_at=self._authority(),
+                    checkpoint=self._check,
+                ),
+            )
+        except (OperationLockedError, RepositoryBackpressure, ReplayCallerExpired, RequestDisconnected):
+            return None
 
     def _observe_cycle(self) -> Document:
         authority: Authority = {"expires_at": self._authority(), "checkpoint": self._check}
@@ -304,10 +337,33 @@ class WatchService:
             self._check()
             def validate_storage() -> None:
                 if self.store.repository_activity:
-                    self.store.adopt_repository_activity(
-                        lifecycle_checkpoint=self._check,
-                        expires_at=self._authority(), checkpoint=self._check,
-                    )
+                    if self.store.repository_stale_reminders:
+                        import copy
+                        from .repository_stale_reminders import adopt as adopt_stale_reminders
+                        from .watch_replay_store import ReplayStoreInvalid
+                        try:
+                            adopt_stale_reminders(
+                                self.store,
+                                lifecycle_checkpoint=self._check,
+                                expires_at=self._authority(), checkpoint=self._check,
+                            )
+                        except ReplayStoreInvalid:
+                            activity_owner = copy.copy(self.store)
+                            activity_owner.repository_stale_reminders = False
+                            activity_owner.adopt_repository_activity(
+                                lifecycle_checkpoint=self._check,
+                                expires_at=self._authority(), checkpoint=self._check,
+                            )
+                            adopt_stale_reminders(
+                                self.store,
+                                lifecycle_checkpoint=self._check,
+                                expires_at=self._authority(), checkpoint=self._check,
+                            )
+                    else:
+                        self.store.adopt_repository_activity(
+                            lifecycle_checkpoint=self._check,
+                            expires_at=self._authority(), checkpoint=self._check,
+                        )
                 self.store.observation_targets(
                     expires_at=self._authority(), checkpoint=self._check,
                 )
@@ -436,6 +492,8 @@ class WatchService:
             tasks: set[asyncio.Task[object]] = set(self._tasks)
             if self._disk is not None:
                 tasks.add(self._disk)
+            if self._reminder_task is not None:
+                tasks.add(self._reminder_task)
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise TimeoutError("watch service is not drained")

@@ -17,7 +17,7 @@ from typing import Any
 
 PROTOCOL = "agent-pull-requests.repository-cache/v1"
 MAX_BYTES = 1_048_576
-COMMANDS = ("list", "query", "next-actions", "audit", "worklists", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
+COMMANDS = ("list", "query", "next-actions", "audit", "worklists", "stale-reminders", "subscribe", "inspect", "events", "acknowledge", "cancel", "follow", "stream")
 
 
 def _unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -105,6 +105,7 @@ class LocalClient:
         self.reviewer_actions = False
         self.audit = False
         self.worklists = False
+        self.stale_reminders = False
         self.streaming = False
         self.webhook_ping_supported = False
         self.author_exclusions = False
@@ -207,6 +208,12 @@ class LocalClient:
             and feature.get("page_cursor") == "projection-sha256"
             and feature.get("roles") == ["author", "reviewer"]
         )
+        feature = selected.get("stale_reminders")
+        self.stale_reminders = isinstance(feature, dict) and (
+            feature.get("protocol") == "agent-pull-requests.stale-reminders/v1"
+            and feature.get("effects") == "none" and feature.get("forge_reads") is False
+            and feature.get("storage") == "repository_activity_version:1"
+        )
         feature = selected.get("stream")
         self.streaming = isinstance(feature, dict) and (
             feature.get("protocol") == "agent-pull-requests.repository-stream/v1"
@@ -235,6 +242,8 @@ class LocalClient:
             raise LocalClientError("selected local audit profile unsupported")
         if operation == "worklists" and not self.worklists:
             raise LocalClientError("selected local worklists profile unsupported")
+        if operation == "stale-reminders" and not self.stale_reminders:
+            raise LocalClientError("selected local stale-reminders profile unsupported")
         if "exclude_authors" in payload and not self.author_exclusions:
             raise LocalClientError("selected local author-exclusions profile unsupported")
         value = self._http("POST", operation, self._envelope(payload))
@@ -343,6 +352,12 @@ def add_commands(commands: Any) -> None:
             parser.add_argument("--number", type=int)
             parser.add_argument("--reviewer")
             parser.add_argument("--max-age-seconds", type=int, default=1800)
+        elif name == "stale-reminders":
+            parser.add_argument("--threshold", action="append", default=None)
+            parser.add_argument("--action", action="append", default=None)
+            parser.add_argument("--not-before", type=int, default=None)
+            parser.add_argument("--max-age-seconds", type=int, default=1800)
+            parser.add_argument("--exclude-author", action="append", default=None)
         elif name in ("query", "next-actions", "worklists"):
             if name in ("next-actions", "worklists"):
                 parser.add_argument("--reviewer", required=name == "next-actions")
@@ -402,6 +417,16 @@ def run(args: argparse.Namespace) -> int:
                 payload["number"] = args.number
             if args.reviewer is not None:
                 payload["reviewer"] = args.reviewer
+        elif args.command == "stale-reminders":
+            payload = {"max_age_seconds": args.max_age_seconds}
+            if args.threshold:
+                payload["thresholds"] = list(args.threshold)
+            if args.action:
+                payload["actions"] = list(args.action)
+            if args.not_before is not None:
+                payload["not_before"] = args.not_before
+            if args.exclude_author:
+                payload["exclude_authors"] = list(args.exclude_author)
         elif args.command in ("query", "next-actions", "worklists"):
             payload = {"after": args.after, "limit": args.limit}
             if args.command in ("next-actions", "worklists"):

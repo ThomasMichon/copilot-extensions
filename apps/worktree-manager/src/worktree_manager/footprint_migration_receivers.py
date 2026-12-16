@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from . import footprint_migration_lifecycle as lifecycle
 from . import footprint_migration_monitor as monitors
+from . import footprint_migration_preflight as preflight_mod
 from . import footprint_migration_processes as processes
 from . import footprint_migration_registrations as registrations_mod
 from . import footprint_migration_services as services
@@ -137,13 +138,15 @@ class RealFootprints:
             override_kind = "invalid"
         if override_kind not in {"local-promotion", "invalid"} and shutil.which("git") is None:
             refusals.append({"step": "stage", "reason": "stage-git-unavailable"})
+        tool: Path | None = None
         try:
             from .runtime_source_prepare import preparer
 
-            preparer()
+            tool = preparer()
         except Exception as error:  # noqa: BLE001 - any failure means no producer
-            refusals.append({"step": "stage", "reason": "stage-preparer-unavailable",
-                             "detail": str(error)})
+            refusals.append({"step": "stage", "reason": "stage-preparer-unavailable", "detail": str(error)})
+        if tool is not None and override_kind not in {"local-promotion", "invalid"}:
+            refusals += preflight_mod.producer_preflight_refusals(tool)
         return refusals
 
     def produce(
@@ -430,6 +433,10 @@ class ReceiverSteps:
                              "mux-daemon ensure' through the global launcher"})
         _outgoing, incoming = self._sides(context)
         refusals += self._registrations(home).preflight_refusals(incoming)
+        forward = context.direction == FORWARD
+        refusals += preflight_mod.host_preflight_refusals(
+            home, context.state, forward=forward, staging_required=forward and self.footprint is None,
+        )
         return refusals
 
     @staticmethod
