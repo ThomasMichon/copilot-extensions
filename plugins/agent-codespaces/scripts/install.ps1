@@ -1496,10 +1496,42 @@ function Sync-ConnectionOwnerService {
         $action = New-ScheduledTaskAction -Execute 'conhost.exe' `
             -Argument "--headless `"$exe`" -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$stub`" owner" `
             -WorkingDirectory $InstallDir
-        # Interactive at-logon: the daemon needs the user's gh/ssh session context.
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-        $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
-            -LogonType Interactive -RunLevel Limited
+        # Optional per-machine S4U logon policy (~/.copilot-extensions/windows-task-policy.json).
+        $csPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+            $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+        } elseif ($env:USERPROFILE) {
+            Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+        } else { '' }
+        $csLogonType = 'Interactive'
+        if ($csPolicyPath -and (Test-Path -LiteralPath $csPolicyPath)) {
+            $cpItem = Get-Item -LiteralPath $csPolicyPath -Force -ErrorAction Stop
+            if ($cpItem.PSIsContainer -or ($cpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $cpItem.Length -gt 16384) {
+                throw 'Windows task policy must be a bounded ordinary file'
+            }
+            $cpDoc = [IO.File]::ReadAllText($cpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($cpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+                $cpDoc.version -ne 1 -or
+                ($cpDoc.version -isnot [int] -and $cpDoc.version -isnot [long])) {
+                throw 'Unsupported windows-task-policy document'
+            }
+            $cpVal = ([string]$cpDoc.logon_type).Trim().ToLowerInvariant()
+            if ($cpVal -ceq 's4u') { $csLogonType = 'S4U' }
+            elseif ($cpVal -ceq 'interactive') { $csLogonType = 'Interactive' }
+            else { throw "Unsupported windows-task-policy logon_type: $($cpDoc.logon_type)" }
+        }
+        if ($csLogonType -ceq 'S4U') {
+            $trigger = @(
+                (New-ScheduledTaskTrigger -AtStartup),
+                (New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME)
+            )
+            $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
+                -LogonType S4U -RunLevel Limited
+        } else {
+            # Interactive at-logon: default when no S4U opt-in is configured.
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+            $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME `
+                -LogonType Interactive -RunLevel Limited
+        }
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries -StartWhenAvailable `
             -ExecutionTimeLimit (New-TimeSpan -Seconds 0) `
@@ -1514,9 +1546,12 @@ function Sync-ConnectionOwnerService {
         # Access-Denied WARN every single run on a non-elevated host.
         $existingTask = $task
         $existingAction = if ($existingTask) { @($existingTask.Actions) | Select-Object -First 1 } else { $null }
+        $existingLogon = if ($existingTask -and $existingTask.Principal) { "$($existingTask.Principal.LogonType)" } else { '' }
+        $logonCurrent = (-not $existingLogon) -or ($existingLogon -eq $csLogonType)
         $actionCurrent = $existingAction -and
             $existingAction.Execute -eq $action.Execute -and
-            ("$($existingAction.Arguments)").Trim() -eq ("$($action.Arguments)").Trim()
+            ("$($existingAction.Arguments)").Trim() -eq ("$($action.Arguments)").Trim() -and
+            $logonCurrent
         if ($actionCurrent) {
             Write-ServiceOk "Connection Owner scheduled task already correct ($OwnerTaskName) -- left registered as-is"
         } else {

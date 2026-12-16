@@ -103,9 +103,12 @@ def prepare(
         element(repetition, "StopAtDurationEnd", "false")
         element(trigger, "StartBoundary", "2000-01-01T00:00:15Z")
         element(trigger, "Enabled", "false")
+        from .windows_task_policy import effective_logon_type
+
+        xml_logon = "S4U" if effective_logon_type() == "s4u" else "InteractiveToken"
         principal = element(element(task, "Principals"), "Principal", id="Author")
         element(principal, "UserId", user_id)
-        element(principal, "LogonType", "InteractiveToken")
+        element(principal, "LogonType", xml_logon)
         element(principal, "RunLevel", "LeastPrivilege")
         settings = element(task, "Settings")
         for key, value in (

@@ -2038,15 +2038,44 @@ function Resolve-DaemonLogonMode {
        whether the user is logged on or not", boot-triggered) or in the default
        at-logon interactive mode. Opt-in only, resolved from (in priority order):
          1. the -NonInteractive switch or AGENT_BRIDGE_NONINTERACTIVE env var;
-         2. an existing task that is already non-interactive, unless an S4U task
+         2. per-machine ~/.copilot-extensions/windows-task-policy.json;
+         3. an existing task that is already non-interactive, unless an S4U task
             never launched (267011), in which case recover to the default;
-         3. an interactive desktop install prompt (skipped over SSH/headless).
+         4. an interactive desktop install prompt (skipped over SSH/headless).
        Sets $Script:UseNonInteractive. Never forces the choice. #>
     $Script:UseNonInteractive = $false
 
     if ($NonInteractive -or ($env:AGENT_BRIDGE_NONINTERACTIVE -in @('1', 'true', 'yes', 'on'))) {
         $Script:UseNonInteractive = $true
         return
+    }
+
+    $bridgePolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+        $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+    } elseif ($env:USERPROFILE) {
+        Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+    } else { '' }
+    if ($bridgePolicyPath -and (Test-Path -LiteralPath $bridgePolicyPath)) {
+        $bpItem = Get-Item -LiteralPath $bridgePolicyPath -Force -ErrorAction Stop
+        if ($bpItem.PSIsContainer -or ($bpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $bpItem.Length -gt 16384) {
+            throw 'Windows task policy must be a bounded ordinary file'
+        }
+        $bpDoc = [IO.File]::ReadAllText($bpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+        if ($bpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+            $bpDoc.version -ne 1 -or
+            ($bpDoc.version -isnot [int] -and $bpDoc.version -isnot [long])) {
+            throw 'Unsupported windows-task-policy document'
+        }
+        $bpVal = ([string]$bpDoc.logon_type).Trim().ToLowerInvariant()
+        if ($bpVal -ceq 's4u') {
+            $Script:UseNonInteractive = $true
+            return
+        }
+        if ($bpVal -ceq 'interactive') {
+            $Script:UseNonInteractive = $false
+            return
+        }
+        throw "Unsupported windows-task-policy logon_type: $($bpDoc.logon_type)"
     }
 
     $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue

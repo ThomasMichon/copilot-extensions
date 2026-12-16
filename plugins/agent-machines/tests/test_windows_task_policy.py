@@ -254,3 +254,52 @@ def test_default_policy_path_honors_env_override_for_current_home_only(
     alt_home = tmp_path / "alt-home"
     alt_home.mkdir()
     assert default_policy_path(alt_home) == alt_home / ".copilot-extensions" / "windows-task-policy.json"
+
+
+def test_windows_registration_script_honors_s4u_policy(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from agent_machines import self_update_tasks
+    from agent_machines.self_update_state import TIER_SPECS
+    from agent_machines.windows_scheduler_registration import windows_registration_script
+
+    snap = SimpleNamespace(
+        present=False,
+        task_name=TIER_SPECS["sweep"].task_name,
+        task_path="\\",
+        observed_user="EXAMPLE\\user",
+    )
+    default_script = windows_registration_script(
+        "self", self_update_tasks, "sweep", snap, home=tmp_path
+    )
+    assert "-LogonType Interactive" in default_script
+
+    write_windows_task_policy("s4u", tmp_path / ".copilot-extensions" / "windows-task-policy.json")
+    s4u_script = windows_registration_script(
+        "self", self_update_tasks, "sweep", snap, home=tmp_path
+    )
+    assert "-LogonType S4U" in s4u_script
+
+
+def test_health_jobs_xml_honors_s4u_policy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from agent_machines import health_jobs as jobs
+
+    policy_file = tmp_path / "windows-task-policy.json"
+    monkeypatch.setenv("COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY", str(policy_file))
+    kwargs = dict(
+        platform="win32",
+        payload=r"C:\Example Tools\payload",
+        store=r"C:\Example Data\store",
+        policy_token="a" * 64,
+        user_id="S-1-5-21-111-222-333-1001",
+        windows_root=r"C:\Windows",
+        gui_python=r"C:\Example Python\pythonw.exe",
+        runtime_site=r"C:\Example Runtime\Lib\site-packages",
+    )
+    default_xml = jobs.prepare(**kwargs)["artifacts"]["agent-machines-health.xml"]
+    assert "<LogonType>InteractiveToken</LogonType>" in default_xml
+
+    write_windows_task_policy("s4u", policy_file)
+    s4u_xml = jobs.prepare(**kwargs)["artifacts"]["agent-machines-health.xml"]
+    assert "<LogonType>S4U</LogonType>" in s4u_xml

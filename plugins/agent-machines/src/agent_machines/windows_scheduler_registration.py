@@ -8,6 +8,11 @@ from typing import Any
 from .scheduler_retirement import (
     WINDOWS_MUTATION_MARKER, windows_mutation_guard_script, windows_mutation_script,
 )
+from .windows_task_policy import (
+    default_policy_path,
+    effective_logon_type,
+    expected_principal_logon_type,
+)
 
 
 def windows_registration_script(
@@ -20,6 +25,9 @@ def windows_registration_script(
     machine: str | None = None,
 ) -> str:
     spec = tasks.TIER_SPECS[tier]
+    principal_logon = expected_principal_logon_type(
+        effective_logon_type(default_policy_path(home))
+    )
     # Repetition must be declared on the native constructor, not a CIM property copy.
     schedule = (
         "$trigger = New-ScheduledTaskTrigger -Once -At ((Get-Date).Date.AddMinutes(5)) "
@@ -57,7 +65,7 @@ $settings = New-ScheduledTaskSettingsSet `
 $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
 $principal = New-ScheduledTaskPrincipal `
   -UserId $currentUser `
-  -LogonType Interactive `
+  -LogonType {principal_logon} `
   -RunLevel Limited
 Write-Output '{WINDOWS_MUTATION_MARKER}'
 Register-ScheduledTask `
