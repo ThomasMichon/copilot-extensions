@@ -816,3 +816,77 @@ def test_round_robin_throughput_vision_triage_and_model_enforcement() -> None:
         "legacy-worktree-counter-course-triage",
         "reactivation-legacy-model-override",
     } <= {case["id"] for case in scenarios["cases"]}
+
+
+def test_standing_charter_round_robin_cycle_exit_stash_digest_and_steering() -> None:
+    def flat(path: Path) -> str:
+        return " ".join(_read(path).split())
+
+    skill = flat(SKILL / "SKILL.md")
+    charter = flat(SKILL / "assets" / "CHARTER.md")
+    rr = flat(SKILL / "references" / "round-robin-throughput.md")
+    hub = flat(SKILL / "references" / "hub-and-spoke-ledger.md")
+    path_ref = flat(SKILL / "references" / "path-to-finalization.md")
+    steering = flat(SKILL / "references" / "steering.md")
+
+    # 1. Continuous automatic round-robin woven into recurring cycle.
+    assert "continuous automatic round-robin as a standing recurring-cycle step" in skill
+    assert "recurring-cycle round-robin slot pass each tick" in skill
+    assert "Continuous recurring-cycle round-robin pass" in rr
+    assert "Execute the continuous round-robin rotation pass (when granted)." in hub
+    assert "continuous automatic recurring-cycle step on every tick" in charter
+
+    # 2. Controlled /exit cycle-out of idle merged/waiting heads & retirement of burst ACP sessions.
+    for doc in (skill, charter, rr, hub, path_ref):
+        assert "/exit" in doc, doc
+        assert "ACP" in doc, doc
+        assert "required_wait" in doc, doc
+    assert "Headed CLI milestone or waiting cycle-out:" in rr
+    assert "whether or not an external gate remains" in rr
+    assert "Finished headless burst/triage ACP sessions:" in rr
+    assert "independently of headed milestone PRs or external gates" in rr
+
+    # 3. Hidden git stash list (clone-wide, scoped to attributable WIP) & claimed child-worktree WIP preservation check.
+    for doc in (rr, path_ref, charter):
+        assert "git stash list" in doc, doc
+        assert "claimed child worktrees" in doc, doc
+    for doc in (rr, path_ref):
+        assert "clone-wide" in doc, doc
+        assert "unrelated owners' entries untouched" in doc or "unrelated owners' stash entries untouched" in doc, doc
+    assert "Pre-closeout WIP preservation check:" in path_ref
+    assert "silently discarded on finalize" in path_ref
+    assert "silently discarded on reset or finalize" in rr
+
+    # 4. Tick digest, cheap-tick discipline, and configurable context rollover ceiling.
+    for doc in (skill, charter):
+        assert "fleet_steward_ledger.py tick digest" in doc, doc
+        assert "cross-timezone/same-second deltas" in doc, doc
+        assert "--full" in doc, doc
+        assert "~60%" in doc, doc
+        assert "bounded cheaper sub-agents" in doc, doc
+    assert "Tick digest:" in charter
+    assert "Context rollover ceiling:" in charter
+    assert "context rollover ceiling" in hub
+
+    # 5. Done state reconciled with bounded round-robin concurrency.
+    for doc in (skill, charter, path_ref):
+        assert "bounded round-robin grant" in doc, doc
+        assert "configured concurrency band" in doc, doc
+        assert "host capacity or RAM" in doc, doc
+
+    # 6. Ledger-persisted deduplicated steering alignment & read-only fallback.
+    assert "fleet_steward_ledger.py steer record" in skill
+    assert "steer update" in skill
+    assert "at most one open steer per target and `issue_key`" in skill
+    assert "neither an explicit steering scope nor standing goal-establishment authority" in skill
+    assert "fleet_steward_ledger.py steer record" in steering
+    assert "fleet_steward_ledger.py steer update" in steering
+    assert "**messages sent: none**" in steering
+
+    scenarios = json.loads(_read(SKILL / "assets" / "scenarios.json"))
+    assert {
+        "round-robin-exit-idle-waiting-and-retire-acp",
+        "pre-closeout-hidden-stash-and-child-wip",
+        "cheap-tick-digest-and-context-rollover",
+    } <= {case["id"] for case in scenarios["cases"]}
+

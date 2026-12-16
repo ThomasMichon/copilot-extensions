@@ -20,12 +20,16 @@ Without either, report the proposed steer and **messages sent: none**.
 3. **Still applies.** Re-read the target's latest substantive result. If the
    issue was already corrected or the evidence changed, update or drop the
    steer.
-4. **Deduplicate.** Derive a stable key from target owner plus diagnosed issue.
-   Keep at most one outstanding steer per key. An unchanged issue with a
-   pending or unknown steer is reobserved, not re-sent.
+4. **Deduplicate.** Derive a stable key (`issue_key`) from target owner plus
+   diagnosed issue. Keep at most one outstanding steer per key (in a
+   ledger-backed run, `fleet_steward_ledger.py steer record <worktree_id>
+   --issue-key <key>` enforces at most one `open` steer per target + issue
+   key). An unchanged issue with a pending or unknown steer is reobserved, not
+   re-sent.
 5. **Persist first.** Record the pending steer (key, recipient, evidence,
-   requested next action, expected exit, time) in the supervisory record before
-   the send. If persistence fails, do not send.
+   requested next action, expected exit, time) in the supervisory record (or
+   structured ledger via `fleet_steward_ledger.py steer record`) before the
+   send. If persistence fails, do not send.
 
 ## Sending
 
@@ -39,7 +43,10 @@ Use the bounded steer shape in [interventions](interventions.md#a-bounded-nudge)
 
 ## After sending
 
-Record the actual admission/result returned by the adapter. Keep separate:
+Record the actual admission/result returned by the adapter (in a ledger-backed
+run, via `fleet_steward_ledger.py steer update <id> --msg-id ...
+--delivery-stage ...` and `--status ...` as delivery, consumption, adoption, or
+closure are observed). Keep separate:
 
 | State | Meaning | Not |
 |-------|---------|-----|
