@@ -53,8 +53,8 @@ def _retry_wait_seconds(retry_after: str | None, attempt: int, deadline: float) 
         return None
     if retry_after is not None:
         raw = retry_after.strip()
-        if raw.isdecimal():
-            delay = float(int(raw))
+        if raw.isascii() and raw.isdecimal():
+            delay = float(raw)
         else:
             try:
                 target = parsedate_to_datetime(raw)

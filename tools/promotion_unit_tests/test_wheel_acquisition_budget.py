@@ -221,22 +221,24 @@ def test_transient_http_retry_recovers_respects_retry_after_and_propagates_safe_
     assert chain == [hashlib.sha256(b"https://feed.invalid").hexdigest()]
     assert slept == [0.25, 1.0]
 
-    # 2. Retry-After exceeding the allowed wait cap returns HTTP 429 immediately without retrying early.
-    slept.clear()
-    client_cap = acquisition._Client(
-        limits(max_requests=6), time.monotonic() + 120, ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), {},
-    )
-    cap_calls = 0
+    # 2. Retry-After exceeding the allowed wait cap (including an oversized 400-digit decimal)
+    # returns HTTP 429 immediately without retrying early or raising OverflowError.
+    for raw_header in ("60", "9" * 400):
+        slept.clear()
+        client_cap = acquisition._Client(
+            limits(max_requests=6), time.monotonic() + 120, ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT), {},
+        )
+        cap_calls = 0
 
-    def long_retry_after(request: Request, *, timeout: float) -> object:
-        nonlocal cap_calls
-        cap_calls += 1
-        raise HTTPError(request.full_url, 429, "slow down", cast(Message, {"Retry-After": "60"}), None)
+        def long_retry_after(request: Request, *, timeout: float, _hdr: str = raw_header) -> object:
+            nonlocal cap_calls
+            cap_calls += 1
+            raise HTTPError(request.full_url, 429, "slow down", cast(Message, {"Retry-After": _hdr}), None)
 
-    cast(Any, client_cap.opener).open = long_retry_after
-    with pytest.raises(acquisition.WheelError, match=r"wheel feed request failed \(HTTP 429\)"):
-        client_cap.request("https://feed.invalid/simple/fixture/", feed, None, "application/json", index=True)
-    assert cap_calls == 1 and slept == []
+        cast(Any, client_cap.opener).open = long_retry_after
+        with pytest.raises(acquisition.WheelError, match=r"wheel feed request failed \(HTTP 429\)"):
+            client_cap.request("https://feed.invalid/simple/fixture/", feed, None, "application/json", index=True)
+        assert cap_calls == 1 and slept == []
 
     # 3. Redirects do NOT reset the per-request transient HTTP retry budget.
     client_redir = acquisition._Client(
