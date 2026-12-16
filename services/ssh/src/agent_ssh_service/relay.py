@@ -72,15 +72,49 @@ def write(path: Path, content: bytes) -> None:
             os.unlink(pending)
 
 
+_DENY_FORWARD = "deny.invalid:1"
+
+
+def _row_inbound(row: Document) -> bool:
+    if "effective_inbound" in row:
+        return bool(row["effective_inbound"])
+    return row.get("reverse_port") is not None
+
+
+def _row_outbound(row: Document) -> bool:
+    if "effective_outbound" in row:
+        return bool(row["effective_outbound"])
+    return True
+
+
 def authorization(rows: list[Document]) -> bytes:
     """Never reuse target-login keys as relay credentials or allow session channels."""
-    destinations = [f'permitopen="127.0.0.1:{row["reverse_port"]}"' for row in rows]
+    destinations = []
+    for row in rows:
+        if _row_inbound(row):
+            port = row.get("reverse_port")
+            check(type(port) is int and 1 <= port <= 65535, "inbound-reverse-port-required")
+            destinations.append(f'permitopen="127.0.0.1:{port}"')
     lines = []
     for row in rows:
-        options = [
-            "restrict", "port-forwarding", 'command="/bin/false"',
-            f'permitlisten="127.0.0.1:{row["reverse_port"]}"', *destinations,
-        ]
+        inbound = _row_inbound(row)
+        outbound = _row_outbound(row)
+        if not inbound and not (outbound and destinations):
+            options = ["restrict", 'command="/bin/false"']
+        else:
+            listen = (
+                f'permitlisten="127.0.0.1:{row["reverse_port"]}"'
+                if inbound else f'permitlisten="{_DENY_FORWARD}"'
+            )
+            opens = (
+                destinations
+                if outbound and destinations
+                else [f'permitopen="{_DENY_FORWARD}"']
+            )
+            options = [
+                "restrict", "port-forwarding", 'command="/bin/false"',
+                listen, *opens,
+            ]
         lines.append(",".join(options) + " " + row["relay_public_key"] + "\n")
     return "".join(lines).encode("ascii")
 
@@ -106,6 +140,7 @@ def native_config(selected: Document, root: Path) -> bytes:
         "HostbasedAuthentication no", "GSSAPIAuthentication no", "UsePAM no",
         "PermitRootLogin no", "PermitEmptyPasswords no", "StrictModes yes",
         "AllowTcpForwarding yes", "GatewayPorts no",
+        "PermitListen 127.0.0.1:*", "PermitOpen 127.0.0.1:*",
         "AllowStreamLocalForwarding no", "AllowAgentForwarding no",
         "X11Forwarding no", "PermitTunnel no", "PermitTTY no",
         "PermitUserEnvironment no", "PermitUserRC no", "MaxSessions 0",

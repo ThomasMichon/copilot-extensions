@@ -69,6 +69,7 @@ def test_native_projection_is_forward_only_and_separates_peer_key_roles(config: 
     content = native_config(selected.to_dict()["relay"], tmp_path).decode()
     for expected in (
         "MaxSessions 0", "PermitTTY no", "GatewayPorts no",
+        "PermitListen 127.0.0.1:*", "PermitOpen 127.0.0.1:*",
         "AllowStreamLocalForwarding no", "AllowAgentForwarding no", "UsePAM no",
     ):
         assert expected + "\n" in content
@@ -123,12 +124,72 @@ def test_generation_change_removes_old_relay_key_without_rotating_on_retry(confi
     assert DirectoryStore(ServiceConfig.from_dict(value)).relay_snapshot() == replacement.relay_snapshot()
 
 
-@pytest.mark.parametrize("direction", ["inbound", "outbound"])
-def test_unsupported_native_direction_refuses_instead_of_widening_it(config: ServiceConfig, direction: str) -> None:
+def test_directional_and_client_only_bindings_emit_non_widening_authorization(
+    config: ServiceConfig,
+) -> None:
     value = relay_document(config)
-    value["policy"]["machines"][0][direction] = False
-    with pytest.raises(SSHServiceError, match="bidirectional-policy"):
+    value["policy"]["machines"][0].update(role="client-only", inbound=False, outbound=True)
+    value["bindings"][0]["reverse_port"] = None
+    value["policy"]["machines"][1].update(inbound=True, outbound=False)
+    store = DirectoryStore(ServiceConfig.from_dict(value))
+
+    client_join = {**join(0), "host_key": None}
+    store.enroll("principal-worker-a", client_join)
+    only_client = authorization(store.relay_snapshot()).decode().splitlines()
+    assert only_client == [f'restrict,command="/bin/false" {key(30)}']
+
+    store.enroll("principal-worker-b", join(1))
+    lines = authorization(store.relay_snapshot()).decode().splitlines()
+    assert lines == [
+        'restrict,port-forwarding,command="/bin/false",'
+        'permitlisten="deny.invalid:1",'
+        f'permitopen="127.0.0.1:24002" {key(30)}',
+        'restrict,port-forwarding,command="/bin/false",'
+        'permitlisten="127.0.0.1:24002",'
+        f'permitopen="deny.invalid:1" {key(31)}',
+    ]
+    compiled = "\n".join(lines)
+    assert key(1) not in compiled and key(2) not in compiled
+
+
+def test_outbound_only_binding_with_reverse_port_never_exposes_listen_or_target(
+    config: ServiceConfig,
+) -> None:
+    value = relay_document(config)
+    value["policy"]["machines"][0].update(inbound=False, outbound=True)
+    store = DirectoryStore(ServiceConfig.from_dict(value))
+    store.enroll("principal-worker-a", join(0))
+    store.enroll("principal-worker-b", join(1))
+    lines = authorization(store.relay_snapshot()).decode().splitlines()
+    assert lines == [
+        'restrict,port-forwarding,command="/bin/false",'
+        'permitlisten="deny.invalid:1",'
+        f'permitopen="127.0.0.1:24002" {key(30)}',
+        'restrict,port-forwarding,command="/bin/false",'
+        'permitlisten="127.0.0.1:24002",'
+        f'permitopen="127.0.0.1:24002" {key(31)}',
+    ]
+
+
+def test_inbound_only_binding_still_requires_reverse_port(config: ServiceConfig) -> None:
+    value = relay_document(config)
+    value["policy"]["machines"][0].update(inbound=True, outbound=False)
+    value["bindings"][0]["reverse_port"] = None
+    with pytest.raises(SSHServiceError, match="inbound-reverse-port-required"):
         ServiceConfig.from_dict(value)
+    with pytest.raises(SSHServiceError, match="inbound-reverse-port-required"):
+        authorization([{
+            "effective_inbound": True, "effective_outbound": False,
+            "reverse_port": None, "relay_public_key": key(30),
+        }])
+
+
+def test_authorization_omits_port_forwarding_when_both_directions_disabled() -> None:
+    lines = authorization([{
+        "effective_inbound": False, "effective_outbound": False,
+        "reverse_port": None, "relay_public_key": key(30),
+    }]).decode().splitlines()
+    assert lines == [f'restrict,command="/bin/false" {key(30)}']
 
 
 def test_native_policy_cannot_change_under_the_same_config_revision(config: ServiceConfig) -> None:

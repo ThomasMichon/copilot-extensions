@@ -119,8 +119,8 @@ class ServiceConfig:
                   and decision["controller"] == value["controller"], "controller-mismatch")
             if "relay" in value and decision["state"] == "configured":
                 check(not decision["host_path"], "native-relay-host-mediation-unsupported")
-                check(decision["effective_inbound"] and decision["effective_outbound"],
-                      "native-relay-requires-bidirectional-policy")
+                check(decision["effective_inbound"] or decision["effective_outbound"],
+                      "native-relay-requires-directional-policy")
             port = row["reverse_port"]
             if port is not None:
                 integer(port, "SSH reverse port", minimum=1, maximum=65535)
