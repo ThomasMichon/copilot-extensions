@@ -190,6 +190,19 @@ steps = [
     { id = "provision-with-core", what = "No standalone installer — provisioned by the core flow." },
 ]
 
+[[plugins]]
+name = "agent-pull-requests"
+kind = "library"
+summary = "Canonical author-side and cross-repository pull-request CLI across GitHub, Gitea, and Azure DevOps."
+depends_on = ["agent-worktrees"]
+prereqs = [
+    { name = "python3", min = "3.11", source = "installer" },
+    { name = "gh", source = "installer", notes = "GitHub CLI (authenticated)" },
+]
+steps = [
+    { id = "provision-with-core", what = "No standalone installer — provisioned by the core flow." },
+]
+
 # ── knowledge (skills / instructions only, no build step) ───────────────────
 [[plugins]]
 name = "context-handoff"

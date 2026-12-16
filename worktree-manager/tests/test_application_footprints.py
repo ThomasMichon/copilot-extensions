@@ -1028,3 +1028,74 @@ def test_install_clamps_uv_cache_and_neutralizes_no_cache_and_link_mode(
     expected_cache = str(planned[0].root / "cache" / "uv")
     assert os.path.normcase(env["UV_CACHE_DIR"]) == os.path.normcase(expected_cache)
 
+
+def test_activate_orders_agent_vault_after_agent_worktrees_without_expanding_standalone_plan(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    from worktree_manager.application_install_phase import run_phase
+
+    # Prepared portfolio contains both apps with empty footprint.json dependencies:
+    # selecting agent-vault alone must NOT silently pull agent-worktrees into plan().
+    source = application_set(tmp_path, [
+        ("agent-vault", "0.6.6", []),
+        ("agent-worktrees", "1.48.2", []),
+    ])
+    target = tmp_path / "installed"
+    vault_only = footprints.plan(source, target, selected=("agent-vault",))
+    assert [app.name for app in vault_only] == ["agent-vault"]
+
+    # When both are in the batch, activate MUST finish agent-worktrees before starting agent-vault,
+    # even when agent-vault precedes agent-worktrees alphabetically.
+    both = footprints.plan(source, target)
+    assert [app.name for app in both] == ["agent-vault", "agent-worktrees"]
+    worktrees_done = threading.Event()
+    events: list[str] = []
+
+    def prepare_activate(app: footprints.Application) -> Callable[[], subprocess.CompletedProcess[str]]:
+        def _cb() -> subprocess.CompletedProcess[str]:
+            if app.name == "agent-worktrees":
+                time.sleep(0.05)
+                events.append("agent-worktrees:activate")
+                worktrees_done.set()
+            else:
+                assert worktrees_done.is_set(), "agent-vault started activating before agent-worktrees finished"
+                events.append("agent-vault:activate")
+            return subprocess.CompletedProcess([app.name], 0, "", "")
+        return _cb
+
+    run_phase(both, "activate", prepare_activate)
+    assert events == ["agent-worktrees:activate", "agent-vault:activate"]
+
+    # If agent-worktrees fails activate, agent-vault reports blocked instead of racing.
+    vault_called = False
+
+    def prepare_fail(app: footprints.Application) -> Callable[[], subprocess.CompletedProcess[str]]:
+        def _cb() -> subprocess.CompletedProcess[str]:
+            nonlocal vault_called
+            if app.name == "agent-worktrees":
+                raise subprocess.CalledProcessError(1, ["agent-worktrees"])
+            vault_called = True
+            return subprocess.CompletedProcess([app.name], 0, "", "")
+        return _cb
+
+    capsys.readouterr()
+    with pytest.raises(subprocess.CalledProcessError):
+        run_phase(both, "activate", prepare_fail)
+    assert not vault_called
+    lines = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.strip()]
+    vault_report = next(item for item in lines if item.get("application") == "agent-vault")
+    assert vault_report["outcome"] == "blocked"
+    assert vault_report["dependencies"] == ["agent-worktrees"]
+
+    # During stage, both apps remain unblocked and can stage concurrently.
+    both_entered = threading.Barrier(2, timeout=5.0)
+
+    def prepare_stage(app: footprints.Application) -> Callable[[], subprocess.CompletedProcess[str]]:
+        def _cb() -> subprocess.CompletedProcess[str]:
+            both_entered.wait()
+            return subprocess.CompletedProcess([app.name], 0, "", "")
+        return _cb
+
+    run_phase(both, "stage", prepare_stage)
+
+

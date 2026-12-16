@@ -77,21 +77,36 @@ def _status_monitor(process: ProcessInfo) -> bool:
     return _stem(program) == "agent-worktrees"
 
 
-_BRIDGE_PROGRAM = re.compile(
-    r"run_module\(\s*['\"]agent_bridge['\"]|(?:^|\s)-m\s+agent_bridge\b"
-    r"|[\\/]agent_bridge[\\/]__main__\.py\b",
-    re.IGNORECASE,
-)
-_BRIDGE_START = re.compile(r"\s(?:start|__source-start)(?:\s|$)")
+_BRIDGE_INLINE = re.compile(r"run_module\(\s*['\"]agent_bridge['\"]", re.IGNORECASE)
+_BRIDGE_START = re.compile(r"(?:^|\s)(?:start|__source-start)(?:\s|$)")
+_BRIDGE_START_VERBS = frozenset({"start", "__source-start"})
+_BRIDGE_MAIN = re.compile(r"[\\/]agent_bridge[\\/]__main__\.py$", re.IGNORECASE)
 
 
-def _bridge_daemon(text: str) -> bool:
-    # Bridge carriers serve one bridge session each and end with it; the bridge
-    # daemon itself stops only through its authenticated shutdown endpoint.
-    return (
-        _BRIDGE_PROGRAM.search(text) is not None and _BRIDGE_START.search(text) is not None
-        and re.search(r"\scarrier\b", text) is None
-    )
+def _bridge_daemon(process: ProcessInfo) -> bool:
+    """Whether ``process`` is the Agent Bridge daemon itself (module, console script or inline).
+
+    Bridge carriers serve one bridge session each and end with it; the bridge
+    daemon itself stops only through its authenticated shutdown endpoint.
+    """
+    launch = _launch(process)
+    if launch is None:
+        return False
+    if launch.inline:
+        text = process.cmdline or ""
+        return (
+            _BRIDGE_INLINE.search(text) is not None
+            and _BRIDGE_START.search(text) is not None
+            and re.search(r"(?:^|\s)carrier(?:\s|$)", text) is None
+        )
+    if "carrier" in launch.args or not any(arg in _BRIDGE_START_VERBS for arg in launch.args):
+        return False
+    if launch.module is not None:
+        return launch.module in ("agent_bridge", "agent_bridge.__main__")
+    program = launch.script if launch.script is not None else launch.argv0
+    if _BRIDGE_MAIN.search(program):
+        return True
+    return _stem(program) in ("agent-bridge", "agent_bridge")
 
 
 # Start order; quiesce stops them in reverse.
@@ -120,24 +135,24 @@ RETIRE_ADVICE = (
 
 
 # Holders with no stop verb: the drain waits for each, so the plan says how it ends.
-OPERATOR_STEPS: tuple[tuple[str, Callable[[str], bool], str], ...] = (
+OPERATOR_STEPS: tuple[tuple[str, Callable[[ProcessInfo], bool], str], ...] = (
     (
-        "dispatch-supervisor", _pattern(r"\bagent[_-]dispatch\b.*\bsupervise\b"),
+        "dispatch-supervisor", _on_text(_pattern(r"\bagent[_-]dispatch\b.*\bsupervise\b")),
         "stop the agent-dispatch supervisor (its scheduled task or service) before the drain: "
         "it starts autonomous sessions; activation does not start it, so start it again "
         "after the migration",
     ),
     (
         "picker",
-        _pattern(r"\bworktree_manager\b.*\s--project(?:\s|=)|command-errors\.pyz.*\sresolve\s"),
+        _on_text(_pattern(r"\bworktree_manager\b.*\s--project(?:\s|=)|command-errors\.pyz.*\sresolve\s")),
         "close the Picker window; reopen it after the migration",
     ),
     (
-        "picker-streamer", _pattern(r"agent_worktrees.*\slist\b.*--follow"),
+        "picker-streamer", _on_text(_pattern(r"agent_worktrees.*\slist\b.*--follow")),
         "ends with its Picker window",
     ),
     (
-        "bridge-carrier", _pattern(r"agent[_-]bridge.*\scarrier\b"),
+        "bridge-carrier", _on_text(_pattern(r"agent[_-]bridge.*\scarrier\b")),
         "ends with its bridge session",
     ),
     (
@@ -216,8 +231,7 @@ def state_writers(roots: Iterable[Path]) -> Callable[[ProcessInfo], bool]:
     scoped = list(roots)
 
     def writes(process: ProcessInfo) -> bool:
-        text = _text(process)
-        if _bridge_daemon(text):
+        if _bridge_daemon(process):
             return process.pid in _bridge_pids(scoped)
         found = service_for(process)
         return found is not None and found.app == "agent-index" and process.pid in _index_pids(scoped)
@@ -289,9 +303,8 @@ def classify(
         process, home=home, migrated_roots=migrated_roots, cache=cache, env_reader=env_reader,
     ):
         return {**record, "class": "hosted-session", "advice": HOSTED_ADVICE}
-    text = _text(process)
     for name, matches, advice in OPERATOR_STEPS:
-        if matches(text):
+        if matches(process):
             return {**record, "class": name, "advice": advice}
     return {
         **record, "class": "unclassified",
