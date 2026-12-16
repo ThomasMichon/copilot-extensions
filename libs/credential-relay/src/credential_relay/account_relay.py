@@ -15,6 +15,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 from contextlib import contextmanager
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator
 from typing import Any, Protocol, TypedDict, cast
 
@@ -27,6 +28,7 @@ DESCRIBE_ACTION = "describe-account-relay"
 SOURCE_LEASE_CONTRACT = "credential-relay.account-source-lease/v1"
 SOURCE_LEASE_EXCHANGE = "connection-bound/v1"
 REQUEST_FIELDS = frozenset({"source", "account", "recipient", "host", "action"})
+MAX_AZ_SOURCES = 64
 
 
 class _WindowsLocking(Protocol):
@@ -160,12 +162,24 @@ class AccountRelay:
         if not Path(self.policy_path).is_absolute():
             raise ValueError("absolute policy reference required")
         self._azure_account_verifier = azure_account_verifier
+        self._az_sources: OrderedDict[str, AzLoginSource] = OrderedDict()
         self._server: asyncio.Server | None = None
         self._closing_server: asyncio.Server | None = None
         self._publication: _Publication | None = None
         self._tasks: set[asyncio.Task[None]] = set()
         self._active = False
         self._withdraw_pending = False
+
+    def _az_source_for(self, resource: str) -> AzLoginSource:
+        source = self._az_sources.get(resource)
+        if source is not None:
+            self._az_sources.move_to_end(resource)
+            return source
+        source = AzLoginSource(allowed_resources=[resource])
+        self._az_sources[resource] = source
+        while len(self._az_sources) > MAX_AZ_SOURCES:
+            self._az_sources.popitem(last=False)
+        return source
 
     async def prepare(self) -> None:
         """Reserve an account-only listener without admitting or publishing it."""
@@ -397,7 +411,7 @@ class AccountRelay:
             provider_cfg = providers[grant["provider"]]
             is_azure = provider_cfg["kind"] == "az-login"
             if is_azure:
-                az_source = AzLoginSource(allowed_resources=[provider_cfg["resource"]])
+                az_source = self._az_source_for(provider_cfg["resource"])
                 az_raw = await az_source.resolve(
                     "get-azure-token",
                     {"resource": provider_cfg["resource"], "tenant": provider_cfg["tenant"]},

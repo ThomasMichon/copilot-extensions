@@ -254,3 +254,33 @@ async def test_az_login_relay_boundary_token_lengths_missing_tenant_offset_iso_a
     monkeypatch.setattr(AzLoginSource, "resolve", near_expiry)
     assert await AccountRelay(str(policy_path), azure_account_verifier=slow_verify).resolve(fields, cap) is None
 
+
+@pytest.mark.asyncio
+async def test_account_relay_reuses_bounded_az_login_source_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policy_path, fields, cap = _write_policy(tmp_path)
+    future_expiry = int(time.time()) + 3600
+    seen_sources: list[AzLoginSource] = []
+
+    async def recording_resolve(
+        self: AzLoginSource, action: str, req: dict[str, str], *, timeout: float = 30.0,
+    ) -> str:
+        seen_sources.append(self)
+        return (
+            f"protocol=https\nhost={RESOURCE}\ntoken={LONG_TOKEN}\n"
+            f"tenant={TENANT}\nexpires_on={future_expiry}\n\n"
+        )
+
+    monkeypatch.setattr(AzLoginSource, "resolve", recording_resolve)
+    relay = AccountRelay(str(policy_path))
+    first = await relay.resolve(fields, cap)
+    second = await relay.resolve(fields, cap)
+    assert first is not None and second is not None
+    assert len(seen_sources) == 2 and seen_sources[0] is seen_sources[1]
+
+    # Bound eviction caps retained AzLoginSource instances.
+    for index in range(70):
+        relay._az_source_for(f"https://example-{index}.invalid")
+    assert len(relay._az_sources) == 64
+
