@@ -7,7 +7,8 @@ from typing import Callable
 
 from single_instance_lease.operation import OperationLock, OperationLockedError
 
-from . import core
+from . import authority, core
+from ._directory import create_queue_directory
 
 
 def run_explicit(
@@ -21,14 +22,33 @@ def run_explicit(
 
         require_caller_owned_support()
     root = core._root(root)
-    with core._database(root, create=True):
-        pass
+    spec, runner = core._spec(spec), core._runner(runner)
+    if spec.repair:
+        create_queue_directory(root)
+    else:
+        with core._database(root, create=True):
+            pass
     lock = OperationLock(root / "execution.lock")
     try:
         lock.acquire()
     except OperationLockedError as error:
         raise core.StateError("request-local execution is busy; no request admitted") from error
     try:
+        if spec.repair:
+            from . import _continuation
+
+            if authority.suite_request(spec):
+                try:
+                    refused = authority.refusal(root, spec)
+                except core.StateError:
+                    if authority.guarded(root):
+                        raise
+                    refused = None
+                if refused is not None:
+                    raise core.StateError(refused)
+            _continuation.continue_manual_state(root, custody=lock)
+            with core._database(root, create=True):
+                pass
         core._assert_foundation_clear(root, include_running=True)
         with core._database(root, writable=True) as db:
             db.execute("BEGIN IMMEDIATE")

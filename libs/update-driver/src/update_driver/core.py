@@ -400,11 +400,27 @@ def enqueue(
         spec = _spec(replace(spec, killswitch_path=os.path.abspath(path)))
     if type(coalesce_running) is not bool:
         raise InvalidRequestError("active coalescing must be an explicit boolean")
+    if spec.repair and _exclusive_custody is None:
+        from . import _continuation
+
+        if _continuation.needs_pre_authority_retention(root):
+            _continuation.continue_manual_state(root)
     with authority.submission(root, spec) as spec:
         spec_json, runner_json = _json(_spec_document(spec)), _json(asdict(runner))
         identity = hashlib.sha256((spec_json + "\n" + runner_json).encode()).hexdigest()
         if _exclusive_custody is None:
-            _reconcile_lost_owner(root)
+            if spec.repair:
+                from . import _continuation
+
+                try:
+                    _reconcile_lost_owner(root)
+                except (InterruptedError, StateError):
+                    _continuation.continue_manual_state(root)
+                else:
+                    if _continuation.needs_manual_continuation(root):
+                        _continuation.continue_manual_state(root)
+            else:
+                _reconcile_lost_owner(root)
         else:
             _exclusive_custody.assert_owned()
         _assert_foundation_clear(root, include_running=_exclusive_custody is not None)
@@ -556,7 +572,9 @@ def _reconcile_lost_owner(root: Path) -> None:
                 db.execute("BEGIN IMMEDIATE")
                 _has_fence(db, root)
                 db.execute(
-                    """UPDATE requests SET state='interrupted',error=?,finished_at=?
+                    """UPDATE requests SET state='interrupted',
+                    error=COALESCE(NULLIF(error,''), ?),
+                    finished_at=COALESCE(finished_at, ?)
                     WHERE state='running'""",
                     ("previous owner lost custody; descendant settlement unconfirmed", time.time()),
                 )
