@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import ast
 from collections import Counter
+from collections.abc import Iterator
 import json
 from pathlib import Path
 import re
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
 CENSUS = ROOT / "tools" / "daemon-coverage.json"
@@ -21,6 +23,11 @@ APIS = {
     "uvicorn.run", "HTTPServer", "ThreadingHTTPServer",
     "posix_spawn", "posix_spawnp",
 }
+_PYTHON_API_CANDIDATE = re.compile(
+    "|".join(re.escape(token) for token in sorted(
+        {api.split(".", 1)[0] for api in APIS} | {"getattr"},
+    )),
+)
 SKIP = {
     "tests", "libs", "__pycache__", "node_modules", ".venv", ".test-venvs",
     ".venv-test", "build", "dist", "obj", ".git",
@@ -32,7 +39,7 @@ NATIVE = re.compile(
 )
 
 
-def source_files(root: Path):
+def source_files(root: Path) -> Iterator[Path]:
     import os
 
     for owner in (
@@ -49,72 +56,108 @@ def source_files(root: Path):
                     yield path
 
 
-def python_sites(text: str, filename: str, *, finite: bool = False):
+def python_sites(
+    text: str, filename: str, *, finite: bool = False, collect_functions: bool = True,
+) -> tuple[Counter[tuple[str, str]], dict[str, ast.AST]]:
+    if (
+        not collect_functions and not finite
+        and text.isascii() and _PYTHON_API_CANDIDATE.search(text) is None
+    ):
+        compile(text, filename, "exec", dont_inherit=True)
+        return Counter(), {}
     tree = ast.parse(text, filename=filename)
-    aliases = {}
+    aliases: dict[str, str] = {}
 
-    def api_name(value):
-        if isinstance(value, ast.Attribute):
-            if finite and isinstance(value.value, ast.Name) and value.value.id == "subprocess" and value.attr == "run":
+    def api_name(value: ast.AST) -> str:
+        node_type = type(value)
+        if node_type is ast.Attribute:
+            assert isinstance(value, ast.Attribute)
+            if (
+                finite and type(value.value) is ast.Name
+                and value.value.id == "subprocess" and value.attr == "run"
+            ):
                 return "subprocess.run"
-            if isinstance(value.value, ast.Name) and value.value.id == "uvicorn" and value.attr == "run":
+            if (
+                type(value.value) is ast.Name
+                and value.value.id == "uvicorn" and value.attr == "run"
+            ):
                 return "uvicorn.run"
             return value.attr
-        if isinstance(value, ast.Name):
+        if node_type is ast.Name:
+            assert isinstance(value, ast.Name)
             return aliases.get(value.id, value.id)
         if (
-            isinstance(value, ast.Call) and isinstance(value.func, ast.Name)
+            node_type is ast.Call
+            and isinstance(value, ast.Call)
+            and type(value.func) is ast.Name
             and value.func.id == "getattr" and len(value.args) >= 2
-            and isinstance(value.args[1], ast.Constant) and isinstance(value.args[1].value, str)
+            and type(value.args[1]) is ast.Constant and isinstance(value.args[1].value, str)
         ):
             return value.args[1].value
         return ""
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom):
+
+    assigns: list[ast.Assign] = []
+    calls: list[tuple[str, ast.expr]] = []
+    functions: dict[str, ast.AST] = {}
+    scope: list[str] = []
+
+    def walk_node(node: ast.AST) -> None:
+        node_type = type(node)
+        if node_type is ast.FunctionDef or node_type is ast.AsyncFunctionDef:
+            assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            scope.append(node.name)
+            if collect_functions:
+                functions[".".join(scope)] = node
+            for child in ast.iter_child_nodes(node):
+                walk_node(child)
+            scope.pop()
+            return
+        if node_type is ast.ClassDef:
+            assert isinstance(node, ast.ClassDef)
+            scope.append(node.name)
+            for child in ast.iter_child_nodes(node):
+                walk_node(child)
+            scope.pop()
+            return
+        if node_type is ast.ImportFrom:
+            assert isinstance(node, ast.ImportFrom)
             for alias in node.names:
                 if node.module == "uvicorn" and alias.name == "run":
                     aliases[alias.asname or alias.name] = "uvicorn.run"
                 elif alias.name in APIS:
                     aliases[alias.asname or alias.name] = alias.name
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Assign):
-            name = api_name(node.value)
+            return
+        if node_type is ast.Assign:
+            assert isinstance(node, ast.Assign)
+            assigns.append(node)
+        elif node_type is ast.Call:
+            assert isinstance(node, ast.Call)
+            calls.append((".".join(scope) or "<module>", node.func))
+        for child in ast.iter_child_nodes(node):
+            walk_node(child)
+
+    walk_node(tree)
+    # Resolve chained aliases regardless of declaration order in one file.
+    changed = True
+    while changed and assigns:
+        changed = False
+        for assign in assigns:
+            name = api_name(assign.value)
             if name in APIS:
-                for target in node.targets:
-                    if isinstance(target, ast.Name):
+                for target in assign.targets:
+                    if type(target) is ast.Name and aliases.get(target.id) != name:
                         aliases[target.id] = name
-    sites = Counter()
-    functions = {}
-
-    class Visitor(ast.NodeVisitor):
-        def __init__(self):
-            self.scope = []
-
-        def visit_FunctionDef(self, node):
-            self.scope.append(node.name)
-            functions[".".join(self.scope)] = node
-            self.generic_visit(node)
-            self.scope.pop()
-
-        visit_AsyncFunctionDef = visit_FunctionDef
-
-        def visit_ClassDef(self, node):
-            self.scope.append(node.name)
-            self.generic_visit(node)
-            self.scope.pop()
-
-        def visit_Call(self, node):
-            name = api_name(node.func)
-            if name in APIS or finite and name == "subprocess.run":
-                sites[(".".join(self.scope) or "<module>", name)] += 1
-            self.generic_visit(node)
-
-    Visitor().visit(tree)
+                        changed = True
+    sites: Counter[tuple[str, str]] = Counter()
+    for caller_scope, func in calls:
+        name = api_name(func)
+        if name in APIS or (finite and name == "subprocess.run"):
+            sites[(caller_scope, name)] += 1
     return sites, functions
 
 
-def native_sites(text: str, *, docker: bool = False):
-    sites = Counter()
+def native_sites(text: str, *, docker: bool = False) -> Counter[tuple[str, str]]:
+    sites: Counter[tuple[str, str]] = Counter()
     for line in text.splitlines():
         stripped = line.lstrip()
         if stripped.startswith(("#", "//", "*")):
@@ -146,11 +189,11 @@ def native_sites(text: str, *, docker: bool = False):
     return sites
 
 
-def javascript_sites(text: str):
+def javascript_sites(text: str) -> Counter[tuple[str, str]]:
     text = re.sub(r"/\*.*?\*/|//[^\n]*", "", text, flags=re.DOTALL)
     names = {"spawn", "fork", "createServer", "listen"}
     names.update(re.findall(r"\bspawn\s+as\s+(\w+)", text))
-    sites = Counter()
+    sites: Counter[tuple[str, str]] = Counter()
     for name in names:
         count = len(re.findall(rf"\b{name}\s*\(", text))
         if count:
@@ -177,7 +220,7 @@ def native_executable_text(text: str) -> str:
 
 def admitted(node: ast.AST, service: str, text: str, *, production: bool = False) -> bool:
     """Only executable shared admission counts, never a comment or detach flag."""
-    def admission_import(statement):
+    def admission_import(statement: ast.stmt) -> ast.ImportFrom | None:
         if isinstance(statement, ast.Try):
             if (
                 len(statement.body) != 1 or len(statement.handlers) != 1
@@ -209,9 +252,10 @@ def admitted(node: ast.AST, service: str, text: str, *, production: bool = False
             and statement.module == "agent_procutil.daemon_instances"
         ) else None
 
-    imports = {}
+    imports: dict[str, str] = {}
     module = ast.parse(text)
-    for item in [*module.body, *getattr(node, "body", [])]:
+    node_body: list[ast.stmt] = list(getattr(node, "body", []))
+    for item in [*module.body, *node_body]:
         imported = admission_import(item)
         if imported is not None:
             imports.update({alias.asname or alias.name: alias.name for alias in imported.names})
@@ -223,7 +267,7 @@ def admitted(node: ast.AST, service: str, text: str, *, production: bool = False
                 if isinstance(target, ast.Name):
                     imports.pop(target.id, None)
 
-    def has_source(call):
+    def has_source(call: ast.Call) -> bool:
         return any(
             keyword.arg == "source" and ast.unparse(keyword.value) in {
                 "__file__", "Path(__file__)", "Path(__file__).resolve()",
@@ -232,7 +276,7 @@ def admitted(node: ast.AST, service: str, text: str, *, production: bool = False
             for keyword in call.keywords
         )
 
-    def has_purpose(call):
+    def has_purpose(call: ast.Call) -> bool:
         values = [keyword.value for keyword in call.keywords if keyword.arg == "purpose"]
         if production:
             return len(values) == 1 and isinstance(values[0], ast.Constant) and values[0].value == "production"
@@ -247,7 +291,7 @@ def admitted(node: ast.AST, service: str, text: str, *, production: bool = False
             and has_purpose(candidate)
         ):
             return True
-    body = getattr(node, "body", [])
+    body = node_body
     body = body[1:] if body and isinstance(body[0], ast.Expr) and (
         isinstance(body[0].value, ast.Constant) and isinstance(body[0].value.value, str)
     ) else body
@@ -285,9 +329,10 @@ def admitted(node: ast.AST, service: str, text: str, *, production: bool = False
 def verify(root: Path = ROOT, census_path: Path | None = None) -> list[str]:
     path = census_path or root / "tools" / "daemon-coverage.json"
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
-        prefixes = document["prefixes"]
-        def expand(key):
+        document: dict[str, Any] = json.loads(path.read_text(encoding="utf-8"))
+        prefixes: dict[str, str] = document["prefixes"]
+
+        def expand(key: str) -> str:
             prefix, tail = key.split(":", 1)
             expanded = ("" if prefixes[prefix] == "." else prefixes[prefix] + "/") + tail
             filename = Path(expanded.split("::", 1)[0])
@@ -295,37 +340,41 @@ def verify(root: Path = ROOT, census_path: Path | None = None) -> list[str]:
                 raise ValueError("census sources must remain repository-relative")
             return expanded
 
-        entries = []
+        entries: list[dict[str, Any]] = []
         for classification, sites in document["sites"].items():
             for key, count in sites.items():
                 entries.append({
                     "site": expand(key),
                     "classification": classification, "count": count,
                 })
-        entrypoints = {expand(key): service for key, service in document["entrypoints"].items()}
+        entrypoints: dict[str, str] = {expand(key): service for key, service in document["entrypoints"].items()}
         context_required = {expand(key) for key in document.get("context_required", [])}
-        owners = {
+        owners: dict[str, list[str]] = {
             expand(key): [expand(target) for target in targets]
             for key, targets in document.get("admission_owners", {}).items()
         }
-        native_entries = {
+        native_entries: dict[str, str] = {
             expand(key): service for key, service in document.get("native_entrypoints", {}).items()
         }
     except (OSError, ValueError, KeyError) as error:
         return [f"invalid daemon census: {error}"]
-    problems = []
-    actual = {}
-    functions = {}
-    source_text = {}
+    entrypoint_files = {key.split("::", 1)[0] for key in entrypoints}
+    native_entry_files = set(native_entries)
+    problems: list[str] = []
+    actual: dict[str, int] = {}
+    functions: dict[str, ast.AST] = {}
+    source_text: dict[str, str] = {}
     for file in source_files(root):
         relative = file.relative_to(root).as_posix()
         text = file.read_text(encoding="utf-8-sig")
-        source_text[relative] = text
+        need_functions = relative in entrypoint_files
+        if need_functions or relative in native_entry_files:
+            source_text[relative] = text
         try:
             if file.suffix == ".py":
-                sites, bodies = python_sites(text, relative)
-                functions.update({f"{relative}::{name}": node for name, node in bodies.items()})
-                source_text[relative] = text
+                sites, bodies = python_sites(text, relative, collect_functions=need_functions)
+                if bodies:
+                    functions.update({f"{relative}::{name}": node for name, node in bodies.items()})
             elif file.suffix in {".js", ".mjs", ".ts"}:
                 sites = javascript_sites(text)
             else:
@@ -334,7 +383,7 @@ def verify(root: Path = ROOT, census_path: Path | None = None) -> list[str]:
             problems.append(f"{relative}: cannot verify source: {error}")
             continue
         actual.update({f"{relative}::{name}::{api}": count for (name, api), count in sites.items()})
-    expected = {}
+    expected: dict[str, dict[str, Any]] = {}
     for entry in entries:
         key = entry.get("site", "")
         kind = entry.get("classification")
@@ -388,14 +437,14 @@ def verify(root: Path = ROOT, census_path: Path | None = None) -> list[str]:
             except SyntaxError:
                 problems.append(f"{helper['source']}: invalid shared Python helper source")
                 continue
-            bodies = [
+            helper_bodies = [
                 node for node in tree.body
                 if isinstance(node, ast.FunctionDef) and node.name == helper["entrypoint"]
             ]
-            entrypoint_present = len(bodies) == 1
-            commands = set()
-            for body in bodies:
-                for node in ast.walk(body):
+            entrypoint_present = len(helper_bodies) == 1
+            commands: set[str] = set()
+            for helper_body in helper_bodies:
+                for node in ast.walk(helper_body):
                     if (
                         isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
                         and node.func.attr == "add_parser"
@@ -430,10 +479,12 @@ def verify(root: Path = ROOT, census_path: Path | None = None) -> list[str]:
         except (OSError, SyntaxError) as error:
             problems.append(f"{filename}: cannot verify finite helper: {error}")
             continue
-        commands = {name: count for (name, api), count in sites.items() if api == "subprocess.run"}
+        finite_commands = {
+            name: count for (name, api), count in sites.items() if api == "subprocess.run"
+        }
         if (
             helper.get("classification") not in {"finite-worker", "caller-contained"}
-            or commands != helper.get("commands")
+            or finite_commands != helper.get("commands")
             or any(api != "subprocess.run" for _, api in sites)
         ):
             problems.append(f"{filename}: finite helper command census differs")

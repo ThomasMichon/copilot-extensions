@@ -1,0 +1,114 @@
+"""Focused equivalence contracts for the daemon-coverage scanner fast path."""
+
+from __future__ import annotations
+
+import ast
+import importlib.util
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+SPEC = importlib.util.spec_from_file_location(
+    "promotion_daemon_coverage_guard",
+    Path(__file__).resolve().parents[1] / "check-daemon-coverage.py",
+)
+assert SPEC is not None and SPEC.loader is not None
+GUARD: Any = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(GUARD)
+
+
+def _write_repo(
+    root: Path,
+    files: dict[str, str],
+    *,
+    sites: dict[str, dict[str, int]] | None = None,
+    entrypoints: dict[str, str] | None = None,
+) -> None:
+    for relative, content in files.items():
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+    tools = root / "tools"
+    tools.mkdir(exist_ok=True)
+    census = {
+        "schema": 1,
+        "prefixes": {"s": "services/example/src"},
+        "sites": sites or {},
+        "entrypoints": entrypoints or {},
+        "context_required": list(entrypoints or {}),
+    }
+    (tools / "daemon-coverage.json").write_text(json.dumps(census), encoding="utf-8")
+
+
+def test_unmatched_ascii_file_skips_ast_parse_but_still_rejects_syntax_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_repo(tmp_path, {
+        "services/example/src/plain.py": "def helper(x: int) -> int:\n    return x + 1\n",
+    })
+    parsed: list[str] = []
+    original_parse = ast.parse
+
+    def record_parse(source: str | bytes, filename: str = "<unknown>", *args: Any, **kwargs: Any) -> Any:
+        parsed.append(filename)
+        return original_parse(source, filename, *args, **kwargs)
+
+    monkeypatch.setattr(GUARD.ast, "parse", record_parse)
+    assert GUARD.verify(tmp_path) == []
+    assert parsed == []
+
+    (tmp_path / "services/example/src/plain.py").write_text("def broken(:\n", encoding="utf-8")
+    problems = GUARD.verify(tmp_path)
+    assert any("cannot verify source" in problem for problem in problems)
+    assert parsed == []
+
+
+@pytest.mark.parametrize("body,expected_api", [
+    ("import subprocess\ndef go(argv):\n    getattr(subprocess, '\\x50open')(argv)\n", "Popen"),
+    ("import subprocess\ndef go(argv):\n    getattr(subprocess, 'Po' 'pen')(argv)\n", "Popen"),
+    ("def go(argv):\n    \uff30\uff4f\uff50\uff45\uff4e(argv)\n", "Popen"),
+    ("def go(argv):\n    if False:\n        Popen(argv)\n", "Popen"),
+    (
+        "import subprocess\ndef go(argv):\n    second(argv)\nsecond = first\nfirst = subprocess.Popen\n",
+        "Popen",
+    ),
+], ids=["escaped-getattr", "concat-getattr", "nfkc-non-ascii", "dead-branch", "chained-alias"])
+def test_fast_path_preserves_obfuscated_non_ascii_dead_branch_and_chained_aliases(
+    tmp_path: Path, body: str, expected_api: str,
+) -> None:
+    _write_repo(tmp_path, {"services/example/src/service.py": body})
+    problems = GUARD.verify(tmp_path)
+    assert any(f"::go::{expected_api}: unclassified" in problem for problem in problems)
+
+
+def test_only_declared_entrypoint_files_retain_function_asts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_repo(
+        tmp_path,
+        {
+            "services/example/src/entry.py": (
+                "from agent_procutil.daemon_instances import daemon_entrypoint\n"
+                "@daemon_entrypoint('svc', source=__file__)\n"
+                "def serve() -> None:\n    pass\n"
+            ),
+            "services/example/src/other.py": "def helper(argv):\n    return Popen(argv)\n",
+        },
+        sites={"caller-contained": {"s:other.py::helper::Popen": 1}},
+        entrypoints={"s:entry.py::serve": "svc"},
+    )
+    collect_flags: dict[str, bool] = {}
+    original = GUARD.python_sites
+
+    def spy(text: str, filename: str, *, finite: bool = False, collect_functions: bool = True) -> Any:
+        collect_flags[filename] = collect_functions
+        return original(text, filename, finite=finite, collect_functions=collect_functions)
+
+    monkeypatch.setattr(GUARD, "python_sites", spy)
+    assert GUARD.verify(tmp_path) == []
+    assert collect_flags == {
+        "services/example/src/entry.py": True,
+        "services/example/src/other.py": False,
+    }
