@@ -111,7 +111,10 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     p.add_argument("--dispatch-reservation-key")
     p.add_argument("--dispatch-native-id")
 
-    p = sub.add_parser("push-changes", help="Push worktree changes to remote default branch")
+    p = sub.add_parser(
+        "push-changes",
+        help="Push worktree changes to remote default branch (for PR updates, use agent-pull-requests push)",
+    )
     pr_publication_labels_cli.add_options(p)
     p.add_argument("--rewrite-pr", action="store_true",
                    help="Intentionally publish rewritten owned PR history using its recorded exact head lease")
@@ -147,8 +150,7 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
     p = sub.add_parser(
         "create-pr",
         aliases=["pr-create"],
-        help="Squash worktree commits, create + push a feature branch for a PR "
-        "(pr-create is the pr-* family alias)",
+        help="[Deprecated: use agent-pull-requests create] Squash worktree commits, create + push a feature branch for a PR",
     )
     p.add_argument("worktree_id", nargs="?", default=None)
     p.add_argument("--title", default=None, help="Title for the squashed commit / PR slug")
@@ -558,6 +560,10 @@ def cmd_push_changes(args: argparse.Namespace) -> int:
                 return 1
             return 0
 
+        from . import pr_deprecation
+        pr_deprecation.maybe_warn_push_changes_pr_mode(
+            config, worktree_id, explicit_rewrite=explicit_rewrite,
+        )
         pr_break_glass.last_preview.set(None)
         try:
             success = fin.push_changes(

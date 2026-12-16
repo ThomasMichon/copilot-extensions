@@ -22,23 +22,53 @@ DIGEST_ENV = "AGENT_BRIDGE_PREFERENCE_DIGEST"
 MODE_ENV = "AGENT_BRIDGE_PREFERENCE_MODE"
 TARGET_ENV = "AGENT_BRIDGE_PREFERENCE_TARGET"
 MAX_FRAME = 8192
+# Kept as a self-contained literal tuple because session_host/bundle.py is not
+# packaged into staged .pyz zipapps; test_digest_covers_the_staged_host_role_closure
+# enforces exact parity with bundle._DRIVER_MODULES's Python closure.
 AUTHORITY_MODULES = (
     "agent_remote_driver",
     "agent_remote_driver.winjob",
+    "agent_remote_driver.windows_env",
+    "agent_remote_driver.native_arguments",
+    "agent_remote_driver.mux_creation",
+    "agent_remote_driver.mux_observation_types",
     "agent_remote_driver.session_preferences",
     "agent_remote_driver.preference_attestation",
     "agent_remote_driver.preference_exec",
+    "agent_remote_driver.bridge_extension",
+    "agent_remote_driver.headed",
+    "agent_remote_driver.headed.backend",
+    "agent_remote_driver.headed.staging",
+    "agent_remote_driver.headed.launcher",
+    "agent_remote_driver.headed.native_handoff",
+    "agent_remote_driver.headed.receipt",
+    "agent_remote_driver.headed.recovery",
+    "agent_remote_driver.headed.recovery_codec",
     "agent_remote_driver.session_host",
     "agent_remote_driver.session_host.__main__",
+    "agent_remote_driver.session_host.entry",
+    "agent_remote_driver.session_host.boot_identity",
     "agent_remote_driver.session_host.protocol",
     "agent_remote_driver.session_host.client",
+    "agent_remote_driver.session_host.inspection",
+    "agent_remote_driver.session_host.host_auth",
+    "agent_remote_driver.session_host.host_peer",
+    "agent_remote_driver.session_host.host_shutdown",
+    "agent_remote_driver.session_host.support",
     "agent_remote_driver.session_host.host",
     "agent_remote_driver.session_host.osutil",
-    "agent_remote_driver.session_host.launcher",
     "agent_remote_driver.session_host.preference_spawn",
-    "agent_remote_driver.session_host.receiver_policy",
-    "agent_remote_driver.session_host.legacy_launcher",
+    "agent_remote_driver.session_host.launcher",
+    "agent_remote_driver.session_host.host_state",
+    "agent_remote_driver.session_host.host_custody",
+    "agent_remote_driver.session_host.host_registration",
+    "agent_remote_driver.session_host.launch_v2",
+    "agent_remote_driver.session_host.launch_v2_host",
+    "agent_remote_driver.session_host.strict_json",
     "agent_remote_driver.session_host.startup_admission",
+    "agent_remote_driver.session_host.legacy_launcher",
+    "agent_remote_driver.session_host.receiver_policy",
+    "agent_remote_driver.session_host.child_io",
     "agent_procutil",
 )
 
@@ -51,8 +81,9 @@ def component_digest() -> str:
         spec = find_spec(name)
         if spec is None or spec.loader is None:
             raise RuntimeError("target preference component is unavailable")
-        source = spec.loader.get_source(name)
-        if source is None:
+        get_source = getattr(spec.loader, "get_source", None)
+        source = get_source(name) if callable(get_source) else None
+        if not isinstance(source, str):
             raise RuntimeError("target preference component has no attributable source")
         if name == "agent_remote_driver":
             # Promotion rewrites only this release label, not authority code.
@@ -95,9 +126,11 @@ def target_digest(descriptor: dict[str, str]) -> str:
 def user_uid(user: str) -> int:
     if user.isdecimal():
         return int(user)
+    if sys.platform == "win32":
+        raise RuntimeError("wrapper authority v1 requires a Linux execution space")
     import pwd
 
-    return pwd.getpwnam(user).pw_uid
+    return int(pwd.getpwnam(user).pw_uid)
 
 
 def process_start(pid: int) -> str:
