@@ -6,9 +6,9 @@ import runpy
 import shutil
 import subprocess
 import sys
-from contextlib import nullcontext
+from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import ModuleType
 from typing import TYPE_CHECKING, Any, cast
 
@@ -528,6 +528,84 @@ def _repair_application_engine(
         return _install_repaired_engine_footprint(footprint, environment, deadline=deadline)
 
 
+def _promoted_override_suppressed(environment: dict[str, str], *, home: Path) -> bool:
+    """True when an isolated COPILOT_HOME should not inherit the ambient host override file."""
+    from . import promoted_footprint
+
+    if environment.get(promoted_footprint.OVERRIDE_ENV, "").strip():
+        return False
+    raw_copilot_home = environment.get("COPILOT_HOME", "").strip()
+    if not raw_copilot_home:
+        return False
+    return os.path.normcase(os.path.realpath(Path(raw_copilot_home).expanduser())) != (
+        os.path.normcase(os.path.realpath(home / ".copilot"))
+    )
+
+
+def _promoted_legacy_engine_payload(
+    leased_target: Path, metadata: dict[str, Any], *, deadline: float,
+) -> Path:
+    """Resolve and validate ``agent-worktrees`` inside a leased local-promotion marketplace."""
+    from . import promoted_footprint
+
+    marketplace_dir = promoted_footprint.promoted_marketplace_dir(leased_target, metadata)
+    if (
+        marketplace_dir is None
+        and leased_target.resolve() != Path(metadata["root"]).resolve()
+    ):
+        gen_meta = promoted_footprint.validate_promoted_directory(
+            leased_target, deadline=deadline,
+        )
+        marketplace_dir = promoted_footprint.promoted_marketplace_dir(leased_target, gen_meta)
+    if marketplace_dir is None:
+        raise promoted_footprint.PromotedFootprintError(
+            f"Local promoted footprint lacks a materialized marketplace_dir: {leased_target}"
+        )
+    manifest_file = next(
+        (
+            marketplace_dir / rel
+            for rel in promoted_footprint._MARKETPLACE_JSON_CANDIDATES
+            if (marketplace_dir / rel).exists() or (marketplace_dir / rel).is_symlink()
+        ),
+        None,
+    )
+    if manifest_file is None:
+        raise promoted_footprint.PromotedFootprintError(
+            f"Promoted marketplace is missing marketplace.json: {marketplace_dir}"
+        )
+    parsed = promoted_footprint._read_ordinary_json(manifest_file, label="marketplace.json")
+    plugins = parsed.get("plugins")
+    if not isinstance(plugins, list):
+        raise promoted_footprint.PromotedFootprintError(
+            f"Promoted marketplace.json has invalid plugins list: {manifest_file}"
+        )
+    resolved_market = marketplace_dir.resolve()
+    for entry in plugins:
+        if not isinstance(entry, dict) or entry.get("name") != "agent-worktrees":
+            continue
+        raw_source = entry.get("source")
+        if not isinstance(raw_source, str) or not raw_source:
+            break
+        source_rel = PurePosixPath(raw_source)
+        parts = tuple(part for part in source_rel.parts if part != ".")
+        if source_rel.is_absolute() or any(part == ".." for part in source_rel.parts) or not parts:
+            break
+        plugin_dir = marketplace_dir.joinpath(*parts)
+        promoted_footprint._ordinary(plugin_dir)
+        if not plugin_dir.is_dir() or not plugin_dir.resolve().is_relative_to(resolved_market):
+            break
+        script = plugin_dir / "scripts" / ("install.ps1" if os.name == "nt" else "install.sh")
+        promoted_footprint._ordinary(script)
+        if not script.is_file():
+            raise promoted_footprint.PromotedFootprintError(
+                f"Promoted agent-worktrees payload is missing native installer: {script}"
+            )
+        return plugin_dir.resolve()
+    raise promoted_footprint.PromotedFootprintError(
+        f"Promoted marketplace does not provide an installable agent-worktrees plugin: {marketplace_dir}"
+    )
+
+
 def _repair_installation(
     source: Path, *, runtime_source: ResolvedSource | None = None,
     prepared_source: Any = None,
@@ -538,93 +616,115 @@ def _repair_installation(
         import time
         from . import application_footprints, promoted_footprint
         from .runtime_source_config import RuntimeSource, configured_source, require_marketplace
-        from .runtime_source_prepare import preparer, resolve_leased_promoted_override
         from .runtime_source_update import effective_selection
 
-        if prepared_source is not None and runtime_source is not None:
-            raise ValueError("Engine repair accepts only one explicit source selection")
-        if prepared_source is not None:
-            if environment.get("COPILOT_EXTENSIONS_CONTEXT"):
-                raise ValueError("Prepared-source repair requires an authorized legacy installation")
-        elif runtime_source is None:
-            if (
-                not environment.get("COPILOT_EXTENSIONS_CONTEXT")
-                and application_footprints.install_footprint() == "new"
-            ):
-                tool_path: Path | None
-                try:
-                    tool_path = preparer()
-                except ValueError:
-                    tool_path = None
-                deadline = time.monotonic() + 1800.0
-                with resolve_leased_promoted_override(
-                    tool_path, env=environment, deadline=deadline,
-                ) as leased_override:
+        with ExitStack() as lease_stack:
+            legacy_promoted: tuple[Path, dict[str, Any], Path, float] | None = None
+            if prepared_source is not None and runtime_source is not None:
+                raise ValueError("Engine repair accepts only one explicit source selection")
+            if prepared_source is not None:
+                if environment.get("COPILOT_EXTENSIONS_CONTEXT"):
+                    raise ValueError("Prepared-source repair requires an authorized legacy installation")
+            elif runtime_source is None:
+                is_new_footprint = application_footprints.install_footprint() == "new"
+                if not is_new_footprint:
+                    require_marketplace()
+                if (
+                    not environment.get("COPILOT_EXTENSIONS_CONTEXT")
+                    and not _promoted_override_suppressed(environment, home=Path.home())
+                    and promoted_footprint.resolve_promoted_footprint_override_path(env=environment) is not None
+                ):
+                    from .runtime_source_prepare import preparer, resolve_leased_promoted_override
+
+                    tool_path: Path | None
+                    try:
+                        tool_path = preparer()
+                    except (ValueError, ImportError):
+                        tool_path = None
+                    deadline = time.monotonic() + 1800.0
+                    leased_override = lease_stack.enter_context(
+                        resolve_leased_promoted_override(
+                            tool_path, env=environment, deadline=deadline,
+                        )
+                    )
                     if leased_override is not None and leased_override[1].get("kind") == "local-promotion":
                         folder, metadata, leased_target = leased_override
-                        pinned_env = {**environment, promoted_footprint.OVERRIDE_ENV: str(folder)}
-                        return _repair_local_application_engine(
-                            leased_target,
-                            metadata["manifest"]["source_commit"],
-                            pinned_env,
-                            deadline=deadline,
-                        )
-            require_marketplace()
-        elif effective_selection(configured_source()) != runtime_source.selection:
-            override = promoted_footprint.resolve_promoted_footprint_override(env=environment)
+                        if is_new_footprint:
+                            pinned_env = {**environment, promoted_footprint.OVERRIDE_ENV: str(folder)}
+                            return _repair_local_application_engine(
+                                leased_target,
+                                metadata["manifest"]["source_commit"],
+                                pinned_env,
+                                deadline=deadline,
+                            )
+                        legacy_promoted = (folder, metadata, leased_target, deadline)
+                if is_new_footprint:
+                    require_marketplace()
+            elif effective_selection(configured_source()) != runtime_source.selection:
+                override = promoted_footprint.resolve_promoted_footprint_override(env=environment)
+                if (
+                    override is None
+                    or override[1].get("kind") != "promoted-checkout"
+                    or runtime_source.selection != RuntimeSource("exact", repo=str(override[0]), ref=override[1]["commit"])
+                ):
+                    raise ValueError("Runtime source policy changed before engine repair")
+                environment = {**environment, promoted_footprint.OVERRIDE_ENV: str(override[0])}
             if (
-                override is None
-                or override[1].get("kind") != "promoted-checkout"
-                or runtime_source.selection != RuntimeSource("exact", repo=str(override[0]), ref=override[1]["commit"])
+                runtime_source is not None
+                and not environment.get("COPILOT_EXTENSIONS_CONTEXT")
+                and application_footprints.install_footprint() == "new"
             ):
-                raise ValueError("Runtime source policy changed before engine repair")
-            environment = {**environment, promoted_footprint.OVERRIDE_ENV: str(override[0])}
-        if (
-            runtime_source is not None
-            and not environment.get("COPILOT_EXTENSIONS_CONTEXT")
-            and application_footprints.install_footprint() == "new"
-        ):
-            return _repair_application_engine(runtime_source, environment)
-        refreshed = _refresh_source(
-            source, environment,
-            **({"independent": True} if runtime_source is not None or prepared_source is not None else {}),
-        )
-        expected = refreshed.identity
-        if refreshed.context is not None:
-            environment["COPILOT_EXTENSIONS_CONTEXT"] = refreshed.context
-        selected = _incumbent(source, environment, refreshed.payload)
-        if _identity(selected) != expected:
-            raise RuntimeError("Engine installation/source identity changed during acquisition")
-        artifact = pin = None
-        if runtime_source is not None:
-            from .runtime_source_repair import prepare_engine
-
-            artifact, pin = prepare_engine(runtime_source)
-        current = _incumbent(source, environment, refreshed.payload)
-        if _identity(current) != expected:
-            raise RuntimeError("Engine installation/source identity changed during repair")
-        if runtime_source is not None:
-            current = replace(current, artifact=artifact, source_pin=pin)
-        if prepared_source is not None:
-            prepared_source.validate("agent-worktrees", current.sdk, environment)
-            current = replace(
-                current, artifact=prepared_source.payload, source_pin=prepared_source.identity,
-                source_snapshot=prepared_source.install_source,
+                return _repair_application_engine(runtime_source, environment)
+            refreshed = _refresh_source(
+                source, environment,
+                **({"independent": True} if runtime_source is not None or prepared_source is not None else {}),
             )
-        rc = _invoke(current, "update", environment)
-        if rc:
-            return RepairResult(rc)
-        if not (current.root / "bin").is_dir():
-            raise RuntimeError("Engine update returned success without its runtime bin")
-        if runtime_source is not None:
-            from .runtime_source_repair import verify_engine
+            expected = refreshed.identity
+            if refreshed.context is not None:
+                environment["COPILOT_EXTENSIONS_CONTEXT"] = refreshed.context
+                legacy_promoted = None
+            legacy_promoted_artifact: Path | None = None
+            if legacy_promoted is not None:
+                folder, metadata, leased_target, deadline = legacy_promoted
+                legacy_promoted_artifact = _promoted_legacy_engine_payload(
+                    leased_target, metadata, deadline=deadline,
+                )
+                environment = {**environment, promoted_footprint.OVERRIDE_ENV: str(folder)}
+            selected = _incumbent(source, environment, refreshed.payload)
+            if _identity(selected) != expected:
+                raise RuntimeError("Engine installation/source identity changed during acquisition")
+            artifact = pin = None
+            if runtime_source is not None:
+                from .runtime_source_repair import prepare_engine
 
-            verify_engine(current.root, current.source_pin)
-        if prepared_source is not None and prepared_source.deployed_version(
-            current.root, current.sdk,
-        ) != prepared_source.version:
-            raise ValueError("Engine repair did not select its complete native source generation")
-        return RepairResult(0, environment)
+                artifact, pin = prepare_engine(runtime_source)
+            current = _incumbent(source, environment, refreshed.payload)
+            if _identity(current) != expected:
+                raise RuntimeError("Engine installation/source identity changed during repair")
+            if runtime_source is not None:
+                current = replace(current, artifact=artifact, source_pin=pin)
+            elif legacy_promoted_artifact is not None:
+                current = replace(current, artifact=legacy_promoted_artifact)
+            if prepared_source is not None:
+                prepared_source.validate("agent-worktrees", current.sdk, environment)
+                current = replace(
+                    current, artifact=prepared_source.payload, source_pin=prepared_source.identity,
+                    source_snapshot=prepared_source.install_source,
+                )
+            rc = _invoke(current, "update", environment)
+            if rc:
+                return RepairResult(rc)
+            if not (current.root / "bin").is_dir():
+                raise RuntimeError("Engine update returned success without its runtime bin")
+            if runtime_source is not None:
+                from .runtime_source_repair import verify_engine
+
+                verify_engine(current.root, current.source_pin)
+            if prepared_source is not None and prepared_source.deployed_version(
+                current.root, current.sdk,
+            ) != prepared_source.version:
+                raise ValueError("Engine repair did not select its complete native source generation")
+            return RepairResult(0, environment)
     except (OSError, ValueError, RuntimeError, ImportError, SyntaxError) as error:
         message = f"Engine repair refused: {error}"
         human = current_operation() if HumanOperation else None
