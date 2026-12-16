@@ -462,6 +462,24 @@ def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
         assert diag is not None
         assert diag["reason"] == "runtime-freshness-unavailable"
 
+    # 4. Damaged slot missing its .venv Python interpreter must fail closed.
+    import os
+
+    damaged_home = tmp_path / "damaged-venv"
+    d_root, d_slot, _d_rs = _write_promoted_app_slot(
+        damaged_home, "agent-codespaces", "0.8.41-dev1",
+    )
+    interp = (
+        d_root / "versions" / d_slot / ".venv"
+        / ("Scripts" if os.name == "nt" else "bin")
+        / ("python.exe" if os.name == "nt" else "python")
+    )
+    interp.unlink()
+    assert reconcile.runtime_deployed_version("agent-codespaces", root=d_root) is None
+    _snap, diag = check_runtime_freshness("agent-codespaces", payload, d_root)
+    assert diag is not None
+    assert diag["reason"] == "runtime-freshness-unavailable"
+
 
 def test_plan_pre_launch_never_schedules_legacy_installer_for_promoted_agent_worktrees(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

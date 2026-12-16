@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import stat
 from collections.abc import Mapping
@@ -112,6 +113,15 @@ def application_deployed_slot_manifest(plugin: str, root: Path) -> dict[str, Any
     if complete_bytes is None:
         raise ValueError("The selected application slot is incomplete")
     marker = _parse_json_object(complete_bytes, ".install-complete.json")
+    venv_dir = slot_dir / ".venv"
+    venv_bin = venv_dir / ("Scripts" if os.name == "nt" else "bin")
+    interpreter = venv_bin / ("python.exe" if os.name == "nt" else "python")
+    if (
+        not _require_ordinary_dir(venv_dir)
+        or not _require_ordinary_dir(venv_bin)
+        or not interpreter.is_file()
+    ):
+        raise ValueError("The selected application slot interpreter is missing")
     app = _parse_json_object(app_bytes, "application.json")
     if app.get("name") != plugin:
         raise ValueError("The selected application declaration names another runtime")
