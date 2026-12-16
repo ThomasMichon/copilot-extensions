@@ -95,63 +95,17 @@ _DRY_RUN_VERBS = frozenset({
 _HELP = frozenset({"-h", "--help"})
 
 
-def _os_account_profile() -> Path | None:
-    """Resolve the OS account profile without honoring HOME/USERPROFILE env vars."""
-    if os.name == "nt":
-        try:
-            import ctypes
-            from ctypes import wintypes
-            import uuid
-
-            win_dll: Any = getattr(ctypes, "WinDLL")
-            shell = win_dll("shell32", use_last_error=True)
-            ole = win_dll("ole32")
-            shell.SHGetKnownFolderPath.argtypes = [
-                ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(wintypes.LPWSTR),
-            ]
-            shell.SHGetKnownFolderPath.restype = ctypes.c_long
-            ole.CoTaskMemFree.argtypes = [ctypes.c_void_p]
-            # FOLDERID_Profile ({5E6C858F-0E22-4760-9AFE-EA3317B67173})
-            identifier = ctypes.create_string_buffer(
-                uuid.UUID("5e6c858f-0e22-4760-9afe-ea3317b67173").bytes_le,
-            )
-            result = wintypes.LPWSTR()
-            error = shell.SHGetKnownFolderPath(identifier, 0, None, ctypes.byref(result))
-            try:
-                if error or not result.value:
-                    return None
-                profile = Path(result.value)
-                return profile if profile.is_absolute() else None
-            finally:
-                ole.CoTaskMemFree(ctypes.cast(result, ctypes.c_void_p))
-        except Exception:
-            return None
-    try:
-        import pwd
-
-        get_uid: Any = getattr(os, "getuid")
-        get_pwuid: Any = getattr(pwd, "getpwuid")
-        value = str(get_pwuid(get_uid()).pw_dir)
-        profile = Path(value)
-        return profile if value and profile.is_absolute() else None
-    except Exception:
-        return None
-
-
 def _versioned_slot(environment: Path) -> Path | None:
     """Return ``<root>/versions/<version>`` when running inside a versioned venv."""
-    base = Path(sys.base_prefix).resolve()
     slot = environment.parent if environment.name == ".venv" else environment
-    if (
-        environment == base
-        or slot.parent.name != "versions"
-        or slot.parent.parent == slot.parent
-    ):
+    if slot.parent.name != "versions" or slot.parent.parent == slot.parent:
         return None
     return slot
 
 
-def _has_verified_deploy_manifest(root: Path, slot: Path) -> bool:
+def _has_verified_deploy_manifest(
+    root: Path, *, expected_env: Path, expected_slot: Path | None = None,
+) -> bool:
     from process_telemetry.command_config import read_object
 
     try:
@@ -177,8 +131,10 @@ def _has_verified_deploy_manifest(root: Path, slot: Path) -> bool:
         resolved_venv = venv_path.resolve()
     except OSError:
         return False
+    if expected_slot is None:
+        return resolved_venv == expected_env
     manifest_slot = resolved_venv.parent if resolved_venv.name == ".venv" else resolved_venv
-    return manifest_slot == slot
+    return manifest_slot == expected_slot
 
 
 def _has_verified_application_install(slot: Path) -> bool:
@@ -198,7 +154,7 @@ def _has_verified_application_install(slot: Path) -> bool:
     return type(application) is dict and application.get("name") == SOURCE
 
 
-def _verify_legacy_slot_root(slot: Path) -> Path | None:
+def _verify_legacy_slot_root(slot: Path, *, environment: Path) -> Path | None:
     """Return ``<root>`` only when installer metadata binds ``agent-pull-requests`` to ``slot``."""
     root = slot.parent.parent
     try:
@@ -207,7 +163,10 @@ def _verify_legacy_slot_root(slot: Path) -> Path | None:
         marker = read_object(slot / ".install-complete.json", 16384)
         if type(marker) is not dict or marker.get("version") != slot.name:
             return None
-        if _has_verified_deploy_manifest(root, slot) or _has_verified_application_install(slot):
+        if (
+            _has_verified_deploy_manifest(root, expected_env=environment, expected_slot=slot)
+            or _has_verified_application_install(slot)
+        ):
             return root
     except Exception:
         return None
@@ -215,23 +174,34 @@ def _verify_legacy_slot_root(slot: Path) -> Path | None:
 
 
 def install_dir() -> Path | None:
-    """Legacy owner-local admission directory for the executing installation.
+    """Legacy owner-local admission directory for a verified executing installation.
 
-    When executing inside a versioned venv (``<root>/versions/<version>`` or
-    ``<root>/versions/<version>/.venv``), returns ``<root>`` only if installer
-    metadata (``.install-complete.json`` plus ``deploy-manifest.json`` or
-    source-application ``install-success.json`` + ``application.json``) binds
-    ``agent-pull-requests`` to that slot; an unverified versioned slot returns
-    ``None`` (skipping telemetry rather than falling back to the default
-    profile). Outside a versioned venv, resolves
-    ``<os_profile>/.agent-pull-requests`` from the OS account profile (never
-    honoring ``HOME`` / ``USERPROFILE``), or ``None`` if unavailable.
+    Returns ``<root>`` only when the executing interpreter is bound to a
+    verified ``agent-pull-requests`` installation:
+
+    - a versioned slot (``<root>/versions/<version>`` or ``.../.venv``) whose
+      ``.install-complete.json`` plus ``deploy-manifest.json`` (matching the
+      slot) or source-application ``install-success.json`` + ``application.json``
+      binds ``agent-pull-requests`` to that slot, or
+    - an unversioned ``<root>/.venv`` whose ``<root>/deploy-manifest.json``
+      binds ``agent-pull-requests`` directly to that environment.
+
+    Unbound interpreters (source checkouts, unrelated virtual environments,
+    unverified slots) return ``None`` rather than reading an ambient profile
+    policy.
     """
-    slot = _versioned_slot(Path(sys.prefix).resolve())
+    environment = Path(sys.prefix).resolve()
+    base = Path(sys.base_prefix).resolve()
+    if environment == base:
+        return None
+    slot = _versioned_slot(environment)
     if slot is not None:
-        return _verify_legacy_slot_root(slot)
-    profile = _os_account_profile()
-    return None if profile is None else profile / ".agent-pull-requests"
+        return _verify_legacy_slot_root(slot, environment=environment)
+    if environment.name == ".venv" and environment.parent != environment:
+        root = environment.parent
+        if _has_verified_deploy_manifest(root, expected_env=environment):
+            return root
+    return None
 
 
 def note_validated_invocation(invocation: Any) -> None:

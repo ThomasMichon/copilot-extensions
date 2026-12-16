@@ -9,16 +9,16 @@ It does not install a receiver, observability SDK or service.
 ## Admission
 
 Managed installations read `consumer-telemetry.json` from their validated
-installation state root; legacy runs read `consumer-telemetry.json` from the
-executing legacy installation root (the custom `--install-dir` / `-InstallDir`
-root when installer metadata — `.install-complete.json` plus either
-`deploy-manifest.json` or source-application `install-success.json` +
-`application.json` — binds `agent-pull-requests` to the running versioned
-slot, or `<os-account-profile>/.agent-pull-requests/` from the OS account
-profile — ignoring `HOME` / `USERPROFILE` — outside a versioned slot). An
-unverified versioned slot, an invalid explicit managed context such as
-`COPILOT_EXTENSIONS_CONTEXT`, or an unavailable OS account profile skips
-telemetry rather than falling back to the default profile:
+installation state root; legacy installations read `consumer-telemetry.json`
+from the executing installation root only when installer metadata binds the
+running interpreter to `agent-pull-requests` (a versioned slot with
+`.install-complete.json` plus either `deploy-manifest.json` matching that slot
+or source-application `install-success.json` + `application.json`, or an
+unversioned `<root>/.venv` matched directly by `<root>/deploy-manifest.json`).
+Unbound interpreters (source checkouts, unrelated virtual environments,
+unverified slots) or an invalid explicit managed context such as
+`COPILOT_EXTENSIONS_CONTEXT` skip telemetry rather than reading an ambient
+profile policy:
 
 ```json
 {"schema_version": 1, "root": "/absolute/approved/harness"}

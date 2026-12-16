@@ -507,7 +507,8 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
     base_prefix.mkdir()
 
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
-    monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: default_home)
+    monkeypatch.setenv("HOME", str(default_home))
+    monkeypatch.setenv("USERPROFILE", str(default_home))
     monkeypatch.setattr(sys, "prefix", str(custom_slot))
     monkeypatch.setattr(sys, "base_prefix", str(base_prefix))
 
@@ -626,24 +627,34 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
     assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
     assert _readback(default_harness) == []
 
-    # 3. Non-venv base interpreter under versions/ (e.g. pyenv) uses OS account profile.
-    monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: default_home)
+    # 3. Verified unversioned `<root>/.venv` install uses its own policy; an unverified
+    # `.venv` (e.g. a source checkout's `.venv`) or base interpreter returns `None`.
+    legacy_root = tmp_path / "unversioned-install"
+    legacy_venv = legacy_root / ".venv"
+    legacy_venv.mkdir(parents=True)
+    monkeypatch.setattr(sys, "prefix", str(legacy_venv))
+    monkeypatch.setattr(sys, "base_prefix", str(base_prefix))
+    assert consumer_telemetry.install_dir() is None
+
+    (legacy_root / "deploy-manifest.json").write_text(json.dumps({
+        "service": "agent-pull-requests",
+        "source": {"plugin": "agent-pull-requests"},
+        "venv": str(legacy_venv.resolve()),
+    }), encoding="utf-8")
+    assert consumer_telemetry.install_dir() == legacy_root.resolve()
+
+    # Non-venv base interpreter (sys.prefix == sys.base_prefix) returns `None`.
     monkeypatch.setattr(sys, "prefix", str(custom_slot))
     monkeypatch.setattr(sys, "base_prefix", str(custom_slot))
-    assert consumer_telemetry.install_dir() == default_install
-
-    # 4. Unavailable OS account profile skips telemetry instead of honoring HOME/USERPROFILE.
-    monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: None)
     assert consumer_telemetry.install_dir() is None
     assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
     assert _readback(default_harness) == []
 
 
-def test_redirected_home_or_userprofile_env_cannot_change_admission(
+def test_unbound_checkout_and_redirected_profile_cannot_admit_telemetry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from process_telemetry import finite_owner
-    from process_telemetry.emission import LEGACY
 
     fake_home = tmp_path / "redirected-home"
     fake_install = fake_home / ".agent-pull-requests"
@@ -660,32 +671,26 @@ def test_redirected_home_or_userprofile_env_cannot_change_admission(
         "schema_version": 1, "root": str(fake_harness),
     }), encoding="utf-8")
 
-    # Simulate running outside a recognized versioned slot with HOME/USERPROFILE redirected.
-    outside = tmp_path / "plain-env"
-    outside.mkdir()
+    # Source checkout `.venv` and plain interpreter must never read any ambient policy.
+    checkout_venv = tmp_path / "source-checkout" / ".venv"
+    checkout_venv.mkdir(parents=True)
+    base_prefix = tmp_path / "base-python"
+    base_prefix.mkdir()
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("USERPROFILE", str(fake_home))
     monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(fake_install))
-    monkeypatch.setattr(sys, "prefix", str(outside))
-    monkeypatch.setattr(sys, "base_prefix", str(outside))
 
-    # Stub policy loading so real profile resolution runs without touching host policy.
     looked_up: list[Path] = []
+    monkeypatch.setattr(finite_owner, "load_policy", lambda d: looked_up.append(Path(d)))
 
-    def _stub_load_policy(directory: Path) -> Any:
-        looked_up.append(Path(directory))
-        return LEGACY
+    for prefix, base in ((checkout_venv, base_prefix), (base_prefix, base_prefix)):
+        monkeypatch.setattr(sys, "prefix", str(prefix))
+        monkeypatch.setattr(sys, "base_prefix", str(base))
+        assert consumer_telemetry.install_dir() is None
+        assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
 
-    monkeypatch.setattr(finite_owner, "load_policy", _stub_load_policy)
-
-    resolved = consumer_telemetry.install_dir()
-    assert resolved != fake_install
-    if resolved is not None:
-        assert resolved.resolve() != fake_install.resolve()
-    assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
-    assert looked_up == ([resolved] if resolved is not None else [])
-    assert all(path.resolve() != fake_install.resolve() for path in looked_up)
+    assert looked_up == []
     assert _readback(fake_harness) == []
 
 
