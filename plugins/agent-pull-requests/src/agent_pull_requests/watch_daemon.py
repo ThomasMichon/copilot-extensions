@@ -148,6 +148,7 @@ class WatchDaemon:
         self._dynamic = DynamicSubscriptionStore(
             state_root=state_root if state_root is not None else (state_dir() if persist else None),
             persist=persist,
+            before_write=self._check_dynamic_write_guards,
         )
         self._fetch = fetch
         self._native_fetch = native_fetch
@@ -278,6 +279,17 @@ class WatchDaemon:
     def _check_guard(guard: Callable[[], None] | None) -> None:
         if guard is not None and guard() is not None:
             raise PermissionError("watch source guard validation did not complete")
+
+    def _check_dynamic_write_guards(self) -> None:
+        if self._persistence_guard is None and self._effect_guard is None:
+            return
+        try:
+            self._check_guard(self._effect_guard)
+            self._check_guard(self._persistence_guard)
+        except Exception:
+            if self._guarded_storage:
+                self._refuse_guarded_work()
+            raise
 
     def _before_notify(self) -> None:
         if self._persistence_guard is None and self._effect_guard is None:
@@ -871,7 +883,7 @@ class WatchDaemon:
                             protocol=key.protocol,
                             api_base=key.api_base,
                         )
-                    except OSError:
+                    except (OSError, PermissionError):
                         self._persistence_error = "dynamic_state_write_failed"
                 try:
                     with self._persist_lock:

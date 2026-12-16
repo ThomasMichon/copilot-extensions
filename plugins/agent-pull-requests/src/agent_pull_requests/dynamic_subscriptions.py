@@ -25,7 +25,7 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -89,25 +89,28 @@ def _validate_scope(raw: object) -> Scope:
 
 
 def _normalize_api_base(raw: object) -> str:
-    """Normalize scheme/host case while preserving case-sensitive URL path segments."""
+    """Normalize scheme/host case while preserving URL path case and rejecting credentials."""
     if not isinstance(raw, str):
         return ""
     stripped = raw.strip().rstrip("/")
     if not stripped:
         return ""
     if "://" not in stripped:
+        if "@" in stripped:
+            raise ValueError("api_base must not contain embedded credentials")
         return stripped
     parsed = urlsplit(stripped)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("api_base must not contain embedded credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("api_base must not contain query or fragment")
     scheme = parsed.scheme.lower()
     host = (parsed.hostname or "").lower()
     if ":" in host and not host.startswith("["):
         host = f"[{host}]"
     netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
-    if parsed.username is not None:
-        auth = parsed.username if parsed.password is None else f"{parsed.username}:{parsed.password}"
-        netloc = f"{auth}@{netloc}"
     path = parsed.path.rstrip("/")
-    return urlunsplit((scheme, netloc, path, parsed.query, parsed.fragment))
+    return urlunsplit((scheme, netloc, path, "", ""))
 
 
 def _validate_bound(value: object, *, label: str, minimum: int, maximum: int) -> int:
@@ -258,9 +261,10 @@ class DynamicSubscription:
         subscriber_id = raw.get("subscriber_id")
         if not isinstance(subscriber_id, str) or not subscriber_id.strip():
             raise ValueError("invalid subscriber_id")
-        api_base = raw.get("api_base", "")
-        if not isinstance(api_base, str):
+        api_base_raw = raw.get("api_base", "")
+        if not isinstance(api_base_raw, str):
             raise ValueError("invalid api_base")
+        api_base = _normalize_api_base(api_base_raw)
         filter_intent, filter_revision = _validate_filter_intent(raw.get("filter_intent"))
         state_raw = raw.get("state", "active")
         if state_raw not in _VALID_STATES:
@@ -380,10 +384,17 @@ def _interprocess_lock(lock_path: Path, *, timeout: float = 5.0) -> Iterator[Non
 class DynamicSubscriptionStore:
     """Thread-safe, inter-process-locked 3-tier dynamic subscription manager."""
 
-    def __init__(self, *, state_root: Path | None = None, persist: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        state_root: Path | None = None,
+        persist: bool = True,
+        before_write: Callable[[], None] | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self._state_root = state_root
         self._persist = persist
+        self._before_write = before_write
         self._subscriptions: dict[str, DynamicSubscription] = {}
         if persist and state_root is not None:
             with self._lock:
@@ -441,6 +452,8 @@ class DynamicSubscriptionStore:
         self._subscriptions = loaded
 
     def _save_locked(self) -> None:
+        if self._before_write is not None:
+            self._before_write()
         if not self._persist:
             return
         path = self._state_path()

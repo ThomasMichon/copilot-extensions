@@ -25,7 +25,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 from agent_procutil import no_window_kwargs
@@ -77,12 +77,35 @@ class ResolvedRepoConfig:
             "repo": self.repo,
             "protocol": self.protocol,
             "perspective": self.perspective,
-            "api_base": self.api_base,
+            "api_base": _validate_api_base(self.api_base),
             "project": self.project,
             "default_branch": self.default_branch,
             "reviewer": self.reviewer,
             "source": self.source,
         }
+
+
+def _validate_api_base(raw: str) -> str:
+    """Reject credential-bearing URLs and normalize scheme/host while preserving path case."""
+    stripped = raw.strip().rstrip("/")
+    if not stripped:
+        return ""
+    if "://" not in stripped:
+        if "@" in stripped:
+            raise ValueError("api_base must not contain embedded credentials")
+        return stripped
+    parsed = urlsplit(stripped)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("api_base must not contain embedded credentials")
+    if parsed.query or parsed.fragment:
+        raise ValueError("api_base must not contain query or fragment")
+    scheme = parsed.scheme.lower()
+    host = (parsed.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    path = parsed.path.rstrip("/")
+    return urlunsplit((scheme, netloc, path, "", ""))
 
 
 def normalize_protocol(raw: object) -> Protocol | None:
@@ -390,29 +413,75 @@ def _load_project_config(project_dir: Path) -> dict[str, Any]:
     return merged
 
 
-def _resolve_worktrees_root(home: Path, worktrees_home: Path | None) -> Path:
-    """Resolve installation-scoped Worktrees registry root before falling back to legacy home."""
+def _resolve_worktrees_root(home: Path, worktrees_home: Path | None) -> tuple[Path, str]:
+    """Resolve ``(registry_root, mode)`` for cell, app-footprint, or legacy execution.
+
+    - Managed cell (``COPILOT_EXTENSIONS_CONTEXT``): sibling ``<cell>/plugins/agent-worktrees``
+      (matching ``registry_paths.registry_root()``), mode ``"cell"``.
+    - App footprint (``<suite>/apps/agent-worktrees``): mode ``"app"``.
+    - Legacy: ``~/.agent-worktrees`` (or explicit ``worktrees_home`` / ``AGENT_WORKTREES_HOME``).
+    """
     if worktrees_home is not None:
-        return worktrees_home
+        if worktrees_home.name == "agent-worktrees" and worktrees_home.parent.name == "plugins":
+            return worktrees_home, "cell"
+        if worktrees_home.name == "agent-worktrees" and worktrees_home.parent.name == "apps":
+            return worktrees_home, "app"
+        return worktrees_home, "legacy"
     env_wt = os.environ.get("AGENT_WORKTREES_HOME", "").strip()
     if env_wt:
-        return Path(os.path.abspath(env_wt))
+        resolved = Path(os.path.abspath(env_wt))
+        if resolved.name == "agent-worktrees" and resolved.parent.name == "plugins":
+            return resolved, "cell"
+        if resolved.name == "agent-worktrees" and resolved.parent.name == "apps":
+            return resolved, "app"
+        return resolved, "legacy"
     context_raw = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "").strip()
     if context_raw:
         ctx_path = Path(context_raw)
-        # Managed cell layout: <cell>/plugins/<plugin>/install.json -> <cell>/plugins/agent-worktrees/state
+        # Managed cell layout: <cell>/plugins/<plugin>/install.json -> <cell>/plugins/agent-worktrees
         if ctx_path.is_absolute() and ctx_path.parent.parent.name == "plugins":
-            sibling_state = ctx_path.parent.parent / "agent-worktrees" / "state"
-            if sibling_state.is_dir():
-                return sibling_state
-    return home / ".agent-worktrees"
+            sibling_root = ctx_path.parent.parent / "agent-worktrees"
+            if sibling_root.is_dir():
+                return sibling_root, "cell"
+    return home / ".agent-worktrees", "legacy"
 
 
-def _project_config_dir(name: str, *, home: Path, worktrees_home: Path) -> Path:
-    """Prefer installation-scoped project config directory, falling back to legacy ``~/.<name>``."""
-    scoped = worktrees_home / "projects" / name
-    if scoped.is_dir():
-        return scoped
+def _project_config_dir(
+    name: str, *, home: Path, worktrees_home: Path, mode: str,
+) -> Path | None:
+    """Resolve canonical project override directory for cell, app-footprint, or legacy mode.
+
+    In managed cell or app-footprint mode, never falls back to stale legacy ``~/.<name>``.
+    """
+    if mode == "cell":
+        cell_root = worktrees_home.parent.parent
+        repos_root = cell_root / "repos"
+        if not repos_root.is_dir():
+            return None
+        try:
+            candidates = sorted(p for p in repos_root.iterdir() if p.is_dir())
+        except OSError:
+            return None
+        for repo_dir in candidates:
+            state_dir = repo_dir / "agent-worktrees"
+            if not state_dir.is_dir():
+                continue
+            receipt_file = repo_dir / "repository.json"
+            if receipt_file.is_file():
+                try:
+                    import json
+
+                    receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+                except (OSError, UnicodeError, ValueError):
+                    receipt = None
+                if isinstance(receipt, dict) and str(receipt.get("project") or "").casefold() == name.casefold():
+                    return state_dir
+            if repo_dir.name.casefold() == name.casefold():
+                return state_dir
+        return None
+    if mode == "app":
+        suite_root = worktrees_home.parent.parent
+        return suite_root / "repos" / name
     return home / f".{name}"
 
 
@@ -474,6 +543,7 @@ def _match_registered_repo(
     *,
     home: Path,
     worktrees_home: Path,
+    mode: str,
     project: str | None,
     gitea_hosts: frozenset[str],
     platform: str,
@@ -487,9 +557,8 @@ def _match_registered_repo(
     best: tuple[int, str, Path | None, str, str] | None = None
 
     for name, meta in _iter_registered_repos(worktrees_home):
-        proj_cfg = _load_project_config(
-            _project_config_dir(name, home=home, worktrees_home=worktrees_home),
-        )
+        proj_dir = _project_config_dir(name, home=home, worktrees_home=worktrees_home, mode=mode)
+        proj_cfg = _load_project_config(proj_dir) if proj_dir is not None else {}
         machine_repo = _repo_override_block(proj_cfg, repo=repo, project_name=name)
 
         anchor: Path | None = None
@@ -531,9 +600,8 @@ def _match_registered_repo(
     if best is not None:
         return best[1], best[2], best[3], best[4]
     if project:
-        proj_cfg = _load_project_config(
-            _project_config_dir(project, home=home, worktrees_home=worktrees_home),
-        )
+        proj_dir = _project_config_dir(project, home=home, worktrees_home=worktrees_home, mode=mode)
+        proj_cfg = _load_project_config(proj_dir) if proj_dir is not None else {}
         machine_repo = _repo_override_block(proj_cfg, repo=repo, project_name=project)
         anchor_raw = machine_repo.get("anchor") or proj_cfg.get("anchor")
         anchor = Path(str(anchor_raw)).expanduser() if isinstance(anchor_raw, str) and anchor_raw else None
@@ -580,7 +648,7 @@ def resolve_repo_config(
     Never invokes ``agent-worktrees`` subprocesses or falls back to deprecated PR commands.
     """
     resolved_home = _home_dir(home)
-    wt_home = _resolve_worktrees_root(resolved_home, worktrees_home)
+    wt_home, wt_mode = _resolve_worktrees_root(resolved_home, worktrees_home)
     global_cfg = _load_project_config(wt_home)
     gitea_hosts = _known_gitea_hosts(global_cfg)
 
@@ -600,17 +668,17 @@ def resolve_repo_config(
         effective_repo,
         home=resolved_home,
         worktrees_home=wt_home,
+        mode=wt_mode,
         project=project,
         gitea_hosts=gitea_hosts,
         platform=_current_platform(),
     )
 
-    project_cfg = (
-        _load_project_config(
-            _project_config_dir(matched_project, home=resolved_home, worktrees_home=wt_home),
-        )
-        if matched_project else {}
+    proj_dir = (
+        _project_config_dir(matched_project, home=resolved_home, worktrees_home=wt_home, mode=wt_mode)
+        if matched_project else None
     )
+    project_cfg = _load_project_config(proj_dir) if proj_dir is not None else {}
     machine_repo = _repo_override_block(
         project_cfg, repo=effective_repo, project_name=matched_project,
     )
@@ -665,7 +733,7 @@ def resolve_repo_config(
         or (checkout_proto if checkout_slug and checkout_slug.casefold() == effective_repo.casefold() else None)
         or "github"
     )
-    resolved_api = (
+    resolved_api = _validate_api_base(
         (api_base or "").strip()
         or str(merged_pr.get("api_base") or "").strip()
         or inferred_api

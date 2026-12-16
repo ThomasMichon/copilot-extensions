@@ -381,8 +381,112 @@ def test_dynamic_subscriptions_three_tiers_lifecycle_and_persistence(tmp_path: P
     assert sub_lower["subscription"]["api_base"] == "https://forge.example.test/gitea"
     assert sub_upper["subscription"]["subscription_id"] != sub_lower["subscription"]["subscription_id"]
 
+    # Credential-bearing API URLs must be rejected before persistence or resolve-config output.
+    with pytest.raises(ValueError, match="embedded credentials"):
+        store.ensure(
+            scope="pr", repo="org/sec", number=1, protocol="gitea",
+            perspective="author", api_base="https://user:secret@forge.example.test", now=t0 + 859.0,
+        )
+    with pytest.raises(ValueError, match="embedded credentials"):
+        resolve_repo_config(
+            "org/sec", api_base="https://user:secret@forge.example.test",
+            home=tmp_path, worktrees_home=tmp_path / ".agent-worktrees", cwd=tmp_path,
+        )
+
     # Listing is read-only and respects TTL without clobbering disk.
     assert reloaded.list_subscriptions(scope="repo", now=t0 + 5000.0) == []
+
+
+def test_managed_cell_and_app_footprint_config_roots_ignore_stale_legacy_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stale_home = tmp_path / "stale-home"
+    (stale_home / ".demo").mkdir(parents=True)
+    (stale_home / ".demo" / "config.yaml").write_text(
+        "pr:\n  provider: github\n  reviewer: stale-legacy\n", encoding="utf-8",
+    )
+
+    # 1. Managed cell layout: <cell>/plugins/agent-worktrees + <cell>/repos/<id>/agent-worktrees
+    cell = tmp_path / "cell"
+    wt_plugin = cell / "plugins" / "agent-worktrees"
+    apr_plugin = cell / "plugins" / "agent-pull-requests"
+    wt_plugin.mkdir(parents=True)
+    apr_plugin.mkdir(parents=True)
+    (apr_plugin / "install.json").write_text("{}", encoding="utf-8")
+    (wt_plugin / "repos.yaml").write_text(
+        "repos:\n  demo:\n    remote: https://gitea.cell.test/org/demo.git\n",
+        encoding="utf-8",
+    )
+    cell_proj = cell / "repos" / "repo-id-123"
+    (cell_proj / "agent-worktrees").mkdir(parents=True)
+    (cell_proj / "repository.json").write_text('{"project": "demo"}', encoding="utf-8")
+    (cell_proj / "agent-worktrees" / "config.yaml").write_text(
+        "pr:\n  provider: gitea\n  api_base: https://gitea.cell.test\n  reviewer: cell-reviewer\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(apr_plugin / "install.json"))
+    monkeypatch.delenv("AGENT_WORKTREES_HOME", raising=False)
+    cell_cfg = resolve_repo_config("org/demo", home=stale_home, cwd=tmp_path)
+    assert cell_cfg.protocol == "gitea"
+    assert cell_cfg.reviewer == "cell-reviewer"
+
+    # 2. App-footprint layout: <suite>/apps/agent-worktrees + <suite>/repos/<name>
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    suite = tmp_path / "suite"
+    app_wt = suite / "apps" / "agent-worktrees"
+    app_wt.mkdir(parents=True)
+    (app_wt / "repos.yaml").write_text(
+        "repos:\n  demo:\n    remote: https://gitea.app.test/org/demo.git\n",
+        encoding="utf-8",
+    )
+    app_proj = suite / "repos" / "demo"
+    app_proj.mkdir(parents=True)
+    (app_proj / "config.yaml").write_text(
+        "pr:\n  provider: gitea\n  api_base: https://gitea.app.test\n  reviewer: app-reviewer\n",
+        encoding="utf-8",
+    )
+    app_cfg = resolve_repo_config("org/demo", home=stale_home, worktrees_home=app_wt, cwd=tmp_path)
+    assert app_cfg.protocol == "gitea"
+    assert app_cfg.reviewer == "app-reviewer"
+
+
+def test_watch_daemon_ownership_guards_block_revoked_dynamic_writes(tmp_path: Path) -> None:
+    revoked = False
+
+    def _guard() -> None:
+        if revoked:
+            raise PermissionError("writer authority revoked")
+
+    def _fetch(repo: str, number: int) -> PRSnapshot:
+        return PRSnapshot(pr_state="open", head_sha="h1", provider="github")
+
+    daemon = WatchDaemon(
+        fetch=_fetch, poll_interval=0.05, idle_exit=0.2,
+        persist=True, state_root=tmp_path, effect_guard=_guard,
+    )
+    try:
+        ok = daemon.compute("ensure_subscription", {
+            "scope": "pr", "repo": "octo/guarded", "number": 1,
+            "protocol": "github", "perspective": "author",
+        })
+        assert ok["ok"] is True
+
+        # Revoke authority: control-plane request must refuse and write nothing new.
+        revoked = True
+        denied = daemon.compute("ensure_subscription", {
+            "scope": "pr", "repo": "octo/guarded", "number": 2,
+            "protocol": "github", "perspective": "author",
+        })
+        assert denied["ok"] is False
+        assert "revoked" in denied["error"]
+
+        # Poller observation must also fail closed without mutating disk when revoked.
+        time.sleep(0.15)
+        reloaded = DynamicSubscriptionStore(state_root=tmp_path, persist=True)
+        nums = {s["number"] for s in reloaded.list_subscriptions()}
+        assert nums == {1}
+    finally:
+        daemon.close()
 
 
 def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path) -> None:

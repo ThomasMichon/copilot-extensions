@@ -217,24 +217,23 @@ def handle_dynamic_request(
             if not isinstance(repo, str) or not repo.strip() or type(number) is not int or number <= 0:
                 raise ValueError("cached_snapshot requires repo and positive number")
             proto_raw = payload.get("protocol")
-            proto = normalize_protocol(proto_raw) if proto_raw is not None else None
-            if proto_raw is not None and proto is None:
+            proto = normalize_protocol(proto_raw) if proto_raw is not None else "github"
+            if proto is None:
                 raise ValueError(f"invalid protocol: {proto_raw!r}")
-            api_raw = payload.get("api_base")
-            if api_raw is not None and not isinstance(api_raw, str):
+            api_raw = payload.get("api_base", "")
+            if not isinstance(api_raw, str):
                 raise ValueError("api_base must be a string")
-            cached = store.cached_snapshot(repo.strip(), number, protocol=proto, api_base=api_raw)
+            exact_api = _normalize_api_base(api_raw)
+            cached = store.cached_snapshot(repo.strip(), number, protocol=proto, api_base=exact_api)
             if cached is not None:
                 if payload.get("ensure_temp", False) or cached.get("scope") == "temp":
-                    store.touch_temp(repo.strip(), number, protocol=proto, api_base=api_raw)
+                    store.touch_temp(repo.strip(), number, protocol=proto, api_base=exact_api)
                 return {"ok": True, "hit": True, **cached}
             if not payload.get("ensure_temp", False):
                 return {"ok": True, "hit": False, "snapshot": None}
-            enroll_proto = proto or "github"
-            enroll_api = _normalize_api_base(api_raw or "")
-            if not _supports_polling_binding(enroll_proto, enroll_api, bound_fetch=bound_fetch):
+            if not _supports_polling_binding(proto, exact_api, bound_fetch=bound_fetch):
                 raise ValueError(
-                    f"unsupported provider binding for polling: protocol={enroll_proto!r}, api_base={enroll_api!r}"
+                    f"unsupported provider binding for polling: protocol={proto!r}, api_base={exact_api!r}"
                 )
             perspective = normalize_perspective(payload.get("perspective", "author"))
             if perspective is None:
@@ -242,19 +241,19 @@ def handle_dynamic_request(
             enrolled = store.ensure(
                 scope="temp",
                 repo=repo.strip(),
-                protocol=enroll_proto,
+                protocol=proto,
                 perspective=perspective,
                 number=number,
-                api_base=enroll_api,
+                api_base=exact_api,
                 idle_ttl_seconds=payload.get("idle_ttl_seconds", DEFAULT_TEMP_IDLE_TTL_SECONDS),
             )
             key = WatchKey(
-                repo=repo.strip(), number=number, protocol=enroll_proto, api_base=enroll_api,
+                repo=repo.strip(), number=number, protocol=proto, api_base=exact_api,
             )
             if payload.get("fetch_on_miss", True):
                 try:
                     snap = _fetch_for_binding(
-                        repo.strip(), number, enroll_proto, enroll_api,
+                        repo.strip(), number, proto, exact_api,
                         fetch=fetch, bound_fetch=bound_fetch,
                     )
                 except Exception as exc:
@@ -268,10 +267,10 @@ def handle_dynamic_request(
                         "error": str(exc),
                     }
                 retired = store.observe_snapshot(
-                    repo.strip(), number, snap, protocol=enroll_proto, api_base=enroll_api,
+                    repo.strip(), number, snap, protocol=proto, api_base=exact_api,
                 )
                 fresh = store.cached_snapshot(
-                    repo.strip(), number, protocol=enroll_proto, api_base=enroll_api,
+                    repo.strip(), number, protocol=proto, api_base=exact_api,
                 )
                 if not retired:
                     ensure_poller(key)
@@ -301,6 +300,6 @@ def handle_dynamic_request(
                 "subscription": enrolled["subscription"],
                 "snapshot": None,
             }
-    except (ValueError, RuntimeError, OSError) as exc:
+    except (ValueError, RuntimeError, OSError, PermissionError) as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": False, "error": f"unknown dynamic subscription kind {kind!r}"}
