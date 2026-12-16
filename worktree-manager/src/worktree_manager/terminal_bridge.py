@@ -831,10 +831,19 @@ def plan_tab_reconcile(
                     seen_dup_close_panes=seen_dup_close_panes,
                 )
                 close_duplicates.extend(dup_closes)
+            from .terminal_bridge_sync import is_confirmed_agent_identity
+
             for pane in kept_panes:
                 pane_id = pane.get("pane_id")
                 current_title = str(pane.get("tab_title") or "").strip()
-                if type(pane_id) is int and desired_title and current_title != desired_title:
+                # Never retitle an untitled/cwd-only ordinary shell (which would promote it
+                # into a confirmed agent tab on the next reconciliation pass).
+                if (
+                    type(pane_id) is int
+                    and desired_title
+                    and current_title != desired_title
+                    and is_confirmed_agent_identity(pane, wt_id)
+                ):
                     update_titles.append({
                         "op": "set_title",
                         "pane_id": pane_id,
@@ -941,6 +950,21 @@ def apply_tab_reconcile(
                 err_rec["pane_id"] = res["pane_id"]
             errors.append(err_rec)
     for item in plan.close_duplicate_tabs:
+        from .terminal_bridge_sync import revalidate_duplicate_close
+
+        valid_close, stale_reason = revalidate_duplicate_close(
+            item,
+            terminal_caller=caller,
+            duplicate_wt_ids=plan.duplicate_wt_ids,
+            duplicate_tags_for_wt=dup_tags,
+        )
+        if not valid_close:
+            errors.append({
+                "action": "close-duplicate",
+                "pane_id": item["pane_id"],
+                "error": {"code": "stale-target", "message": stale_reason},
+            })
+            continue
         res = caller({"op": "close", "pane_id": item["pane_id"]})
         if res.get("ok") is True:
             applied.append({

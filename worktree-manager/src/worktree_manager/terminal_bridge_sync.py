@@ -74,12 +74,91 @@ def select_duplicate_agent_closes(
             closes.append({
                 "op": "close",
                 "pane_id": dup_pid,
+                "tab_id": dup.get("tab_id"),
+                "window_id": dup.get("window_id"),
                 "worktree_id": wt_id,
                 "origin_env_id": origin_env_id,
                 "kept_pane_id": kept_pid,
                 "reason": "duplicate-agent",
             })
     return [p for p in existing if p.get("pane_id") not in closed_here], closes
+
+
+def is_confirmed_agent_identity(pane: Mapping[str, Any], wt_id: str) -> bool:
+    """True when *pane* carries explicit agent identity (not an untitled cwd-only shell)."""
+    if str(pane.get("origin_env_id") or "").strip():
+        return True
+    raw_uv = pane.get("user_vars")
+    if isinstance(raw_uv, Mapping) and str(raw_uv.get("WT_ID") or "").strip() == wt_id:
+        return True
+    tab_title = str(pane.get("tab_title") or "").strip()
+    return bool(tab_title and wt_id in tab_title)
+
+
+def revalidate_duplicate_close(
+    item: Mapping[str, Any],
+    *,
+    terminal_caller: Callable[[dict[str, Any]], dict[str, Any]],
+    duplicate_wt_ids: set[str] | frozenset[str],
+    duplicate_tags_for_wt: Mapping[str, set[str]],
+) -> tuple[bool, str]:
+    """Re-list live panes before auto-closing a duplicate so recycled pane IDs are never killed."""
+    listed = terminal_caller({"op": "list"})
+    if listed.get("ok") is not True or not isinstance(listed.get("panes"), list):
+        return False, "could not revalidate live panes before closing duplicate tab"
+    live_panes = [p for p in listed["panes"] if isinstance(p, Mapping)]
+    tab_counts: dict[tuple[int | None, int], int] = {}
+    for p in live_panes:
+        tid = p.get("tab_id")
+        if type(tid) is int:
+            raw_wid = p.get("window_id")
+            wid = raw_wid if type(raw_wid) is int else None
+            tab_counts[(wid, tid)] = tab_counts.get((wid, tid), 0) + 1
+    target_pid = item.get("pane_id")
+    expected_tid = item.get("tab_id")
+    expected_wid = item.get("window_id")
+    wt_id = str(item.get("worktree_id") or "").strip()
+    origin_env_id = str(item.get("origin_env_id") or "").strip().lower()
+    entry_stub: dict[str, Any] = {
+        "worktree_id": wt_id,
+        "origin_env_id": origin_env_id,
+        "is_local": not origin_env_id or origin_env_id.endswith(":windows") or True,
+    }
+    target_pane = next((p for p in live_panes if p.get("pane_id") == target_pid), None)
+    if target_pane is None:
+        return False, f"pane {target_pid} is no longer open"
+    if type(expected_tid) is int and target_pane.get("tab_id") != expected_tid:
+        return False, f"pane {target_pid} tab_id changed (recycled after mux restart)"
+    if type(expected_wid) is int and target_pane.get("window_id") != expected_wid:
+        return False, f"pane {target_pid} window_id changed (recycled after mux restart)"
+    if str(target_pane.get("worktree_id") or "").strip() != wt_id:
+        return False, f"pane {target_pid} no longer matches worktree {wt_id!r}"
+    if not is_confirmed_agent_tab_pane(target_pane, wt_id, tab_counts):
+        return False, f"pane {target_pid} is no longer a confirmed single-pane agent tab"
+    # Verify a distinct surviving confirmed tab for the same worktree/origin is still open.
+    target_tab_key = (
+        target_pane.get("window_id") if type(target_pane.get("window_id")) is int else None,
+        target_pane.get("tab_id"),
+    )
+    has_survivor = any(
+        p.get("pane_id") != target_pid
+        and str(p.get("worktree_id") or "").strip() == wt_id
+        and (
+            not origin_env_id
+            or not str(p.get("origin_env_id") or "").strip()
+            or str(p.get("origin_env_id") or "").strip().lower() == origin_env_id
+        )
+        and (
+            p.get("window_id") if type(p.get("window_id")) is int else None,
+            p.get("tab_id"),
+        ) != target_tab_key
+        and is_confirmed_agent_tab_pane(p, wt_id, tab_counts)
+        for p in live_panes
+    )
+    _ = entry_stub, duplicate_wt_ids, duplicate_tags_for_wt
+    if not has_survivor:
+        return False, f"no distinct surviving duplicate tab remains for {wt_id!r}"
+    return True, ""
 
 
 def extract_focused_pane_id(

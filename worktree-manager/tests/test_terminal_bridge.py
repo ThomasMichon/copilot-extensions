@@ -2909,6 +2909,50 @@ def test_cli_only_grouping_age_sort_dedup_focus_cooldown_if_active_and_startup_t
     assert plan.close_duplicate_tabs[0]["pane_id"] == 10
     assert plan.close_duplicate_tabs[0]["kept_pane_id"] == 11
     assert [x["pane_id"] for x in plan.stale_final_tabs] == [20]
+    # cwd-only shell pane 14 must NOT be retitled (so a second reconciliation pass still spares it!).
+    assert all(u["pane_id"] != 14 for u in plan.update_titles)
+    pass2_panes = [p for p in panes if p["pane_id"] != 10]
+    plan_pass2 = terminal_bridge.plan_tab_reconcile(all_entries, pass2_panes, include_remote=True, focused_pane_ids={11})
+    assert plan_pass2.close_duplicate_tabs == ()
+    assert all(u["pane_id"] != 14 for u in plan_pass2.update_titles)
+
+    # 1b. Recycled pane ID after mux restart is refused at close boundary without killing unrelated tab.
+    recycled_close_calls: list[int] = []
+
+    def _recycled_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            # Mux restarted: pane 10 is now an unrelated shell tab!
+            return {"ok": True, "panes": [{"pane_id": 10, "tab_id": 99, "window_id": 0, "worktree_id": None, "tab_title": "pwsh.exe"}]}
+        if payload["op"] == "close":
+            recycled_close_calls.append(int(payload["pane_id"]))
+        return {"ok": True}
+
+    stale_close_out = terminal_bridge.apply_tab_reconcile(
+        terminal_bridge.TabReconcilePlan((), (), (), close_duplicate_tabs=plan.close_duplicate_tabs),
+        project="demo-proj", dry_run=False, terminal_caller=_recycled_caller,
+    )
+    assert stale_close_out["ok"] is False
+    assert recycled_close_calls == []
+    assert stale_close_out["errors"][0]["error"]["code"] == "stale-target"
+
+    # 1c. CLI --dry-run uses top-level focused_pane_id consistently with --apply.
+    monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **_k: {"ok": True, "entries": [e_local_old]})
+    monkeypatch.setattr(
+        terminal_bridge,
+        "call_resident_terminal_control",
+        lambda payload, **_k: {
+            "ok": True,
+            "focused_pane_id": 11,
+            "panes": [
+                {"pane_id": 10, "tab_id": 10, "window_id": 0, "is_active": True, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
+                {"pane_id": 11, "tab_id": 11, "window_id": 0, "is_active": True, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
+            ],
+        },
+    )
+    assert terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--dry-run"]) == 0
+    dry_out = json.loads(capsys.readouterr().out)
+    assert dry_out["plan"]["close_duplicate_tabs"][0]["pane_id"] == 10
+    assert dry_out["plan"]["close_duplicate_tabs"][0]["kept_pane_id"] == 11
 
     # 2. Compact title cache emits deterministic machine+env+age sort_rank for Lua sorting.
     compact = terminal_bridge_cache.compact_title_cache_payload("demo-proj", {"entries": all_entries})

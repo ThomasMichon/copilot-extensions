@@ -858,7 +858,7 @@ def main(argv: list[str]) -> int:
 
     focus_by_win, focus_fallback = (
         terminal_bridge_sync.extract_focused_pane_id(panes_resp, panes)
-        if not cold_launch and not dry_run
+        if not cold_launch
         else ({}, None)
     )
     resolved_focused_ids: set[int] = set(focus_by_win.values())
