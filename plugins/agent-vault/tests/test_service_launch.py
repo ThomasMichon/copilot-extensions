@@ -219,6 +219,55 @@ def test_slow_start_preserves_pending_ownership_across_caller_timeout(
     assert not (tmp_path / "startup-pending.json").exists()
 
 
+def test_slow_start_retains_pending_record_when_accepting_work_false_times_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _SlowChild:
+        pid = os.getpid()
+
+        def poll(self) -> None:
+            return None
+
+    spawns: list[list[str]] = []
+
+    def fake_spawn(args: Sequence[str]) -> _SlowChild:
+        spawns.append(list(args))
+        return _SlowChild()
+
+    monkeypatch.setattr(launch, "spawn_service", fake_spawn)
+
+    # Caller 1 spawns the slow child and times out while no endpoint responds.
+    monkeypatch.setattr(cli, "_startup_ping", lambda: None)
+    assert cli.start_service(0) is False
+    assert len(spawns) == 1
+    assert (tmp_path / "startup-pending.json").is_file()
+
+    # Caller 2 sees ok=True with accepting_work=False until its wait expires;
+    # the pending child record must remain intact because readiness failed.
+    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": False})
+    assert cli.start_service(0) is False
+    assert len(spawns) == 1
+    assert (tmp_path / "startup-pending.json").is_file()
+
+    # Caller 3 sees a transient ping failure, then readiness; it must reuse the
+    # live pending child instead of spawning a duplicate.
+    caller3_polls: Iterator[dict[str, bool] | None] = iter(
+        (None, None, {"ok": True, "accepting_work": True}),
+    )
+    monkeypatch.setattr(
+        cli, "_startup_ping",
+        lambda: next(caller3_polls, {"ok": True, "accepting_work": True}),
+    )
+    assert cli.start_service(0) is True
+    assert len(spawns) == 1
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
 def test_dead_pending_start_record_is_cleared_so_next_caller_retries(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

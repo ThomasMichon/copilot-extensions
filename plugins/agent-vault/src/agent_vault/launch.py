@@ -166,8 +166,10 @@ def start_serialized(
         with startup_lock():
             resp = ping()
             if resp and resp.get("ok"):
-                _clear_pending_start(root)
-                return True if ready(resp) else wait_for_ready(ping, ready)
+                if ready(resp) or wait_for_ready(ping, ready):
+                    _clear_pending_start(root)
+                    return True
+                return False
             if _pending_start_live(root):
                 if wait_for_ready(ping, ready):
                     _clear_pending_start(root)
