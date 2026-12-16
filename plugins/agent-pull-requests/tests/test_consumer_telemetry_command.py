@@ -409,11 +409,19 @@ def test_shipped_console_and_module_entrypoints_wire_telemetry(
     assert _process_entry.main() == 0
     assert json.loads(capsys.readouterr().out) == {"ok": True, "action": "research"}
 
-    # 2. Shipped `python -m agent_pull_requests` inside a versioned legacy slot via real subprocess.
+    # 2. Shipped `python -m agent_pull_requests` inside a verified legacy slot via real subprocess.
     slot_install = tmp_path / "slot-install"
     slot_dir = slot_install / "versions" / "0.1.0"
     slot_dir.parent.mkdir(parents=True)
     venv.create(slot_dir, with_pip=False)
+    (slot_dir / ".install-complete.json").write_text(
+        json.dumps({"version": "0.1.0"}), encoding="utf-8",
+    )
+    (slot_install / "deploy-manifest.json").write_text(json.dumps({
+        "service": "agent-pull-requests",
+        "source": {"plugin": "agent-pull-requests"},
+        "venv": str(slot_dir.resolve()),
+    }), encoding="utf-8")
     slot_python = slot_dir / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
     (slot_install / "consumer-telemetry.json").write_text(json.dumps({
         "schema_version": 1, "root": str(root),
@@ -487,6 +495,14 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
     custom_slot = custom_root / "versions" / "0.1.0"
     custom_slot.mkdir(parents=True)
     (custom_slot / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    (custom_slot / ".install-complete.json").write_text(
+        json.dumps({"version": "0.1.0"}), encoding="utf-8",
+    )
+    (custom_root / "deploy-manifest.json").write_text(json.dumps({
+        "service": "agent-pull-requests",
+        "source": {"plugin": "agent-pull-requests"},
+        "venv": str(custom_slot.resolve()),
+    }), encoding="utf-8")
     base_prefix = tmp_path / "base-python"
     base_prefix.mkdir()
 
@@ -512,7 +528,36 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
         assert len(records) == 1
         assert records[0]["event"]["action"] == "list"
 
+    # 2b. Unverified versions/ venv (no installer metadata, or wrong plugin/service)
+    # must NOT read policy from that checkout/directory.
+    unverified_root = tmp_path / "unverified-checkout"
+    unverified_slot = unverified_root / "versions" / "3.12"
+    unverified_slot.mkdir(parents=True)
+    (unverified_slot / "pyvenv.cfg").write_text("home = /usr/bin\n", encoding="utf-8")
+    unverified_harness = _make_harness("unverified-harness")
+    (unverified_root / "consumer-telemetry.json").write_text(json.dumps({
+        "schema_version": 1, "root": str(unverified_harness),
+    }), encoding="utf-8")
+    monkeypatch.setattr(sys, "prefix", str(unverified_slot))
+    monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: None)
+    assert consumer_telemetry.install_dir() is None
+    assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
+    assert _readback(unverified_harness) == []
+
+    # Wrong-service manifest also fails verification.
+    (unverified_slot / ".install-complete.json").write_text(
+        json.dumps({"version": "3.12"}), encoding="utf-8",
+    )
+    (unverified_root / "deploy-manifest.json").write_text(json.dumps({
+        "service": "agent-worktrees",
+        "source": {"plugin": "agent-worktrees"},
+        "venv": str(unverified_slot.resolve()),
+    }), encoding="utf-8")
+    assert consumer_telemetry.install_dir() is None
+
     # 3. Non-venv base interpreter under versions/ (e.g. pyenv) uses OS account profile.
+    monkeypatch.setattr(consumer_telemetry, "_os_account_profile", lambda: default_home)
+    monkeypatch.setattr(sys, "prefix", str(custom_slot))
     monkeypatch.setattr(sys, "base_prefix", str(custom_slot))
     assert consumer_telemetry.install_dir() == default_install
 

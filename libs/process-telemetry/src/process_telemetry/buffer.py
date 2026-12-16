@@ -208,9 +208,21 @@ class BufferedSink:
         """Optional bounded off-path wait; never flush or call sink shutdown."""
         if not math.isfinite(timeout) or not 0 <= timeout <= 5:
             raise ValueError("join timeout must be between zero and five seconds")
-        thread = self._thread
+        deadline = time.monotonic() + timeout
+        acquired = (
+            self._lock.acquire(blocking=False)
+            if timeout == 0
+            else self._lock.acquire(timeout=timeout)
+        )
+        if not acquired:
+            return False
+        try:
+            thread = self._thread
+        finally:
+            self._lock.release()
         if thread is not None:
-            thread.join(timeout)
+            remaining = max(0.0, deadline - time.monotonic())
+            thread.join(remaining)
         return thread is None or not thread.is_alive()
 
     def stats(self) -> dict[str, int]:

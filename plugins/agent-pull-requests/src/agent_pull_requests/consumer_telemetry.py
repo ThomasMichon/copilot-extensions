@@ -138,27 +138,65 @@ def _os_account_profile() -> Path | None:
         return None
 
 
-def install_dir() -> Path | None:
-    """Legacy owner-local admission directory for the executing installation.
-
-    Resolves ``<root>`` when executing inside a versioned legacy runtime slot
-    (``<root>/versions/<version>`` or ``<root>/versions/<version>/.venv``) so
-    custom ``--install-dir`` / ``-InstallDir`` installations read their own
-    policy instead of inheriting ``~/.agent-pull-requests``. Outside a
-    recognized versioned slot, resolves ``<os_profile>/.agent-pull-requests``
-    from the OS account profile (never honoring ``HOME`` / ``USERPROFILE``),
-    or returns ``None`` if no trusted profile is available.
-    """
-    environment = Path(sys.prefix).resolve()
+def _verified_legacy_slot_root(environment: Path) -> Path | None:
+    """Return ``<root>`` only when installer metadata binds ``<root>`` to this slot."""
     base = Path(sys.base_prefix).resolve()
     slot = environment.parent if environment.name == ".venv" else environment
     if (
-        environment != base
-        and slot.parent.name == "versions"
-        and slot.parent.parent != slot.parent
-        and (environment / "pyvenv.cfg").is_file()
+        environment == base
+        or slot.parent.name != "versions"
+        or slot.parent.parent == slot.parent
+        or not (environment / "pyvenv.cfg").is_file()
     ):
-        return slot.parent.parent
+        return None
+    root = slot.parent.parent
+    try:
+        from process_telemetry.command_config import read_object
+
+        marker = read_object(slot / ".install-complete.json", 16384)
+        if type(marker) is not dict or marker.get("version") != slot.name:
+            return None
+        manifest = read_object(root / "deploy-manifest.json", 16384)
+        if type(manifest) is not dict:
+            return None
+        source = manifest.get("source")
+        venv_raw = manifest.get("venv")
+        if (
+            manifest.get("service") != SOURCE
+            or type(source) is not dict
+            or source.get("plugin") != SOURCE
+            or type(venv_raw) is not str
+            or not venv_raw
+        ):
+            return None
+        venv_path = Path(venv_raw)
+        if not venv_path.is_absolute():
+            return None
+        resolved_venv = venv_path.resolve()
+        versions_dir = (root / "versions").resolve()
+        if resolved_venv != slot and resolved_venv.parent != versions_dir:
+            return None
+    except Exception:
+        return None
+    return root
+
+
+def install_dir() -> Path | None:
+    """Legacy owner-local admission directory for the executing installation.
+
+    Resolves ``<root>`` when executing inside a verified versioned legacy
+    runtime slot (``<root>/versions/<version>`` or ``.../.venv`` whose
+    ``.install-complete.json`` and ``<root>/deploy-manifest.json`` bind
+    ``agent-pull-requests`` to the slot) so custom ``--install-dir`` /
+    ``-InstallDir`` installations read their own policy instead of inheriting
+    ``~/.agent-pull-requests``. Outside a verified versioned slot, resolves
+    ``<os_profile>/.agent-pull-requests`` from the OS account profile (never
+    honoring ``HOME`` / ``USERPROFILE``), or returns ``None`` if no trusted
+    profile is available.
+    """
+    verified = _verified_legacy_slot_root(Path(sys.prefix).resolve())
+    if verified is not None:
+        return verified
     profile = _os_account_profile()
     return None if profile is None else profile / ".agent-pull-requests"
 

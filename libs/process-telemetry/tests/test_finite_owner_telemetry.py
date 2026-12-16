@@ -205,6 +205,44 @@ def test_buffered_sink_immediate_offer_after_start_has_zero_contention() -> None
         sink.join(2.0)
 
 
+def test_buffered_sink_join_returns_false_while_startup_lock_is_unsettled() -> None:
+    import threading
+    import time
+
+    from process_telemetry.buffer import BufferedSink
+
+    sink = BufferedSink(lambda _event: None)
+    # Hold the startup lock to simulate `start()` mid-flight before `_thread` is published.
+    with sink._lock:
+        sink.close()
+        assert sink.join(0.0) is False
+        started = time.monotonic()
+        assert sink.join(0.05) is False
+        elapsed = time.monotonic() - started
+        assert elapsed >= 0.03
+
+    # Also verify a live thread started before release cannot be missed by `join()`.
+    entered_start = threading.Event()
+    release_start = threading.Event()
+
+    def _on_start() -> None:
+        entered_start.set()
+        release_start.wait(2.0)
+
+    sink2 = BufferedSink(lambda _event: None, on_start=_on_start)
+    sink2.start()
+    try:
+        assert entered_start.wait(2.0)
+        sink2.close()
+        assert sink2.join(0.0) is False
+        release_start.set()
+        assert sink2.join(2.0) is True
+    finally:
+        release_start.set()
+        sink2.close()
+        sink2.join(2.0)
+
+
 def test_read_object_rejects_non_regular_files_without_blocking(tmp_path: Path) -> None:
     import os
 
