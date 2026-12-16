@@ -482,5 +482,40 @@ def test_review_regressions_atomicity_clamping_streak_and_import_guard(tmp_path:
         with pytest.raises(schema.LedgerError, match="nonempty"):
             reports.import_ledger(conn, exported)
         assert len(store.list_checks(conn)) == 1
+
+        # Out-of-order / stale check runs must not rewind failure state or allow premature close.
+        f12 = store.record_check_run(
+            conn,
+            check_id="chk_a",
+            status="fail",
+            symptom_key="late-arrival-symptom",
+            run_at="2026-01-02T12:00:00Z",
+        )
+        aid = f12["action_item"]["id"]
+        with pytest.raises(schema.LedgerError, match="stale"):
+            store.record_check_run(
+                conn,
+                check_id="chk_a",
+                status="fail",
+                symptom_key="late-arrival-symptom",
+                run_at="2026-01-02T10:00:00Z",
+            )
+        # Even standalone action open with an earlier timestamp preserves monotonic last_seen_at.
+        a_old = store.open_or_update_action_item(
+            conn,
+            check_id="chk_a",
+            symptom_key="late-arrival-symptom",
+            seen_at="2026-01-02T10:00:00Z",
+        )
+        assert a_old["last_seen_at"] == "2026-01-02T12:00:00+00:00"
+        with pytest.raises(schema.LedgerError, match="stale"):
+            store.record_check_run(
+                conn,
+                check_id="chk_a",
+                status="pass",
+                run_at="2026-01-02T11:00:00Z",
+            )
+        with pytest.raises(schema.LedgerError, match="verified 'pass'"):
+            store.close_action_item(conn, aid, disposition="resolved")
     finally:
         conn.close()

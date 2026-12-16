@@ -145,6 +145,12 @@ def _open_or_update_action_item_in_tx(
         merged_notes = open_row["notes"]
         if notes.strip() and notes.strip() not in merged_notes:
             merged_notes = f"{merged_notes}\n{notes.strip()}".strip() if merged_notes else notes.strip()
+        # Preserve monotonic last_seen_at so delayed observations never rewind failure timestamps.
+        monotonic_seen = (
+            open_row["last_seen_at"]
+            if parse_iso_utc(open_row["last_seen_at"]) > parse_iso_utc(now)
+            else now
+        )
         next_assigned = assigned_agent.strip() or open_row["assigned_agent"]
         if commission_status is not None:
             next_commission = commission_status
@@ -169,7 +175,7 @@ def _open_or_update_action_item_in_tx(
             """,
             (
                 severity,
-                now,
+                monotonic_seen,
                 issue_url.strip(),
                 dispatch_task_id.strip(),
                 notified_at,
@@ -432,6 +438,12 @@ def record_check_run(
         chk_row = conn.execute("SELECT * FROM checks WHERE check_id = ?", (cid,)).fetchone()
         if chk_row is None:
             raise LedgerError(f"Unknown check_id {cid!r}; run 'checks sync' first", exit_code=1)
+        if chk_row["last_run_at"] and ts_dt < parse_iso_utc(chk_row["last_run_at"]):
+            raise LedgerError(
+                f"Refusing stale check run for {cid!r}: run_at ({ts_iso}) predates "
+                f"last_run_at ({chk_row['last_run_at']})",
+                exit_code=2,
+            )
 
         action_item: dict[str, Any] | None = None
         action_item_id: int | None = None

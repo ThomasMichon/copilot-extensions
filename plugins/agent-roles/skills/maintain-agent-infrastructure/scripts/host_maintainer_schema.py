@@ -260,22 +260,20 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             ON check_runs (check_id, run_at DESC, id DESC);
         """
     )
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+        (str(SCHEMA_VERSION),),
+    )
     row = conn.execute(
         "SELECT value FROM schema_meta WHERE key = 'schema_version'"
     ).fetchone()
-    if row is None:
-        conn.execute(
-            "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)",
-            (str(SCHEMA_VERSION),),
+    assert row is not None
+    existing = int(row["value"])
+    if existing > SCHEMA_VERSION:
+        raise LedgerError(
+            f"Ledger schema version {existing} is newer than supported version {SCHEMA_VERSION}",
+            exit_code=1,
         )
-    else:
-        existing = int(row["value"])
-        if existing > SCHEMA_VERSION:
-            raise LedgerError(
-                f"Ledger schema version {existing} is newer than supported version {SCHEMA_VERSION}",
-                exit_code=1,
-            )
-    conn.commit()
 
 
 @contextmanager
