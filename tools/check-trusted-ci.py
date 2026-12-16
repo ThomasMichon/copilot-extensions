@@ -20,7 +20,7 @@ TRUSTED_JOB_CONDITION = (
 )
 UNIT_CONDITION = "steps.impact.outputs.run == 'true'"
 METADATA_ONLY_PR_EDIT = (
-    "github.event.action == 'edited' && "
+    "github.run_attempt == 1 && github.event.action == 'edited' && "
     "github.event.pull_request.head.repo.full_name == github.repository && "
     "github.event.changes != null && github.event.changes.base == null && "
     "(github.event.changes.title != null || github.event.changes.body != null)"
@@ -158,6 +158,7 @@ if metadata_only == "true":
         return json.loads(subprocess.check_output(["gh", "api", path], text=True))
 
     deadline = time.monotonic() + 780
+    metadata_runs = set()
     while True:
         pr = api(f"repos/{repo}/pulls/{pr_number}")
         if (
@@ -204,6 +205,9 @@ if metadata_only == "true":
         active = False
         newest_real = None
         for run in candidates:
+            run_key = (run.get("id"), run.get("run_attempt"))
+            if run.get("status") == "completed" and run_key in metadata_runs:
+                continue
             job_listing = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")
             jobs = job_listing.get("jobs")
             if not isinstance(jobs, list) or job_listing.get("total_count", 0) > len(jobs):
@@ -216,6 +220,8 @@ if metadata_only == "true":
                 and checks_job.get("status") == "completed" and checks_job.get("conclusion") == "skipped"
                 and units_job.get("status") == "completed" and units_job.get("conclusion") == "skipped"
             ):
+                if run.get("status") == "completed":
+                    metadata_runs.add(run_key)
                 continue
             if run.get("status") != "completed":
                 active = True
@@ -238,7 +244,10 @@ if metadata_only == "true":
             time.sleep(15)
             continue
         if newest_real is None:
-            raise RuntimeError("no completed executable PR CI run found for this head")
+            raise RuntimeError(
+                "no completed executable PR CI run matches this head and base; "
+                "rerun this workflow to execute full CI"
+            )
         run, by_name = newest_real
         gate_job = by_name.get("PR gate (required check)")
         checks_job = by_name.get("guards + lint")

@@ -16,9 +16,10 @@ on:
     - dev
   workflow_dispatch: {}
 concurrency:
-  # A PR retry or title/body-only edit must not cancel or displace a real CI run.
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && (github.run_attempt > 1 || (github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null))) && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 && !(github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null)) }}
+  # Retries keep a run-ID group; first-attempt metadata-only edits coalesce in
+  # their own per-PR group so bursts never cancel executable CI or hoard runners.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt > 1 && github.run_id || (github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null)) && format('metadata-{0}', github.ref) || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 permissions:
   contents: read
 env:
@@ -26,7 +27,7 @@ env:
 jobs:
   checks:
     name: guards + lint
-    if: github.event_name != 'pull_request' || (github.event.pull_request.state != 'closed' && !(github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null)))
+    if: github.event_name != 'pull_request' || (github.event.pull_request.state != 'closed' && !(github.run_attempt == 1 && github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null)))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -264,7 +265,7 @@ jobs:
       run: ruff check --select F,E9 --output-format=github .
   unit-tests:
     name: Eligible units with coverage
-    if: github.event_name != 'push' && (github.event_name != 'pull_request' || (github.event.pull_request.state != 'closed' && !(github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null))))
+    if: github.event_name != 'push' && (github.event_name != 'pull_request' || (github.event.pull_request.state != 'closed' && !(github.run_attempt == 1 && github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null))))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -380,7 +381,7 @@ jobs:
     - name: Require actual admitted unit evidence when selected
       env:
         RESULTS: ${{ toJson(needs) }}
-        METADATA_ONLY: ${{ github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null) }}
+        METADATA_ONLY: ${{ github.run_attempt == 1 && github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null) }}
         GH_TOKEN: ${{ github.token }}
         REPO: ${{ github.repository }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
@@ -419,6 +420,7 @@ jobs:
                 return json.loads(subprocess.check_output(["gh", "api", path], text=True))
 
             deadline = time.monotonic() + 780
+            metadata_runs = set()
             while True:
                 pr = api(f"repos/{repo}/pulls/{pr_number}")
                 if (
@@ -465,6 +467,9 @@ jobs:
                 active = False
                 newest_real = None
                 for run in candidates:
+                    run_key = (run.get("id"), run.get("run_attempt"))
+                    if run.get("status") == "completed" and run_key in metadata_runs:
+                        continue
                     job_listing = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")
                     jobs = job_listing.get("jobs")
                     if not isinstance(jobs, list) or job_listing.get("total_count", 0) > len(jobs):
@@ -477,6 +482,8 @@ jobs:
                         and checks_job.get("status") == "completed" and checks_job.get("conclusion") == "skipped"
                         and units_job.get("status") == "completed" and units_job.get("conclusion") == "skipped"
                     ):
+                        if run.get("status") == "completed":
+                            metadata_runs.add(run_key)
                         continue
                     if run.get("status") != "completed":
                         active = True
@@ -499,7 +506,10 @@ jobs:
                     time.sleep(15)
                     continue
                 if newest_real is None:
-                    raise RuntimeError("no completed executable PR CI run found for this head")
+                    raise RuntimeError(
+                        "no completed executable PR CI run matches this head and base; "
+                        "rerun this workflow to execute full CI"
+                    )
                 run, by_name = newest_real
                 gate_job = by_name.get("PR gate (required check)")
                 checks_job = by_name.get("guards + lint")

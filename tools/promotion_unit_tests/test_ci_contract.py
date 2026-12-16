@@ -196,6 +196,7 @@ def _eval_ci_expr(
     action: str = "",
     state: str = "open",
     base: str = "dev",
+    attempt: int = 1,
     head_repo: str = "owner/project",
     repo: str = "owner/project",
     changes: dict[str, Any] | None = None,
@@ -224,6 +225,7 @@ def _eval_ci_expr(
         "cancelled": cancelled,
         "github": SimpleNamespace(
             event_name=event,
+            run_attempt=attempt,
             repository=repo,
             event=SimpleNamespace(
                 action=action,
@@ -249,27 +251,29 @@ def test_unit_job_preserves_nonclosed_event_allocation(tmp_path: Path, event: st
     assert _eval_ci_expr(condition, event=event) is allocated
 
 
-@pytest.mark.parametrize("action,head_repo,changes,expected", [
-    ("opened", "owner/project", None, True),
-    ("reopened", "owner/project", None, True),
-    ("synchronize", "owner/project", None, True),
-    ("edited", "owner/project", {"base": {"ref": {"from": "main"}}}, True),
-    ("edited", "owner/project", {"base": {"ref": {"from": "main"}}, "body": {"from": "old"}}, True),
-    ("edited", "owner/project", {"title": {"from": "old"}}, False),
-    ("edited", "owner/project", {"body": {"from": ""}}, False),
-    ("edited", "owner/project", {"title": {"from": "old"}, "body": {"from": "old"}}, False),
-    ("edited", "fork/project", {"body": {"from": "old"}}, True),
-    ("edited", "owner/project", None, True),
-    ("edited", "owner/project", {}, True),
-    ("edited", "owner/project", {"unknown": {"from": "x"}}, True),
+@pytest.mark.parametrize("action,attempt,head_repo,changes,expected", [
+    ("opened", 1, "owner/project", None, True),
+    ("reopened", 1, "owner/project", None, True),
+    ("synchronize", 1, "owner/project", None, True),
+    ("edited", 1, "owner/project", {"base": {"ref": {"from": "main"}}}, True),
+    ("edited", 1, "owner/project", {"base": {"ref": {"from": "main"}}, "body": {"from": "old"}}, True),
+    ("edited", 1, "owner/project", {"title": {"from": "old"}}, False),
+    ("edited", 1, "owner/project", {"body": {"from": ""}}, False),
+    ("edited", 1, "owner/project", {"title": {"from": "old"}, "body": {"from": "old"}}, False),
+    ("edited", 2, "owner/project", {"body": {"from": "old"}}, True),
+    ("edited", 1, "fork/project", {"body": {"from": "old"}}, True),
+    ("edited", 1, "owner/project", None, True),
+    ("edited", 1, "owner/project", {}, True),
+    ("edited", 1, "owner/project", {"unknown": {"from": "x"}}, True),
 ], ids=[
     "opened", "reopened", "synchronize", "base-retarget", "base-and-body",
-    "title-only", "body-only", "title-and-body", "fork-body-edit",
+    "title-only", "body-only", "title-and-body", "rerun-fallback", "fork-body-edit",
     "missing-changes", "empty-changes", "unknown-change",
 ])
 def test_metadata_only_pr_edits_skip_executable_jobs_while_keeping_pr_gate(
     tmp_path: Path,
     action: str,
+    attempt: int,
     head_repo: str,
     changes: dict[str, Any] | None,
     expected: bool,
@@ -278,19 +282,19 @@ def test_metadata_only_pr_edits_skip_executable_jobs_while_keeping_pr_gate(
     assert validate(tmp_path, routing, ci) == []
     assert _eval_ci_expr(
         ci["jobs"]["checks"]["if"], event="pull_request",
-        action=action, head_repo=head_repo, changes=changes,
+        action=action, attempt=attempt, head_repo=head_repo, changes=changes,
     ) is expected
     assert _eval_ci_expr(
         ci["jobs"]["unit-tests"]["if"], event="pull_request",
-        action=action, head_repo=head_repo, changes=changes,
+        action=action, attempt=attempt, head_repo=head_repo, changes=changes,
     ) is expected
     assert _eval_ci_expr(
         ci["jobs"]["pr-gate"]["if"], event="pull_request",
-        action=action, head_repo=head_repo, changes=changes,
+        action=action, attempt=attempt, head_repo=head_repo, changes=changes,
     ) is True
     assert _eval_ci_expr(
         ci["jobs"]["pr-gate"]["name"], event="pull_request",
-        action=action, head_repo=head_repo, changes=changes,
+        action=action, attempt=attempt, head_repo=head_repo, changes=changes,
     ) == "PR gate (required check)"
 
 
@@ -898,10 +902,10 @@ def _metadata_env() -> dict[str, str]:
 
 def _pr_run(
     run_id: int, status: str, conclusion: str | None,
-    created: str = "2026-12-16T07:00:00Z", base_sha: str = "c" * 40,
+    created: str = "2026-12-16T07:00:00Z", base_sha: str = "c" * 40, attempt: int = 1,
 ) -> dict[str, Any]:
     return {
-        "id": run_id, "status": status, "conclusion": conclusion, "created_at": created,
+        "id": run_id, "run_attempt": attempt, "status": status, "conclusion": conclusion, "created_at": created,
         "head_sha": "a" * 40,
         "pull_requests": [{"number": 42, "base": {"ref": "dev", "sha": base_sha}, "head": {"sha": "a" * 40}}],
     }
@@ -915,8 +919,8 @@ def _job_set(checks: str, units: str, gate: str) -> dict[str, Any]:
     ]}
 
 
-def test_metadata_gate_waits_past_480s_and_paginates_across_pages(tmp_path: Path) -> None:
-    poll = [0]
+def test_metadata_gate_waits_past_480s_caches_metadata_runs_and_paginates(tmp_path: Path) -> None:
+    poll, metadata_job_reads = [0], [0]
 
     def api(path: str) -> Any:
         if path == "repos/owner/project/pulls/42":
@@ -933,6 +937,7 @@ def test_metadata_gate_waits_past_480s_and_paginates_across_pages(tmp_path: Path
                 _pr_run(150, "completed" if done else "in_progress", "success" if done else None, "2026-12-16T07:01:00Z"),
             ]}
         if path.startswith("repos/owner/project/actions/runs/199/jobs"):
+            metadata_job_reads[0] += 1
             return _job_set("skipped", "skipped", "success")
         return _job_set("success", "success", "success")
 
@@ -941,7 +946,7 @@ def test_metadata_gate_waits_past_480s_and_paginates_across_pages(tmp_path: Path
             tmp_path, {"checks": {"result": "skipped"}, "unit-tests": {"result": "skipped"}},
             env=_metadata_env(), api_handler=api,
         )
-    assert exited.value.code == 0 and poll[0] == 35
+    assert exited.value.code == 0 and poll[0] == 35 and metadata_job_reads[0] == 1
 
 
 @pytest.mark.parametrize("scenario", [

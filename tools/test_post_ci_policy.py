@@ -267,10 +267,11 @@ def _ci_condition(
     ("pull_request", "edited", 1, True, None, True),
     ("pull_request", "edited", 1, True, {}, True),
     ("pull_request", "edited", 1, False, {"body": {"from": "old"}}, True),
-    ("pull_request", "edited", 1, True, {"title": {"from": "old"}}, False),
-    ("pull_request", "edited", 1, True, {"body": {"from": ""}}, False),
-    ("pull_request", "edited", 1, True, {"title": {"from": "old"}, "body": {"from": "old"}}, False),
+    ("pull_request", "edited", 1, True, {"title": {"from": "old"}}, True),
+    ("pull_request", "edited", 1, True, {"body": {"from": ""}}, True),
+    ("pull_request", "edited", 1, True, {"title": {"from": "old"}, "body": {"from": "old"}}, True),
     ("pull_request", "synchronize", 2, True, None, False),
+    ("pull_request", "edited", 2, True, {"body": {"from": "old"}}, False),
     ("pull_request", "edited", 2, True, {"base": {"ref": {"from": "main"}}}, False),
     ("push", "", 1, True, None, False),
     ("workflow_dispatch", "", 1, True, None, False),
@@ -294,14 +295,17 @@ def _ci_group(
     *, action: str = "", same_repo: bool = True, changes: dict[str, object] | None = None,
 ) -> str:
     # Evaluate only the operands used by this workflow; unknown expressions fail.
-    metadata_expr = (
+    metadata_clause = (
+        "(github.event_name == 'pull_request' && github.run_attempt == 1 && "
         "github.event.action == 'edited' && "
         "github.event.pull_request.head.repo.full_name == github.repository && "
         "github.event.changes != null && github.event.changes.base == null && "
-        "(github.event.changes.title != null || github.event.changes.body != null)"
+        "(github.event.changes.title != null || github.event.changes.body != null))"
     )
     metadata_only = (
-        action == "edited"
+        event == "pull_request"
+        and attempt == 1
+        and action == "edited"
         and same_repo
         and changes is not None
         and changes.get("base") is None
@@ -310,16 +314,17 @@ def _ci_group(
     operands: dict[str, str | bool] = {
         "github.workflow": "CI", "github.ref": ref, "github.run_id": str(run),
         "github.event_name == 'pull_request'": event == "pull_request",
-        f"(github.run_attempt > 1 || ({metadata_expr}))": attempt > 1 or metadata_only,
+        "github.run_attempt > 1": attempt > 1,
+        "format('metadata-{0}', github.ref)": f"metadata-{ref}",
+        metadata_clause: metadata_only,
     }
 
     def render(match: re.Match[str]) -> str:
         text = match[1].strip()
         if text in operands:
             return str(operands[text])
-        isolated_key = f"(github.run_attempt > 1 || ({metadata_expr}))"
-        text = text.replace(isolated_key, "__ISOLATED__")
-        local_operands = {**operands, "__ISOLATED__": operands[isolated_key]}
+        text = text.replace(metadata_clause, "__METADATA__")
+        local_operands = {**operands, "__METADATA__": metadata_only}
         for alternative in text.split("||"):
             for term in alternative.split("&&"):
                 value = local_operands[term.strip()]
@@ -345,19 +350,30 @@ def test_retry_leaves_newer_pr_run_pending() -> None:
         template, "pull_request", ref, 101, 1,
         action="edited", changes={"base": {"ref": {"from": "main"}}},
     )
-    body_edit = _ci_group(
+    body_edit_1 = _ci_group(
         template, "pull_request", ref, 102, 1,
+        action="edited", changes={"body": {"from": "old"}},
+    )
+    body_edit_2 = _ci_group(
+        template, "pull_request", ref, 103, 1,
+        action="edited", changes={"title": {"from": "old"}},
+    )
+    body_retry = _ci_group(
+        template, "pull_request", ref, 102, 2,
         action="edited", changes={"body": {"from": "old"}},
     )
     retry = _ci_group(template, "pull_request", ref, 100, 2, action="synchronize")
     assert first == retargeted == f"ci-CI-{ref}"
-    assert body_edit == "ci-CI-102"
-    assert body_edit != first
-    # Actions keeps one pending request per group. Enqueue A's retry and a body edit after B.
+    assert body_edit_1 == body_edit_2 == f"ci-CI-metadata-{ref}"
+    assert body_edit_1 != first
+    assert body_retry == "ci-CI-102"
+    # Actions keeps one pending request per group. Enqueue A's retry and metadata edits after B.
     pending = {retargeted: "B"}
     pending[retry] = "retry A"
-    pending[body_edit] = "body edit"
+    pending[body_edit_1] = "body edit 1"
+    pending[body_edit_2] = "body edit 2"
     assert pending[retargeted] == "B"
+    assert pending[body_edit_1] == "body edit 2"
     assert _ci_group(template, "pull_request", ref, 101, 2, action="edited") != retry
 
 
