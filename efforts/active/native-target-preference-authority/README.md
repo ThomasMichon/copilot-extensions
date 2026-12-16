@@ -118,6 +118,7 @@ database, credential broker or general attestation service.
 
 ## Journal
 
+- [2026-12-15 - Dormant native direct-child binding and v3 receipt producer](journal/2026/12.15-native-direct-binding.md)
 - [2026-12-15 - Authority digest closure alignment and corpus recapture](journal/2026/12.15-authority-closure-alignment.md)
 - [2026-12-15 - Provider-first native receipt reader](journal/2026/12.15-native-receipt-reader.md)
 
