@@ -348,17 +348,19 @@ def _self_update_inhibited(daemon: Any) -> bool:
         return False
 
 
-def wait_or_handoff(daemon: Any, interval: float) -> bool:
+def wait_or_handoff(daemon: Any, interval: float, *, reconnected: bool = False) -> bool:
     """Poll active handoff or watch for supersession without speeding up reconcile."""
     if interval <= 0:
         daemon.sleep(interval)
         return False
+    if reconnected:
+        interval = min(interval, _SOURCE_HANDOFF_WAIT_SLICE_S)
     state = daemon._source_handoff
     phase = state.get("phase") if isinstance(state, dict) else None
-    if phase != "withdrawing" and daemon._managed_uncertain:
+    watching = bool(getattr(daemon, "self_update_enabled", False))
+    if phase != "withdrawing" and daemon._managed_uncertain and not watching:
         daemon.sleep(interval)
         return False
-    watching = bool(getattr(daemon, "self_update_enabled", False))
     if phase not in {"preparing", "withdrawing"} and not watching:
         daemon.sleep(interval)
         return False
@@ -368,8 +370,27 @@ def wait_or_handoff(daemon: Any, interval: float) -> bool:
         current = daemon._source_handoff
         current_phase = current.get("phase") if isinstance(current, dict) else None
         if current_phase != "withdrawing" and daemon._managed_uncertain:
-            daemon.sleep(interval - waited)
-            return False
+            if not watching:
+                daemon.sleep(interval - waited)
+                return False
+            if _supersession_marker_changed(daemon) and not _self_update_inhibited(daemon):
+                if last_supersession_probe is None or (
+                    waited - last_supersession_probe >= _SUPERSESSION_RETRY_S
+                ):
+                    last_supersession_probe = waited
+                    daemon._self_update_last_check = float("-inf")
+                    if try_self_update(daemon):
+                        return True
+                # Supersession is active while managed uncertainty blocks withdrawal:
+                # sleep one bounded slice and return so serve() refreshes
+                # _managed_uncertain on the next reconcile instead of sleeping 30s.
+                step = min(interval - waited, _SOURCE_HANDOFF_WAIT_SLICE_S)
+                daemon.sleep(step)
+                return False
+            step = min(interval - waited, _SUPERSESSION_WATCH_SLICE_S)
+            daemon.sleep(step)
+            waited += step
+            continue
         if current_phase in {"preparing", "withdrawing"}:
             slice_s = _SOURCE_HANDOFF_WAIT_SLICE_S
         elif watching:

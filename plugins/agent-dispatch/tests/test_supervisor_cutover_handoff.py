@@ -559,4 +559,266 @@ def test_wait_or_handoff_supersession_watch_avoids_repeated_probes_when_inhibite
     assert len(probes) == 1
 
 
+def test_unmanaged_companion_indeterminate_does_not_block_cutover_or_drop_receipt_adoption(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A transient CompanionIndeterminate on a non-managed companion (no managed_runtime)
+    must still protect its receipt in adopted, without polluting _managed_uncertain or
+    blocking wait_or_handoff / advance_handoff cutover."""
+    from agent_dispatch import supervisor_retirement, supervisor_source
+    from agent_dispatch.companion import CompanionIndeterminate
+    from agent_dispatch.registrations import RegistrationKind
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    old_version = "0.28.18-dev1+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    new_version = "0.28.19-dev1+source." + "d" * 40 + "." + "e" * 16 + ".profile." + "f" * 16
+    marker = tmp_path / "current-version"
+    marker.write_text(old_version, encoding="utf-8")
+
+    rid = "declared:example-plugin@example-market:unmanaged-companion"
+    unmanaged_reg: dict[str, Any] = {
+        "id": rid,
+        "kind": RegistrationKind.PLUGIN_COMPANION,
+        "machine": "host",
+        "env": "default",
+        "spec": {"command": ["echo", "ok"]},
+    }
+    adopted_seen: list[set[str]] = []
+
+    class _FlakyUnmanagedController:
+        def resolve(self, _reg: dict[str, Any], **_kwargs: Any) -> Any:
+            raise CompanionIndeterminate("transient provider blip")
+
+        def reconcile_receipts(self, adopted: set[str]) -> None:
+            adopted_seen.append(set(adopted))
+
+    class _RegClient(_StubClient):
+        def list_registrations(self, **_kwargs: Any) -> list[dict[str, Any]]:
+            return [unmanaged_reg]
+
+    clock = [100.0]
+    lock = _Lock(granted=True)
+    daemon = SupervisorDaemon(
+        _RegClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=lock,
+        companion_controller=cast(Any, _FlakyUnmanagedController()),
+        poll_interval=30.0,
+        clock=lambda: clock[0],
+        self_update_enabled=True,
+        self_update_poll_interval=60.0,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_running_version=old_version,
+        self_update_stale_target=lambda root, running: (
+            root / "versions" / new_version / ".venv" / "Scripts" / "python.exe"
+            if marker.read_text(encoding="utf-8").strip() != running
+            else None
+        ),
+    )
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: None)
+    monkeypatch.setattr(supervisor_source, "is_profiled_application", lambda *_a: True)
+    monkeypatch.setattr(supervisor_retirement, "_retire_owned_workers", lambda *_a: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared", lambda *_a, **_k: {"instance_id": "4" * 32},
+    )
+
+    daemon.reconcile_once()
+    # Receipt adoption stays protected, but _managed_uncertain is NOT polluted.
+    assert adopted_seen and rid in adopted_seen[-1]
+    assert daemon._managed_uncertain == set()
+
+    # Flipping current-version mid-sleep cuts over within one watch slice.
+    sleeps: list[float] = []
+
+    def advance_sleep(duration: float) -> None:
+        sleeps.append(duration)
+        clock[0] += duration
+        if len(sleeps) == 1:
+            marker.write_text(new_version, encoding="utf-8")
+
+    daemon.sleep = advance_sleep
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is True
+    assert sleeps == [2.0]
+    assert lock.released is True
+
+
+def test_wait_or_handoff_wakes_early_on_supersession_with_managed_uncertainty_unless_inhibited(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When self_update_enabled=True and _managed_uncertain is non-empty:
+    - steady state (no marker flip) preserves the full 30s cadence;
+    - once current-version flips, wait_or_handoff wakes early so serve() refreshes
+      _managed_uncertain rather than sleeping the full 30s;
+    - if supervisor-self-update is inhibited, full 30s cadence is preserved."""
+    from agent_dispatch import supervisor_source
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    old_version = "0.28.18-dev1+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    new_version = "0.28.19-dev1+source." + "d" * 40 + "." + "e" * 16 + ".profile." + "f" * 16
+    marker = tmp_path / "current-version"
+    marker.write_text(old_version, encoding="utf-8")
+
+    daemon = SupervisorDaemon(
+        _StubClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=_Lock(granted=True),
+        poll_interval=30.0,
+        self_update_enabled=True,
+        self_update_poll_interval=60.0,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_running_version=old_version,
+    )
+    daemon._managed_uncertain.add("managed-companion-a")
+
+    # 1. Steady state: no marker flip -> preserves full 30s interval, zero probes.
+    sleeps: list[float] = []
+    daemon.sleep = sleeps.append
+    probes: list[int] = []
+    def _record_probe() -> bool:
+        probes.append(1)
+        return False
+
+    monkeypatch.setattr(daemon, "_maybe_self_update", _record_probe)
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is False
+    assert sum(sleeps) == pytest.approx(30.0)
+    assert probes == []
+
+    # 2. Marker flips mid-sleep -> probes try_self_update and wakes early for reconcile refresh.
+    sleeps.clear()
+    probes.clear()
+
+    def flip_on_second_slice(duration: float) -> None:
+        sleeps.append(duration)
+        if len(sleeps) == 1:
+            marker.write_text(new_version, encoding="utf-8")
+
+    daemon.sleep = flip_on_second_slice
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is False
+    assert sleeps == [2.0, 1.0]
+    assert probes == [1]
+
+    # 3. Inhibited via kill switch -> preserves full 30s cadence without early wake.
+    (tmp_path / "action-controls.json").write_text(
+        '{"supervisor-self-update": {"disabled": true}}', encoding="utf-8",
+    )
+    sleeps.clear()
+    probes.clear()
+    daemon.sleep = sleeps.append
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is False
+    assert sum(sleeps) == pytest.approx(30.0)
+    assert probes == []
+
+
+def test_serve_cuts_over_promptly_after_managed_uncertainty_and_coordinator_503_demotion(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Reproduces the 60s cutover timeout cascade: Cycle 1 leaves _managed_uncertain
+    non-empty; current-version flips; Cycle 2 hits coordinator HTTP 503 route loss
+    before _resolve_companion_desired() clears _managed_uncertain. serve() must
+    reconnect and retry promptly (bounded slice, not 30s) so Cycle 3 clears
+    _managed_uncertain and hands off well inside the 60s readiness window."""
+    from agent_dispatch import supervisor_retirement, supervisor_source
+    from agent_dispatch.client import DispatchError
+    from agent_dispatch.companion import CompanionIndeterminate
+    from agent_dispatch.registrations import RegistrationKind
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+    from agent_dispatch.supervisor_registration import SELF_UPDATE_EXIT_CODE
+
+    old_version = "0.28.18-dev1+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    new_version = "0.28.19-dev1+source." + "d" * 40 + "." + "e" * 16 + ".profile." + "f" * 16
+    marker = tmp_path / "current-version"
+    marker.write_text(old_version, encoding="utf-8")
+
+    rid = "declared:example-plugin@example-market:managed-companion"
+    managed_reg: dict[str, Any] = {
+        "id": rid,
+        "kind": RegistrationKind.PLUGIN_COMPANION,
+        "machine": "host",
+        "env": "default",
+        "spec": {"command": ["echo", "ok"], "managed_runtime": {"pending": True}},
+    }
+
+    class _PhasedClient(_StubClient):
+        def __init__(self, *, fail_second_call: bool) -> None:
+            super().__init__()
+            self._calls = 0
+            self._fail_second_call = fail_second_call
+
+        def list_registrations(self, **_kwargs: Any) -> list[dict[str, Any]]:
+            self._calls += 1
+            if self._fail_second_call and self._calls == 2:
+                raise DispatchError(503, "coordinator does not own the active route")
+            return [managed_reg]
+
+    resolve_calls = [0]
+
+    class _RecoveringManagedController:
+        def resolve(self, _reg: dict[str, Any], **_kwargs: Any) -> Any:
+            resolve_calls[0] += 1
+            if resolve_calls[0] == 1:
+                raise CompanionIndeterminate("transient managed provider blip")
+            return None
+
+        def selected_managed(self, _rid: str) -> Any:
+            return None
+
+        def reconcile_receipts(self, _adopted: set[str]) -> None:
+            pass
+
+    old_client = _PhasedClient(fail_second_call=True)
+    new_client = _PhasedClient(fail_second_call=False)
+    clock = [100.0]
+    sleeps: list[float] = []
+    lock = _Lock(granted=True)
+
+    def advance_sleep(duration: float) -> None:
+        sleeps.append(duration)
+        clock[0] += duration
+        if len(sleeps) == 1:
+            marker.write_text(new_version, encoding="utf-8")
+
+    daemon = SupervisorDaemon(
+        old_client,
+        "host",
+        launcher=_NoopLauncher(),
+        lock=lock,
+        client_factory=lambda: new_client,
+        companion_controller=cast(Any, _RecoveringManagedController()),
+        poll_interval=30.0,
+        clock=lambda: clock[0],
+        sleep=advance_sleep,
+        self_update_enabled=True,
+        self_update_poll_interval=60.0,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_running_version=old_version,
+        self_update_stale_target=lambda root, running: (
+            root / "versions" / new_version / ".venv" / "Scripts" / "python.exe"
+            if marker.read_text(encoding="utf-8").strip() != running
+            else None
+        ),
+    )
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: None)
+    monkeypatch.setattr(supervisor_source, "is_profiled_application", lambda *_a: True)
+    monkeypatch.setattr(supervisor_retirement, "_retire_owned_workers", lambda *_a: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared", lambda *_a, **_k: {"instance_id": "5" * 32},
+    )
+
+    rc = daemon.serve(once=False)
+    assert rc == SELF_UPDATE_EXIT_CODE
+    assert daemon.self_update_triggered is True
+    assert cast(Any, daemon.client) is new_client
+    assert old_client.closed is True
+    assert lock.released is True
+    # Total sleep across Cycle 1 -> flip -> Cycle 2 (503 reconnect) -> Cycle 3 (clear + handoff)
+    # must stay tiny (< 10s), never compounding two 30s intervals past the 60s cutover deadline.
+    assert sum(sleeps) < 10.0
+    assert sleeps == [2.0, 1.0, 1.0]
+
+
 
