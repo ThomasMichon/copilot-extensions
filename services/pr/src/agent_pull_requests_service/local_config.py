@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 class _ActivitySelection(TypedDict, total=False):
     repository_activity: bool
+    repository_stale_reminders: bool
     github_snapshot_batches: bool
     stale_pending_cooldown_seconds: int
 
@@ -28,6 +29,7 @@ class _CoreSelection(TypedDict, total=False):
     native_read_concurrency: int
     github_snapshot_batches: bool
     stale_pending_cooldown_seconds: int
+    stale_reminders_storage: bool
 
 
 def core(
@@ -35,6 +37,7 @@ def core(
     native_read_concurrency: int | None = None,
     github_snapshot_batches: bool = False,
     stale_pending_cooldown_seconds: int | None = None,
+    stale_reminders_storage: bool = False,
 ) -> None:
     """Qualify executing source APIs, without native/provider/credential calls."""
     if native_read_concurrency is not None and (
@@ -48,7 +51,11 @@ def core(
     ):
         raise ValueError("stale_pending_cooldown_seconds requires github_snapshot_batches and 60..86400")
     try:
-        if type(github_snapshot_batches) is not bool or filtered and (reviewer_actions or github_snapshot_batches):
+        if type(github_snapshot_batches) is not bool or type(stale_reminders_storage) is not bool or (
+            filtered and (reviewer_actions or github_snapshot_batches or stale_reminders_storage)
+        ):
+            raise ValueError
+        if stale_reminders_storage and not reviewer_actions:
             raise ValueError
         if filtered:
             from agent_pull_requests.filtered_subscriptions import contract
@@ -75,6 +82,15 @@ def core(
             if not isinstance(capability, dict) or (
                 capability.get("protocol") != "agent-pull-requests.reviewer-actions/v1"
                 or capability.get("page_cursor") != "projection-sha256"
+            ):
+                raise ValueError
+        if stale_reminders_storage:
+            from agent_pull_requests.watch_replay_store import ReplayStore
+            from agent_pull_requests.repository_stale_reminders import adopt as adopt_stale, retire as retire_stale
+            if (
+                not callable(adopt_stale) or not callable(retire_stale)
+                or "repository_stale_reminders" not in inspect.signature(ReplayStore).parameters
+                or "stale_reminders" not in inspect.signature(WatchService).parameters
             ):
                 raise ValueError
         if github_snapshot_batches:
@@ -110,6 +126,7 @@ class LocalHostConfig:
     reports: None = None
     filtered: bool = False
     reviewer_actions: bool = False
+    stale_reminders_storage: bool = False
     native_read_concurrency: int | None = None
     github_snapshot_batches: bool = False
     stale_pending_cooldown_seconds: int | None = None
@@ -131,6 +148,8 @@ class LocalHostConfig:
         options: _CoreSelection = {}
         if self.native_read_concurrency is not None:
             options["native_read_concurrency"] = self.native_read_concurrency
+        if self.stale_reminders_storage:
+            options["stale_reminders_storage"] = True
         if self.github_snapshot_batches:
             options["github_snapshot_batches"] = True
         if self.stale_pending_cooldown_seconds is not None:
@@ -146,6 +165,8 @@ class LocalHostConfig:
                 repository_filtered=True,
             )
         selected: _ActivitySelection = {"repository_activity": True} if self.reviewer_actions else {}
+        if self.stale_reminders_storage:
+            selected["repository_stale_reminders"] = True
         if self.github_snapshot_batches:
             selected["github_snapshot_batches"] = True
         if self.stale_pending_cooldown_seconds is not None:
@@ -180,6 +201,7 @@ class LocalHostConfig:
         value = _fields(raw, {
             "schema", "version", "profile", "root", "namespace", "repository_cache",
         }, {"interval", "operation_seconds", "drain_timeout", "reviewer_actions",
+            "stale_reminders_storage",
             "native_read_concurrency", "github_snapshot_batches",
             "stale_pending_cooldown_seconds"})
         filtered = (value["version"], value["profile"]) == (3, "repository-filtered/v1")
@@ -188,11 +210,16 @@ class LocalHostConfig:
         ):
             raise ValueError("unsupported local host profile")
         reviewer_actions = value.get("reviewer_actions", False)
+        stale_storage = value.get("stale_reminders_storage", False)
         batches = value.get("github_snapshot_batches", False)
         if type(batches) is not bool:
             raise ValueError("explicit snapshot batch owner selection required")
         if type(reviewer_actions) is not bool:
             raise ValueError("explicit reviewer-action selection required")
+        if type(stale_storage) is not bool:
+            raise ValueError("explicit stale_reminders_storage owner selection required")
+        if stale_storage and not reviewer_actions:
+            raise ValueError("stale_reminders_storage requires reviewer_actions (repository activity storage)")
         concurrency = value.get("native_read_concurrency")
         if "native_read_concurrency" in value and (
             type(concurrency) is not int or not 1 <= concurrency <= 4
@@ -209,6 +236,8 @@ class LocalHostConfig:
         options: _CoreSelection = {}
         if concurrency is not None:
             options["native_read_concurrency"] = concurrency
+        if stale_storage:
+            options["stale_reminders_storage"] = True
         if batches:
             options["github_snapshot_batches"] = True
         if stale_cooldown is not None:
@@ -226,10 +255,13 @@ class LocalHostConfig:
             _seconds(value.get("interval", 5)), _seconds(value.get("operation_seconds", 60)),
             _seconds(value.get("drain_timeout", 60)),
             filtered=filtered, reviewer_actions=reviewer_actions,
+            stale_reminders_storage=stale_storage,
             native_read_concurrency=concurrency,
             github_snapshot_batches=batches,
             stale_pending_cooldown_seconds=stale_cooldown,
         )
+        if config.repositories.stale_reminders and not stale_storage:
+            raise ValueError("per-repository stale_reminders requires top-level stale_reminders_storage: true")
         if not batches and any(
             getattr(binding, name, None) is not None
             for binding in config.observations for name in ("snapshot_batch", "inventory_query")
@@ -240,7 +272,9 @@ class LocalHostConfig:
         writer = SingleInstance(config.root, service="agent-pull-requests-watch")
         if config.repositories.socket_path in {
             config.status_path, store.path, store._lock().path,
-            config.root / "watch-subscriptions.json", writer.lock_path,
+            config.root / "watch-subscriptions.json",
+            config.root / "stale-reminders.json",
+            writer.lock_path,
         }:
             raise ValueError("local repository socket collides with readiness or storage ownership")
         return config
