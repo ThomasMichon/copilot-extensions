@@ -5,7 +5,7 @@
   `copilot-extensions` toolkit under `~/.copilot-extensions/`.
 - **Scope:** branch (application intent; configuration and footprint children below)
 - **Status:** Active
-- **Last revised:** 2026-12-12
+- **Last revised:** 2026-12-16
 - **Reality docs:** [`docs/install-contract.md`](../../docs/install-contract.md) ·
   [`docs/architecture.md`](../../docs/architecture.md) ·
   [`docs/INVARIANTS.md`](../../docs/INVARIANTS.md)
@@ -27,11 +27,16 @@ and `start-fresh-then-recover` runtime state) before any agent session needs it.
 never bootstrapped inside a Copilot plugin hook. Plugins never depend on Manager
 at runtime, and each standalone service retains its own direct `install.*` path.
 
-### Repository-selected suite source
+### Repository-selected suite source and blessed-version pins
 
 Onboarding reconciles registered harness repositories and machine roles from
 durable user configuration, pairing private knowledge repositories when declared
-without granting implicit repository credentials.
+without granting implicit repository credentials. A consuming harness repository
+declares a pinned, verified ("blessed") suite release in its committed
+configuration so ordinary consumers install and update to a known-good version
+by default rather than floating on development branches. Machines explicitly
+enrolled in canary or fleet tracks may override that pin with a promoted local
+footprint without changing the default consumer experience.
 
 ### Finite installation controller
 
@@ -70,7 +75,12 @@ under `~/.copilot-extensions/`, isolated from system Python.
 Automatic updates (`--auto`) are strictly opt-in, obey `killswitches.yaml`
 (`updates.auto` / `updates.bootstrap`), and announce intentional host maintenance
 via `~/.copilot-extensions/maintenance.json` without killing Sacred Processes
-(`copilot`, `session-host`, `sshd`).
+(`copilot`, `session-host`, `sshd`). Fleet and canary hosts that opt into
+continuous dogfooding run scheduled automatic updates on a 2–4 hour interval
+against a locally promoted `dev` footprint (using atomic snapshot swaps,
+transactional rollback backups, and scheduled backup/slot pruning), while
+default harness consumers stay on the repository's pinned blessed release until
+an explicit advance or blessed-pin update.
 
 ### On-demand historical cleanup
 

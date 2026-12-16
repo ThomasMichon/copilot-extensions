@@ -7,6 +7,7 @@ from collections.abc import Callable, Iterator, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 import hashlib
 from html.parser import HTMLParser
 import json
@@ -32,8 +33,41 @@ import installer_feed_policy as _feed_policy
 
 
 DELIVERY_POLICY = "configured-feed-delegation-v1"
+_TRANSIENT_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+_MAX_HTTP_RETRIES = 2
+_MAX_RETRY_WAIT_S = 5.0
 _Record = dict[str, Any]
 retain_wheel_inputs = cast(Callable[..., Any], _retain_wheel_inputs)
+
+
+def _http_error_message(status: object) -> str:
+    if type(status) is int and 100 <= status <= 599:
+        return f"wheel feed request failed (HTTP {status})"
+    return "wheel feed request failed"
+
+
+def _retry_wait_seconds(retry_after: str | None, attempt: int, deadline: float) -> float | None:
+    """Return bounded retry delay in seconds, or ``None`` if retrying would violate bounds."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return None
+    if retry_after is not None:
+        raw = retry_after.strip()
+        if raw.isascii() and raw.isdecimal():
+            delay = float(raw)
+        else:
+            try:
+                target = parsedate_to_datetime(raw)
+                if target.tzinfo is None:
+                    target = target.replace(tzinfo=timezone.utc)
+                delay = (target - datetime.now(timezone.utc)).total_seconds()
+            except (TypeError, ValueError, OverflowError):
+                delay = 0.25 * (2 ** attempt)
+        if delay > _MAX_RETRY_WAIT_S or delay >= remaining:
+            return None
+        return max(0.0, delay)
+    delay = min(0.25 * (2 ** attempt), _MAX_RETRY_WAIT_S)
+    return delay if delay < remaining else None
 
 
 class AcquisitionUnavailable(WheelError):
@@ -330,6 +364,7 @@ class _Client:
     ) -> tuple[Any, str, list[str]]:
         chain = []
         resets = 0
+        http_retries = 0
         while True:
             self.budget.check()
             location, origin = _url(location)
@@ -355,19 +390,34 @@ class _Client:
                     raise
                 return response, location, chain
             except HTTPError as error:
+                retry_delay: float | None = None
                 try:
-                    if error.code not in (301, 302, 303, 307, 308):
-                        if error.code == 404:
+                    status = error.code
+                    if status not in (301, 302, 303, 307, 308):
+                        if status == 404:
                             raise AcquisitionUnavailable("selected feed input is unavailable") from None
-                        raise WheelError("wheel feed request failed") from None
-                    self.budget.reserve("redirects", 1)
-                    redirect = error.headers.get("Location")
-                    if not redirect:
-                        raise WheelError("wheel feed redirect has no location") from None
-                    location = urljoin(location, redirect)
-                    resets = 0
+                        if status in _TRANSIENT_HTTP_STATUSES and http_retries < _MAX_HTTP_RETRIES:
+                            retry_after = error.headers.get("Retry-After") if error.headers else None
+                            retry_delay = _retry_wait_seconds(retry_after, http_retries, self.deadline)
+                        if retry_delay is None:
+                            raise WheelError(_http_error_message(status)) from None
+                    else:
+                        self.budget.reserve("redirects", 1)
+                        redirect = error.headers.get("Location")
+                        if not redirect:
+                            raise WheelError("wheel feed redirect has no location") from None
+                        location = urljoin(location, redirect)
+                        resets = 0
                 finally:
                     error.close()
+                if retry_delay is not None:
+                    self.budget.check()
+                    if retry_delay > 0:
+                        time.sleep(retry_delay)
+                    self.budget.check()
+                    http_retries += 1
+                    chain.pop()
+                    continue
             except (OSError, URLError, ValueError) as error:
                 reason = error.reason if isinstance(error, URLError) else error
                 if isinstance(reason, ConnectionResetError) and resets == 0:
