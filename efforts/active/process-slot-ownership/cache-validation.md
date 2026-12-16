@@ -132,8 +132,12 @@ The final cache/contract selection passes 138 cases in 16.93 seconds, including
 an explicit identity check for Bridge's supported protocol facade and all ten
 Driver-owned reexports. Probe counts require exact JSON integer types; the
 eighteen local checkpoint cases pass, and the seventeen synthetic cases are selected
-by the required unit export. All seven touched Python files pass strict Linux
-and Windows type targets.
+by the required unit export. All eight changed Python files pass strict Linux
+and Windows type targets: four Bridge test modules, the HTTP52 facade, shared
+retained validator, checkpoint tests and required-unit re-export. The canonical
+ratchet reports eight physical files across two projects, four per project for
+each platform. Earlier four/five/six-file counts above describe the preceding
+validation stages, not exclusions from the final strict gate.
 
 ## Next acceptance
 
