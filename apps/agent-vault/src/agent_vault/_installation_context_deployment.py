@@ -429,23 +429,44 @@ def _promoted_overlay_context(
 
     raw_text = env.get(_PROMOTED_OVERRIDE_ENV, "").strip()
     if not raw_text:
-        if resolved_durable is None:
-            return None, None, (), None
+        if (
+            resolved_durable is None
+            or env.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") == "1"
+        ):
+            return None, None, (), resolved_durable
         override_file = resolved_durable / _PROMOTED_OVERRIDE_FILE
-        if not _is_ordinary_path_chain(override_file) or not override_file.is_file():
-            return None, None, (), resolved_durable
-        try:
-            doc = read_json(override_file)
-            if (
-                not isinstance(doc, Mapping)
-                or _property(doc, "schema") != _PROMOTED_OVERRIDE_SCHEMA
-                or type(_property(doc, "version")) is not int
-                or _property(doc, "version") != 1
-            ):
+        if os.path.lexists(override_file):
+            if not _is_ordinary_path_chain(override_file) or not override_file.is_file():
                 return None, None, (), resolved_durable
-            raw_text = _string_property(doc, "path").strip()
-        except (InstallationContextError, OSError, ValueError):
-            return None, None, (), resolved_durable
+            try:
+                doc = read_json(override_file)
+                if (
+                    not isinstance(doc, Mapping)
+                    or _property(doc, "schema") != _PROMOTED_OVERRIDE_SCHEMA
+                    or type(_property(doc, "version")) is not int
+                    or _property(doc, "version") != 1
+                ):
+                    return None, None, (), resolved_durable
+                raw_text = _string_property(doc, "path").strip()
+            except (InstallationContextError, OSError, ValueError):
+                return None, None, (), resolved_durable
+        else:
+            selector = resolved_durable / "install-footprint"
+            if _is_ordinary_path_chain(selector) and selector.is_file():
+                try:
+                    info = selector.lstat()
+                    if stat.S_ISREG(info.st_mode) and info.st_size <= 32:
+                        with selector.open("rb") as stream:
+                            if stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                                val = stream.read(9)
+                            else:
+                                val = b""
+                        if val in (b"new", b"new\n", b"new\r\n"):
+                            main_mp = resolved_durable / "main-marketplace"
+                            if os.path.lexists(main_mp):
+                                raw_text = str(main_mp)
+                except OSError:
+                    pass
     if not raw_text:
         return None, None, (), resolved_durable
 

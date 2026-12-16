@@ -45,6 +45,7 @@ class PreparedSuite:
     arguments: list[str]
     engine_command: list[str] | None = None
     promoted_footprint: Path | None = None
+    payload_marketplace: Path | None = None
     _custody: ExitStack | None = field(default=None, repr=False, compare=False)
 
     def close(self) -> None:
@@ -274,15 +275,32 @@ def prepare_suite(
     if command is None:
         raise ec.EngineError("the agent-worktrees engine is not installed", install_hint=True)
     command = list(command)
+    from . import main_marketplace, promoted_footprint as _pf
+
+    inventory_env = environment
+    if (
+        _on_profile_new_footprint()
+        and selected_footprint is None
+        and effective.channel == "main"
+        and (environment or os.environ).get(_pf.OVERRIDE_DISABLE_ENV) != "1"
+        and _pf.resolve_promoted_footprint_override_path(env=environment) is None
+        and main_marketplace.has_interrupted_mirror()
+    ):
+        # Allow a retry of `worktree-manager update` to read engine inventory and reach
+        # `sync_main_marketplace()` below to self-heal an interrupted Manager-owned mirror,
+        # without relaxing validation for ordinary readers or explicit overrides.
+        base_env = dict(os.environ) if environment is None else dict(environment)
+        base_env[_pf.OVERRIDE_DISABLE_ENV] = "1"
+        inventory_env = base_env
     try:
-        if environment is None:
+        if inventory_env is None:
             inventory = ec.run_json(
                 project, ["update", "--inventory", "--json"], engine_command=command,
             )
         else:
             inventory = ec.run_json(
                 project, ["update", "--inventory", "--json"],
-                engine_command=command, environment=environment,
+                engine_command=command, environment=inventory_env,
             )
     except ec.EngineError as error:
         raise ec.EngineError(
@@ -343,6 +361,7 @@ def prepare_suite(
         except Exception:
             custody.close()
             raise
+    payload_marketplace: Path | None = None
     with (nullcontext(runtime_source) if runtime_source is not None else acquire(
         effective, environment=environment, deadline=deadline,
     )) as resolved:
@@ -351,6 +370,13 @@ def prepare_suite(
             environment=environment,
             extras=extras_map,
         )
+        if (
+            _on_profile_new_footprint()
+            and selected_footprint is None
+            and effective.channel == "main"
+            and (environment or os.environ).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
+        ):
+            payload_marketplace = main_marketplace.sync_main_marketplace(resolved, deadline=deadline)
     records = {name: {"snapshot": str(snapshots[name]), "profile": profiles[name]} for name in names}
     packet = json.dumps({
         "schema": SCHEMA, "version": CONTRACT,
@@ -361,4 +387,5 @@ def prepare_suite(
         [*arguments, "--runtime-sources", packet],
         command,
         promoted_footprint=selected_footprint,
+        payload_marketplace=payload_marketplace,
     )

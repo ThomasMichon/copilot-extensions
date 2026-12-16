@@ -480,6 +480,30 @@ The embedding still owns authenticated refresh, reconnect policy, durable
 startup and reverse-transport custody. This adapter does not install a minimal
 receiver or complete the controller-prepared one-command bootstrap.
 
+### Native outbound profile convergence
+
+`agent_ssh.gateway_provider` additionally declares
+`NATIVE_PROFILES_CAPABILITY = "gateway-native-outbound-profiles-v1"` and
+exposes `projection_from_native(...)` alongside
+`agent_ssh.gateway_directory.apply_native_update(...)`.
+
+These accept an authenticated `NativeGateway.inspect()` observation without
+requiring the optional Fleet SDK or fabricating a directory revision. They
+verify that the local machine's public key is admitted in the observed native
+directory, project every admitted peer onto the sole `gateway_profile` emitter,
+and retain an unversioned additive receipt (`gateway-native-provider-*.json`)
+under `.agent-ssh-sources/`. Unrelated SSH drop-in fragments are untouched.
+
+An identical observation is a no-op; an additive admitted peer adds its SSH
+profile on the next refresh. Missing or changed accepted peers, changed relay
+ports, a changed gateway alias, a missing receipt beside existing native
+profiles, or switching between versioned Fleet and unversioned native state
+all refuse while preserving existing SSH profiles. When a machine that first
+established inbound-only SSH later adds outbound access, passing its existing
+local `gateway_identity` key pair and `authorization_dir` to
+`apply_native_update(...)` adds outbound profiles without a second Gateway
+onboarding, key rotation, or service restart.
+
 ## Windows native executable prerequisites
 
 The dtssh transport's portable OpenSSH preparation is also callable without

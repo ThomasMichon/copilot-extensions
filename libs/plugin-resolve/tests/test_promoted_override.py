@@ -521,4 +521,76 @@ def test_same_second_lease_rewrites_emit_distinct_revision_tokens(tmp_path: Path
     assert read_promoted_footprint_lease(cfg_root) == second
 
 
+def test_default_main_marketplace_fallback_on_selector_new(tmp_path: Path) -> None:
+    from plugin_resolve.promoted_override import (
+        INSTALL_FOOTPRINT_FILE,
+        MAIN_MARKETPLACE_DIR_NAME,
+        OVERRIDE_DISABLE_ENV,
+        PIPELINE_STATE_PATH,
+        configured_promoted_footprint_root,
+    )
+
+    cfg_root = tmp_path / "suite"
+    cfg_root.mkdir()
+    main_mp = cfg_root / MAIN_MARKETPLACE_DIR_NAME
+    (main_mp / ".github" / "plugin").mkdir(parents=True)
+    (main_mp / ".github" / "plugin" / "marketplace.json").write_text(
+        json.dumps({
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-roles", "source": "plugins/agent-roles"}],
+        }),
+        encoding="utf-8",
+    )
+    (main_mp / "plugins" / "agent-roles").mkdir(parents=True)
+    (main_mp / "plugins" / "agent-roles" / "plugin.json").write_text(
+        json.dumps({"name": "agent-roles", "version": "0.8.2-dev1"}),
+        encoding="utf-8",
+    )
+    (main_mp / PIPELINE_STATE_PATH).write_text(
+        json.dumps({
+            "schema": "copilot-extensions.release-pipeline-state",
+            "version": 1,
+            "last_promotion": {"dev_head": "4" * 40, "main_before": "3" * 40},
+        }),
+        encoding="utf-8",
+    )
+
+    # Absent or legacy install-footprint ignores main-marketplace.
+    assert resolve_promoted_marketplace_override(root=cfg_root, env={}) is None
+    assert configured_promoted_footprint_root(root=cfg_root, env={}) is None
+    (cfg_root / INSTALL_FOOTPRINT_FILE).write_text("legacy\n", encoding="utf-8")
+    assert resolve_promoted_marketplace_override(root=cfg_root, env={}) is None
+    assert configured_promoted_footprint_root(root=cfg_root, env={}) is None
+
+    # selector=new resolves <suite>/main-marketplace automatically.
+    (cfg_root / INSTALL_FOOTPRINT_FILE).write_text("new\n", encoding="utf-8")
+    resolved = resolve_promoted_marketplace_override(root=cfg_root, env={})
+    assert resolved is not None
+    assert resolved.footprint_root == main_mp.resolve()
+    assert resolved.marketplace_dir == main_mp.resolve()
+    assert resolved.source_commit == "4" * 40
+    assert resolved.plugin_dir("agent-roles") == (main_mp / "plugins" / "agent-roles").resolve()
+    assert configured_promoted_footprint_root(root=cfg_root, env={}) == main_mp.resolve()
+
+    # Disable env turns off the fallback.
+    assert resolve_promoted_marketplace_override(root=cfg_root, env={OVERRIDE_DISABLE_ENV: "1"}) is None
+    assert configured_promoted_footprint_root(root=cfg_root, env={OVERRIDE_DISABLE_ENV: "1"}) is None
+
+    # Explicit override file still wins over main-marketplace.
+    explicit_fp = _make_footprint(tmp_path / "explicit-fp", commit="5" * 40, gen_id="g-exp")
+    (cfg_root / PROMOTED_OVERRIDE_FILE_NAME).write_text(
+        json.dumps({"schema": OVERRIDE_SCHEMA, "version": OVERRIDE_VERSION, "path": str(explicit_fp)}),
+        encoding="utf-8",
+    )
+    overridden = resolve_promoted_marketplace_override(root=cfg_root, env={})
+    assert overridden is not None and overridden.source_commit == "5" * 40
+    (cfg_root / PROMOTED_OVERRIDE_FILE_NAME).unlink()
+
+    # Raw source (.changefiles) inside main-marketplace fails closed.
+    (main_mp / ".changefiles").mkdir()
+    with pytest.raises(PromotedOverrideError, match="raw source footprint"):
+        resolve_promoted_marketplace_override(root=cfg_root, env={})
+
+
+
 

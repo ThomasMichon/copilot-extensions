@@ -1,23 +1,36 @@
 """Claim admission and rollback within the lease broker's target exclusion."""
 from __future__ import annotations
 
+import os
+import time
+from typing import cast
+
 from . import coordination, lease
 
 
-def _hold(codespace: str):
-    return lease._read_live_records(
-        lease._DEPLOY_HOLDS_FILE, lease.DeployHold, lease.DEPLOY_HOLD_TTL,
-    ).get(codespace)
+def _hold(codespace: str) -> lease.DeployHold | None:
+    return cast(
+        "lease.DeployHold | None",
+        lease._read_live_records(
+            lease._DEPLOY_HOLDS_FILE, lease.DeployHold, lease.DEPLOY_HOLD_TTL,
+        ).get(codespace),
+    )
 
 
-def _held_error(codespace: str, hold) -> lease.ClaimAdmissionRejected:
+def _held_error(codespace: str, hold: lease.DeployHold) -> lease.ClaimAdmissionRejected:
     return lease.ClaimAdmissionRejected(
         f"CodeSpace '{codespace}' is unavailable while provider "
         f"{hold.operation} is in progress",
     )
 
 
-def _check_owner(codespace: str, held, owner: str, force: bool, active) -> bool:
+def _check_owner(
+    codespace: str,
+    held: lease.Lease | None,
+    owner: str,
+    force: bool,
+    active: set[str] | None,
+) -> bool:
     if held is None or lease._claim_owner(held) == owner:
         return False
     from .driving_worktrees import same_worktree_family
@@ -30,6 +43,27 @@ def _check_owner(codespace: str, held, owner: str, force: bool, active) -> bool:
 
 
 def admit_claim(
+    codespace: str,
+    owner: str,
+    *,
+    force: bool,
+    ttl: float,
+    active: set[str] | None,
+    holder_ref: str | None,
+    coordinate: bool,
+    preflight_result: coordination.PreflightResult | None,
+    journal: bool,
+) -> lease.Lease:
+    owner_cwd = owner if owner and os.path.isdir(owner) else None
+    with coordination.working_directory(owner_cwd):
+        return _admit_claim(
+            codespace, owner, force=force, ttl=ttl, active=active,
+            holder_ref=holder_ref, coordinate=coordinate,
+            preflight_result=preflight_result, journal=journal,
+        )
+
+
+def _admit_claim(
     codespace: str,
     owner: str,
     *,
@@ -123,9 +157,9 @@ def admit_claim(
                     codespace, lease._claim_owner(held), owner,
                     "forced" if force else "same worktree family" if family else "prior owner gone",
                 )
-            now = lease.time.time()
+            now = time.time()
             claimed = lease.Lease(
-                codespace=codespace, effort="", pid=lease.os.getpid(), host=lease._this_host(),
+                codespace=codespace, effort="", pid=os.getpid(), host=lease._this_host(),
                 acquired_at=held.acquired_at if held and lease._claim_owner(held) == owner else now,
                 heartbeat_at=now, worktree=owner, lease_token=lease_token,
             )

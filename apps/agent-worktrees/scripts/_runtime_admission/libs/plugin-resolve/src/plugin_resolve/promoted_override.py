@@ -44,6 +44,8 @@ LOCAL_MANIFEST_NAME = "promoted-footprint.json"
 LOCAL_MANIFEST_SCHEMA = "copilot-extensions.promoted-footprint"
 LOCAL_MANIFEST_VERSION = 1
 PIPELINE_STATE_PATH = ".github/release-pipeline-state.json"
+MAIN_MARKETPLACE_DIR_NAME = "main-marketplace"
+INSTALL_FOOTPRINT_FILE = "install-footprint"
 MAX_METADATA_BYTES = 1 << 20
 
 _SHA40 = re.compile(r"[0-9a-f]{40}")
@@ -424,6 +426,32 @@ def _validate_footprint(directory: Path) -> PromotedMarketplaceOverride:
     )
 
 
+def _default_main_marketplace_candidate(config_root: Path) -> Path | None:
+    """Return ``<config_root>/main-marketplace`` when ``install-footprint`` is ``new`` and it exists."""
+    selector = config_root / INSTALL_FOOTPRINT_FILE
+    try:
+        info = selector.lstat()
+    except OSError:
+        return None
+    if (
+        stat.S_ISLNK(info.st_mode)
+        or not stat.S_ISREG(info.st_mode)
+        or getattr(info, "st_file_attributes", 0) & 0x400
+        or info.st_size > 32
+    ):
+        return None
+    try:
+        value = selector.read_bytes().decode("utf-8").strip().lower()
+    except (OSError, UnicodeError):
+        return None
+    if value != "new":
+        return None
+    candidate = config_root / MAIN_MARKETPLACE_DIR_NAME
+    if not os.path.lexists(candidate):
+        return None
+    return candidate
+
+
 def configured_promoted_footprint_root(
     *,
     explicit: str | Path | None = None,
@@ -450,7 +478,8 @@ def configured_promoted_footprint_root(
             try:
                 info = cfg_file.lstat()
             except OSError:
-                return None
+                main_mp = _default_main_marketplace_candidate(config_root)
+                return main_mp.resolve(strict=False) if main_mp is not None else None
             if (
                 stat.S_ISLNK(info.st_mode)
                 or not stat.S_ISREG(info.st_mode)
@@ -504,7 +533,10 @@ def _resolve_override_candidate(
         raise PromotedOverrideError(str(exc)) from exc
     if lease is not None:
         return lease.path
-    return _read_override_file(config_root / OVERRIDE_FILE_NAME)
+    from_file = _read_override_file(config_root / OVERRIDE_FILE_NAME)
+    if from_file is not None:
+        return from_file
+    return _default_main_marketplace_candidate(config_root)
 
 
 def resolve_promoted_marketplace_override(

@@ -21,7 +21,11 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-from . import harness_state, terminal_bridge
+from . import harness_state, terminal_bridge, terminal_bridge_sync
+
+DEFAULT_CLOSE_COOLDOWN_S = terminal_bridge_sync.DEFAULT_CLOSE_COOLDOWN_S
+_auto_open_mux_signature = terminal_bridge_sync.auto_open_mux_signature
+_sync_auto_open_tabs = terminal_bridge_sync.sync_auto_open_tabs
 
 _SAFE_PROJECT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _OPEN_LOCKS_GUARD = threading.Lock()
@@ -217,35 +221,39 @@ def default_title_cache_path(project: str, *, home_dir: Path | None = None) -> P
 
 
 def compact_title_cache_payload(project: str, snapshot: dict[str, Any]) -> dict[str, Any]:
-    """Project a full snapshot into a compact title-only cache document for Lua."""
+    """Project a full snapshot into a compact title + sort-rank cache document for Lua."""
     raw_entries = snapshot.get("entries")
+    valid_entries = [
+        item for item in raw_entries
+        if isinstance(item, dict)
+        and str(item.get("worktree_id") or "").strip()
+        and str(item.get("tab_title") or "").strip()
+    ] if isinstance(raw_entries, list) else []
+    valid_entries.sort(key=terminal_bridge.agent_sort_key)
     compact_entries: list[dict[str, Any]] = []
-    if isinstance(raw_entries, list):
-        for item in raw_entries:
-            if not isinstance(item, dict):
-                continue
-            wt_id = str(item.get("worktree_id") or "").strip()
-            tab_title = str(item.get("tab_title") or "").strip()
-            if not wt_id or not tab_title:
-                continue
-            badge = terminal_bridge.format_machine_tag(
-                str(item.get("machine") or ""),
-                str(item.get("env") or ""),
-            ).strip("[]").lower()
-            status = str(item.get("status") or "").strip().lower()
-            state = str(item.get("state") or "").strip().lower()
-            is_final = (
-                status in terminal_bridge._TERMINAL_STATES
-                or state in terminal_bridge._TERMINAL_STATES
-            )
-            compact_entries.append({
-                "origin_env_id": str(item.get("origin_env_id") or "").strip().lower(),
-                "worktree_id": wt_id,
-                "machine_tag": badge,
-                "tab_title": tab_title,
-                "status": status,
-                "is_final": is_final,
-            })
+    for rank, item in enumerate(valid_entries, start=1):
+        wt_id = str(item.get("worktree_id") or "").strip()
+        tab_title = str(item.get("tab_title") or "").strip()
+        badge = terminal_bridge.format_machine_tag(
+            str(item.get("machine") or ""),
+            str(item.get("env") or ""),
+        ).strip("[]").lower()
+        status = str(item.get("status") or "").strip().lower()
+        state = str(item.get("state") or "").strip().lower()
+        is_final = (
+            status in terminal_bridge._TERMINAL_STATES
+            or state in terminal_bridge._TERMINAL_STATES
+        )
+        compact_entries.append({
+            "origin_env_id": str(item.get("origin_env_id") or "").strip().lower(),
+            "worktree_id": wt_id,
+            "machine_tag": badge,
+            "tab_title": tab_title,
+            "status": status,
+            "is_final": is_final,
+            "interface": str(item.get("interface") or "cli").strip().lower(),
+            "sort_rank": rank,
+        })
     return {
         "version": 1,
         "project": project,
@@ -553,209 +561,6 @@ def _wait_any_feed(
     return "interval"
 
 
-def _auto_open_mux_signature(snapshot: Mapping[str, Any], *, include_remote: bool) -> str:
-    """Stable digest of mux-roster, attach-readiness & source-availability fields for reactive tab auto-open."""
-    raw_entries = snapshot.get("entries")
-    rows: list[tuple[str, str, bool, bool, bool, bool]] = []
-    if isinstance(raw_entries, list):
-        for entry in raw_entries:
-            if not isinstance(entry, Mapping):
-                continue
-            wt_id = str(entry.get("worktree_id") or "").strip()
-            if not wt_id:
-                continue
-            is_local = bool(entry.get("is_local", True))
-            if not is_local and not include_remote:
-                continue
-            origin = str(entry.get("origin_env_id") or "").strip().lower()
-            status = str(entry.get("status") or "").strip().lower()
-            state = str(entry.get("state") or "").strip().lower()
-            is_terminal = status in terminal_bridge._TERMINAL_STATES or state in terminal_bridge._TERMINAL_STATES
-            raw_attach = entry.get("attach_argv")
-            attach_ready = isinstance(raw_attach, list) and len(raw_attach) > 0
-            rows.append((origin, wt_id, is_local, bool(entry.get("mux_live", False)), is_terminal, attach_ready))
-    rows.sort()
-    payload = {
-        "local_available": bool(snapshot.get("local_available", True)),
-        "mirror_available": bool(snapshot.get("mirror_available", True)),
-        "rows": rows,
-    }
-    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
-
-
-def _sync_auto_open_tabs(
-    project: str,
-    snapshot: Mapping[str, Any],
-    *,
-    include_remote: bool,
-    terminal_caller: Callable[[dict[str, Any]], dict[str, Any]],
-    last_open_targets: dict[tuple[str, str], bool],
-    user_closed_targets: dict[tuple[str, str], bool],
-    terminal_state: dict[str, bool] | None = None,
-) -> int:
-    """Auto-open tabs for newly active live mux sessions while respecting user-closed tabs."""
-    raw_entries = snapshot.get("entries")
-    entries: list[Mapping[str, Any]] = (
-        [e for e in raw_entries if isinstance(e, Mapping)]
-        if isinstance(raw_entries, list)
-        else []
-    )
-    local_available = bool(snapshot.get("local_available", True))
-    mirror_available = bool(snapshot.get("mirror_available", True))
-    panes_resp = terminal_caller({"op": "list"})
-    if panes_resp.get("ok") is not True or not isinstance(panes_resp.get("panes"), list):
-        # Never cold-launch a terminal in the background when no terminal window is active
-        # or when the active driver is open-only (unsupported-op).
-        if terminal_state is not None:
-            terminal_state["available"] = False
-            terminal_state["had_errors"] = False
-        return 0
-    if terminal_state is not None:
-        terminal_state["available"] = True
-        terminal_state["had_errors"] = False
-    panes: list[Mapping[str, Any]] = [p for p in panes_resp["panes"] if isinstance(p, Mapping)]
-
-    dup_wt_ids, dup_tags = terminal_bridge._origin_collision_sets(entries)
-    current_open: dict[tuple[str, str], bool] = {}
-    current_live_mux: dict[tuple[str, str], bool] = {}
-    for entry in entries:
-        wt_id = str(entry.get("worktree_id") or "").strip()
-        if not wt_id:
-            continue
-        is_local = bool(entry.get("is_local", True))
-        if not is_local and not include_remote:
-            continue
-        status = str(entry.get("status") or "").strip().lower()
-        state = str(entry.get("state") or "").strip().lower()
-        origin = str(entry.get("origin_env_id") or "").strip().lower()
-        key = (origin, wt_id)
-        is_terminal = status in terminal_bridge._TERMINAL_STATES or state in terminal_bridge._TERMINAL_STATES
-        if not is_terminal and bool(entry.get("mux_live", False)):
-            current_live_mux[key] = is_local
-        if any(
-            terminal_bridge.pane_matches_entry(
-                p, entry, duplicate_wt_ids=dup_wt_ids, duplicate_tags_for_wt=dup_tags,
-            )
-            for p in panes
-        ):
-            current_open[key] = is_local
-
-    # Targets that disappeared from open panes while their mux stayed live were closed by the operator.
-    for vanished, van_is_local in list(last_open_targets.items()):
-        if vanished not in current_open and vanished in current_live_mux:
-            user_closed_targets[vanished] = van_is_local
-    # Re-arm auto-open only when the owning source is available and the mux stopped,
-    # or when the operator reopened the tab directly.
-    for suppressed, sup_is_local in list(user_closed_targets.items()):
-        if suppressed in current_open:
-            user_closed_targets.pop(suppressed, None)
-            continue
-        source_avail = local_available if sup_is_local else mirror_available
-        if source_avail and suppressed not in current_live_mux:
-            user_closed_targets.pop(suppressed, None)
-
-    plan = terminal_bridge.plan_tab_reconcile(
-        entries, panes, include_remote=include_remote, startup_only=False,
-    )
-    filtered_open = tuple(
-        item for item in plan.open_background_mux
-        if (str(item.get("origin_env_id") or "").strip().lower(), str(item.get("worktree_id") or "").strip())
-        not in user_closed_targets
-    )
-    opened_count = 0
-    newly_opened: dict[tuple[str, str], bool] = {}
-    if filtered_open or plan.update_titles:
-        active_candidates_by_window: dict[int | None, list[int]] = {}
-        all_active_panes: list[int] = []
-        if filtered_open:
-            for pane in panes:
-                if pane.get("is_active") is True and type(pane.get("pane_id")) is int:
-                    pid = pane["pane_id"]
-                    raw_wid = pane.get("window_id")
-                    wid = raw_wid if type(raw_wid) is int else None
-                    active_candidates_by_window.setdefault(wid, []).append(pid)
-                    all_active_panes.append(pid)
-        # Only restore focus for a window when exactly one pane/tab reports is_active=True
-        # (WezTerm cli list marks each tab's active pane is_active=True, which is ambiguous across tabs).
-        active_pane_by_window: dict[int | None, int] = {
-            wid: pids[0]
-            for wid, pids in active_candidates_by_window.items()
-            if len(pids) == 1
-        }
-        unique_fallback_pane: int | None = all_active_panes[0] if len(all_active_panes) == 1 else None
-        filtered_plan = terminal_bridge.TabReconcilePlan(
-            open_background_mux=filtered_open,
-            open_parked_recovery=(),
-            update_titles=plan.update_titles,
-            stale_final_tabs=plan.stale_final_tabs,
-            duplicate_wt_ids=plan.duplicate_wt_ids,
-            duplicate_tags_for_wt=plan.duplicate_tags_for_wt,
-        )
-        outcome = terminal_bridge.apply_tab_reconcile(
-            filtered_plan, project=project, dry_run=False, terminal_caller=terminal_caller,
-        )
-        raw_errors = outcome.get("errors")
-        if terminal_state is not None:
-            terminal_state["had_errors"] = bool(
-                outcome.get("ok") is not True
-                or (isinstance(raw_errors, list) and len(raw_errors) > 0)
-            )
-        planned_locality = {
-            (str(item.get("origin_env_id") or "").strip().lower(), str(item.get("worktree_id") or "").strip()): bool(item.get("is_local", True))
-            for item in filtered_open
-        }
-        affected_windows: set[int | None] = set()
-        raw_applied = outcome.get("applied")
-        if isinstance(raw_applied, list):
-            for rec in raw_applied:
-                if isinstance(rec, Mapping) and rec.get("action") == "background-mux":
-                    opened_count += 1
-                    nested_res = rec.get("result")
-                    raw_rec_wid = (
-                        nested_res.get("window_id")
-                        if isinstance(nested_res, Mapping) and nested_res.get("window_id") is not None
-                        else rec.get("window_id")
-                    )
-                    affected_windows.add(raw_rec_wid if type(raw_rec_wid) is int else None)
-                    wt_opened = str(rec.get("worktree_id") or "").strip()
-                    origin_opened = str(rec.get("origin_env_id") or "").strip().lower()
-                    if wt_opened:
-                        pair = (origin_opened, wt_opened)
-                        newly_opened[pair] = planned_locality.get(pair, True)
-        open_errored = isinstance(raw_errors, list) and any(
-            isinstance(err, Mapping) and err.get("action") == "background-mux"
-            for err in raw_errors
-        )
-        if filtered_open and (opened_count > 0 or open_errored):
-            if open_errored and not affected_windows:
-                affected_windows.add(None)
-            restored: set[int] = set()
-            for wid in affected_windows:
-                restore_pid = (
-                    active_pane_by_window.get(wid)
-                    if wid is not None
-                    else unique_fallback_pane
-                )
-                if restore_pid is not None and restore_pid not in restored:
-                    restored.add(restore_pid)
-                    try:
-                        terminal_caller({"op": "focus", "pane_id": restore_pid})
-                    except Exception:
-                        pass
-    # Preserve last-open history for targets whose snapshot source is temporarily unavailable
-    # so a tab closed during an outage is still recognized as manually closed on recovery.
-    retained_unavailable = {
-        key: is_loc
-        for key, is_loc in last_open_targets.items()
-        if not (local_available if is_loc else mirror_available)
-    }
-    last_open_targets.clear()
-    last_open_targets.update(retained_unavailable)
-    last_open_targets.update(current_open)
-    last_open_targets.update(newly_opened)
-    return opened_count
-
-
 def _bounded_sleep(seconds: float, stop_event: threading.Event | None) -> None:
     if stop_event is not None:
         stop_event.wait(timeout=max(0.05, seconds))
@@ -777,6 +582,8 @@ def watch_title_cache(
     sleep_fn: Callable[[float, threading.Event | None], None] | None = None,
     auto_open: bool = False,
     include_remote: bool = False,
+    close_cooldown_s: float = DEFAULT_CLOSE_COOLDOWN_S,
+    pane_probe_interval_s: float | None = None,
     terminal_caller: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the reusable single-process title-cache publisher (and optional reactive tab auto-opener)."""
@@ -796,14 +603,21 @@ def watch_title_cache(
     cache_default_home = runtime_home is None and snapshot_reader is None
     cached_home: Path | None = None
     last_open_targets: dict[tuple[str, str], bool] = {}
-    user_closed_targets: dict[tuple[str, str], bool] = {}
+    user_closed_targets: dict[tuple[str, str], Any] = {}
     last_auto_open_mux_sig: str | None = None
     last_auto_open_title_sig: str | None = None
     last_auto_open_checked_at = 0.0
-    terminal_state: dict[str, bool] = {"available": True, "had_errors": False}
+    terminal_state: dict[str, Any] = {
+        "available": True, "had_errors": False, "next_cooldown_expiry": None,
+    }
     sync_retry_backoff = min(periodic_interval, 1.0)
     sync_next_retry_at = 0.0
     title_sync_interval = max(30.0, periodic_interval)
+    pane_probe_interval = (
+        max(0.05, float(pane_probe_interval_s))
+        if pane_probe_interval_s is not None
+        else max(30.0, periodic_interval)
+    )
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
     mirror_feed: _PersistentFeedClient | None = None
     if include_remote:
@@ -861,7 +675,14 @@ def watch_title_cache(
                         terminal_state["had_errors"]
                         and now_mono >= sync_next_retry_at
                     )
-                    if mux_changed or title_sync_due or reprobe_due or retry_due:
+                    next_cd = terminal_state.get("next_cooldown_expiry")
+                    cooldown_due = isinstance(next_cd, (int, float)) and now_mono >= next_cd
+                    pane_probe_due = (
+                        bool(terminal_state["available"])
+                        and bool(last_open_targets)
+                        and (now_mono - last_auto_open_checked_at) >= pane_probe_interval
+                    )
+                    if mux_changed or title_sync_due or reprobe_due or retry_due or cooldown_due or pane_probe_due:
                         bound_home = effective_home
 
                         def _default_term_caller(payload: dict[str, Any]) -> dict[str, Any]:
@@ -878,6 +699,7 @@ def watch_title_cache(
                             last_open_targets=last_open_targets,
                             user_closed_targets=user_closed_targets,
                             terminal_state=terminal_state,
+                            close_cooldown_s=close_cooldown_s,
                         )
                         last_auto_open_checked_at = now_mono
                         last_auto_open_mux_sig = mux_sig
@@ -919,7 +741,12 @@ def watch_title_cache(
                     mirror_backoff = min(300.0, mirror_backoff * 2.0)
 
             active_feeds = [feed] + ([mirror_feed] if mirror_feed is not None and mirror_feed._sock is not None else [])
-            outcome = _wait_any_feed(active_feeds, interval_s=periodic_interval, stop_event=stop_event)
+            wait_interval = periodic_interval
+            next_cd_wait = terminal_state.get("next_cooldown_expiry")
+            if isinstance(next_cd_wait, (int, float)):
+                rem_cd = max(0.05, next_cd_wait - time.monotonic())
+                wait_interval = min(wait_interval, rem_cd)
+            outcome = _wait_any_feed(active_feeds, interval_s=wait_interval, stop_event=stop_event)
             if outcome == "disconnected":
                 if feed._sock is None:
                     cached_home = None
