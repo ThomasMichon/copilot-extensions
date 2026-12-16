@@ -58,11 +58,23 @@ adding signal. At the start of each recurring cycle:
    [watchdog checks](watchdog-checks.md) (two consecutive observations without
    progress, an elapsed validation or open-obligation deadline, or an overdue
    question revisit time). Check those independent roster and watchdog triggers
-   before skipping deeper inspection; only when the Delta Sweep Collector
-   reports zero state transitions, zero new `input_required` prompts, zero
-   overdue steers or threads, **and** zero elapsed watchdog triggers, record
-   one compact sweep observation row and finish the tick in one turn without
-   spawning analyst sub-agents.
+   (and any due round-robin rotation pass below) before skipping deeper
+   inspection; only when the Delta Sweep Collector reports zero state
+   transitions, zero new `input_required` prompts, zero overdue steers or
+   threads, zero elapsed watchdog triggers, **and** no round-robin slot
+   rotation or closeout action is due, record one compact sweep observation row
+   and finish the tick in one turn without spawning analyst sub-agents.
+5. **Execute the continuous round-robin rotation pass (when granted).** Under a
+   recorded round-robin / planned-lifecycle grant, check vacated or below-cap
+   host slots on every recurring tick: process verified-clean `parked-closeout`
+   candidates (under closeout authorization, after checking `git stash list`
+   and claimed child worktrees), cycle clean idle merged or externally-waiting
+   headed sessions out via graceful `/exit` (retaining `required_wait` or
+   `productive_wait` ledger records) and explicitly retire finished headless
+   burst/triage ACP sessions, and rotate the next qualified dormant or
+   re-steered worktree in on the charter's required model and reasoning effort
+   after passing the mandatory vision-alignment triage gate (see
+   [round-robin throughput](round-robin-throughput.md)).
 
 ## G5a (Observed Health) vs G5b (Coverage Debt)
 
@@ -140,9 +152,13 @@ storing state at `$FLEET_STEWARD_LEDGER_DB` (default
   flagged deltas to a bounded cheaper sub-agent rather than dumping raw tables
   into the coordinator's context.
 
-**Compact rollover checkpoint (`< 2 KB`):** keep `checkpoint.md` strictly under
-2 KB — storing only the ledger location, charter revision, open thread IDs,
-active alerts/waste/overdue steers, and the single next action. Full state
-stays in the structured ledger and is queried on demand in O(1) per target.
-Rolling external status summaries should likewise enforce a hard byte ceiling
-(for example `< 15 KB`) rather than appending unbounded history into one comment.
+**Compact rollover checkpoint (`< 2 KB`) and proactive context-ceiling rollover:**
+enforce the charter's configurable **context rollover ceiling** (for example
+proactive native context rollover at ~60% prompt usage) before context growth
+degrades steady-state ticks, delegating deep target analysis to bounded cheaper
+sub-agents so each tick stays minimal. Keep `checkpoint.md` strictly under 2 KB
+— storing only the ledger location, charter revision, open thread IDs, active
+alerts/waste/overdue steers, and the single next action. Full state stays in the
+structured ledger and is queried on demand in O(1) per target. Rolling external
+status summaries should likewise enforce a hard byte ceiling (for example
+`< 15 KB`) rather than appending unbounded history into one comment.

@@ -363,6 +363,30 @@ def _should_probe_supersession(daemon: Any, now: float) -> bool:
     return True
 
 
+_RETIRE_POLL_SLICE_S = 1.0
+
+
+def _sleep_checking_retire(daemon: Any, interval: float) -> None:
+    """Sleep for ``interval`` seconds while polling for cooperative retirement."""
+    from .config import run_dir as _run_dir
+    from .supervisor_retire_signal import is_retire_requested
+
+    if is_retire_requested(_run_dir()):
+        raise KeyboardInterrupt("supervisor retirement requested")
+    if interval <= _RETIRE_POLL_SLICE_S:
+        daemon.sleep(interval)
+        if is_retire_requested(_run_dir()):
+            raise KeyboardInterrupt("supervisor retirement requested")
+        return
+    waited = 0.0
+    while waited < interval:
+        if is_retire_requested(_run_dir()):
+            raise KeyboardInterrupt("supervisor retirement requested")
+        step = min(interval - waited, _RETIRE_POLL_SLICE_S)
+        daemon.sleep(step)
+        waited += step
+
+
 def wait_or_handoff(
     daemon: Any,
     interval: float,
@@ -382,14 +406,19 @@ def wait_or_handoff(
     if not daemon._managed_uncertain:
         setattr(daemon, "_uncertain_supersession_streak", 0)
     if phase != "withdrawing" and daemon._managed_uncertain and not watching:
-        daemon.sleep(interval)
+        _sleep_checking_retire(daemon, interval)
         return False
     if phase not in {"preparing", "withdrawing"} and not watching:
-        daemon.sleep(interval)
+        _sleep_checking_retire(daemon, interval)
         return False
     waited = 0.0
     uncertain_wake_deadline: float | None = None
+    from .config import run_dir as _run_dir
+    from .supervisor_retire_signal import is_retire_requested
+
     while waited < interval:
+        if is_retire_requested(_run_dir()):
+            raise KeyboardInterrupt("supervisor retirement requested")
         current = daemon._source_handoff
         current_phase = current.get("phase") if isinstance(current, dict) else None
         if current_phase != "withdrawing" and daemon._managed_uncertain:

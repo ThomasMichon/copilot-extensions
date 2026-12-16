@@ -187,6 +187,8 @@ class ResolvedResource:
             return "enabled" if self.desired.get("state", "present") == "present" else "disabled"
         if self.type == "fleet-update":
             return "enabled" if self.desired.get("state", "present") == "present" else "disabled"
+        if self.type == "windows-task-policy":
+            return f"logon_type={self.desired.get('logon_type', 'interactive')}"
         fallback: str = self.desired.get("state", "present")
         return fallback
 
@@ -1826,6 +1828,7 @@ def _build_handlers() -> dict[str, ResourceHandler]:
     from .resource_power import PowerSettingResourceHandler
     from .resource_self_update import SelfUpdateResourceHandler
     from .resource_health_job import HealthJobResourceHandler
+    from .resource_windows_task_policy import WindowsTaskPolicyResourceHandler
 
     return {
         "package": PackageResourceHandler(),
@@ -1839,6 +1842,7 @@ def _build_handlers() -> dict[str, ResourceHandler]:
         "copilot-cli-update": CopilotCliUpdateResourceHandler(),
         "gh-account": GhAccountResourceHandler(),
         "git-config": GitConfigResourceHandler(),
+        "windows-task-policy": WindowsTaskPolicyResourceHandler(),
     }
 
 

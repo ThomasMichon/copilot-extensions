@@ -2002,11 +2002,18 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 log.info("another supervisor daemon already holds %s; standing down",
                          supervisor_lease_scope(self.machine, self.env))
                 return 3
-        from .supervisor_source import try_self_update, wait_or_handoff
+        from .supervisor_source import _sleep_checking_retire, try_self_update, wait_or_handoff
         daemon_audit(self, "start", "singleton-acquired" if single_instance else "unguarded-run", outcome="ok")
         reconnect_streak = 0
         try:
+            from .config import run_dir as _run_dir
+            from .supervisor_retire_signal import clear_retire_request, is_retire_requested
+
             while True:
+                if is_retire_requested(_run_dir()):
+                    clear_retire_request(_run_dir())
+                    daemon_audit(self, "retire", "retire-signal-requested", outcome="ok")
+                    break
                 if self._source_handoff is not None and self._source_handoff["phase"] == "withdrawing":
                     if try_self_update(self):
                         self.self_update_triggered = True
@@ -2025,7 +2032,10 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     )
                     if once:
                         break
-                    self.sleep(_GOVERNANCE_BACKOFF_SECONDS)
+                    try:
+                        _sleep_checking_retire(self, _GOVERNANCE_BACKOFF_SECONDS)
+                    except KeyboardInterrupt:
+                        break
                     continue
                 cycle_started = False
                 cycle_finished = False
@@ -2045,7 +2055,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                         )
                         if once:
                             break
-                        self.sleep(_GOVERNANCE_BACKOFF_SECONDS)
+                        _sleep_checking_retire(self, _GOVERNANCE_BACKOFF_SECONDS)
                         continue
                     self._cycle_count += 1
                     cycle_id = self._cycle_count

@@ -92,8 +92,12 @@ completion agents finalize and drop out, and new ones replace them. Under a
 recurring assignment, run until its recorded end
 condition and report confidence per goal; **never self-declare an open-ended
 assignment done**. For a recurring fleet assignment, the fleet duty is not
-done unless every target worktree reads FINAL or ACTIVE, or none remain, and
-even then the monitor keeps every agent active; see
+done unless every target worktree reads FINAL or ACTIVE, or none remain; even
+then the duty continues -- keeping every unblocked agent active, or under a
+bounded round-robin grant keeping the configured concurrency band productively
+occupied with active unblocked work while cycling clean merged or
+externally-waiting sessions out (`required_wait`) rather than letting idle
+sessions exhaust host capacity or RAM; see
 [done state](references/path-to-finalization.md#done-state).
 
 ## 1. Establish the charter
@@ -342,10 +346,14 @@ discriminating experiment or return to the parent, not "try harder" or
 Before an authorized send, follow the [steering protocol](references/steering.md):
 resolve the recipient's current head through its existing owner, recheck later
 holds, confirm the message still applies, and persist the pending steer before
-sending. Use the supplied messaging adapter and the existing peer-engagement
-rules. An ambiguous or changed owner requires reconciliation, not an alternate
-target. Never turn a recommendation into permission to deploy, bypass review or
-terminate another owner's process.
+sending (in ledger-backed runs, via `fleet_steward_ledger.py steer record`, which
+enforces at most one open steer per target and `issue_key`, followed by
+`steer update` for delivery, adoption, or closure; when neither an explicit
+steering scope nor standing goal-establishment authority covers the message,
+preserve the read-only fallback with **messages sent: none**). Use the supplied
+messaging adapter and the existing peer-engagement rules. An ambiguous or changed
+owner requires reconciliation, not an alternate target. Never turn a recommendation
+into permission to deploy, bypass review or terminate another owner's process.
 
 Keep at most one outstanding steer per target and unchanged issue. Unknown
 delivery is not failure and must not trigger blind resend. Delivery,
@@ -402,7 +410,15 @@ never only in the note or agent memory.
 Prefer a queryable [structured per-worktree ledger](references/hub-and-spoke-ledger.md#structured-per-worktree-ledger-contract)
 (`worktrees`, `grants_holds`, `threads`, `steers`, `sweeps`, `charter`) persisted
 outside any single session window so per-target lookups are O(1) and `checkpoint.md`
-stays under 2 KB across context rollovers. Keep the supervisory note compact:
+stays under 2 KB across context rollovers. Start every ledger-backed recurring tick
+with `fleet_steward_ledger.py tick digest` (`< 2 KB` above-the-fold Attention,
+cross-timezone/same-second deltas, below-the-fold SQL counts with targeted/bulk
+drill-down handles, and `--full` for on-demand audits), delegate deep target
+analysis to bounded cheaper sub-agents, enforce the charter's configurable
+**context rollover ceiling** (for example proactive native context rollover at ~60%
+prompt usage with `< 2 KB` `checkpoint.md`), and under a recorded round-robin/
+planned-lifecycle grant run the recurring-cycle round-robin slot pass each tick so
+steady-state supervision stays minimal. Keep the supervisory note compact:
 targets, root pointers, coverage cursor, last delta, current blocker, outstanding
 steer, next observation and pointers to the thread register and the per-target
 charter summaries. Do not copy every worker's plan: a charter summary indexes the
@@ -452,15 +468,21 @@ effects under their recorded grants:
   predecessor lineage, and is reported as recovery only after the successor is
   verified as the authoritative native head.
 - **Dormant resume & round-robin throughput.** Under reactivation and
-  planned-lifecycle grants, operate within a bounded active concurrency band:
-  first triage older dormant worktrees against current committed visions
-  (`aligned`, `parked-resteer`, `parked-superseded`, `parked-closeout`), never
-  blindly reactivating counter-course work; enforce any charter model/effort
-  requirement with launch-time CLI overrides on resumed sessions; drive
-  milestone-bounded slices and cycle clean, idle or hard-blocked heads out to
-  rotate the next qualified worktree in. Counter-course salvage, branch reset,
-  effort abandonment, issue closure and finalization occur only under explicit
-  operator authorization. See
+  planned-lifecycle grants, run continuous automatic round-robin as a standing
+  recurring-cycle step within a bounded active concurrency band: on every tick,
+  check vacated or below-cap host slots, process verified-clean `parked-closeout`
+  candidates (under closeout authorization), triage older dormant worktrees
+  against current committed visions (`aligned`, `parked-resteer`,
+  `parked-superseded`, `parked-closeout`) without blindly reactivating
+  counter-course work, enforce any charter model/effort requirement with
+  launch-time CLI overrides on resumed sessions, cycle clean idle merged or
+  externally-waiting heads out (graceful `/exit` for headed CLI; explicit
+  session retirement/end for finished burst/triage headless ACP sessions) while
+  retaining their worktree record (`required_wait`/`productive_wait`) so host
+  slots and RAM stay free for active unblocked work, and rotate the next
+  qualified dormant or re-steered worktree in. Counter-course salvage, branch
+  reset, effort abandonment, issue closure and finalization occur only under
+  explicit operator authorization. See
   [round-robin throughput and vision triage](references/round-robin-throughput.md)
   and [resuming dormant agents](references/path-to-finalization.md#resuming-dormant-and-crashed-agents).
 - **Planned lifecycle.** Stop, update, restart or cycle a persistent agent only
