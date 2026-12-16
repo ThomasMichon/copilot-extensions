@@ -62,7 +62,7 @@ def test_registered_base_supervisor_recovery_uses_existing_tree_and_retirement_o
 def test_registered_supervisor_expands_addressed_short_path_before_receipt_comparison(
     registered_base_supervisor: RegisteredSupervisor, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_procutil import _daemon_instance_store as store
+    from agent_procutil import _daemon_instance_io as instance_io
 
     root, master, _, _, _ = registered_base_supervisor
     alias = Path(r"C:\PROGRA~1\Dispatch")
@@ -72,7 +72,7 @@ def test_registered_supervisor_expands_addressed_short_path_before_receipt_compa
         expanded.append(path)
         return root if path == alias else path
 
-    monkeypatch.setattr(store, "_expanded_path", expand)
+    monkeypatch.setattr(instance_io, "expanded_path", expand)
     assert supervisor_processes._registered_supervisor_roots([master], alias) == {master.pid}
     assert expanded == [alias]
 

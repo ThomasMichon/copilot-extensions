@@ -210,24 +210,41 @@ def _recorded_pid(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
 
 
-def _routing_pids(
-    roots: Iterable[Path], app: str, relpaths: tuple[str, ...],
-) -> set[int]:
-    """PIDs an application in ``roots`` published to its routing/endpoint records."""
-    pids: set[int] = set()
+def _matches_routing_record(
+    roots: Iterable[Path],
+    app: str,
+    relpaths: tuple[str, ...],
+    process: ProcessInfo,
+    *,
+    require_start_time: bool = False,
+) -> bool:
+    """Whether ``process`` matches a live routing/endpoint record under ``roots``.
+
+    When a routing record carries ``process_start_time`` (or ``require_start_time``
+    is set, as for the status monitor whose holder is later terminated by identity),
+    a stale PID whose start time no longer matches is rejected.
+    """
     for root in roots:
         if root.name.lstrip(".") != app:
             continue
-        records: list[object] = []
         for relpath in relpaths:
             try:
                 data = json.loads((root / relpath).read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
-            if isinstance(data, dict):
-                records.extend([data, data.get("active"), data.get("previous")])
-        pids.update(pid for pid in map(_recorded_pid, records) if pid is not None)
-    return pids
+            if not isinstance(data, dict):
+                continue
+            for entry in (data, data.get("active"), data.get("previous")):
+                if not isinstance(entry, dict) or _recorded_pid(entry) != process.pid:
+                    continue
+                recorded_start = entry.get("process_start_time")
+                if isinstance(recorded_start, str) and recorded_start.strip():
+                    if process.started is not None and str(process.started) == recorded_start.strip():
+                        return True
+                    continue
+                if not require_start_time:
+                    return True
+    return False
 
 
 def _env_value(env: Mapping[str, str], name: str) -> str:
@@ -248,11 +265,12 @@ def _dispatch_env_matches(
     if env is None:
         return False
     patterns = [_root_pattern(root) for root in dispatch_roots]
-    declared = _env_value(env, "AGENT_DISPATCH_INSTALL_DIR") or _env_value(
-        env, "AGENT_DISPATCH_RUN_DIR",
-    )
-    if declared:
-        return _under(declared, patterns)
+    run_dir = _env_value(env, "AGENT_DISPATCH_RUN_DIR")
+    if run_dir and _under(run_dir, patterns):
+        return True
+    install = _env_value(env, "AGENT_DISPATCH_INSTALL_DIR")
+    if install:
+        return _under(install, patterns)
     if _env_value(env, "COPILOT_EXTENSIONS_CONTEXT"):
         return False
     home = _env_value(env, "USERPROFILE" if os.name == "nt" else "HOME") or str(Path.home())
@@ -277,17 +295,21 @@ def state_writers(
         if _bridge_daemon(process):
             return process.pid in _bridge_pids(scoped)
         if _status_monitor(process):
-            return process.pid in _routing_pids(
-                scoped, "agent-worktrees", ("status-monitor-routing/active.json",),
+            return _matches_routing_record(
+                scoped,
+                "agent-worktrees",
+                ("status-monitor-routing/active.json",),
+                process,
+                require_start_time=True,
             )
         found = service_for(process)
         if found is not None and found.app == "agent-index":
-            return process.pid in _routing_pids(
-                scoped, "agent-index", ("active.json", "run/endpoint.json"),
+            return _matches_routing_record(
+                scoped, "agent-index", ("active.json", "run/endpoint.json"), process,
             )
         if (found is not None and found.app == "agent-dispatch") or _DISPATCH_SUPERVISOR(process):
-            if process.pid in _routing_pids(
-                scoped, "agent-dispatch", ("active.json", "run/endpoint.json"),
+            if _matches_routing_record(
+                scoped, "agent-dispatch", ("active.json", "run/endpoint.json"), process,
             ):
                 return True
             return bool(dispatch_roots) and _dispatch_env_matches(process, dispatch_roots, reader)

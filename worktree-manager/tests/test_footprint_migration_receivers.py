@@ -1559,18 +1559,21 @@ def test_a_status_monitor_on_a_shared_interpreter_holds_state_its_routing_table_
 ) -> None:
     wt = tmp_path / ".agent-worktrees"
     write(wt / "status-monitor-routing" / "active.json", json.dumps({
-        "active": {"bind": "127.0.0.1", "port": 52989, "pid": 35036},
-        "previous": {"bind": "127.0.0.1", "port": 52988, "pid": 35035},
+        "active": {"bind": "127.0.0.1", "port": 52989, "pid": 35036, "process_start_time": "1001"},
+        "previous": {"bind": "127.0.0.1", "port": 52988, "pid": 35035, "process_start_time": "1000"},
     }))
     other = tmp_path / ".agent-dispatch"
     base = r"C:\Users\x\AppData\Roaming\uv\python\cpython-3.11\python.exe"
     monitor = f'"{base}" -m agent_worktrees status-monitor --passive --control-port 52989'
 
     writes = services.state_writers([wt, other])
-    assert writes(process(monitor, exe=base, pid=35036))
-    assert writes(process(monitor, exe=base, pid=35035))
-    assert not writes(process(monitor, exe=base, pid=35099))
-    assert not services.state_writers([other])(process(monitor, exe=base, pid=35036))
+    assert writes(ProcessInfo(35036, None, base, monitor, started=1001))
+    assert writes(ProcessInfo(35035, None, base, monitor, started=1000))
+    # Stale routing PID (reused by a newer monitor incarnation) or missing identity is rejected.
+    assert not writes(ProcessInfo(35036, None, base, monitor, started=9999))
+    assert not writes(ProcessInfo(35036, None, base, monitor, started=None))
+    assert not writes(ProcessInfo(35099, None, base, monitor, started=1001))
+    assert not services.state_writers([other])(ProcessInfo(35036, None, base, monitor, started=1001))
 
 
 def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution(
@@ -1579,30 +1582,49 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
     home = tmp_path / "home"
     legacy = home / ".agent-dispatch"
     app = home / ".copilot-extensions" / "apps" / "agent-dispatch"
+    write(legacy / "active.json", json.dumps({
+        "active": {"bind": "127.0.0.1", "port": 9847, "pid": 47695, "process_start_time": "5555"},
+    }))
     base = r"C:\Users\x\AppData\Roaming\uv\python\cpython-3.11\python.exe"
     supervisor = (
         f'"{base}" -m agent_dispatch supervise --supervisor-id '
         "declared:agent-worker-pools@odsp-web-harness-local:general-task-worker"
     )
+    coordinator = f'"{base}" -m agent_dispatch serve --host 127.0.0.1 --port 9847'
     envs: dict[int, Mapping[str, str]] = {
         47688: {"USERPROFILE": str(home), "HOME": str(home)},
         47689: {"AGENT_DISPATCH_INSTALL_DIR": str(legacy)},
         32512: {"AGENT_DISPATCH_INSTALL_DIR": str(app)},
         47690: {"COPILOT_EXTENSIONS_CONTEXT": str(home / "cell" / "install.json")},
+        # App install root + legacy run dir writes into BOTH roots.
+        47691: {"AGENT_DISPATCH_INSTALL_DIR": str(app), "AGENT_DISPATCH_RUN_DIR": str(legacy / "run")},
+        # External run dir + unset install dir still writes to default legacy install root.
+        47692: {
+            "USERPROFILE": str(home),
+            "HOME": str(home),
+            "AGENT_DISPATCH_RUN_DIR": str(tmp_path / "external-run"),
+        },
     }
     reader: services.EnvReader = lambda proc: envs.get(proc.pid)
 
     legacy_writes = services.state_writers([legacy], env_reader=reader)
     assert legacy_writes(process(supervisor, exe=base, pid=47688))
     assert legacy_writes(process(supervisor, exe=base, pid=47689))
+    assert legacy_writes(process(supervisor, exe=base, pid=47691))
+    assert legacy_writes(process(supervisor, exe=base, pid=47692))
     assert not legacy_writes(process(supervisor, exe=base, pid=32512))
     assert not legacy_writes(process(supervisor, exe=base, pid=47690))
     assert not legacy_writes(process(supervisor, exe=base, pid=99999))
+    # Routing-record matching for Dispatch verifies process_start_time when recorded.
+    assert legacy_writes(ProcessInfo(47695, None, base, coordinator, started=5555))
+    assert not legacy_writes(ProcessInfo(47695, None, base, coordinator, started=9999))
 
     app_writes = services.state_writers([app], env_reader=reader)
     assert app_writes(process(supervisor, exe=base, pid=32512))
+    assert app_writes(process(supervisor, exe=base, pid=47691))
     assert not app_writes(process(supervisor, exe=base, pid=47688))
     assert not app_writes(process(supervisor, exe=base, pid=47689))
+    assert not app_writes(process(supervisor, exe=base, pid=47692))
 
 
 def test_lifecycle_verbs_drop_every_footprint_pinned_runtime_location() -> None:

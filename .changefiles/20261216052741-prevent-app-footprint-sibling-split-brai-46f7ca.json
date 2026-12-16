@@ -10,6 +10,10 @@
       "type": "patch"
     },
     {
+      "plugin": "agent-pull-requests",
+      "type": "patch"
+    },
+    {
       "plugin": "worktree-manager",
       "type": "patch"
     }

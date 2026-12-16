@@ -90,7 +90,7 @@ def test_application_footprint_sibling_launch_prefixes_ignore_stale_legacy_slots
     assert procutil.agent_pull_requests_launch_prefix() == [str(pr_py), "-I", "-m", "agent_pull_requests"]
 
     # Missing app-footprint sibling must NOT fall back to the stale legacy slot on Windows.
-    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(procutil, "os", SimpleNamespace(name="nt", environ=os.environ))
     (apps / "agent-bridge" / "current-version").unlink()
     for p in (apps / "agent-bridge" / "versions").rglob("*"):
         if p.is_file():
@@ -179,10 +179,14 @@ def test_windows_registration_launcher_stamps_install_dir_marker_for_retirement(
         return SimpleNamespace()
 
     monkeypatch.setenv("AGENT_DISPATCH_INSTALL_DIR", str(app_root))
-    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(
+        supervisor_registration,
+        "os",
+        SimpleNamespace(name="nt", path=os.path, environ=os.environ),
+    )
     monkeypatch.setattr(supervisor_registration, "spawn_instance", fake_spawn)
 
-    base_py = r"C:\Users\u\AppData\Roaming\uv\python\cpython-3.11\python.exe"
+    base_py = str(tmp_path / "python.exe")
     launcher = supervisor_registration.SubprocessLauncher()
     launcher.launch({}, [base_py, "-m", "agent_dispatch", "supervise", "--supervisor-id", "pool-a"])
 
@@ -192,19 +196,21 @@ def test_windows_registration_launcher_stamps_install_dir_marker_for_retirement(
 
     # An orphaned child supervisor running under the shared uv base interpreter
     # is now directly attributable to its install_dir during supervisor retirement.
+    win_py = r"C:\Users\u\AppData\Roaming\uv\python\cpython-3.11\python.exe"
+    win_root = r"C:\Users\u\.copilot-extensions\apps\agent-dispatch"
     orphan = supervisor_processes.WindowsProcess(
         pid=47688,
         parent_pid=32092,
-        executable=base_py,
-        command_line=f'"{base_py}" -X "agent_dispatch_install_dir={app_root.resolve()}" -m agent_dispatch supervise --supervisor-id pool-a',
+        executable=win_py,
+        command_line=f'"{win_py}" -X "agent_dispatch_install_dir={win_root}" -m agent_dispatch supervise --supervisor-id pool-a',
     )
     other = supervisor_processes.WindowsProcess(
         pid=47689,
         parent_pid=32092,
-        executable=base_py,
-        command_line=f'"{base_py}" -X "agent_dispatch_install_dir={tmp_path / ".agent-dispatch"}" -m agent_dispatch supervise --supervisor-id pool-a',
+        executable=win_py,
+        command_line=rf'"{win_py}" -X "agent_dispatch_install_dir=C:\Users\u\.agent-dispatch" -m agent_dispatch supervise --supervisor-id pool-a',
     )
     selected = supervisor_processes.select_supervisor_generation_pids(
-        [orphan, other], app_root.resolve(), run_dir=app_root.resolve() / "run",
+        [orphan, other], win_root, run_dir=win_root + r"\run",
     )
     assert selected == [47688]
