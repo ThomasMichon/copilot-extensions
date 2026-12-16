@@ -7,6 +7,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -165,3 +166,31 @@ def test_foreign_owned_runtime_barrier_stays_fail_closed_and_warns_once(
     foreign[0] = True
     assert identity.legacy_work_blocked()
     assert len(warnings()) == 2
+
+
+def test_failed_prune_with_random_temp_names_warns_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, runtime_dir: Path,
+) -> None:
+    runtime_dir.mkdir(mode=0o700)
+    identity._write_exclusions([identity.LegacyExclusion(999999, None)])
+    calls = [0]
+
+    def denied(*_: object, **__: object) -> tuple[int, str]:
+        calls[0] += 1
+        name = runtime_dir / f"connection-owner.predecessors.json.tmp{calls[0]}"
+        raise PermissionError(errno.EACCES, "Permission denied", str(name))
+
+    monkeypatch.setattr(identity, "predecessor_still_running", lambda _: False)
+    monkeypatch.setattr(tempfile, "mkstemp", denied)
+    caplog.set_level(logging.WARNING, logger="agent-codespaces")
+    assert identity.legacy_work_blocked()
+    assert identity.legacy_work_blocked()
+    assert calls[0] == 2
+    warnings = [
+        record.getMessage() for record in caplog.records
+        if record.name == "agent-codespaces" and record.levelno == logging.WARNING
+    ]
+    assert len(warnings) == 1
+    assert str(runtime_dir) in warnings[0]
+    assert "Permission denied" in warnings[0]
+    assert "tmp1" in warnings[0]

@@ -18,7 +18,7 @@ import tempfile
 from typing import Any
 
 log = logging.getLogger("agent-codespaces")
-_last_barrier: str | None = None
+_last_barrier: tuple[str, str, int | None, str] | None = None
 
 
 def beacon_identity(raw: dict[str, Any]) -> str | None:
@@ -227,6 +227,13 @@ def _barrier_message(root: Path, error: Exception) -> str:
     )
 
 
+def _barrier_key(root: Path, error: Exception) -> tuple[str, str, int | None, str]:
+    """A stable failure identity that ignores random temporary filenames."""
+    if isinstance(error, OSError) and error.errno is not None:
+        return str(root), type(error).__name__, error.errno, error.strerror or ""
+    return str(root), type(error).__name__, None, str(error)
+
+
 def runtime_barrier_issue() -> str | None:
     """Read-only readiness check for the durable work barrier; never creates or prunes."""
     root = _runtime_dir()
@@ -255,10 +262,11 @@ def legacy_work_blocked() -> bool:
         if remaining != entries:
             _write_exclusions(remaining)
     except (OSError, ValueError) as exc:
-        message = _barrier_message(_runtime_dir(), exc)
-        if message != _last_barrier:
-            _last_barrier = message
-            log.warning("%s", message)
+        root = _runtime_dir()
+        key = _barrier_key(root, exc)
+        if key != _last_barrier:
+            _last_barrier = key
+            log.warning("%s", _barrier_message(root, exc))
         return True
     _last_barrier = None
     return bool(remaining)
