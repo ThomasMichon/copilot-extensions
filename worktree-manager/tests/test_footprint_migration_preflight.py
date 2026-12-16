@@ -123,6 +123,44 @@ def test_uv_python_refusals_accepts_local_exact_or_downloadable_and_refuses_miss
     assert refused[0]["python"] == pin
     assert "uv self update" in refused[0]["advice"]
 
+    # 5. Real source-checkout producer resolves its pin automatically without injecting pinned_python.
+    repo_tool = _repo_tools_dir() / "prepare_runtime_source.py"
+    resolved_pins: list[str] = []
+
+    def capture_pin(
+        argv: Sequence[str], _env: Mapping[str, str], _cwd: Path | None, _timeout: float,
+    ) -> tuple[int, str]:
+        resolved_pins.append(argv[-1])
+        return 1, ""
+
+    refused_source = preflight.uv_python_refusals(
+        repo_tool, which=lambda _name: "/usr/bin/uv", runner=capture_pin,
+    )
+    assert len(refused_source) == 1
+    assert refused_source[0]["reason"] == "stage-uv-python-unavailable"
+    assert resolved_pins and resolved_pins[0].startswith(("cpython@3.", "3."))
+
+    # 6. Packaged runtime-source-tools layout resolves its sibling scripts/ pin without pinned_python.
+    packaged_tool = (
+        tmp_path / "pkg" / "scripts" / "runtime-source-tools" / "tools" / "prepare_runtime_source.py"
+    )
+    write(packaged_tool, "# packaged producer\n")
+    write(tmp_path / "pkg" / "scripts" / "bootstrap-killswitch-python-version.txt", "cpython@3.12.16\n")
+    packaged_pins: list[str] = []
+
+    def capture_packaged(
+        argv: Sequence[str], _env: Mapping[str, str], _cwd: Path | None, _timeout: float,
+    ) -> tuple[int, str]:
+        packaged_pins.append(argv[-1])
+        return 1, ""
+
+    refused_pkg = preflight.uv_python_refusals(
+        packaged_tool, which=lambda _name: "/usr/bin/uv", runner=capture_packaged,
+    )
+    assert len(refused_pkg) == 1
+    assert refused_pkg[0]["python"] == "cpython@3.12.16"
+    assert packaged_pins == ["cpython@3.12.16", "cpython@3.12.16"]
+
 
 def test_disk_space_refusals_groups_shared_volumes_and_checks_separate_temp_volume(
     home: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
@@ -166,6 +204,83 @@ def test_disk_space_refusals_groups_shared_volumes_and_checks_separate_temp_volu
     assert len(refused_temp) == 1
     assert refused_temp[0]["reason"] == "insufficient-disk-space"
     assert str(scratch) in refused_temp[0]["path"]
+
+    # 3. Mapped destination on a separate full volume refuses even when suite root has plenty of space.
+    dispatch_new = home / ".copilot-extensions" / "apps" / "agent-dispatch"
+    monkeypatch.setattr(
+        preflight, "_volume_key",
+        lambda p: "mount-vol" if str(p).startswith(str(dispatch_new)) else "main-vol",
+    )
+    refused_mount = preflight.disk_space_refusals(
+        home, state, forward=True, staging_required=False,
+        disk_usage=lambda p: SimpleNamespace(
+            free=10 if str(p).startswith(str(dispatch_new)) else (10 << 30),
+        ),
+    )
+    assert len(refused_mount) == 1
+    assert refused_mount[0]["reason"] == "insufficient-disk-space"
+
+    # 4. Unreadable state directory converts PermissionError into a structured refusal instead of crashing.
+    def _deny_walk(*_a: Any, **_k: Any) -> Any:
+        raise PermissionError("access denied")
+
+    monkeypatch.setattr(states, "walk", _deny_walk)
+    scan_refused = preflight.disk_space_refusals(
+        home, state, forward=True, staging_required=False,
+        disk_usage=lambda _p: SimpleNamespace(free=10 << 30),
+    )
+    assert any(item["reason"] == "disk-space-scan-failed" for item in scan_refused)
+
+
+def test_rollback_disk_space_budgets_only_changed_and_new_files(
+    home: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Unchanged state on rollback requires only scratch floor; changed/new files charge destination."""
+    legacy_file = write(home / ".agent-dispatch" / "config.yaml", "a" * 4096)
+    new_file = write(
+        home / ".copilot-extensions" / "apps" / "agent-dispatch" / "config.yaml",
+        "a" * 4096,
+    )
+    digest = states.sha256(new_file)
+    states.write_journal(home, {
+        "schema": states.JOURNAL_SCHEMA,
+        "version": 1,
+        "migrationId": "20261216T010000Z-roll1111",
+        "sequence": 1,
+        "direction": migration.FORWARD,
+        "state": "switched",
+        "createdAt": "2026-12-16T01:00:00Z",
+        "home": str(home),
+        "entries": [{
+            "source": str(legacy_file),
+            "target": str(new_file),
+            "sourceRoot": str(home / ".agent-dispatch"),
+            "targetRoot": str(home / ".copilot-extensions" / "apps" / "agent-dispatch"),
+            "sha256Before": digest,
+            "sha256After": digest,
+            "kind": "file",
+        }],
+    })
+    state = states.build_map(home)
+
+    # Simulate a huge unchanged file (20 GiB reported size) on a host with only 128 MiB free:
+    # because the file is unchanged relative to the applied journal, rollback must NOT refuse!
+    real_size = preflight._file_size
+    monkeypatch.setattr(preflight, "_file_size", lambda p: (20 << 30) if p == new_file else real_size(p))
+    assert preflight.disk_space_refusals(
+        home, state, forward=False, staging_required=False,
+        disk_usage=lambda _p: SimpleNamespace(free=128 << 20),
+    ) == []
+
+    # Once the file changes on the new side, rollback MUST charge its size to the legacy destination volume!
+    new_file.write_text("b" * 4096, encoding="utf-8")
+    refused = preflight.disk_space_refusals(
+        home, state, forward=False, staging_required=False,
+        disk_usage=lambda _p: SimpleNamespace(free=128 << 20),
+    )
+    assert len(refused) == 1
+    assert refused[0]["reason"] == "insufficient-disk-space"
+    assert refused[0]["requiredBytes"] >= (20 << 30)
 
 
 def test_guest_identity_refusals_and_plan_integration(

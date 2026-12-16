@@ -23,9 +23,10 @@ import agent_procutil
 from . import footprint_migration_state as states
 
 # Minimum headroom floors (bytes) per target volume.
-_STAGE_DEST_MIN_BYTES = 1 << 30       # 1 GiB for forward staging + copy
+_STAGE_DEST_MIN_BYTES = 1 << 30       # 1 GiB for forward staging + slots
 _STAGE_TEMP_MIN_BYTES = 512 << 20     # 512 MiB for wheel/build temp scratch
-_COPY_DEST_MIN_BYTES = 256 << 20      # 256 MiB for copy-only / rollback
+_COPY_DEST_MIN_BYTES = 256 << 20      # 256 MiB for forward copy-only headroom
+_ROLLBACK_SCRATCH_MIN_BYTES = 64 << 20  # 64 MiB for rollback journal/scratch
 _PROBE_TIMEOUT_S = 10.0
 
 DiskUsageFn = Callable[[Path], Any]
@@ -82,16 +83,117 @@ def _volume_key(path: Path) -> str:
         return os.path.normcase(str(resolved))
 
 
-def _state_copy_bytes(state: states.StateMap, *, forward: bool) -> int:
-    total = 0
+def _file_size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _forward_copy_demands(
+    state: states.StateMap, *, step: str,
+) -> tuple[list[tuple[Path, int]], list[dict[str, Any]]]:
+    """Per-destination-root copy byte demands for a forward migration."""
+    demands: list[tuple[Path, int]] = []
+    refusals: list[dict[str, Any]] = []
     for root in state.roots:
-        top, accept = (root.legacy, root.forward) if forward else (root.new, root.reverse)
-        for _rel, path in states.walk(top, accept, []):
+        root_bytes = 0
+        try:
+            for _rel, path in states.walk(root.legacy, root.forward, []):
+                root_bytes += _file_size(path)
+        except OSError as error:
+            refusals.append({
+                "step": step,
+                "reason": "disk-space-scan-failed",
+                "path": str(root.legacy),
+                "detail": f"{type(error).__name__}: {error}",
+            })
+            continue
+        if root_bytes > 0:
+            demands.append((root.new, root_bytes))
+    return demands, refusals
+
+
+def _rollback_copy_demands(
+    home: Path, state: states.StateMap, *, step: str,
+) -> tuple[list[tuple[Path, int]], list[dict[str, Any]]]:
+    """Per-destination-root copy demands sized from rollback's actual copy candidates."""
+    demands: list[tuple[Path, int]] = []
+    refusals: list[dict[str, Any]] = []
+    suite = states.suite_root(home)
+    try:
+        applied = states.latest_applied(home)
+    except (OSError, ValueError) as error:
+        return [], [{
+            "step": step,
+            "reason": "disk-space-scan-failed",
+            "path": str(suite / "footprint-migration"),
+            "detail": f"{type(error).__name__}: {error}",
+        }]
+    if applied is None:
+        for root in state.roots:
+            root_bytes = 0
             try:
-                total += path.stat().st_size
-            except OSError:
+                for _rel, path in states.walk(root.new, root.reverse, []):
+                    root_bytes += _file_size(path)
+            except OSError as error:
+                refusals.append({
+                    "step": step,
+                    "reason": "disk-space-scan-failed",
+                    "path": str(root.new),
+                    "detail": f"{type(error).__name__}: {error}",
+                })
                 continue
-    return total
+            if root_bytes > 0:
+                demands.append((root.legacy, root_bytes))
+        return demands, refusals
+
+    recorded: set[str] = set()
+    for entry in applied.get("entries", []):
+        target_raw = entry.get("target")
+        source_raw = entry.get("source")
+        if not isinstance(target_raw, str) or not isinstance(source_raw, str):
+            continue
+        target, legacy = Path(target_raw), Path(source_raw)
+        recorded.add(states._key(target))
+        if not states._admitted(state, target) or not target.is_file():
+            continue
+        try:
+            changed = states._changed(entry)
+        except OSError as error:
+            refusals.append({
+                "step": step,
+                "reason": "disk-space-scan-failed",
+                "path": str(target),
+                "detail": f"{type(error).__name__}: {error}",
+            })
+            continue
+        if changed:
+            size = _file_size(target)
+            if size > 0:
+                demands.append((legacy.parent, size))
+                if legacy.is_file():
+                    demands.append((suite, _file_size(legacy)))
+
+    for root in state.roots:
+        try:
+            for rel, path in states.walk(root.new, root.reverse, []):
+                if states._key(path) in recorded:
+                    continue
+                size = _file_size(path)
+                if size > 0:
+                    legacy_target = root.legacy.joinpath(*rel)
+                    demands.append((root.legacy, size))
+                    if legacy_target.is_file():
+                        demands.append((suite, _file_size(legacy_target)))
+        except OSError as error:
+            refusals.append({
+                "step": step,
+                "reason": "disk-space-scan-failed",
+                "path": str(root.new),
+                "detail": f"{type(error).__name__}: {error}",
+            })
+    return demands, refusals
 
 
 def disk_space_refusals(
@@ -103,14 +205,19 @@ def disk_space_refusals(
     disk_usage: DiskUsageFn = shutil.disk_usage,
     temp_dir: Path | None = None,
 ) -> list[dict[str, Any]]:
-    """Verify free space grouped by the OS volumes hosting destination and temp."""
-    copy_bytes = _state_copy_bytes(state, forward=forward)
-    dest = states.suite_root(home) if forward else home
-    dest_required = max(
-        copy_bytes * 2 + (_STAGE_DEST_MIN_BYTES if staging_required else _COPY_DEST_MIN_BYTES),
-        _STAGE_DEST_MIN_BYTES if staging_required else _COPY_DEST_MIN_BYTES,
-    )
-    demands: list[tuple[Path, int]] = [(dest, dest_required)]
+    """Verify free space grouped by the OS volumes hosting each destination and temp."""
+    step = "stage" if staging_required else "copy"
+    if forward:
+        copy_demands, refusals = _forward_copy_demands(state, step=step)
+    else:
+        copy_demands, refusals = _rollback_copy_demands(home, state, step=step)
+
+    suite = states.suite_root(home)
+    demands: list[tuple[Path, int]] = list(copy_demands)
+    if forward:
+        demands.append((suite, _STAGE_DEST_MIN_BYTES if staging_required else _COPY_DEST_MIN_BYTES))
+    else:
+        demands.append((suite, _ROLLBACK_SCRATCH_MIN_BYTES))
     if staging_required:
         scratch = temp_dir if temp_dir is not None else Path(tempfile.gettempdir())
         demands.append((scratch, _STAGE_TEMP_MIN_BYTES))
@@ -125,8 +232,6 @@ def disk_space_refusals(
         else:
             by_volume[key] = (anchor, needed)
 
-    refusals: list[dict[str, Any]] = []
-    step = "stage" if staging_required else "copy"
     for anchor, required in by_volume.values():
         try:
             free = int(disk_usage(anchor).free)
@@ -227,11 +332,16 @@ def governed_feed_refusals(
 
 
 def _pinned_python_version(tool: Path) -> str | None:
-    """Locate the exact managed-Python pin shipped beside the Manager/producer."""
+    """Resolve the managed-Python pin across source-checkout and packaged producer layouts."""
+    root = tool.parent.parent  # <repo>/ or <scripts>/runtime-source-tools/
+    scripts_dir = root.parent  # <scripts>/ in packaged wheel/slot layout
     candidates = [
-        tool.parent.parent / "bootstrap-python-version.txt",
-        Path(__file__).resolve().parents[2] / "scripts" / "bootstrap-python-version.txt",
-        tool.parent.parent.parent / ".python-version",
+        root / "libs" / "installer-engine" / "installer-instance-python-version.txt",
+        root / "libs" / "installer-engine" / "bootstrap-python-version.txt",
+        scripts_dir / "installer-instance-python-version.txt",
+        scripts_dir / "bootstrap-python-version.txt",
+        scripts_dir / "bootstrap-killswitch-python-version.txt",
+        root / ".python-version",
     ]
     for path in candidates:
         try:
