@@ -621,7 +621,9 @@ def test_health_fixture_matches_route_serialization(
         )
     )
     actual = asyncio.run(health_route.health(cast(Request, request)))
-    assert actual.pop("capabilities") == {
+    capabilities = actual.pop("capabilities")
+    assert all(type(version) is int for version in capabilities.values())
+    assert capabilities == {
         "repository_agent_hosting": 1,
         "native_send_receipt": 1,
         "native_send_no_resume": 1,
