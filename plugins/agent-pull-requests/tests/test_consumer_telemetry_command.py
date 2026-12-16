@@ -527,6 +527,7 @@ def test_redirected_home_or_userprofile_env_cannot_change_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from process_telemetry import finite_owner
+    from process_telemetry.emission import LEGACY
 
     fake_home = tmp_path / "redirected-home"
     fake_install = fake_home / ".agent-pull-requests"
@@ -558,7 +559,7 @@ def test_redirected_home_or_userprofile_env_cannot_change_admission(
 
     def _stub_load_policy(directory: Path) -> Any:
         looked_up.append(Path(directory))
-        return finite_owner.LEGACY
+        return LEGACY
 
     monkeypatch.setattr(finite_owner, "load_policy", _stub_load_policy)
 
