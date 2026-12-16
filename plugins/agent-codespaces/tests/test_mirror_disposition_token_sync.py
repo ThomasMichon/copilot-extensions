@@ -118,6 +118,21 @@ def test_concurrent_local_change_is_not_overwritten(
     assert lease.lease_token_for(NAME) == T3
 
 
+def test_ttl_elapsing_during_renew_still_persists_token(
+    monkeypatch: pytest.MonkeyPatch, store: Path,
+) -> None:
+    lease._write_leases({NAME: _record(T1)})
+    later = time.time() + lease.DEFAULT_TTL + 1
+
+    def renew(key: str, token: str, **kwargs: object) -> coord.L2Result:
+        monkeypatch.setattr(time, "time", lambda: later)
+        return coord.L2Result("ok", token=T2)
+
+    monkeypatch.setattr(coord, "renew", renew)
+    assert lease.mirror_disposition(NAME, "at-rest") is True
+    assert lease._read_leases()[NAME].lease_token == T2
+
+
 def _no_renew(*args: object, **kwargs: object) -> NoReturn:
     pytest.fail("renew must not run")
 

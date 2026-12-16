@@ -488,7 +488,7 @@ def mirror_disposition(codespace: str, disposition: str) -> bool:
                 return False
             if res.token and res.token != token:
                 with _lease_lock():
-                    leases = _prune(_read_leases(), DEFAULT_TTL)
+                    leases = _read_leases()
                     current = leases.get(codespace)
                     if (
                         codespace not in pending_returns()
