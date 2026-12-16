@@ -70,7 +70,25 @@ def validate_writer_destinations(
         directories["root-locks"] / "root-config.lock",
     ):
         validate_lock_file(path)
-    gateway_provider._directory_state(authorization_target, authorization_controller, directories["sources"])
+    if authorization_controller.startswith("native:"):
+        if gateway_provider._versioned_provider_files(directories["sources"]):
+            raise ValueError(
+                "Versioned Fleet profiles cannot become unversioned native membership"
+            )
+        receipt, _ = gateway_provider._native_profile_state(
+            authorization_target, authorization_controller, directories["sources"],
+        )
+        prefix = gateway_provider._NATIVE_PROFILE_PREFIX + "*.json"
+        if directories["sources"].exists() and any(
+            entry != receipt for entry in directories["sources"].glob(prefix)
+        ):
+            raise ValueError("Native profile state belongs to another target/controller")
+    else:
+        if directories["sources"].exists() and any(
+            directories["sources"].glob(gateway_provider._NATIVE_PROFILE_PREFIX + "*.json")
+        ):
+            raise ValueError("Native profiles cannot become a versioned Fleet directory")
+        gateway_provider._directory_state(authorization_target, authorization_controller, directories["sources"])
     if authorization_dir is not None:
         parent = authorization_dir.parent.resolve()
         if not parent.is_dir() and not any(
@@ -140,6 +158,59 @@ def apply_update(
         authorized, changed = gateway_authorization.apply_projection(authorization, authorization_dir)
     return {
         "directory_revision": directory["revision"], "fragment": str(fragment),
+        "authorization_file": str(authorized) if authorized else None,
+        "authorization_changed": changed,
+    }
+
+
+def apply_native_update(
+    update: object, *, descriptor: object, machine: str, environment: str,
+    gateway: str, identity_file: Path, public_key_file: Path,
+    authorization_dir: Path | None = None, config_d: Path | None = None,
+    ssh_config: Path | None = None,
+) -> gateway_authorization.Document:
+    """Converge outbound profiles and optional target-local login keys from a native observation.
+
+    Requires no Fleet SDK or fabricated directory revision. Reuses the caller's
+    existing local identity without enrollment, key rotation, or starting an sshd.
+    """
+    from . import gateway_native, ssh_profile
+
+    if not isinstance(update, gateway_native.Observation):
+        raise ValueError("An authenticated native Gateway observation is required")
+    profiles = gateway_provider.projection_from_native(
+        update, descriptor=descriptor, machine=machine, environment=environment,
+        gateway=gateway, identity_file=identity_file, public_key_file=public_key_file,
+    )
+    authorization = (
+        gateway_authorization.projection_from_native(
+            update, descriptor=descriptor, machine=machine,
+            environment=environment, public_key_file=public_key_file,
+        )
+        if authorization_dir is not None else None
+    )
+    managed = (config_d or ssh_profile._ssh_dir() / "config.d").expanduser().absolute()
+    root_config = (ssh_config or ssh_profile._ssh_dir() / "config").expanduser().absolute()
+    validate_writer_destinations(
+        config_d=managed, ssh_config=root_config, authorization_dir=authorization_dir,
+        authorization_target=profiles["target"],
+        authorization_controller=profiles["controller"],
+        gateway=profiles["config"]["gateway"], identity_file=identity_file,
+    )
+    if authorization_dir is not None and authorization is not None:
+        gateway_authorization.validate_native_projection(authorization, authorization_dir)
+    fragment = gateway_provider.apply_projection(
+        profiles, config_d=managed, ssh_config=root_config,
+    )
+    authorized, changed = (None, False)
+    if authorization_dir is not None and authorization is not None:
+        authorized, changed = gateway_authorization.apply_projection(
+            authorization, authorization_dir,
+        )
+    return {
+        "controller": profiles["controller"],
+        "profiles": [row["name"] for row in profiles["config"]["machines"]],
+        "fragment": str(fragment),
         "authorization_file": str(authorized) if authorized else None,
         "authorization_changed": changed,
     }

@@ -19,6 +19,7 @@ def run_captured(
     errors: str = "strict",
     env: dict[str, str] | None = None,
     input_bytes: bytes | None = None,
+    cwd: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Retain ownership of the command tree until its captured pipes close."""
     from .client_read_budget import ReadDeadlineExpired, remaining
@@ -34,6 +35,8 @@ def run_captured(
     }
     if env is not None:
         kwargs["env"] = env
+    if cwd is not None:
+        kwargs["cwd"] = cwd
     if os.name != "nt":
         kwargs["start_new_session"] = True
     proc, job = spawn_sync_in_kill_on_close_job(

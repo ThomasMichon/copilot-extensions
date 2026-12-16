@@ -430,6 +430,80 @@ def test_verified_promoted_overlay_does_not_conflict_with_authoritative_source(
     assert source["locator"]["declaredIn"] == ["user", f"project:{project.resolve()}"]
 
 
+def test_selector_new_main_marketplace_overlay_does_not_conflict_without_explicit_override(
+    tmp_path: Path, context_module: _PayloadModule,
+) -> None:
+    home = tmp_path / "home"
+    copilot = home / ".copilot"
+    durable = home / ".copilot-extensions"
+    payload = copilot / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    payload.mkdir(parents=True)
+    authoritative = {"source": "github", "repo": "Example/copilot-extensions"}
+    _write_json(
+        copilot / "settings.json",
+        {"extraKnownMarketplaces": {"copilot-extensions": {"source": authoritative}}},
+    )
+    project = tmp_path / "project"
+    _write_json(
+        project / ".github" / "copilot" / "settings.json",
+        {"extraKnownMarketplaces": {"copilot-extensions": {"source": authoritative}}},
+    )
+    main_mp = durable / "main-marketplace"
+    main_mp.mkdir(parents=True)
+    _write_marketplace_manifest(main_mp)
+    _write_json(
+        main_mp / ".github" / "release-pipeline-state.json",
+        {
+            "schema": "copilot-extensions.release-pipeline-state",
+            "version": 1,
+            "last_promotion": {"dev_head": "a" * 40},
+        },
+    )
+    (durable / "install-footprint").write_text("new\n", encoding="utf-8")
+    _write_json(
+        project / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": main_mp.as_posix()},
+                }
+            }
+        },
+    )
+    env = {"HOME": str(home), "USERPROFILE": str(home)}
+
+    source = context_module.resolve_payload_source(
+        payload_root=payload,
+        plugin_id="agent-worktrees",
+        copilot_home=copilot,
+        project_root=project,
+        environment=env,
+    )
+    assert source["source"]["kind"] == "github"
+    assert source["source"]["canonical"] == "github:example/copilot-extensions"
+
+    # Explicit disable flag suppresses automatic main-marketplace recognition.
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot,
+            project_root=project,
+            environment={**env, "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE": "1"},
+        )
+
+    # selector=legacy must still fail closed on the same overlay when no override exists.
+    (durable / "install-footprint").write_text("legacy\n", encoding="utf-8")
+    with pytest.raises(context_module.InstallationContextError, match="Conflicting declarations"):
+        context_module.resolve_payload_source(
+            payload_root=payload,
+            plugin_id="agent-worktrees",
+            copilot_home=copilot,
+            project_root=project,
+            environment=env,
+        )
+
+
 def test_ledger_owned_prior_generation_overlay_reconciles_while_unowned_refuses(
     tmp_path: Path, context_module: _PayloadModule,
 ) -> None:

@@ -64,7 +64,20 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="With --apply: cold-launch the active terminal when no window is running yet",
     )
+    p_rec.add_argument(
+        "--if-active",
+        action="store_true",
+        help="With --launch: skip cold-launching when zero active CLI agents are running",
+    )
     p_rec.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+
+    p_startup_tabs = sub.add_parser(
+        "startup-tabs",
+        help="Emit ordered active CLI agent (and parked recovery) tab launch specs for terminal gui-startup",
+    )
+    p_startup_tabs.add_argument("--project", required=True, help="Project name")
+    p_startup_tabs.add_argument("--include-remote", action="store_true", help="Include remote mirrored worktrees")
+    p_startup_tabs.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
     p_stale = sub.add_parser(
         "stale-tabs",
@@ -126,6 +139,12 @@ def _build_parser() -> argparse.ArgumentParser:
         "--include-remote",
         action="store_true",
         help="Subscribe to fleet-mirror-feed and include remote mirrored worktrees in --auto-open",
+    )
+    p_watch.add_argument(
+        "--close-cooldown",
+        type=float,
+        default=terminal_bridge_cache.DEFAULT_CLOSE_COOLDOWN_S,
+        help="Cooldown in seconds before reloading a manually closed active CLI agent tab (default: 300)",
     )
     p_watch.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
 
@@ -245,6 +264,7 @@ def _is_definite_terminal_not_running(resp: Any) -> bool:
             "could not connect",
             "not running",
             "no running",
+            "no live",
             "no such file or directory",
             "cannot find the file",
             "os error 111",
@@ -449,6 +469,9 @@ def main(argv: list[str]) -> int:
         if not math.isfinite(args.interval) or args.interval <= 0:
             _emit({"ok": False, "error": {"code": "invalid-request", "message": "--interval must be positive"}}, as_json=as_json)
             return 2
+        if not math.isfinite(args.close_cooldown) or args.close_cooldown < 0:
+            _emit({"ok": False, "error": {"code": "invalid-request", "message": "--close-cooldown must be non-negative"}}, as_json=as_json)
+            return 2
         try:
             out_path = Path(args.out).expanduser() if args.out else None
             res = terminal_bridge_cache.watch_title_cache(
@@ -458,12 +481,35 @@ def main(argv: list[str]) -> int:
                 once=bool(args.once),
                 auto_open=bool(args.auto_open),
                 include_remote=bool(args.include_remote),
+                close_cooldown_s=float(args.close_cooldown),
             )
         except ValueError as exc:
             _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
             return 2
         _emit(res, as_json=as_json)
         return 0 if res.get("ok") else 1
+
+    if cmd == "startup-tabs":
+        try:
+            snap = terminal_bridge.read_warm_snapshot(args.project, timeout=args.timeout)
+        except ValueError as exc:
+            _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
+            return 2
+        if not snap.get("ok"):
+            _emit(
+                {"ok": False, "error": {"code": "monitor-unavailable", "message": "warm status-monitor snapshot unavailable"}},
+                as_json=as_json,
+            )
+            return 1
+        plan = terminal_bridge.plan_tab_reconcile(
+            snap.get("entries") or [],
+            [],
+            include_remote=bool(args.include_remote),
+            startup_only=False,
+        )
+        tabs = [*plan.open_background_mux, *plan.open_parked_recovery]
+        _emit({"ok": True, "project": args.project, "tabs": tabs}, as_json=as_json)
+        return 0
 
     if cmd == "emit-lua":
         try:
@@ -808,12 +854,47 @@ def main(argv: list[str]) -> int:
             as_json=as_json,
         )
         return 0
+    from . import terminal_bridge_sync
+
+    focus_by_win, focus_fallback = (
+        terminal_bridge_sync.extract_focused_pane_id(panes_resp, panes)
+        if not cold_launch
+        else ({}, None)
+    )
+    resolved_focused_ids: set[int] = set(focus_by_win.values())
+    if focus_fallback is not None:
+        resolved_focused_ids.add(focus_fallback)
+    raw_entries = snap.get("entries") or []
     plan = terminal_bridge.plan_tab_reconcile(
-        snap.get("entries") or [],
+        raw_entries,
         panes,
         include_remote=bool(args.include_remote),
         startup_only=bool(args.startup),
+        focused_pane_ids=resolved_focused_ids,
     )
+    has_live_cli_agent = any(
+        isinstance(e, dict)
+        and (bool(e.get("is_local", True)) or bool(args.include_remote))
+        and str(e.get("status") or "").strip().lower() not in terminal_bridge._TERMINAL_STATES
+        and str(e.get("state") or "").strip().lower() not in terminal_bridge._TERMINAL_STATES
+        and terminal_bridge.is_cli_agent_entry(e)
+        and bool(e.get("mux_live", False))
+        for e in raw_entries
+    )
+    if cold_launch and bool(getattr(args, "if_active", False)) and not has_live_cli_agent:
+        _emit(
+            {
+                "ok": True,
+                "dry_run": False,
+                "launched": False,
+                "reason": "no-active-cli-agents",
+                "plan": plan.to_dict(),
+                "applied": [],
+                "errors": [],
+            },
+            as_json=as_json,
+        )
+        return 0
     term_timeout = max(args.timeout, 15.0) if cold_launch else max(args.timeout, 5.0)
     cold_open_budget_s = min(12.0, max(5.0, term_timeout - 2.0))
 
@@ -829,5 +910,15 @@ def main(argv: list[str]) -> int:
         dry_run=dry_run,
         terminal_caller=_reconcile_term_caller,
     )
+    if not dry_run and not cold_launch and (plan.open_background_mux or plan.open_parked_recovery):
+        closed_ids = {int(c["pane_id"]) for c in plan.close_duplicate_tabs if type(c.get("pane_id")) is int}
+        restore_pid = focus_fallback
+        if restore_pid is None and len(focus_by_win) == 1:
+            restore_pid = next(iter(focus_by_win.values()))
+        if restore_pid is not None and restore_pid not in closed_ids:
+            try:
+                _reconcile_term_caller({"op": "focus", "pane_id": restore_pid})
+            except Exception:
+                pass
     _emit(outcome, as_json=as_json)
     return 0 if outcome.get("ok") else 1

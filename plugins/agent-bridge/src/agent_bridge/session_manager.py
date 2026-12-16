@@ -328,7 +328,7 @@ def _codespace_claim_key(target: "SpawnTarget") -> tuple[str, str] | None:
 
 
 def _run_venue_claim(
-    command: list[str], *, target_name: str, kind: str,
+    command: list[str], *, target_name: str, kind: str, cwd: str | None = None,
 ) -> tuple[str, str]:
     """Shell a claim-provider CLI's conflict-check command and interpret its
     busy/coordination-rejected/ok exit code.
@@ -338,7 +338,7 @@ def _run_venue_claim(
     plumbing lives in one place rather than being copy-pasted per venue kind.
     """
     try:
-        result = run_captured(command, timeout=30)
+        result = run_captured(command, timeout=30, cwd=cwd) if cwd is not None else run_captured(command, timeout=30)
     except Exception as exc:
         log.info("%s claim skipped for %s: %s", kind, target_name, exc)
         return "ok", ""
@@ -393,7 +393,7 @@ def _claim_codespace(
         command.extend(["--owner", owner])
     if holder_ref:
         command.extend(["--holder-ref", holder_ref])
-    return _run_venue_claim(command, target_name=codespace_name, kind="CodeSpace")
+    return _run_venue_claim(command, target_name=codespace_name, kind="CodeSpace", cwd=owner if owner and os.path.isdir(owner) else None)
 
 
 def _release_codespace_claim(codespace_name: str, owner: str) -> bool:
@@ -409,11 +409,9 @@ def _release_codespace_claim(codespace_name: str, owner: str) -> bool:
         log.warning("CodeSpace claim release provider is unavailable")
         return False
     try:
-        result = run_captured(
-            [*command, "release-claim", codespace_name, "--owner", owner], timeout=30,
-            env={key: value for key, value in os.environ.items()
-                 if key.upper() != "AGENT_CODESPACES_DISABLE_CLAIM"},
-        )
+        release_env = {k: v for k, v in os.environ.items() if k.upper() != "AGENT_CODESPACES_DISABLE_CLAIM"}
+        argv = [*command, "release-claim", codespace_name, "--owner", owner]
+        result = run_captured(argv, timeout=30, env=release_env, cwd=owner) if os.path.isdir(owner) else run_captured(argv, timeout=30, env=release_env)
     except Exception as exc:
         log.warning("CodeSpace claim release failed (%s)", type(exc).__name__)
         return False
