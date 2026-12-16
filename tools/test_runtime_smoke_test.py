@@ -1187,6 +1187,38 @@ print(json.dumps({"state": "ready", "detail": "remote shared coordinator healthy
     assert res_remote.details["inactive_enabled_units"] == ["agent-dispatch.service(failed)"]
 
 
+def test_picker_tui_probe_strips_agent_session_id_from_probe_env(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    _make_stub(bin_dir, "worktree-manager", "pass\n")
+    _make_stub(bin_dir, "psmux" if os.name == "nt" else "tmux", "pass\n")
+
+    seen_envs: list[dict[str, str]] = []
+
+    def fake_run(argv: Any, **kwargs: Any) -> tuple[int | None, str, str, str | None]:
+        call_env = kwargs.get("env")
+        if isinstance(call_env, dict):
+            seen_envs.append(dict(call_env))
+        parts = [str(p) for p in argv]
+        if "capture-pane" in parts:
+            return 0, "Worktree Picker\nActive\nIdle\nDone\n", "", None
+        if "display-message" in parts or "list-panes" in parts:
+            return 0, "0 0\n", "", None
+        return 0, "", "", None
+
+    monkeypatch.setattr(mod, "run_cmd", fake_run)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    env = _test_env(tmp_path, bin_dir)
+    env["COPILOT_AGENT_SESSION_ID"] = "agent-session-abc123"
+
+    res = mod.check_picker_tui_probe(env=env, project="demo", deadline=time.monotonic() + 30.0)
+    assert res.status == "pass", res.summary
+    assert seen_envs
+    assert all("COPILOT_AGENT_SESSION_ID" not in e for e in seen_envs)
+
+
+
 
 
 

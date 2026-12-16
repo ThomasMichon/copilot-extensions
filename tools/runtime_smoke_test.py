@@ -237,6 +237,9 @@ def check_picker_tui_probe(
     captures: list[str] = []
     started = False
     probe_env = dict(env)
+    # Strip agent-session marker so worktree-manager's interactive TUI guard
+    # allows the disposable probe mux even when invoked from an agent session.
+    probe_env.pop("COPILOT_AGENT_SESSION_ID", None)
 
     with contextlib.ExitStack() as stack:
         probe_job: _proc._WindowsProbeJob | None = None

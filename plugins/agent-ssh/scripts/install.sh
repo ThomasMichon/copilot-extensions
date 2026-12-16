@@ -1287,8 +1287,8 @@ if [[ -n "${COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN:-}" ]]; then
     fi
     py="$(_source_python)" || exit 1
     if ! printf '%s\n' "$manifest_json" |
-        "$py" -I -B -X utf8 "$SOURCE_PATH/scripts/command_binding.py" \
-            --payload-root "$SOURCE_PATH" --source-payload-root "$SOURCE_PATH" \
+        "$py" -I -B -X utf8 "$PLUGIN_DIR/scripts/command_binding.py" \
+            --payload-root "$PLUGIN_DIR" --source-payload-root "$SOURCE_PATH" \
             --plugin-id agent-ssh --legacy-root "$INSTALL_DIR" \
             --project-root "${COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT:-$PWD}" \
             --publish-legacy --write-manifest >/dev/null; then

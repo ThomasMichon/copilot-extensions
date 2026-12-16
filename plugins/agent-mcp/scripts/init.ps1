@@ -1133,8 +1133,8 @@ if ($env:COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN) {
         $env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT
     } else { (Get-Location).Path }
     $result = Invoke-Hidden -FilePath (Get-BootstrapPython) -ArgList @(
-        '-I', '-B', '-X', 'utf8', (Join-Path $sourceManifestPath 'scripts/command_binding.py'),
-        '--payload-root', $sourceManifestPath, '--source-payload-root', $sourceManifestPath,
+        '-I', '-B', '-X', 'utf8', (Join-Path $PluginDir 'scripts/command_binding.py'),
+        '--payload-root', $PluginDir, '--source-payload-root', $sourceManifestPath,
         '--plugin-id', 'agent-mcp', '--legacy-root', $InstallDir,
         '--project-root', $publicationProject, '--publish-legacy', '--write-manifest'
     ) -InputText ($manifest | ConvertTo-Json -Depth 8 -ErrorAction Stop)
