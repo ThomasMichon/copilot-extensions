@@ -294,9 +294,6 @@ class SupervisedRelayForward:
     def _now(self) -> float:
         return time.monotonic()
 
-    def _stopping_since(self, epoch: int) -> bool:
-        return self._stopped or self._stop_epoch != epoch
-
     def _preflight_delay(self, exc: RelayPreflightDenied) -> float:
         if exc.retry_after is not None:
             return exc.retry_after
@@ -304,27 +301,30 @@ class SupervisedRelayForward:
             return self._last_preflight_retry_after
         return self._preflight_retry_interval
 
+    def _record_preflight_retry(self, retry_after: float | None) -> None:
+        self._last_preflight_retry_after = retry_after
+
     async def _run_preflight(self) -> float | None:
-        if self._stop_event is None:
-            self._stop_event = asyncio.Event()
+        self._stop_event = self._stop_event or asyncio.Event()
         if not self._stopped:
             self._stop_event.clear()
+        self._last_preflight_retry_after = None
         try:
             resolved = await evaluate_preflight_gate(
                 self._preflight_gate, self._now, redact=self._redact,
                 stop_event=self._stop_event, retain=self._retain_probe_task,
+                on_retry_after=self._record_preflight_retry,
             )
         except asyncio.CancelledError:
             raise
         except RelayPreflightDenied as exc:
-            self._auth_deadline = None
-            self._preflight_blocked = True
-            self._last_preflight_retry_after = exc.retry_after
+            self._auth_deadline, self._preflight_blocked = None, True
+            if exc.retry_after is not None:
+                self._last_preflight_retry_after = exc.retry_after
             self._last_preflight_error = "preflight denied" if self._redact else str(exc)
             raise
         except ValueError:
-            self._auth_deadline = None
-            self._last_preflight_retry_after = None
+            self._auth_deadline = self._last_preflight_retry_after = None
             raise
         self._last_preflight_retry_after = None
         return resolved
@@ -774,8 +774,7 @@ class SupervisedRelayForward:
         probe = self._serving_probe
         if probe is None:
             return None
-        if self._monitor_wake is None:
-            self._monitor_wake = asyncio.Event()
+        self._monitor_wake = self._monitor_wake or asyncio.Event()
         captured_generation, captured_proc = self._generation, self._proc
 
         def _still_current() -> bool:
@@ -824,8 +823,7 @@ class SupervisedRelayForward:
                 checked_generation = self._generation
                 expected_generation = checked_generation
                 expected_proc = self._proc
-            if self._monitor_wake is None:
-                self._monitor_wake = asyncio.Event()
+            self._monitor_wake = self._monitor_wake or asyncio.Event()
             allowed = await run_interruptible_reconnect_gate(
                 self._reconnect_allowed, wake=self._monitor_wake,
                 still_current=lambda: not (self._generation != checked_generation and self.is_alive),

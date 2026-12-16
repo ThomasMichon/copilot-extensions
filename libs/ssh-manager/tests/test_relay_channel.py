@@ -1446,6 +1446,45 @@ async def test_stop_during_paused_preflight_completes_without_releasing_gate(
         await relay.stop()
 
 
+async def test_redacted_preflight_gate_cancellation_cleanup_failure_withholds_secrets(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "private-token-cleanup-secret.internal"
+    gate_entered = asyncio.Event()
+    never_released = asyncio.Event()
+
+    async def failing_cleanup_gate() -> float | None:
+        gate_entered.set()
+        try:
+            await never_released.wait()
+            return 500.0
+        finally:
+            raise RuntimeError(f"cleanup leaked {secret}")
+
+    relay, spawned = _supervised(
+        monkeypatch, preflight_gate=failing_cleanup_gate, redact_diagnostics=True,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: 100.0)
+
+    with caplog.at_level("WARNING", logger="ssh-manager.relay"):
+        start_task = asyncio.create_task(relay.start())
+        await asyncio.wait_for(gate_entered.wait(), 2.0)
+        retained = list(relay._probe_tasks)
+        assert retained, "pending gate task must be retained"
+        relay.stop_nowait()
+        await asyncio.wait_for(start_task, 2.0)
+        await asyncio.wait_for(asyncio.wait(retained), 2.0)
+
+    assert not spawned
+    assert not retained[0].cancelled()
+    stored = retained[0].exception()
+    assert stored is not None
+    assert secret not in str(stored)
+    assert secret not in repr(stored)
+    assert stored.__cause__ is None
+    assert secret not in caplog.text
+
+
 async def test_finite_reverse_forward_monitor_restarts_after_child_exit(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

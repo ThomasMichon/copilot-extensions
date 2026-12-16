@@ -46,6 +46,7 @@ async def evaluate_preflight_gate(
     redact: bool,
     stop_event: asyncio.Event | None = None,
     retain: Callable[[asyncio.Task[Any]], None] | None = None,
+    on_retry_after: Callable[[float | None], None] | None = None,
 ) -> float | None:
     """Run ``gate`` and validate its optional monotonic expiry deadline."""
     if gate is None:
@@ -54,12 +55,24 @@ async def evaluate_preflight_gate(
         return None
 
     async def _invoke_gate() -> float | None:
-        return await gate()
+        try:
+            return await gate()
+        except RelayPreflightDenied as exc:
+            if on_retry_after is not None:
+                on_retry_after(exc.retry_after)
+            raise
 
     if stop_event is None:
         deadline = await _invoke_gate()
     else:
-        gate_task: asyncio.Task[float | None] = asyncio.create_task(_invoke_gate())
+        gate_task: asyncio.Task[float | None] = asyncio.create_task(
+            redacted_body(
+                redact,
+                "credential relay preflight",
+                _invoke_gate,
+                passthrough=(RelayPreflightDenied,),
+            ),
+        )
         if retain is not None:
             retain(gate_task)
         stop_task = asyncio.create_task(stop_event.wait())
