@@ -198,7 +198,7 @@ async def _assert_local_forward_denied(
     while time.monotonic() < deadline:
         output.seek(0)
         text = output.read(65536).decode("utf-8", errors="replace")
-        if "administratively prohibited" in text or "open failed" in text:
+        if "administratively prohibited" in text:
             return
         await asyncio.sleep(0.02)
     pytest.fail("Expected server-side local-forward denial in ssh stderr: " + text)
