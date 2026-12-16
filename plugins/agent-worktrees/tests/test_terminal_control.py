@@ -1341,7 +1341,8 @@ def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
     monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
     monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
 
-    # 1. Only a confirmed-dead gui-sock-<pid> on disk -> list_panes fails fast without spawning CLI.
+    # 1. Two consecutive listings with only a confirmed-dead gui-sock-<pid> on disk:
+    #    both fail fast with 'unavailable' and zero subprocess invocations.
     cli_invocations: list[list[str]] = []
 
     def _never_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
@@ -1353,13 +1354,16 @@ def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
         runner=_never_run,
         pid_alive=lambda pid: pid != 3476,
     )
-    with pytest.raises(terminal_control.TerminalControlError) as exc_info:
-        dead_only.list_panes()
-    assert exc_info.value.code == "unavailable"
+    for _ in range(2):
+        with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+            dead_only.list_panes()
+        assert exc_info.value.code == "unavailable"
     assert cli_invocations == []
 
-    # 2. open_pane(new_window=True) against an unconfirmed dead gui-sock-* uses --no-auto-start
-    #    (never spawning headless wezterm-mux-server --daemonize) and recovers via cold_launch_gui.
+    # 2. open_pane(new_window=True) with two stale sockets and the first initially preferred:
+    #    never passes no_auto_start=False on initial or retry attempt, and cold-launches visible GUI.
+    dead_sock_2 = wez_dir / "gui-sock-4444"
+    _make_mock_sock(dead_sock_2)
     live_sock = wez_dir / "gui-sock-8888"
     spawn_flags: list[list[str]] = []
 
@@ -1377,9 +1381,9 @@ def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
         sock = (kwargs.get("env") or {}).get("WEZTERM_UNIX_SOCKET", "")
         if "spawn" in argv:
             spawn_flags.append(list(argv))
-        if Path(sock).name == dead_sock.name:
+        if Path(sock).name in {dead_sock.name, dead_sock_2.name}:
             return subprocess.CompletedProcess(
-                argv, 1, stdout="", stderr=f"failed to connect to Socket({dead_sock}): connection refused",
+                argv, 1, stdout="", stderr=f"failed to connect to Socket({sock}): connection refused",
             )
         if "spawn" in argv:
             return subprocess.CompletedProcess(argv, 0, stdout="7\n", stderr="")
@@ -1403,9 +1407,11 @@ def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
         gui_spawner=_spawner,
         pid_alive=lambda _pid: None,
     )
+    indeterminate_backend._preferred_gui_socket = dead_sock
     opened = indeterminate_backend.open_pane(argv=["psmux"], new_window=True, tab_title="calm-otter-1a2b [dev/win]")
     assert opened["pane_id"] == 7
     assert spawn_flags and all("--no-auto-start" in call for call in spawn_flags)
+    dead_sock_2.unlink()
 
     # 3. Coexisting dead + live gui-sock-* on a fresh backend with indeterminate PID:
     #    list_panes probes past dead_sock, selects live_sock, and runtime list exposes focused_pane_id.
@@ -1425,6 +1431,47 @@ def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
         assert by_id[5]["is_focused"] is False
     finally:
         rt.close()
+
+    # 4. Disappeared socket before focus query returns None without unpinned list-clients call.
+    unpinned_focus_calls: list[list[str]] = []
+
+    def _focus_guard_runner(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        unpinned_focus_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout='[{"focused_pane_id": 99}]', stderr="")
+
+    disappeared_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_focus_guard_runner,
+        pid_alive=lambda _pid: False,
+    )
+    assert disappeared_backend.focused_pane_ids(expected_incarnation="wezterm:sock:gone:1:1") is None
+    assert unpinned_focus_calls == []
+
+    # 5. Stale XDG socket falls through to live home-directory GUI socket for both list_panes and open_pane.
+    xdg_root = tmp_path / "xdg"
+    xdg_wez = xdg_root / "wezterm"
+    xdg_wez.mkdir(parents=True)
+    stale_xdg = xdg_wez / "gui-sock-1111"
+    _make_mock_sock(stale_xdg)
+    dead_sock.unlink()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_root))
+    cold_launches_xdg: list[list[str]] = []
+
+    def _fail_if_cold(argv: list[str], **_kw: Any) -> _FakeGui:
+        cold_launches_xdg.append(list(argv))
+        return _FakeGui()
+
+    fallback_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner_open,
+        gui_spawner=_fail_if_cold,
+        pid_alive=lambda pid: pid == 8888,
+    )
+    panes_fb = fallback_backend.list_panes()
+    assert [p.pane_id for p in panes_fb] == [5, 7]
+    open_fb = fallback_backend.open_pane(argv=["psmux"], new_window=True, tab_title="calm-otter-1a2b [dev/win]")
+    assert open_fb["pane_id"] == 7
+    assert cold_launches_xdg == []
 
 
 

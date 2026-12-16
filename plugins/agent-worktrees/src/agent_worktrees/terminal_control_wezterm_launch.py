@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -50,7 +51,7 @@ def is_pid_alive(pid: int) -> bool | None:
     """Best-effort OS check: ``True`` running, ``False`` definitely exited, ``None`` indeterminate."""
     if pid <= 0:
         return False
-    if os.name == "nt":
+    if sys.platform == "win32":
         try:
             kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
             handle = kernel32.OpenProcess(_WIN_PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
@@ -122,25 +123,46 @@ def query_focused_pane_ids(
     return focused if focused else None
 
 
-def prune_dead_gui_sockets(
-    backend: WezTermCliBackend,
-    candidates: list[Path],
-) -> list[Path]:
-    """Filter out ``gui-sock-<pid>`` candidates whose OS PID is confirmed exited."""
-    if backend._pid_alive is None:
-        return list(candidates)
-    alive: list[Path] = []
-    for p in candidates:
-        if is_gui_socket(p):
-            pid = extract_gui_socket_pid(p)
-            if pid is not None and backend._pid_alive(pid) is False:
-                key = backend._socket_key(p)
-                if key is not None:
-                    backend._dead_sockets.add(key)
-                backend._saw_dead_gui_sockets = True
+def discover_live_sockets(backend: WezTermCliBackend) -> tuple[list[Path], bool]:
+    """Scan all candidate WezTerm socket directories, pruning dead ``gui-sock-<pid>`` files.
+
+    Continues into fallback directories (e.g. XDG -> home) when an earlier directory
+    contains only dead sockets. Returns ``(live_candidates, saw_dead_gui_on_disk)``.
+    """
+    candidate_dirs: list[Path] = []
+    xdg = os.environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg:
+        candidate_dirs.append(Path(xdg) / "wezterm")
+    candidate_dirs.append(Path.home() / ".local" / "share" / "wezterm")
+    saw_dead_gui = False
+    for directory in candidate_dirs:
+        try:
+            if not directory.is_dir():
                 continue
-        alive.append(p)
-    return alive
+            socks = sorted(
+                p for p in directory.iterdir()
+                if backend._is_candidate_socket(p)
+            )
+        except OSError:
+            continue
+        live: list[Path] = []
+        for p in socks:
+            key = backend._socket_key(p)
+            if key in backend._dead_sockets:
+                if is_gui_socket(p):
+                    saw_dead_gui = True
+                continue
+            if backend._pid_alive is not None and is_gui_socket(p):
+                pid = extract_gui_socket_pid(p)
+                if pid is not None and backend._pid_alive(pid) is False:
+                    if key is not None:
+                        backend._dead_sockets.add(key)
+                    saw_dead_gui = True
+                    continue
+            live.append(p)
+        if live:
+            return live, saw_dead_gui
+    return [], saw_dead_gui
 
 
 def resolve_focused_pane_ids(
@@ -153,9 +175,10 @@ def resolve_focused_pane_ids(
     focus_env: dict[str, str] | None = None
     use_pinned = False
     cur_sock, cur_inc, _ = backend._select_socket()
-    if cur_sock is not None:
-        if expected_incarnation is not None and cur_inc != expected_incarnation:
+    if expected_incarnation is not None:
+        if cur_sock is None or cur_inc != expected_incarnation:
             return None
+    if cur_sock is not None:
         focus_env = dict(os.environ)
         focus_env["WEZTERM_UNIX_SOCKET"] = str(cur_sock.resolve())
         use_pinned = True
@@ -189,7 +212,8 @@ def probe_existing_gui_sockets(
     """Probe multiple ``gui-sock-*`` files read-only, pruning dead sockets and reusing a unique live GUI."""
     from .terminal_control_wezterm import TerminalControlError
 
-    gui_candidates = [c for c in backend._discover_candidate_sockets() if is_gui_socket(c)]
+    live_candidates, _ = discover_live_sockets(backend)
+    gui_candidates = [c for c in live_candidates if is_gui_socket(c)]
     if not gui_candidates:
         return None
     live_guis: list[tuple[Path, str]] = []

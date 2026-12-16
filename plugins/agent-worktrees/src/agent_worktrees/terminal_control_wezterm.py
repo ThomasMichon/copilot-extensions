@@ -291,7 +291,6 @@ class WezTermCliBackend:
         )
         self._preferred_gui_socket: Path | None = None
         self._dead_sockets: set[str] = set()
-        self._saw_dead_gui_sockets: bool = False
 
     @property
     def name(self) -> str:
@@ -344,8 +343,8 @@ class WezTermCliBackend:
                 return live
         return []
 
-    def _prune_dead_gui_sockets(self, candidates: Sequence[Path]) -> list[Path]:
-        return _wez_launch.prune_dead_gui_sockets(self, list(candidates))
+    def _discover_live_sockets(self) -> tuple[list[Path], bool]:
+        return _wez_launch.discover_live_sockets(self)
 
     @staticmethod
     def _socket_key(sock_path: Path) -> str | None:
@@ -601,14 +600,15 @@ class WezTermCliBackend:
         effective_use_pinned = use_pinned_env
         resolved_inc: str | None = None
         if not use_pinned_env and not os.environ.get("WEZTERM_UNIX_SOCKET", "").strip():
-            self._saw_dead_gui_sockets = False
-            pruned_all = self._prune_dead_gui_sockets(self._discover_candidate_sockets())
-            if not pruned_all and self._saw_dead_gui_sockets:
+            pruned_all, saw_dead_gui = self._discover_live_sockets()
+            if not pruned_all and saw_dead_gui:
                 raise TerminalControlError(
                     "no live WezTerm GUI socket found (only stale exited gui-sock-* present)",
                     code="unavailable",
                 )
             sel_sock, _, _ = self._select_socket()
+            if sel_sock is not None and self._socket_key(sel_sock) in self._dead_sockets:
+                sel_sock = None
             if sel_sock is None:
                 gui_cands = [c for c in pruned_all if self._is_gui_socket(c)]
                 if len(gui_cands) >= 2 and allow_socket_rediscovery:
@@ -618,6 +618,12 @@ class WezTermCliBackend:
                         effective_pinned_env = dict(os.environ)
                         effective_pinned_env["WEZTERM_UNIX_SOCKET"] = str(sel_sock.resolve())
                         effective_use_pinned = True
+                elif len(gui_cands) == 1:
+                    sel_sock = gui_cands[0]
+                    resolved_inc = self._socket_key(sel_sock)
+                    effective_pinned_env = dict(os.environ)
+                    effective_pinned_env["WEZTERM_UNIX_SOCKET"] = str(sel_sock.resolve())
+                    effective_use_pinned = True
         raw_out, serving_inc = self._run_cli_with_incarnation(
             ["list", "--format", "json"],
             no_auto_start=True,
@@ -765,9 +771,10 @@ class WezTermCliBackend:
             and window_id is None
             and not os.environ.get("WEZTERM_UNIX_SOCKET", "").strip()
         )
+        has_gui_cold_launch = self._gui_spawner is not None or self._runner is subprocess.run
         raw_out: str | None = None
         if can_cold_launch_gui:
-            pruned_open = self._prune_dead_gui_sockets(self._discover_candidate_sockets())
+            pruned_open, _ = self._discover_live_sockets()
             if sock_path is not None and self._socket_key(sock_path) in self._dead_sockets:
                 sock_path, creating_inc, pinned_env = None, None, None
             if not self._is_gui_socket(sock_path):
@@ -791,11 +798,7 @@ class WezTermCliBackend:
         if raw_out is None:
             # Never allow wezterm cli to auto-start a headless wezterm-mux-server --daemonize
             # when targeting a discovered gui-sock-* under a cold-launch-capable open_pane.
-            use_no_auto_start = (
-                can_cold_launch_gui
-                and self._is_gui_socket(sock_path)
-                and (self._gui_spawner is not None or self._runner is subprocess.run)
-            )
+            use_no_auto_start = can_cold_launch_gui and self._is_gui_socket(sock_path) and has_gui_cold_launch
             try:
                 raw_out = self._run_cli(
                     subargs,
@@ -824,9 +827,10 @@ class WezTermCliBackend:
                     self._dead_sockets.discard(failed_inc)
                     raise
                 retry_sock, retry_inc, _ = self._select_socket()
-                if not self._is_gui_socket(retry_sock) and can_cold_launch_gui:
-                    rem_guis = [c for c in self._discover_candidate_sockets() if self._is_gui_socket(c)]
-                    if len(rem_guis) >= 2:
+                if can_cold_launch_gui:
+                    rem_live, _ = self._discover_live_sockets()
+                    rem_guis = [c for c in rem_live if self._is_gui_socket(c)]
+                    if rem_guis:
                         try:
                             reused_retry = self._probe_existing_gui_sockets(deadline=deadline)
                         except TerminalControlError:
@@ -834,6 +838,8 @@ class WezTermCliBackend:
                             raise
                         if reused_retry is not None:
                             retry_sock, retry_inc = reused_retry
+                        else:
+                            retry_sock, retry_inc = None, None
                     if not self._is_gui_socket(retry_sock):
                         try:
                             cold_result = self._spawn_into_cold_gui(subargs=cold_gui_subargs, deadline=deadline)
@@ -848,11 +854,12 @@ class WezTermCliBackend:
                         retry_env["WEZTERM_UNIX_SOCKET"] = str(retry_sock.resolve())
                     else:
                         retry_env.pop("WEZTERM_UNIX_SOCKET", None)
+                    retry_no_auto = can_cold_launch_gui and self._is_gui_socket(retry_sock) and has_gui_cold_launch
                     try:
                         raw_out = self._run_cli(
                             subargs,
-                            no_auto_start=False,
-                            timeout_s=retry_timeout,
+                            no_auto_start=retry_no_auto,
+                            timeout_s=max(0.05, deadline - time.monotonic()),
                             allow_socket_rediscovery=False,
                             pinned_env=retry_env,
                             use_pinned_env=True,
