@@ -1,0 +1,9 @@
+{
+  "comment": "Add read-only footprint migrate preflight checks for governed feed, exact uv Python pin, volume-grouped disk space, and WSL guest identity",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}
