@@ -306,6 +306,19 @@ class WorktreeDiscoveryCache:
         Only the refresh owner starts this operation. Publication is atomic
         and fenced against source replacement or shutdown.
         """
+        if not fresh:
+            # Yield one loop turn without calling asyncio.sleep so caller-triggered
+            # warm_if_stale()/render_snapshot() HTTP responses flush immediately
+            # without disturbing sleep-monkeypatching tests.
+            loop = asyncio.get_running_loop()
+            turn: asyncio.Future[None] = loop.create_future()
+
+            def _complete_turn() -> None:
+                if not turn.done():
+                    turn.set_result(None)
+
+            loop.call_soon(_complete_turn)
+            await turn
         self._sync_sources(self._resolver if self._resolver is not None else resolver)
         if resolver is None or not self._refresh.current(epoch):
             return
@@ -313,11 +326,38 @@ class WorktreeDiscoveryCache:
             (name, cfg) for name, cfg in worktree_sources(resolver).items()
             if cfg.project and cfg.worktree_discovery
         ]
-        results = await asyncio.gather(
-            *(self._crawl_agent(name, cfg, resolver, epoch=epoch, classify=classify, **({"fresh": True} if fresh else {}))
-              for name, cfg in eligible),
-            return_exceptions=True,
-        )
+        inventory_only_names = getattr(resolver, "inventory_sources", None) or {}
+        from .worktree_inventory import _CRAWL_SELECTION
+
+        selection_token = None
+        if any(name in inventory_only_names and not cfg.host for name, cfg in eligible):
+            from ..session_lifecycle_cli import (
+                _agent_worktrees_environment, _agent_worktrees_launch_prefix,
+            )
+
+            try:
+                resolved_prefix = await asyncio.to_thread(
+                    _agent_worktrees_launch_prefix, allow_path_fallback=False,
+                )
+                shared_env = (
+                    await asyncio.to_thread(_agent_worktrees_environment)
+                    if resolved_prefix else None
+                )
+                selection_token = _CRAWL_SELECTION.set((
+                    tuple(resolved_prefix) if resolved_prefix else (),
+                    shared_env,
+                ))
+            except (OSError, ValueError, RuntimeError):
+                selection_token = _CRAWL_SELECTION.set(((), None))
+        try:
+            results = await asyncio.gather(
+                *(self._crawl_agent(name, cfg, resolver, epoch=epoch, classify=classify, **({"fresh": True} if fresh else {}))
+                  for name, cfg in eligible),
+                return_exceptions=True,
+            )
+        finally:
+            if selection_token is not None:
+                _CRAWL_SELECTION.reset(selection_token)
         governance = self._governance.recheck("pre-mutation:update-worktree-cache") if self._governance else None
         if governance is not None and governance.get("status") != "ready":
             raise RuntimeError(
@@ -386,7 +426,8 @@ class WorktreeDiscoveryCache:
                     from .worktree_inventory import read
 
                     return await read(
-                        project, args, timeout=_CMD_TIMEOUT if timeout is None else timeout,
+                        project, args,
+                        timeout=_CMD_TIMEOUT if timeout is None else timeout,
                     )
                 return await _run_local_ex(project, args, timeout=timeout)
             return await _run_ssh_ex(
@@ -508,7 +549,7 @@ async def _run_local_ex(
 ) -> tuple[str | None, str]:
     """Like :func:`_run_local`, also returning stderr (empty on success) so
     a caller can distinguish a timeout/crash from a rejected flag."""
-    binstub_str = _resolve_local_binstub(project)
+    binstub_str = await asyncio.to_thread(_resolve_local_binstub, project)
     cmd = [binstub_str, *(args if args is not None else ["list", "--json"])]
     return await _exec_ex(cmd, timeout=timeout)
 

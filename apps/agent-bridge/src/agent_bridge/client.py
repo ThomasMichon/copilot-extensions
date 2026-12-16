@@ -13,8 +13,7 @@ import urllib.parse
 import urllib.request
 from typing import TYPE_CHECKING, Any, Iterator, cast
 
-import yaml
-
+from .client_config import read_yaml_mapping_fast as _read_yaml_mapping_fast
 from .client_session_start import SessionStartClientMixin
 from .client_answers import AnswerClientMixin
 from .client_prompt import PromptClientMixin
@@ -207,28 +206,22 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
 
     @classmethod
     def from_config(cls) -> BridgeClient:
-        """Build a client from the active agent-bridge config and auth files.
+        """Build a client from the active agent-bridge config and auth files."""
+        from .install_paths import default_port as _default_port, effective_config_dir
 
-        Fails clearly if the auth token is missing (unlike the server
-        path which auto-generates one).
-        """
-        from .config import config_dir
-        from .models import default_port
-
-        # Load config
+        loaded_cfg = sys.modules.get("agent_bridge.config")
+        config_dir = getattr(loaded_cfg, "config_dir", effective_config_dir) if loaded_cfg else effective_config_dir
+        loaded_mod = sys.modules.get("agent_bridge.models")
+        default_port = getattr(loaded_mod, "default_port", _default_port) if loaded_mod else _default_port
         cfg_path = config_dir() / "config.yaml"
-        port = default_port()
-        bind = "127.0.0.1"
+        port, bind, data = default_port(), "127.0.0.1", {}
         if cfg_path.exists():
             try:
-                data = yaml.safe_load(cfg_path.read_text()) or {}
-                # Port 0 is the dynamic sentinel (#694): treat as unset so the
-                # fallback stays default_port(); the routing table resolves the
-                # real (ephemeral) port below.
+                data = _read_yaml_mapping_fast(cfg_path)
                 port = data.get("port") or port
                 bind = data.get("bind", bind)
             except Exception:
-                pass
+                data = {}
 
         # Normalize bind address for client connections
         if bind in ("0.0.0.0", ""):
@@ -298,7 +291,7 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             sys.exit(1)
 
         try:
-            auth_data = yaml.safe_load(auth_path.read_text()) or {}
+            auth_data = _read_yaml_mapping_fast(auth_path)
             token = auth_data.get("token")
             if not token:
                 raise ValueError("Empty token")
