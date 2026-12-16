@@ -274,15 +274,56 @@ def test_rollback_disk_space_budgets_only_changed_and_new_files(
         disk_usage=lambda _p: SimpleNamespace(free=128 << 20),
     ) == []
 
-    # Once the file changes on the new side, rollback MUST charge its size to the legacy destination volume!
+    # Once the file changes on the new side, rollback charges its size to the legacy destination volume,
+    # and does NOT charge suite displacement when the legacy file itself is unchanged since apply.
     new_file.write_text("b" * 4096, encoding="utf-8")
+    monkeypatch.setattr(
+        preflight, "_volume_key",
+        lambda p: "suite-vol" if str(p).startswith(str(home / ".copilot-extensions")) else "legacy-vol",
+    )
     refused = preflight.disk_space_refusals(
         home, state, forward=False, staging_required=False,
-        disk_usage=lambda _p: SimpleNamespace(free=128 << 20),
+        disk_usage=lambda p: SimpleNamespace(
+            free=(128 << 20) if str(p).startswith(str(home / ".copilot-extensions")) else (25 << 30),
+        ),
     )
-    assert len(refused) == 1
-    assert refused[0]["reason"] == "insufficient-disk-space"
-    assert refused[0]["requiredBytes"] >= (20 << 30)
+    assert refused == []
+
+    # If the legacy file ALSO changed since apply, rollback will displace it into suite_root.
+    legacy_file.write_text("c" * 4096, encoding="utf-8")
+    monkeypatch.setattr(
+        preflight, "_file_size",
+        lambda p: (500 << 20) if p == legacy_file else ((20 << 30) if p == new_file else real_size(p)),
+    )
+    refused_displaced = preflight.disk_space_refusals(
+        home, state, forward=False, staging_required=False,
+        disk_usage=lambda p: SimpleNamespace(
+            free=(128 << 20) if str(p).startswith(str(home / ".copilot-extensions")) else (25 << 30),
+        ),
+    )
+    assert len(refused_displaced) == 1
+    assert refused_displaced[0]["reason"] == "insufficient-disk-space"
+    assert refused_displaced[0]["requiredBytes"] >= (500 << 20)
+
+    # SQLite -wal sidecar size is included in _file_size(), and _run_probe ignores stderr warnings.
+    db_path = write(home / ".agent-dispatch" / "tasks.sqlite3", "db")
+    write(home / ".agent-dispatch" / "tasks.sqlite3-wal", "w" * 8192)
+    assert real_size(db_path) >= 8194
+    code, out = preflight._run_probe(
+        [
+            __import__("sys").executable, "-c",
+            "import sys; sys.stderr.write('warning: noise\\n')",
+        ],
+        {}, None, 10.0,
+    )
+    assert code == 0 and out == ""
+
+    # Symlinked rollback target is skipped identically to copy_back() rather than inspected/hashed.
+    monkeypatch.setattr(copying, "first_indirect", lambda _root, p: p if p == new_file else None)
+    assert preflight.disk_space_refusals(
+        home, state, forward=False, staging_required=False,
+        disk_usage=lambda _p: SimpleNamespace(free=128 << 20),
+    ) == []
 
 
 def test_guest_identity_refusals_and_plan_integration(

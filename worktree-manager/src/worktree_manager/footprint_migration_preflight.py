@@ -20,6 +20,7 @@ from typing import Any
 
 import agent_procutil
 
+from . import footprint_migration_copy as copying
 from . import footprint_migration_state as states
 
 # Minimum headroom floors (bytes) per target volume.
@@ -47,7 +48,7 @@ def _run_probe(
             env=dict(env),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
+            stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
             errors="replace",
@@ -85,9 +86,18 @@ def _volume_key(path: Path) -> str:
 
 def _file_size(path: Path) -> int:
     try:
-        return path.stat().st_size
+        total = path.stat().st_size
     except OSError:
         return 0
+    # Online SQLite backups fold committed -wal / -journal pages into the destination copy.
+    for suffix in ("-wal", "-journal"):
+        sidecar = path.with_name(path.name + suffix)
+        try:
+            if sidecar.is_file() and not sidecar.is_symlink():
+                total += sidecar.stat().st_size
+        except OSError:
+            continue
+    return total
 
 
 def _forward_copy_demands(
@@ -156,7 +166,11 @@ def _rollback_copy_demands(
             continue
         target, legacy = Path(target_raw), Path(source_raw)
         recorded.add(states._key(target))
-        if not states._admitted(state, target) or not target.is_file():
+        if not states._admitted(state, target):
+            continue
+        if copying.first_indirect(states._root_of(entry, "target").parent, target) is not None:
+            continue
+        if not target.is_file():
             continue
         try:
             changed = states._changed(entry)
@@ -172,8 +186,16 @@ def _rollback_copy_demands(
             size = _file_size(target)
             if size > 0:
                 demands.append((legacy.parent, size))
-                if legacy.is_file():
-                    demands.append((suite, _file_size(legacy)))
+                if legacy.is_file() and not legacy.is_symlink():
+                    try:
+                        displaced = (
+                            copying.sha256(legacy) != entry.get("sha256Before")
+                            or (entry.get("kind") == "sqlite" and states._pending_log(legacy))
+                        )
+                    except OSError:
+                        displaced = True
+                    if displaced:
+                        demands.append((suite, _file_size(legacy)))
 
     for root in state.roots:
         try:
