@@ -21,6 +21,7 @@ import json
 import os
 import re
 import secrets
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -605,6 +606,8 @@ def _target_is_current(
     content_sha: str,
     executable: bool,
     entry: dict[str, Any] | None,
+    *,
+    platform_name: str | None = None,
 ) -> bool:
     if entry is None or entry.get("installedSha256") != content_sha:
         return False
@@ -613,8 +616,10 @@ def _target_is_current(
     try:
         if target.read_bytes() != content:
             return False
-        if executable and os.name != "nt" and not (target.stat().st_mode & 0o111):
-            return False
+        if executable and (os.name if platform_name is None else platform_name) != "nt":
+            mode = stat.S_IMODE(target.stat().st_mode)
+            if not (mode & stat.S_IXUSR) or mode != 0o755:
+                return False
     except OSError:
         return False
     return True

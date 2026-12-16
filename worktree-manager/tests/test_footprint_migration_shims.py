@@ -1407,4 +1407,39 @@ def test_atomic_write_cleans_up_temp_file_on_persistent_replace_failure(
     assert list(tmp_path.glob("*.tmp")) == []
 
 
+def test_target_is_current_requires_owner_execute_bit_for_mixed_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mixed execute-bit modes like 0o655 (missing owner +x) must not be skipped on POSIX."""
+    import hashlib
+    import stat
+    from types import SimpleNamespace
+
+    shim = tmp_path / "worktree-manager.sh"
+    content = b"#!/bin/sh\necho ok\n"
+    shim.write_bytes(content)
+    entry = {"installedSha256": hashlib.sha256(content).hexdigest()}
+
+    if os.name != "nt":
+        shim.chmod(0o655)
+        assert shims._target_is_current(shim, content, entry["installedSha256"], True, entry) is False
+        shim.chmod(0o755)
+        assert shims._target_is_current(shim, content, entry["installedSha256"], True, entry) is True
+    else:
+        real_stat = Path.stat
+        fake_mode = stat.S_IFREG | 0o655
+        monkeypatch.setattr(
+            Path, "stat",
+            lambda self, *a, **kw: SimpleNamespace(st_mode=fake_mode) if self == shim else real_stat(self, *a, **kw),
+        )
+        assert shims._target_is_current(
+            shim, content, entry["installedSha256"], True, entry, platform_name="posix",
+        ) is False
+        fake_mode = stat.S_IFREG | 0o755
+        assert shims._target_is_current(
+            shim, content, entry["installedSha256"], True, entry, platform_name="posix",
+        ) is True
+
+
+
 
