@@ -8,12 +8,14 @@ from __future__ import annotations
 
 from agent_procutil.daemon_instances import DaemonInstanceSpec
 
+import contextlib
 import os
 import subprocess
 import sys
-from collections.abc import Sequence
+import time
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from agent_procutil.daemon_broker import WindowsDaemonProcess
@@ -35,6 +37,68 @@ _PATH_OVERRIDES = (
     CACHE_DIR_ENV, "KPDB", "AGENT_VAULT_KEK_DIR", "AGENT_VAULT_WINDOWS_RUN_DIR",
     "AGENT_VAULT_CORE_RUN_DIR",
 )
+
+
+_STARTUP_LOCK_WAIT_SECONDS = 10.0
+_STARTUP_LOCK_POLL_SECONDS = 0.05
+
+
+@contextlib.contextmanager
+def startup_lock() -> Iterator[bool]:
+    """Serialize daemon startup across processes; yield whether the caller waited."""
+    from single_instance_lease.operation import OperationLock, OperationLockedError
+
+    lock = OperationLock(service_root() / "startup.lock")
+    waited = False
+    deadline = time.monotonic() + _STARTUP_LOCK_WAIT_SECONDS
+    while True:
+        try:
+            lock.acquire()
+            break
+        except OperationLockedError:
+            waited = True
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(_STARTUP_LOCK_POLL_SECONDS)
+    try:
+        yield waited
+    finally:
+        lock.release()
+
+
+def wait_for_ready(
+    ping: Callable[[], dict[str, Any] | None],
+    ready: Callable[[dict[str, Any] | None], bool],
+) -> bool:
+    """Poll daemon readiness for up to 5 seconds."""
+    for _ in range(20):
+        time.sleep(0.25)
+        if ready(ping()):
+            return True
+    return False
+
+
+def start_serialized(
+    tcp_port: int, *,
+    ping: Callable[[], dict[str, Any] | None],
+    ready: Callable[[dict[str, Any] | None], bool],
+    recheck: bool = False,
+) -> bool:
+    """Acquire the single-flight startup lock, launch persistently if needed, and wait."""
+    from single_instance_lease.operation import OperationLockedError
+
+    try:
+        with startup_lock() as waited:
+            if recheck or waited:
+                resp = ping()
+                if resp and resp.get("ok"):
+                    return True if ready(resp) else wait_for_ready(ping, ready)
+            # spawn_daemon already detaches; --foreground avoids POSIX self-daemonize,
+            # --persistent disables the 10m inactivity timeout for managed starts.
+            spawn_service(["--tcp-port", str(tcp_port), "--foreground", "--persistent"])
+            return wait_for_ready(ping, ready)
+    except OperationLockedError:
+        return ready(ping())
 
 
 def service_root() -> Path:

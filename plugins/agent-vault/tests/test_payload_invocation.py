@@ -66,6 +66,9 @@ def _windows_shell() -> str:
         ("absent", "foreign-wrapper", "schedule", "refused"),
         ("absent", "foreign-executor", "schedule", "refused"),
         ("absent", "command", "schedule", "refused"),
+        ("enabled", "legacy-command-owned", "update", "updated"),
+        ("enabled", "legacy-command-disabled", "update", "updated"),
+        ("enabled", "legacy-command-foreign", "update", "refused"),
         ("absent", "unquoted-space", "schedule", "refused"),
         ("absent", "custom", "schedule", "refused"),
         ("absent", "suffix", "schedule", "refused"),
@@ -137,7 +140,7 @@ def test_windows_scheduling_is_separate_from_service_and_state(
         "function Register-ScheduledTask { param($TaskName,$Action,$Trigger,$Settings,$Description) "
         "$script:registered++; $script:task=[pscustomobject]@{Actions=@($Action); State='Running'} }\n"
         "function Set-ScheduledTask { param($TaskName,$Action,$ErrorAction)\n"
-        " if ($script:kind -notin @('legacy-owned','legacy-disabled')) { throw 'unrelated registration must not be rewritten' }\n"
+        " if ($script:kind -notin @('legacy-owned','legacy-disabled','legacy-command-owned','legacy-command-disabled')) { throw 'unrelated registration must not be rewritten' }\n"
         " $script:updated++; $script:task.Actions=@($Action) }\n"
         "function Unregister-ScheduledTask { param($TaskName,$Confirm,$ErrorAction)\n"
         " if ($script:kind -eq 'remove-fails') { throw 'access denied' }; $script:removed++; $script:task=$null }\n"
@@ -162,7 +165,13 @@ def test_windows_scheduling_is_separate_from_service_and_state(
         " if ($script:kind -eq 'unquoted-space') { $actions[0].Arguments=\"--headless powershell.exe -File $launcher\" }\n"
         " if ($script:kind -eq 'ambiguous') { $actions += $actions[0] }\n"
         " if ($script:kind -eq 'com-handler') { $actions=@([pscustomobject]@{ClassId='retained'; Data='retained'}) }\n"
-        " if ($script:kind -like 'legacy-*') {\n"
+        " if ($script:kind -like 'legacy-command-*') {\n"
+        "  $oldRoot=if ($script:kind -eq 'legacy-command-foreign') {'C:\\foreign'} else {$InstallDir}\n"
+        "  $oldLauncher=Join-Path $oldRoot 'service.ps1'\n"
+        "  $oldLog=Join-Path $oldRoot 'service-stdio.log'\n"
+        "  $actions[0].Execute='C:\\Windows\\System32\\conhost.exe'\n"
+        "  $actions[0].Arguments=\"--headless `\"C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`\" -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command `\"`$env:AGENT_VAULT_BIND_PORT='29994'; & '$oldLauncher' *>> '$oldLog'; exit `$LASTEXITCODE`\"\"\n"
+        " } elseif ($script:kind -like 'legacy-*') {\n"
         "  $oldRoot=if ($script:kind -eq 'legacy-foreign') {'C:\\foreign'} else {$InstallDir}\n"
         "  $python=Join-Path $oldRoot 'versions\\old\\Scripts\\python.exe'\n"
         "  $actions[0].Arguments=\"--headless `\"$python`\" -m agent_vault.service --persistent\"\n"
@@ -589,6 +598,7 @@ def test_scheduled_task_launcher_resolves_slot_at_every_run() -> None:
     assert "$_py = $null" in launcher_body.replace("`$", "$")
     assert '& `$_py @_cacheArguments' in launcher_body
     assert "`$_serviceArguments = @('--foreground', '--persistent')" in launcher_body
+    assert "Remove-Item Env:AGENT_VAULT_BIND_PORT -ErrorAction SilentlyContinue" in launcher_body
     assert "-m agent_vault.service @_serviceArguments @args" in launcher_body
     assert launcher_body.index("Resolve-UvRuntimePython") < launcher_body.index("`$_cacheArguments")
 

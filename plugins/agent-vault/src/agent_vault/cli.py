@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
 from functools import partial
 import json
 import os
@@ -341,6 +342,9 @@ def _runtime_active() -> bool:
     return True
 
 
+_RECHECK_ON_START: ContextVar[bool] = ContextVar("_agent_vault_recheck_on_start", default=False)
+
+
 def start_service(tcp_port: int | None = None) -> bool:
     """Start the vault service in the background."""
     if tcp_port is not None and tcp_port != 0:
@@ -352,22 +356,15 @@ def start_service(tcp_port: int | None = None) -> bool:
         return False
     context = config.resolve_context()
     bound_port = config.daemon_bind_port(context)
-    if tcp_port is None:
-        default_target = context.sources.get("port") == "default"
-        if not IS_WINDOWS and default_target and config.BIND_PORT_ENV not in os.environ and _start_service_systemd():
-            return True
-    tcp_port = bound_port
-
-    # spawn_daemon already detaches the service; --foreground keeps POSIX's
-    # self-daemonize (cwd HOME, stdio to /dev/null) from undoing that launch.
-    launch.spawn_service(["--tcp-port", str(tcp_port), "--foreground"])
-
-    for _ in range(20):
-        time.sleep(0.25)
-        resp = _startup_ping()
-        if _ready_for_work(resp):
-            return True
-    return False
+    if (
+        tcp_port is None and not IS_WINDOWS and context.sources.get("port") == "default"
+        and config.BIND_PORT_ENV not in os.environ and _start_service_systemd()
+    ):
+        return True
+    return launch.start_serialized(
+        bound_port, ping=_startup_ping, ready=_ready_for_work,
+        recheck=_RECHECK_ON_START.get(),
+    )
 
 
 def ensure_service(tcp_port: int | None = None) -> bool:
@@ -389,18 +386,16 @@ def ensure_service(tcp_port: int | None = None) -> bool:
         )
     resp = _startup_ping()
     if resp and resp.get("ok"):
-        if _ready_for_work(resp):
-            return True
-        for _ in range(20):
-            time.sleep(0.25)
-            if _ready_for_work(_startup_ping()):
-                return True
-        return False
+        return True if _ready_for_work(resp) else launch.wait_for_ready(_startup_ping, _ready_for_work)
     if IS_WSL:
         discovered = _discover_endpoint(config.resolve_context())
         if discovered is not None and discovered.source == "windows":
             return False
-    return start_service(tcp_port)
+    token = _RECHECK_ON_START.set(True)
+    try:
+        return start_service(tcp_port)
+    finally:
+        _RECHECK_ON_START.reset(token)
 
 
 # ---------------------------------------------------------------------------

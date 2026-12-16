@@ -1255,20 +1255,34 @@ function Test-LegacyVaultTask {
     $taskAction = @($Task.Actions)[0]
     if (-not $taskAction.PSObject.Properties['Execute'] -or
         -not $taskAction.PSObject.Properties['Arguments']) { return $false }
-    $python = [string]$taskAction.Execute
+    $executable = [string]$taskAction.Execute
     $arguments = [string]$taskAction.Arguments
-    if ((Split-Path -Leaf $python) -ieq 'conhost.exe') {
-        if ($arguments -notmatch '^\s*--headless\s+(?:"(?<python>[^"]+)"|(?<python>\S+))\s+(?<arguments>.*)$') {
+    if ((Split-Path -Leaf $executable) -ieq 'conhost.exe') {
+        if ($arguments -notmatch '^\s*--headless\s+(?:"(?<exe>[^"]+)"|(?<exe>\S+))\s+(?<arguments>.*)$') {
             return $false
         }
-        $python = $Matches.python
+        $executable = $Matches.exe
         $arguments = $Matches.arguments
     }
-    if ($arguments -notmatch '^\s*-m\s+agent_vault\.service(?:\s+--(?:foreground|persistent))*\s*$') {
+    $root = [regex]::Escape(([IO.Path]::GetFullPath($InstallDir).TrimEnd('\') + '\'))
+    if ($arguments -match '^\s*-m\s+agent_vault\.service(?:\s+--(?:foreground|persistent))*\s*$') {
+        return $executable -match ("^$root(?:versions\\[^\\/]+\\(?:\.venv\\)?|\.venv\\)Scripts\\pythonw?\.exe$")
+    }
+    $shellLeaf = Split-Path -Leaf $executable
+    if ($shellLeaf -ine 'powershell.exe' -and $shellLeaf -ine 'pwsh.exe') {
         return $false
     }
-    $root = [regex]::Escape(([IO.Path]::GetFullPath($InstallDir).TrimEnd('\') + '\'))
-    return $python -match ("^$root(?:versions\\[^\\/]+\\(?:\.venv\\)?|\.venv\\)Scripts\\pythonw?\.exe$")
+    if ($arguments -notmatch '(?i)^\s*(?:-(?:NoProfile|NonInteractive|NoLogo)\s+|-(?:ExecutionPolicy|WindowStyle)\s+\S+\s+)*-Command\s+(?:"(?<body>[^"]+)"|''(?<body>[^'']+)'')\s*$') {
+        return $false
+    }
+    $body = $Matches.body.Trim()
+    $launcherEscaped = [regex]::Escape([IO.Path]::GetFullPath($TaskLauncher))
+    return $body -match (
+        "(?i)^(?:\`$env:AGENT_VAULT_(?:BIND_)?PORT\s*=\s*(?:'\d+'|\d+)\s*;\s*)?" +
+        "&\s+'$launcherEscaped'" +
+        "(?:\s+(?:\*>>|>>)\s+'$root(?:(?!\.\.)[^'])*')?" +
+        "(?:\s*;\s*exit\s+\`$LASTEXITCODE)?\s*$"
+    )
 }
 
 function Get-VaultServiceConfiguration {
@@ -1477,6 +1491,7 @@ $_serviceArguments += '--native-default-owner'
 `$env:AGENT_VAULT_INSTALLATION_ID = '$($installationId -replace "'","''")'
 `$env:AGENT_VAULT_CONFIG = '$($serviceConfigurationPath -replace "'","''")'
 $portDirective
+Remove-Item Env:AGENT_VAULT_BIND_PORT -ErrorAction SilentlyContinue
 `$_root = '$($InstallDir -replace "'","''")'
 `$_resolver = Join-Path `$_root 'bin\resolve-runtime.ps1'
 `$_py = `$null
