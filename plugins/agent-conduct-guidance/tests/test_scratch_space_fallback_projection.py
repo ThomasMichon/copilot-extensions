@@ -12,6 +12,7 @@ pytestmark = pytest.mark.guard
 
 _PLUGIN = Path(__file__).resolve().parents[1]
 _SKILL = _PLUGIN / "skills" / "using-scratch-space" / "SKILL.md"
+_LIFECYCLE = _PLUGIN / "docs" / "artifact-lifecycle.md"
 
 
 def test_ships_as_always_applied_plugin_rule() -> None:
@@ -48,3 +49,18 @@ def test_scratch_breadcrumb_does_not_replace_release_or_confirmation() -> None:
         assert "existing owner" in content
         assert "deletion-confirmation policy" in content
     assert "If custody is unknown" in skill
+
+
+def test_prohibits_disorganized_worktree_notes_and_routes_homes() -> None:
+    template = " ".join(read_rule_body("scratch-space-fallback").split())
+    skill = " ".join(_SKILL.read_text(encoding="utf-8").split())
+    lifecycle = " ".join(_LIFECYCLE.read_text(encoding="utf-8").split())
+    for content in (template, skill, lifecycle):
+        assert "disorganized ad hoc `notes/`" in content or "disorganized `notes/`" in content
+        assert "finalize" in content
+        assert "timestamped folder" in content
+        assert "journal/" in content
+        assert "session_artifacts" in content
+        assert "files/" in content
+        assert "prompt copies" in content
+
