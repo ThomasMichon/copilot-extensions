@@ -11,7 +11,34 @@ from typing import Any
 from urllib.parse import quote, urlsplit
 
 from .cli_convergence import CHECKS_QUERY, LIST_QUERY
-from .github_contract import WATCH_QUERY, parse_repo_slug
+from .github_contract import (
+    ENABLE_AUTO_MERGE_MUTATION as _ENABLE_AUTO_MERGE_MUTATION,
+)
+from .github_contract import (
+    MARK_READY_MUTATION as _MARK_READY_MUTATION,
+)
+from .github_contract import (
+    RESOLVE_THREAD_MUTATION as _RESOLVE_THREAD_MUTATION,
+)
+from .github_contract import (
+    RICH_STATUS_QUERY as _RICH_STATUS_QUERY,
+)
+from .github_contract import (
+    THREAD_COMMENTS_QUERY as _THREAD_COMMENTS_QUERY,
+)
+from .github_contract import (
+    THREAD_OWNER_QUERY as _THREAD_OWNER_QUERY,
+)
+from .github_contract import (
+    THREADS_QUERY as _THREADS_QUERY,
+)
+from .github_contract import (
+    UNRESOLVE_THREAD_MUTATION as _UNRESOLVE_THREAD_MUTATION,
+)
+from .github_contract import (
+    WATCH_QUERY,
+    parse_repo_slug,
+)
 from .protocol_base import (
     MAX_DIFF_BYTES,
     ProtocolError,
@@ -26,67 +53,6 @@ from .protocol_base import (
 )
 from .repo_config import Protocol, ResolvedRepoConfig, _validate_api_base
 from .watch_contract import PRSnapshot
-
-_RICH_STATUS_QUERY = (
-    "query($owner: String!, $name: String!, $number: Int!) { "
-    "repository(owner: $owner, name: $name) { "
-    "pullRequest(number: $number) { "
-    "id number title url state isDraft isCrossRepository mergeable reviewDecision "
-    "headRefName baseRefName headRefOid updatedAt "
-    "headRepository { nameWithOwner } "
-    "author { login } "
-    "labels(first: 50) { nodes { name } } "
-    "} } }"
-)
-
-_THREADS_QUERY = (
-    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { "
-    "repository(owner: $owner, name: $name) { "
-    "pullRequest(number: $number) { "
-    "reviewThreads(first: 100, after: $cursor) { "
-    "pageInfo { hasNextPage endCursor } "
-    "nodes { "
-    "id isResolved isOutdated path line originalLine "
-    "comments(first: 50) { "
-    "pageInfo { hasNextPage endCursor } "
-    "nodes { id body createdAt updatedAt author { login } } "
-    "} } } } } }"
-)
-
-_THREAD_COMMENTS_QUERY = (
-    "query($threadId: ID!, $cursor: String) { "
-    "node(id: $threadId) { "
-    "... on PullRequestReviewThread { "
-    "comments(first: 100, after: $cursor) { "
-    "pageInfo { hasNextPage endCursor } "
-    "nodes { id body createdAt updatedAt author { login } } "
-    "} } } }"
-)
-
-_ENABLE_AUTO_MERGE_MUTATION = (
-    "mutation($prId: ID!, $method: PullRequestMergeMethod!, $expectedHeadOid: GitObjectID) { "
-    "enablePullRequestAutoMerge(input: {"
-    "pullRequestId: $prId, mergeMethod: $method, expectedHeadOid: $expectedHeadOid"
-    "}) { pullRequest { number autoMergeRequest { enabledAt mergeMethod } } } }"
-)
-
-_MARK_READY_MUTATION = (
-    "mutation($prId: ID!) { "
-    "markPullRequestReadyForReview(input: {pullRequestId: $prId}) { "
-    "pullRequest { number isDraft } } }"
-)
-
-_RESOLVE_THREAD_MUTATION = (
-    "mutation($threadId: ID!) { "
-    "resolveReviewThread(input: {threadId: $threadId}) { "
-    "thread { id isResolved } } }"
-)
-
-_UNRESOLVE_THREAD_MUTATION = (
-    "mutation($threadId: ID!) { "
-    "unresolveReviewThread(input: {threadId: $threadId}) { "
-    "thread { id isResolved } } }"
-)
 
 _AUTOMATED_REVIEWER_LOGINS = {
     "copilot": "copilot-pull-request-reviewer[bot]",
@@ -926,15 +892,35 @@ class GitHubProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
-        if not thread_id.strip():
+        tid = thread_id.strip()
+        if not tid:
             raise ProtocolError("thread_id is required")
         tok = self._token(config, token)
+        # Verify the globally unique GraphQL node belongs to (repo, number) before mutating.
+        owner_payload = self._graphql(
+            _THREAD_OWNER_QUERY, {"threadId": tid}, config=config, token=tok,
+        )
+        node = (owner_payload.get("data") or {}).get("node")
+        pr_obj = node.get("pullRequest") if isinstance(node, dict) else None
+        repo_obj = pr_obj.get("repository") if isinstance(pr_obj, dict) else None
+        actual_repo = str(repo_obj.get("nameWithOwner") or "") if isinstance(repo_obj, dict) else ""
+        actual_number = pr_obj.get("number") if isinstance(pr_obj, dict) else None
+        if (
+            not actual_repo
+            or actual_repo.casefold() != repo.casefold()
+            or type(actual_number) is not int
+            or actual_number != number
+        ):
+            raise ProtocolError(
+                f"GitHub review thread {tid!r} does not belong to {repo}#{number} "
+                f"(belongs to {actual_repo or 'unknown'}#{actual_number}); refusing mutation"
+            )
         mutation = _RESOLVE_THREAD_MUTATION if resolved else _UNRESOLVE_THREAD_MUTATION
-        self._graphql(mutation, {"threadId": thread_id.strip()}, config=config, token=tok)
+        self._graphql(mutation, {"threadId": tid}, config=config, token=tok)
         return {
             "repo": repo,
             "number": number,
-            "thread_id": thread_id.strip(),
+            "thread_id": tid,
             "is_resolved": resolved,
             "provider": "github",
         }

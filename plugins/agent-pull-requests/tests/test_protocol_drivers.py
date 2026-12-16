@@ -199,6 +199,17 @@ def test_github_endpoints_and_standalone_driver_end_to_end() -> None:
                 return _json_resp(200, {"data": {"enablePullRequestAutoMerge": {"pullRequest": {"number": 9}}}})
             if "markPullRequestReadyForReview" in query:
                 return _json_resp(200, {"data": {"markPullRequestReadyForReview": {"pullRequest": {"number": 9, "isDraft": False}}}})
+            if "PullRequestReviewThread" in query and "nameWithOwner" in query:
+                tid = req.get("variables", {}).get("threadId", "")
+                if tid == "PRRT_FOREIGN":
+                    return _json_resp(200, {"data": {"node": {
+                        "id": "PRRT_FOREIGN",
+                        "pullRequest": {"number": 999, "repository": {"nameWithOwner": "other/repo"}},
+                    }}})
+                return _json_resp(200, {"data": {"node": {
+                    "id": tid,
+                    "pullRequest": {"number": 9, "repository": {"nameWithOwner": "octo/demo"}},
+                }}})
             if "resolveReviewThread" in query or "unresolveReviewThread" in query:
                 return _json_resp(200, {"data": {"resolveReviewThread": {"thread": {"id": "PRRT_1", "isResolved": True}}}})
             return _json_resp(200, {"data": {"repository": {"pullRequest": {
@@ -254,6 +265,12 @@ def test_github_endpoints_and_standalone_driver_end_to_end() -> None:
         assert drv.post_comment("octo/demo", 9, "hello", config=cfg, token=tok)["comment_id"] == "501"
         assert drv.submit_review("octo/demo", 9, event="approve", body="lgtm", config=cfg, token=tok)["state"] == "APPROVED"
         assert drv.set_thread_resolved("octo/demo", 9, "PRRT_1", resolved=True, config=cfg, token=tok)["is_resolved"] is True
+        before_calls = len(srv.calls)
+        with pytest.raises(ProtocolError, match="does not belong to octo/demo#9"):
+            drv.set_thread_resolved("octo/demo", 9, "PRRT_FOREIGN", resolved=True, config=cfg, token=tok)
+        # Only the ownership query executed; zero mutation call occurred.
+        assert len(srv.calls) == before_calls + 1
+        assert "resolveReviewThread" not in srv.calls[-1][3].decode("utf-8")
         assert drv.request_review("octo/demo", 9, config=cfg, token=tok)["reviewer"] == "copilot-pull-request-reviewer[bot]"
         assert drv.close_pull("octo/demo", 9, comment="bye", config=cfg, token=tok)["state"] == "closed"
 
