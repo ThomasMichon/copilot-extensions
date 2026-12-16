@@ -51,6 +51,7 @@ UNIT_GATE_ENV = {
     "REPO": "${{ github.repository }}",
     "PR_NUMBER": "${{ github.event.pull_request.number }}",
     "HEAD_SHA": "${{ github.event.pull_request.head.sha }}",
+    "BASE_SHA": "${{ github.event.pull_request.base.sha }}",
     "BASE_REF": "${{ github.event.pull_request.base.ref }}",
 }
 UNIT_COMMAND = (
@@ -143,15 +144,20 @@ if metadata_only == "true":
     repo = os.environ["REPO"]
     pr_number = int(os.environ["PR_NUMBER"])
     head_sha = os.environ["HEAD_SHA"]
+    base_sha = os.environ["BASE_SHA"]
     base_ref = os.environ["BASE_REF"]
     current = int(os.environ["GITHUB_RUN_ID"])
-    if not re.fullmatch(r"[\\w.-]+/[\\w.-]+", repo) or not re.fullmatch(r"[0-9a-f]{40}", head_sha):
+    if (
+        not re.fullmatch(r"[\\w.-]+/[\\w.-]+", repo)
+        or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+        or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
+    ):
         raise RuntimeError("invalid repository or commit identity")
 
     def api(path):
         return json.loads(subprocess.check_output(["gh", "api", path], text=True))
 
-    deadline = time.monotonic() + 480
+    deadline = time.monotonic() + 780
     while True:
         pr = api(f"repos/{repo}/pulls/{pr_number}")
         if (
@@ -159,15 +165,25 @@ if metadata_only == "true":
             or pr.get("head", {}).get("sha") != head_sha
             or pr.get("head", {}).get("repo", {}).get("full_name") != repo
             or pr.get("base", {}).get("ref") != base_ref
+            or pr.get("base", {}).get("sha") != base_sha
         ):
             raise RuntimeError("pull request state, head, or base no longer matches this metadata edit")
-        listing = api(
-            f"repos/{repo}/actions/workflows/ci.yml/runs"
-            f"?event=pull_request&head_sha={head_sha}&per_page=30"
-        )
-        runs = listing.get("workflow_runs")
-        if not isinstance(runs, list) or listing.get("total_count", 0) > len(runs):
-            raise RuntimeError("workflow run inventory unavailable or truncated")
+        runs = []
+        total_runs = 0
+        for page in range(1, 11):
+            listing = api(
+                f"repos/{repo}/actions/workflows/ci.yml/runs"
+                f"?event=pull_request&head_sha={head_sha}&per_page=100&page={page}"
+            )
+            batch = listing.get("workflow_runs")
+            if not isinstance(batch, list):
+                raise RuntimeError("workflow run inventory unavailable")
+            total_runs = int(listing.get("total_count", len(batch)))
+            runs.extend(batch)
+            if len(runs) >= total_runs or not batch:
+                break
+        if len(runs) < total_runs:
+            raise RuntimeError("workflow run inventory truncated")
         candidates = sorted(
             (
                 run for run in runs
@@ -177,6 +193,7 @@ if metadata_only == "true":
                     isinstance(item, dict)
                     and item.get("number") == pr_number
                     and item.get("base", {}).get("ref") == base_ref
+                    and item.get("base", {}).get("sha") == base_sha
                     and item.get("head", {}).get("sha") == head_sha
                     for item in (run.get("pull_requests") or [])
                 )
@@ -187,7 +204,7 @@ if metadata_only == "true":
         active = False
         newest_real = None
         for run in candidates:
-            job_listing = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=30")
+            job_listing = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")
             jobs = job_listing.get("jobs")
             if not isinstance(jobs, list) or job_listing.get("total_count", 0) > len(jobs):
                 raise RuntimeError("workflow job inventory unavailable or truncated")
@@ -846,7 +863,7 @@ def _validate_ci(path: Path) -> list[str]:
                 set(gate.get("needs", [])) != {"checks", "unit-tests"}
                 or gate.get("if") != UNIT_GATE_CONDITION
                 or gate.get("permissions") != UNIT_GATE_PERMISSIONS
-                or gate.get("timeout-minutes") != "10"
+                or gate.get("timeout-minutes") != "15"
                 or gate_step is None or set(gate_step) != {"name", "env", "run"}
                 or gate_step.get("name") != "Require actual admitted unit evidence when selected"
                 or gate_step.get("env") != UNIT_GATE_ENV

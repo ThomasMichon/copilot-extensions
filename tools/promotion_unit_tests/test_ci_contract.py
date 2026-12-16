@@ -85,7 +85,7 @@ def declarations() -> tuple[dict[str, Any], dict[str, Any]]:
             "pr-gate": {
                 "name": GUARD.UNIT_GATE_NAME,
                 "if": GUARD.UNIT_GATE_CONDITION,
-                "runs-on": "ubuntu-latest", "timeout-minutes": 10,
+                "runs-on": "ubuntu-latest", "timeout-minutes": 15,
                 "permissions": dict(GUARD.UNIT_GATE_PERMISSIONS),
                 "needs": ["checks", "unit-tests"],
                 "steps": [{
@@ -892,15 +892,18 @@ def test_actual_aggregate_rejects_unsuccessful_upstream_jobs(
 def _metadata_env() -> dict[str, str]:
     return {
         "METADATA_ONLY": "true", "REPO": "owner/project", "PR_NUMBER": "42",
-        "HEAD_SHA": "a" * 40, "BASE_REF": "dev", "GITHUB_RUN_ID": "200",
+        "HEAD_SHA": "a" * 40, "BASE_SHA": "c" * 40, "BASE_REF": "dev", "GITHUB_RUN_ID": "200",
     }
 
 
-def _pr_run(run_id: int, status: str, conclusion: str | None, created: str = "2026-12-16T07:00:00Z") -> dict[str, Any]:
+def _pr_run(
+    run_id: int, status: str, conclusion: str | None,
+    created: str = "2026-12-16T07:00:00Z", base_sha: str = "c" * 40,
+) -> dict[str, Any]:
     return {
         "id": run_id, "status": status, "conclusion": conclusion, "created_at": created,
         "head_sha": "a" * 40,
-        "pull_requests": [{"number": 42, "base": {"ref": "dev"}, "head": {"sha": "a" * 40}}],
+        "pull_requests": [{"number": 42, "base": {"ref": "dev", "sha": base_sha}, "head": {"sha": "a" * 40}}],
     }
 
 
@@ -912,17 +915,22 @@ def _job_set(checks: str, units: str, gate: str) -> dict[str, Any]:
     ]}
 
 
-def test_metadata_gate_accepts_verified_real_run_and_waits_for_inflight_run(tmp_path: Path) -> None:
+def test_metadata_gate_waits_past_480s_and_paginates_across_pages(tmp_path: Path) -> None:
     poll = [0]
 
     def api(path: str) -> Any:
         if path == "repos/owner/project/pulls/42":
-            return {"state": "open", "head": {"sha": "a" * 40, "repo": {"full_name": "owner/project"}}, "base": {"ref": "dev"}}
+            return {
+                "state": "open", "head": {"sha": "a" * 40, "repo": {"full_name": "owner/project"}},
+                "base": {"ref": "dev", "sha": "c" * 40},
+            }
         if "workflows/ci.yml/runs" in path:
-            poll[0] += 1
+            if path.endswith("&page=1"):
+                poll[0] += 1
+                return {"total_count": 2, "workflow_runs": [_pr_run(199, "completed", "success", "2026-12-16T07:02:00Z")]}
+            done = poll[0] >= 35  # 34 sleeps * 15s = 510s > 480s
             return {"total_count": 2, "workflow_runs": [
-                _pr_run(199, "completed", "success", "2026-12-16T07:02:00Z"),
-                _pr_run(150, "in_progress" if poll[0] == 1 else "completed", None if poll[0] == 1 else "success", "2026-12-16T07:01:00Z"),
+                _pr_run(150, "completed" if done else "in_progress", "success" if done else None, "2026-12-16T07:01:00Z"),
             ]}
         if path.startswith("repos/owner/project/actions/runs/199/jobs"):
             return _job_set("skipped", "skipped", "success")
@@ -933,11 +941,12 @@ def test_metadata_gate_accepts_verified_real_run_and_waits_for_inflight_run(tmp_
             tmp_path, {"checks": {"result": "skipped"}, "unit-tests": {"result": "skipped"}},
             env=_metadata_env(), api_handler=api,
         )
-    assert exited.value.code == 0 and poll[0] == 2
+    assert exited.value.code == 0 and poll[0] == 35
 
 
 @pytest.mark.parametrize("scenario", [
-    "prior-failed", "reuse-chain-only", "head-moved", "base-changed", "no-runs",
+    "prior-failed", "reuse-chain-only", "head-moved", "base-changed",
+    "base-sha-moved", "producer-old-base-sha", "page2-failed", "no-runs",
 ])
 def test_metadata_gate_fails_closed_without_verified_passing_executable_run(
     tmp_path: Path, scenario: str,
@@ -947,17 +956,21 @@ def test_metadata_gate_fails_closed_without_verified_passing_executable_run(
             return {
                 "state": "open",
                 "head": {"sha": "b" * 40 if scenario == "head-moved" else "a" * 40, "repo": {"full_name": "owner/project"}},
-                "base": {"ref": "other" if scenario == "base-changed" else "dev"},
+                "base": {"ref": "other" if scenario == "base-changed" else "dev", "sha": "d" * 40 if scenario == "base-sha-moved" else "c" * 40},
             }
         if "workflows/ci.yml/runs" in path:
             if scenario == "no-runs":
                 return {"total_count": 0, "workflow_runs": []}
             if scenario == "reuse-chain-only":
                 return {"total_count": 1, "workflow_runs": [_pr_run(199, "completed", "success")]}
+            if scenario == "producer-old-base-sha":
+                return {"total_count": 1, "workflow_runs": [_pr_run(150, "completed", "success", base_sha="d" * 40)]}
+            if scenario == "page2-failed":
+                return {"total_count": 2, "workflow_runs": [_pr_run(199, "completed", "success") if path.endswith("&page=1") else _pr_run(150, "completed", "failure")]}
             return {"total_count": 1, "workflow_runs": [_pr_run(150, "completed", "failure")]}
-        if scenario == "reuse-chain-only":
+        if path.startswith("repos/owner/project/actions/runs/199/jobs"):
             return _job_set("skipped", "skipped", "success")
-        return _job_set("failure", "success", "failure")
+        return _job_set("success", "success", "success") if scenario == "producer-old-base-sha" else _job_set("failure", "success", "failure")
 
     with pytest.raises(RuntimeError):
         execute_gate(

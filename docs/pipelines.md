@@ -73,9 +73,10 @@ For same-repository title/body-only PR edits (`action == 'edited'` with
 isolates concurrency to a per-run group with `cancel-in-progress: false` and
 skips `checks` and `unit-tests` without allocating their runners, while
 checkout-free `pr-gate` verifies through the read-only GitHub API that an
-actual executable PR CI run on the exact open PR head/base passed all three
-jobs (waiting boundedly if one is in flight, and failing closed if prior CI
-failed, is missing, or head/base moved). Base-branch retarget edits, fork PRs,
+actual executable PR CI run on the exact open PR head SHA and base ref/SHA
+passed all three jobs (waiting boundedly within its 15-minute timeout if one
+is in flight, paginating run history, and failing closed if prior CI failed,
+is missing, or head/base moved). Base-branch retarget edits, fork PRs,
 and missing or unrecognized `changes` payloads fail closed and run full CI.
 GitHub can retain the unevaluated name expression for an already skipped job;
 that check remains distinct from the protected PR context.
