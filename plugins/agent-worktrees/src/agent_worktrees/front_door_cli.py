@@ -316,43 +316,104 @@ def _sibling_capability_cache_path() -> Path:
     return inst.install_dir() / "cache" / "sibling-capabilities.json"
 
 
-def _pull_requests_runtime_fingerprint(stub: Path, env: dict[str, str]) -> str:
+def _extract_launcher_runtime_root(stub_text: str) -> Path | None:
+    """Extract the embedded runtime root (``_root=...`` or ``$_root = '...'``)
+    from a generated POSIX or PowerShell binstub, if present."""
+    import re as _re
+    import shlex as _shlex
+
+    ps_match = _re.search(r"(?m)^[ \t]*\$_root[ \t]*=[ \t]*'((?:''|[^'])*)'[ \t]*\r?$", stub_text)
+    if ps_match:
+        value = ps_match.group(1).replace("''", "'").strip()
+        return Path(value) if value else None
+    sh_match = _re.search(r"(?m)^[ \t]*_root=([^\r\n]+)\r?$", stub_text)
+    if sh_match:
+        raw = sh_match.group(1).strip()
+        try:
+            tokens = _shlex.split(raw, posix=True)
+        except ValueError:
+            tokens = []
+        if tokens and tokens[0].strip():
+            return Path(tokens[0].strip())
+    return None
+
+
+def _read_small_text(path: Path) -> str:
+    try:
+        return path.read_text(encoding="utf-8").strip() if path.is_file() else ""
+    except OSError:
+        return ""
+
+
+def _file_sha256(path: Path, *, limit: int = 65536) -> str:
+    import hashlib as _hashlib
+
+    try:
+        with path.open("rb") as fh:
+            return _hashlib.sha256(fh.read(limit)).hexdigest()
+    except OSError:
+        return "missing"
+
+
+def _resolve_launcher_runtime_root(resolved_stub: Path, stub_text: str) -> Path:
+    """Resolve the runtime root the launcher actually selects from (distinct
+    from ``AGENT_PULL_REQUESTS_HOME``, which only configures state storage)."""
+    embedded = _extract_launcher_runtime_root(stub_text)
+    if embedded is not None:
+        return embedded
+    parent_root = resolved_stub.parent.parent
+    if (parent_root / "current-version").is_file() or (parent_root / "deploy-manifest.json").is_file():
+        return parent_root
+    return cfg._home() / ".agent-pull-requests"
+
+
+def _pull_requests_runtime_fingerprint(stub: Path, _env: dict[str, str]) -> str:
     """Stable identity for the selected ``agent-pull-requests`` runtime generation.
 
-    Changes whenever the selected binstub is modified/replaced or the selected
-    ``agent-pull-requests`` runtime updates or rolls back.
+    Keyed to the binstub itself and the runtime root embedded in (or enclosing)
+    the launcher -- never ``AGENT_PULL_REQUESTS_HOME`` (which selects state
+    storage, not the runtime). Changes whenever the binstub is rewritten or the
+    selected runtime generation updates or rolls back.
     """
     import hashlib as _hashlib
 
     resolved_stub = stub.resolve() if stub.exists() else stub
-    raw_home = (env.get("AGENT_PULL_REQUESTS_HOME") or "").strip()
-    apr_home = Path(raw_home).expanduser() if raw_home else (cfg._home() / ".agent-pull-requests")
-    current_file = apr_home / "current-version"
-    current_ver = ""
     try:
-        if current_file.is_file():
-            current_ver = current_file.read_text(encoding="utf-8").strip()
+        stub_bytes = resolved_stub.read_bytes()[:65536]
+        stub_digest = _hashlib.sha256(stub_bytes).hexdigest()
+        stub_text = stub_bytes.decode("utf-8", errors="replace")
     except OSError:
-        current_ver = ""
-    stub_digest = "missing"
-    try:
-        with resolved_stub.open("rb") as fh:
-            stub_digest = _hashlib.sha256(fh.read(65536)).hexdigest()
-    except OSError:
-        pass
-    manifest_token = "none"
-    if current_ver:
-        manifest_token = _path_stat_token(
-            apr_home / "versions" / current_ver / "deploy-manifest.json"
-        )
+        stub_digest = "missing"
+        stub_text = ""
+
+    runtime_root = _resolve_launcher_runtime_root(resolved_stub, stub_text)
+    current_file = runtime_root / "current-version"
+    lkg_file = runtime_root / "last-known-good"
+    root_manifest = runtime_root / "deploy-manifest.json"
+    current_ver = _read_small_text(current_file)
+    lkg_ver = _read_small_text(lkg_file)
+    active_ver = current_ver or lkg_ver
+    slot_manifest = (
+        _path_stat_token(runtime_root / "versions" / active_ver / "deploy-manifest.json")
+        if active_ver else "none"
+    )
+    slot_app = (
+        _path_stat_token(runtime_root / "versions" / active_ver / "application.json")
+        if active_ver else "none"
+    )
     parts = (
         f"stub={resolved_stub}",
         f"stub_stat={_path_stat_token(resolved_stub)}",
         f"stub_sha={stub_digest}",
-        f"home={apr_home}",
+        f"runtime_root={runtime_root}",
         f"current_stat={_path_stat_token(current_file)}",
         f"current_ver={current_ver}",
-        f"manifest_stat={manifest_token}",
+        f"lkg_stat={_path_stat_token(lkg_file)}",
+        f"lkg_ver={lkg_ver}",
+        f"root_manifest_stat={_path_stat_token(root_manifest)}",
+        f"root_manifest_sha={_file_sha256(root_manifest)}",
+        f"slot_manifest_stat={slot_manifest}",
+        f"slot_app_stat={slot_app}",
     )
     return _hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
 

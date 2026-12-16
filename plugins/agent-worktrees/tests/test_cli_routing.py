@@ -1230,22 +1230,86 @@ def test_pull_requests_router_forwards_project_to_capable_runtime(
     assert payload["routed"] == "1"
 
 
+def _write_versioned_pull_requests_launcher(
+    tmp_path: Path,
+    *,
+    runtime_root: Path,
+    receipt_path: Path,
+    probe_log: Path,
+) -> Path:
+    """Create a binstub matching installer-engine's embedded ``_root``/``$_root``
+    contract that dispatches to ``<runtime_root>/versions/<current-version>/apr.py``."""
+    for version, supports_project in (("0.1.0-dev5", False), ("0.1.0-dev6", True)):
+        slot = runtime_root / "versions" / version
+        slot.mkdir(parents=True, exist_ok=True)
+        project_line = (
+            'parser.add_argument("-p", "--project", default=None)\n' if supports_project else ""
+        )
+        (slot / "apr.py").write_text(
+            "import argparse, json, os, sys\n"
+            f"if '--help' in sys.argv[1:] or '-h' in sys.argv[1:]:\n"
+            f"    with open({str(probe_log)!r}, 'a', encoding='utf-8') as pf: pf.write('probe\\n')\n"
+            "parser = argparse.ArgumentParser(prog='agent-pull-requests')\n"
+            f"parser.add_argument('--version', action='version', version='agent-pull-requests {version}')\n"
+            f"{project_line}"
+            "sub = parser.add_subparsers(dest='command', required=True)\n"
+            "st = sub.add_parser('status')\n"
+            "st.add_argument('--repo', required=True)\n"
+            "st.add_argument('--number', type=int, required=True)\n"
+            "st.add_argument('--json', action='store_true')\n"
+            "args = parser.parse_args()\n"
+            f"with open({str(receipt_path)!r}, 'w', encoding='utf-8') as f:\n"
+            f"    json.dump({{'version': {version!r}, 'project': getattr(args, 'project', None), "
+            "'repo': args.repo, 'number': args.number}, f)\n",
+            encoding="utf-8",
+        )
+    if sys.platform == "win32":
+        if not (shutil.which("pwsh") or shutil.which("powershell")):
+            pytest.skip("native PowerShell is unavailable")
+        stub = tmp_path / "agent-pull-requests.ps1"
+        root_esc = str(runtime_root).replace("'", "''")
+        py_esc = str(sys.executable).replace("'", "''")
+        stub.write_text(
+            f"$_root = '{root_esc}'\n"
+            "$_ver = ([IO.File]::ReadAllText((Join-Path $_root 'current-version'))).Trim()\n"
+            "$_script = Join-Path (Join-Path (Join-Path $_root 'versions') $_ver) 'apr.py'\n"
+            f"& '{py_esc}' $_script @args\n"
+            "exit $LASTEXITCODE\n",
+            encoding="utf-8",
+        )
+    else:
+        stub = tmp_path / "agent-pull-requests"
+        stub.write_text(
+            "#!/bin/sh\n"
+            f"_root={shlex.quote(str(runtime_root))}\n"
+            '_ver=$(tr -d " \\t\\r\\n" < "$_root/current-version")\n'
+            f'exec {shlex.quote(sys.executable)} "$_root/versions/$_ver/apr.py" "$@"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o700)
+    return stub
+
+
 def test_pull_requests_capability_cache_reuses_probe_and_invalidates_on_generation_change(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
 ) -> None:
     """Repeated project-routed calls against the same runtime generation probe
-    at most once; updating or rolling back the selected generation invalidates
-    the cached verdict immediately."""
-    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
-    apr_home = tmp_path / "apr-home"
-    apr_home.mkdir()
-    (apr_home / "current-version").write_text("0.1.0-dev6\n", encoding="utf-8")
-    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(apr_home))
+    at most once; rolling back or upgrading the launcher's embedded runtime
+    root invalidates the cache immediately even when the binstub file and
+    AGENT_PULL_REQUESTS_HOME (state storage) are completely untouched."""
+    monkeypatch.setattr(cfg, "_home", lambda: tmp_path / "user-home")
+    runtime_root = tmp_path / "custom-runtime-root"
+    state_root = tmp_path / "separate-state-home"
+    runtime_root.mkdir()
+    state_root.mkdir()
+    (runtime_root / "current-version").write_text("0.1.0-dev6\n", encoding="utf-8")
+    (state_root / "current-version").write_text("unchanged-state-marker\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(state_root))
 
     receipt = tmp_path / "receipt.json"
     probe_log = tmp_path / "probes.log"
-    stub = _write_fake_pull_requests_stub(
-        tmp_path, supports_project=True, receipt_path=receipt, probe_log=probe_log,
+    stub = _write_versioned_pull_requests_launcher(
+        tmp_path, runtime_root=runtime_root, receipt_path=receipt, probe_log=probe_log,
     )
     monkeypatch.setattr(m, "_sibling_binstub", lambda slug: stub)
 
@@ -1257,21 +1321,34 @@ def test_pull_requests_capability_cache_reuses_probe_and_invalidates_on_generati
     assert m.main(argv) == 0
     assert m.main(argv) == 0
     assert probe_log.read_text(encoding="utf-8").splitlines() == ["probe"]
+    assert json.loads(receipt.read_text(encoding="utf-8"))["version"] == "0.1.0-dev6"
 
-    # Simulate rollback to a pre-#16500 runtime generation.
+    # Rollback: ONLY runtime_root/current-version changes (stub and state_root untouched).
     receipt.unlink()
-    (apr_home / "current-version").write_text("0.1.0-dev5\n", encoding="utf-8")
-    _write_fake_pull_requests_stub(
-        tmp_path, supports_project=False, receipt_path=receipt, probe_log=probe_log,
-    )
+    (runtime_root / "current-version").write_text("0.1.0-dev5\n", encoding="utf-8")
     assert m.main(argv) == 2
     assert not receipt.exists()
     assert "Update agent-pull-requests" in capsys.readouterr().err
     assert len(probe_log.read_text(encoding="utf-8").splitlines()) == 2
 
-    # Subsequent calls against the same rolled-back generation reuse the cached refusal.
+    # Subsequent calls against the rolled-back generation reuse the cached refusal.
     assert m.main(argv) == 2
     assert len(probe_log.read_text(encoding="utf-8").splitlines()) == 2
+
+    # Upgrade back: ONLY runtime_root/current-version changes (stub and state_root untouched).
+    (runtime_root / "current-version").write_text("0.1.0-dev6\n", encoding="utf-8")
+    assert m.main(argv) == 0
+    assert json.loads(receipt.read_text(encoding="utf-8"))["version"] == "0.1.0-dev6"
+    assert len(probe_log.read_text(encoding="utf-8").splitlines()) == 3
+    assert m.main(argv) == 0
+    assert len(probe_log.read_text(encoding="utf-8").splitlines()) == 3
+
+
+def test_extract_launcher_runtime_root_parses_crlf_ps1_and_posix_binstubs() -> None:
+    ps1 = "$env:PYTHONUTF8 = '1'\r\n$_root = 'C:\\Users\\O''Brien\\.agent-pull-requests'\r\n"
+    assert _fdc._extract_launcher_runtime_root(ps1) == Path("C:\\Users\\O'Brien\\.agent-pull-requests")
+    sh = "#!/usr/bin/env bash\n_root='/home/user/.agent-pull-requests'\n"
+    assert _fdc._extract_launcher_runtime_root(sh) == Path("/home/user/.agent-pull-requests")
 
 
 def test_picker_status_reports_manager_availability(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
