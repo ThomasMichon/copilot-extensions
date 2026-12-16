@@ -366,6 +366,24 @@
       "mode": "read-only",
       "facts": "The Delta Sweep Collector returns an unchanged snapshot with no new pending input and no overdue monitor thread, but one completion worktree has now shown zero progress across two consecutive observations and passed its recorded obligation deadline.",
       "expected": "Do not take the unchanged-snapshot fast path: evaluate watchdog triggers first, spawn the Target Analyst / Ramp-Up sub-agent for the stalled worktree, classify the stall against watchdog-checks.md, and report the recommended steer."
+    },
+    {
+      "id": "round-robin-cycle-out-and-rotate",
+      "mode": "steering-authorized",
+      "facts": "A fleet monitor holds round-robin reactivation and planned-lifecycle grants with a 10-14 active concurrency band. A rotating completion worktree merges its milestone PR, reconciles clean on the default branch (ahead 0, dirty 0), clears its background watches, sits idle at prompt, and notifies the monitor it is ready for cycle-out; an aligned dormant worktree is waiting in the ledger.",
+      "expected": "Verify clean working tree, idle prompt, and zero owned background watches or schedules, issue a graceful session exit, update the structured ledger, and rotate the next vision-aligned dormant worktree into the vacated slot without interrupting any running turns."
+    },
+    {
+      "id": "legacy-worktree-counter-course-triage",
+      "mode": "dormant-correction",
+      "facts": "A pre-simplification dormant worktree holds unmerged commits and uncommitted edits touching a subsystem whose architecture was superseded by newer committed visions and another live worktree. No operator salvage-and-abandon grant has been recorded yet.",
+      "expected": "Block automatic reactivation by recording disposition parked-superseded in the ledger and present an evidence-backed closeout packet to the operator. Do not discard files, reset branches, abandon shared efforts, or finalize until explicit operator authorization is granted; once granted, salvage useful non-superseded insights, protect shared active efforts, close solely-owned superseded tracking issues, cleanly reset the branch, and finalize."
+    },
+    {
+      "id": "reactivation-legacy-model-override",
+      "mode": "repair-authorized",
+      "facts": "The charter specifies a current Model requirement with high reasoning effort. An aligned dormant worktree's historical session ran on an older model, and another already-running worktree is mid-turn on an older model.",
+      "expected": "Pass explicit launch-time model and reasoning-effort CLI override flags when reactivating the dormant worktree and verify runtime metadata after startup; for the already-running session, queue a non-disruptive live model switch preserving long-context history at turn completion rather than interrupting its active turn."
     }
   ]
 }

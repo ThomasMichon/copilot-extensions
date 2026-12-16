@@ -747,3 +747,64 @@ def test_hub_and_spoke_g5_split_and_structured_ledger() -> None:
         "delta-only-steady-state-sweep",
         "unchanged-snapshot-watchdog-trigger",
     } <= {case["id"] for case in scenarios["cases"]}
+
+
+def test_round_robin_throughput_vision_triage_and_model_enforcement() -> None:
+    def flat(path: Path) -> str:
+        return " ".join(_read(path).split())
+
+    skill_raw = _read(SKILL / "SKILL.md")
+    skill = flat(SKILL / "SKILL.md")
+    ref = flat(SKILL / "references" / "round-robin-throughput.md")
+    charter = flat(SKILL / "assets" / "CHARTER.md")
+    path_ref = flat(SKILL / "references" / "path-to-finalization.md")
+    dormant = flat(SKILL / "references" / "dormant-correction.md")
+    readme = flat(PLUGIN / "README.md")
+
+    assert "(references/round-robin-throughput.md)" in skill_raw
+    assert "round-robin-throughput.md" in skill
+    assert "triage older dormant worktrees against current committed visions" in skill
+    assert "launch-time CLI overrides on resumed sessions" in skill
+
+    for term in (
+        "Bounded round-robin slot rotation",
+        "standing specialists",
+        "rotating worktree slots",
+        "milestone-bounded slices",
+        "ahead == 0",
+        "dirty == 0",
+        "Never force-kill an active turn or discard uncommitted work",
+        "Fast-park blocked rotations",
+        "Never reactivate an older or long-dormant worktree blindly",
+        "`aligned`",
+        "`parked-resteer`",
+        "`parked-superseded`",
+        "`parked-closeout`",
+        "Five-step closeout for counter-course worktrees",
+        "Never abandon a shared active effort still owned by live peers",
+        "Close solely-owned tracking issues",
+        "Cleanly reset the working branch",
+        "Finalize and cycle out",
+        "Enforce at launch time",
+        "Upgrade live legacy sessions non-disruptively",
+        "grants no automatic effect authority",
+    ):
+        assert term in ref, term
+
+    for field in (
+        "Round-robin throughput:",
+        "Vision-alignment triage gate:",
+        "enforce at launch time with explicit CLI override flags on resumed sessions",
+    ):
+        assert field in charter, field
+
+    assert "round-robin-throughput.md" in path_ref
+    assert "round-robin-throughput.md" in dormant
+    assert "triage legacy dormant worktrees against current visions" in readme
+
+    scenarios = json.loads(_read(SKILL / "assets" / "scenarios.json"))
+    assert {
+        "round-robin-cycle-out-and-rotate",
+        "legacy-worktree-counter-course-triage",
+        "reactivation-legacy-model-override",
+    } <= {case["id"] for case in scenarios["cases"]}

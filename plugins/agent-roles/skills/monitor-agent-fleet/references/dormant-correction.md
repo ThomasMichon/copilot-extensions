@@ -151,6 +151,14 @@ otherwise.
    repair grant, or a steering scope for the interactive helper, does not
    cover it. Without such a scope, report the proposed relay without sending
    it. Do not repeat it.
+5. **Pre-reactivation vision triage and launch-time model enforcement.**
+   Before resuming an older dormant worktree, triage its charter, unmerged
+   commits and dirty files against current committed visions (`aligned`,
+   `parked-resteer`, `parked-superseded` or `parked-closeout`); never
+   auto-reactivate counter-course work. When the charter specifies a model and
+   reasoning-effort requirement, pass explicit CLI override flags on the
+   reactivation launch so resumed sessions do not retain a superseded model.
+   See [round-robin throughput and vision triage](round-robin-throughput.md).
 
 ## Coverage and report
 
