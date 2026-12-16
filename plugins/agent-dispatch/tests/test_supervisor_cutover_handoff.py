@@ -314,3 +314,249 @@ def test_withdrawing_handoff_bounds_prepared_scans_while_tracked_work_drains(
     assert lock.released is True
 
 
+def test_wait_or_handoff_wakes_on_current_version_flip_despite_60s_poll_interval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """An idle predecessor sleeping its 30s poll_interval within a 60s
+    self_update_poll_interval window must wake within one watch slice when
+    current-version flips and hand off to an already-prepared candidate."""
+    from agent_dispatch import supervisor_retirement, supervisor_source
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    old_version = "0.28.12-dev1+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    new_version = "0.28.14-dev1+source." + "d" * 40 + "." + "e" * 16 + ".profile." + "f" * 16
+    marker = tmp_path / "current-version"
+    marker.write_text(old_version, encoding="utf-8")
+
+    clock = [100.0]
+    lock = _Lock(granted=True)
+    stale_calls: list[float] = []
+
+    def fake_stale_target(root: Path, running: str) -> Path | None:
+        stale_calls.append(clock[0])
+        selected = marker.read_text(encoding="utf-8").strip()
+        if selected == running:
+            return None
+        return root / "versions" / selected / ".venv" / "Scripts" / "python.exe"
+
+    daemon = SupervisorDaemon(
+        _StubClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=lock,
+        poll_interval=30.0,
+        clock=lambda: clock[0],
+        self_update_enabled=True,
+        self_update_poll_interval=60.0,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_running_version=old_version,
+        self_update_stale_target=fake_stale_target,
+    )
+    daemon._self_update_last_check = 99.0  # checked 1s ago; 59s left in steady-state poll window
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: None)
+    monkeypatch.setattr(supervisor_source, "is_profiled_application", lambda *_a: True)
+    monkeypatch.setattr(supervisor_retirement, "_retire_owned_workers", lambda *_a: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared", lambda *_a, **_k: {"instance_id": "1" * 32},
+    )
+
+    sleeps: list[float] = []
+
+    def advance_sleep(duration: float) -> None:
+        sleeps.append(duration)
+        clock[0] += duration
+        if len(sleeps) == 2:
+            marker.write_text(new_version, encoding="utf-8")
+
+    daemon.sleep = advance_sleep
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is True
+    assert sleeps == [2.0, 2.0]
+    assert stale_calls == [104.0]  # zero probes before marker flipped
+    assert lock.released is True
+
+
+def test_wait_or_handoff_steady_state_skips_self_update_probes_and_keeps_cadence(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When current-version matches running_version, idle supersession watching
+    must preserve the full reconcile interval without calling _maybe_self_update."""
+    from agent_dispatch import supervisor_source
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    version = "0.28.14-dev1+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    (tmp_path / "current-version").write_text(version, encoding="utf-8")
+
+    daemon = SupervisorDaemon(
+        _StubClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=_Lock(granted=True),
+        poll_interval=30.0,
+        self_update_enabled=True,
+        self_update_poll_interval=60.0,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_running_version=version,
+    )
+    sleeps: list[float] = []
+    daemon.sleep = sleeps.append
+    monkeypatch.setattr(
+        daemon, "_maybe_self_update",
+        lambda: pytest.fail("steady-state watch must not invoke _maybe_self_update"),
+    )
+
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is False
+    assert sum(sleeps) == pytest.approx(30.0)
+    assert all(s == 2.0 for s in sleeps)
+
+
+def test_wait_or_handoff_polls_withdrawing_phase_in_1s_slices_not_full_interval(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When try_self_update() enters phase='withdrawing' right after a cycle
+    (e.g. while async status publication finishes), wait_or_handoff must poll
+    in 1s slices instead of sleeping the full 30s poll_interval."""
+    from concurrent.futures import Future
+    from agent_dispatch import supervisor_retirement, supervisor_source
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    version = "0.28.14-dev1+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    (tmp_path / "current-version").write_text(version, encoding="utf-8")
+    clock = [100.0]
+    lock = _Lock(granted=True)
+    daemon = SupervisorDaemon(
+        _StubClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=lock,
+        poll_interval=30.0,
+        clock=lambda: clock[0],
+        self_update_enabled=True,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_stale_target=lambda *_a: tmp_path / "incoming-python",
+        self_update_running_version="old",
+    )
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: None)
+    monkeypatch.setattr(supervisor_source, "is_profiled_application", lambda *_a: True)
+    monkeypatch.setattr(supervisor_retirement, "_retire_owned_workers", lambda *_a: True)
+    monkeypatch.setattr(
+        supervisor_source, "read_prepared", lambda *_a, **_k: {"instance_id": "2" * 32},
+    )
+
+    pending_status: Future[None] = Future()
+    daemon._probe_inflight.add(pending_status)
+    assert daemon._maybe_self_update() is False
+    handoff = cast(dict[str, Any], daemon._source_handoff)
+    assert handoff["phase"] == "withdrawing"
+
+    sleeps: list[float] = []
+
+    def advance_and_complete(duration: float) -> None:
+        sleeps.append(duration)
+        clock[0] += duration
+        pending_status.set_result(None)
+
+    daemon.sleep = advance_and_complete
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is True
+    assert sleeps == [1.0]
+    assert lock.released is True
+
+
+def test_self_update_cooldown_still_accepts_externally_prepared_candidate(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """self_update_cooldown (900s) gates spawning new candidates, never
+    discovering and handing off to an already-prepared candidate spawned by
+    ensure_supervisor."""
+    from agent_dispatch import supervisor_retirement, supervisor_source
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    version = "0.28.14-dev1+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    (tmp_path / "current-version").write_text(version, encoding="utf-8")
+    clock = [105.0]
+    lock = _Lock(granted=True)
+    daemon = SupervisorDaemon(
+        _StubClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=lock,
+        poll_interval=30.0,
+        clock=lambda: clock[0],
+        self_update_enabled=True,
+        self_update_poll_interval=1.0,
+        self_update_cooldown=900.0,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_stale_target=lambda *_a: tmp_path / "incoming-python",
+        self_update_running_version="old",
+    )
+    daemon._self_update_last_spawn = 100.0  # inside 900s cooldown
+    monkeypatch.setattr(daemon, "_recheck_governance", lambda _stage: None)
+    monkeypatch.setattr(supervisor_source, "is_profiled_application", lambda *_a: True)
+    monkeypatch.setattr(supervisor_retirement, "_retire_owned_workers", lambda *_a: True)
+
+    spawned: list[str] = []
+    monkeypatch.setattr(
+        supervisor_source, "spawn_candidate",
+        lambda *_a, **_k: spawned.append("spawned"),
+    )
+    prepared: list[dict[str, Any] | None] = [None]
+    monkeypatch.setattr(supervisor_source, "read_prepared", lambda *_a, **_k: prepared[0])
+
+    # While no external candidate is prepared, cooldown prevents spawning another one.
+    assert daemon._maybe_self_update() is False
+    assert spawned == []
+    assert lock.released is False
+
+    # Once ensure_supervisor's candidate is prepared, handoff succeeds despite cooldown.
+    clock[0] = 110.0
+    prepared[0] = {"instance_id": "3" * 32}
+    assert daemon._maybe_self_update() is True
+    assert spawned == []
+    assert lock.released is True
+
+
+def test_wait_or_handoff_supersession_watch_avoids_repeated_probes_when_inhibited(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When supervisor-self-update is disabled via action-controls.json,
+    wait_or_handoff must not repeatedly probe/log on every watch slice."""
+    from agent_dispatch import supervisor_source
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    old_version = "0.28.12-dev1+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    new_version = "0.28.14-dev1+source." + "d" * 40 + "." + "e" * 16 + ".profile." + "f" * 16
+    (tmp_path / "current-version").write_text(new_version, encoding="utf-8")
+    (tmp_path / "action-controls.json").write_text(
+        '{"supervisor-self-update": {"disabled": true}}', encoding="utf-8",
+    )
+
+    daemon = SupervisorDaemon(
+        _StubClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=_Lock(granted=True),
+        poll_interval=30.0,
+        self_update_enabled=True,
+        self_update_poll_interval=60.0,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_running_version=old_version,
+    )
+    sleeps: list[float] = []
+    daemon.sleep = sleeps.append
+    probes: list[int] = []
+
+    def counting_self_update() -> bool:
+        probes.append(1)
+        return False
+
+    monkeypatch.setattr(daemon, "_maybe_self_update", counting_self_update)
+    assert supervisor_source.wait_or_handoff(daemon, 30.0) is False
+    assert sum(sleeps) == pytest.approx(30.0)
+    assert len(probes) == 1
+
+
+
