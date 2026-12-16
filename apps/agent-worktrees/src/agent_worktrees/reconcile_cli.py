@@ -79,15 +79,17 @@ def run_reconcile(argv: list[str]) -> int:
         records = tracking.list_records(tracking_path)
 
     from . import pr_reconcile
+    from .pr_ado_read_binding import remote_snapshots
 
     changed: list[str] = []
-    errors: list[dict] = []
-    for record in records:
-        try:
-            if pr_reconcile.reconcile_pr_state(record, config):
-                changed.append(record.worktree_id)
-        except Exception as exc:
-            errors.append({"worktree_id": record.worktree_id, "error": str(exc)})
+    errors: list[dict[str, str]] = []
+    with remote_snapshots():
+        for record in records:
+            try:
+                if pr_reconcile.reconcile_pr_state(record, config):
+                    changed.append(record.worktree_id)
+            except Exception as exc:
+                errors.append({"worktree_id": record.worktree_id, "error": str(exc)})
 
     result = {"checked": len(records), "changed": changed, "errors": errors}
     if args.json:

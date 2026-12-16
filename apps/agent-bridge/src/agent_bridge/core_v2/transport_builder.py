@@ -139,6 +139,32 @@ def _local_child_argv(target: SpawnTarget, metadata: Mapping[str, Any]) -> list[
     return [*base, *_extra_copilot_args(target, metadata)]
 
 
+def acp_session_cwd(metadata: Mapping[str, Any], fallback_cwd: str) -> str:
+    """Resolve the ACP ``session/new`` / ``session/load`` cwd for a ``core_v2`` session.
+
+    Matches legacy ``session_start.py``: non-local venues (such as container
+    fleets) surface their guest checkout via ``venue.workspace_folder`` (or
+    ``container`` / ``codespace`` ``workspace_folder``). Prefer that guest path
+    for ACP RPCs unless the caller supplied an explicit ``target.cwd``; keep
+    ``fallback_cwd`` (the host spawn cwd) for local targets and venues without
+    a declared workspace folder.
+    """
+    raw_target = metadata.get("target")
+    if isinstance(raw_target, Mapping):
+        raw_cwd = raw_target.get("cwd")
+        explicit_cwd = bool(raw_target.get("explicit_cwd"))
+        if explicit_cwd and isinstance(raw_cwd, str) and raw_cwd.strip():
+            return raw_cwd.strip()
+        if raw_target.get("type") != "local":
+            for key in ("venue", "container", "codespace"):
+                block = raw_target.get(key)
+                if isinstance(block, Mapping):
+                    ws = block.get("workspace_folder")
+                    if isinstance(ws, str) and ws.strip():
+                        return ws.strip()
+    return fallback_cwd
+
+
 def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> VenueTransport:
     """Build a ``LocalDriverVenueTransport`` or ``DriverRemoteVenueTransport`` from metadata.
 

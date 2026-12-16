@@ -245,14 +245,16 @@ class CoreV2SessionFacade(
         default_adopt: bool = False,
     ) -> AcpDriverConfig:
         record = self._registry.get(session_id)
-        cwd = record.cwd if record is not None else os.getcwd()
+        meta = record.metadata if record is not None else {}
+        from .transport_builder import acp_session_cwd
+
+        cwd = acp_session_cwd(meta, record.cwd if record is not None else os.getcwd())
         acp_sid = record.acp_session_id if record is not None else None
         last_acked = (
             initial_last_acked
             if initial_last_acked is not None
             else (record.last_acked if record is not None else 0)
         )
-        meta = record.metadata if record is not None else {}
         mcp_servers: tuple[dict[str, Any], ...] | None = None
         if "mcp_servers" in meta and isinstance(meta["mcp_servers"], list):
             mcp_servers = tuple(
