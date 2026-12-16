@@ -371,3 +371,19 @@ def test_legacy_engine_repair_respects_isolated_copilot_home_disable_env_and_nam
     assert seen == [None]
     assert res_auto_cell.environment is not None
     assert promoted_footprint.OVERRIDE_ENV not in res_auto_cell.environment
+
+    # 5. Directory traversal error during staging copy MUST fail closed instead of hashing a partial copy.
+    src_tree = tmp_path / "walk-err-src"
+    (src_tree / "sub").mkdir(parents=True)
+    orig_walk = os.walk
+
+    def _failing_walk(
+        top: object, *, topdown: bool = True, onerror: object = None, followlinks: bool = False
+    ) -> object:
+        if callable(onerror):
+            onerror(PermissionError("unreadable subtree"))
+        return orig_walk(str(top), topdown=topdown, followlinks=followlinks)
+
+    monkeypatch.setattr(os, "walk", _failing_walk)
+    with pytest.raises(PermissionError, match="unreadable subtree"):
+        update_bootstrap._copy_ordinary_tree(src_tree, tmp_path / "walk-err-dst")

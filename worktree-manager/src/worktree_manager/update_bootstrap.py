@@ -606,25 +606,29 @@ def _promoted_legacy_engine_payload(
     )
 
 
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
 def _copy_ordinary_tree(source: Path, destination: Path) -> None:
-    """Copy a directory tree strictly as ordinary files and directories (rejecting symlinks)."""
+    """Copy a directory tree strictly as ordinary files and directories (rejecting symlinks/errors)."""
     from . import promoted_footprint
 
     promoted_footprint._ordinary(source)
     destination.mkdir(parents=True, exist_ok=False)
-    for root_str, dirnames, filenames in os.walk(source, followlinks=False):
+    for root_str, dirnames, filenames in os.walk(
+        source, followlinks=False, onerror=_raise_walk_error
+    ):
         rel = Path(root_str).relative_to(source)
         target_dir = destination / rel
         for dirname in dirnames:
             src_dir = Path(root_str) / dirname
-            if src_dir.is_symlink():
-                raise promoted_footprint.PromotedFootprintError(
-                    f"Promoted agent-worktrees payload contains symlinked directory: {src_dir}"
-                )
+            promoted_footprint._ordinary(src_dir)
             (target_dir / dirname).mkdir(parents=True, exist_ok=True)
         for filename in filenames:
             src_file = Path(root_str) / filename
-            if src_file.is_symlink() or not src_file.is_file():
+            promoted_footprint._ordinary(src_file)
+            if not src_file.is_file():
                 raise promoted_footprint.PromotedFootprintError(
                     f"Promoted agent-worktrees payload contains non-ordinary file: {src_file}"
                 )
