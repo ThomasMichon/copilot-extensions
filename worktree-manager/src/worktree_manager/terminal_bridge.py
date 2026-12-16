@@ -197,6 +197,8 @@ class TerminalWorktreeEntry:
     tab_title: str
     attach_argv: tuple[str, ...]
     parked_resume_argv: tuple[str, ...] | None
+    interface: str = "cli"
+    started_at: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -205,6 +207,21 @@ class TerminalWorktreeEntry:
             list(self.parked_resume_argv) if self.parked_resume_argv is not None else None
         )
         return data
+
+
+def is_cli_agent_entry(entry: Mapping[str, Any]) -> bool:
+    """Return True when *entry* is a CLI agent (excluding ACP-driven sessions)."""
+    return str(entry.get("interface") or "cli").strip().lower() != "acp"
+
+
+def agent_sort_key(entry: Mapping[str, Any]) -> tuple[int, str, str, int, str, str]:
+    """Sort key grouping agents by ``(local-first, machine, env)``, then oldest ``started_at`` first."""
+    is_local = bool(entry.get("is_local", True))
+    machine = str(entry.get("machine") or "").strip().lower()
+    env = _normalize_env_label(str(entry.get("env") or ""))
+    started = str(entry.get("started_at") or "").strip()
+    wt_id = str(entry.get("worktree_id") or "").strip()
+    return (0 if is_local else 1, machine, env, 0 if started else 1, started, wt_id)
 
 
 def _normalize_env_label(env: str) -> str:
@@ -376,6 +393,9 @@ def _entry_from_row(
         if needs_parked
         else None
     )
+    raw_iface = str(row.get("interface") or "").strip().lower()
+    interface = raw_iface if raw_iface in {"cli", "acp"} else "cli"
+    started_at = str(row.get("started_at") or row.get("created_at") or "").strip()
     return TerminalWorktreeEntry(
         origin_env_id=resolved_origin,
         project=project,
@@ -400,6 +420,8 @@ def _entry_from_row(
         tab_title=tab_title,
         attach_argv=attach_argv,
         parked_resume_argv=parked_argv,
+        interface=interface,
+        started_at=started_at,
     )
 
 
@@ -602,8 +624,11 @@ def read_warm_snapshot(
     entries.sort(
         key=lambda e: (
             0 if e.is_local else 1,
-            0 if e.mux_live else (1 if e.recovery_candidate else 2),
             e.machine.lower(),
+            _normalize_env_label(e.env),
+            0 if e.started_at else 1,
+            e.started_at,
+            0 if e.mux_live else (1 if e.recovery_candidate else 2),
             e.worktree_id,
         )
     )
@@ -627,16 +652,20 @@ class TabReconcilePlan:
     open_parked_recovery: tuple[dict[str, Any], ...]
     update_titles: tuple[dict[str, Any], ...]
     stale_final_tabs: tuple[dict[str, Any], ...] = ()
+    close_duplicate_tabs: tuple[dict[str, Any], ...] = ()
     duplicate_wt_ids: frozenset[str] = frozenset()
     duplicate_tags_for_wt: tuple[tuple[str, tuple[str, ...]], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        data: dict[str, Any] = {
             "open_background_mux": list(self.open_background_mux),
             "open_parked_recovery": list(self.open_parked_recovery),
             "update_titles": list(self.update_titles),
             "stale_final_tabs": list(self.stale_final_tabs),
         }
+        if self.close_duplicate_tabs:
+            data["close_duplicate_tabs"] = list(self.close_duplicate_tabs)
+        return data
 
 
 def pane_matches_entry(
@@ -725,9 +754,12 @@ def plan_tab_reconcile(
     open_parked: list[dict[str, Any]] = []
     update_titles: list[dict[str, Any]] = []
     stale_final: list[dict[str, Any]] = []
+    close_duplicates: list[dict[str, Any]] = []
     seen_final_panes: set[int] = set()
+    seen_dup_close_panes: set[int] = set()
 
-    for entry in entries:
+    sorted_entries = sorted(entries, key=agent_sort_key)
+    for entry in sorted_entries:
         wt_id = str(entry.get("worktree_id") or "").strip()
         if not wt_id:
             continue
@@ -776,8 +808,38 @@ def plan_tab_reconcile(
                         })
             continue
 
+        mux_live = bool(entry.get("mux_live", False))
+        cli_agent = is_cli_agent_entry(entry)
+
         if existing:
-            for pane in existing:
+            # Deduplicate only clearly duplicate tabs of an active CLI agent; keep the focused
+            # (or earliest) pane and never close non-agent tabs or non-duplicate tabs.
+            kept_panes = existing
+            if mux_live and cli_agent and len(existing) > 1:
+                ordered = sorted(
+                    existing,
+                    key=lambda p: (
+                        0 if p.get("is_focused") is True else 1,
+                        p.get("tab_id") if type(p.get("tab_id")) is int else 10**9,
+                        p.get("pane_id") if type(p.get("pane_id")) is int else 10**9,
+                    ),
+                )
+                kept_pane = ordered[0]
+                kept_pid = kept_pane.get("pane_id")
+                kept_panes = [kept_pane]
+                for dup in ordered[1:]:
+                    dup_pid = dup.get("pane_id")
+                    if type(dup_pid) is int and dup_pid != kept_pid and dup_pid not in seen_dup_close_panes:
+                        seen_dup_close_panes.add(dup_pid)
+                        close_duplicates.append({
+                            "op": "close",
+                            "pane_id": dup_pid,
+                            "worktree_id": wt_id,
+                            "origin_env_id": origin_env_id,
+                            "kept_pane_id": kept_pid,
+                            "reason": "duplicate-agent",
+                        })
+            for pane in kept_panes:
                 pane_id = pane.get("pane_id")
                 current_title = str(pane.get("tab_title") or "").strip()
                 if type(pane_id) is int and desired_title and current_title != desired_title:
@@ -790,7 +852,9 @@ def plan_tab_reconcile(
                     })
             continue
 
-        mux_live = bool(entry.get("mux_live", False))
+        if not cli_agent:
+            continue
+
         recovery = bool(entry.get("recovery_candidate", False))
         startup_policy = str(entry.get("startup_policy") or "manual").strip().lower()
 
@@ -801,6 +865,7 @@ def plan_tab_reconcile(
                     "op": "open", "worktree_id": wt_id, "origin_env_id": origin_env_id,
                     "machine": str(entry.get("machine") or ""), "env": str(entry.get("env") or ""),
                     "is_local": is_local, "tab_title": desired_title or wt_id,
+                    "started_at": str(entry.get("started_at") or ""),
                     "argv": list(attach_argv), "reason": "background-mux",
                 })
         elif not mux_live and (recovery or startup_policy == "reopen-tab"):
@@ -810,6 +875,7 @@ def plan_tab_reconcile(
                     "op": "open", "worktree_id": wt_id, "origin_env_id": origin_env_id,
                     "machine": str(entry.get("machine") or ""), "env": str(entry.get("env") or ""),
                     "is_local": is_local, "tab_title": desired_title or wt_id,
+                    "started_at": str(entry.get("started_at") or ""),
                     "argv": list(parked_argv),
                     "reason": "recovery-candidate" if recovery else "reopen-tab",
                 })
@@ -819,6 +885,7 @@ def plan_tab_reconcile(
         open_parked_recovery=tuple(open_parked),
         update_titles=tuple(update_titles),
         stale_final_tabs=tuple(stale_final),
+        close_duplicate_tabs=tuple(close_duplicates),
         duplicate_wt_ids=frozenset(duplicate_wt_ids),
         duplicate_tags_for_wt=tuple((k, tuple(sorted(v))) for k, v in sorted(duplicate_tags.items())),
     )
@@ -881,6 +948,21 @@ def apply_tab_reconcile(
             if type(res.get("pane_id")) is int:
                 err_rec["pane_id"] = res["pane_id"]
             errors.append(err_rec)
+    for item in plan.close_duplicate_tabs:
+        res = caller({"op": "close", "pane_id": item["pane_id"]})
+        if res.get("ok") is True:
+            applied.append({
+                "action": "close-duplicate",
+                "pane_id": item["pane_id"],
+                "worktree_id": item["worktree_id"],
+                "origin_env_id": str(item.get("origin_env_id") or ""),
+            })
+        else:
+            err = res.get("error")
+            if isinstance(err, Mapping) and err.get("code") == "unsupported-op":
+                unsupported_ops.add("close")
+            else:
+                errors.append({"action": "close-duplicate", "pane_id": item["pane_id"], "error": err})
     for item in plan.update_titles:
         res = caller({"op": "set_title", "pane_id": item["pane_id"], "title": item["title"]})
         if res.get("ok") is True:

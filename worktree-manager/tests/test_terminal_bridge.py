@@ -2827,6 +2827,202 @@ def test_watch_title_cache_skips_idle_terminal_list_polling_and_lua_throttles_fi
     update_block = lua.split('wezterm.on("update-status"', 1)[1].split("end)", 1)[0]
     assert "local refreshed = refresh_live_titles_from_cache(cfg)" in update_block
     assert "pcall(notify_new_final_tabs, window, cfg, refreshed)" in update_block
+    assert "pcall(sort_window_tabs, window, cfg)" in update_block
+
+
+def test_cli_only_grouping_age_sort_dedup_focus_cooldown_if_active_and_startup_tabs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Covers CLI-only filtering (no ACP), machine+env+age sorting, duplicate dedup, focus restore, cooldown, --if-active, and startup-tabs."""
+    from worktree_manager import terminal_bridge_cache
+
+    e_local_new = {
+        "origin_env_id": "dev:windows", "worktree_id": "newer-cli-22bb", "machine": "dev", "env": "windows",
+        "is_local": True, "status": "active", "state": "dirty", "mux_live": True, "interface": "cli",
+        "started_at": "2026-12-16T10:00:00",
+        "tab_title": "newer-cli-22bb [dev/win] ✚",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-newer-cli-22bb"],
+    }
+    e_local_old = {
+        "origin_env_id": "dev:windows", "worktree_id": "older-cli-11aa", "machine": "dev", "env": "windows",
+        "is_local": True, "status": "active", "state": "dirty", "mux_live": True, "interface": "cli",
+        "started_at": "2026-12-15T08:00:00",
+        "tab_title": "older-cli-11aa [dev/win] ✚",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-older-cli-11aa"],
+    }
+    e_local_acp = {
+        "origin_env_id": "dev:windows", "worktree_id": "acp-agent-33cc", "machine": "dev", "env": "windows",
+        "is_local": True, "status": "active", "state": "dirty", "mux_live": True, "interface": "acp",
+        "started_at": "2026-12-14T08:00:00",
+        "tab_title": "acp-agent-33cc [dev/win] ✚",
+        "attach_argv": ["psmux", "attach-session", "-t", "wt-acp-agent-33cc"],
+    }
+    e_remote_b = {
+        "origin_env_id": "node-b:linux", "worktree_id": "rem-old-44dd", "machine": "node-b", "env": "linux",
+        "is_local": False, "status": "active", "state": "dirty", "mux_live": True, "interface": "cli",
+        "started_at": "2026-12-15T01:00:00",
+        "tab_title": "rem-old-44dd [node-b/lin] ✚",
+        "attach_argv": ["ssh", "-t", "node-b", "tmux attach-session -t =wt-rem-old-44dd"],
+    }
+    e_remote_a = {
+        "origin_env_id": "node-a:wsl", "worktree_id": "rem-wsl-55ee", "machine": "node-a", "env": "wsl",
+        "is_local": False, "status": "active", "state": "dirty", "mux_live": True, "interface": "cli",
+        "started_at": "2026-12-16T01:00:00",
+        "tab_title": "rem-wsl-55ee [node-a/WSL] ✚",
+        "attach_argv": ["ssh", "-t", "node-a-wsl", "tmux attach-session -t =wt-rem-wsl-55ee"],
+    }
+    e_final = {
+        "origin_env_id": "dev:windows", "worktree_id": "done-wt-66ff", "machine": "dev", "env": "windows",
+        "is_local": True, "status": "finalized", "state": "completed", "mux_live": False, "interface": "cli",
+        "started_at": "2026-12-10T01:00:00",
+        "tab_title": "done-wt-66ff [dev/win] ✓ FINAL",
+        "attach_argv": [],
+    }
+    all_entries = [e_remote_b, e_local_new, e_local_acp, e_remote_a, e_local_old, e_final]
+
+    # 1. plan_tab_reconcile excludes ACP, groups by machine+env then sorts by age,
+    #    closes ONLY clear duplicates of active CLI agents (keeping focused pane),
+    #    and never closes non-agent tabs or FINAL tabs.
+    panes = [
+        {"pane_id": 1, "tab_id": 1, "window_id": 0, "is_active": True, "worktree_id": None, "tab_title": "pwsh.exe"},
+        {"pane_id": 10, "tab_id": 10, "window_id": 0, "is_active": True, "is_focused": False, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
+        {"pane_id": 11, "tab_id": 11, "window_id": 0, "is_active": True, "is_focused": True, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
+        {"pane_id": 20, "tab_id": 20, "window_id": 0, "is_active": True, "worktree_id": "done-wt-66ff", "tab_title": e_final["tab_title"]},
+    ]
+    plan = terminal_bridge.plan_tab_reconcile(all_entries, panes, include_remote=True)
+    # ACP entry must NOT be opened; remaining CLI agents open in grouped (dev/win, node-a/wsl, node-b/lin) + age order.
+    assert [x["worktree_id"] for x in plan.open_background_mux] == [
+        "newer-cli-22bb", "rem-wsl-55ee", "rem-old-44dd",
+    ]
+    # Duplicate active CLI tab closes unfocused pane 10, keeping focused pane 11; non-agent pane 1 & FINAL pane 20 untouched.
+    assert len(plan.close_duplicate_tabs) == 1
+    assert plan.close_duplicate_tabs[0]["pane_id"] == 10
+    assert plan.close_duplicate_tabs[0]["kept_pane_id"] == 11
+    assert [x["pane_id"] for x in plan.stale_final_tabs] == [20]
+
+    # 2. Compact title cache emits deterministic machine+env+age sort_rank for Lua sorting.
+    compact = terminal_bridge_cache.compact_title_cache_payload("demo-proj", {"entries": all_entries})
+    ranks = {e["worktree_id"]: e["sort_rank"] for e in compact["entries"]}
+    assert ranks["older-cli-11aa"] < ranks["newer-cli-22bb"] < ranks["rem-wsl-55ee"] < ranks["rem-old-44dd"]
+
+    # 3. _sync_auto_open_tabs uses focused_pane_id (even with multiple is_active=True tabs),
+    #    closes duplicate active-agent tab, detects manual close, holds during cooldown, and reloads after cooldown.
+    clock = [1000.0]
+    ops_log: list[dict[str, Any]] = []
+    live_panes: list[dict[str, Any]] = [
+        {"pane_id": 1, "tab_id": 1, "window_id": 0, "is_active": True, "worktree_id": None, "tab_title": "pwsh.exe"},
+        {"pane_id": 10, "tab_id": 10, "window_id": 0, "is_active": True, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
+    ]
+    focused_id = [1]
+
+    def _sync_caller(payload: dict[str, Any]) -> dict[str, Any]:
+        ops_log.append(dict(payload))
+        if payload["op"] == "list":
+            return {"ok": True, "focused_pane_id": focused_id[0], "panes": list(live_panes)}
+        if payload["op"] == "open":
+            new_pid = 50 + len(ops_log)
+            live_panes.append({
+                "pane_id": new_pid, "tab_id": new_pid, "window_id": 0, "is_active": True,
+                "worktree_id": payload.get("worktree_id"), "tab_title": payload.get("tab_title", ""),
+            })
+            return {"ok": True, "pane_id": new_pid, "window_id": 0}
+        if payload["op"] == "close":
+            live_panes[:] = [p for p in live_panes if p["pane_id"] != payload["pane_id"]]
+            return {"ok": True}
+        return {"ok": True}
+
+    last_open: dict[tuple[str, str], bool] = {}
+    user_closed: dict[tuple[str, str], Any] = {}
+    term_state: dict[str, Any] = {}
+    snap_two = {"ok": True, "local_available": True, "mirror_available": True, "entries": [e_local_old, e_local_new, e_local_acp]}
+    opened_1 = terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj", snap_two, include_remote=False, terminal_caller=_sync_caller,
+        last_open_targets=last_open, user_closed_targets=user_closed,
+        terminal_state=term_state, close_cooldown_s=60.0, now_fn=lambda: clock[0],
+    )
+    assert opened_1 == 1
+    # Focus must be restored to user's focused_pane_id=1 despite multiple is_active=True panes!
+    assert any(c.get("op") == "focus" and c.get("pane_id") == 1 for c in ops_log)
+    # ACP agent must never be opened.
+    assert not any(c.get("op") == "open" and c.get("worktree_id") == "acp-agent-33cc" for c in ops_log)
+
+    # Simulate operator manually closing newer-cli-22bb:
+    live_panes[:] = [p for p in live_panes if p.get("worktree_id") != "newer-cli-22bb"]
+    ops_log.clear()
+    clock[0] = 1010.0
+    opened_during_cd = terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj", snap_two, include_remote=False, terminal_caller=_sync_caller,
+        last_open_targets=last_open, user_closed_targets=user_closed,
+        terminal_state=term_state, close_cooldown_s=60.0, now_fn=lambda: clock[0],
+    )
+    assert opened_during_cd == 0
+    assert ("dev:windows", "newer-cli-22bb") in user_closed
+    assert term_state.get("next_cooldown_expiry") == 1070.0
+
+    # Still within cooldown at t=1050 -> stays suppressed.
+    clock[0] = 1050.0
+    opened_still_cd = terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj", snap_two, include_remote=False, terminal_caller=_sync_caller,
+        last_open_targets=last_open, user_closed_targets=user_closed,
+        terminal_state=term_state, close_cooldown_s=60.0, now_fn=lambda: clock[0],
+    )
+    assert opened_still_cd == 0
+
+    # After cooldown expires at t=1075 -> active CLI agent reloads automatically with focus restored!
+    ops_log.clear()
+    clock[0] = 1075.0
+    opened_after_cd = terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj", snap_two, include_remote=False, terminal_caller=_sync_caller,
+        last_open_targets=last_open, user_closed_targets=user_closed,
+        terminal_state=term_state, close_cooldown_s=60.0, now_fn=lambda: clock[0],
+    )
+    assert opened_after_cd == 1
+    assert ("dev:windows", "newer-cli-22bb") not in user_closed
+    assert any(c.get("op") == "focus" and c.get("pane_id") == 1 for c in ops_log)
+
+    # 4. CLI startup-tabs returns grouped + age-sorted CLI-only tabs, and reconcile --launch --if-active
+    #    skips cold-launch when only ACP / inactive worktrees exist.
+    monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **_k: {"ok": True, "entries": all_entries})
+    rc_st = terminal_bridge_cli.main(["--json", "startup-tabs", "--project", "demo-proj", "--include-remote"])
+    assert rc_st == 0
+    st_out = json.loads(capsys.readouterr().out)
+    assert st_out["ok"] is True
+    assert [t["worktree_id"] for t in st_out["tabs"]] == [
+        "older-cli-11aa", "newer-cli-22bb", "rem-wsl-55ee", "rem-old-44dd",
+    ]
+
+    monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **_k: {"ok": True, "entries": [e_local_acp, e_final]})
+    open_attempted: list[dict[str, Any]] = []
+
+    def _not_running_caller(payload: dict[str, Any], **_k: Any) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": False, "error": {"code": "unavailable", "message": "no live WezTerm GUI socket found"}}
+        if payload["op"] == "capabilities":
+            return {"ok": True, "available": True, "ops": ["capabilities", "list", "open", "focus", "close", "set_title"]}
+        if payload["op"] == "open":
+            open_attempted.append(payload)
+        return {"ok": True}
+
+    monkeypatch.setattr(terminal_bridge, "call_resident_terminal_control", _not_running_caller)
+    rc_if = terminal_bridge_cli.main(["--json", "reconcile", "--project", "demo-proj", "--apply", "--launch", "--if-active"])
+    assert rc_if == 0
+    if_out = json.loads(capsys.readouterr().out)
+    assert if_out["ok"] is True and if_out["launched"] is False and if_out["reason"] == "no-active-cli-agents"
+    assert open_attempted == []
+
+    # 5. Lua emits focus-preserving tab sort (non-agent tabs last) and zero-blank-tab gui-startup.
+    lua_startup = wezterm_lua.render_wezterm_bridge_lua("demo-proj", include_remote=True, restore_on_startup=True)
+    assert "LIVE_ORDER_RANK" in lua_startup
+    assert "local function tab_sort_rank(tab, orig_idx)" in lua_startup
+    assert "return 200000 + orig_idx" in lua_startup
+    assert "act.MoveTab(desired_idx)" in lua_startup
+    assert "orig_active_tab:activate()" in lua_startup
+    assert '"startup-tabs"' in lua_startup
+    assert "wezterm.mux.spawn_window({ args = first.argv })" in lua_startup
+    assert "win:spawn_tab({ args = item.argv })" in lua_startup
+
 
 
 

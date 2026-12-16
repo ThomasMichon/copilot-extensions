@@ -116,6 +116,7 @@ local DEFAULTS = {{
   include_remote = {lua_include_remote},
   restore_on_startup = {lua_restore},
   notify_final_tabs = {lua_notify_final},
+  sort_tabs = true,
   refresh_interval_s = {refresh_interval_s},
   cache_file = {lua_cache_file},
   max_backoff_s = 300,
@@ -124,6 +125,8 @@ local DEFAULTS = {{
 local LIVE_TITLES = {{}}
 local LIVE_BADGE_TITLES = {{}}
 local LIVE_FINAL_KEYS = {{}}
+local LIVE_ORDER_RANK = {{}}
+local LIVE_RANK_GENERATION = 0
 local NOTIFIED_FINAL_TABS = {{}}
 local TERMINAL_STATUSES = {{
   completed = true,
@@ -137,6 +140,7 @@ local TERMINAL_STATUSES = {{
 local LAST_CACHE_CHECK_AT = 0
 local LAST_CACHE_RAW = nil
 local LAST_FINAL_SCAN_AT = {{}}
+local LAST_SORT_SIG = {{}}
 local CACHE_FAIL_COUNT = 0
 local CACHE_NEXT_RETRY_AT = 0
 
@@ -188,14 +192,17 @@ local function update_live_titles_from_snapshot(snap)
   local updated = {{}}
   local updated_badges = {{}}
   local updated_final = {{}}
-  for _, entry in ipairs(snap.entries) do
+  local updated_ranks = {{}}
+  for idx, entry in ipairs(snap.entries) do
     if entry.worktree_id and entry.tab_title then
+      local rank = (type(entry.sort_rank) == "number" and entry.sort_rank > 0) and entry.sort_rank or idx
       local is_final = entry.is_final == true
         or (entry.status and TERMINAL_STATUSES[string.lower(entry.status)] == true)
         or (entry.state and TERMINAL_STATUSES[string.lower(entry.state)] == true)
       if entry.origin_env_id and #entry.origin_env_id > 0 then
         local okey = string.lower(entry.origin_env_id) .. "::" .. entry.worktree_id
         updated[okey] = entry.tab_title
+        updated_ranks[okey] = rank
         if is_final then
           updated_final[okey] = true
         end
@@ -206,6 +213,7 @@ local function update_live_titles_from_snapshot(snap)
         local bkey = badge .. "::" .. entry.worktree_id
         if badge_counts[bkey] == 1 then
           updated_badges[bkey] = entry.tab_title
+          updated_ranks["badge::" .. bkey] = rank
           if is_final then
             updated_final["badge::" .. bkey] = true
           end
@@ -214,6 +222,7 @@ local function update_live_titles_from_snapshot(snap)
       -- Only populate bare-ID fallback when unambiguous across origins.
       if wt_counts[entry.worktree_id] == 1 then
         updated[entry.worktree_id] = entry.tab_title
+        updated_ranks[entry.worktree_id] = rank
         if is_final then
           updated_final[entry.worktree_id] = true
         end
@@ -223,6 +232,8 @@ local function update_live_titles_from_snapshot(snap)
   LIVE_TITLES = updated
   LIVE_BADGE_TITLES = updated_badges
   LIVE_FINAL_KEYS = updated_final
+  LIVE_ORDER_RANK = updated_ranks
+  LIVE_RANK_GENERATION = LIVE_RANK_GENERATION + 1
   return true
 end
 
@@ -444,12 +455,117 @@ local function notify_new_final_tabs(window, cfg, force)
   end
 end
 
+local function tab_sort_rank(tab, orig_idx)
+  local pane = tab:active_pane()
+  local uv = (pane and pane:get_user_vars()) or nil
+  local tab_title = tab:get_title() or ""
+  local pane_title = (pane and pane:get_title()) or ""
+  local wt_id = (uv and uv.WT_ID) or extract_worktree_id(tab_title) or extract_worktree_id(pane_title)
+  if not wt_id then
+    -- Non-agent tabs always sort last while preserving their relative order.
+    return 200000 + orig_idx
+  end
+  local origin = uv and uv.WT_ORIGIN
+  if origin and #origin > 0 then
+    local r = LIVE_ORDER_RANK[string.lower(origin) .. "::" .. wt_id]
+    if r then
+      return r
+    end
+  end
+  local badge = (uv and uv.WT_MACHINE and #uv.WT_MACHINE > 0 and string.lower(uv.WT_MACHINE))
+    or extract_badge(tab_title)
+  if badge and #badge > 0 then
+    local r = LIVE_ORDER_RANK["badge::" .. badge .. "::" .. wt_id]
+    if r then
+      return r
+    end
+  end
+  if LIVE_ORDER_RANK[wt_id] then
+    return LIVE_ORDER_RANK[wt_id]
+  end
+  return 100000 + orig_idx
+end
+
+local function sort_window_tabs(window, cfg)
+  if not cfg.sort_tabs or next(LIVE_ORDER_RANK) == nil then
+    return
+  end
+  local mux_win = window:mux_window()
+  if not mux_win then
+    return
+  end
+  local tabs_info = mux_win:tabs_with_info()
+  if type(tabs_info) ~= "table" or #tabs_info < 2 then
+    return
+  end
+  local sig_parts = {{ tostring(LIVE_RANK_GENERATION) }}
+  local items = {{}}
+  local orig_active_tab = nil
+  local already_sorted = true
+  local prev_rank = -1
+  for idx, info in ipairs(tabs_info) do
+    local t = info.tab
+    if info.is_active then
+      orig_active_tab = t
+    end
+    local r = tab_sort_rank(t, idx)
+    table.insert(sig_parts, tostring(t:tab_id()) .. ":" .. tostring(r))
+    table.insert(items, {{ tab = t, tab_id = t:tab_id(), rank = r, orig_idx = idx }})
+    if r < prev_rank then
+      already_sorted = false
+    end
+    prev_rank = r
+  end
+  local win_key = tostring(window:window_id())
+  local sig = table.concat(sig_parts, ",")
+  if LAST_SORT_SIG[win_key] == sig then
+    return
+  end
+  if already_sorted then
+    LAST_SORT_SIG[win_key] = sig
+    return
+  end
+  table.sort(items, function(a, b)
+    if a.rank ~= b.rank then
+      return a.rank < b.rank
+    end
+    return a.orig_idx < b.orig_idx
+  end)
+  for target_pos, item in ipairs(items) do
+    local cur_info = mux_win:tabs_with_info()
+    local cur_idx = nil
+    for _, ci in ipairs(cur_info) do
+      if ci.tab:tab_id() == item.tab_id then
+        cur_idx = ci.index
+        break
+      end
+    end
+    local desired_idx = target_pos - 1
+    if cur_idx ~= nil and cur_idx ~= desired_idx then
+      local p = item.tab:active_pane()
+      if p then
+        item.tab:activate()
+        window:perform_action(act.MoveTab(desired_idx), p)
+      end
+    end
+  end
+  if orig_active_tab then
+    orig_active_tab:activate()
+  end
+  local final_parts = {{ tostring(LIVE_RANK_GENERATION) }}
+  for idx, info in ipairs(mux_win:tabs_with_info()) do
+    table.insert(final_parts, tostring(info.tab:tab_id()) .. ":" .. tostring(tab_sort_rank(info.tab, idx)))
+  end
+  LAST_SORT_SIG[win_key] = table.concat(final_parts, ",")
+end
+
 function M.apply_to_config(config, opts)
   local cfg = merge_opts(opts)
 
   wezterm.on("update-status", function(window, _pane)
     local refreshed = refresh_live_titles_from_cache(cfg)
     pcall(notify_new_final_tabs, window, cfg, refreshed)
+    pcall(sort_window_tabs, window, cfg)
   end)
 
   wezterm.on("format-tab-title", function(tab, _tabs, _panes, _config, _hover, max_width)
@@ -461,15 +577,47 @@ function M.apply_to_config(config, opts)
   end)
 
   if cfg.restore_on_startup then
-    wezterm.on("gui-startup", function(_cmd)
+    wezterm.on("gui-startup", function(cmd)
+      -- If launched with explicit program args, honor them directly.
+      if cmd and type(cmd.args) == "table" and #cmd.args > 0 then
+        wezterm.mux.spawn_window(cmd)
+        return
+      end
       local startup_cmd = {{
-        cfg.manager_cmd, "terminal", "reconcile",
-        "--project", cfg.project, "--startup", "--apply", "--json",
+        cfg.manager_cmd, "terminal", "startup-tabs",
+        "--project", cfg.project, "--json",
       }}
       if cfg.include_remote then
         table.insert(startup_cmd, "--include-remote")
       end
-      wezterm.run_child_process(startup_cmd)
+      local ok, stdout, _stderr = wezterm.run_child_process(startup_cmd)
+      if ok and stdout and #stdout > 0 then
+        local dec_ok, data = pcall(wezterm.json_parse, stdout)
+        local raw_tabs = (dec_ok and type(data) == "table" and type(data.tabs) == "table") and data.tabs or {{}}
+        local valid_tabs = {{}}
+        for _, item in ipairs(raw_tabs) do
+          if type(item) == "table" and type(item.argv) == "table" and #item.argv > 0 then
+            table.insert(valid_tabs, item)
+          end
+        end
+        if #valid_tabs > 0 then
+          local first = valid_tabs[1]
+          local first_tab, _p, win = wezterm.mux.spawn_window({{ args = first.argv }})
+          if first.tab_title and #first.tab_title > 0 then
+            first_tab:set_title(first.tab_title)
+          end
+          for i = 2, #valid_tabs do
+            local item = valid_tabs[i]
+            local t, _tp = win:spawn_tab({{ args = item.argv }})
+            if item.tab_title and #item.tab_title > 0 then
+              t:set_title(item.tab_title)
+            end
+          end
+          first_tab:activate()
+          return
+        end
+      end
+      wezterm.mux.spawn_window(cmd or {{}})
     end)
   end
 
