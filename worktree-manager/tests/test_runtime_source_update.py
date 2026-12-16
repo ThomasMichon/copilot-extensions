@@ -924,7 +924,7 @@ def test_payload_marketplace_handoff_preserves_manager_isolation_and_engine_over
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """payload_marketplace passes OVERRIDE_ENV to engine passthrough without redirecting Manager self-update."""
-    from worktree_manager import engine_update_process, manager_update_check, self_install, update_orchestration
+    from worktree_manager import manager_update_check, self_install, update_orchestration
 
     monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
     monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
