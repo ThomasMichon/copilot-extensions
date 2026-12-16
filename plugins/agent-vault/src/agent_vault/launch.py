@@ -183,9 +183,9 @@ def start_serialized(
     from single_instance_lease.operation import OperationLockedError
 
     root = service_root()
-    generation = _intended_generation(root)
     try:
         with startup_lock():
+            generation = _intended_generation(root)
             resp = ping()
             if resp and resp.get("ok"):
                 if ready(resp) or wait_for_ready(ping, ready):

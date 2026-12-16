@@ -332,6 +332,68 @@ def test_pending_start_from_displaced_generation_does_not_suppress_successor(
     assert not (tmp_path / "startup-pending.json").exists()
 
 
+def test_selection_change_while_waiting_on_startup_lock_reads_new_generation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+    from single_instance_lease.operation import OperationLock
+
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    (tmp_path / "current-version").write_text("1.0.0\n", encoding="utf-8")
+
+    # Hold startup.lock while a queued caller waits, then switch current-version
+    # to 2.0.0 and record a live pending child for 2.0.0 before releasing.
+    holder = OperationLock(tmp_path / "startup.lock")
+    holder.acquire()
+
+    spawns: list[list[str]] = []
+    monkeypatch.setattr(launch, "spawn_service", lambda args: spawns.append(list(args)))
+    polls: Iterator[dict[str, bool] | None] = iter(
+        (None, {"ok": True, "accepting_work": True}),
+    )
+    monkeypatch.setattr(
+        cli, "_startup_ping",
+        lambda: next(polls, {"ok": True, "accepting_work": True}),
+    )
+
+    results: list[bool] = []
+    errors: list[BaseException] = []
+
+    def waiter() -> None:
+        try:
+            results.append(cli.start_service(0))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    try:
+        time.sleep(0.15)
+        (tmp_path / "current-version").write_text("2.0.0\n", encoding="utf-8")
+        from agent_procutil._daemon_instance_identity import birth_identity
+
+        (tmp_path / "startup-pending.json").write_text(
+            json.dumps({
+                "pid": os.getpid(),
+                "birth": birth_identity(os.getpid()),
+                "generation": "2.0.0",
+            }),
+            encoding="utf-8",
+        )
+    finally:
+        holder.release()
+    thread.join(timeout=10)
+
+    assert not errors
+    assert results == [True]
+    # Waiter re-read generation 2.0.0 after acquiring the lock, matched the live
+    # 2.0.0 pending child, and waited for readiness instead of spawning a duplicate.
+    assert spawns == []
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
 def test_concurrent_ensure_service_serializes_through_startup_lock(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
