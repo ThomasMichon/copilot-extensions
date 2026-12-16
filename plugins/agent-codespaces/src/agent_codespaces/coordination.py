@@ -31,6 +31,7 @@ import logging
 import shutil
 import subprocess
 from dataclasses import dataclass
+from typing import Any
 
 from agent_procutil import no_window_flags
 
@@ -208,7 +209,8 @@ def _owner_project(holder_ref: str) -> str | None:
 
 def preflight(holder_ref: str) -> PreflightResult:
     """Query optional agent-worktrees readiness for the owning project."""
-    from .worktrees import ContextRefused, explicit_context, validate_context
+    from ._peer_launch import ContextRefused
+    from .worktrees import explicit_context, validate_context
 
     try:
         validate_context()
@@ -257,7 +259,7 @@ def preflight(holder_ref: str) -> PreflightResult:
         )
     ready = payload.get("ready")
     code = payload.get("code")
-    error = payload.get("error")
+    message = payload.get("error")
     if ready is True and code == "ready" and proc.returncode == _EXIT_OK:
         capabilities = payload.get("capabilities")
         supported = (
@@ -271,10 +273,10 @@ def preflight(holder_ref: str) -> PreflightResult:
         ready is False
         and code in _PREFLIGHT_REJECTION_CODES
         and proc.returncode == _EXIT_CONFLICT
-        and isinstance(error, str)
-        and error
+        and isinstance(message, str)
+        and message
     ):
-        return PreflightResult("rejected", code=code, detail=error)
+        return PreflightResult("rejected", code=code, detail=message)
     if explicit_context() and proc.returncode != _EXIT_OK:
         return PreflightResult(
             "rejected", code="context-refused", detail="Same-cell readiness probe failed",
@@ -283,7 +285,7 @@ def preflight(holder_ref: str) -> PreflightResult:
 
 
 def _bookkeeping_run(args: list[str]) -> subprocess.CompletedProcess[str] | None:
-    from .worktrees import ContextRefused
+    from ._peer_launch import ContextRefused
 
     try:
         return _run(args)
@@ -292,7 +294,9 @@ def _bookkeeping_run(args: list[str]) -> subprocess.CompletedProcess[str] | None
         return None
 
 
-def _confirmed_bookkeeping(proc, holder_ref: str, ref: str, **expected) -> bool:
+def _confirmed_bookkeeping(
+    proc: subprocess.CompletedProcess[str], holder_ref: str, ref: str, **expected: object,
+) -> bool:
     try:
         payload = json.loads(proc.stdout)
     except (TypeError, ValueError):
@@ -456,7 +460,7 @@ def _parse_token(proc: subprocess.CompletedProcess[str]) -> str:
     return token if isinstance(token, str) else ""
 
 
-def inspect(key: str, *, origin: str | None = None) -> dict | None:
+def inspect(key: str, *, origin: str | None = None) -> dict[str, Any] | None:
     """Return the current lease record for a CodeSpace, or None (absent/unavailable)."""
     args = ["lease", "inspect", KIND, key]
     if origin:
@@ -528,7 +532,9 @@ def list_leases(
     return result
 
 
-def _lease_conflict(key: str, proc, origin: str | None) -> L2Result:
+def _lease_conflict(
+    key: str, proc: subprocess.CompletedProcess[str], origin: str | None,
+) -> L2Result:
     record = inspect(key, origin=origin)
     held = record if record and record.get("state") == "leased" and record.get("live") is not False else {}
     token = held.get("token", "")
@@ -599,22 +605,37 @@ def acquire(
 
 
 def renew(
-    key: str, token: str, *, ttl: int | None = DEFAULT_L2_TTL, origin: str | None = None
+    key: str,
+    token: str,
+    *,
+    ttl: int | None = DEFAULT_L2_TTL,
+    disposition: str | None = None,
+    origin: str | None = None,
+    bookkeeping: bool = False,
 ) -> L2Result:
-    """Renew the L2 lease with its current fencing token; best-effort."""
+    """Renew the L2 lease with its current fencing token; best-effort.
+
+    ``bookkeeping`` degrades a context refusal to ``unavailable`` instead of
+    raising and skips the conflict-holder lookup, for callers riding on a
+    disconnect or release.
+    """
     if not token:
         return L2Result("unavailable", detail="no L2 token")
     args = ["lease", "renew", KIND, key, "--token", token]
     if ttl is not None:
         args += ["--ttl", str(ttl)]
+    if disposition:
+        args += ["--disposition", disposition]
     if origin:
         args += ["--origin", origin]
-    proc = _run(args)
+    proc = _bookkeeping_run(args) if bookkeeping else _run(args)
     if proc is None:
         return L2Result("unavailable")
     if proc.returncode == _EXIT_OK:
         return L2Result("ok", token=_parse_token(proc))
     if proc.returncode == _EXIT_CONFLICT:
+        if bookkeeping:
+            return L2Result("conflict", detail=(proc.stderr or "").strip())
         return _lease_conflict(key, proc, origin)
     return L2Result("unavailable", detail=(proc.stderr or "").strip())
 
@@ -799,7 +820,9 @@ def list_cleanliness(*, origin: str | None = None) -> dict[str, CleanRecord] | N
         key = str(res.get("key", "")) if isinstance(res, dict) else ""
         if not key:
             continue
-        ctx = rec.get("context") if isinstance(rec.get("context"), dict) else {}
+        ctx = rec.get("context")
+        if not isinstance(ctx, dict):
+            ctx = {}
         result[key] = CleanRecord(
             key=key,
             known=_clean_bool(ctx.get("known")),
