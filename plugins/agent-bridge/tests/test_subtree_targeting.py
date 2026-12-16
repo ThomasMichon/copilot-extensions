@@ -13,13 +13,17 @@ from agent_bridge import session_start_models, spawn_target, subtree_targeting, 
 
 class TestSubdirAndPolicyValidation:
     def test_normalizes_relative_subdir(self) -> None:
-        assert subtree_targeting.normalize_subdir("/sub/app/") == "sub/app"
+        assert subtree_targeting.normalize_subdir("sub/app/") == "sub/app"
         assert subtree_targeting.normalize_subdir("sub\\app\\") == "sub/app"
         assert subtree_targeting.normalize_subdir(None) is None
 
     @pytest.mark.parametrize(
         "bad",
-        ["", "   ", "/", ".", "..", "../escape", "sub/../other", "sub/./app", "C:/sub/app", r"\\host\share\app", "a\x00b"],
+        [
+            "", "   ", "/", "/sub/app", "\\sub\\app", ".", "..", "../escape",
+            "sub/../other", "sub/./app", "C:/sub/app", r"\\host\share\app",
+            "a\x00b", "sub/app\n", "\tsub/app",
+        ],
     )
     def test_rejects_unsafe_subdir(self, bad: str) -> None:
         with pytest.raises(ValueError):
@@ -34,7 +38,7 @@ class TestSubdirAndPolicyValidation:
 
     def test_start_session_request_normalizes_and_validates(self) -> None:
         req = session_start_models.StartSessionRequest(
-            agent="box", target_dir="/tmp/wt", subdir="/sub/app/", plugin_policy="isolated",
+            agent="box", target_dir="/tmp/wt", subdir="sub/app/", plugin_policy="isolated",
         )
         assert req.subdir == "sub/app"
         assert req.plugin_policy == "isolated"
@@ -99,7 +103,7 @@ class TestSpawnTargetSubtreeAndIsolation:
 
     def test_remote_subdir_joining(self) -> None:
         assert subtree_targeting.resolve_remote_subdir("/workspaces/repo", "sub/app") == "/workspaces/repo/sub/app"
-        assert subtree_targeting.resolve_remote_subdir("/workspaces/repo/", "/sub/app/") == "/workspaces/repo/sub/app"
+        assert subtree_targeting.resolve_remote_subdir("/workspaces/repo/", "sub/app/") == "/workspaces/repo/sub/app"
         assert subtree_targeting.resolve_remote_subdir("/workspaces/repo", None) == "/workspaces/repo"
 
 

@@ -20,16 +20,16 @@ def normalize_subdir(raw: str | None) -> str | None:
         return None
     if not isinstance(raw, str):
         raise ValueError("subdir must be a string")
+    if _CONTROL_RE.search(raw):
+        raise ValueError(f"subdir contains control characters: {raw!r}")
     value = raw.strip()
     if not value:
         raise ValueError("subdir cannot be empty")
-    if _CONTROL_RE.search(value):
-        raise ValueError(f"subdir contains control characters: {raw!r}")
     if _WINDOWS_DRIVE_RE.match(value):
         raise ValueError(f"subdir must be relative, not drive-qualified: {raw!r}")
-    if value.startswith("\\\\") or value.startswith("//"):
-        raise ValueError(f"subdir must be relative, not UNC/network-prefixed: {raw!r}")
-    normalized = value.replace("\\", "/").strip("/")
+    if value.startswith("/") or value.startswith("\\"):
+        raise ValueError(f"subdir must be relative, not rooted: {raw!r}")
+    normalized = value.replace("\\", "/").rstrip("/")
     if not normalized:
         raise ValueError(f"subdir must name a subdirectory, not the workspace root: {raw!r}")
     segments = [segment for segment in normalized.split("/") if segment]
