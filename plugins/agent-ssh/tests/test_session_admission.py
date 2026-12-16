@@ -653,6 +653,19 @@ def test_wts_gate_pins_desktop_logon_time_and_rejects_reused_session_id() -> Non
     with pytest.raises(AdmissionDenied, match="WTSActive"):
         gate.check()
 
+    # Explicitly passed enrolled identity without logon_time also pins on first check.
+    explicit_state: dict[str, Any] = {
+        "sessions": [InteractiveSession(2, enrolled.sid, "active", logon_time=7777)],
+    }
+    explicit_gate = WTSInteractiveSessionGate(
+        enrolled=enrolled, query=lambda: (enrolled, list(explicit_state["sessions"])),
+    )
+    explicit_gate.check()
+    assert explicit_gate.enrolled is not None and explicit_gate.enrolled.logon_time == 7777
+    explicit_state["sessions"] = [InteractiveSession(2, enrolled.sid, "active", logon_time=8888)]
+    with pytest.raises(AdmissionDenied, match="WTSActive"):
+        explicit_gate.check()
+
 
 def test_native_receiver_revokes_when_default_executor_is_saturated_by_preparation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,

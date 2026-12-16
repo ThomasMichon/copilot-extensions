@@ -545,19 +545,20 @@ class WTSInteractiveSessionGate:
         if target is None:
             if not qualifies(current, current, sessions):
                 raise AdmissionDenied("Current session is not a qualifying interactive logon")
+            target = current
+        elif not qualifies(target, current, sessions):
+            raise AdmissionDenied("Enrolled interactive session is not uniquely WTSActive")
+        if self.enrolled is None or self.enrolled.logon_time is None:
             active = [item for item in sessions if item.state == "active"]
             pinned_logon = (
-                current.logon_time if current.logon_time is not None else active[0].logon_time
+                target.logon_time if target.logon_time is not None else active[0].logon_time
             )
             self.enrolled = SessionIdentity(
-                user=current.user,
-                sid=current.sid,
-                session=current.session,
-                authentication_id=current.authentication_id,
-                elevated=current.elevated,
-                interactive=current.interactive,
+                user=target.user,
+                sid=target.sid,
+                session=target.session,
+                authentication_id=target.authentication_id,
+                elevated=target.elevated,
+                interactive=target.interactive,
                 logon_time=pinned_logon,
             )
-            return
-        if not qualifies(target, current, sessions):
-            raise AdmissionDenied("Enrolled interactive session is not uniquely WTSActive")
