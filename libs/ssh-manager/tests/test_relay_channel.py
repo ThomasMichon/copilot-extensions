@@ -1539,3 +1539,109 @@ async def test_finite_reverse_forward_monitor_restarts_after_child_exit(
         assert forward.is_alive is True
     finally:
         await forward.stop()
+
+
+async def test_stop_during_spawn_retains_child_on_failed_teardown_for_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    spawn_entered = asyncio.Event()
+    release_spawn = asyncio.Event()
+    spawned: list[_KillableProc] = []
+    terminate_attempts = 0
+
+    async def slow_spawn(*_args: Any, **kwargs: Any) -> _KillableProc:
+        spawn_entered.set()
+        await release_spawn.wait()
+        proc = _KillableProc(3000 + len(spawned))
+        proc.args = _args
+        proc.env = kwargs.get("env")
+        spawned.append(proc)
+        return proc
+
+    relay, _ = _supervised(monkeypatch)
+    monkeypatch.setattr(relay_mod, "create_ssh_subprocess", slow_spawn)
+    orig_terminate = relay._terminate
+
+    async def flaky_terminate(proc: asyncio.subprocess.Process) -> None:
+        nonlocal terminate_attempts
+        terminate_attempts += 1
+        if terminate_attempts == 1:
+            raise OSError("first teardown failed")
+        await orig_terminate(proc)
+
+    monkeypatch.setattr(relay, "_terminate", flaky_terminate)
+
+    start_task = asyncio.create_task(relay.start())
+    await asyncio.wait_for(spawn_entered.wait(), 2.0)
+    relay.stop_nowait()
+    release_spawn.set()
+    with pytest.raises(OSError, match="first teardown failed"):
+        await start_task
+
+    assert len(spawned) == 1
+    assert spawned[0].returncode is None
+    assert relay.process_pid == spawned[0].pid
+
+    # Subsequent stop() must find the retained child and terminate it cleanly.
+    await relay.stop()
+    assert terminate_attempts == 2
+    assert spawned[0].returncode == -9
+    assert relay.is_alive is False
+
+
+async def test_failed_teardown_of_not_ready_child_is_retried_not_treated_as_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settle_calls = 0
+    terminate_attempts = 0
+
+    relay, spawned = _supervised(monkeypatch, monitor_interval=0.01)
+
+    async def flaky_settle(self: SupervisedRelayForward, proc: _FakeProc) -> _SettleResult:
+        nonlocal settle_calls
+        settle_calls += 1
+        if settle_calls == 2:
+            return _SettleResult(False, "remote port forwarding failed", True)
+        return _SettleResult(True, "", False)
+
+    orig_terminate = relay._terminate
+
+    async def flaky_terminate(proc: asyncio.subprocess.Process) -> None:
+        nonlocal terminate_attempts
+        terminate_attempts += 1
+        if terminate_attempts == 2:
+            # Fail teardown of the not-ready child so it remains alive.
+            raise OSError("not-ready teardown failed")
+        await orig_terminate(proc)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_wait_settled", flaky_settle)
+    monkeypatch.setattr(relay, "_terminate", flaky_terminate)
+
+    try:
+        await relay.start()
+        assert len(spawned) == 1
+        spawned[0].returncode = 255
+
+        # Monitor must retry cleaning up the not-ready child and establish a 3rd ready child.
+        await _settle(lambda: len(spawned) == 3 and relay.is_alive)
+        assert spawned[1].returncode == -9
+        assert spawned[2].returncode is None
+        assert relay.process_pid == spawned[2].pid
+    finally:
+        await relay.stop()
+
+
+def test_compute_monitor_delay_saturates_large_failure_counts_without_overflow() -> None:
+    from ssh_manager.relay_preflight import bounded_backoff, compute_monitor_delay
+
+    assert bounded_backoff(1.0, 30.0, 1025) == 30.0
+    assert bounded_backoff(1.0, 30.0, 100_000) == 30.0
+    assert compute_monitor_delay(
+        is_alive=True,
+        auth_deadline=100.0,
+        now=lambda: 150.0,
+        monitor_interval=15.0,
+        backoff_base=1.0,
+        backoff_max=30.0,
+        teardown_failures=2000,
+    ) == 30.0

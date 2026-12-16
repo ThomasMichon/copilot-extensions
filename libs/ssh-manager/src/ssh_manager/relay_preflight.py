@@ -171,6 +171,19 @@ async def run_interruptible_reconnect_gate(
         raise
 
 
+def bounded_backoff(base: float, maximum: float, failures: int) -> float:
+    """Compute ``min(maximum, base * 2**(failures - 1))`` without float overflow."""
+    delay = float(base)
+    cap = float(maximum)
+    if delay >= cap or failures <= 1:
+        return min(cap, delay)
+    shift = min(failures - 1, 64)
+    try:
+        return min(cap, math.ldexp(delay, shift))
+    except OverflowError:
+        return cap
+
+
 def compute_monitor_delay(
     *,
     is_alive: bool,
@@ -185,7 +198,7 @@ def compute_monitor_delay(
     if is_alive and auth_deadline is not None:
         remaining = auth_deadline - now()
         if remaining <= 0 and teardown_failures > 0:
-            return float(min(backoff_max, backoff_base * (2 ** (teardown_failures - 1))))
+            return bounded_backoff(backoff_base, backoff_max, teardown_failures)
         return min(monitor_interval, max(0.0, remaining))
     return monitor_interval
 

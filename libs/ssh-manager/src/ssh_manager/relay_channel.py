@@ -44,6 +44,7 @@ from .redaction import (
 from .relay_preflight import (
     GATE_REPLACED,
     RelayPreflightDenied as RelayPreflightDenied,
+    bounded_backoff,
     cancel_and_settle_tasks,
     cancel_tasks,
     compute_monitor_delay,
@@ -191,6 +192,7 @@ class SupervisedRelayForward:
         self._initial_preflight_delay: float | None = None
         self._teardown_failures = 0
         self._generation = 0
+        self._established_generation = 0
         self._stop_epoch = 0
         self._stop_event: asyncio.Event | None = None
         self._pending_restart_target: tuple[int, asyncio.subprocess.Process | None] | None = None
@@ -409,14 +411,13 @@ class SupervisedRelayForward:
                     stderr=asyncio.subprocess.PIPE,
                     **redaction_kwargs(self._redact),
                 )
-                if self._stopped or self._stop_epoch != stop_epoch:
-                    await self._terminate(proc)
-                    self._auth_deadline = None
-                    return
                 self._proc = proc
                 self._generation += 1
                 self._auth_deadline = deadline
                 self._notify_pid_change()
+                if self._stopped or self._stop_epoch != stop_epoch:
+                    await self._cancel_process()
+                    return
                 try:
                     settled = await self._wait_settled(proc)
                 except asyncio.CancelledError:
@@ -439,8 +440,11 @@ class SupervisedRelayForward:
                             if self._redact
                             else "preflight authorization expired during establish"
                         )
-                        self._last_preflight_error = "preflight denied" if self._redact else message
+                        self._last_preflight_error = (
+                            "preflight denied" if self._redact else message
+                        )
                         raise RelayPreflightDenied(message)
+                    self._established_generation = self._generation
                     self._auth_deadline = deadline
                     self._preflight_blocked = False
                     self._last_preflight_error = None
@@ -805,6 +809,13 @@ class SupervisedRelayForward:
                 )
         return await self._run_serving_probe()
 
+    def _replaced(self, since_generation: int) -> bool:
+        return (
+            self.is_alive
+            and self._generation != since_generation
+            and self._established_generation == self._generation
+        )
+
     async def _restart_with_backoff(self, reason: str) -> bool:
         """Re-establish the relay; return ``False`` when the monitor should end."""
         target = self._pending_restart_target
@@ -815,7 +826,7 @@ class SupervisedRelayForward:
         while not self._stopped:
             async with self._lifecycle_section():
                 if expected_generation is not None and self._generation != expected_generation:
-                    if self.is_alive:
+                    if self._replaced(expected_generation):
                         return True
                     expected_proc = self._proc
                 if expected_proc is None or self._proc is expected_proc:
@@ -826,24 +837,20 @@ class SupervisedRelayForward:
             self._monitor_wake = self._monitor_wake or asyncio.Event()
             allowed = await run_interruptible_reconnect_gate(
                 self._reconnect_allowed, wake=self._monitor_wake,
-                still_current=lambda: not (self._generation != checked_generation and self.is_alive),
+                still_current=lambda: not self._replaced(checked_generation),
                 retain=self._retain_probe_task,
             )
             if allowed is GATE_REPLACED:
                 return True
             if allowed is False:
                 async with self._lifecycle_section():
-                    if self._generation != checked_generation and self.is_alive:
+                    if self._replaced(checked_generation):
                         return True
                     return self._retire(reason)
             if allowed is None:
                 failures += 1
-                delay = min(
-                    self._backoff_max,
-                    self._backoff_base * (2 ** (failures - 1)),
-                )
-                woken = await self._sleep_interruptible(delay)
-                if woken and self.is_alive:
+                delay = bounded_backoff(self._backoff_base, self._backoff_max, failures)
+                if await self._sleep_interruptible(delay) and self._replaced(checked_generation):
                     return True
                 continue
             try:
@@ -860,10 +867,8 @@ class SupervisedRelayForward:
             except asyncio.CancelledError:
                 raise
             except _VenueStopped:
-                # A definitive "stopped" from a retry's gate check is final
-                # unless a concurrent caller already installed a live successor.
                 async with self._lifecycle_section():
-                    if self._generation != checked_generation and self.is_alive:
+                    if self._replaced(checked_generation):
                         return True
                     if expected_proc is None or self._proc is expected_proc:
                         await self._cancel_process()
@@ -877,8 +882,7 @@ class SupervisedRelayForward:
                     delay,
                     self._detail(exc),
                 )
-                woken = await self._sleep_interruptible(delay)
-                if woken and self.is_alive:
+                if await self._sleep_interruptible(delay) and self._replaced(checked_generation):
                     return True
                 continue
             except Exception as exc:
@@ -886,10 +890,7 @@ class SupervisedRelayForward:
                     log.warning("Credential relay reconnect held: %s", self._detail(exc))
                     return False
                 failures += 1
-                delay = min(
-                    self._backoff_max,
-                    self._backoff_base * (2 ** (failures - 1)),
-                )
+                delay = bounded_backoff(self._backoff_base, self._backoff_max, failures)
                 log.warning(
                     "Credential relay reverse-forward re-establish failed "
                     "(attempt %d): %s; retrying in %.1fs",
@@ -897,8 +898,7 @@ class SupervisedRelayForward:
                     self._detail(exc),
                     delay,
                 )
-                woken = await self._sleep_interruptible(delay)
-                if woken and self.is_alive:
+                if await self._sleep_interruptible(delay) and self._replaced(checked_generation):
                     return True
         return False
 
