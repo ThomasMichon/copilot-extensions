@@ -66,7 +66,7 @@ def test_repository_config_parses_stale_reminders_and_requires_separate_comment_
     with pytest.raises(ValueError, match="separate credential_command"):
         RepositoryConfig.parse(raw, "test", root)
 
-    # LocalHostConfig requires reviewer_actions=True when stale_reminders is configured.
+    # LocalHostConfig requires reviewer_actions=True and top-level stale_reminders_storage=True.
     raw["repositories"][0]["stale_reminders"] = {"thresholds": ["1d"]}
     host_doc = {
         "schema": "agent-pull-requests.service",
@@ -75,14 +75,31 @@ def test_repository_config_parses_stale_reminders_and_requires_separate_comment_
         "root": str(root),
         "namespace": "test",
         "reviewer_actions": False,
+        "stale_reminders_storage": True,
         "repository_cache": raw,
     }
     with pytest.raises(ValueError, match="reviewer_actions"):
         LocalHostConfig.parse(host_doc)
 
     host_doc["reviewer_actions"] = True
+    host_doc["stale_reminders_storage"] = False
+    with pytest.raises(ValueError, match="stale_reminders_storage"):
+        LocalHostConfig.parse(host_doc)
+
+    # Enable reminders, provision state root, then restart with per-repo stale_reminders removed
+    # while keeping stale_reminders_storage=True: adopted format remains cleanly readable!
+    host_doc["stale_reminders_storage"] = True
     local_cfg = LocalHostConfig.parse(host_doc)
     assert len(local_cfg.repositories.stale_reminders) == 1
+    local_cfg.provision()
+
+    raw_disabled = _selection(root)
+    host_disabled = {**host_doc, "repository_cache": raw_disabled}
+    restarted = LocalHostConfig.parse(host_disabled)
+    assert restarted.repositories.stale_reminders == ()
+    assert restarted.stale_reminders_storage is True
+    # Store opens existing state root without error after disabling per-repo reminder production.
+    restarted.store().observation_targets(expires_at=2_000_000_000)
 
 
 class _FakeReader:

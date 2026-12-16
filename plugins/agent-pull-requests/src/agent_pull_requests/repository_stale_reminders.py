@@ -497,9 +497,9 @@ def evaluate_pull(
         ):
             return {"pr": number, "author": author, "eligible": False, "reason": "conflict-activity-unavailable"}
         waiting_since = cause["since"]
-        # Key by head SHA + conflict onset UTC date: stable across base-only updates and cache
-        # rebuilds while distinguishing resolved-then-recurring conflicts on a later day.
-        waiting_review_id = f"conflict:{head_sha[:12]}:{_format_due_date(waiting_since)}"
+        # Pure forge-derived commit identity survives simultaneous cache + ledger loss across UTC days
+        # and stays stable across base-only updates while the head remains continuously conflicted.
+        waiting_review_id = f"conflict:{head_sha[:12]}"
     else:
         return {"pr": number, "author": author, "eligible": False, "reason": "unsupported-action"}
 

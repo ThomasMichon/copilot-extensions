@@ -19,7 +19,7 @@ def main(argv: list[str] | None = None) -> int:
     evaluation_client.add_command(commands)
     from . import http_master
     http_master.add_command(commands)
-    for operation in ("provision", "serve", "adopt-terminal", "adopt-snapshot-batches"):
+    for operation in ("provision", "serve", "adopt-terminal", "adopt-snapshot-batches", "retire-stale-reminders"):
         command = commands.add_parser(operation)
         command.add_argument("--config", type=Path, required=True)
     health = commands.add_parser("ready", help="Read bounded-age passive local readiness")
@@ -52,6 +52,20 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(config, LocalHostConfig):
                 raise ValueError("snapshot batch transition requires the local repository profile")
             adopt_batches(config)
+        elif args.command == "retire-stale-reminders":
+            import time
+            from agent_pull_requests.repository_stale_reminders import retire as retire_stale
+            from single_instance_lease import SingleInstance
+            from .local_config import LocalHostConfig
+            if not isinstance(config, LocalHostConfig) or not config.stale_reminders_storage:
+                raise ValueError("retire-stale-reminders requires a local profile with stale_reminders_storage")
+            store = config.store()
+            with SingleInstance(config.root, service="agent-pull-requests-watch"):
+                retire_stale(
+                    store,
+                    lifecycle_checkpoint=lambda: None,
+                    expires_at=int(time.time()) + config.operation_seconds,
+                )
         elif args.command == "adopt-terminal":
             from .config import HostConfig
             from .terminal_transition import adopt

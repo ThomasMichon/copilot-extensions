@@ -716,7 +716,7 @@ def test_review_hardening_not_before_truncation_authority_ado_and_bot_shadowing(
     assert due_by_pr[40]["action"] == "re_request_review"
     first_conflict_id = due_by_pr[41]["waiting_review_id"]
     first_conflict_since = due_by_pr[41]["waiting_since"]
-    assert first_conflict_id.startswith(f"conflict:{head1[:12]}:")
+    assert first_conflict_id == f"conflict:{head1[:12]}"
 
     # Base-only update while conflict remains unresolved preserves waiting_since and identity!
     now_box[0] += 3600
@@ -732,29 +732,46 @@ def test_review_hardening_not_before_truncation_authority_ado_and_bot_shadowing(
     assert row_base_only["waiting_since"] == first_conflict_since
     assert row_base_only["waiting_review_id"] == first_conflict_id
 
-    # Resolving conflict (mergeable=True) and re-introducing it on a later day starts a new period!
-    now_box[0] += 10
-    _observe_prs(
-        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "base_sha": "e" * 40, "mergeable": True}],
-        now=int(now_box[0]),
+    # Simultaneous loss of BOTH cache and ledger on a later UTC day still matches the forge marker!
+    forge_comments_41: list[dict[str, Any]] = []
+    posts_41 = [0]
+
+    def _conflict_forge(method: str, _u: str, _h: dict[str, str], body: Any) -> tuple[int, Any]:
+        if method == "GET":
+            return 200, list(forge_comments_41)
+        posts_41[0] += 1
+        row = {"id": 900 + posts_41[0], "body": body["body"], "user": {"login": "bot"}, "html_url": "https://github.com/owner/repo/pull/41#issuecomment-901"}
+        forge_comments_41.append(row)
+        return 201, row
+
+    conflict_cfg = StaleReminderTargetConfig(
+        policy=StaleReminderPolicy(thresholds=(("1d", 86_400),), actions=("rebase",), not_before=base - 60),
+        comments=CommentWriteConfig(enabled=True, dry_run=False, credential_command=(sys.executable, "-c", "print('t')")),
     )
-    now_box[0] += 86_400
-    _observe_prs(
-        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "base_sha": "f" * 40, "mergeable": False}],
-        now=int(now_box[0]),
+    runner_before_loss = StaleReminderRunner(
+        projection,
+        {identity.key: conflict_cfg},
+        comment_client_factory=lambda c: ForgeCommentClient(c, token_provider=lambda _a, _t: "tok", opener=_FakeOpener(_conflict_forge)),
     )
+    assert runner_before_loss.process_cycle(expires_at=int(now_box[0]) + 1000)["posted"] == 1
+    assert posts_41[0] == 1
+
+    # Wipe BOTH watch-replay.json AND stale-reminders.json and rebuild 3 UTC days later!
+    rebuilt_dir = tmp_path / "rebuilt"
+    rebuilt_dir.mkdir()
+    now_box[0] += 3 * 86_400
+    _s2, _id2, proj2, _subs2 = _provision(rebuilt_dir, now_box)
+    _observe_prs(proj2, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "mergeable": False}], now=int(now_box[0]))
     now_box[0] += 2 * 86_400
-    _observe_prs(
-        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "base_sha": "f" * 40, "mergeable": False}],
-        now=int(now_box[0]),
+    _observe_prs(proj2, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "mergeable": False}], now=int(now_box[0]))
+    runner_after_loss = StaleReminderRunner(
+        proj2,
+        {identity.key: conflict_cfg},
+        comment_client_factory=lambda c: ForgeCommentClient(c, token_provider=lambda _a, _t: "tok", opener=_FakeOpener(_conflict_forge)),
     )
-    res2 = subs.execute(
-        identity.key, "c", "stale-reminders", {"thresholds": ["1d"]},
-        expires_at=int(now_box[0]) + 1000,
-    )
-    second_conflict = {row["pr"]: row for row in res2["due"]}[41]
-    assert second_conflict["waiting_review_id"] != first_conflict_id
-    assert second_conflict["waiting_since"] > first_conflict_since
+    after_both_lost = runner_after_loss.process_cycle(expires_at=int(now_box[0]) + 1000)
+    assert after_both_lost["posted"] == 0 and after_both_lost["already_present"] == 1
+    assert posts_41[0] == 1
 
 
 def test_storage_compatibility_adoption_rollback_trickle_deadline_and_expiry_ledger(
