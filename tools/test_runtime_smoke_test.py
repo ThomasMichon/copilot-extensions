@@ -1218,6 +1218,44 @@ def test_picker_tui_probe_strips_agent_session_id_from_probe_env(
     assert all("COPILOT_AGENT_SESSION_ID" not in e for e in seen_envs)
 
 
+def test_bridge_and_live_sessions_gives_cold_list_45s_cap_bounded_by_deadline(
+    tmp_path: Path, monkeypatch: Any,
+) -> None:
+    bin_dir = tmp_path / "bin"
+    _make_stub(bin_dir, "agent-bridge", "pass\n")
+    env = _test_env(tmp_path, bin_dir)
+    env["PATH"] = str(bin_dir)
+
+    list_timeouts: list[float] = []
+
+    def fake_run(argv: Any, **kwargs: Any) -> tuple[int | None, str, str, str | None]:
+        parts = [str(p) for p in argv]
+        if "status" in parts:
+            return 0, json.dumps({"status": "ok", "ready": True}), "", None
+        if "list" in parts and "--all-projects" in parts:
+            list_timeouts.append(float(kwargs["timeout"]))
+            return 0, json.dumps({"version": 1, "bridges": []}), "", None
+        return 0, "", "", None
+
+    monkeypatch.setattr(mod._probes, "run_cmd", fake_run)
+    monkeypatch.setattr(mod._probes, "resolve_anchor", lambda *_a, **_kw: tmp_path)
+    monkeypatch.setattr(mod._probes, "list_local_wt_mux_sessions", lambda *_a, **_kw: ([], None))
+
+    res_long = mod.check_bridge_and_live_sessions(
+        env=env, project="demo", deadline=time.monotonic() + 120.0, expected_commands=["agent-bridge"],
+    )
+    assert res_long.status == "pass", res_long.summary
+    assert len(list_timeouts) == 1 and 44.0 <= list_timeouts[0] <= 45.0
+
+    # Still strictly bounded by a shorter overall remaining deadline.
+    res_short = mod.check_bridge_and_live_sessions(
+        env=env, project="demo", deadline=time.monotonic() + 12.0, expected_commands=["agent-bridge"],
+    )
+    assert res_short.status == "pass", res_short.summary
+    assert len(list_timeouts) == 2 and list_timeouts[1] <= 12.0
+
+
+
 
 
 
