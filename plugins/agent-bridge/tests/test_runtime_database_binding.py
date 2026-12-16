@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -18,6 +19,7 @@ from zdd.private_receiver import Operation
 from agent_bridge.app import create_app
 from agent_bridge.db import Database
 from agent_bridge.db_adoption import open_existing_writable
+from agent_bridge.db_runtime_binding import verify_database_binding
 from agent_bridge.effective_runtime import RuntimeOrigins, ServingRuntimeCapture
 from agent_bridge.runtime_controls import RuntimeControls
 from agent_bridge.runtime_restore import restore_runtime
@@ -206,3 +208,25 @@ def test_private_restoration_does_not_create_uncaptured_current_registry(
     assert type(manager) is SessionManager
     assert manager.effective_runtime_settings() == app.state.session_manager.effective_runtime_settings()
     assert not registry_path.exists()
+
+
+def test_repeated_binding_checks_do_bounded_metadata_work_without_reopening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    db = Database(tmp_path / "actual.db")
+    connection = db._local.conn
+    statements: list[str] = []
+    connection.set_trace_callback(statements.append)
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(
+                sqlite3, "connect",
+                lambda *_args, **_kwargs: pytest.fail("binding check reopened a database"),
+            )
+            for _ in range(3):
+                verify_database_binding(db)
+        assert len(statements) == 6
+        assert all(statement.lstrip().upper().startswith("PRAGMA ") for statement in statements)
+    finally:
+        connection.set_trace_callback(None)
+        db.close()
