@@ -877,7 +877,7 @@ class _SessionHostLaunchFenceMixin:
 
     async def _reap_remote_launch(
         self, session: Any, rec: Any, *, kind: str = "Remote", contain_errors: bool = False,
-    ) -> None:
+    ) -> Any:
         """Commit ``rec``'s retirement, tear down its handles, then await its verified stop.
 
         An explicit stop's or end's reap follows :meth:`_retire_before_owned_spawn`'s
@@ -890,10 +890,9 @@ class _SessionHostLaunchFenceMixin:
         obligation, so a later resume or startup finishes the retirement
         rather than adopting the launch. An unverified reap also marks the
         session failed -- fenced to ``rec`` -- and raises
-        :class:`RemoteHostRecoveryPendingError`; a confirmed one leaves
-        retiring the record (with :meth:`_retire_reaped_record`) to the
-        caller. A launch without an endpoint has nothing to stop and is left
-        to the caller's retirement at once (as :meth:`_reap_host_record` does).
+        :class:`RemoteHostRecoveryPendingError`; a confirmed one returns the
+        marked record for the caller's :meth:`_retire_reaped_record`. A launch
+        without an endpoint has nothing to stop and returns ``rec`` at once.
         """
         self = cast("SessionManager", self)
         sid = rec.session_id
@@ -906,7 +905,7 @@ class _SessionHostLaunchFenceMixin:
             apply=lambda: self._detach_launch_handles(sid, *handles),
         )
         if not endpoint:
-            return
+            return rec
         try:
             confirmed = await self._remote_reap(marked, endpoint)
         except Exception as exc:
@@ -934,6 +933,7 @@ class _SessionHostLaunchFenceMixin:
                 f"retained session {sid} and target ownership"
             )
         self._retirement_book().forget(marked)  # a background retry is no longer needed
+        return marked
 
 
 def _marked_retiring(rec: Any) -> Any:

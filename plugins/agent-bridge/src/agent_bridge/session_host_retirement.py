@@ -322,6 +322,46 @@ class _RemoteRetirementMixin:
         self._stop_retiring_handles(rec, current)
         return True
 
+    async def _admit_lifecycle_launch(self, session_id: str, *, strict: bool = True) -> Any:
+        """Strictly read ``session_id``'s launch before an idle reap or explicit end.
+
+        When ``strict`` is ``True`` (idle reap and explicit end), reads the
+        durable index under its cross-process lock rather than trusting this
+        daemon's in-memory cache (:meth:`HostIndex.get`). An unreadable or
+        locked index raises :class:`LaunchFencePendingError` so the session,
+        handles and target locks stay retained and no far-side stop is sent. If
+        this daemon's cache held a launch that another writer has since replaced,
+        re-adopted (including clearing ``retiring`` on the same launch identity)
+        or claimed for another generation, raises :class:`LaunchFencePendingError`
+        (``superseded``) before teardown.
+        """
+        self = cast("SessionManager", self)
+        from .session_host_launch_fence import LaunchFencePendingError
+
+        index = self._host_index
+        if index is None:
+            return None
+        cached = index.get(session_id)
+        if not strict:
+            return cached
+        current = await self._admitted_record_off_loop(session_id)
+        if current is None:
+            return None
+        owner = getattr(self, "_generation_id", "") or ""
+        if cached is not None:
+            if (
+                launch_identity(current) != launch_identity(cached)
+                or (is_retiring(cached) and not is_retiring(current))
+                or (
+                    current.owner_generation
+                    and current.owner_generation not in {cached.owner_generation, owner}
+                )
+            ):
+                raise LaunchFencePendingError(session_id, "superseded", standing=current)
+        elif current.owner_generation and current.owner_generation != owner:
+            raise LaunchFencePendingError(session_id, "superseded", standing=current)
+        return current
+
     def _stop_retiring_handles(self, rec: Any, current: Any) -> None:
         """Tear down this daemon's forward and relays for ``rec``'s retiring launch.
 

@@ -526,6 +526,12 @@ class HostIndex(_IndexCache):
         if adopter and adopter not in {getattr(expected, "owner_generation", ""), owner}:
             # Adopted by another generation since ``expected`` was read.
             raise HostIndexFenceError("superseded", current)
+        if (
+            expected is not None and is_retiring(expected)
+            and current is not None and not is_retiring(current)
+        ):
+            # Another writer re-adopted this launch with its retiring marker cleared.
+            raise HostIndexFenceError("superseded", current)
         if replacement is not None and is_retiring(current) and not is_retiring(replacement):
             # A committed reap decision is final: a writer that read the launch
             # before it was marked (a recovery rebuilding the same identity)

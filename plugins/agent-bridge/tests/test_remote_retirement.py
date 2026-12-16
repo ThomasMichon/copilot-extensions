@@ -1009,3 +1009,151 @@ async def test_a_confirmed_stop_or_end_leaves_the_marked_record_to_its_caller(
 
     assert manager._host_index.get("s1") is None
     assert settled == ["caller"] and manager.released == ["s1"]
+
+
+async def _run_lifecycle_reap(manager: Any, entry: str) -> None:
+    if entry == "idle_reap":
+        await manager.stop_session("s1", reap_host=True)
+    else:
+        await manager.end_session("s1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["idle_reap", "end_session"])
+@pytest.mark.parametrize("fresh", ["same_launch", "rebuilt", "claimed", "unchanged"])
+async def test_idle_reap_and_end_read_durably_and_never_stop_a_readopted_host(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    entry: str, fresh: str,
+) -> None:
+    """#15688: both lifecycle paths read strictly from disk before tearing down or stopping."""
+    import time
+    from agent_bridge.session_status import SessionStatus
+
+    events: list[str] = []
+    session = _session(manager)
+    session.status = SessionStatus.IDLE
+    session.background_recovery_enabled = True
+    manager._db.create_session("s1", "one", None, "/w", "codespace", "idle", time.time())
+    forward, relay = _install_handles(manager, events, "old")
+    # Also attach a stubbed async relay.stop for end_session's handle stop.
+    relay.stop = AsyncMock(side_effect=lambda: events.append("old-relay-stop"))
+    quiesced: list[str] = []
+
+    async def fake_quiesce(sess: Any, **_kwargs: Any) -> bool:
+        quiesced.append(sess.session_id)
+        return False
+
+    monkeypatch.setattr(manager, "_quiesce_session", fake_quiesce)
+    initial = _retiring(_record()) if fresh == "same_launch" else _record()
+    manager._host_index.register(initial)
+    if fresh == "same_launch":
+        expected_durable = _record()
+        _other_writer(manager).register(expected_durable)
+    elif fresh == "rebuilt":
+        expected_durable = _record(created_at=2000.0)
+        _other_writer(manager).register(expected_durable)
+    elif fresh == "claimed":
+        expected_durable = _other_writer(manager).claim(
+            "s1", generation="gen-other", owner_pid=999999, pid_alive=lambda _p: False,
+        )
+    else:
+        expected_durable = initial
+
+    assert manager._host_index.get("s1") == initial  # cache has not seen the other writer
+
+    if fresh == "unchanged":
+        await _run_lifecycle_reap(manager, entry)
+        assert len(far_side["commands"]) == 1 and _nonce_of(far_side["commands"][0])
+        assert _other_writer(manager).get("s1") is None
+        if entry == "idle_reap":
+            assert session.status is SessionStatus.STOPPED
+        else:
+            assert "s1" not in manager._sessions
+        return
+
+    with pytest.raises(LaunchFencePendingError):
+        await _run_lifecycle_reap(manager, entry)
+
+    assert far_side["commands"] == []
+    assert quiesced == []
+    assert events == []
+    assert manager._forwards["s1"] is forward and manager._relays["s1"] == [relay]
+    assert manager._sessions.get("s1") is session
+    assert session.status is SessionStatus.IDLE
+    assert session.background_recovery_enabled is True
+    assert _other_writer(manager).get("s1") == expected_durable
+    assert manager.released == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["idle_reap", "end_session"])
+async def test_idle_reap_and_end_refuse_same_launch_readoption_during_quiesce(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    """A same-launch re-adoption (clearing retiring) during quiesce never stops the Host."""
+    import time
+    from agent_bridge.session_status import SessionStatus
+
+    session = _session(manager)
+    session.status = SessionStatus.IDLE
+    manager._db.create_session("s1", "one", None, "/w", "codespace", "idle", time.time())
+    old = _retiring(_record())
+    readopted = _record()
+    manager._host_index.register(old)
+
+    async def quiesce_then_readopt(_sess: Any, **_kwargs: Any) -> bool:
+        _other_writer(manager).register(readopted)
+        return False
+
+    monkeypatch.setattr(manager, "_quiesce_session", quiesce_then_readopt)
+
+    with pytest.raises(LaunchFencePendingError):
+        await _run_lifecycle_reap(manager, entry)
+
+    assert far_side["commands"] == []
+    assert manager._sessions.get("s1") is session
+    assert session.status is SessionStatus.IDLE
+    assert _other_writer(manager).get("s1") == readopted
+    assert manager.released == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["idle_reap", "end_session"])
+async def test_idle_reap_and_end_retain_state_when_durable_index_is_unreadable(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    """Unreadable durable index stays pending before teardown even with a cached record."""
+    import time
+    from agent_bridge.session_status import SessionStatus
+
+    events: list[str] = []
+    session = _session(manager)
+    session.status = SessionStatus.IDLE
+    session.background_recovery_enabled = True
+    manager._db.create_session("s1", "one", None, "/w", "codespace", "idle", time.time())
+    forward, relay = _install_handles(manager, events, "old")
+    relay.stop = AsyncMock(side_effect=lambda: events.append("old-relay-stop"))
+    quiesced: list[str] = []
+
+    async def fake_quiesce(sess: Any, **_kwargs: Any) -> bool:
+        quiesced.append(sess.session_id)
+        return False
+
+    monkeypatch.setattr(manager, "_quiesce_session", fake_quiesce)
+    rec = _record()
+    manager._host_index.register(rec)
+    manager._host_index._path.write_text("{corrupt", encoding="utf-8")
+    assert manager._host_index.get("s1") == rec  # cache still looks valid
+
+    with pytest.raises(LaunchFencePendingError):
+        await _run_lifecycle_reap(manager, entry)
+
+    assert far_side["commands"] == []
+    assert quiesced == []
+    assert events == []
+    assert manager._forwards["s1"] is forward and manager._relays["s1"] == [relay]
+    assert manager._sessions.get("s1") is session
+    assert session.status is SessionStatus.IDLE
+    assert session.background_recovery_enabled is True
+    assert manager.released == []
+
