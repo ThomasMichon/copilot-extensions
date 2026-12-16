@@ -33,6 +33,13 @@ _DISALLOWED_EXECUTABLES = frozenset({
 })
 _WINDOWS_HOME_VARS = ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH")
 _POSIX_HOME_VARS = ("HOME",)
+_WINDOWS_CANONICAL_VARS = frozenset({
+    *_WINDOWS_HOME_VARS,
+    "COPILOT_HOME",
+    "COPILOT_MODEL",
+    "COPILOT_OFFLINE",
+    "COPILOT_PROVIDER_BASE_URL",
+})
 _WAIT_TIMEOUT = 0x00000102
 
 
@@ -45,6 +52,17 @@ class NativePreferenceDeclaration:
     user: str
     executable: str
     mode: str = "defaults"
+
+
+@dataclass(frozen=True)
+class NativeLaunchSnapshot:
+    """Pre-spawn validated image, workspace, target digest, and normalized env."""
+
+    declared_image: Path
+    workspace: Path
+    declared_id: tuple[str, str]
+    target_digest: str
+    normalized_env: dict[str, str] | None
 
 
 def _clean_text(value: Any) -> str | None:
@@ -86,6 +104,13 @@ def _check_direct_image(raw: str) -> Path:
         suffix = path.suffix.casefold()
         if suffix in _DISALLOWED_EXTENSIONS or name in _DISALLOWED_EXECUTABLES:
             raise ValueError("native preference authority refuses shell, batch, or carrier launchers")
+    try:
+        with resolved.open("rb") as handle:
+            magic = handle.read(2)
+    except OSError as exc:
+        raise ValueError("native preference executable cannot be inspected") from exc
+    if magic == b"#!":
+        raise ValueError("native preference authority refuses shebang script wrappers")
     return resolved
 
 
@@ -103,9 +128,7 @@ def validate_declaration(declaration: NativePreferenceDeclaration) -> Path:
     return _check_direct_image(declaration.executable)
 
 
-def native_target_digest(declaration: NativePreferenceDeclaration) -> str:
-    """Deterministic digest binding platform, execution space, user, and resolved image."""
-    resolved = validate_declaration(declaration)
+def _target_digest_for_resolved(declaration: NativePreferenceDeclaration, resolved: Path) -> str:
     payload = {
         "platform": declaration.platform,
         "space": declaration.space.strip(),
@@ -115,9 +138,34 @@ def native_target_digest(declaration: NativePreferenceDeclaration) -> str:
     return _sha256_text(json.dumps(payload, sort_keys=True, separators=(",", ":")))
 
 
-def _effective_copilot_home(env: dict[str, str] | None) -> Path:
-    effective = {**os.environ, **(env or {})}
-    override = effective.get("COPILOT_HOME", "").strip()
+def native_target_digest(declaration: NativePreferenceDeclaration) -> str:
+    """Deterministic digest binding platform, execution space, user, and resolved image."""
+    return _target_digest_for_resolved(declaration, validate_declaration(declaration))
+
+
+def _normalize_windows_env(env: dict[str, str] | None) -> dict[str, str] | None:
+    if env is None:
+        return None
+    seen: dict[str, str] = {}
+    normalized: dict[str, str] = {}
+    for key, value in env.items():
+        folded = key.upper()
+        if folded in seen:
+            raise ValueError(f"native preference launch refuses case-colliding env keys: {key}")
+        seen[folded] = key
+        canonical = folded if folded in _WINDOWS_CANONICAL_VARS else key
+        normalized[canonical] = value
+    return normalized
+
+
+def _effective_copilot_home(env: dict[str, str] | None, *, platform: str) -> Path:
+    if platform == "windows":
+        ambient = {key.upper(): value for key, value in os.environ.items()}
+        overlay = {key.upper(): value for key, value in (env or {}).items()}
+        override = {**ambient, **overlay}.get("COPILOT_HOME", "").strip()
+    else:
+        effective = {**os.environ, **(env or {})}
+        override = effective.get("COPILOT_HOME", "").strip()
     if override and os.path.isabs(override):
         return Path(override)
     return Path.home() / ".copilot"
@@ -134,8 +182,8 @@ def validate_native_launch(
     argv: list[str],
     env: dict[str, str] | None,
     cwd: str | None,
-) -> tuple[Path, Path, tuple[str, str]]:
-    """Fail closed before process creation on unsupported or mismatched inputs."""
+) -> NativeLaunchSnapshot:
+    """Fail closed before process creation and capture the pre-spawn snapshot."""
     declared_image = validate_declaration(declaration)
     if not isinstance(argv, list) or not argv or not isinstance(argv[0], str):
         raise ValueError("native preference launch requires a direct command argv")
@@ -148,11 +196,24 @@ def validate_native_launch(
     workspace = Path(cwd)
     if not workspace.is_absolute() or not workspace.is_dir():
         raise ValueError("native preference launch workspace must be an existing absolute directory")
-    provided = env or {}
-    home_vars = _WINDOWS_HOME_VARS if declaration.platform == "windows" else _POSIX_HOME_VARS
-    if any(key in provided and provided[key] != os.environ.get(key) for key in home_vars):
-        raise ValueError("native preference launch refuses caller home environment overrides")
-    return declared_image, workspace.resolve(), declared_id
+    if declaration.platform == "windows":
+        normalized_env = _normalize_windows_env(env)
+        ambient = {key.upper(): value for key, value in os.environ.items()}
+        provided = normalized_env or {}
+        if any(key in provided and provided[key] != ambient.get(key) for key in _WINDOWS_HOME_VARS):
+            raise ValueError("native preference launch refuses caller home environment overrides")
+    else:
+        normalized_env = dict(env) if env is not None else None
+        provided = normalized_env or {}
+        if any(key in provided and provided[key] != os.environ.get(key) for key in _POSIX_HOME_VARS):
+            raise ValueError("native preference launch refuses caller home environment overrides")
+    return NativeLaunchSnapshot(
+        declared_image=declared_image,
+        workspace=workspace.resolve(),
+        declared_id=declared_id,
+        target_digest=_target_digest_for_resolved(declaration, declared_image),
+        normalized_env=normalized_env,
+    )
 
 
 def _windows_token_sid_and_account(process_handle: int) -> tuple[str, set[str]]:
@@ -292,7 +353,7 @@ def _observe_windows_child(
     space = {
         "user": _sha256_text(child_sid),
         "home": _path_hash(Path.home()),
-        "settings": _path_hash(_effective_copilot_home(env)),
+        "settings": _path_hash(_effective_copilot_home(env, platform="windows")),
         "cwd": _path_hash(workspace),
     }
     return start, space
@@ -354,7 +415,7 @@ def _observe_linux_child(
         "uid": host_uid,
         "namespace": child_ns,
         "home": _path_hash(Path.home()),
-        "settings": _path_hash(_effective_copilot_home(env)),
+        "settings": _path_hash(_effective_copilot_home(env, platform="linux")),
         "cwd": _path_hash(workspace),
     }
     return start, space
@@ -366,6 +427,8 @@ def build_native_receipt(
     argv: list[str],
     env: dict[str, str] | None,
     cwd: str | None,
+    *,
+    snapshot: NativeLaunchSnapshot | None = None,
 ) -> dict[str, Any]:
     """Bind a real held direct child and seal a validated v3 preference receipt.
 
@@ -375,19 +438,24 @@ def build_native_receipt(
     from .preference_attestation import component_digest
     from .session_preferences import execution_settings
 
-    _declared_image, workspace, declared_id = validate_native_launch(declaration, argv, env, cwd)
+    bound = snapshot if snapshot is not None else validate_native_launch(declaration, argv, env, cwd)
+    effective_env = bound.normalized_env
     if declaration.platform == "windows":
-        start, space = _observe_windows_child(child, declaration, declared_id, env, workspace)
+        start, space = _observe_windows_child(
+            child, declaration, bound.declared_id, effective_env, bound.workspace,
+        )
     else:
-        start, space = _observe_linux_child(child, declaration, declared_id, env, workspace)
+        start, space = _observe_linux_child(
+            child, declaration, bound.declared_id, effective_env, bound.workspace,
+        )
     pid = int(child.pid)
-    candidate = execution_settings(argv, env, pid)
+    candidate = execution_settings(argv, effective_env, pid)
     authority = {
         "kind": CONTRACT,
         "platform": declaration.platform,
         "mode": declaration.mode,
         "digest": component_digest(),
-        "target": native_target_digest(declaration),
+        "target": bound.target_digest,
         "start": start,
         "space": space,
     }
@@ -418,11 +486,13 @@ async def spawn_native_direct(
     spawn: Callable[[list[str], str | None, dict[str, str] | None], Awaitable[Any]],
 ) -> tuple[Any, dict[str, Any]]:
     """Create a declared direct child and reap only this child on any refusal."""
-    validate_native_launch(declaration, argv, env, cwd)
+    snapshot = validate_native_launch(declaration, argv, env, cwd)
     child: Any = None
     try:
-        child = await spawn(argv, cwd, env)
-        receipt = build_native_receipt(child, declaration, argv, env, cwd)
+        child = await spawn(argv, cwd, snapshot.normalized_env)
+        receipt = build_native_receipt(
+            child, declaration, argv, snapshot.normalized_env, cwd, snapshot=snapshot,
+        )
         return child, receipt
     except BaseException:
         if child is not None:

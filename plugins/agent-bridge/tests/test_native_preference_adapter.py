@@ -261,6 +261,10 @@ async def test_windows_substituted_image_refuses_and_reaps_child(
     assert len(spawned) == 1 and spawned[0].returncode is not None
 
 
+_UNSUPPORTED_OS = sys.platform != "win32" and not sys.platform.startswith("linux")
+
+
+@pytest.mark.skipif(_UNSUPPORTED_OS, reason="Native preference authority supports Windows and Linux only")
 @pytest.mark.parametrize("bad_name", ["wrapper.bat", "wrapper.cmd", "wrapper.ps1", "wsl.exe", "cmd.exe"])
 @pytest.mark.asyncio
 async def test_shell_batch_and_carrier_launchers_refuse_before_spawn(
@@ -278,6 +282,22 @@ async def test_shell_batch_and_carrier_launchers_refuse_before_spawn(
     spawn.assert_not_awaited()
 
 
+@pytest.mark.skipif(_UNSUPPORTED_OS, reason="Native preference authority supports Windows and Linux only")
+@pytest.mark.asyncio
+async def test_extensionless_shebang_wrapper_refuses_before_spawn(tmp_path: Path) -> None:
+    wrapper = tmp_path / "copilot-wrapper"
+    wrapper.write_bytes(b"#!/bin/sh\nexec /bin/true\n")
+    platform = "windows" if sys.platform == "win32" else "linux"
+    declaration = n.NativePreferenceDeclaration(
+        platform=platform, space="space", user="user", executable=str(wrapper),
+    )
+    spawn = AsyncMock()
+    with pytest.raises(ValueError, match="shebang script wrappers"):
+        await n.spawn_native_direct(declaration, [str(wrapper)], str(tmp_path), None, spawn)
+    spawn.assert_not_awaited()
+
+
+@pytest.mark.skipif(_UNSUPPORTED_OS, reason="Native preference authority supports Windows and Linux only")
 @pytest.mark.asyncio
 async def test_home_override_and_wrong_platform_refuse_before_spawn(tmp_path: Path) -> None:
     executable = str(Path(sys.executable).resolve())
@@ -300,6 +320,125 @@ async def test_home_override_and_wrong_platform_refuse_before_spawn(tmp_path: Pa
             [executable], str(tmp_path), {home_key: str(tmp_path / "spoof")}, spawn,
         )
     spawn.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_unsupported_os_refuses_before_spawn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    executable = str(Path(sys.executable).resolve())
+    monkeypatch.setattr(sys, "platform", "darwin")
+    spawn = AsyncMock()
+    with pytest.raises(ValueError, match="requires Windows or Linux"):
+        await n.spawn_native_direct(
+            n.NativePreferenceDeclaration(
+                platform="linux", space="space", user="user", executable=executable,
+            ),
+            [executable], str(tmp_path), None, spawn,
+        )
+    spawn.assert_not_awaited()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows case-insensitive env normalization")
+@pytest.mark.asyncio
+async def test_windows_mixed_case_env_normalization_and_collision_refusal(
+    tmp_path: Path,
+) -> None:
+    target_copilot = _write_settings(
+        tmp_path / "target-copilot", {"model": "mixed-case-model", "effortLevel": "low"},
+    )
+    executable = str(Path(sys.executable).resolve())
+    declaration = n.NativePreferenceDeclaration(
+        platform="windows",
+        space="windows-native-fixture",
+        user=getpass.getuser(),
+        executable=executable,
+        mode="defaults",
+    )
+    spawn = AsyncMock()
+    with pytest.raises(ValueError, match="home environment overrides"):
+        await n.spawn_native_direct(
+            declaration, [executable], str(tmp_path), {"UserProfile": str(tmp_path / "spoof")}, spawn,
+        )
+    with pytest.raises(ValueError, match="case-colliding"):
+        await n.spawn_native_direct(
+            declaration,
+            [executable],
+            str(tmp_path),
+            {"COPILOT_HOME": str(target_copilot), "copilot_home": str(tmp_path / "other")},
+            spawn,
+        )
+    spawn.assert_not_awaited()
+
+    seen_env: list[dict[str, str] | None] = []
+
+    async def recording_spawn(
+        argv: list[str], cwd: str | None, env: dict[str, str] | None,
+    ) -> asyncio.subprocess.Process:
+        seen_env.append(env)
+        return await _spawn_inert(argv, cwd, env)
+
+    child, receipt = await n.spawn_native_direct(
+        declaration,
+        [executable, "-c", "import time; time.sleep(30)"],
+        str(tmp_path),
+        {"copilot_home": str(target_copilot)},
+        recording_spawn,
+    )
+    try:
+        assert seen_env == [{"COPILOT_HOME": str(target_copilot)}]
+        assert receipt["values"] == {"model": "mixed-case-model", "reasoning_effort": "low"}
+        assert receipt["authority"]["space"]["settings"] == n._path_hash(target_copilot)
+    finally:
+        child.kill()
+        await child.wait()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Real Windows pre-spawn snapshot binding")
+@pytest.mark.asyncio
+async def test_windows_executable_replacement_during_spawn_refuses_and_reaps(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    target_copilot = _write_settings(
+        tmp_path / "target-copilot", {"model": "target-model", "effortLevel": "medium"},
+    )
+    executable = str(Path(sys.executable).resolve())
+    declaration = n.NativePreferenceDeclaration(
+        platform="windows",
+        space="windows-native-fixture",
+        user=getpass.getuser(),
+        executable=executable,
+        mode="defaults",
+    )
+    replaced = False
+    original_identity = n._file_identity
+
+    def replacing_identity(path: Path) -> tuple[str, str]:
+        if replaced and path.resolve() == Path(executable):
+            return ("replaced-vol", "replaced-id")
+        return original_identity(path)
+
+    monkeypatch.setattr(n, "_file_identity", replacing_identity)
+    spawned: list[asyncio.subprocess.Process] = []
+
+    async def spawn_with_replacement(
+        argv: list[str], cwd: str | None, env: dict[str, str] | None,
+    ) -> asyncio.subprocess.Process:
+        nonlocal replaced
+        proc = await _spawn_inert(argv, cwd, env)
+        spawned.append(proc)
+        replaced = True
+        return proc
+
+    with pytest.raises(ValueError, match="declared executable"):
+        await n.spawn_native_direct(
+            declaration,
+            [executable, "-c", "import time; time.sleep(30)"],
+            str(tmp_path),
+            {"COPILOT_HOME": str(target_copilot)},
+            spawn_with_replacement,
+        )
+    assert len(spawned) == 1 and spawned[0].returncode is not None
 
 
 def test_linux_native_adapter_binds_uid_namespace_and_executable_identity(
