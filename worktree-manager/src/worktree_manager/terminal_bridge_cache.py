@@ -583,6 +583,7 @@ def watch_title_cache(
     auto_open: bool = False,
     include_remote: bool = False,
     close_cooldown_s: float = DEFAULT_CLOSE_COOLDOWN_S,
+    pane_probe_interval_s: float | None = None,
     terminal_caller: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Run the reusable single-process title-cache publisher (and optional reactive tab auto-opener)."""
@@ -612,6 +613,11 @@ def watch_title_cache(
     sync_retry_backoff = min(periodic_interval, 1.0)
     sync_next_retry_at = 0.0
     title_sync_interval = max(30.0, periodic_interval)
+    pane_probe_interval = (
+        max(0.05, float(pane_probe_interval_s))
+        if pane_probe_interval_s is not None
+        else max(30.0, periodic_interval)
+    )
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
     mirror_feed: _PersistentFeedClient | None = None
     if include_remote:
@@ -671,7 +677,12 @@ def watch_title_cache(
                     )
                     next_cd = terminal_state.get("next_cooldown_expiry")
                     cooldown_due = isinstance(next_cd, (int, float)) and now_mono >= next_cd
-                    if mux_changed or title_sync_due or reprobe_due or retry_due or cooldown_due:
+                    pane_probe_due = (
+                        bool(terminal_state["available"])
+                        and bool(last_open_targets)
+                        and (now_mono - last_auto_open_checked_at) >= pane_probe_interval
+                    )
+                    if mux_changed or title_sync_due or reprobe_due or retry_due or cooldown_due or pane_probe_due:
                         bound_home = effective_home
 
                         def _default_term_caller(payload: dict[str, Any]) -> dict[str, Any]:

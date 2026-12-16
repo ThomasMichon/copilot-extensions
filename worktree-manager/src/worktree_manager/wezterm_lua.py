@@ -468,17 +468,13 @@ local function tab_sort_rank(tab, orig_idx)
   local origin = uv and uv.WT_ORIGIN
   if origin and #origin > 0 then
     local r = LIVE_ORDER_RANK[string.lower(origin) .. "::" .. wt_id]
-    if r then
-      return r
-    end
+    return r or (100000 + orig_idx)
   end
   local badge = (uv and uv.WT_MACHINE and #uv.WT_MACHINE > 0 and string.lower(uv.WT_MACHINE))
     or extract_badge(tab_title)
   if badge and #badge > 0 then
     local r = LIVE_ORDER_RANK["badge::" .. badge .. "::" .. wt_id]
-    if r then
-      return r
-    end
+    return r or (100000 + orig_idx)
   end
   if LIVE_ORDER_RANK[wt_id] then
     return LIVE_ORDER_RANK[wt_id]

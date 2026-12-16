@@ -2883,20 +2883,28 @@ def test_cli_only_grouping_age_sort_dedup_focus_cooldown_if_active_and_startup_t
     all_entries = [e_remote_b, e_local_new, e_local_acp, e_remote_a, e_local_old, e_final]
 
     # 1. plan_tab_reconcile excludes ACP, groups by machine+env then sorts by age,
-    #    closes ONLY clear duplicates of active CLI agents (keeping focused pane),
-    #    and never closes non-agent tabs or FINAL tabs.
-    panes = [
+    #    closes ONLY confirmed duplicate single-pane agent tabs on distinct tab_ids,
+    #    and preserves same-tab splits, cwd-only ordinary shells, non-agent tabs, and FINAL tabs.
+    panes: list[dict[str, Any]] = [
         {"pane_id": 1, "tab_id": 1, "window_id": 0, "is_active": True, "worktree_id": None, "tab_title": "pwsh.exe"},
-        {"pane_id": 10, "tab_id": 10, "window_id": 0, "is_active": True, "is_focused": False, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
-        {"pane_id": 11, "tab_id": 11, "window_id": 0, "is_active": True, "is_focused": True, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
+        {"pane_id": 10, "tab_id": 10, "window_id": 0, "is_active": True, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
+        {"pane_id": 11, "tab_id": 11, "window_id": 0, "is_active": True, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
+        # Same-tab split on tab_id=12 -> must NEVER be closed!
+        {"pane_id": 12, "tab_id": 12, "window_id": 0, "is_active": True, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
+        {"pane_id": 13, "tab_id": 12, "window_id": 0, "is_active": False, "worktree_id": None, "tab_title": "pwsh.exe"},
+        # Ordinary shell inferred only from cwd (empty tab_title, no origin_env_id/WT_ID) -> must NEVER be closed!
+        {"pane_id": 14, "tab_id": 14, "window_id": 0, "is_active": True, "worktree_id": "older-cli-11aa", "tab_title": ""},
         {"pane_id": 20, "tab_id": 20, "window_id": 0, "is_active": True, "worktree_id": "done-wt-66ff", "tab_title": e_final["tab_title"]},
     ]
-    plan = terminal_bridge.plan_tab_reconcile(all_entries, panes, include_remote=True)
+    plan = terminal_bridge.plan_tab_reconcile(
+        all_entries, panes, include_remote=True, focused_pane_ids={11},
+    )
     # ACP entry must NOT be opened; remaining CLI agents open in grouped (dev/win, node-a/wsl, node-b/lin) + age order.
     assert [x["worktree_id"] for x in plan.open_background_mux] == [
         "newer-cli-22bb", "rem-wsl-55ee", "rem-old-44dd",
     ]
-    # Duplicate active CLI tab closes unfocused pane 10, keeping focused pane 11; non-agent pane 1 & FINAL pane 20 untouched.
+    # Duplicate active CLI tab closes ONLY unfocused single-pane confirmed tab 10 (keeping focused tab 11);
+    # split tab 12 (panes 12/13), cwd-only shell pane 14, non-agent pane 1, and FINAL pane 20 are untouched.
     assert len(plan.close_duplicate_tabs) == 1
     assert plan.close_duplicate_tabs[0]["pane_id"] == 10
     assert plan.close_duplicate_tabs[0]["kept_pane_id"] == 11
@@ -2970,6 +2978,18 @@ def test_cli_only_grouping_age_sort_dedup_focus_cooldown_if_active_and_startup_t
     )
     assert opened_still_cd == 0
 
+    # If GUI exits during cooldown, next_cooldown_expiry clears (no 50ms busy-loop) while suppression stays recorded.
+    clock[0] = 1055.0
+    terminal_bridge_cache._sync_auto_open_tabs(
+        "demo-proj", snap_two, include_remote=False,
+        terminal_caller=lambda _p: {"ok": False, "error": {"code": "unavailable", "message": "no live WezTerm GUI socket found"}},
+        last_open_targets=last_open, user_closed_targets=user_closed,
+        terminal_state=term_state, close_cooldown_s=60.0, now_fn=lambda: clock[0],
+    )
+    assert term_state.get("available") is False
+    assert term_state.get("next_cooldown_expiry") is None
+    assert ("dev:windows", "newer-cli-22bb") in user_closed
+
     # After cooldown expires at t=1075 -> active CLI agent reloads automatically with focus restored!
     ops_log.clear()
     clock[0] = 1075.0
@@ -2982,8 +3002,74 @@ def test_cli_only_grouping_age_sort_dedup_focus_cooldown_if_active_and_startup_t
     assert ("dev:windows", "newer-cli-22bb") not in user_closed
     assert any(c.get("op") == "focus" and c.get("pane_id") == 1 for c in ops_log)
 
+    # 3b. watch_title_cache detects a terminal-side manual close even when the snapshot never changes.
+    w_clock = [2000.0]
+    w_panes: list[dict[str, Any]] = [
+        {"pane_id": 10, "tab_id": 10, "window_id": 0, "is_active": True, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]},
+    ]
+    w_opened: list[str] = []
+    w_tick = [0]
+
+    def _w_snap(_project: str, **_k: Any) -> dict[str, Any]:
+        w_tick[0] += 1
+        if w_tick[0] == 2:
+            # Operator manually closes tab between probes while snapshot stays identical.
+            w_panes.clear()
+            w_clock[0] += 15.0
+        elif w_tick[0] == 3:
+            w_clock[0] += 15.0  # still inside 40s cooldown
+        elif w_tick[0] == 4:
+            w_clock[0] += 30.0  # cooldown expired
+        return {"ok": True, "local_available": True, "mirror_available": True, "entries": [e_local_old]}
+
+    def _w_term(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload["op"] == "list":
+            return {"ok": True, "panes": list(w_panes)}
+        if payload["op"] == "open":
+            w_opened.append(str(payload.get("worktree_id") or ""))
+            w_panes.append({"pane_id": 99, "tab_id": 99, "window_id": 0, "is_active": True, "worktree_id": "older-cli-11aa", "tab_title": e_local_old["tab_title"]})
+            return {"ok": True, "pane_id": 99, "window_id": 0}
+        return {"ok": True}
+
+    class _MockFeed:
+        def __init__(self, _p: str, *, runtime_home: Path | None, action: str = "worktrees-feed") -> None:
+            self._sock: object | None = object()
+            self._runtime_home = runtime_home
+            self._action = action
+
+        def connect(self, **_k: Any) -> bool:
+            self._sock = object()
+            return True
+
+        def wait_for_commit_or_interval(self, **_k: Any) -> str:
+            return "interval"
+
+        def close(self) -> None:
+            self._sock = None
+
+    monkeypatch.setattr(terminal_bridge_cache, "_PersistentFeedClient", _MockFeed)
+    monkeypatch.setattr(terminal_bridge_cache, "_wait_any_feed", lambda _f, **_k: "interval")
+    monkeypatch.setattr("time.monotonic", lambda: w_clock[0])
+    w_res = terminal_bridge_cache.watch_title_cache(
+        "demo-proj", out_path=tmp_path / "unchanged-snap.json", interval_s=1.0, max_iterations=4,
+        snapshot_reader=_w_snap, sleep_fn=lambda _s, _e: None,
+        auto_open=True, include_remote=False, close_cooldown_s=40.0, pane_probe_interval_s=10.0,
+        terminal_caller=_w_term,
+    )
+    assert w_res["ok"] is True
+    assert w_opened == ["older-cli-11aa"]
+
     # 4. CLI startup-tabs returns grouped + age-sorted CLI-only tabs, and reconcile --launch --if-active
-    #    skips cold-launch when only ACP / inactive worktrees exist.
+    #    skips cold-launch when only ACP / inactive / parked-recovery worktrees exist (zero live CLI agents).
+    e_parked_only = {
+        "origin_env_id": "dev:windows", "worktree_id": "parked-wt-77aa", "machine": "dev", "env": "windows",
+        "is_local": True, "status": "active", "state": "clean", "mux_live": False, "interface": "cli",
+        "recovery_candidate": True, "startup_policy": "reopen-tab",
+        "started_at": "2026-12-13T01:00:00",
+        "tab_title": "parked-wt-77aa [dev/win] ⏸",
+        "attach_argv": ["demo-proj", "--worktree-id", "parked-wt-77aa"],
+        "parked_resume_argv": ["worktree-manager", "terminal", "parked-prompt", "--project", "demo-proj", "--worktree-id", "parked-wt-77aa"],
+    }
     monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **_k: {"ok": True, "entries": all_entries})
     rc_st = terminal_bridge_cli.main(["--json", "startup-tabs", "--project", "demo-proj", "--include-remote"])
     assert rc_st == 0
@@ -2993,7 +3079,7 @@ def test_cli_only_grouping_age_sort_dedup_focus_cooldown_if_active_and_startup_t
         "older-cli-11aa", "newer-cli-22bb", "rem-wsl-55ee", "rem-old-44dd",
     ]
 
-    monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **_k: {"ok": True, "entries": [e_local_acp, e_final]})
+    monkeypatch.setattr(terminal_bridge, "read_warm_snapshot", lambda _p, **_k: {"ok": True, "entries": [e_local_acp, e_final, e_parked_only]})
     open_attempted: list[dict[str, Any]] = []
 
     def _not_running_caller(payload: dict[str, Any], **_k: Any) -> dict[str, Any]:
@@ -3012,10 +3098,11 @@ def test_cli_only_grouping_age_sort_dedup_focus_cooldown_if_active_and_startup_t
     assert if_out["ok"] is True and if_out["launched"] is False and if_out["reason"] == "no-active-cli-agents"
     assert open_attempted == []
 
-    # 5. Lua emits focus-preserving tab sort (non-agent tabs last) and zero-blank-tab gui-startup.
+    # 5. Lua emits focus-preserving tab sort (non-agent tabs last, strict origin/badge lookup) and zero-blank-tab gui-startup.
     lua_startup = wezterm_lua.render_wezterm_bridge_lua("demo-proj", include_remote=True, restore_on_startup=True)
     assert "LIVE_ORDER_RANK" in lua_startup
     assert "local function tab_sort_rank(tab, orig_idx)" in lua_startup
+    assert "return r or (100000 + orig_idx)" in lua_startup
     assert "return 200000 + orig_idx" in lua_startup
     assert "act.MoveTab(desired_idx)" in lua_startup
     assert "orig_active_tab:activate()" in lua_startup

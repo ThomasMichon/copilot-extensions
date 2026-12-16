@@ -13,6 +13,75 @@ from . import terminal_bridge
 DEFAULT_CLOSE_COOLDOWN_S = 300.0
 
 
+def is_confirmed_agent_tab_pane(
+    pane: Mapping[str, Any],
+    wt_id: str,
+    tab_pane_counts: Mapping[tuple[int | None, int], int],
+) -> bool:
+    """True only for a single-pane tab with explicit agent identity (never splits or cwd-only shells)."""
+    tab_id = pane.get("tab_id")
+    if type(tab_id) is not int:
+        return False
+    raw_wid = pane.get("window_id")
+    wid = raw_wid if type(raw_wid) is int else None
+    if tab_pane_counts.get((wid, tab_id), 1) > 1:
+        return False
+    if str(pane.get("origin_env_id") or "").strip():
+        return True
+    raw_uv = pane.get("user_vars")
+    if isinstance(raw_uv, Mapping) and str(raw_uv.get("WT_ID") or "").strip() == wt_id:
+        return True
+    tab_title = str(pane.get("tab_title") or "").strip()
+    return bool(tab_title and wt_id in tab_title)
+
+
+def select_duplicate_agent_closes(
+    existing: Sequence[Mapping[str, Any]],
+    *,
+    wt_id: str,
+    origin_env_id: str,
+    tab_pane_counts: Mapping[tuple[int | None, int], int],
+    focused_pane_ids: set[int] | frozenset[int],
+    seen_dup_close_panes: set[int],
+) -> tuple[list[Mapping[str, Any]], list[dict[str, Any]]]:
+    """Select confirmed duplicate single-pane agent tabs across distinct ``tab_id``s to close."""
+    confirmed = [
+        p for p in existing
+        if is_confirmed_agent_tab_pane(p, wt_id, tab_pane_counts)
+    ]
+    distinct_tabs = {
+        (p.get("window_id") if type(p.get("window_id")) is int else None, p["tab_id"])
+        for p in confirmed
+    }
+    if len(distinct_tabs) <= 1:
+        return list(existing), []
+    ordered = sorted(
+        confirmed,
+        key=lambda p: (
+            0 if (p.get("is_focused") is True or p.get("pane_id") in focused_pane_ids) else 1,
+            p.get("tab_id") if type(p.get("tab_id")) is int else 10**9,
+            p.get("pane_id") if type(p.get("pane_id")) is int else 10**9,
+        ),
+    )
+    kept_pid = ordered[0].get("pane_id")
+    closed_here: set[int] = set()
+    closes: list[dict[str, Any]] = []
+    for dup in ordered[1:]:
+        dup_pid = dup.get("pane_id")
+        if type(dup_pid) is int and dup_pid != kept_pid and dup_pid not in seen_dup_close_panes:
+            seen_dup_close_panes.add(dup_pid)
+            closed_here.add(dup_pid)
+            closes.append({
+                "op": "close",
+                "pane_id": dup_pid,
+                "worktree_id": wt_id,
+                "origin_env_id": origin_env_id,
+                "kept_pane_id": kept_pid,
+                "reason": "duplicate-agent",
+            })
+    return [p for p in existing if p.get("pane_id") not in closed_here], closes
+
+
 def extract_focused_pane_id(
     panes_resp: Mapping[str, Any],
     panes: Sequence[Mapping[str, Any]],
@@ -112,7 +181,7 @@ def sync_auto_open_tabs(
     user_closed_targets: dict[tuple[str, str], Any],
     terminal_state: dict[str, Any] | None = None,
     close_cooldown_s: float = DEFAULT_CLOSE_COOLDOWN_S,
-    now_fn: Callable[[], float] = time.monotonic,
+    now_fn: Callable[[], float] | None = None,
 ) -> int:
     """Auto-open tabs for active CLI agents, dedup active-agent duplicates, preserve focus, and honor close cooldown."""
     raw_entries = snapshot.get("entries")
@@ -127,16 +196,19 @@ def sync_auto_open_tabs(
     if panes_resp.get("ok") is not True or not isinstance(panes_resp.get("panes"), list):
         # Never cold-launch a terminal in the background when no terminal window is active
         # or when the active driver is open-only (unsupported-op).
+        # Clear any scheduled cooldown wakeup so a closed GUI never busy-loops while retaining
+        # user_closed_targets for when the terminal returns.
         if terminal_state is not None:
             terminal_state["available"] = False
             terminal_state["had_errors"] = False
+            terminal_state["next_cooldown_expiry"] = None
         return 0
     if terminal_state is not None:
         terminal_state["available"] = True
         terminal_state["had_errors"] = False
     panes: list[Mapping[str, Any]] = [p for p in panes_resp["panes"] if isinstance(p, Mapping)]
 
-    now_mono = now_fn()
+    now_mono = now_fn() if now_fn is not None else time.monotonic()
     cooldown = max(0.0, float(close_cooldown_s))
     dup_wt_ids, dup_tags = terminal_bridge._origin_collision_sets(entries)
     current_open: dict[tuple[str, str], bool] = {}
@@ -194,8 +266,13 @@ def sync_auto_open_tabs(
     if terminal_state is not None:
         terminal_state["next_cooldown_expiry"] = earliest_expiry
 
+    active_pane_by_window, unique_fallback_pane = extract_focused_pane_id(panes_resp, panes)
+    resolved_focused_ids: set[int] = set(active_pane_by_window.values())
+    if unique_fallback_pane is not None:
+        resolved_focused_ids.add(unique_fallback_pane)
     plan = terminal_bridge.plan_tab_reconcile(
         entries, panes, include_remote=include_remote, startup_only=False,
+        focused_pane_ids=resolved_focused_ids,
     )
     filtered_open = tuple(
         item for item in plan.open_background_mux
@@ -205,7 +282,6 @@ def sync_auto_open_tabs(
     opened_count = 0
     newly_opened: dict[tuple[str, str], bool] = {}
     if filtered_open or plan.update_titles or plan.close_duplicate_tabs:
-        active_pane_by_window, unique_fallback_pane = extract_focused_pane_id(panes_resp, panes)
         closed_dup_ids = {
             int(item["pane_id"])
             for item in plan.close_duplicate_tabs

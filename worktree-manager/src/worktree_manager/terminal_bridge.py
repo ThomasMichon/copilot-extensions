@@ -741,10 +741,17 @@ def plan_tab_reconcile(
     *,
     include_remote: bool = False,
     startup_only: bool = False,
+    focused_pane_ids: set[int] | frozenset[int] = frozenset(),
 ) -> TabReconcilePlan:
     """Compute tabs to open (background mux + parked recovery) and titles to sync."""
     panes_by_wt: dict[str, list[Mapping[str, Any]]] = {}
+    tab_pane_counts: dict[tuple[int | None, int], int] = {}
     for pane in panes:
+        tid = pane.get("tab_id")
+        if type(tid) is int:
+            raw_wid = pane.get("window_id")
+            wid = raw_wid if type(raw_wid) is int else None
+            tab_pane_counts[(wid, tid)] = tab_pane_counts.get((wid, tid), 0) + 1
         wt_id = str(pane.get("worktree_id") or "").strip()
         if wt_id:
             panes_by_wt.setdefault(wt_id, []).append(pane)
@@ -812,33 +819,18 @@ def plan_tab_reconcile(
         cli_agent = is_cli_agent_entry(entry)
 
         if existing:
-            # Deduplicate only clearly duplicate tabs of an active CLI agent; keep the focused
-            # (or earliest) pane and never close non-agent tabs or non-duplicate tabs.
+            # Deduplicate ONLY confirmed single-pane agent tabs across distinct tab_ids;
+            # never close same-tab splits, mixed tabs, or ordinary shells inferred only by cwd.
             kept_panes = existing
             if mux_live and cli_agent and len(existing) > 1:
-                ordered = sorted(
-                    existing,
-                    key=lambda p: (
-                        0 if p.get("is_focused") is True else 1,
-                        p.get("tab_id") if type(p.get("tab_id")) is int else 10**9,
-                        p.get("pane_id") if type(p.get("pane_id")) is int else 10**9,
-                    ),
+                from .terminal_bridge_sync import select_duplicate_agent_closes
+
+                kept_panes, dup_closes = select_duplicate_agent_closes(
+                    existing, wt_id=wt_id, origin_env_id=origin_env_id,
+                    tab_pane_counts=tab_pane_counts, focused_pane_ids=focused_pane_ids,
+                    seen_dup_close_panes=seen_dup_close_panes,
                 )
-                kept_pane = ordered[0]
-                kept_pid = kept_pane.get("pane_id")
-                kept_panes = [kept_pane]
-                for dup in ordered[1:]:
-                    dup_pid = dup.get("pane_id")
-                    if type(dup_pid) is int and dup_pid != kept_pid and dup_pid not in seen_dup_close_panes:
-                        seen_dup_close_panes.add(dup_pid)
-                        close_duplicates.append({
-                            "op": "close",
-                            "pane_id": dup_pid,
-                            "worktree_id": wt_id,
-                            "origin_env_id": origin_env_id,
-                            "kept_pane_id": kept_pid,
-                            "reason": "duplicate-agent",
-                        })
+                close_duplicates.extend(dup_closes)
             for pane in kept_panes:
                 pane_id = pane.get("pane_id")
                 current_title = str(pane.get("tab_title") or "").strip()

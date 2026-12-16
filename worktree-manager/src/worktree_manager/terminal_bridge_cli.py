@@ -854,13 +854,34 @@ def main(argv: list[str]) -> int:
             as_json=as_json,
         )
         return 0
+    from . import terminal_bridge_sync
+
+    focus_by_win, focus_fallback = (
+        terminal_bridge_sync.extract_focused_pane_id(panes_resp, panes)
+        if not cold_launch and not dry_run
+        else ({}, None)
+    )
+    resolved_focused_ids: set[int] = set(focus_by_win.values())
+    if focus_fallback is not None:
+        resolved_focused_ids.add(focus_fallback)
+    raw_entries = snap.get("entries") or []
     plan = terminal_bridge.plan_tab_reconcile(
-        snap.get("entries") or [],
+        raw_entries,
         panes,
         include_remote=bool(args.include_remote),
         startup_only=bool(args.startup),
+        focused_pane_ids=resolved_focused_ids,
     )
-    if cold_launch and bool(getattr(args, "if_active", False)) and not plan.open_background_mux and not plan.open_parked_recovery:
+    has_live_cli_agent = any(
+        isinstance(e, dict)
+        and (bool(e.get("is_local", True)) or bool(args.include_remote))
+        and str(e.get("status") or "").strip().lower() not in terminal_bridge._TERMINAL_STATES
+        and str(e.get("state") or "").strip().lower() not in terminal_bridge._TERMINAL_STATES
+        and terminal_bridge.is_cli_agent_entry(e)
+        and bool(e.get("mux_live", False))
+        for e in raw_entries
+    )
+    if cold_launch and bool(getattr(args, "if_active", False)) and not has_live_cli_agent:
         _emit(
             {
                 "ok": True,
@@ -883,13 +904,6 @@ def main(argv: list[str]) -> int:
             req["timeout_s"] = cold_open_budget_s
         return terminal_bridge.call_resident_terminal_control(req, timeout=term_timeout)
 
-    from . import terminal_bridge_sync
-
-    focus_by_win, focus_fallback = (
-        terminal_bridge_sync.extract_focused_pane_id(panes_resp, panes)
-        if not cold_launch and not dry_run
-        else ({}, None)
-    )
     outcome = terminal_bridge.apply_tab_reconcile(
         plan,
         project=args.project,
