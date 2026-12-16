@@ -37,6 +37,7 @@ assert set(pu.__all__).issubset(dir(pu))
 assert 'asyncio' in dir(pu)
 assert not any(n == 'asyncio' or n.startswith('asyncio.') for n in sys.modules)
 assert 'agent_procutil._async' not in sys.modules
+assert 'agent_procutil._windows_low_integrity' not in sys.modules
 print(json.dumps({'asyncio_loaded': False, 'exports_discoverable': True}))
 """
     result = subprocess.run(
@@ -56,11 +57,11 @@ def test_async_export_reflection_and_identity():
     assert helper.__module__ == "agent_procutil"
     assert helper.__name__ == helper.__qualname__ == "spawn_in_kill_on_close_job"
     assert str(inspect.signature(helper)) == (
-        "(*args: 'str', **kwargs: 'Any') -> "
-        "'tuple[asyncio.subprocess.Process, JobHandle | None]'"
+        "(*args: 'str', require_job: 'bool' = False, low_integrity: 'bool' = False, "
+        "**kwargs: 'Any') -> 'tuple[asyncio.subprocess.Process, JobHandle | None]'"
     )
     expected = {
-        "args": str, "kwargs": Any,
+        "args": str, "require_job": bool, "low_integrity": bool, "kwargs": Any,
         "return": tuple[asyncio.subprocess.Process, pu.JobHandle | None],
     }
     assert get_type_hints(helper) == expected

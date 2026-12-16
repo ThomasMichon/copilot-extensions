@@ -25,6 +25,7 @@ from .session_admission import AdmissionDenied, AdmissionGate
 
 ADMISSION_GATE_CAPABILITY = "gateway-native-receiver-admission-gate-v1"
 PREFLIGHT_GATE_CAPABILITY = "gateway-native-receiver-preflight-gate-v1"
+LOW_INTEGRITY_FORWARD_CAPABILITY = "gateway-native-receiver-low-integrity-forward-v1"
 
 T = TypeVar("T")
 
@@ -100,9 +101,12 @@ class NativeReceiver:
         admission_interval: float = 1.0,
         preflight_gate: Callable[[], Awaitable[float | None]] | None = None,
         preflight_retry_interval: float | None = None,
+        low_integrity_forward: bool = False,
     ) -> None:
         if type(config.get("version")) is not int or config["version"] != 2:
             raise ValueError("Native receiver requires the selected native ingress contract")
+        if type(low_integrity_forward) is not bool:
+            raise ValueError("Native receiver requires a boolean low_integrity_forward flag")
         for value in (refresh_interval, observation_timeout, listener_timeout, admission_interval):
             if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 300:
                 raise ValueError("Native receiver requires finite positive cadence and deadlines")
@@ -129,6 +133,7 @@ class NativeReceiver:
         self.admission_interval = admission_interval
         self.preflight_gate = preflight_gate
         self.preflight_retry_interval = preflight_retry_interval
+        self.low_integrity_forward = low_integrity_forward
         self.admitted = admission_gate is None
         self.last_denial_reason: str | None = None
         self.listener: gateway_sshd.ForegroundIngress | None = None
@@ -142,6 +147,8 @@ class NativeReceiver:
             forward_kwargs["preflight_gate"] = preflight_gate
             if preflight_retry_interval is not None:
                 forward_kwargs["preflight_retry_interval"] = preflight_retry_interval
+        if low_integrity_forward:
+            forward_kwargs["low_integrity"] = True
         self.forward = SupervisedRelayForward(
             transport, self.descriptor["relay_port"], **forward_kwargs,
         )

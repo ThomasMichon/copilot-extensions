@@ -33,28 +33,17 @@ from .config_sources import SSHConfig
 from .forward import build_forward_ssh_args
 from .locks import process_identity
 from .process import run_process_cleanup, terminate_ssh_process_tree
-from .proxy import create_ssh_subprocess, redaction_kwargs, ssh_process_env
+from .proxy import (
+    create_ssh_subprocess, low_integrity_kwargs, redaction_kwargs, ssh_process_env,
+)
 from .redaction import (
-    RedactedSSHConnectionError,
-    redacted_body,
-    redacted_call,
-    redacted_exit,
-    retrieve_outcome,
+    RedactedSSHConnectionError, redacted_body, redacted_call, redacted_exit, retrieve_outcome,
 )
 from .relay_preflight import (
-    GATE_REPLACED,
-    RelayPreflightDenied as RelayPreflightDenied,
-    bounded_backoff,
-    cancel_and_settle_tasks,
-    cancel_tasks,
-    cap_backoff_for_deadline,
-    compute_monitor_delay,
-    evaluate_preflight_gate,
-    retain_probe_task,
-    run_bounded_serving_probe,
-    run_interruptible_reconnect_gate,
-    sleep_interruptible,
-    validate_positive_interval,
+    GATE_REPLACED, RelayPreflightDenied as RelayPreflightDenied, bounded_backoff,
+    cancel_and_settle_tasks, cancel_tasks, cap_backoff_for_deadline, compute_monitor_delay,
+    evaluate_preflight_gate, retain_probe_task, run_bounded_serving_probe,
+    run_interruptible_reconnect_gate, sleep_interruptible, validate_positive_interval,
 )
 
 log = logging.getLogger("ssh-manager.relay")
@@ -151,9 +140,12 @@ class SupervisedRelayForward:
         preflight_gate: Callable[[], Awaitable[float | None]] | None = None,
         preflight_retry_interval: float = 60.0,
         redact_diagnostics: bool = False,
+        low_integrity: bool = False,
         remote_bind_host: str | None = None,
         host_port: int | None = None,
     ) -> None:
+        if type(low_integrity) is not bool:
+            raise ValueError("low_integrity must be a boolean")
         if remote_bind_host is not None and remote_bind_host not in (
             "127.0.0.1", "::1", "localhost",
         ):
@@ -168,6 +160,7 @@ class SupervisedRelayForward:
         )
         self._config = config
         self._redact = bool(redact_diagnostics)
+        self._low_integrity = low_integrity
         self._relay_port = int(relay_port)
         if (remote_bind_host is not None or host_port is not None) and (
             type(relay_port) is not int or not 1 <= relay_port <= 65535
@@ -413,6 +406,7 @@ class SupervisedRelayForward:
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.PIPE,
                     **redaction_kwargs(self._redact),
+                    **low_integrity_kwargs(self._low_integrity),
                 )
                 self._proc = proc
                 self._generation += 1
