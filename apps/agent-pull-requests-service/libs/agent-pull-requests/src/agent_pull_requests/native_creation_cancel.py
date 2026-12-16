@@ -25,7 +25,7 @@ def add_parser(subparsers: Any, handler: Any) -> None:
     parser.add_argument("--expected-revision", required=True, type=int)
     parser.add_argument("--reason", required=True)
     parser.add_argument("--confirm", action="store_true", help="requires actual operator approval")
-    parser.add_argument("--worktrees-command", required=True, type=validate_selector)
+    parser.add_argument("--worktrees-command", default=None, type=validate_selector)
     parser.add_argument(
         "--claimant-dir",
         default=None,
@@ -114,7 +114,10 @@ def run(
                 "is not grounds to abandon it. No Worktrees cancellation warning was executed."
             )
         run_kwargs = native_author.claimant_run_kwargs(args)
-        prefix = prefix_factory() if prefix_factory is not None else [command_path(args.worktrees_command)]
+        from .worktree_author import resolve_worktrees_prefix
+        prefix = resolve_worktrees_prefix(
+            args, prefix_factory=prefix_factory, command_path_fn=command_path,
+        )
         response = run_command(
             [*prefix, "pr-status", args.worktree, "--all", "--no-live", "--json"],
             timeout=20.0,

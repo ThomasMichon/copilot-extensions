@@ -1,0 +1,127 @@
+# Round-robin throughput, vision-aligned legacy triage, and model enforcement
+
+Back to [Monitor agent fleet](../SKILL.md).
+
+When a fleet holds more active worktrees than a host's safe concurrency budget,
+leaving completed or blocked sessions parked in live terminal slots starves
+other work, while blindly reactivating old dormant worktrees risks advancing
+work that runs counter to current visions or burning tokens on superseded
+models. This reference defines the **bounded round-robin throughput pattern**,
+the **vision-aligned legacy triage gate**, and **launch-time model/effort
+enforcement**. It grants no new authority: each effect below still requires the
+matching grant in [the charter](../assets/CHARTER.md).
+
+## Bounded round-robin slot rotation
+
+Separate **standing specialists** (indefinite roles such as the fleet monitor,
+host infrastructure maintainer, or independent PR reviewer) from **rotating
+worktree slots**. Operate inside an explicit concurrency band
+(`target_active_min..target_active_max`, capped by host `max_slots` and live
+CPU/memory headroom):
+
+1. **Drive milestone-bounded slices.** Each rotated-in completion worktree
+   executes one concrete, reviewable slice: implement, obtain independent
+   review and green checks, land through normal merge and post-merge cleanup
+   until clean on the default branch, update its effort journal and status
+   follow-up, and signal readiness for controlled cycle-out rather than camping
+   idle in an active slot.
+2. **Verify clean state before cycle-out.** Under a recorded planned-lifecycle
+   or round-robin rotation grant, confirm that the worktree is clean on the
+   default branch (`ahead == 0`, `dirty == 0`), the session sits idle at its
+   prompt (never mid-turn), and no owned background watches, schedules, or
+   helpers remain active. Issue a graceful session exit, verify the session
+   exited, record the updated milestone in the structured ledger, and rotate
+   the next qualified dormant worktree into the vacated slot. Never force-kill
+   an active turn or discard uncommitted work during routine rotation.
+3. **Fast-park blocked rotations.** If a rotated-in worktree confirms a hard
+   external or operator dependency with no remaining unblocked local slice,
+   record the named dependency in the ledger, do not trigger documentation-only
+   churn loops, and cycle the session cleanly out so the slot serves unblocked
+   work immediately.
+
+## Vision-aligned legacy worktree triage (pre-reactivation gate)
+
+**Never reactivate an older or long-dormant worktree blindly.** Before resuming
+or embodying a dormant worktree -- especially one predating recent vision
+revisions, architectural simplifications, or repository restructurings --
+inspect its current charter, unmerged commits (`ahead`), uncommitted files
+(`dirty`), linked effort README, and tracking issues against the repository's
+current committed visions and active trajectories on the default branch.
+
+Record the triage result in the dedicated `triage_status` field of the
+`worktrees` table (`worktree upsert --triage-status <value>`, queried via
+`worktree list --triage-status <value>`) while preserving the worktree's
+lifecycle `disposition` (`dormant`, `required_wait`, etc.) unchanged. Every
+worktree starts at `unreviewed` until audited; subsequent rotation sweeps read
+`triage_status` back before reactivating any dormant worktree so gated
+worktrees are never auto-reactivated:
+
+| `triage_status` | Evidence | Action |
+|---|---|---|
+| `unreviewed` | Not yet audited against current visions | Run this pre-reactivation gate before embodying or resuming |
+| `aligned` | Charter and next planned slice match current visions and active trajectories with no contradiction | Eligible for round-robin rotation; include a mandatory first-step vision-alignment check in its reactivation relay/seed |
+| `parked-resteer` | Underlying goal stays valid, but unmerged commits, dirty files, or assumptions predate newer decisions or overlap another live owner | Hold out of automatic rotation until explicitly re-steered; instruct the agent to reconcile stale WIP against current visions before committing or discarding anything |
+| `parked-superseded` | Work runs counter to current visions, duplicates a newer owner's landed architecture, or consists of retired automated-sync leftovers | **Block automatic reactivation** and present an evidence-backed closeout packet to the operator |
+| `parked-closeout` | Clean (`ahead == 0`, `dirty == 0`), work already landed or inert qualification complete | Batch for clean finalization without occupying an active round-robin slot |
+
+### Five-step closeout for counter-course worktrees
+
+Discarding superseded WIP, resetting branches, abandoning efforts, closing
+tracking issues, or finalizing another owner's worktree always requires
+explicit operator authorization. Once the operator authorizes salvage-and-abandon
+closeout for confirmed counter-course or superseded worktrees, execute or drive
+five ordered steps per worktree:
+
+1. **Salvage.** Inspect all unmerged commits and dirty/untracked files against
+   the current default branch and active peers. Salvage genuinely useful,
+   non-superseded code or design findings through a normal reviewed PR or a
+   documented note on the superseding tracking issue; confirm explicitly when
+   nothing unique remains.
+2. **Protect shared efforts.** Never abandon a shared active effort still owned
+   by live peers. Mark an effort abandoned only when it is solely owned by the
+   superseded worktree and no live acceptance remains.
+3. **Close solely-owned tracking issues.** Comment with supersession evidence
+   and close tracking issues solely owned by the superseded slice; leave shared
+   umbrella trackers open and updated.
+4. **Cleanly reset the working branch.** Reset the superseded branch to the
+   current default branch and remove superseded uncommitted artifacts only
+   after steps 1-3 succeed.
+5. **Finalize and cycle out.** Run the workspace owner's normal finalization
+   flow, confirm parent claims settle to at-rest, and gracefully exit the
+   session once finalized.
+
+Automated system-sync leftovers with zero open PRs and zero non-generated
+dirty files may be verified read-only and batch-reset/finalized under the same
+operator closeout grant without spawning a full conversational agent per
+leftover.
+
+## Launch-time model and reasoning-effort enforcement
+
+Resumed CLI sessions commonly retain the historical model and reasoning effort
+stored when the session was originally created, even after machine-level
+defaults advance. When [the charter](../assets/CHARTER.md) specifies a
+`Model requirement` (including reasoning effort):
+
+- **Enforce at launch time.** Pass explicit model and reasoning-effort CLI
+  override flags on every reactivation or embody invocation rather than
+  assuming ambient user settings override a resumed session, and verify both
+  live runtime model and reasoning-effort metadata after startup.
+- **Upgrade live legacy sessions non-disruptively.** Compare **both** the
+  selected model and reasoning effort of every running session against the
+  charter's `Model requirement`. When an already-running session uses an older
+  model **or** a different reasoning effort than required (including a session
+  already on the required model but running at a lower effort level), queue the
+  needed model and/or reasoning-effort update non-disruptively for turn
+  completion or next model request (preserving conversation history via the
+  long-context tier when prompted rather than truncating or interrupting an
+  in-flight turn) and verify **both** model and reasoning effort on the next
+  observation.
+
+## Authority boundaries
+
+Codifying round-robin rotation, legacy triage, and model enforcement grants no
+automatic effect authority. Round-robin cycle-out and reactivation require
+recorded reactivation and planned-lifecycle grants; model override requires a
+recorded `Model requirement`; and any branch reset, WIP discard, effort
+abandonment, issue closure, or worktree finalization requires explicit operator
+authorization and preserves existing review, safety, and ownership gates.

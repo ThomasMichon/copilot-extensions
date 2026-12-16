@@ -100,6 +100,14 @@ and the [recovery rules](repair-escalation.md#recovery-rules)). Without that
 grant, report the candidate and the recommended order. A dormant worktree
 whose work is not needed soon is steered to park, not left dormant.
 
+Before reactivating an older or long-dormant worktree, run the
+[vision-aligned legacy triage gate](round-robin-throughput.md#vision-aligned-legacy-worktree-triage-pre-reactivation-gate)
+against current committed visions and active trajectories so superseded or
+counter-course work is never blindly resumed, enforce any charter model and
+reasoning-effort requirement at launch time, and rotate clean milestone-bounded
+slices through the host's concurrency band per
+[round-robin throughput](round-robin-throughput.md#bounded-round-robin-slot-rotation).
+
 ## Done state
 
 The fleet duty is **not done unless every target reads FINAL or ACTIVE, or

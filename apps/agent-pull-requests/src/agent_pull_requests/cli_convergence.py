@@ -48,7 +48,20 @@ MIGRATION_MAP: dict[str, str] = {
     "pr-status": "status",
     "pr-checks": "checks",
     "pr-create": "create",
+    "create-pr": "create",
     "pr-merge": "merge",
+    "pr-watch": "wait",
+    "pr-complete": "complete",
+    "pr-ready": "ready",
+    "pr-nudge": "nudge",
+    "pr-abandon": "abandon",
+    "pr-diff": "diff",
+    "pr-comment": "comment",
+    "pr-review": "review",
+    "pr-update": "update",
+    "pr-push": "push",
+    "pr-research": "research",
+    "set-pr": "set",
     "reply": "comment",
 }
 
@@ -111,11 +124,78 @@ def rewrite_legacy_argv(argv: Sequence[str] | None) -> list[str] | None:
     return _rewrite_tokens(list(argv))
 
 
+def _translate_legacy_pr_watch(rest: list[str]) -> tuple[str, list[str]]:
+    """Translate ``pr-watch <wait|cursor|diff|threads|status> [<repo>] [<number>] [flags]``."""
+    subverbs = {"wait": "wait", "cursor": "cursor", "diff": "diff", "threads": "threads", "status": "status"}
+    if not rest:
+        return "wait", []
+    target_verb = subverbs.get(rest[0])
+    tail = rest[1:] if target_verb is not None else list(rest)
+    verb = target_verb or "wait"
+    translated: list[str] = []
+    positionals: list[str] = []
+    i = 0
+    flags_with_values = {
+        "--until", "--since", "--interval", "--timeout", "--repo", "--number",
+        "--claimant-dir", "--worktrees-command", "--master-config", "--host", "--token",
+    }
+    while i < len(tail):
+        tok = tail[i]
+        if tok.startswith("-"):
+            translated.append(tok)
+            if tok in flags_with_values and i + 1 < len(tail):
+                translated.append(tail[i + 1])
+                i += 2
+                continue
+        elif len(positionals) < 2:
+            positionals.append(tok)
+        else:
+            translated.append(tok)
+        i += 1
+    if len(positionals) == 2:
+        translated = ["--repo", positionals[0], "--number", positionals[1], *translated]
+    elif len(positionals) == 1:
+        if positionals[0].isdigit():
+            translated = ["--number", positionals[0], *translated]
+        else:
+            translated = ["--repo", positionals[0], *translated]
+    return verb, translated
+
+
+def _translate_single_positional(
+    rest: list[str], *, target_flag: str, skip_if_present: set[str], flags_with_values: set[str],
+) -> list[str]:
+    """Promote one legacy positional operand into ``target_flag`` when absent."""
+    if any(tok in skip_if_present or any(tok.startswith(f + "=") for f in skip_if_present) for tok in rest):
+        return list(rest)
+    translated: list[str] = []
+    promoted = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok.startswith("-"):
+            translated.append(tok)
+            if tok in flags_with_values and i + 1 < len(rest):
+                translated.append(rest[i + 1])
+                i += 2
+                continue
+        elif not promoted:
+            translated.extend([target_flag, tok])
+            promoted = True
+        else:
+            translated.append(tok)
+        i += 1
+    return translated
+
+
 def _rewrite_tokens(tokens: list[str]) -> list[str]:
     if not tokens or not convergence_enabled():
         return tokens
     idx = 0
     while idx < len(tokens) and tokens[idx].startswith("-"):
+        if tokens[idx] in ("-p", "--project"):
+            idx += 2
+            continue
         idx += 1
     if idx >= len(tokens):
         return tokens
@@ -132,6 +212,25 @@ def _rewrite_tokens(tokens: list[str]) -> list[str]:
         proc_examples=PROC_EXAMPLES,
     )
     print(card, file=sys.stderr)
+    if candidate == "pr-watch":
+        verb, translated = _translate_legacy_pr_watch(tokens[idx + 1 :])
+        return [*tokens[:idx], verb, *translated]
+    if candidate == "pr-comment":
+        translated = _translate_single_positional(
+            tokens[idx + 1 :],
+            target_flag="--body",
+            skip_if_present={"--body", "--body-file"},
+            flags_with_values={"--repo", "--number", "--expected-head", "--operation-id", "--claimant-dir", "--worktrees-command", "--config"},
+        )
+        return [*tokens[:idx], canonical, *translated]
+    if candidate == "pr-research":
+        translated = _translate_single_positional(
+            tokens[idx + 1 :],
+            target_flag="--repo",
+            skip_if_present={"--repo"},
+            flags_with_values={"--default-branch", "--claimant-dir", "--worktrees-command"},
+        )
+        return [*tokens[:idx], canonical, *translated]
     updated = list(tokens)
     updated[idx] = canonical
     return updated
@@ -798,8 +897,10 @@ def register_parsers(
         "checks",
         help="list commit status and check-run rollups on a pull request",
     )
-    pr_checks.add_argument("--repo", required=True, type=validate_repo_slug, help="owner/name")
-    pr_checks.add_argument("--number", required=True, type=int, help="pull request number")
+    pr_checks.add_argument("--repo", default=None, type=validate_repo_slug, help="owner/name (default: active worktree PR)")
+    pr_checks.add_argument("--number", default=None, type=int, help="pull request number (default: active worktree PR)")
+    pr_checks.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
+    pr_checks.add_argument("--worktrees-command", default=None, help="attributable Worktrees command")
     pr_checks.add_argument(
         "--format",
         dest="out_format",
