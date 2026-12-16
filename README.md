@@ -10,47 +10,101 @@ harness. You own your repositories, workflow policy, accounts, credentials,
 and deployment topology. A local capability does not require a machine fleet,
 and installing the marketplace does not adopt your repositories.
 
-## Quick Start
+## Install and Update
 
-### 1. Onboard a machine onto the new application footprint (recommended)
+`copilot-extensions` installs its managed tools and services under
+`~/.copilot-extensions/apps/<app>/` and places commands on your `PATH` under
+`~/.local/bin/`. Every install and update comes from a **promoted release**
+(an official `main` release or an opted-in local promoted build), never from a
+raw `dev` or feature checkout.
 
-The current toolkit footprint installs managed applications under
-`~/.copilot-extensions/apps/<app>/` (selected by
-`~/.copilot-extensions/install-footprint` containing `new`) from a **promoted
-footprint** — either an official promoted `main` release or an opted-in
-machine-local promoted footprint. Raw source checkouts (`dev`, PR branches) are
-never valid install-sources.
+### Install on a fresh machine
 
-For a **fresh machine** (requires **Git** and **`uv`** on `PATH`; the
-streamed bootstrap does not install them — see
-[New-footprint machine onboarding](docs/new-footprint-bootstrap.md) for
-prerequisites, authentication, SSH automation, and `--promoted-footprint` /
-`-PromotedFootprint` options):
+**Prerequisites:** Install **Git** and **[uv](https://docs.astral.sh/uv/getting-started/installation/)**
+and verify both are on `PATH` before running the bootstrap command.
 
-```bash
-# Linux / macOS / WSL
-url=https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh
-curl -fsSL "$url" | bash -s -- --force-new-footprint --srcroot "$HOME/src" --repo example/harness
-```
+**Windows (PowerShell):**
 
 ```powershell
-# Windows (PowerShell)
 $url = 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.ps1'
-& ([scriptblock]::Create((Invoke-RestMethod $url))) -ForceNewFootprint -SrcRoot "$HOME\src" -Repo 'example/harness'
+& ([scriptblock]::Create((Invoke-RestMethod $url))) -ForceNewFootprint -SrcRoot "$HOME\src" -Repo 'owner/your-harness'
 ```
 
-Verify the installed runtime footprint from a local `copilot-extensions`
-checkout (the streamed bootstrap cleans up its temporary toolkit checkout, and
-the script imports sibling modules in `tools/`, so run from a cloned checkout
-root; stdlib-only Python 3.9+, `<=5 min`, zero installs):
+**Linux / macOS / WSL (Bash):**
 
 ```bash
-python3 tools/runtime_smoke_test.py
+url=https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/install/new-footprint/bootstrap.sh
+curl -fsSL "$url" | bash -s -- --force-new-footprint --srcroot "$HOME/src" --repo owner/your-harness
 ```
 
-### 2. Or load a single payload-only plugin from the marketplace
+What this does:
 
-If you only want a standalone skill plugin without deploying managed runtimes:
+- Enables the unified app layout (`~/.copilot-extensions/install-footprint` set to `new`).
+- Installs Worktree Manager and the tools and services required by your harness under `~/.copilot-extensions/apps/`.
+- Places ready-to-run commands (`worktree-manager`, `agent-*`, and your `<harness>` command) in `~/.local/bin/`.
+- Keeps your durable configuration and data outside version slots and writes no non-Copilot files under `~/.copilot/`.
+
+To install Worktree Manager alone without adopting a harness yet, omit
+`-Repo` / `--repo`. To pair a private knowledge repository during onboarding,
+add `-KnowledgeRepo 'owner/your-knowledge'` (PowerShell) or
+`--knowledge-repo owner/your-knowledge` (Bash).
+
+Open a new terminal and verify the installation:
+
+```bash
+worktree-manager --version
+```
+
+For authentication, Azure Repos URLs, corporate Python package feeds, SSH
+automation, and local promoted builds, see
+[New-footprint machine onboarding](docs/new-footprint-bootstrap.md).
+
+### Update an installed machine
+
+To update both Copilot plugins and their deployed Python runtimes and services
+in one step, run your harness update command:
+
+```bash
+<your-harness> update
+```
+
+If you have not adopted a harness repository, run:
+
+```bash
+worktree-manager update
+```
+
+`copilot plugin update` refreshes skills and hooks only; it does **not** update
+installed Python runtimes or background services. If a command or launcher is
+damaged, you can safely re-run the Install bootstrap command above (without
+`-ForceNewFootprint` / `--force-new-footprint`) to repair the installation
+while preserving your configuration and data.
+
+### Migrate an existing legacy (`~/.<app>/`) machine
+
+If this machine already runs the older per-plugin `~/.<app>/` layout, migrate
+in place **without stopping SSH or active Copilot sessions**:
+
+```bash
+# 1. Check readiness (read-only) and clear any reported blockers
+worktree-manager footprint migrate --plan
+
+# 2. Run the migration in the background (pass --owner-session <id> outside a Copilot session)
+worktree-manager footprint migrate --apply --detach
+
+# 3. Monitor progress until outcome is "applied"
+worktree-manager footprint migrate --status
+```
+
+Forward migration installs compatibility shims so Copilot sessions started
+before the switch keep working, and retains a rollback journal so you can
+return to the legacy layout with `worktree-manager footprint migrate --rollback --detach`.
+See [Migrating an existing machine to the new application footprint](docs/footprint-migration.md)
+for the complete step-by-step runbook.
+
+### Or load a single skill-only plugin from the marketplace
+
+If you only want a standalone skill plugin without installing managed runtimes:
 
 ```bash
 copilot plugin marketplace add ThomasMichon/copilot-extensions
@@ -59,21 +113,20 @@ copilot plugin install customizing-copilot@copilot-extensions
 
 Restart Copilot CLI and verify the plugin's skills are available. Follow
 [installation](docs/installation.md) for repository-scoped settings
-(`.github/copilot/settings.json`), activation/trust and extension scope,
-promoted-footprint rules, runtime prerequisites, and first-use checks. For
-isolated local git sessions without mesh siblings, see
+(`.github/copilot/settings.json`), trust and extension scope, runtime
+prerequisites, and first-use checks. For isolated local Git sessions without
+multi-machine tools, see
 [agent-worktrees](plugins/agent-worktrees/docs/getting-started.md).
 
 **Payload is not runtime.** Skills, hooks, and extensions arrive through the
-marketplace. Runtime-backed plugins also deploy a versioned Python application
-under `~/.copilot-extensions/apps/<app>/` (or `~/.<app>/` on legacy-footprint
-machines) and, where applicable, a service. Use the new-footprint onboarding /
-`<repo> update` flow or the selected plugin's setup guide rather than assuming
-payload installation deploys a daemon.
+marketplace. Runtime-backed plugins also install a versioned Python app under
+`~/.copilot-extensions/apps/<app>/` (or `~/.<app>/` on legacy machines) and,
+where needed, a background service. Use the **Install and Update** commands
+above rather than assuming marketplace installation starts a daemon.
 
 | Next question | Read |
 |---------------|------|
-| How do I onboard a fresh machine onto the new footprint? | [New-footprint onboarding](docs/new-footprint-bootstrap.md) |
+| How do I install on a fresh machine or use a local promoted build? | [New-footprint onboarding](docs/new-footprint-bootstrap.md) |
 | How do I migrate an existing legacy (`~/.<app>`) machine safely? | [Legacy-to-new footprint migration](docs/footprint-migration.md) |
 | How do I diagnose or repair an installed footprint? | [Installation footprint & repair boundaries](docs/installation-footprint.md) |
 | How does a queued task become a working agent? | [Follow one automated task](docs/agent-lifecycle/README.md) |
@@ -83,20 +136,10 @@ payload installation deploys a daemon.
 | How do the components actually relate? | [Architecture](docs/architecture.md) |
 | Where is the complete reading map? | [Documentation index](docs/README.md) |
 
-### Migrating from the legacy footprint & legacy bootstrap compatibility
-
-Existing machines running the legacy per-plugin `~/.<app>/` layout can migrate
-in place to `~/.copilot-extensions/apps/<app>/` **without stopping SSH or
-active Copilot sessions** using `worktree-manager footprint migrate` (which
-installs legacy forwarding shims and supports full `--rollback`). Follow
-[Migrating an existing machine to the new application footprint](docs/footprint-migration.md).
-
-The legacy [Worktree Manager bootstrap](worktree-manager/README.md)
-(`worktree-manager/bootstrap.{sh,ps1}`, targeting `~/.worktree-manager/` when
-`~/.copilot-extensions/install-footprint` is unset or `legacy`) remains intact
-and functional so existing legacy-footprint machines continue operating until
-migrated. See [Transitional compatibility](docs/COMPATIBILITY.md) for the
-active transitional bridges and retired paradigms.
+> **Legacy compatibility:** Machines whose `~/.copilot-extensions/install-footprint`
+> file is unset or set to `legacy` continue to work with the legacy Worktree
+> Manager bootstrap (`worktree-manager/bootstrap.{sh,ps1}`). See
+> [Transitional compatibility](docs/COMPATIBILITY.md) for active bridges.
 
 ## Capability families
 
@@ -196,24 +239,28 @@ new application footprint (via `install/new-footprint/bootstrap.{sh,ps1}` and
 `worktree-manager footprint migrate`) while keeping its legacy
 `worktree-manager/bootstrap.{sh,ps1}` entry functional for unmigrated machines.
 
-## Updating
+## Local promoted builds and advanced maintenance
 
-For an adopted harness on either footprint, run the project binstub
-`<repo> update` (or `worktree-manager update` / `agent-worktrees update` when
-no project binstub exists) to refresh payloads and reconcile application
-runtimes and services. Payload-only `copilot plugin update` does not update a
-deployed runtime. After updating, verify host readiness with
-`python3 tools/runtime_smoke_test.py`.
+For everyday updates, run `<your-harness> update` or `worktree-manager update`
+(see [Install and Update](#update-an-installed-machine)).
 
-Machines using a local promoted footprint can promote a candidate with
-`tools/local_promoted_footprint.py`, roll back transactionally with
-`--restore <backup-dir> --output <root>`, prune excess rollback backups and
-retired generations on the same schedule with `--prune-only --output <root>`,
-and reconcile pure-schema `<checkout>/.github/copilot/settings.local.json`
-overlays with `agent-worktrees refresh-promoted-overlays`. Follow
-[installation and maintenance](docs/installation.md#maintenance-and-recovery)
-and [installation footprint & repair](docs/installation-footprint.md) for the
-applicable owner and recovery path.
+If you test or run a local promoted build from a `copilot-extensions` checkout,
+manage it with `tools/local_promoted_footprint.py`:
+
+- Promote a committed revision (for example, `origin/dev`):
+  `python3 tools/local_promoted_footprint.py --source-checkout <checkout> --commit origin/dev --output <root>`
+- Roll back to a prior backup:
+  `python3 tools/local_promoted_footprint.py --restore <backup-dir> --output <root>`
+- Prune old backups and retired generations:
+  `python3 tools/local_promoted_footprint.py --prune-only --output <root>`
+- Refresh local marketplace overlays in managed checkouts:
+  `agent-worktrees refresh-promoted-overlays`
+- Verify the installed runtime footprint from a local checkout:
+  `python3 tools/runtime_smoke_test.py`
+
+For ownership rules and recovery procedures, see
+[Installation and maintenance](docs/installation.md#maintenance-and-recovery)
+and [Installation footprint and repair boundaries](docs/installation-footprint.md).
 
 ## Uninstalling / baseline reset
 
