@@ -412,15 +412,25 @@ class DynamicSubscriptionStore:
 
     @contextmanager
     def _transaction(self) -> Iterator[None]:
-        """Serialize in-process and cross-process mutations with fresh reload."""
+        """Serialize in-process and cross-process mutations with reload and rollback on failure."""
         lock_path = self._lock_path() if self._persist else None
         with self._lock:
             if lock_path is not None:
                 with _interprocess_lock(lock_path):
                     self._load_locked()
-                    yield
+                    rollback = copy.deepcopy(self._subscriptions)
+                    try:
+                        yield
+                    except BaseException:
+                        self._subscriptions = rollback
+                        raise
             else:
-                yield
+                rollback = copy.deepcopy(self._subscriptions)
+                try:
+                    yield
+                except BaseException:
+                    self._subscriptions = rollback
+                    raise
 
     def reload(self) -> None:
         """Reload persisted state from disk (used on governed ownership transfer)."""

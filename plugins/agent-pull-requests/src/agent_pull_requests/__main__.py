@@ -640,7 +640,7 @@ def _serve_legacy(args: argparse.Namespace) -> int:
     from single_instance_lease import AlreadyRunningError, SingleInstance
     from work_coalescing_singleton import CoalescingServer
 
-    from .master_cli import wrap_daemon_fetch
+    from .master_cli import wrap_daemon_bound_fetch, wrap_daemon_fetch
     from .watch_daemon import WatchDaemon, rendezvous_fields, state_dir, write_lock_data
     from .watch_retirement import WatchRetirement
     from .watch_transition_active import preflight_watch_state, serve_active_isolated
@@ -648,11 +648,13 @@ def _serve_legacy(args: argparse.Namespace) -> int:
 
     root = state_dir()
     fetch = wrap_daemon_fetch(_watch_github_snapshot, state_root=root)
+    bound_fetch = wrap_daemon_bound_fetch(_watch_github_snapshot, state_root=root)
     bootstrap_fresh_isolated_root(root)
     mode = preflight_watch_state(root)
     if mode == "active":
         return serve_active_isolated(
             root, fetch=fetch, native_fetch=_watch_native_snapshot,
+            bound_fetch=bound_fetch,
             poll_interval=args.poll_interval, drain_timeout=_WATCH_HANDLER_DRAIN_TIMEOUT_S,
         )
     lease = SingleInstance(root, service="agent-pull-requests-watch")
@@ -666,6 +668,7 @@ def _serve_legacy(args: argparse.Namespace) -> int:
         retirement.release = lease.release
         daemon = WatchDaemon(
             fetch=fetch, native_fetch=_watch_native_snapshot,
+            bound_fetch=bound_fetch,
             poll_interval=args.poll_interval,
         )
         retirement.close_owner = daemon.close

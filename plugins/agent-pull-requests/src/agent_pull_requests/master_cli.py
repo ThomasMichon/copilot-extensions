@@ -107,8 +107,10 @@ def serve_governed(
         state_root = installation_state_root(invocation)
         effective = effective_master_config_path(state_root=state_root)
         wrapped = wrap_daemon_fetch(fetch, state_root=state_root)
+        bound = wrap_daemon_bound_fetch(fetch, state_root=state_root)
         return serve_passive(
-            invocation, args, fetch=wrapped, native_fetch=native_fetch, master_config=effective,
+            invocation, args, fetch=wrapped, native_fetch=native_fetch,
+            bound_fetch=bound, master_config=effective,
         )
     ensure(invocation, poll_interval=args.poll_interval)
     return 0
@@ -124,6 +126,44 @@ def wrap_daemon_fetch(
     if client is None:
         return fallback_fetch
     return federated_fetch(client, fallback_fetch)
+
+
+def wrap_daemon_bound_fetch(
+    fallback_github_fetch: Callable[[str, int], PRSnapshot],
+    *,
+    explicit: str | Path | None = None,
+    state_root: Path | None = None,
+) -> Callable[[str, int, str, str], PRSnapshot]:
+    """Return an exact provider/endpoint-checked fetcher for dynamic PR subscriptions."""
+    from .dynamic_subscriptions import _normalize_api_base
+    from .repo_config import normalize_protocol
+
+    client = resolve_client(explicit=explicit, state_root=state_root)
+
+    def _bound_fetch(repo: str, number: int, protocol: str, api_base: str) -> PRSnapshot:
+        expected_proto = normalize_protocol(protocol)
+        if expected_proto is None:
+            raise ValueError(f"unsupported protocol: {protocol!r}")
+        norm_api = _normalize_api_base(api_base)
+        if client is not None and client.covers(repo):
+            snap, _status = client.fetch_pr(repo, number, expected_provider=expected_proto)
+            if snap.provider and normalize_protocol(snap.provider) != expected_proto:
+                raise ValueError(
+                    f"master snapshot provider mismatch: expected {expected_proto!r}, got {snap.provider!r}"
+                )
+            return snap
+        if expected_proto == "github" and not norm_api:
+            snap = fallback_github_fetch(repo, number)
+            if snap.provider and normalize_protocol(snap.provider) != "github":
+                raise ValueError(
+                    f"fallback snapshot provider mismatch: expected 'github', got {snap.provider!r}"
+                )
+            return snap
+        raise ValueError(
+            f"unsupported provider binding for polling: protocol={expected_proto!r}, api_base={norm_api!r}"
+        )
+
+    return _bound_fetch
 
 
 def _require_client(

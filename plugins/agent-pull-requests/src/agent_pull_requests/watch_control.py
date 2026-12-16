@@ -23,6 +23,7 @@ from zdd import diagnostics
 from zdd.process_exit import ProcessExitReference
 
 from . import _installation_context as api
+from .dynamic_subscriptions_daemon import BoundFetch
 from .watch_daemon import Fetch, NativeFetch, Notify
 from .watch_installation import WatchInstallation
 from .watch_invocation import WatchInvocation
@@ -75,6 +76,7 @@ class WatchControlOwner:
         notify: Notify = default_notify, poll_interval: float = 30.0,
         instance_id: str | None = None,
         native_fetch: NativeFetch | None = None,
+        bound_fetch: BoundFetch | None = None,
         master_config: str | None = None,
     ) -> None:
         self.invocation = invocation
@@ -87,7 +89,7 @@ class WatchControlOwner:
         self.writer = WatchWriter(
             root=invocation.installation.state_root, authorize=self._authorize,
             fetch=fetch, notify=notify, poll_interval=poll_interval,
-            native_fetch=native_fetch,
+            native_fetch=native_fetch, bound_fetch=bound_fetch,
         )
 
     def _installation(self) -> WatchInstallation:

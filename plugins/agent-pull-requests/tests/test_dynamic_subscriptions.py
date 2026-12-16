@@ -489,6 +489,122 @@ def test_watch_daemon_ownership_guards_block_revoked_dynamic_writes(tmp_path: Pa
         daemon.close()
 
 
+def test_ledger_rolls_back_in_memory_state_on_guard_or_oserror_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import agent_pull_requests.dynamic_subscriptions as ds_mod
+
+    fail_guard = False
+
+    def _guard() -> None:
+        if fail_guard:
+            raise PermissionError("write authority revoked")
+
+    store = DynamicSubscriptionStore(state_root=tmp_path, persist=True, before_write=_guard)
+    enrolled = store.ensure(
+        scope="pr", repo="octo/atomic", number=10, protocol="github", perspective="author",
+    )
+    sub_id = enrolled["subscription"]["subscription_id"]
+
+    # 1. Failed cancellation due to guard revocation keeps active_pr_targets intact in memory.
+    fail_guard = True
+    with pytest.raises(PermissionError):
+        store.cancel(sub_id)
+    assert store.active_pr_targets() == [("octo/atomic", 10, "github", "")]
+
+    # 2. Failed terminal snapshot write due to OSError rolls back in-memory state too.
+    fail_guard = False
+
+    def _boom(_path: Path, _payload: dict[str, Any]) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(ds_mod, "_atomic_write_json", _boom)
+    with pytest.raises(OSError):
+        store.observe_snapshot(
+            "octo/atomic", 10,
+            PRSnapshot(pr_state="closed", merged=True, head_sha="dead", provider="github"),
+            protocol="github", api_base="",
+        )
+    assert store.active_pr_targets() == [("octo/atomic", 10, "github", "")]
+
+
+def test_same_slug_across_forges_disambiguates_by_checkout_or_protocol_and_refuses_ambiguity(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    wt_home = home / ".agent-worktrees"
+    wt_home.mkdir(parents=True)
+
+    gh_anchor = tmp_path / "anchors" / "gh-app"
+    (gh_anchor / ".git").mkdir(parents=True)
+    (gh_anchor / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://github.com/org/shared.git\n', encoding="utf-8",
+    )
+    gt_anchor = tmp_path / "anchors" / "gt-app"
+    (gt_anchor / ".git").mkdir(parents=True)
+    (gt_anchor / ".git" / "config").write_text(
+        '[remote "origin"]\n\turl = https://gitea.example.test/org/shared.git\n', encoding="utf-8",
+    )
+    (wt_home / "repos.yaml").write_text(
+        "\n".join([
+            "repos:",
+            "  gh-app:",
+            "    remote: https://github.com/org/shared.git",
+            f"    anchor: {gh_anchor.as_posix()}",
+            "  gt-app:",
+            "    remote: https://gitea.example.test/org/shared.git",
+            f"    anchor: {gt_anchor.as_posix()}",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    # Bare slug from unrelated directory is ambiguous and must refuse rather than pick first.
+    with pytest.raises(ValueError, match="ambiguous repository"):
+        resolve_repo_config("org/shared", home=home, worktrees_home=wt_home, cwd=tmp_path)
+
+    # Checkout remote disambiguates to Gitea cleanly.
+    from_gitea = resolve_repo_config("org/shared", home=home, worktrees_home=wt_home, cwd=gt_anchor)
+    assert from_gitea.protocol == "gitea"
+    assert from_gitea.api_base == "https://gitea.example.test"
+
+    # Explicit --protocol also disambiguates cleanly.
+    by_proto = resolve_repo_config(
+        "org/shared", protocol="github", home=home, worktrees_home=wt_home, cwd=tmp_path,
+    )
+    assert by_proto.protocol == "github"
+    assert by_proto.api_base == ""
+
+
+def test_bound_fetch_rejects_mismatched_provider_snapshot_before_updating_ledger(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.master_cli import wrap_daemon_bound_fetch
+
+    def _wrong_provider_fetch(repo: str, number: int) -> PRSnapshot:
+        return PRSnapshot(pr_state="closed", merged=True, head_sha="wrong", provider="gitea")
+
+    bound = wrap_daemon_bound_fetch(_wrong_provider_fetch, state_root=tmp_path)
+    with pytest.raises(ValueError, match="provider mismatch"):
+        bound("octo/demo", 1, "github", "")
+
+    daemon = WatchDaemon(
+        fetch=_wrong_provider_fetch, bound_fetch=bound,
+        poll_interval=60.0, idle_exit=60.0, persist=True, state_root=tmp_path,
+    )
+    try:
+        res = daemon.compute("cached_snapshot", {
+            "repo": "octo/demo", "number": 1, "ensure_temp": True, "protocol": "github",
+        })
+        assert res["ok"] is False
+        assert "provider mismatch" in res["error"]
+        # Subscription must NOT have been retired by the mismatched Gitea snapshot.
+        listed = daemon.compute("list_subscriptions", {"repo": "octo/demo"})
+        assert len(listed["subscriptions"]) == 1
+        assert listed["subscriptions"][0]["state"] == "active"
+    finally:
+        daemon.close()
+
+
 def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path) -> None:
     calls = 0
     merged_gate = threading.Event()
@@ -614,7 +730,12 @@ def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path)
 
     def _bound_fetch(repo: str, number: int, protocol: str, api_base: str) -> PRSnapshot:
         bound_seen.append((repo, number, protocol, api_base))
-        return _fetch(repo, number)
+        snap = _fetch(repo, number)
+        return PRSnapshot(
+            pr_state=snap.pr_state, merged=snap.merged, head_sha=snap.head_sha,
+            review_decision=snap.review_decision, checks_state=snap.checks_state,
+            provider=protocol,
+        )
 
     daemon = WatchDaemon(
         fetch=_fetch, bound_fetch=_bound_fetch, poll_interval=0.05, idle_exit=0.1,

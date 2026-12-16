@@ -32,6 +32,7 @@ from .dynamic_subscriptions_daemon import (
     DYNAMIC_MUTATION_KINDS,
     handle_dynamic_request,
     has_dynamic_pr_demand,
+    poll_dynamic_key,
 )
 from .watch_contract import ALL_TRANSITIONS, DEFAULT_UNTIL, Baseline, PRSnapshot
 from .watch_delivery import Deliveries
@@ -863,10 +864,8 @@ class WatchDaemon:
                             or not self._registry.target_matches(key, target_id(snap))
                         ):
                             raise ValueError("native target no longer matches its registration")
-                    elif key.protocol and self._bound_fetch is not None:
-                        snap = self._bound_fetch(key.repo, key.number, key.protocol, key.api_base)
-                    elif key.protocol and (key.protocol != "github" or key.api_base):
-                        raise ValueError("unsupported provider binding for standalone polling")
+                    elif key.protocol:
+                        snap = poll_dynamic_key(key, fetch=self._fetch, bound_fetch=self._bound_fetch)
                     else:
                         snap = self._fetch(key.repo, key.number)
                     self._observation_errors.pop(str(key), None)
@@ -879,9 +878,7 @@ class WatchDaemon:
                 if snap is not None and key.protocol and not key.worktrees_command:
                     try:
                         self._dynamic.observe_snapshot(
-                            key.repo, key.number, snap,
-                            protocol=key.protocol,
-                            api_base=key.api_base,
+                            key.repo, key.number, snap, protocol=key.protocol, api_base=key.api_base,
                         )
                     except (OSError, PermissionError):
                         self._persistence_error = "dynamic_state_write_failed"

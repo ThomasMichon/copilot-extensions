@@ -547,14 +547,19 @@ def _match_registered_repo(
     project: str | None,
     gitea_hosts: frozenset[str],
     platform: str,
+    expected_protocol: Protocol | None = None,
+    expected_api_base: str = "",
 ) -> tuple[str, Path | None, str, str]:
     """Match ``repo`` to ``(project_name, anchor_path, remote_url, registry_default_branch)``.
 
-    Requires an explicit ``--project`` match or an exact full-repository identity
-    match (never matching by basename alone across unrelated owners).
+    Matches explicit ``--project`` or full repository+provider+endpoint identity.
+    Refuses ambiguous equal-scoring slug matches across distinct providers/hosts
+    instead of silently choosing by registry order.
     """
     target_cf = repo.casefold()
-    best: tuple[int, str, Path | None, str, str] | None = None
+    norm_expected_api = _validate_api_base(expected_api_base) if expected_api_base else ""
+    best_score = 0
+    best_matches: list[tuple[str, Path | None, str, str]] = []
 
     for name, meta in _iter_registered_repos(worktrees_home):
         proj_dir = _project_config_dir(name, home=home, worktrees_home=worktrees_home, mode=mode)
@@ -578,7 +583,9 @@ def _match_registered_repo(
         )
         if not remote and anchor is not None and anchor.is_dir():
             remote = _read_git_origin_url(anchor)
-        slug, _, _ = parse_remote_slug_and_protocol(remote, gitea_hosts=gitea_hosts)
+        slug, remote_proto, remote_api = parse_remote_slug_and_protocol(
+            remote, gitea_hosts=gitea_hosts,
+        )
 
         raw_proj_pr = proj_cfg.get("pr")
         proj_pr: dict[str, Any] = raw_proj_pr if isinstance(raw_proj_pr, dict) else {}
@@ -587,18 +594,56 @@ def _match_registered_repo(
         explicit_repo = str(repo_pr.get("repository") or proj_pr.get("repository") or "")
         reg_branch = str(meta.get("default_branch") or "").strip()
 
-        score = 0
-        if project and name.casefold() == project.casefold():
-            score = 4
-        elif explicit_repo and explicit_repo.casefold() == target_cf:
-            score = 3
-        elif slug and slug.casefold() == target_cf:
-            score = 3
-        if score > 0 and (best is None or score > best[0]):
-            best = (score, name, anchor, remote, reg_branch)
+        entry_proto = (
+            normalize_protocol(repo_pr.get("provider"))
+            or normalize_protocol(proj_pr.get("provider"))
+            or remote_proto
+        )
+        entry_api_raw = str(repo_pr.get("api_base") or proj_pr.get("api_base") or remote_api or "")
+        try:
+            entry_api = _validate_api_base(entry_api_raw) if entry_api_raw else ""
+        except ValueError:
+            entry_api = ""
 
-    if best is not None:
-        return best[1], best[2], best[3], best[4]
+        if project and name.casefold() == project.casefold():
+            score = 5
+        else:
+            slug_matches = (
+                (explicit_repo and explicit_repo.casefold() == target_cf)
+                or (slug and slug.casefold() == target_cf)
+            )
+            if not slug_matches:
+                continue
+            if expected_protocol is not None and entry_proto is not None and entry_proto != expected_protocol:
+                continue
+            if norm_expected_api and entry_api and entry_api != norm_expected_api:
+                continue
+            if (
+                (expected_protocol is not None and entry_proto == expected_protocol)
+                and (not norm_expected_api or entry_api == norm_expected_api)
+            ):
+                score = 4
+            elif norm_expected_api and entry_api == norm_expected_api:
+                score = 4
+            else:
+                score = 3
+
+        candidate = (name, anchor, remote, reg_branch)
+        if score > best_score:
+            best_score = score
+            best_matches = [candidate]
+        elif score == best_score:
+            if not any(existing[0].casefold() == name.casefold() for existing in best_matches):
+                best_matches.append(candidate)
+
+    if len(best_matches) > 1:
+        names = ", ".join(sorted(item[0] for item in best_matches))
+        raise ValueError(
+            f"ambiguous repository {repo!r} matches multiple registered projects ({names}); "
+            "pass --project, --protocol, or --api-base to disambiguate"
+        )
+    if len(best_matches) == 1:
+        return best_matches[0]
     if project:
         proj_dir = _project_config_dir(project, home=home, worktrees_home=worktrees_home, mode=mode)
         proj_cfg = _load_project_config(proj_dir) if proj_dir is not None else {}
@@ -664,6 +709,16 @@ def resolve_repo_config(
             f"cannot resolve repository slug ({effective_repo!r}); pass --repo owner/name"
         )
 
+    checkout_matches_target = bool(
+        checkout is not None and checkout_slug and checkout_slug.casefold() == effective_repo.casefold()
+    )
+    expected_proto = normalize_protocol(protocol) or (
+        checkout_proto if checkout_matches_target else None
+    )
+    expected_api = (
+        (api_base or "").strip()
+        or (checkout_api if checkout_matches_target else "")
+    )
     matched_project, anchor, matched_remote, registry_default_branch = _match_registered_repo(
         effective_repo,
         home=resolved_home,
@@ -672,6 +727,8 @@ def resolve_repo_config(
         project=project,
         gitea_hosts=gitea_hosts,
         platform=_current_platform(),
+        expected_protocol=expected_proto,
+        expected_api_base=expected_api,
     )
 
     proj_dir = (

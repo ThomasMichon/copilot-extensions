@@ -60,6 +60,34 @@ def _supports_polling_binding(
     return protocol == "github" and not _normalize_api_base(api_base)
 
 
+def verify_snapshot_provider(snap: PRSnapshot, expected_protocol: str) -> PRSnapshot:
+    """Reject snapshots whose reported provider conflicts with the subscription's protocol."""
+    if snap.provider:
+        observed = normalize_protocol(snap.provider)
+        if observed != expected_protocol:
+            raise ValueError(
+                f"provider mismatch for subscription: expected {expected_protocol!r}, got {snap.provider!r}"
+            )
+    return snap
+
+
+def poll_dynamic_key(
+    key: WatchKey,
+    *,
+    fetch: Callable[[str, int], PRSnapshot],
+    bound_fetch: BoundFetch | None,
+) -> PRSnapshot:
+    """Fetch and provider-validate one snapshot for a dynamic WatchKey."""
+    if bound_fetch is not None:
+        return verify_snapshot_provider(
+            bound_fetch(key.repo, key.number, key.protocol, key.api_base),
+            key.protocol,
+        )
+    if key.protocol != "github" or key.api_base:
+        raise ValueError("unsupported provider binding for standalone polling")
+    return verify_snapshot_provider(fetch(key.repo, key.number), key.protocol)
+
+
 def _fetch_for_binding(
     repo: str,
     number: int,
@@ -70,9 +98,9 @@ def _fetch_for_binding(
     bound_fetch: BoundFetch | None,
 ) -> PRSnapshot:
     if bound_fetch is not None:
-        return bound_fetch(repo, number, protocol, api_base)
+        return verify_snapshot_provider(bound_fetch(repo, number, protocol, api_base), protocol)
     if protocol == "github" and not _normalize_api_base(api_base):
-        return fetch(repo, number)
+        return verify_snapshot_provider(fetch(repo, number), protocol)
     raise ValueError(
         f"unsupported provider binding for standalone polling: protocol={protocol!r}, api_base={api_base!r}"
     )
