@@ -310,6 +310,13 @@ class WorktreeRefreshOwner:
         current = time.monotonic() if now is None else now
         return current < admission.retry_at or admission.probing
 
+    def source_probe_due(self, name: str, *, now: float | None = None) -> bool:
+        admission = self._admissions.get(name)
+        if admission is None or admission.retry_at is None or admission.probing:
+            return False
+        current = time.monotonic() if now is None else now
+        return current >= admission.retry_at
+
     @property
     def pending(self) -> bool:
         return any(
@@ -417,7 +424,8 @@ class WorktreeRefreshOwner:
             return True
         return any(
             not self.source_suppressed(name, now=now) and (
-                source.updated is None or source.diagnostic is not None
+                self.source_probe_due(name, now=now)
+                or source.updated is None or source.diagnostic is not None
                 or (
                     now >= source.valid_until if source.valid_until is not None
                     else now - source.updated >= max_age

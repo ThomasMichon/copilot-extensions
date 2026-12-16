@@ -278,6 +278,52 @@ async def test_needs_refresh_respects_cooldown_and_sync_sources_fences_identity(
         await cache.stop()
 
 
+async def test_needs_refresh_triggers_probe_at_cooldown_expiry_even_with_long_lived_passive_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = 4500.0
+    monkeypatch.setattr(refresh, "time", SimpleNamespace(monotonic=lambda: clock, time=time.time))
+
+    cache = wt.WorktreeDiscoveryCache()
+    res = _resolver("passive-backed")
+    cache._resolver = res
+
+    async def source(project: str, args: list[str], *, timeout: float | None = None) -> tuple[str | None, str]:
+        if "--passive" in args:
+            return json.dumps({
+                "ok": True,
+                "contract_version": 1,
+                "projection": {
+                    "quality": "current",
+                    "observed_at": time.time(),
+                    "freshness": {"bound_s": 180.0, "refreshed_age_s": 0.0},
+                },
+                "worktrees": [{"id": "passive-long"}],
+            }), ""
+        return None, refresh.WORKTREE_TIMEOUT_SENTINEL
+
+    monkeypatch.setattr(wt, "_run_local_ex", source)
+    try:
+        # Two native timeouts with valid passive fallback rows valid for 180s (>60s cooldown).
+        await cache.crawl(res)
+        clock += 5.0
+        await cache.crawl(res)
+        assert cache._refresh.metadata()["sources"]["passive-backed"]["diagnostic"] is None
+        assert cache._refresh.source_suppressed("passive-backed", now=clock)
+
+        # Inside cooldown: suppressed, no refresh scheduled.
+        clock += 59.0
+        assert not cache._refresh.needs_refresh(max_age=180.0)
+
+        # At cooldown expiry (60s), rows still have ~120s of validity left, but
+        # expired admission deadline must still trigger on-demand recovery.
+        clock += 1.0
+        assert cache._refresh.source_probe_due("passive-backed", now=clock)
+        assert cache._refresh.needs_refresh(max_age=180.0)
+    finally:
+        await cache.stop()
+
+
 async def test_bounded_crawl_fanout_and_open_circuits_do_not_consume_slots(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
