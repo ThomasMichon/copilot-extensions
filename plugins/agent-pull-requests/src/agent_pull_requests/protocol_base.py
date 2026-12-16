@@ -32,7 +32,6 @@ from .repo_config import (
     _load_yaml,
     _resolve_worktrees_root,
     _validate_api_base,
-    parse_remote_slug_and_protocol,
 )
 from .watch_contract import PRSnapshot
 
@@ -290,51 +289,133 @@ def _run_token_command(command: str) -> str | None:
     return token or None
 
 
+def _parse_remote_host_and_slug(remote_url: str) -> tuple[str, str] | None:
+    """Extract normalized ``(host_with_port, owner/repo)`` from any HTTPS or SSH Git remote."""
+    raw = remote_url.strip()
+    if not raw:
+        return None
+    if "://" in raw:
+        parsed = urlsplit(raw)
+        host = (parsed.hostname or "").lower()
+        if not host:
+            return None
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port not in (None, 443, 80, 22) else host
+        path_part = parsed.path.lstrip("/")
+    elif ":" in raw and "@" in raw.split(":", 1)[0]:
+        _, rest = raw.split("@", 1)
+        host, path_part = rest.split(":", 1)
+        netloc = host.strip().lower()
+        path_part = path_part.lstrip("/")
+    else:
+        return None
+    if path_part.endswith(".git"):
+        path_part = path_part[:-4]
+    segments = [seg for seg in path_part.split("/") if seg]
+    if len(segments) < 2:
+        return None
+    return netloc, f"{segments[-2]}/{segments[-1]}"
+
+
+def _normalize_gh_host(hostname: str) -> str:
+    cleaned = hostname.strip().lower()
+    if not cleaned or cleaned in {"api.github.com", "api.github.com:443", "github.com:443"}:
+        return "github.com"
+    return cleaned
+
+
 def resolve_github_account(
     repo: str,
     *,
+    hostname: str = "github.com",
     home: Path | None = None,
     worktrees_home: Path | None = None,
 ) -> tuple[str | None, bool]:
-    """Resolve ``(login, configured)`` for a GitHub ``owner/repo`` directly from ``repos.yaml``.
+    """Resolve ``(login, configured)`` for a GitHub/GHE ``owner/repo`` directly from ``repos.yaml``.
 
-    Mirrors ``agent-worktrees`` precedence without invoking ``agent-worktrees``:
-    1. Explicit per-repo ``account`` matching the GitHub slug (refusing ambiguity).
-    2. Case-insensitive ``account_map`` entry for the repository owner (refusing duplicates).
-    3. Registry ``default_account``.
+    Mirrors ``agent-worktrees`` host-qualified precedence without invoking ``agent-worktrees``:
+    1. Explicit per-repo ``account`` matching both ``hostname`` and ``owner/repo`` (refusing ambiguity).
+    2. ``account_map`` entry matching ``<hostname>:<owner>`` (or bare ``<owner>`` for ``github.com``).
+    3. Host wildcard ``account_map["<hostname>:*"]`` and (for ``github.com``) legacy top-level
+       ``default_account`` (refusing conflicting values).
     """
     owner, sep, _ = repo.partition("/")
     if not sep or not owner:
         return None, False
+    target_host = _normalize_gh_host(hostname)
     resolved_home = _home_dir(home)
     wt_root, _ = _resolve_worktrees_root(resolved_home, worktrees_home)
     raw = _load_yaml(wt_root / "repos.yaml")
     if not raw:
         return None, False
 
-    default_account = ""
-    raw_default = raw.get("default_account")
-    if isinstance(raw_default, str) and raw_default.strip():
-        default_account = raw_default.strip()
-
     account_map_raw = raw.get("account_map")
-    owner_matches: list[str] = []
+    account_map: dict[str, str] = {}
     if isinstance(account_map_raw, dict):
         for key, value in account_map_raw.items():
-            if (
-                isinstance(key, str)
-                and isinstance(value, str)
-                and key.casefold() == owner.casefold()
-                and value.strip()
-            ):
-                owner_matches.append(value.strip())
-    if len(owner_matches) > 1:
+            if isinstance(key, str) and isinstance(value, str) and value.strip():
+                account_map[key] = value.strip()
+
+    # Wildcard default: canonical account_map["<host>:*"] + legacy top-level default_account for github.com.
+    wildcard_key = f"{target_host}:*".casefold()
+    wildcard_matches = [
+        val for key, val in account_map.items() if key.casefold() == wildcard_key
+    ]
+    if len({m.casefold() for m in wildcard_matches}) > 1:
+        raise ProtocolError(
+            f"GitHub account selection for {repo!r} on {target_host} is ambiguous: "
+            f"multiple wildcard entries for {target_host}:*"
+        )
+    wildcard_login = wildcard_matches[0] if wildcard_matches else ""
+
+    legacy_default = ""
+    if target_host == "github.com":
+        raw_default = raw.get("default_account")
+        if isinstance(raw_default, str) and raw_default.strip():
+            legacy_default = raw_default.strip()
+        if wildcard_login and legacy_default and wildcard_login.casefold() != legacy_default.casefold():
+            raise ProtocolError(
+                f"GitHub default account selection for {repo!r} is ambiguous: "
+                f"account_map['github.com:*']={wildcard_login!r} conflicts with "
+                f"default_account={legacy_default!r}"
+            )
+    default_account = wildcard_login or legacy_default
+
+    # Owner map lookup: host-qualified "<host>:<owner>" first, then bare "<owner>" for github.com.
+    host_owner_key = f"{target_host}:{owner}".casefold()
+    host_owner_matches = [
+        val for key, val in account_map.items() if key.casefold() == host_owner_key
+    ]
+    if len({m.casefold() for m in host_owner_matches}) > 1:
+        raise ProtocolError(
+            f"GitHub account selection for {repo!r} on {target_host} is ambiguous: "
+            f"multiple account_map entries for {target_host}:{owner}"
+        )
+    bare_owner_matches: list[str] = []
+    if target_host == "github.com":
+        bare_owner_matches = [
+            val for key, val in account_map.items() if key.casefold() == owner.casefold()
+        ]
+        if len({m.casefold() for m in bare_owner_matches}) > 1:
+            raise ProtocolError(
+                f"GitHub account selection for {repo!r} is ambiguous: "
+                f"multiple account_map entries for owner {owner!r}"
+            )
+    if host_owner_matches and bare_owner_matches and (
+        host_owner_matches[0].casefold() != bare_owner_matches[0].casefold()
+    ):
         raise ProtocolError(
             f"GitHub account selection for {repo!r} is ambiguous: "
-            f"multiple account_map entries for owner {owner!r}"
+            f"conflicting account_map entries for {owner!r}"
         )
-    owner_login = owner_matches[0] if owner_matches else (default_account or None)
+    owner_login = (
+        host_owner_matches[0]
+        if host_owner_matches
+        else (bare_owner_matches[0] if bare_owner_matches else (default_account or None))
+    )
 
+    # Exact host + slug match in registered repos (covers both github.com and Enterprise hosts).
     repos_section = raw.get("repos")
     slug_matches: list[str | None] = []
     if isinstance(repos_section, dict):
@@ -344,8 +425,11 @@ def resolve_github_account(
             remote = entry.get("remote")
             if not isinstance(remote, str) or not remote.strip():
                 continue
-            slug, proto, _ = parse_remote_slug_and_protocol(remote)
-            if proto != "github" or not slug or slug.casefold() != repo.casefold():
+            parsed_remote = _parse_remote_host_and_slug(remote)
+            if parsed_remote is None:
+                continue
+            remote_host, slug = parsed_remote
+            if _normalize_gh_host(remote_host) != target_host or slug.casefold() != repo.casefold():
                 continue
             acct = entry.get("account")
             acct_str = acct.strip() if isinstance(acct, str) and acct.strip() else None
@@ -355,7 +439,7 @@ def resolve_github_account(
         distinct = {item.casefold() if item else None for item in slug_matches}
         if len(distinct) > 1:
             raise ProtocolError(
-                f"GitHub account selection for {repo!r} is ambiguous: "
+                f"GitHub account selection for {repo!r} on {target_host} is ambiguous: "
                 "multiple registered repositories share this slug with conflicting accounts"
             )
         chosen = slug_matches[0]
@@ -486,7 +570,7 @@ def resolve_driver_token(
     if config.protocol == "github":
         hostname = github_hostname_from_api_base(config.api_base)
         login, configured = resolve_github_account(
-            config.repo, home=home, worktrees_home=worktrees_home,
+            config.repo, hostname=hostname, home=home, worktrees_home=worktrees_home,
         )
         if login:
             tok = _gh_auth_token(hostname, user=login)

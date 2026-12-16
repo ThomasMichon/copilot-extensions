@@ -790,15 +790,78 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
-        _ = commit_sha
         canonical = normalize_review_event(event)
         if body:
             reject_disallowed_mention(body, what="review")
+        validated_inline: list[tuple[str, int, str]] = []
         for item in comments:
-            text = str(item.get("body") or "")
-            if text:
-                reject_disallowed_mention(text, what="review comment")
+            text = str(item.get("body") or "").strip()
+            path = str(item.get("path") or "").strip()
+            raw_line = item.get("line")
+            if not text:
+                raise ProtocolError("Azure DevOps inline review comment requires non-empty body")
+            reject_disallowed_mention(text, what="review comment")
+            if not path or type(raw_line) is not int or raw_line < 1:
+                raise ProtocolError(
+                    "Azure DevOps inline review comment requires non-empty path and positive integer line"
+                )
+            norm_path = path if path.startswith("/") else f"/{path}"
+            validated_inline.append((norm_path, raw_line, text))
+        if canonical == "COMMENTED" and not body.strip() and not validated_inline:
+            raise ProtocolError("COMMENTED review requires a non-empty body or inline comments")
+
         tok = self._token(config, token)
+        if commit_sha.strip():
+            pr = self._fetch_pr_raw(repo, number, config=config, token=tok)
+            head_commit = pr.get("lastMergeSourceCommit") or {}
+            live_sha = str(head_commit.get("commitId") or "") if isinstance(head_commit, dict) else ""
+            if not live_sha or live_sha.casefold() != commit_sha.strip().casefold():
+                raise ProtocolError(
+                    f"Azure DevOps PR #{number} head moved: expected commit {commit_sha.strip()!r}, "
+                    f"observed {live_sha!r}; refusing review submission"
+                )
+
+        # Publish inline review threads before/with the verdict so feedback is never silently dropped.
+        inline_thread_ids: list[str] = []
+        for norm_path, line_num, text in validated_inline:
+            t_url = f"{self._pr_base(config, repo)}/{number}/threads?{_API_VERSION}"
+            t_status, t_data = self._request(
+                "POST",
+                t_url,
+                token=tok,
+                json_body={
+                    "comments": [{"parentCommentId": 0, "content": text, "commentType": 1}],
+                    "status": "active",
+                    "threadContext": {
+                        "filePath": norm_path,
+                        "rightFileStart": {"line": line_num, "offset": 1},
+                        "rightFileEnd": {"line": line_num, "offset": 1},
+                    },
+                },
+            )
+            if t_status not in (200, 201) or not isinstance(t_data, dict):
+                raise ProtocolError(
+                    f"Azure DevOps inline review thread failed (HTTP {t_status}): {_error_detail(t_data)}",
+                    transient=is_transient_status(t_status),
+                    http_status=t_status,
+                )
+            inline_thread_ids.append(str(t_data.get("id") or ""))
+
+        if body.strip():
+            self.post_comment(repo, number, body, config=config, token=tok)
+
+        # COMMENTED must never PUT vote=0, which would erase an existing approval/rejection vote.
+        if canonical == "COMMENTED":
+            return {
+                "repo": repo,
+                "number": number,
+                "reviewer_id": "",
+                "vote": None,
+                "state": canonical,
+                "inline_thread_ids": inline_thread_ids,
+                "provider": "azure-devops",
+            }
+
         uid = self._authenticated_user_id(config, tok)
         vote = _ADO_VOTE_MAP[canonical]
         url = f"{self._pr_base(config, repo)}/{number}/reviewers/{quote(uid, safe='')}?{_API_VERSION}"
@@ -809,14 +872,13 @@ class AzureDevOpsProtocolDriver:
                 transient=is_transient_status(status),
                 http_status=status,
             )
-        if body.strip():
-            self.post_comment(repo, number, body, config=config, token=tok)
         return {
             "repo": repo,
             "number": number,
             "reviewer_id": uid,
             "vote": vote,
             "state": canonical,
+            "inline_thread_ids": inline_thread_ids,
             "provider": "azure-devops",
         }
 

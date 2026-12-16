@@ -34,6 +34,7 @@ from agent_pull_requests.protocol_drivers import (
 from agent_pull_requests.protocol_gitea import GiteaProtocolDriver
 from agent_pull_requests.protocol_github import GitHubProtocolDriver, github_endpoints
 from agent_pull_requests.repo_config import ResolvedRepoConfig
+from agent_pull_requests.watch_contract import PRSnapshot
 from agent_pull_requests.watch_daemon import WatchDaemon
 
 
@@ -286,10 +287,12 @@ def test_gitea_standalone_driver_and_watch_daemon_polling(
                 "updated_at": "2026-12-16T11:00:00Z",
             })
         if method == "GET" and path.startswith("/api/v1/repos/org/app/pulls/42/reviews?"):
-            return _json_resp(200, [
-                {"id": 1, "state": "REQUEST_CHANGES", "user": {"login": "rev1"}, "commit_id": "old", "dismissed": False},
-                {"id": 2, "state": "APPROVED", "user": {"login": "rev1"}, "commit_id": "gtsha1", "dismissed": False},
-            ])
+            if "page=1" in path:
+                return 200, {"Content-Type": "application/json", "X-Total-Count": "2"}, json.dumps([
+                    {"id": 1, "state": "REQUEST_CHANGES", "user": {"login": "rev1"}, "commit_id": "old", "dismissed": False},
+                    {"id": 2, "state": "APPROVED", "user": {"login": "rev1"}, "commit_id": "gtsha1", "dismissed": False},
+                ]).encode("utf-8")
+            return _json_resp(200, [])
         if method == "GET" and path == "/api/v1/repos/org/app/pulls/42/reviews/2/comments":
             return _json_resp(200, [
                 {"id": 88, "body": "nice", "path": "x.py", "position": 4, "user": {"login": "rev1"}, "resolver": None},
@@ -531,3 +534,342 @@ def test_github_account_resolution_and_token_precedence(
     assert get_protocol_driver("github").protocol == "github"
     assert get_protocol_driver("gitea").protocol == "gitea"
     assert get_protocol_driver("azure-devops").protocol == "azure-devops"
+
+
+def test_review_fixes_cross_endpoint_isolation_and_binding_cache_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import protocol_base, protocol_drivers
+    from agent_pull_requests.protocol_drivers import clear_binding_caches
+
+    clear_binding_caches()
+    monkeypatch.setenv("FORGE_A_SECRET", "tok-forge-a")
+    received_auth: list[str] = []
+
+    def _forge_handler(
+        method: str, path: str, headers: dict[str, str], _raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        received_auth.append(headers.get("authorization", ""))
+        if path.endswith("/pulls/1") or path.endswith("/pulls/2"):
+            return _json_resp(200, {
+                "number": 1, "title": "T", "state": "open", "merged": False,
+                "mergeable": True, "head": {"sha": "abc"}, "base": {"ref": "main"},
+            })
+        if "/reviews?" in path:
+            return 200, {"Content-Type": "application/json", "X-Total-Count": "0"}, b"[]"
+        if "/commits/" in path:
+            return _json_resp(200, {"state": "success", "statuses": []})
+        return _json_resp(404, {})
+
+    forge_a = _LoopbackServer(_forge_handler)
+    forge_b = _LoopbackServer(_forge_handler)
+    try:
+        home = tmp_path / "home"
+        wt_home = home / ".agent-worktrees"
+        wt_home.mkdir(parents=True)
+        (wt_home / "repos.yaml").write_text(
+            f"repos:\n  app:\n    remote: {forge_a.base_url}/org/app.git\n",
+            encoding="utf-8",
+        )
+        (home / ".app").mkdir(parents=True)
+        (home / ".app" / "config.yaml").write_text(
+            f"pr:\n  provider: gitea\n  api_base: {forge_a.base_url}\n  token_env: FORGE_A_SECRET\n",
+            encoding="utf-8",
+        )
+
+        # 1. Cross-endpoint isolation: subscribing to forge_b MUST NOT inherit forge_a's token_env!
+        with pytest.raises(ProtocolError, match="Gitea authentication unavailable"):
+            standalone_bound_fetch(
+                "org/app", 1, "gitea", forge_b.base_url, home=home, worktrees_home=wt_home,
+            )
+        assert received_auth == []
+
+        # 2. Binding-level cache reuses discovery & token resolution across multiple PR polls.
+        from agent_pull_requests.repo_config import resolve_repo_config as orig_resolve_repo
+
+        resolve_calls = 0
+        token_calls = 0
+        orig_resolve_tok = protocol_base.resolve_driver_token
+
+        def _counting_repo(*args: Any, **kwargs: Any) -> ResolvedRepoConfig:
+            nonlocal resolve_calls
+            resolve_calls += 1
+            return orig_resolve_repo(*args, **kwargs)
+
+        def _counting_tok(*args: Any, **kwargs: Any) -> ResolvedToken:
+            nonlocal token_calls
+            token_calls += 1
+            return orig_resolve_tok(*args, **kwargs)
+
+        clear_binding_caches()
+        monkeypatch.setattr(protocol_drivers, "resolve_repo_config", _counting_repo)
+        monkeypatch.setattr(protocol_drivers, "resolve_driver_token", _counting_tok)
+        for pr_num in (1, 2, 1, 2):
+            snap = standalone_bound_fetch(
+                "org/app", pr_num, "gitea", forge_a.base_url, home=home, worktrees_home=wt_home,
+            )
+            assert snap.provider == "gitea"
+        assert resolve_calls == 1
+        assert token_calls == 1
+    finally:
+        clear_binding_caches()
+        forge_a.close()
+        forge_b.close()
+
+
+def test_review_fixes_github_enterprise_fork_merge_422_and_thread_pagination() -> None:
+    # Already-prefixed Enterprise Cloud API URL must not duplicate api.
+    assert github_endpoints("https://api.acme.ghe.com") == (
+        "https://api.acme.ghe.com",
+        "https://api.acme.ghe.com/graphql",
+    )
+
+    state = {"is_cross": True, "ref_exists_on_422": True, "delete_called": 0}
+
+    def _handler(
+        method: str, path: str, _headers: dict[str, str], raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        if method == "POST" and path == "/api/graphql":
+            req = json.loads(raw.decode("utf-8"))
+            q = req["query"]
+            if "PullRequestReviewThread" in q:
+                return _json_resp(200, {"data": {"node": {"comments": {
+                    "pageInfo": {"hasNextPage": False, "endCursor": None},
+                    "nodes": [{"id": "C2", "body": "second page", "createdAt": "t2", "updatedAt": "t2", "author": {"login": "rev"}}],
+                }}}})
+            if "reviewThreads" in q:
+                return _json_resp(200, {"data": {"repository": {"pullRequest": {
+                    "reviewThreads": {
+                        "pageInfo": {"hasNextPage": False, "endCursor": None},
+                        "nodes": [{
+                            "id": "PRRT_LONG", "isResolved": False, "isOutdated": False,
+                            "path": "a.py", "line": 10,
+                            "comments": {
+                                "pageInfo": {"hasNextPage": True, "endCursor": "CUR1"},
+                                "nodes": [{"id": "C1", "body": "first page", "createdAt": "t1", "updatedAt": "t1", "author": {"login": "rev"}}],
+                            },
+                        }],
+                    },
+                }}}})
+            return _json_resp(200, {"data": {"repository": {"pullRequest": {
+                "id": "PR1", "number": 5, "title": "Fork PR", "url": "https://ghe/o/r/pull/5",
+                "state": "OPEN", "isDraft": False, "isCrossRepository": state["is_cross"],
+                "headRepository": {"nameWithOwner": "forker/demo" if state["is_cross"] else "octo/demo"},
+                "mergeable": "MERGEABLE", "reviewDecision": "APPROVED",
+                "headRefName": "feature", "baseRefName": "main", "headRefOid": "sha5",
+                "updatedAt": "2026-12-16T10:00:00Z", "author": {"login": "forker"},
+                "labels": {"nodes": []},
+            }}}})
+        if method == "PUT" and path == "/api/v3/repos/octo/demo/pulls/5/merge":
+            return _json_resp(200, {"merged": True, "sha": "m5", "message": "merged"})
+        if method == "DELETE" and path == "/api/v3/repos/octo/demo/git/refs/heads/feature":
+            state["delete_called"] += 1
+            return _json_resp(422, {"message": "Reference cannot be deleted"})
+        if method == "GET" and path == "/api/v3/repos/octo/demo/git/refs/heads/feature":
+            return _json_resp(200, {"ref": "refs/heads/feature"}) if state["ref_exists_on_422"] else _json_resp(404, {})
+        return _json_resp(404, {})
+
+    srv = _LoopbackServer(_handler)
+    try:
+        cfg = ResolvedRepoConfig(repo="octo/demo", protocol="github", perspective="author", api_base=srv.base_url)
+        tok = ResolvedToken(value="gh-tok", auth_kind="bearer")
+        drv = GitHubProtocolDriver()
+
+        # 1. Fork PR must NEVER delete same-named branch in base repository.
+        res_fork = drv.merge_pull("octo/demo", 5, delete_branch=True, config=cfg, token=tok)
+        assert res_fork["merged"] is True and res_fork["branch_deleted"] is False
+        assert state["delete_called"] == 0
+
+        # 2. Same-repo HTTP 422 when ref still exists reports branch_deleted=False; when 404 reports True.
+        state["is_cross"] = False
+        res_still = drv.merge_pull("octo/demo", 5, delete_branch=True, config=cfg, token=tok)
+        assert res_still["branch_deleted"] is False and state["delete_called"] == 1
+        state["ref_exists_on_422"] = False
+        res_gone = drv.merge_pull("octo/demo", 5, delete_branch=True, config=cfg, token=tok)
+        assert res_gone["branch_deleted"] is True and state["delete_called"] == 2
+
+        # 3. Long thread paginates comments across cursors.
+        threads = drv.get_threads("octo/demo", 5, config=cfg, token=tok)["threads"]
+        assert [c["id"] for c in threads[0]["comments"]] == ["C1", "C2"]
+        assert threads[0]["comments_truncated"] is False
+    finally:
+        srv.close()
+
+
+def test_review_fixes_gitea_automerge_refusal_pagination_and_wip_listing() -> None:
+    merge_posts = 0
+    drift_mode = {"drift": False}
+
+    def _handler(
+        method: str, path: str, _headers: dict[str, str], _raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        nonlocal merge_posts
+        if method == "POST" and path.endswith("/merge"):
+            merge_posts += 1
+            return 200, {}, b""
+        if method == "GET" and path.endswith("/pulls/8"):
+            return _json_resp(200, {
+                "number": 8, "title": "WIP: Work", "state": "open", "merged": False,
+                "mergeable": True, "head": {"sha": "s8"}, "base": {"ref": "master"},
+            })
+        if method == "GET" and "/pulls/8/reviews?" in path:
+            # Clamped server page size (1 item per page across 2 pages) with later REQUEST_CHANGES!
+            if "page=1" in path:
+                return 200, {"Content-Type": "application/json", "X-Total-Count": "2"}, json.dumps([
+                    {"id": 10, "state": "APPROVED", "user": {"login": "rev"}, "dismissed": False},
+                ]).encode("utf-8")
+            if "page=2" in path:
+                hdr_count = "3" if drift_mode["drift"] else "2"
+                return 200, {"Content-Type": "application/json", "X-Total-Count": hdr_count}, json.dumps([
+                    {"id": 11, "state": "REQUEST_CHANGES", "user": {"login": "rev"}, "dismissed": False},
+                ]).encode("utf-8")
+            return _json_resp(200, [])
+        if method == "GET" and "/commits/s8/status" in path:
+            return _json_resp(200, {"state": "success", "statuses": []})
+        if method == "GET" and path.startswith("/api/v1/repos/org/app/pulls?"):
+            return _json_resp(200, [
+                {"number": 8, "title": "WIP: Work", "state": "open", "merged": False, "draft": False},
+            ])
+        return _json_resp(404, {})
+
+    srv = _LoopbackServer(_handler)
+    try:
+        cfg = ResolvedRepoConfig(repo="org/app", protocol="gitea", perspective="author", api_base=srv.base_url)
+        tok = ResolvedToken(value="gt-tok", auth_kind="token")
+        drv = GiteaProtocolDriver()
+
+        # 1. auto=True without consent label must refuse BEFORE calling immediate merge POST.
+        with pytest.raises(ProtocolError, match="consent label"):
+            drv.merge_pull("org/app", 8, auto=True, config=cfg, token=tok)
+        assert merge_posts == 0
+
+        # 2. Clamped short pages still traverse page 2 and see REQUEST_CHANGES.
+        snap = drv.get_snapshot("org/app", 8, config=cfg, token=tok)
+        assert snap.review_decision == "CHANGES_REQUESTED"
+
+        # 3. X-Total-Count drift mid-pagination fails closed rather than reducing partial history.
+        drift_mode["drift"] = True
+        with pytest.raises(ProtocolError, match="changed mid-pagination"):
+            drv.get_snapshot("org/app", 8, config=cfg, token=tok)
+
+        # 4. list_pulls detects WIP title prefix as isDraft=True.
+        listed = drv.list_pulls("org/app", config=cfg, token=tok)
+        assert listed[0]["isDraft"] is True
+    finally:
+        srv.close()
+
+
+def test_review_fixes_ado_commented_preserves_vote_commit_binding_and_inline_comments() -> None:
+    reviewer_puts = 0
+    posted_threads: list[dict[str, Any]] = []
+
+    def _handler(
+        method: str, path: str, _headers: dict[str, str], raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        nonlocal reviewer_puts
+        if method == "GET" and path.endswith("/pullRequests/15?api-version=7.1"):
+            return _json_resp(200, {
+                "pullRequestId": 15, "status": "active",
+                "lastMergeSourceCommit": {"commitId": "live-sha-15"},
+                "repository": {"name": "Repo", "project": {"name": "Proj"}},
+            })
+        if method == "GET" and path == "/_apis/connectionData":
+            return _json_resp(200, {"authenticatedUser": {"id": "uid-1"}})
+        if method == "PUT" and "/reviewers/" in path:
+            reviewer_puts += 1
+            return _json_resp(200, {"id": "uid-1", "vote": 10})
+        if method == "POST" and "/threads?" in path:
+            body = json.loads(raw.decode("utf-8"))
+            posted_threads.append(body)
+            return _json_resp(201, {"id": len(posted_threads)})
+        return _json_resp(404, {})
+
+    srv = _LoopbackServer(_handler)
+    try:
+        cfg = ResolvedRepoConfig(repo="Proj/Repo", protocol="azure-devops", perspective="reviewer", api_base=srv.base_url)
+        tok = ResolvedToken(value="ado-pat", auth_kind="basic-pat")
+        drv = AzureDevOpsProtocolDriver()
+
+        # 1. COMMENTED review must NOT PUT vote=0 (preserves existing vote) and publishes inline threads.
+        res = drv.submit_review(
+            "Proj/Repo", 15, event="comment", body="summary note",
+            commit_sha="live-sha-15",
+            comments=({"path": "src/a.py", "line": 4, "body": "inline nit"},),
+            config=cfg, token=tok,
+        )
+        assert res["state"] == "COMMENTED" and res["vote"] is None
+        assert reviewer_puts == 0
+        assert len(posted_threads) == 2
+        assert posted_threads[0]["threadContext"]["filePath"] == "/src/a.py"
+
+        # 2. Stale commit_sha fails closed BEFORE any mutation.
+        with pytest.raises(ProtocolError, match="head moved"):
+            drv.submit_review(
+                "Proj/Repo", 15, event="approve", commit_sha="stale-sha", config=cfg, token=tok,
+            )
+        assert reviewer_puts == 0
+    finally:
+        srv.close()
+
+
+def test_review_fixes_wildcard_default_and_host_qualified_github_accounts_and_daemon_wiring(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    from agent_pull_requests import __main__ as cli_main
+
+    home = tmp_path / "home"
+    wt_home = home / ".agent-worktrees"
+    wt_home.mkdir(parents=True)
+    (wt_home / "repos.yaml").write_text(
+        "\n".join([
+            "account_map:",
+            "  'github.com:*': wildcard-default",
+            "  'ghe.example.test:corp': ghe-owner-acct",
+            "repos:",
+            "  ghe-repo:",
+            "    remote: https://ghe.example.test/corp/app.git",
+            "    account: ghe-explicit-acct",
+            "  gh-repo:",
+            "    remote: https://github.com/corp/app.git",
+            "    account: pub-acct",
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    # 1. Canonical github.com:* wildcard resolves default account.
+    assert resolve_github_account("any/repo", home=home, worktrees_home=wt_home) == ("wildcard-default", True)
+    # 2. Host + slug matching distinguishes GHE vs github.com cleanly.
+    assert resolve_github_account("corp/app", hostname="ghe.example.test", home=home, worktrees_home=wt_home) == ("ghe-explicit-acct", True)
+    assert resolve_github_account("corp/app", hostname="github.com", home=home, worktrees_home=wt_home) == ("pub-acct", True)
+    assert resolve_github_account("corp/other", hostname="ghe.example.test", home=home, worktrees_home=wt_home) == ("ghe-owner-acct", True)
+
+    # Conflicting default_account vs account_map['github.com:*'] refuses.
+    (wt_home / "repos.yaml").write_text(
+        "default_account: legacy-a\naccount_map:\n  'github.com:*': wildcard-b\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ProtocolError, match="ambiguous"):
+        resolve_github_account("any/repo", home=home, worktrees_home=wt_home)
+
+    # 3. Production daemon fetch wiring uses standalone GitHub driver with no agent-worktrees on PATH.
+    from agent_pull_requests.master_cli import select_daemon_github_fetch
+
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    seen: list[tuple[str, int, str, str]] = []
+
+    def _stub_standalone(repo: str, num: int, proto: str, api: str = "") -> PRSnapshot:
+        seen.append((repo, num, proto, api))
+        return PRSnapshot(pr_state="open", head_sha="direct1", provider=proto)
+
+    monkeypatch.setattr(
+        "agent_pull_requests.protocol_drivers.standalone_bound_fetch",
+        _stub_standalone,
+    )
+    daemon_fetch, bound_fallback = select_daemon_github_fetch(
+        cli_main._watch_github_snapshot, cli_main._LEGACY_WATCH_GITHUB_SNAPSHOT,
+    )
+    assert bound_fallback is None
+    snap = daemon_fetch("octo/direct", 7)
+    assert snap.head_sha == "direct1"
+    assert seen == [("octo/direct", 7, "github", "")]

@@ -7,6 +7,8 @@ in-process drivers owned by ``agent-pull-requests`` with zero fallback to
 
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import replace
 from pathlib import Path
 
@@ -16,6 +18,7 @@ from .protocol_base import (
     ProtocolError,
     PRProtocolDriver,
     ResolvedToken,
+    resolve_driver_token,
     validate_endpoint_url,
 )
 from .protocol_gitea import GiteaProtocolDriver
@@ -24,6 +27,8 @@ from .repo_config import (
     Perspective,
     Protocol,
     ResolvedRepoConfig,
+    _home_dir,
+    _resolve_worktrees_root,
     normalize_protocol,
     resolve_repo_config,
 )
@@ -34,6 +39,23 @@ _DRIVERS: dict[Protocol, PRProtocolDriver] = {
     "gitea": GiteaProtocolDriver(),
     "azure-devops": AzureDevOpsProtocolDriver(),
 }
+
+DEFAULT_CONFIG_CACHE_TTL_S = 60.0
+DEFAULT_TOKEN_CACHE_TTL_S = 60.0
+DEFAULT_TOKEN_FAILURE_BACKOFF_S = 5.0
+
+_CACHE_LOCK = threading.Lock()
+_CONFIG_CACHE: dict[tuple[str, str, str, str, str, str], tuple[float, ResolvedRepoConfig]] = {}
+_TOKEN_CACHE: dict[tuple[str, str, str, str, str, str, str], tuple[float, ResolvedToken]] = {}
+_TOKEN_FAILURE_BACKOFF: dict[tuple[str, str, str, str, str, str, str], tuple[float, str]] = {}
+
+
+def clear_binding_caches() -> None:
+    """Clear shared standalone binding config and credential caches."""
+    with _CACHE_LOCK:
+        _CONFIG_CACHE.clear()
+        _TOKEN_CACHE.clear()
+        _TOKEN_FAILURE_BACKOFF.clear()
 
 
 def get_protocol_driver(protocol: str) -> PRProtocolDriver:
@@ -105,29 +127,117 @@ def _config_for_binding(
     cwd: Path | None = None,
     home: Path | None = None,
     worktrees_home: Path | None = None,
+    cache_ttl_s: float = DEFAULT_CONFIG_CACHE_TTL_S,
 ) -> ResolvedRepoConfig:
-    """Resolve repo credentials/policy for ``(repo, protocol, api_base)`` without endpoint drift."""
+    """Resolve repo credentials/policy for ``(repo, protocol, api_base)`` without cross-endpoint leakage.
+
+    Always inspects the repository's *original* configured ``(protocol, api_base)``
+    BEFORE applying subscription overrides. Configured ``token_command`` /
+    ``token_env`` are retained ONLY when the repository's original protocol AND
+    endpoint match the requested binding exactly, preventing credentials configured
+    for forge A from ever being sent to forge B.
+    """
     norm_api = _normalize_api_base(api_base)
+    eff_home = _home_dir(home)
+    eff_wt, _ = _resolve_worktrees_root(eff_home, worktrees_home)
+    cache_key = (
+        repo.casefold(),
+        protocol,
+        norm_api,
+        str(cwd) if cwd is not None else "",
+        str(eff_home),
+        str(eff_wt),
+    )
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _CONFIG_CACHE.get(cache_key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+
+    bare = ResolvedRepoConfig(
+        repo=repo, protocol=protocol, perspective="author", api_base=norm_api,
+    )
     try:
+        # Resolve WITHOUT passing api_base override so we observe the repo's genuine configured endpoint.
         resolved = resolve_repo_config(
             repo=repo,
             protocol=protocol,
-            api_base=norm_api,
             cwd=cwd,
             home=home,
             worktrees_home=worktrees_home,
         )
-        # Never inherit another forge's token_command/token_env if api_base differed.
-        resolved_api = _normalize_api_base(resolved.api_base)
-        if resolved.protocol != protocol or (norm_api and resolved_api and resolved_api != norm_api):
-            return ResolvedRepoConfig(
-                repo=repo, protocol=protocol, perspective="author", api_base=norm_api,
-            )
-        return replace(resolved, protocol=protocol, api_base=norm_api)
+        orig_api = _normalize_api_base(resolved.api_base)
+        if resolved.protocol != protocol or orig_api != norm_api:
+            # Endpoint mismatch: never leak another forge's credentials or policy onto this binding.
+            result = bare
+        else:
+            result = replace(resolved, protocol=protocol, api_base=norm_api)
     except ValueError:
-        return ResolvedRepoConfig(
-            repo=repo, protocol=protocol, perspective="author", api_base=norm_api,
-        )
+        result = bare
+
+    with _CACHE_LOCK:
+        _CONFIG_CACHE[cache_key] = (time.monotonic() + cache_ttl_s, result)
+    return result
+
+
+def _cached_token_for_config(
+    config: ResolvedRepoConfig,
+    *,
+    home: Path | None = None,
+    worktrees_home: Path | None = None,
+    cache_ttl_s: float = DEFAULT_TOKEN_CACHE_TTL_S,
+    failure_backoff_s: float = DEFAULT_TOKEN_FAILURE_BACKOFF_S,
+) -> ResolvedToken:
+    eff_home = _home_dir(home)
+    eff_wt, _ = _resolve_worktrees_root(eff_home, worktrees_home)
+    token_key = (
+        config.repo.casefold(),
+        config.protocol,
+        _normalize_api_base(config.api_base),
+        config.token_command,
+        config.token_env,
+        str(eff_home),
+        str(eff_wt),
+    )
+    now = time.monotonic()
+    with _CACHE_LOCK:
+        cached = _TOKEN_CACHE.get(token_key)
+        if cached is not None and cached[0] > now:
+            return cached[1]
+        failed = _TOKEN_FAILURE_BACKOFF.get(token_key)
+        if failed is not None and failed[0] > now:
+            raise ProtocolError(failed[1], transient=True)
+    try:
+        tok = resolve_driver_token(config, home=home, worktrees_home=worktrees_home)
+    except ProtocolError as exc:
+        with _CACHE_LOCK:
+            _TOKEN_FAILURE_BACKOFF[token_key] = (time.monotonic() + failure_backoff_s, str(exc))
+        raise
+    with _CACHE_LOCK:
+        _TOKEN_CACHE[token_key] = (time.monotonic() + cache_ttl_s, tok)
+        _TOKEN_FAILURE_BACKOFF.pop(token_key, None)
+    return tok
+
+
+def _invalidate_token_for_config(
+    config: ResolvedRepoConfig,
+    *,
+    home: Path | None = None,
+    worktrees_home: Path | None = None,
+) -> None:
+    eff_home = _home_dir(home)
+    eff_wt, _ = _resolve_worktrees_root(eff_home, worktrees_home)
+    token_key = (
+        config.repo.casefold(),
+        config.protocol,
+        _normalize_api_base(config.api_base),
+        config.token_command,
+        config.token_env,
+        str(eff_home),
+        str(eff_wt),
+    )
+    with _CACHE_LOCK:
+        _TOKEN_CACHE.pop(token_key, None)
 
 
 def standalone_bound_fetch(
@@ -153,7 +263,17 @@ def standalone_bound_fetch(
         repo, norm_proto, norm_api, cwd=cwd, home=home, worktrees_home=worktrees_home,
     )
     driver = get_protocol_driver(norm_proto)
-    snap = driver.get_snapshot(repo, number, config=config, token=token)
+    effective_token = (
+        token
+        if token is not None
+        else _cached_token_for_config(config, home=home, worktrees_home=worktrees_home)
+    )
+    try:
+        snap = driver.get_snapshot(repo, number, config=config, token=effective_token)
+    except ProtocolError as exc:
+        if token is None and exc.http_status in (401, 403):
+            _invalidate_token_for_config(config, home=home, worktrees_home=worktrees_home)
+        raise
     if snap.provider and normalize_protocol(snap.provider) != norm_proto:
         raise ValueError(
             f"standalone snapshot provider mismatch: expected {norm_proto!r}, got {snap.provider!r}"
@@ -162,6 +282,7 @@ def standalone_bound_fetch(
 
 
 __all__ = [
+    "clear_binding_caches",
     "get_protocol_driver",
     "resolve_driver_and_config",
     "standalone_bound_fetch",

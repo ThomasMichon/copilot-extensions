@@ -94,20 +94,45 @@ def effective_master_config_path(
     return str(path.resolve())
 
 
+def standalone_github_snapshot(repo: str, number: int) -> PRSnapshot:
+    from .protocol_drivers import standalone_bound_fetch
+
+    return standalone_bound_fetch(repo, number, "github", "")
+
+
+def select_daemon_github_fetch(
+    current: Callable[[str, int], PRSnapshot],
+    legacy_default: Callable[[str, int], PRSnapshot],
+) -> tuple[Callable[[str, int], PRSnapshot], Callable[[str, int], PRSnapshot] | None]:
+    """Return ``(fetch, bound_fallback)`` using the standalone driver unless monkeypatched."""
+    if current is not legacy_default:
+        return current, current
+    return standalone_github_snapshot, None
+
+
 def serve_governed(
     invocation: Any,
     args: argparse.Namespace,
     *,
-    fetch: Callable[[str, int], PRSnapshot],
+    fetch: Callable[[str, int], PRSnapshot] | None = None,
     native_fetch: Callable[[str, int, str], PRSnapshot],
 ) -> int:
+    from .protocol_drivers import standalone_bound_fetch
     from .watch_entry import ensure, serve_passive
 
     if getattr(args, "passive_instance", None):
         state_root = installation_state_root(invocation)
         effective = effective_master_config_path(state_root=state_root)
-        wrapped = wrap_daemon_fetch(fetch, state_root=state_root)
-        bound = wrap_daemon_bound_fetch(fetch, state_root=state_root)
+        effective_fetch: Callable[[str, int], PRSnapshot] = (
+            fetch
+            if fetch is not None
+            else (lambda repo, number: standalone_bound_fetch(repo, number, "github", ""))
+        )
+        wrapped = wrap_daemon_fetch(effective_fetch, state_root=state_root)
+        bound = wrap_daemon_bound_fetch(
+            None if fetch is None else fetch,
+            state_root=state_root,
+        )
         return serve_passive(
             invocation, args, fetch=wrapped, native_fetch=native_fetch,
             bound_fetch=bound, master_config=effective,

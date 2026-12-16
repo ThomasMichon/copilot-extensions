@@ -31,8 +31,9 @@ _RICH_STATUS_QUERY = (
     "query($owner: String!, $name: String!, $number: Int!) { "
     "repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { "
-    "id number title url state isDraft mergeable reviewDecision "
+    "id number title url state isDraft isCrossRepository mergeable reviewDecision "
     "headRefName baseRefName headRefOid updatedAt "
+    "headRepository { nameWithOwner } "
     "author { login } "
     "labels(first: 50) { nodes { name } } "
     "} } }"
@@ -46,8 +47,20 @@ _THREADS_QUERY = (
     "pageInfo { hasNextPage endCursor } "
     "nodes { "
     "id isResolved isOutdated path line originalLine "
-    "comments(first: 50) { nodes { id body createdAt updatedAt author { login } } } "
-    "} } } } }"
+    "comments(first: 50) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { id body createdAt updatedAt author { login } } "
+    "} } } } } }"
+)
+
+_THREAD_COMMENTS_QUERY = (
+    "query($threadId: ID!, $cursor: String) { "
+    "node(id: $threadId) { "
+    "... on PullRequestReviewThread { "
+    "comments(first: 100, after: $cursor) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { id body createdAt updatedAt author { login } } "
+    "} } } }"
 )
 
 _ENABLE_AUTO_MERGE_MUTATION = (
@@ -110,6 +123,8 @@ def github_endpoints(api_base: str) -> tuple[str, str]:
     if path:
         return f"{scheme}://{netloc}{path}", f"{scheme}://{netloc}{path}/graphql"
     if host.endswith(".ghe.com"):
+        if host.startswith("api."):
+            return f"{scheme}://{netloc}", f"{scheme}://{netloc}/graphql"
         return f"{scheme}://api.{netloc}", f"{scheme}://api.{netloc}/graphql"
     return f"{scheme}://{netloc}/api/v3", f"{scheme}://{netloc}/api/graphql"
 
@@ -258,6 +273,7 @@ class GitHubProtocolDriver:
         )
         pr = self._require_pr_node(payload, repo, number)
         author_obj = pr.get("author") or {}
+        head_repo_obj = pr.get("headRepository") or {}
         labels_nodes = ((pr.get("labels") or {}).get("nodes") or [])
         labels = [
             str(lbl["name"])
@@ -272,6 +288,12 @@ class GitHubProtocolDriver:
             "url": str(pr.get("url") or ""),
             "state": str(pr.get("state") or ""),
             "isDraft": bool(pr.get("isDraft", False)),
+            "isCrossRepository": bool(pr.get("isCrossRepository", False)),
+            "headRepository": (
+                str(head_repo_obj.get("nameWithOwner") or "")
+                if isinstance(head_repo_obj, dict)
+                else ""
+            ),
             "mergeable": str(pr.get("mergeable") or ""),
             "reviewDecision": str(pr.get("reviewDecision") or ""),
             "headRefName": str(pr.get("headRefName") or ""),
@@ -454,25 +476,24 @@ class GitHubProtocolDriver:
             for node in rt.get("nodes") or []:
                 if not isinstance(node, dict):
                     continue
-                comments = []
-                for c in (node.get("comments") or {}).get("nodes") or []:
-                    if not isinstance(c, dict):
-                        continue
-                    author = c.get("author") or {}
-                    comments.append({
-                        "id": str(c.get("id") or ""),
-                        "author": str(author.get("login") or "") if isinstance(author, dict) else "",
-                        "body": str(c.get("body") or ""),
-                        "created_at": str(c.get("createdAt") or ""),
-                        "updated_at": str(c.get("updatedAt") or ""),
-                    })
+                thread_id = str(node.get("id") or "")
+                comments_conn = node.get("comments") or {}
+                comments = self._decode_thread_comments(comments_conn.get("nodes") or [])
+                c_page_info = comments_conn.get("pageInfo") or {}
+                comments_truncated = False
+                if thread_id and c_page_info.get("hasNextPage") and c_page_info.get("endCursor"):
+                    extra, comments_truncated = self._paginate_thread_comments(
+                        thread_id, str(c_page_info["endCursor"]), config=config, token=tok,
+                    )
+                    comments.extend(extra)
                 threads.append({
-                    "id": str(node.get("id") or ""),
+                    "id": thread_id,
                     "is_resolved": bool(node.get("isResolved", False)),
                     "is_outdated": bool(node.get("isOutdated", False)),
                     "path": str(node.get("path") or ""),
                     "line": node.get("line") if node.get("line") is not None else node.get("originalLine"),
                     "comments": comments,
+                    "comments_truncated": comments_truncated,
                 })
             page_info = rt.get("pageInfo") or {}
             if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
@@ -485,6 +506,50 @@ class GitHubProtocolDriver:
             "supported": True,
             "threads": threads,
         }
+
+    @staticmethod
+    def _decode_thread_comments(nodes: list[Any]) -> list[dict[str, Any]]:
+        decoded: list[dict[str, Any]] = []
+        for c in nodes:
+            if not isinstance(c, dict):
+                continue
+            author = c.get("author") or {}
+            decoded.append({
+                "id": str(c.get("id") or ""),
+                "author": str(author.get("login") or "") if isinstance(author, dict) else "",
+                "body": str(c.get("body") or ""),
+                "created_at": str(c.get("createdAt") or ""),
+                "updated_at": str(c.get("updatedAt") or ""),
+            })
+        return decoded
+
+    def _paginate_thread_comments(
+        self,
+        thread_id: str,
+        initial_cursor: str,
+        *,
+        config: ResolvedRepoConfig,
+        token: ResolvedToken,
+    ) -> tuple[list[dict[str, Any]], bool]:
+        collected: list[dict[str, Any]] = []
+        cursor: str | None = initial_cursor
+        for _ in range(20):
+            payload = self._graphql(
+                _THREAD_COMMENTS_QUERY,
+                {"threadId": thread_id, "cursor": cursor},
+                config=config,
+                token=token,
+            )
+            node = (payload.get("data") or {}).get("node")
+            if not isinstance(node, dict):
+                return collected, True
+            conn = node.get("comments") or {}
+            collected.extend(self._decode_thread_comments(conn.get("nodes") or []))
+            page_info = conn.get("pageInfo") or {}
+            if not page_info.get("hasNextPage") or not page_info.get("endCursor"):
+                return collected, False
+            cursor = str(page_info["endCursor"])
+        return collected, True
 
     def create_pull(
         self,
@@ -661,9 +726,18 @@ class GitHubProtocolDriver:
         if expected_head_sha:
             merge_body["sha"] = expected_head_sha
         head_ref = ""
+        can_delete_same_repo_branch = False
         if delete_branch:
             st = self.get_status(repo, number, config=config, token=tok)
             head_ref = str(st.get("headRefName") or "")
+            is_cross = bool(st.get("isCrossRepository", False))
+            head_repo = str(st.get("headRepository") or "")
+            # Only delete the branch on {owner}/{name} when verified to belong to the base repo.
+            can_delete_same_repo_branch = (
+                bool(head_ref)
+                and not is_cross
+                and (not head_repo or head_repo.casefold() == repo.casefold())
+            )
         status, data = self._rest(
             "PUT",
             f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/pulls/{number}/merge",
@@ -678,14 +752,19 @@ class GitHubProtocolDriver:
                 http_status=status,
             )
         branch_deleted = False
-        if delete_branch and head_ref:
-            del_status, _ = self._rest(
-                "DELETE",
-                f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}/git/refs/heads/{quote(head_ref, safe='/')}",
-                config=config,
-                token=tok,
+        if can_delete_same_repo_branch:
+            ref_path = (
+                f"/repos/{quote(owner, safe='')}/{quote(name, safe='')}"
+                f"/git/refs/heads/{quote(head_ref, safe='/')}"
             )
-            branch_deleted = del_status in (200, 204, 422)
+            del_status, _ = self._rest("DELETE", ref_path, config=config, token=tok)
+            if del_status in (200, 204):
+                branch_deleted = True
+            elif del_status == 422:
+                # HTTP 422 can mean either "already deleted" or "ref cannot be deleted";
+                # confirm absence via GET before reporting branch_deleted=True.
+                check_status, _ = self._rest("GET", ref_path, config=config, token=tok)
+                branch_deleted = check_status == 404
         return {
             "repo": repo,
             "number": number,

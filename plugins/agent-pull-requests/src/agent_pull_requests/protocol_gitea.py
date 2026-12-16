@@ -112,6 +112,37 @@ class GiteaProtocolDriver:
     def _token(self, config: ResolvedRepoConfig, token: ResolvedToken | None) -> ResolvedToken:
         return token if token is not None else resolve_driver_token(config)
 
+    def _request_with_headers(
+        self,
+        method: str,
+        path: str,
+        *,
+        config: ResolvedRepoConfig,
+        token: ResolvedToken,
+        json_body: Any | None = None,
+        retries: int = 1,
+    ) -> tuple[int, Any, dict[str, str]]:
+        url = self._api(config, path)
+        delay = 0.5
+        last: tuple[int, Any, dict[str, str]] = (0, "", {})
+        for attempt in range(1, max(1, retries) + 1):
+            try:
+                status, payload, resp_headers = http_json_request(
+                    method, url, headers=self._headers(token), json_body=json_body,
+                )
+            except ProtocolError:
+                if attempt >= retries:
+                    raise
+                time.sleep(delay)
+                delay *= 2
+                continue
+            last = (status, payload, resp_headers)
+            if not is_transient_status(status) or attempt >= retries:
+                return last
+            time.sleep(delay)
+            delay *= 2
+        return last
+
     def _request(
         self,
         method: str,
@@ -122,26 +153,10 @@ class GiteaProtocolDriver:
         json_body: Any | None = None,
         retries: int = 1,
     ) -> tuple[int, Any]:
-        url = self._api(config, path)
-        delay = 0.5
-        last: tuple[int, Any] = (0, "")
-        for attempt in range(1, max(1, retries) + 1):
-            try:
-                status, payload, _ = http_json_request(
-                    method, url, headers=self._headers(token), json_body=json_body,
-                )
-            except ProtocolError:
-                if attempt >= retries:
-                    raise
-                time.sleep(delay)
-                delay *= 2
-                continue
-            last = (status, payload)
-            if not is_transient_status(status) or attempt >= retries:
-                return last
-            time.sleep(delay)
-            delay *= 2
-        return last
+        status, payload, _ = self._request_with_headers(
+            method, path, config=config, token=token, json_body=json_body, retries=retries,
+        )
+        return status, payload
 
     def _repo_path(self, repo: str) -> str:
         owner, name = parse_repo_slug(repo)
@@ -150,10 +165,19 @@ class GiteaProtocolDriver:
     def _all_reviews(
         self, repo: str, number: int, *, config: ResolvedRepoConfig, token: ResolvedToken,
     ) -> list[dict[str, Any]]:
+        """Paginate Gitea PR reviews fail-closed until full exhaustion is proven.
+
+        Never stops early on a short page (Gitea can clamp ``limit`` server-side).
+        Honors ``X-Total-Count`` when present (refusing mid-pagination drift or
+        count contradictions) and fails closed if the page bound is reached
+        before exhaustion.
+        """
+        max_pages = 50
         reviews: list[dict[str, Any]] = []
         seen: set[int] = set()
-        for page in range(1, 21):
-            status, batch = self._request(
+        expected_total: int | None = None
+        for page in range(1, max_pages + 1):
+            status, batch, headers = self._request_with_headers(
                 "GET",
                 f"{self._repo_path(repo)}/pulls/{number}/reviews?limit=50&page={page}",
                 config=config,
@@ -166,20 +190,60 @@ class GiteaProtocolDriver:
                     transient=is_transient_status(status),
                     http_status=status,
                 )
+            raw_count = headers.get("x-total-count", "").strip()
+            page_total: int | None = None
+            if raw_count:
+                try:
+                    page_total = int(raw_count)
+                except ValueError as exc:
+                    raise ProtocolError(
+                        f"Gitea PR #{number} returned malformed X-Total-Count header {raw_count!r}"
+                    ) from exc
+                if page_total < 0:
+                    raise ProtocolError(
+                        f"Gitea PR #{number} returned negative X-Total-Count {page_total}"
+                    )
+            if page == 1:
+                expected_total = page_total
+            elif expected_total is not None and page_total != expected_total:
+                raise ProtocolError(
+                    f"Gitea PR #{number} review count changed mid-pagination "
+                    f"({expected_total} -> {page_total}); refusing incomplete review history",
+                    transient=True,
+                )
             if not batch:
-                break
-            added = 0
+                if expected_total is not None and len(seen) < expected_total:
+                    raise ProtocolError(
+                        f"Gitea PR #{number} review history truncated: expected {expected_total}, "
+                        f"received {len(seen)}",
+                        transient=True,
+                    )
+                return reviews
             for item in batch:
                 if not isinstance(item, dict):
-                    continue
-                rid = int(item.get("id") or 0)
-                if rid and rid not in seen:
-                    seen.add(rid)
-                    reviews.append(item)
-                    added += 1
-            if added == 0 or len(batch) < 50:
-                break
-        return reviews
+                    raise ProtocolError(f"Gitea PR #{number} review page {page} contained non-object item")
+                raw_id = item.get("id")
+                if type(raw_id) is not int or raw_id < 1:
+                    raise ProtocolError(f"Gitea PR #{number} review page {page} contained invalid review id")
+                if raw_id in seen:
+                    raise ProtocolError(
+                        f"Gitea PR #{number} review pagination overlapped on id {raw_id}",
+                        transient=True,
+                    )
+                seen.add(raw_id)
+                reviews.append(item)
+            if expected_total is not None:
+                if len(seen) > expected_total:
+                    raise ProtocolError(
+                        f"Gitea PR #{number} review count contradicted rows ({len(seen)} > {expected_total})",
+                        transient=True,
+                    )
+                if len(seen) == expected_total:
+                    return reviews
+        raise ProtocolError(
+            f"Gitea PR #{number} review pagination reached {max_pages}-page bound without exhaustion; "
+            "refusing to reduce incomplete review history"
+        )
 
     def _commit_status(
         self, repo: str, head_sha: str, *, config: ResolvedRepoConfig, token: ResolvedToken,
@@ -408,13 +472,15 @@ class GiteaProtocolDriver:
             base = pr.get("base") or {}
             user = pr.get("user") or {}
             mergeable_raw = pr.get("mergeable")
+            title_text = str(pr.get("title") or "")
+            _, is_wip = strip_wip_title(title_text, config.wip_title_prefixes)
             results.append({
                 "repo": repo,
                 "number": int(pr.get("number") or 0),
-                "title": str(pr.get("title") or ""),
+                "title": title_text,
                 "url": str(pr.get("html_url") or ""),
                 "state": "MERGED" if merged else str(pr.get("state") or "open").upper(),
-                "isDraft": bool(pr.get("draft", False)),
+                "isDraft": bool(pr.get("draft", False)) or is_wip,
                 "mergeable": "" if mergeable_raw is None else ("MERGEABLE" if mergeable_raw else "CONFLICTING"),
                 "reviewDecision": "",
                 "headRefName": str(head.get("ref") or "") if isinstance(head, dict) else "",
@@ -671,6 +737,11 @@ class GiteaProtocolDriver:
             raise ProtocolError(f"unsupported merge method {method!r}")
         tok = self._token(config, token)
         consent = automerge_label or (config.automerge_label if auto else "")
+        if auto and not consent:
+            raise ProtocolError(
+                f"Gitea auto-merge for {repo}#{number} requires a consent label "
+                "(configure pr.automerge_label or pass automerge_label); refusing immediate merge"
+            )
         if consent:
             err = self._attach_labels(repo, number, (consent,), config=config, token=tok)
             if err:
@@ -679,7 +750,7 @@ class GiteaProtocolDriver:
                 "repo": repo,
                 "number": number,
                 "method": norm_method,
-                "auto": False,
+                "auto": bool(auto),
                 "consent_label": consent,
                 "merged": False,
                 "provider": "gitea",
