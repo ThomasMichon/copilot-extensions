@@ -1725,6 +1725,41 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
         if os.name != "nt":
             assert symlink_writes(process(supervisor, exe=base, pid=47704))
 
+    # macOS has no native read_process_context(): unmarked Dispatch supervisors fail closed
+    # as operator-stopped drain blockers, while marked app-slot supervisors still attribute cleanly.
+    from worktree_manager import footprint_migration_writers as writers_mod
+
+    no_context: services.ContextReader = lambda _proc: None
+    assert writers_mod.dispatch_env_matches(
+        process(supervisor, exe=base, pid=47705),
+        [legacy],
+        context_reader=no_context,
+        is_supervisor=True,
+        platform="darwin",
+    )
+    assert not writers_mod.dispatch_env_matches(
+        process(marked_app_supervisor, exe=base, pid=47706),
+        [legacy],
+        context_reader=no_context,
+        is_supervisor=True,
+        platform="darwin",
+    )
+    assert writers_mod.dispatch_env_matches(
+        process(marked_app_supervisor, exe=base, pid=47706),
+        [app],
+        context_reader=no_context,
+        is_supervisor=True,
+        platform="darwin",
+    )
+    # On non-darwin platforms, unavailable context for a non-existent/foreign PID does not match.
+    assert not writers_mod.dispatch_env_matches(
+        process(supervisor, exe=base, pid=47705),
+        [legacy],
+        context_reader=no_context,
+        is_supervisor=True,
+        platform="linux",
+    )
+
 
 def test_lifecycle_verbs_drop_every_footprint_pinned_runtime_location() -> None:
     legacy = r"C:\h\.agent-dispatch"

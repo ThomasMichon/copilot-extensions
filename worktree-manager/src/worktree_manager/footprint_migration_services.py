@@ -249,6 +249,7 @@ def state_writers(
                 dispatch_roots,
                 env_reader=env_reader,
                 context_reader=context_reader,
+                is_supervisor=_DISPATCH_SUPERVISOR(process),
             )
         return False
 

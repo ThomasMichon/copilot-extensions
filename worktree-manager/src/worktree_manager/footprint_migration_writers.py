@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 
@@ -148,13 +149,9 @@ def dispatch_env_matches(
     *,
     env_reader: EnvReader | None = None,
     context_reader: ContextReader | None = None,
+    is_supervisor: bool = False,
+    platform: str | None = None,
 ) -> bool:
-    observed = _read_env_and_cwd(
-        process, env_reader=env_reader, context_reader=context_reader,
-    )
-    if observed is None:
-        return False
-    env, cwd = observed
     root_paths: list[Path] = []
     for root in dispatch_roots:
         root_paths.append(root)
@@ -165,6 +162,22 @@ def dispatch_env_matches(
         if resolved_root != root:
             root_paths.append(resolved_root)
     patterns = [_root_pattern(root) for root in root_paths]
+    observed = _read_env_and_cwd(
+        process, env_reader=env_reader, context_reader=context_reader,
+    )
+    if observed is None:
+        slot_root = _dispatch_app_slot_root(process, {})
+        if slot_root is not None:
+            return any(
+                _under(path, patterns)
+                for path in _canonical_candidates(slot_root, str(Path.home()), None)
+            )
+        # macOS has no native read_process_context(); fail closed on unmarked
+        # Dispatch supervisors so live writers block the drain (supervisors are
+        # operator-stopped and never terminated by migration).
+        active_platform = sys.platform if platform is None else platform
+        return is_supervisor and active_platform == "darwin"
+    env, cwd = observed
     home = _env_value(env, "USERPROFILE" if os.name == "nt" else "HOME") or str(Path.home())
     run_dir = _env_value(env, "AGENT_DISPATCH_RUN_DIR")
     if run_dir and any(_under(path, patterns) for path in _canonical_candidates(run_dir, home, cwd)):
