@@ -629,22 +629,38 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     refusal = automatic_updates.automatic_update_refusal(auto_spec)
     assert refusal is not None and "maintenance.automatic is false" in refusal
 
-    # If bootstrap wrote selector=new before staging finished (no current-version in app Manager),
-    # an unpinned automatic request still honors legacy Manager's maintenance.automatic = false.
+    # If bootstrap wrote selector=new before staging finished (empty current-version or missing slot),
+    # both unpinned automatic work and controller automatic work still honor legacy Manager's opt-out.
     (expected_app_mgr / "config.toml").unlink()
+    (expected_app_mgr / "current-version").write_text("1.0.0\n", encoding="utf-8")
     legacy_mgr = profile_home / ".worktree-manager"
     legacy_mgr.mkdir(parents=True, exist_ok=True)
     (legacy_mgr / "config.toml").write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
+    assert "WORKTREE_MANAGER_ROOT" not in dict(
+        update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+    )
     mid_migration_refusal = automatic_updates.automatic_update_refusal(auto_spec)
     assert mid_migration_refusal is not None and "maintenance.automatic is false" in mid_migration_refusal
 
-    # Once app Manager is staged (current-version present), standalone/launch-update requests
-    # (controller=False) pin WORKTREE_MANAGER_ROOT to app Manager so a retained worker follows
-    # app Manager's policy even when legacy Manager has a conflicting opt-out.
-    (expected_app_mgr / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    # Once app Manager has a completed staged slot (versions/<slot>/.install-complete.json),
+    # standalone/launch-update requests (infer_manager_root=True) and automatic controller
+    # requests pin WORKTREE_MANAGER_ROOT to app Manager so even a retained worker follows
+    # app Manager's policy over a conflicting legacy opt-out.
+    slot_dir = expected_app_mgr / "versions" / "1.0.0"
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    (slot_dir / ".install-complete.json").write_text(
+        json.dumps({"version": "1.0.0", "completed_at": "2026-12-16T00:00:00Z", "pid": 1}),
+        encoding="utf-8",
+    )
     (expected_app_mgr / "config.toml").write_text("[maintenance]\nautomatic = true\n", encoding="utf-8")
-    ctx_standalone = dict(update_driver_cli._request_context(controller=False, cwd=tmp_path))
+    ctx_standalone = dict(
+        update_driver_cli._request_context(controller=False, cwd=tmp_path, infer_manager_root=True, automatic=True)
+    )
     assert Path(ctx_standalone["WORKTREE_MANAGER_ROOT"]).resolve() == expected_app_mgr
+    ctx_controller_auto = dict(
+        update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+    )
+    assert Path(ctx_controller_auto["WORKTREE_MANAGER_ROOT"]).resolve() == expected_app_mgr
     pinned_auto_spec = ud_core.RequestSpec(
         backend="engine",
         project="sample-project",
@@ -655,8 +671,11 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     )
     assert automatic_updates.automatic_update_refusal(pinned_auto_spec) is None
 
-    # Explicit WORKTREE_MANAGER_ROOT skips selector discovery even if install-footprint is corrupt.
+    # Explicit WORKTREE_MANAGER_ROOT skips selector discovery even if install-footprint is corrupt,
+    # and non-policy JSON requests (infer_manager_root=False, e.g. stage-update) never read the selector.
     (profile_home / ".copilot-extensions" / "install-footprint").write_bytes(b"\xff\xfe\x00invalid")
+    ctx_stage = dict(update_driver_cli._request_context(controller=False, cwd=tmp_path, infer_manager_root=False))
+    assert "WORKTREE_MANAGER_ROOT" not in ctx_stage
     pinned_root = tmp_path / "pinned-manager"
     pinned_spec = ud_core.RequestSpec(
         backend="engine",

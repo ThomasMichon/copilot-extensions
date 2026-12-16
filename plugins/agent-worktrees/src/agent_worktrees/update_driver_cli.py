@@ -121,7 +121,13 @@ def _invocation_cwd() -> Path:
     return (core._INVOCATION_CWD or Path.cwd()).resolve()
 
 
-def _request_context(*, controller: bool = False, cwd: Path | None = None) -> tuple[tuple[str, str], ...]:
+def _request_context(
+    *,
+    controller: bool = False,
+    cwd: Path | None = None,
+    infer_manager_root: bool = False,
+    automatic: bool = False,
+) -> tuple[tuple[str, str], ...]:
     context = dict(_context())
     if os.environ.get(_TOOLCHAIN_REQUEST_KEY):
         context.update(
@@ -156,6 +162,8 @@ def _request_context(*, controller: bool = False, cwd: Path | None = None) -> tu
             if root is not None and registered is not None and root.resolve() != registered.resolve():
                 raise ValueError("Manager root disagrees with its registration")
             if root is None and registered is None:
+                from update_driver.pending_updates import staged_app_manager_ready
+
                 from .reconcile_application_footprint import (
                     application_runtime_dir,
                     install_footprint,
@@ -163,7 +171,9 @@ def _request_context(*, controller: bool = False, cwd: Path | None = None) -> tu
 
                 profile_home = Path.home()
                 if not context.get("COPILOT_EXTENSIONS_CONTEXT") and install_footprint(profile_home) == "new":
-                    root = application_runtime_dir("worktree-manager", profile_home)
+                    app_root = application_runtime_dir("worktree-manager", profile_home)
+                    if not automatic or staged_app_manager_ready(app_root):
+                        root = app_root
                 else:
                     root = profile_home / ".worktree-manager"
             else:
@@ -172,10 +182,12 @@ def _request_context(*, controller: bool = False, cwd: Path | None = None) -> tu
             if not root.is_absolute():
                 raise ValueError("Manager root requires an absolute invocation directory")
             context["WORKTREE_MANAGER_ROOT"] = str(root.resolve())
-    elif not context.get("COPILOT_EXTENSIONS_CONTEXT"):
-        # Pin the active application-footprint Manager root on standalone/launch-update
-        # requests too so a retained worker from a previous release enforces the app
-        # Manager's policy instead of falling back to ~/.worktree-manager.
+    elif infer_manager_root and not context.get("COPILOT_EXTENSIONS_CONTEXT"):
+        # Pin the active application-footprint Manager root on requests that consult
+        # Manager policy (standalone update / launch-update) so a retained worker from
+        # a previous release enforces the app Manager's policy instead of ~/.worktree-manager.
+        from update_driver.pending_updates import staged_app_manager_ready
+
         from .reconcile_application_footprint import (
             application_runtime_dir,
             install_footprint,
@@ -184,7 +196,7 @@ def _request_context(*, controller: bool = False, cwd: Path | None = None) -> tu
         profile_home = Path.home()
         if install_footprint(profile_home) == "new":
             app_root = application_runtime_dir("worktree-manager", profile_home)
-            if (app_root / "current-version").is_file():
+            if staged_app_manager_ready(app_root):
                 context["WORKTREE_MANAGER_ROOT"] = str(app_root.resolve())
     return tuple(context.items())
 
@@ -412,7 +424,13 @@ def cmd_update_request(args: argparse.Namespace) -> int:
         bypass = ["--no-manager"] if getattr(args, "no_manager", False) else []
         spec = driver.RequestSpec(
             backend="engine", argv=tuple([*bypass, *flags]), project=project or "", cwd=str(cwd),
-            source=str(cfg.install_dir().resolve()), context=_request_context(controller=controller, cwd=cwd),
+            source=str(cfg.install_dir().resolve()),
+            context=_request_context(
+                controller=controller,
+                cwd=cwd,
+                infer_manager_root=True,
+                automatic=getattr(args, "auto", False),
+            ),
             repair=not getattr(args, "auto", False),
             authority=request_authority,
         )

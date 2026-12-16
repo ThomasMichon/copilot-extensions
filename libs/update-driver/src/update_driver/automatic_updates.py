@@ -9,7 +9,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from single_instance_lease.operation import OperationLock
 
@@ -126,7 +126,74 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
     cell = bool(context.get("COPILOT_EXTENSIONS_CONTEXT", "").strip())
     manager_root = context.get("WORKTREE_MANAGER_ROOT")
     if not cell or manager_root or spec.backend == "manager":
-        from .pending_updates import default_manager_root
+        def _resolve_footprint_helpers() -> tuple[Any, Any]:
+            try:
+                from update_driver.pending_updates import (
+                    default_manager_root as _dmr,
+                    staged_app_manager_ready as _ready,
+                )
+
+                return _dmr, _ready
+            except ImportError:
+                import os as _os
+                import re as _re
+                import stat as _stat
+
+                _slot_re = _re.compile(r"[0-9][A-Za-z0-9._+-]*")
+
+                def _ordinary(path: Path, expected: Any) -> None:
+                    info = path.lstat()
+                    if not expected(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+                        raise ValueError(f"invalid install footprint selector: {path} must be an ordinary path")
+
+                def _dmr(*, home: Path | None = None, cell: str = "") -> Path:
+                    profile_home = Path.home() if home is None else home
+                    if cell:
+                        return (profile_home / ".worktree-manager").resolve()
+                    sel = profile_home / ".copilot-extensions" / "install-footprint"
+                    try:
+                        _ordinary(sel.parent, _stat.S_ISDIR)
+                        _ordinary(sel, _stat.S_ISREG)
+                        with sel.open("rb") as stream:
+                            if not _stat.S_ISREG(_os.fstat(stream.fileno()).st_mode):
+                                raise ValueError(f"install footprint selector must be a regular file: {sel}")
+                            val = stream.read(9)
+                    except FileNotFoundError:
+                        return (profile_home / ".worktree-manager").resolve()
+                    if val in (b"new", b"new\n", b"new\r\n"):
+                        return (profile_home / ".copilot-extensions" / "apps" / "worktree-manager").resolve()
+                    if val in (b"legacy", b"legacy\n", b"legacy\r\n"):
+                        return (profile_home / ".worktree-manager").resolve()
+                    raise ValueError(f"invalid install footprint selector {sel}: {val!r}")
+
+                def _ready(app_root: Path) -> bool:
+                    try:
+                        current = app_root / "current-version"
+                        _ordinary(app_root, _stat.S_ISDIR)
+                        _ordinary(current, _stat.S_ISREG)
+                        with current.open("rb") as stream:
+                            if not _stat.S_ISREG(_os.fstat(stream.fileno()).st_mode):
+                                return False
+                            raw = stream.read(4097)
+                        if len(raw) > 4096:
+                            return False
+                        slot = raw.decode("utf-8-sig").strip()
+                        if not slot or not _slot_re.fullmatch(slot) or slot.endswith("."):
+                            return False
+                        slot_dir = app_root / "versions" / slot
+                        _ordinary(app_root / "versions", _stat.S_ISDIR)
+                        _ordinary(slot_dir, _stat.S_ISDIR)
+                        complete = slot_dir / ".install-complete.json"
+                        _ordinary(complete, _stat.S_ISREG)
+                        with complete.open("rb") as stream:
+                            if not _stat.S_ISREG(_os.fstat(stream.fileno()).st_mode):
+                                return False
+                            marker = json.loads(stream.read(65537).decode("utf-8"))
+                        return isinstance(marker, dict) and marker.get("version") == slot
+                    except (OSError, UnicodeError, ValueError):
+                        return False
+
+                return _dmr, _ready
 
         def _check_manager_policy(target_root: Path) -> str | None:
             if spec.backend in {"engine", "engine-launch-update"} and not (
@@ -155,10 +222,12 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
             return None
 
         try:
+            ready_fn = None
             if manager_root:
                 root = Path(manager_root).expanduser()
             else:
-                root = default_manager_root(cell="cell" if cell else "")
+                default_root_fn, ready_fn = _resolve_footprint_helpers()
+                root = default_root_fn(cell="cell" if cell else "")
             if not root.is_absolute():
                 if not spec.cwd or not Path(spec.cwd).is_absolute():
                     return "Manager automatic-maintenance policy requires an absolute request cwd; nothing ran"
@@ -171,10 +240,12 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                 return refusal
             if not manager_root and not cell:
                 # Bootstrap writes install-footprint=new before staging succeeds. If an unpinned
-                # automatic request runs while the application Manager is not yet staged, also
-                # honor the legacy Manager's policy so opt-outs are never bypassed mid-migration.
+                # automatic request runs while the application Manager does not yet have a
+                # completed staged slot, also honor the legacy Manager's policy so opt-outs are
+                # never bypassed mid-migration.
                 legacy_root = (Path.home() / ".worktree-manager").resolve()
-                if root != legacy_root and not (root / "current-version").is_file():
+                assert ready_fn is not None
+                if root != legacy_root and not ready_fn(root):
                     legacy_refusal = _check_manager_policy(legacy_root)
                     if legacy_refusal is not None:
                         return legacy_refusal

@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 import stat
 import time
@@ -14,6 +16,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from .core import RequestSpec, TrustedRunner
 
+_SLOT_RE = re.compile(r"[0-9][A-Za-z0-9._+-]*")
+
 
 def _selector_path(home: Path | None = None) -> Path:
     return (Path.home() if home is None else home) / ".copilot-extensions" / "install-footprint"
@@ -23,6 +27,36 @@ def _require_ordinary(path: Path, expected: Callable[[int], bool]) -> None:
     info = path.lstat()
     if not expected(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
         raise ValueError(f"invalid install footprint selector: {path} must be an ordinary path")
+
+
+def staged_app_manager_ready(app_root: Path) -> bool:
+    """Return True only when ``app_root`` selects an existing, completed staged Manager slot."""
+    try:
+        current = app_root / "current-version"
+        _require_ordinary(app_root, stat.S_ISDIR)
+        _require_ordinary(current, stat.S_ISREG)
+        with current.open("rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            raw = stream.read(4097)
+        if len(raw) > 4096:
+            return False
+        slot = raw.decode("utf-8-sig").strip()
+        if not slot or not _SLOT_RE.fullmatch(slot) or slot.endswith("."):
+            return False
+        versions_dir = app_root / "versions"
+        _require_ordinary(versions_dir, stat.S_ISDIR)
+        slot_dir = versions_dir / slot
+        _require_ordinary(slot_dir, stat.S_ISDIR)
+        complete_file = slot_dir / ".install-complete.json"
+        _require_ordinary(complete_file, stat.S_ISREG)
+        with complete_file.open("rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                return False
+            marker = json.loads(stream.read(65537).decode("utf-8"))
+        return isinstance(marker, dict) and marker.get("version") == slot
+    except (OSError, UnicodeError, ValueError):
+        return False
 
 
 def install_footprint(home: Path | None = None) -> str:
