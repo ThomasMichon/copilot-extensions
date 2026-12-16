@@ -4057,25 +4057,33 @@ function Invoke-ServingRuntimeReconcile {
 }
 
 function Invoke-RequiredGracefulCutover {
-    $output = & $LinkPython -m agent_bridge deploy --require-live-predecessor --json --health-timeout 180 | Out-String
-    $rc = $LASTEXITCODE
-    $confirmed = $false
-    if ($rc -eq 0) {
-        try {
-            $result = ConvertFrom-Json -InputObject $output -ErrorAction Stop
-            $confirmed = $output.TrimStart().StartsWith('{') -and
-                ($result -is [PSCustomObject]) -and
-                ($result.PSObject.Properties.Name -contains 'ok') -and
-                ($result.ok -is [bool]) -and $result.ok -and
-                (-not ($result.PSObject.Properties.Name -contains 'skipped') -or $result.skipped -ne $true)
-        } catch {
-            Write-Warn "Required graceful cutover returned invalid JSON: $_"
+    param([switch]$Ordinary)
+    foreach ($probe in @($false, $true)) {
+        if ($probe -and -not $Ordinary) { break }
+        [string[]]$mode = if ($probe) { @('--reconcile-serving', '--probe-serving') }
+            elseif ($Ordinary) { @() } else { @('--require-live-predecessor') }
+        $output = & $LinkPython -m agent_bridge deploy @mode --json --health-timeout 180 | Out-String
+        $rc = $LASTEXITCODE
+        $confirmed = $false
+        if ($rc -eq 0) {
+            try {
+                $result = ConvertFrom-Json -InputObject $output -ErrorAction Stop
+                $confirmed = $output.TrimStart().StartsWith('{') -and
+                    ($result -is [PSCustomObject]) -and
+                    ($result.PSObject.Properties.Name -contains 'ok') -and
+                    ($result.ok -is [bool]) -and $result.ok -and
+                    (-not ($result.PSObject.Properties.Name -contains 'skipped') -or $result.skipped -ne $true)
+            } catch {
+                Write-Warn "Update cutover returned invalid JSON: $_"
+            }
+        }
+        if (-not $confirmed) {
+            $label = if ($Ordinary) { 'Update activation' } else { 'Required graceful cutover' }
+            throw "$label was not confirmed: $output`nRuntime selection may already have changed; no fallback restart or garbage collection attempted."
         }
     }
-    if (-not $confirmed) {
-        throw "Required graceful cutover was not confirmed: $output`nRuntime selection may already have changed; no fallback restart or garbage collection attempted."
-    }
-    Write-Ok 'Required graceful cutover confirmed'
+    if ($Ordinary) { Write-Ok 'Serving activation confirmed' }
+    else { Write-Ok 'Required graceful cutover confirmed' }
 }
 
 function Invoke-Update {
@@ -4163,8 +4171,8 @@ function Invoke-Update {
     # daemon is running -- activation always cuts over automatically (no opt-in).
     # It hands off via the installer-internal `agent_bridge deploy` seam (new
     # daemon on a fresh port -> flip routing -> drain + retire the old), so a live
-    # dispatch is never collapsed; it falls back to the classic stop-and-swap only
-    # when the cutover can't run or fails.
+    # dispatch is never collapsed. An unconfirmed cutover fails without a
+    # stop-and-swap fallback or success summary.
     #
     # Legacy layout: the venv is updated IN PLACE, so cutover requires the venv to
     # already exist (we must not rebuild python.exe under a running daemon).
@@ -4348,19 +4356,8 @@ function Invoke-Update {
         # Give the cutover a generous health window: a cold fresh-build first start
         # (even after the warm-up above) can outlast the 60s deploy default, which
         # is tuned for warm standalone cutovers -- see #864.
-        if ($RequireGracefulCutover) {
-            Invoke-RequiredGracefulCutover
-        } else {
-            & $LinkPython -m agent_bridge deploy --force --health-timeout 180 2>&1 | ForEach-Object { Write-Host "  $_" }
-        }
-        if ($RequireGracefulCutover -or $LASTEXITCODE -eq 0) {
-            Write-Ok 'Cutover complete (zero-downtime)'
-        } else {
-            Write-Warn 'Cutover failed -- falling back to a stop-and-restart swap'
-            if (Invoke-UpdateDrainStop -Signature $predecessorSignature -TimeoutSec 30) {
-                Invoke-UpdateStart -Signature $predecessorSignature | Out-Null
-            }
-        }
+        if ($RequireGracefulCutover) { Invoke-RequiredGracefulCutover }
+        else { Invoke-RequiredGracefulCutover -Ordinary }
     } else {
         Invoke-UpdateStart -Signature $predecessorSignature | Out-Null
     }
