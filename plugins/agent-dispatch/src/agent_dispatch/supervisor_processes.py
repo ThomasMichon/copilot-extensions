@@ -197,18 +197,30 @@ def _is_supervisor_wrapper(process: WindowsProcess, install_dir: str | Path) -> 
     return launcher in command_line
 
 
-def _registered_supervisor_roots(
+_OPAQUE_SUPERVISOR_SERVICES = frozenset(
+    {"agent-dispatch-supervisor", "agent-dispatch-lane", "agent-dispatch-registration"}
+)
+
+
+def _discover_registered_supervisors(
     processes: Iterable[WindowsProcess], install_dir: str | Path,
-) -> set[int]:
+) -> tuple[set[int], dict[int, str], dict[int, str]]:
+    """Return ``(verified_roots, verified_births, cooperative_only_births)``.
+
+    Opaque Session-0 candidates (empty ``executable`` and ``command_line``) must
+    name a supervisor-specific service (never the shared ``agent-dispatch``
+    service used by coordinators) and carry a non-empty registered ``birth``.
+    Only ``identity_state == "matching"`` authorizes forceful tree termination;
+    opaque candidates whose live birth cannot be queried cross-session are
+    placed in ``cooperative_only_births`` so only a birth-bound cooperative
+    retirement sentinel is sent to them.
+    """
     candidates: dict[str, WindowsProcess] = {}
     opaque_candidates: dict[str, WindowsProcess] = {}
     for process in processes:
         if _is_supervisor_runtime(process, install_dir):
             continue
         if not process.executable and not process.command_line:
-            # Session-0 / S4U processes hide ExecutablePath and CommandLine from
-            # non-elevated Session-1 Win32_Process queries; match them strictly
-            # through the owner-verified daemon instance registry below.
             opaque_candidates[str(process.pid)] = process
             continue
         if (
@@ -222,14 +234,16 @@ def _registered_supervisor_roots(
         ):
             candidates[str(process.pid)] = process
     if not candidates and not opaque_candidates:
-        return set()
+        return set(), {}, {}
     from agent_procutil._daemon_instance_identity import identity_state, path_identity
     from agent_procutil._daemon_instance_io import expanded_path as _expanded_path
     from agent_procutil.daemon_instances import inspect_instances
 
     root = ntpath.normcase(str(_expanded_path(Path(install_dir))))
     device, inode = path_identity(Path(install_dir))
-    selected: set[int] = set()
+    verified: set[int] = set()
+    verified_births: dict[int, str] = {}
+    cooperative_only: dict[int, str] = {}
     for record in inspect_instances():
         pid_text = record.get("pid", "")
         candidate = candidates.get(pid_text)
@@ -238,14 +252,14 @@ def _registered_supervisor_roots(
             candidate = opaque_candidates.get(pid_text)
             opaque = candidate is not None
         service = record.get("service")
+        allowed_services = (
+            _OPAQUE_SUPERVISOR_SERVICES
+            if opaque
+            else (_OPAQUE_SUPERVISOR_SERVICES | {"agent-dispatch"})
+        )
         if (
             candidate is None
-            or service not in {
-                "agent-dispatch",
-                "agent-dispatch-registration",
-                "agent-dispatch-supervisor",
-                "agent-dispatch-lane",
-            }
+            or service not in allowed_services
             or any(
                 record.get(key) != value
                 for key, value in {
@@ -267,22 +281,39 @@ def _registered_supervisor_roots(
                 continue
         elif not _under_install_root(recorded_root, root):
             continue
+        birth = record.get("birth", "")
+        if not isinstance(birth, str) or not birth:
+            continue
         if not opaque:
-            if record.get("birth") != "windows:" + candidate.start_time:
+            if birth != "windows:" + candidate.start_time:
                 continue
-            state = identity_state(candidate.pid, record["birth"])
+            state = identity_state(candidate.pid, birth)
             if state in {"dead", "reused"}:
                 continue
             if state != "matching":
                 raise RuntimeError("registered supervisor native identity is unavailable")
+            verified.add(candidate.pid)
+            verified_births[candidate.pid] = birth
         else:
-            birth = record.get("birth", "")
-            if birth:
-                state = identity_state(candidate.pid, birth)
-                if state in {"dead", "reused"}:
-                    continue
-        selected.add(candidate.pid)
-    return selected
+            state = identity_state(candidate.pid, birth)
+            if state in {"dead", "reused"}:
+                continue
+            if state == "matching":
+                verified.add(candidate.pid)
+                verified_births[candidate.pid] = birth
+            else:
+                cooperative_only[candidate.pid] = birth
+    return verified, verified_births, cooperative_only
+
+
+def _registered_supervisor_roots(
+    processes: Iterable[WindowsProcess], install_dir: str | Path,
+) -> set[int]:
+    verified, _, _ = _discover_registered_supervisors(processes, install_dir)
+    return verified
+
+
+_DEFAULT_REGISTERED_ROOTS = _registered_supervisor_roots
 
 
 def select_supervisor_generation_pids(
@@ -449,7 +480,14 @@ def retire_windows_supervisor_generations(
             result.errors.append(f"process enumeration failed: {exc}")
             break
         try:
-            registered_roots = _registered_supervisor_roots(processes, install_dir)
+            verified_births: dict[int, str] = {}
+            cooperative_only_births: dict[int, str] = {}
+            if _registered_supervisor_roots is _DEFAULT_REGISTERED_ROOTS:
+                registered_roots, verified_births, cooperative_only_births = (
+                    _discover_registered_supervisors(processes, install_dir)
+                )
+            else:
+                registered_roots = _registered_supervisor_roots(processes, install_dir)
         except Exception as exc:
             result.errors.append(f"native supervisor custody unavailable: {exc}")
             break
@@ -463,23 +501,47 @@ def retire_windows_supervisor_generations(
             )
             if pid not in attempted
         ]
-        if not selected:
+        coop_pids = [
+            pid for pid in sorted(cooperative_only_births) if pid not in attempted and pid not in selected
+        ]
+        if not selected and not coop_pids:
             break
         result.selected.extend(selected)
+        result.selected.extend(coop_pids)
         pending = [pid for pid in selected if pid != os.getpid()]
+        pending_coop = [pid for pid in coop_pids if pid != os.getpid()]
         attempted.update(selected)
+        attempted.update(coop_pids)
+
+        target_births: dict[int, str] = dict(verified_births)
+        target_births.update(cooperative_only_births)
+        for process in processes:
+            if process.pid not in target_births and process.start_time.isdigit():
+                target_births[process.pid] = "windows:" + process.start_time
+
+        all_pending = pending + pending_coop
         gracefully_retired: set[int] = set()
-        if pending:
+        if all_pending:
             if graceful_retire is not None:
-                gracefully_retired = set(graceful_retire(effective_run_dir, pending))
+                gracefully_retired = set(graceful_retire(effective_run_dir, all_pending))
             elif terminate is terminate_process:
                 from zdd.diagnostic_exit import pid_alive_windows
                 from .supervisor_retire_signal import request_graceful_retirement
 
                 gracefully_retired = request_graceful_retirement(
                     effective_run_dir,
-                    pending,
+                    all_pending,
                     is_alive=pid_alive_windows,
+                    target_births=target_births,
+                )
+        for pid in pending_coop:
+            if pid in gracefully_retired:
+                result.retired.append(pid)
+            else:
+                # Never call forceful TerminateProcess on a PID whose live birth
+                # could not be verified cross-session.
+                result.errors.append(
+                    f"cooperative retirement timed out for unverified opaque pid={pid}"
                 )
         for pid in pending:
             if pid in gracefully_retired:
@@ -487,7 +549,12 @@ def retire_windows_supervisor_generations(
                 continue
             if terminate is terminate_process:
                 snapshot = next(process for process in processes if process.pid == pid)
-                stopped = terminate_process(pid, expected_start_time=snapshot.start_time)
+                expected = snapshot.start_time
+                if not expected and pid in verified_births:
+                    reg_birth = verified_births[pid]
+                    if reg_birth.startswith("windows:"):
+                        expected = reg_birth.partition(":")[2]
+                stopped = terminate_process(pid, expected_start_time=expected)
             else:
                 stopped = terminate(pid)
             if stopped:

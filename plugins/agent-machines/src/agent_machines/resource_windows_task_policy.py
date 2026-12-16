@@ -84,7 +84,8 @@ class WindowsTaskPolicyResourceHandler(ResourceHandler):
             )
         if decision:
             decisions.append(decision)
-            findings.append(info)
+            if info is not None:
+                findings.append(info)
 
         policy_path = next(
             (
@@ -113,7 +114,9 @@ class WindowsTaskPolicyResourceHandler(ResourceHandler):
         try:
             desired_logon = validate_logon_type(desired_raw)
         except WindowsTaskPolicyError as exc:
-            return ResourceResult(self.TYPE, resolved.id, False, dry_run, "error", error=str(exc))
+            return ResourceResult(
+                self.TYPE, resolved.id, False, dry_run, "error", detail=str(exc)
+            )
 
         override = resolved.desired.get("policy_path")
         target = Path(override) if override else default_policy_path(ctx.home)
@@ -121,7 +124,9 @@ class WindowsTaskPolicyResourceHandler(ResourceHandler):
         try:
             current = read_windows_task_policy(target)
         except WindowsTaskPolicyError as exc:
-            return ResourceResult(self.TYPE, resolved.id, False, dry_run, "error", error=str(exc))
+            return ResourceResult(
+                self.TYPE, resolved.id, False, dry_run, "error", detail=str(exc)
+            )
 
         details: list[str] = []
         changed = False
@@ -138,7 +143,7 @@ class WindowsTaskPolicyResourceHandler(ResourceHandler):
                 write_windows_task_policy(desired_logon, target)
             except (OSError, WindowsTaskPolicyError) as exc:
                 return ResourceResult(
-                    self.TYPE, resolved.id, False, dry_run, "error", error=str(exc)
+                    self.TYPE, resolved.id, False, dry_run, "error", detail=str(exc)
                 )
             changed = True
             prior = current if current is not None else "<absent/default:interactive>"

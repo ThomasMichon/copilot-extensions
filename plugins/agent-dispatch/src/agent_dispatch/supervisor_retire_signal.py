@@ -39,10 +39,21 @@ def _is_ordinary_path(path: Path) -> bool:
     return True
 
 
+def _current_birth_identity(pid: int) -> str | None:
+    try:
+        from agent_procutil._daemon_instance_identity import birth_identity
+
+        value = birth_identity(pid)
+        return value if isinstance(value, str) and value else None
+    except Exception:
+        return None
+
+
 def write_retire_request(
     run_dir: Path,
     pid: int,
     *,
+    target_birth: str | None = None,
     reason: str = "update",
     now: float | None = None,
 ) -> Path | None:
@@ -58,7 +69,7 @@ def write_retire_request(
         return None
     if not _is_ordinary_path(target):
         return None
-    payload = {
+    payload: dict[str, object] = {
         "schema": RETIRE_SCHEMA,
         "version": RETIRE_VERSION,
         "pid": int(pid),
@@ -66,6 +77,8 @@ def write_retire_request(
         "requested_at": time.time() if now is None else float(now),
         "reason": str(reason or "update")[:128],
     }
+    if isinstance(target_birth, str) and target_birth.strip():
+        payload["target_birth"] = target_birth.strip()
     encoded = json.dumps(payload, separators=(",", ":"), sort_keys=True)
     tmp_path: Path | None = None
     try:
@@ -92,10 +105,11 @@ def is_retire_requested(
     run_dir: Path,
     pid: int | None = None,
     *,
+    expected_birth: str | None = None,
     now: float | None = None,
     max_age_s: float = _MAX_AGE_S,
 ) -> bool:
-    """Return ``True`` when a fresh, valid retirement request targets ``pid``."""
+    """Return ``True`` when a fresh, birth-matching retirement request targets ``pid``."""
     target_pid = os.getpid() if pid is None else int(pid)
     if target_pid <= 0:
         return False
@@ -123,6 +137,18 @@ def is_retire_requested(
     if current - float(requested_at) > max_age_s:
         clear_retire_request(run_dir, target_pid)
         return False
+    req_birth = raw.get("target_birth")
+    if req_birth is not None:
+        if not isinstance(req_birth, str) or not req_birth.strip():
+            clear_retire_request(run_dir, target_pid)
+            return False
+        actual_birth = (
+            expected_birth if expected_birth is not None else _current_birth_identity(target_pid)
+        )
+        if not actual_birth or actual_birth != req_birth.strip():
+            if actual_birth:
+                clear_retire_request(run_dir, target_pid)
+            return False
     return True
 
 
@@ -145,13 +171,14 @@ def request_graceful_retirement(
     pids: Iterable[int],
     *,
     is_alive: Callable[[int], bool],
+    target_births: dict[int, str] | None = None,
     timeout_s: float = 8.0,
     poll_s: float = 0.1,
     reason: str = "update",
     monotonic: Callable[[], float] = time.monotonic,
     sleep: Callable[[float], None] = time.sleep,
 ) -> set[int]:
-    """Signal ``pids`` via retirement sentinels and wait for graceful self-exit.
+    """Signal ``pids`` via birth-bound retirement sentinels and wait for self-exit.
 
     Returns the subset of ``pids`` confirmed exited before ``timeout_s`` elapsed.
     Sentinels are always cleaned up on exit or timeout so stale files never
@@ -161,9 +188,12 @@ def request_graceful_retirement(
     if not targets:
         return set()
 
+    births = target_births or {}
     signaled: list[int] = []
     for pid in targets:
-        if write_retire_request(run_dir, pid, reason=reason) is not None:
+        if write_retire_request(
+            run_dir, pid, target_birth=births.get(pid), reason=reason
+        ) is not None:
             signaled.append(pid)
     if not signaled:
         return set()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -63,11 +64,54 @@ def test_policy_write_and_read_round_trip(tmp_path: Path) -> None:
         {"schema": POLICY_SCHEMA, "version": 1, "logon_type": "s4u", "extra": True},
     ],
 )
-def test_policy_rejects_invalid_documents(tmp_path: Path, payload: dict) -> None:
+def test_policy_rejects_invalid_documents(tmp_path: Path, payload: dict[str, Any]) -> None:
     policy = tmp_path / "windows-task-policy.json"
     policy.write_text(json.dumps(payload), encoding="utf-8")
     with pytest.raises(WindowsTaskPolicyError):
         read_windows_task_policy(policy)
+
+
+def test_handler_returns_structured_error_on_corrupt_policy_file(tmp_path: Path) -> None:
+    policy_path = tmp_path / ".copilot-extensions" / "windows-task-policy.json"
+    policy_path.parent.mkdir(parents=True)
+    policy_path.write_text("{not-json", encoding="utf-8")
+    pkg_file = tmp_path / "policy.yaml"
+    pkg_file.write_text(
+        "schema_version: 3\n"
+        "package: repo-a/tasks\n"
+        "gate: [host-a]\n"
+        "resources:\n"
+        "  - type: windows-task-policy\n"
+        "    logon_type: s4u\n"
+        f"    policy_path: {json.dumps(str(policy_path))}\n",
+        encoding="utf-8",
+    )
+    resolved, findings = resolve_resources([load_package(pkg_file)], "host-a", "windows")
+    assert not findings
+    handler = WindowsTaskPolicyResourceHandler()
+    result = handler.apply(resolved[0], _ctx(tmp_path), dry_run=False)
+    assert result.action == "error"
+    assert result.status == "error"
+    assert "Invalid policy JSON" in result.detail
+
+
+def test_handler_reports_unavailable_audit_on_query_failure(tmp_path: Path) -> None:
+    policy_path = tmp_path / ".copilot-extensions" / "windows-task-policy.json"
+    pkg_file = tmp_path / "policy.yaml"
+    pkg_file.write_text(
+        "schema_version: 3\n"
+        "package: repo-a/tasks\n"
+        "gate: [host-a]\n"
+        "resources:\n"
+        "  - type: windows-task-policy\n"
+        "    logon_type: s4u\n"
+        f"    policy_path: {json.dumps(str(policy_path))}\n",
+        encoding="utf-8",
+    )
+    resolved, _ = resolve_resources([load_package(pkg_file)], "host-a", "windows")
+    handler = WindowsTaskPolicyResourceHandler()
+    result = handler.apply(resolved[0], _ctx(tmp_path, stdout="", returncode=1), dry_run=True)
+    assert "scheduled-task audit unavailable" in result.detail
 
 
 def test_manifest_validates_windows_task_policy_resource(tmp_path: Path) -> None:

@@ -50,6 +50,14 @@ SUITE_WINDOWS_TASKS: tuple[str, ...] = (
     "agent-index",
     "agent-logger-sync",
     "agent-machines-self-update-sweep",
+    "agent-machines-fleet-update-sweep",
+)
+
+#: Prefix families covering suffixed installations and named supervisor/health profiles.
+SUITE_WINDOWS_TASK_PREFIXES: tuple[str, ...] = (
+    "agent-dispatch-",
+    "agent-dispatch-supervisor-",
+    "agent-machines-health-",
 )
 
 _EXPECTED_PRINCIPAL_LOGON: dict[str, str] = {
@@ -188,7 +196,10 @@ def is_windows_elevated() -> bool:
     if sys.platform != "win32":
         return False
     try:
-        return bool(ctypes.windll.shell32.IsUserAnAdmin())  # type: ignore[attr-defined]
+        windll = getattr(ctypes, "windll", None)
+        if windll is None:
+            return False
+        return bool(windll.shell32.IsUserAnAdmin())
     except Exception:
         return False
 
@@ -197,24 +208,33 @@ def query_windows_task_logon_types(
     runner: Callable[[list[str]], Any],
     *,
     task_names: Sequence[str] = SUITE_WINDOWS_TASKS,
+    task_prefixes: Sequence[str] = SUITE_WINDOWS_TASK_PREFIXES,
 ) -> list[TaskLogonObservation] | None:
     """Inspect installed suite Scheduled Tasks on Windows read-only.
 
-    Returns ``None`` when the query command fails (never treats query errors as
-    an empty or healthy inventory).
+    Enumerates tasks under ``\\`` with terminating error handling so access-denied
+    or missing-cmdlet failures return ``None`` rather than looking like an empty
+    healthy inventory, while genuinely absent tasks simply produce no match.
     """
-    if not task_names:
+    if not task_names and not task_prefixes:
         return []
     names_json = json.dumps(list(task_names))
+    prefixes_json = json.dumps(list(task_prefixes))
     script = (
-        "$ErrorActionPreference='SilentlyContinue'; "
-        f"$wanted = ConvertFrom-Json '{names_json}'; "
+        "$ErrorActionPreference='Stop'; "
+        f"$wanted = @(ConvertFrom-Json '{names_json}'); "
+        f"$prefixes = @(ConvertFrom-Json '{prefixes_json}'); "
+        "$all = @(Get-ScheduledTask -TaskPath '\\' -ErrorAction Stop); "
         "$out = @(); "
-        "foreach ($n in $wanted) { "
-        "  $t = Get-ScheduledTask -TaskName $n -ErrorAction SilentlyContinue; "
-        "  if ($t) { "
+        "foreach ($t in $all) { "
+        "  $n = [string]$t.TaskName; "
+        "  $match = $wanted -contains $n; "
+        "  if (-not $match) { "
+        "    foreach ($p in $prefixes) { if ($n.StartsWith($p, [StringComparison]::OrdinalIgnoreCase)) { $match = $true; break } } "
+        "  }; "
+        "  if ($match) { "
         "    $out += [pscustomobject]@{ "
-        "      name = [string]$t.TaskName; "
+        "      name = $n; "
         "      logon_type = [string]$t.Principal.LogonType; "
         "      run_level = [string]$t.Principal.RunLevel; "
         "      state = [string]$t.State "

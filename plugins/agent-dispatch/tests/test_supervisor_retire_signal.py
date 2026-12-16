@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from agent_dispatch import supervisor_processes
+from agent_dispatch.supervisor import Supervisor
 from agent_dispatch.supervisor_processes import (
     WindowsProcess,
     retire_windows_supervisor_generations,
@@ -21,6 +25,7 @@ from agent_dispatch.supervisor_retire_signal import (
     retire_signal_path,
     write_retire_request,
 )
+from agent_dispatch.supervisor_source import wait_or_handoff
 
 
 def test_retire_signal_round_trip_and_expiry(tmp_path: Path) -> None:
@@ -38,6 +43,38 @@ def test_retire_signal_round_trip_and_expiry(tmp_path: Path) -> None:
 
     write_retire_request(run_dir, 4242, reason="update", now=1000.0)
     clear_retire_request(run_dir, 4242)
+    assert not retire_signal_path(run_dir, 4242).exists()
+
+
+def test_retire_signal_rejects_mismatched_birth_on_reused_pid(tmp_path: Path) -> None:
+    run_dir = tmp_path / "run"
+    write_retire_request(
+        run_dir,
+        4242,
+        target_birth="windows:134000000000000001",
+        reason="update",
+        now=1000.0,
+    )
+    assert (
+        is_retire_requested(
+            run_dir,
+            pid=4242,
+            expected_birth="windows:134000000000000001",
+            now=1005.0,
+        )
+        is True
+    )
+    # A replacement supervisor reusing PID 4242 has a different birth identity
+    # and must ignore and clear the stale sentinel rather than exiting.
+    assert (
+        is_retire_requested(
+            run_dir,
+            pid=4242,
+            expected_birth="windows:134000000000099999",
+            now=1005.0,
+        )
+        is False
+    )
     assert not retire_signal_path(run_dir, 4242).exists()
 
 
@@ -89,7 +126,7 @@ def test_retire_prefers_graceful_sentinel_before_terminate(
     def _list() -> list[WindowsProcess]:
         return list(remaining)
 
-    def _graceful(_run_dir: Path, pids) -> set[int]:
+    def _graceful(_run_dir: Path, pids: Iterable[int]) -> set[int]:
         assert set(pids) == {7001, 7002}
         remaining[:] = [p for p in remaining if p.pid != 7001]
         return {7001}
@@ -148,6 +185,157 @@ def test_registered_supervisor_roots_discovers_opaque_session0_process(
     opaque = WindowsProcess(pid=9101, parent_pid=9000, executable="", command_line="", start_time="")
     roots = supervisor_processes._registered_supervisor_roots([opaque], install_dir)
     assert roots == {9101}
+
+
+def test_opaque_coordinator_is_excluded_from_supervisor_retirement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "dispatch"
+    install_dir.mkdir()
+
+    import agent_procutil._daemon_instance_identity as identity_mod
+    import agent_procutil._daemon_instance_io as io_mod
+    import agent_procutil.daemon_instances as inst_mod
+
+    monkeypatch.setattr(io_mod, "expanded_path", lambda p: Path(p))
+    monkeypatch.setattr(identity_mod, "path_identity", lambda _p: ("dev1", "ino1"))
+    monkeypatch.setattr(identity_mod, "identity_state", lambda _pid, _birth: "matching")
+    monkeypatch.setattr(
+        inst_mod,
+        "inspect_instances",
+        lambda: [
+            {
+                "pid": "9201",
+                "service": "agent-dispatch",
+                "purpose": "production",
+                "lifecycle": "resident",
+                "state": "running",
+                "protected": "0",
+                "runtime_root": str(install_dir),
+                "runtime_device": "dev1",
+                "runtime_inode": "ino1",
+                "birth": "windows:134000000000000000",
+            }
+        ],
+    )
+
+    opaque_coord = WindowsProcess(
+        pid=9201, parent_pid=9000, executable="", command_line="", start_time=""
+    )
+    verified, _, coop = supervisor_processes._discover_registered_supervisors(
+        [opaque_coord], install_dir
+    )
+    assert verified == set()
+    assert coop == {}
+
+
+def test_unverified_opaque_supervisor_uses_cooperative_sentinel_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_dir = tmp_path / "dispatch"
+    install_dir.mkdir()
+
+    import agent_procutil._daemon_instance_identity as identity_mod
+    import agent_procutil._daemon_instance_io as io_mod
+    import agent_procutil.daemon_instances as inst_mod
+
+    monkeypatch.setattr(io_mod, "expanded_path", lambda p: Path(p))
+    monkeypatch.setattr(identity_mod, "path_identity", lambda _p: ("dev1", "ino1"))
+    monkeypatch.setattr(identity_mod, "identity_state", lambda _pid, _birth: "unavailable")
+    monkeypatch.setattr(
+        inst_mod,
+        "inspect_instances",
+        lambda: [
+            {
+                "pid": "9301",
+                "service": "agent-dispatch-supervisor",
+                "purpose": "production",
+                "lifecycle": "resident",
+                "state": "running",
+                "protected": "0",
+                "runtime_root": str(install_dir),
+                "runtime_device": "dev1",
+                "runtime_inode": "ino1",
+                "birth": "windows:134000000000000055",
+            }
+        ],
+    )
+
+    opaque = WindowsProcess(
+        pid=9301, parent_pid=9000, executable="", command_line="", start_time=""
+    )
+    terminated: list[int] = []
+    sent_to: list[int] = []
+
+    def _graceful(_run_dir: Path, pids: Iterable[int]) -> set[int]:
+        sent_to.extend(pids)
+        return set()  # simulate timeout; must NOT escalate to forceful terminate
+
+    def _record_terminate(pid: int) -> bool:
+        terminated.append(pid)
+        return True
+
+    result = retire_windows_supervisor_generations(
+        install_dir,
+        list_processes=lambda: [opaque],
+        graceful_retire=_graceful,
+        terminate=_record_terminate,
+        platform_name="nt",
+        run_dir=install_dir / "run",
+    )
+    assert sent_to == [9301]
+    assert terminated == []
+    assert not result.ok
+    assert any("unverified opaque pid=9301" in err for err in result.errors)
+
+
+def test_event_backed_wait_exits_on_retirement_without_events(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    monkeypatch.setenv("AGENT_DISPATCH_RUN_DIR", str(run_dir))
+
+    waits: list[float] = []
+
+    class _FakeWake:
+        def wait(self, timeout: float) -> bool:
+            waits.append(timeout)
+            if len(waits) == 1:
+                write_retire_request(run_dir, os.getpid(), reason="update")
+            return False
+
+    sup = Supervisor.__new__(Supervisor)
+    sup.event_wake = _FakeWake()  # type: ignore[assignment]
+    with pytest.raises(KeyboardInterrupt, match="retirement requested"):
+        sup.wait_for_turn_end(30.0)
+    assert waits == [1.0]
+    clear_retire_request(run_dir, os.getpid())
+
+
+def test_wait_or_handoff_honors_retirement_when_self_update_disabled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_dir = tmp_path / "run"
+    monkeypatch.setenv("AGENT_DISPATCH_RUN_DIR", str(run_dir))
+
+    sleeps: list[float] = []
+
+    def _sleep(step: float) -> None:
+        sleeps.append(step)
+        if len(sleeps) == 1:
+            write_retire_request(run_dir, os.getpid(), reason="update")
+
+    fake_daemon = SimpleNamespace(
+        _source_handoff=None,
+        self_update_enabled=False,
+        _managed_uncertain=False,
+        sleep=_sleep,
+    )
+    with pytest.raises(KeyboardInterrupt, match="retirement requested"):
+        wait_or_handoff(fake_daemon, 30.0)
+    assert len(sleeps) == 1
+    assert sleeps[0] <= 1.0
+    clear_retire_request(run_dir, os.getpid())
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell scheduling helper test")

@@ -2698,7 +2698,13 @@ function Get-ServiceMode {
         try {
             $m = ((Get-Content $marker -Raw -ErrorAction Stop)).Trim().ToLowerInvariant()
             if ($m -eq 'interactive') { return 'interactive' }
+            if ($m -eq 'boot') { return 'boot' }
         } catch { }
+    }
+    if (Get-Command Get-DispatchWindowsTaskLogonType -ErrorAction SilentlyContinue) {
+        $taskLogon = Get-DispatchWindowsTaskLogonType
+        if ($taskLogon -ceq 'Interactive') { return 'interactive' }
+        if ($taskLogon -ceq 'S4U') { return 'boot' }
     }
     return 'boot'
 }

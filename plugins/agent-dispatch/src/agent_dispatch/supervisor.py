@@ -3568,7 +3568,22 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         if timeout < 0:
             raise ValueError("supervisor interval must be non-negative")
         if self.event_wake is not None:
-            return self.event_wake.wait(timeout)
+            from .config import run_dir as _run_dir
+            from .supervisor_retire_signal import is_retire_requested
+
+            if timeout <= 1.0:
+                if is_retire_requested(_run_dir()):
+                    raise KeyboardInterrupt("supervisor retirement requested")
+                return self.event_wake.wait(timeout)
+            remaining = timeout
+            while remaining > 0:
+                if is_retire_requested(_run_dir()):
+                    raise KeyboardInterrupt("supervisor retirement requested")
+                step = min(1.0, remaining)
+                if self.event_wake.wait(step):
+                    return True
+                remaining -= step
+            return False
         if sleep is time.sleep and timeout > 1.0:
             from .config import run_dir as _run_dir
             from .supervisor_retire_signal import is_retire_requested
