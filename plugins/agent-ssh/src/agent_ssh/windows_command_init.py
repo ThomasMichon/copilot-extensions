@@ -154,8 +154,9 @@ def force_command(
     """
     validated_shell = validate_shell(shell)
     python = Path(sys.executable) if executable is None else Path(executable)
-    if python.name.casefold() == "pythonw.exe":
-        python = python.with_name("python.exe")
+    pure_python = PureWindowsPath(str(python))
+    if pure_python.name.casefold() == "pythonw.exe":
+        python = Path(str(pure_python.with_name("python.exe")))
     script = Path(__file__).absolute() if helper is None else Path(helper).absolute()
     validated_python = _validate_runtime_path(python, "python")
     validated_script = _validate_runtime_path(script, "initializer")
@@ -175,7 +176,7 @@ def force_command(
         ]
         if validated_sftp is not None:
             parts.extend(["--sftp-server", _ps_single_quote(validated_sftp)])
-        return " ".join(parts)
+        return " ".join(parts) + "; exit $LASTEXITCODE"
     parts = [
         f'"{validated_python}"', "-I", f'"{validated_script}"',
         "--shell", f'"{validated_shell}"',

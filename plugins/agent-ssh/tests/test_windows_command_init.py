@@ -163,7 +163,7 @@ def test_force_command_renders_for_cmd_powershell_and_rejects_unsupported_outer_
     assert ps_rendered == (
         f"& '{fake_console}' -I '{fake_helper}' "
         r"--shell 'C:\Windows\System32\cmd.exe' "
-        f"--sftp-server '{fake_sftp}'"
+        f"--sftp-server '{fake_sftp}'; exit $LASTEXITCODE"
     )
 
     with pytest.raises(ValueError, match="Unsupported OpenSSH DefaultShell"):
@@ -399,7 +399,7 @@ def test_native_force_command_survives_powershell_default_shell_with_metachar_pa
         helper=helper_copy,
         outer_shell=shell_exe,
     )
-    child_script = "print('ps-outer-shell-ok')"
+    child_script = "import sys; print('ps-outer-shell-ok'); sys.exit(17)"
     original = subprocess.list2cmdline([sys.executable, "-c", child_script])
     result = subprocess.run(  # noqa: S603
         [shell_exe, "-NoProfile", "-Command", rendered],
@@ -407,7 +407,7 @@ def test_native_force_command_survives_powershell_default_shell_with_metachar_pa
         input=b"", capture_output=True, timeout=20, check=False,
         **no_window_kwargs(),
     )
-    assert result.returncode == 0, result.stderr
+    assert result.returncode == 17, result.stderr
     assert result.stdout.strip() == b"ps-outer-shell-ok"
 
 
