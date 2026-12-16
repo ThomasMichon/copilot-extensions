@@ -39,7 +39,7 @@ These passing behavioral cases establish seven focused clauses:
 The tests assert the two-second render and ten-second wait boundaries directly.
 Their aggregate runtime is not substituted for either latency measurement.
 
-## Remaining regression clause - not complete
+## Regression discrepancies observed before reconciliation
 
 Three exact-schema assertions failed without a runtime change in this slice:
 
@@ -54,16 +54,96 @@ Three exact-schema assertions failed without a runtime change in this slice:
   the model adds `anchor_break_glass`, `anchor_direct` and `dispatch_origin`
   defaults beyond the test's exact expected mapping.
 
-The first is directly within cache row compatibility. The other failures
-limit the broader wire-regression claim; their owning behavior must be
-reconciled rather than weakening assertions merely to close this checklist.
-The two capture-module collection errors also remain unresolved and prevent
-claiming a green broad plugin run.
+These failures were the starting evidence for the following bounded correction,
+not waived assertions or changes to the historical captured artifacts.
+
+## 2026-12-15 - Fixture and capture-import reconciliation
+
+The current assertions now enumerate the additive row field, health capability
+map and telemetry descriptor, and session-creation defaults explicitly while
+retaining exact whole-value comparison. No historical fixture was rewritten.
+The capture portfolio imports the current queued-answer timeout test rather
+than its obsolete withdrawal name, and includes the registration-cleanup and
+overdue-unclaimed-answer cases that replaced the old lifetime assumption.
+
+The isolated exact cache, registry, live-question and HTTP-51/52 capture files
+collected successfully. A bounded expression selected the complete cache,
+registry and live-question files plus the three affected imported lifetime
+cases in both capture portfolios: **175 passed, 1,268 deselected in 23.29
+seconds**, with cleanup verified. The real two-second render and ten-second
+wait assertions ran unchanged. The deselected capture cases were collected,
+not claimed executed; no broad plugin or native-platform acceptance follows.
+
+The standalone whole-tree contract checker still fails on existing HTTP-52
+closure inventory and stale registry hashes, including files untouched by
+this correction. Supplying the current base does not narrow that check.
+This result remains an open contract-registry acceptance item; passing Python
+fixture assertions must not be presented as a passing whole-tree registry
+attestation. No source hash, provenance record or historical artifact was
+updated merely to erase that evidence.
+
+The independent evidence-capture runner's live selection is now reconciled:
+`tools/bridge_http52_evidence.py` selects the current timeout case (one),
+cleanup/reopen cases (four) and expiry cases (three), not the removed withdrawal
+name. Its frozen historical inventory remains unchanged. This fixes live
+selection/counts, not the separate closure/hash drift or a fresh full capture.
+Validation of the original captured checkpoint keeps its exact original probe
+map, independently of live capture selection. A checkpoint-pinned retained spec
+uses the original baseline map; the live map is derived from a copy, never the
+reverse. Regressions cover later live additions, recaptured on-disk packets and
+malformed provenance delegated to shared validation without an adapter crash.
+The synthetic original-checkpoint test pins the complete original probe-map
+digest, not merely the replaced timeout entry, so it remains meaningful after
+the on-disk primary is recaptured. The original required CI unit manifest and
+manual historical guard selection did not include this new tools test.
+The seventeen synthetic cases are now re-exported under `tools/promotion_unit_tests/`
+for the existing required unit runner and its coverage/effect contract. The
+on-disk packet is release-excluded input, so its read is not admitted there.
+The manual capture job explicitly executes all eighteen cases, including that
+on-disk comparison, under a two-minute step bound after recapturing the primary.
+No unsupported standalone PR pytest step, widened release scope, new job,
+matrix, secret, privilege or full-capture completion claim is introduced.
+Eight cases reject boolean, float, null and string probe counts through both
+registry validation and export/materialization. The exact-type check belongs
+to the shared packet validator, so no publication path bypasses it.
+Three more cases ensure a null, array or string packet reports a validation
+error rather than aborting the registry check.
+
+The required whole-file typing ratchet also exposed legacy untyped helpers in
+the touched cache/contract test modules. Explicit fixture/callback annotations,
+owner imports, typed test-double boundaries and Optional assertions now pass
+strict MyPy for both Linux and Windows targets. The same bounded behavioral
+selection then passed **175 cases, 1,268 deselected in 23.41 seconds**, cleanup
+verified. The health assertion pins `"live_message_inspection": 1` literally,
+independently of the producer's capability constants.
+The complete 56-entry health capability expectation is now literal, including
+durable messages, state-gated resume and guarded placement admission, so producer
+renames cannot silently update the consumer assertion.
+The retained/current probe-selection regressions pass (seven cases); all five
+touched Python files pass strict Linux and Windows type targets.
+
+The four imported retention cases now also assert the actual registration
+transition (deleted, taken-over or expired), before reopening the database,
+alongside byte-for-byte queued-answer preservation. A no-op sweep cannot
+satisfy those witnesses. The affected selection still passes 175 cases in
+25.10 seconds; all six touched Python files pass both strict type targets.
+
+The final cache/contract selection passes 138 cases in 16.93 seconds, including
+an explicit identity check for Bridge's supported protocol facade and all ten
+Driver-owned reexports. Probe counts require exact JSON integer types; the
+eighteen local checkpoint cases pass, and the seventeen synthetic cases are selected
+by the required unit export. All eight changed Python files pass strict Linux
+and Windows type targets: four Bridge test modules, the HTTP52 facade, shared
+retained validator, checkpoint tests and required-unit re-export. The canonical
+ratchet reports eight physical files across two projects, four per project for
+each platform. Earlier four/five/six-file counts above describe the preceding
+validation stages, not exclusions from the final strict gate.
 
 ## Next acceptance
 
-Reconcile these source-owner fixtures/imports through their applicable owners
-and rerun the affected bounded selections. Keep the eighth amendment clause
-and parent regression gate open until their required evidence is green.
+The three fixture failures and two import errors are corrected in the bounded
+selection above. Keep the eighth amendment clause and parent regression gate
+open for the remaining whole-tree registry reconciliation and required wider
+platform evidence, rather than claiming the entire portfolio green.
 Native holder/tree settlement, global ownership, broader admission and
 authorized external rendering adoption remain separate parent gates.

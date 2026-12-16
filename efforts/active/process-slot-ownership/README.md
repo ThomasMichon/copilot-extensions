@@ -130,3 +130,5 @@ The broad filename-expression run also exposed two unrelated capture-module
 collection errors. See [the evidence and remaining gate](cache-validation.md).
 No runtime source, historical fixture, execution bound or acceptance assertion
 was changed. Parent ownership, numeric-policy and adoption gates remain open.
+
+- [2026-12-15 - Bounded fixture/import correction](journal/2026/12.15%20fixture-import-reconciliation.md)

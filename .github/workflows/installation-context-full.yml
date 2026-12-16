@@ -2809,6 +2809,12 @@ jobs:
           sys.argv = ["tools/capture_bridge_http52.py", "--source-commit", os.environ["SOURCE_SHA"], "--write"]
           runpy.run_path(sys.argv[0], run_name="__main__")
           PY
+      - name: Retain original HTTP-52 checkpoint compatibility
+        if: inputs.portfolio == 'bridge-http52-capture'
+        timeout-minutes: 2
+        run: |
+          python tools/seasoned_uv.py --uv uv -- --system "pytest==9.1.1" pyyaml
+          python -m pytest -q tools/test_bridge_http52_probe_selection.py
       - name: Independently verify current HTTP-52 controlled source evidence
         if: inputs.portfolio == 'bridge-http52-capture'
         timeout-minutes: 10
