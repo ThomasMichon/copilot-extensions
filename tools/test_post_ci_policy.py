@@ -51,7 +51,6 @@ def test_one_trusted_followup_keeps_jobs_and_credentials_independent() -> None:
     }
     assert "github.event.workflow_run.event == 'pull_request'" in scan["if"]
     assert "github.event.workflow_run.conclusion != 'cancelled'" in scan["if"]
-    assert "github.event.workflow_run.conclusion != 'skipped'" in scan["if"]
     assert scan["steps"][0]["with"] == {
         "ref": "${{ github.workflow_sha }}", "fetch-depth": 1,
     }
@@ -221,10 +220,11 @@ def _ci_condition(
     condition: str, *, event: str, cancelled: bool = False,
     failed: bool = False, standalone: str = "true", base: str = "dev",
     promotion_run: str = "123", action: str = "", state: str = "open",
-    attempt: int = 1, changes: dict[str, object] | None = None,
+    attempt: int = 1, same_repo: bool = True, changes: dict[str, object] | None = None,
 ) -> bool:
     condition = condition.removeprefix("${{").removesuffix("}}").strip()
     for source, target in [
+        ("github.event.pull_request.head.repo.full_name == github.repository", "same_repo"),
         ("github.event.pull_request.base.ref", "base"),
         ("github.event.pull_request.state", "state"),
         ("github.event.changes.base == null", "base_absent"),
@@ -250,7 +250,7 @@ def _ci_condition(
         "event": event, "cancelled": cancelled, "failed": failed,
         "success": not failed, "standalone": standalone, "base": base,
         "promotion_run": promotion_run, "action": action, "state": state,
-        "first_attempt": attempt == 1,
+        "first_attempt": attempt == 1, "same_repo": same_repo,
         "changes_present": changes is not None,
         "base_absent": changes is None or changes.get("base") is None,
         "title_changed": changes is not None and changes.get("title") is not None,
@@ -258,46 +258,51 @@ def _ci_condition(
     })
 
 
-@pytest.mark.parametrize("event,action,attempt,changes,expected", [
-    ("pull_request", "synchronize", 1, None, True),
-    ("pull_request", "opened", 1, None, True),
-    ("pull_request", "reopened", 1, None, True),
-    ("pull_request", "edited", 1, {"base": {"ref": {"from": "main"}}}, True),
-    ("pull_request", "edited", 1, {"base": {"ref": {"from": "main"}}, "body": {"from": "old"}}, True),
-    ("pull_request", "edited", 1, None, True),
-    ("pull_request", "edited", 1, {}, True),
-    ("pull_request", "edited", 1, {"title": {"from": "old"}}, False),
-    ("pull_request", "edited", 1, {"body": {"from": ""}}, False),
-    ("pull_request", "edited", 1, {"title": {"from": "old"}, "body": {"from": "old"}}, False),
-    ("pull_request", "synchronize", 2, None, False),
-    ("pull_request", "edited", 2, {"base": {"ref": {"from": "main"}}}, False),
-    ("push", "", 1, None, False),
-    ("workflow_dispatch", "", 1, None, False),
+@pytest.mark.parametrize("event,action,attempt,same_repo,changes,expected", [
+    ("pull_request", "synchronize", 1, True, None, True),
+    ("pull_request", "opened", 1, True, None, True),
+    ("pull_request", "reopened", 1, True, None, True),
+    ("pull_request", "edited", 1, True, {"base": {"ref": {"from": "main"}}}, True),
+    ("pull_request", "edited", 1, True, {"base": {"ref": {"from": "main"}}, "body": {"from": "old"}}, True),
+    ("pull_request", "edited", 1, True, None, True),
+    ("pull_request", "edited", 1, True, {}, True),
+    ("pull_request", "edited", 1, False, {"body": {"from": "old"}}, True),
+    ("pull_request", "edited", 1, True, {"title": {"from": "old"}}, False),
+    ("pull_request", "edited", 1, True, {"body": {"from": ""}}, False),
+    ("pull_request", "edited", 1, True, {"title": {"from": "old"}, "body": {"from": "old"}}, False),
+    ("pull_request", "synchronize", 2, True, None, False),
+    ("pull_request", "edited", 2, True, {"base": {"ref": {"from": "main"}}}, False),
+    ("push", "", 1, True, None, False),
+    ("workflow_dispatch", "", 1, True, None, False),
 ])
 def test_only_superseded_pr_ci_is_cancelled(
-    event: str, action: str, attempt: int, changes: dict[str, object] | None, expected: bool,
+    event: str, action: str, attempt: int, same_repo: bool,
+    changes: dict[str, object] | None, expected: bool,
 ) -> None:
     ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
     concurrency = ci["concurrency"]
     condition = concurrency["cancel-in-progress"]
     assert isinstance(condition, str)
     assert _ci_condition(
-        condition, event=event, action=action, attempt=attempt, changes=changes,
+        condition, event=event, action=action, attempt=attempt,
+        same_repo=same_repo, changes=changes,
     ) is expected
 
 
 def _ci_group(
     template: str, event: str, ref: str, run: int, attempt: int,
-    *, action: str = "", changes: dict[str, object] | None = None,
+    *, action: str = "", same_repo: bool = True, changes: dict[str, object] | None = None,
 ) -> str:
     # Evaluate only the operands used by this workflow; unknown expressions fail.
     metadata_expr = (
-        "github.event.action == 'edited' && github.event.changes != null && "
-        "github.event.changes.base == null && "
+        "github.event.action == 'edited' && "
+        "github.event.pull_request.head.repo.full_name == github.repository && "
+        "github.event.changes != null && github.event.changes.base == null && "
         "(github.event.changes.title != null || github.event.changes.body != null)"
     )
     metadata_only = (
         action == "edited"
+        and same_repo
         and changes is not None
         and changes.get("base") is None
         and (changes.get("title") is not None or changes.get("body") is not None)
@@ -374,8 +379,8 @@ def test_source_ci_does_not_allocate_retired_standalone_integration_jobs() -> No
     ("pull_request", False, False, "dev", "synchronize", None, True),
     ("pull_request", False, True, "dev", "synchronize", None, True),
     ("pull_request", False, False, "dev", "edited", {"base": {"ref": {"from": "main"}}}, True),
-    ("pull_request", False, False, "dev", "edited", {"body": {"from": "old"}}, False),
-    ("pull_request", False, False, "dev", "edited", {"title": {"from": "old"}}, False),
+    ("pull_request", False, False, "dev", "edited", {"body": {"from": "old"}}, True),
+    ("pull_request", False, False, "dev", "edited", {"title": {"from": "old"}}, True),
     ("pull_request", False, False, "dev", "edited", None, True),
     ("pull_request", True, False, "dev", "synchronize", None, False),
     ("pull_request", True, True, "dev", "synchronize", None, False),

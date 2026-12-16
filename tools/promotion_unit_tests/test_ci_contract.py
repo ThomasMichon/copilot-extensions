@@ -85,10 +85,12 @@ def declarations() -> tuple[dict[str, Any], dict[str, Any]]:
             "pr-gate": {
                 "name": GUARD.UNIT_GATE_NAME,
                 "if": GUARD.UNIT_GATE_CONDITION,
-                "runs-on": "ubuntu-latest", "needs": ["checks", "unit-tests"],
+                "runs-on": "ubuntu-latest", "timeout-minutes": 10,
+                "permissions": dict(GUARD.UNIT_GATE_PERMISSIONS),
+                "needs": ["checks", "unit-tests"],
                 "steps": [{
                     "name": "Require actual admitted unit evidence when selected",
-                    "env": {"RESULTS": "${{ toJson(needs) }}"},
+                    "env": dict(GUARD.UNIT_GATE_ENV),
                     "run": GUARD.UNIT_GATE_SCRIPT,
                 }],
             },
@@ -194,6 +196,8 @@ def _eval_ci_expr(
     action: str = "",
     state: str = "open",
     base: str = "dev",
+    head_repo: str = "owner/project",
+    repo: str = "owner/project",
     changes: dict[str, Any] | None = None,
     cancelled: bool = False,
 ) -> Any:
@@ -220,12 +224,14 @@ def _eval_ci_expr(
         "cancelled": cancelled,
         "github": SimpleNamespace(
             event_name=event,
+            repository=repo,
             event=SimpleNamespace(
                 action=action,
                 changes=changes_ns,
                 pull_request=SimpleNamespace(
                     state=state,
                     base=SimpleNamespace(ref=base),
+                    head=SimpleNamespace(repo=SimpleNamespace(full_name=head_repo)),
                 ),
             ),
         ),
@@ -243,41 +249,49 @@ def test_unit_job_preserves_nonclosed_event_allocation(tmp_path: Path, event: st
     assert _eval_ci_expr(condition, event=event) is allocated
 
 
-@pytest.mark.parametrize("action,changes,expected,gate_name", [
-    ("opened", None, True, "PR gate (required check)"),
-    ("reopened", None, True, "PR gate (required check)"),
-    ("synchronize", None, True, "PR gate (required check)"),
-    ("edited", {"base": {"ref": {"from": "main"}}}, True, "PR gate (required check)"),
-    ("edited", {"base": {"ref": {"from": "main"}}, "body": {"from": "old"}}, True, "PR gate (required check)"),
-    ("edited", {"title": {"from": "old"}}, False, "Non-PR CI summary"),
-    ("edited", {"body": {"from": ""}}, False, "Non-PR CI summary"),
-    ("edited", {"title": {"from": "old"}, "body": {"from": "old"}}, False, "Non-PR CI summary"),
-    ("edited", None, True, "PR gate (required check)"),
-    ("edited", {}, True, "PR gate (required check)"),
-    ("edited", {"unknown": {"from": "x"}}, True, "PR gate (required check)"),
+@pytest.mark.parametrize("action,head_repo,changes,expected", [
+    ("opened", "owner/project", None, True),
+    ("reopened", "owner/project", None, True),
+    ("synchronize", "owner/project", None, True),
+    ("edited", "owner/project", {"base": {"ref": {"from": "main"}}}, True),
+    ("edited", "owner/project", {"base": {"ref": {"from": "main"}}, "body": {"from": "old"}}, True),
+    ("edited", "owner/project", {"title": {"from": "old"}}, False),
+    ("edited", "owner/project", {"body": {"from": ""}}, False),
+    ("edited", "owner/project", {"title": {"from": "old"}, "body": {"from": "old"}}, False),
+    ("edited", "fork/project", {"body": {"from": "old"}}, True),
+    ("edited", "owner/project", None, True),
+    ("edited", "owner/project", {}, True),
+    ("edited", "owner/project", {"unknown": {"from": "x"}}, True),
 ], ids=[
     "opened", "reopened", "synchronize", "base-retarget", "base-and-body",
-    "title-only", "body-only", "title-and-body", "missing-changes", "empty-changes", "unknown-change",
+    "title-only", "body-only", "title-and-body", "fork-body-edit",
+    "missing-changes", "empty-changes", "unknown-change",
 ])
-def test_metadata_only_pr_edits_skip_without_emitting_required_gate(
+def test_metadata_only_pr_edits_skip_executable_jobs_while_keeping_pr_gate(
     tmp_path: Path,
     action: str,
+    head_repo: str,
     changes: dict[str, Any] | None,
     expected: bool,
-    gate_name: str,
 ) -> None:
     routing, ci = declarations()
     assert validate(tmp_path, routing, ci) == []
-    assert _eval_ci_expr(ci["jobs"]["checks"]["if"], event="pull_request", action=action, changes=changes) is expected
-    assert _eval_ci_expr(ci["jobs"]["unit-tests"]["if"], event="pull_request", action=action, changes=changes) is expected
-    assert _eval_ci_expr(ci["jobs"]["pr-gate"]["if"], event="pull_request", action=action, changes=changes) is expected
-    assert _eval_ci_expr(ci["jobs"]["pr-gate"]["name"], event="pull_request", action=action, changes=changes) == gate_name
-
-
-def test_pr_gate_name_cannot_emit_required_context_for_skipped_metadata_edits(tmp_path: Path) -> None:
-    routing, ci = declarations()
-    ci["jobs"]["pr-gate"]["name"] = "${{ github.event_name == 'pull_request' && 'PR gate (required check)' || 'Non-PR CI summary' }}"
-    assert "only PR events may publish the required PR check context" in validate(tmp_path, routing, ci)
+    assert _eval_ci_expr(
+        ci["jobs"]["checks"]["if"], event="pull_request",
+        action=action, head_repo=head_repo, changes=changes,
+    ) is expected
+    assert _eval_ci_expr(
+        ci["jobs"]["unit-tests"]["if"], event="pull_request",
+        action=action, head_repo=head_repo, changes=changes,
+    ) is expected
+    assert _eval_ci_expr(
+        ci["jobs"]["pr-gate"]["if"], event="pull_request",
+        action=action, head_repo=head_repo, changes=changes,
+    ) is True
+    assert _eval_ci_expr(
+        ci["jobs"]["pr-gate"]["name"], event="pull_request",
+        action=action, head_repo=head_repo, changes=changes,
+    ) == "PR gate (required check)"
 
 
 @pytest.mark.parametrize("job,condition,error", [
@@ -713,15 +727,41 @@ def test_required_context_cannot_be_published_for_nonpr_events_or_removed_from_p
     assert "only PR events may publish the required PR check context" in validate(tmp_path, routing, ci)
 
 
-def execute_gate(tmp_path: Path, results: dict[str, Any], *, attempt: str = "1") -> None:
+def execute_gate(
+    tmp_path: Path,
+    results: dict[str, Any],
+    *,
+    attempt: str = "1",
+    env: dict[str, str] | None = None,
+    api_handler: Callable[[str], Any] | None = None,
+) -> None:
     routing, ci = declarations()
     assert validate(tmp_path, routing, ci) == []
-    fake_os = SimpleNamespace(environ={
-        "RESULTS": json.dumps(results), "GITHUB_RUN_ID": "100", "GITHUB_RUN_ATTEMPT": attempt,
-    })
+    clock = [0.0]
+
+    def monotonic() -> float:
+        return clock[0]
+
+    def sleep(seconds: float) -> None:
+        clock[0] += seconds
+
+    def check_output(argv: list[str], *, text: bool = False) -> str:
+        assert argv[:2] == ["gh", "api"] and text is True and api_handler is not None
+        return json.dumps(api_handler(argv[2]))
+
+    environ = {
+        "RESULTS": json.dumps(results), "METADATA_ONLY": "false",
+        "GITHUB_RUN_ID": "100", "GITHUB_RUN_ATTEMPT": attempt,
+        **(env or {}),
+    }
+    modules = {
+        "os": SimpleNamespace(environ=environ),
+        "subprocess": SimpleNamespace(check_output=check_output),
+        "time": SimpleNamespace(monotonic=monotonic, sleep=sleep),
+    }
 
     def imports(name: str, *args: Any, **kwargs: Any) -> Any:
-        return fake_os if name == "os" else builtins.__import__(name, *args, **kwargs)
+        return modules[name] if name in modules else builtins.__import__(name, *args, **kwargs)
 
     body = "\n".join(GUARD.UNIT_GATE_SCRIPT.splitlines()[1:-1])
     exec(compile(body, "<unit-ci-gate>", "exec"), {
@@ -847,3 +887,80 @@ def test_actual_aggregate_rejects_unsuccessful_upstream_jobs(
     results[job]["result"] = outcome
     with pytest.raises(RuntimeError, match="source guard or unit-impact"):
         execute_gate(tmp_path, results)
+
+
+def _metadata_env() -> dict[str, str]:
+    return {
+        "METADATA_ONLY": "true", "REPO": "owner/project", "PR_NUMBER": "42",
+        "HEAD_SHA": "a" * 40, "BASE_REF": "dev", "GITHUB_RUN_ID": "200",
+    }
+
+
+def _pr_run(run_id: int, status: str, conclusion: str | None, created: str = "2026-12-16T07:00:00Z") -> dict[str, Any]:
+    return {
+        "id": run_id, "status": status, "conclusion": conclusion, "created_at": created,
+        "head_sha": "a" * 40,
+        "pull_requests": [{"number": 42, "base": {"ref": "dev"}, "head": {"sha": "a" * 40}}],
+    }
+
+
+def _job_set(checks: str, units: str, gate: str) -> dict[str, Any]:
+    return {"total_count": 3, "jobs": [
+        {"name": "guards + lint", "status": "completed", "conclusion": checks},
+        {"name": "Eligible units with coverage", "status": "completed", "conclusion": units},
+        {"name": "PR gate (required check)", "status": "completed", "conclusion": gate},
+    ]}
+
+
+def test_metadata_gate_accepts_verified_real_run_and_waits_for_inflight_run(tmp_path: Path) -> None:
+    poll = [0]
+
+    def api(path: str) -> Any:
+        if path == "repos/owner/project/pulls/42":
+            return {"state": "open", "head": {"sha": "a" * 40, "repo": {"full_name": "owner/project"}}, "base": {"ref": "dev"}}
+        if "workflows/ci.yml/runs" in path:
+            poll[0] += 1
+            return {"total_count": 2, "workflow_runs": [
+                _pr_run(199, "completed", "success", "2026-12-16T07:02:00Z"),
+                _pr_run(150, "in_progress" if poll[0] == 1 else "completed", None if poll[0] == 1 else "success", "2026-12-16T07:01:00Z"),
+            ]}
+        if path.startswith("repos/owner/project/actions/runs/199/jobs"):
+            return _job_set("skipped", "skipped", "success")
+        return _job_set("success", "success", "success")
+
+    with pytest.raises(SystemExit) as exited:
+        execute_gate(
+            tmp_path, {"checks": {"result": "skipped"}, "unit-tests": {"result": "skipped"}},
+            env=_metadata_env(), api_handler=api,
+        )
+    assert exited.value.code == 0 and poll[0] == 2
+
+
+@pytest.mark.parametrize("scenario", [
+    "prior-failed", "reuse-chain-only", "head-moved", "base-changed", "no-runs",
+])
+def test_metadata_gate_fails_closed_without_verified_passing_executable_run(
+    tmp_path: Path, scenario: str,
+) -> None:
+    def api(path: str) -> Any:
+        if path == "repos/owner/project/pulls/42":
+            return {
+                "state": "open",
+                "head": {"sha": "b" * 40 if scenario == "head-moved" else "a" * 40, "repo": {"full_name": "owner/project"}},
+                "base": {"ref": "other" if scenario == "base-changed" else "dev"},
+            }
+        if "workflows/ci.yml/runs" in path:
+            if scenario == "no-runs":
+                return {"total_count": 0, "workflow_runs": []}
+            if scenario == "reuse-chain-only":
+                return {"total_count": 1, "workflow_runs": [_pr_run(199, "completed", "success")]}
+            return {"total_count": 1, "workflow_runs": [_pr_run(150, "completed", "failure")]}
+        if scenario == "reuse-chain-only":
+            return _job_set("skipped", "skipped", "success")
+        return _job_set("failure", "success", "failure")
+
+    with pytest.raises(RuntimeError):
+        execute_gate(
+            tmp_path, {"checks": {"result": "skipped"}, "unit-tests": {"result": "skipped"}},
+            env=_metadata_env(), api_handler=api,
+        )

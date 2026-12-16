@@ -268,8 +268,7 @@ def test_waited_check_names_match_their_producing_workflows() -> None:
     assert loop in run
     assert run.index(loop) < run.index('gh pr checks "$pr_number" --watch --required')
     pr_gate = source_workflow(ROOT, "ci.yml")["jobs"]["pr-gate"]["name"]
-    assert "github.event_name == 'pull_request'" in pr_gate
-    assert "'PR gate (required check)'" in pr_gate
+    assert "github.event_name == 'pull_request' && 'PR gate (required check)'" in pr_gate
     guard = source_workflow(ROOT, "workflow-lockdown-guard.yml")["jobs"]
     assert {"workflow-lockdown-guard", "source-attribution"} <= set(guard)
     assert source_workflow(ROOT, "purge-consumed-changefiles.yml")["jobs"]["purge"][

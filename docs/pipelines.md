@@ -66,15 +66,17 @@ sub-suites release private acquisition/runtime fixtures between modules.
 This does not qualify macOS or authorize a host rollout.
 
 Source CI contains three jobs: operational `checks`, combined impact/execution
-in `unit-tests`, and `pr-gate`. Only executable PR events publish the fixed
-required name `PR gate (required check)`; non-PR events and title/body-only PR
-edits (`action == 'edited'` with `changes.base == null` and `changes.title` or
-`changes.body` present) select `Non-PR CI summary` instead. Title/body-only
-edits also use a run-ID concurrency group with `cancel-in-progress: false` and
-skip all three jobs without allocating runners, so they neither cancel or
-displace an in-flight PR run nor emit a skipped `PR gate (required check)`
-context that would mask a prior failure; base-branch retarget edits and missing
-or unrecognized `changes` payloads fail closed and run full CI.
+in `unit-tests`, and `pr-gate`. Only PR events publish the fixed required name
+`PR gate (required check)`; other events select `Non-PR CI summary` instead.
+For same-repository title/body-only PR edits (`action == 'edited'` with
+`changes.base == null` and `changes.title` or `changes.body` present), `ci.yml`
+isolates concurrency to a per-run group with `cancel-in-progress: false` and
+skips `checks` and `unit-tests` without allocating their runners, while
+checkout-free `pr-gate` verifies through the read-only GitHub API that an
+actual executable PR CI run on the exact open PR head/base passed all three
+jobs (waiting boundedly if one is in flight, and failing closed if prior CI
+failed, is missing, or head/base moved). Base-branch retarget edits, fork PRs,
+and missing or unrecognized `changes` payloads fail closed and run full CI.
 GitHub can retain the unevaluated name expression for an already skipped job;
 that check remains distinct from the protected PR context.
 The aggregate's PR admission and required guard/unit-evidence checks are unchanged.
