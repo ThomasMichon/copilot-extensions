@@ -162,3 +162,147 @@ def test_sync_main_marketplace_rejects_raw_dev_commit_with_changefiles(
             suite_root=tmp_path / "suite",
         )
     assert not (tmp_path / "suite" / "main-marketplace").exists()
+
+
+def test_sync_main_marketplace_lock_excludes_promoted_override_read_lease(
+    tmp_path: Path,
+) -> None:
+    from plugin_resolve import promoted_override
+
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+
+    target = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c2, c2),
+        suite_root=suite_root,
+    )
+    assert (suite_root / ".main-marketplace.rw.lock").is_file()
+
+    # Holding the shared read lease on main-marketplace must block the exclusive writer lock.
+    with promoted_override.hold_promoted_footprint_read_lease(target, timeout=5.0):
+        with pytest.raises(TimeoutError, match=r"\.main-marketplace\.rw\.lock"):
+            main_marketplace.sync_main_marketplace(
+                ResolvedSource(selection, repo, c2, t2, c2, c2),
+                suite_root=suite_root,
+                lock_timeout=0.15,
+            )
+
+    # Once the read lease is released, the writer succeeds immediately.
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2),
+        suite_root=suite_root,
+        lock_timeout=5.0,
+    )
+    assert json.loads((suite_root / "main-marketplace-state.json").read_text(encoding="utf-8"))["commit"] == c2
+
+
+def test_sync_main_marketplace_in_progress_marker_fails_closed_and_recovers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from plugin_resolve import promoted_override
+
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    (suite_root).mkdir()
+    (suite_root / "install-footprint").write_text("new\n", encoding="utf-8")
+    selection = RuntimeSource("main", repo=str(repo))
+
+    target = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c2, c2),
+        suite_root=suite_root,
+    )
+    marker = target / main_marketplace.IN_PROGRESS_MARKER_NAME
+    assert not marker.exists()
+
+    # Simulate a crash mid-sync after marker creation.
+    observed_marker_during_sync: list[bool] = []
+    real_sync = main_marketplace._sync_tree_in_place
+
+    def failing_sync(src: Path, dst: Path, *, deadline: float | None = None) -> None:
+        observed_marker_during_sync.append(marker.is_file())
+        raise OSError("simulated mid-mirror failure")
+
+    monkeypatch.setattr(main_marketplace, "_sync_tree_in_place", failing_sync)
+    with pytest.raises(OSError, match="simulated mid-mirror failure"):
+        main_marketplace.sync_main_marketplace(
+            ResolvedSource(selection, repo, c2, t2, c2, c2),
+            suite_root=suite_root,
+        )
+    assert observed_marker_during_sync == [True]
+    assert marker.is_file()
+    # State did not advance to c2.
+    assert json.loads((suite_root / "main-marketplace-state.json").read_text(encoding="utf-8"))["commit"] == c1
+    # Readers fail closed while marker remains, and _is_current treats even c1 as dirty.
+    with pytest.raises(promoted_override.PromotedOverrideError, match="interrupted mid-mirror"):
+        promoted_override.resolve_promoted_marketplace_override(root=suite_root, env={})
+    assert not main_marketplace._is_current(target, suite_root / "main-marketplace-state.json", c1, t1)
+
+    # Next sync heals the tree, writes state, and removes the marker.
+    monkeypatch.setattr(main_marketplace, "_sync_tree_in_place", real_sync)
+    main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c2, t2, c2, c2),
+        suite_root=suite_root,
+    )
+    assert not marker.exists()
+    assert json.loads((suite_root / "main-marketplace-state.json").read_text(encoding="utf-8"))["commit"] == c2
+    resolved_override = promoted_override.resolve_promoted_marketplace_override(root=suite_root, env={})
+    assert resolved_override is not None
+    assert resolved_override.marketplace_dir == target.resolve()
+
+
+def test_sync_tree_in_place_handles_file_dir_transitions_and_pruning_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+
+    # File in dst becomes directory in src; directory in dst becomes file in src.
+    (dst / "flip_to_dir").write_text("was file\n", encoding="utf-8")
+    (dst / "flip_to_file").mkdir()
+    (dst / "flip_to_file" / "nested.txt").write_text("nested\n", encoding="utf-8")
+    (dst / "stale.txt").write_text("stale\n", encoding="utf-8")
+    (dst / main_marketplace.IN_PROGRESS_MARKER_NAME).write_text("{}\n", encoding="utf-8")
+
+    (src / "flip_to_dir").mkdir()
+    (src / "flip_to_dir" / "child.txt").write_text("now dir\n", encoding="utf-8")
+    (src / "flip_to_file").write_text("now file\n", encoding="utf-8")
+
+    main_marketplace._sync_tree_in_place(src, dst)
+    assert (dst / "flip_to_dir" / "child.txt").read_text(encoding="utf-8") == "now dir\n"
+    assert (dst / "flip_to_file").read_text(encoding="utf-8") == "now file\n"
+    assert not (dst / "stale.txt").exists()
+    assert (dst / main_marketplace.IN_PROGRESS_MARKER_NAME).is_file()
+
+    # Pruning OSError must propagate rather than being silently swallowed.
+    (dst / "locked_stale.txt").write_text("locked\n", encoding="utf-8")
+
+    def fail_unlink(path: Path, *, deadline: float | None = None) -> None:
+        if path.name == "locked_stale.txt":
+            raise PermissionError("locked stale file")
+        path.unlink(missing_ok=True)
+
+    monkeypatch.setattr(main_marketplace, "_unlink_with_retry", fail_unlink)
+    with pytest.raises(PermissionError, match="locked stale file"):
+        main_marketplace._sync_tree_in_place(src, dst)
+
+
+def test_sync_tree_in_place_updates_executable_bit_when_bytes_unchanged(
+    tmp_path: Path,
+) -> None:
+    if os.name == "nt":
+        pytest.skip("POSIX executable mode bits are not enforced on Windows")
+    src = tmp_path / "src"
+    dst = tmp_path / "dst"
+    src.mkdir()
+    dst.mkdir()
+    (src / "run.sh").write_bytes(b"#!/bin/sh\necho hi\n")
+    (src / "run.sh").chmod(0o755)
+    (dst / "run.sh").write_bytes(b"#!/bin/sh\necho hi\n")
+    (dst / "run.sh").chmod(0o644)
+
+    main_marketplace._sync_tree_in_place(src, dst)
+    assert bool((dst / "run.sh").stat().st_mode & 0o111)
+

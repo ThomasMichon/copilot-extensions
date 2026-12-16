@@ -16,6 +16,7 @@ plugins live from this local directory.
 from __future__ import annotations
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -40,7 +41,8 @@ if TYPE_CHECKING:
 
 MAIN_MARKETPLACE_DIR_NAME = "main-marketplace"
 MAIN_MARKETPLACE_STATE_NAME = "main-marketplace-state.json"
-MAIN_MARKETPLACE_LOCK_NAME = ".main-marketplace.lock"
+MAIN_MARKETPLACE_LOCK_NAME = ".main-marketplace.rw.lock"
+IN_PROGRESS_MARKER_NAME = ".local-promotion-in-progress.json"
 MAIN_MARKETPLACE_SCHEMA = "copilot-extensions.main-marketplace"
 MAIN_MARKETPLACE_VERSION = 1
 
@@ -50,6 +52,7 @@ _ARCHIVE_PATHS = (
     promoted_footprint.PIPELINE_STATE_PATH,
     "plugins",
 )
+_WIN_LOCK_OFFSET = 1 << 30
 _WIN_REPLACE_RETRY_ERRORS = frozenset({5, 32})
 _MAX_STATE_BYTES = 65536
 
@@ -70,52 +73,104 @@ def _ordinary(path: Path) -> None:
             raise ValueError(f"main-marketplace path must not traverse linked paths: {candidate}")
 
 
+def _try_exclusive_lock(fd: int) -> bool:
+    """Acquire a non-blocking exclusive lock matching ``plugin_resolve.promoted_override``."""
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        class _Overlapped(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_void_p),
+                ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.LockFileEx.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD,
+            wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
+        ]
+        kernel.LockFileEx.restype = wintypes.BOOL
+        overlapped = _Overlapped(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0, hEvent=None)
+        # LOCKFILE_FAIL_IMMEDIATELY (0x1) | LOCKFILE_EXCLUSIVE_LOCK (0x2)
+        if kernel.LockFileEx(msvcrt.get_osfhandle(fd), 0x3, 0, 1, 0, ctypes.byref(overlapped)):
+            return True
+        last_error = ctypes.get_last_error()
+        if last_error in {33, 5}:
+            return False
+        raise ctypes.WinError(last_error)
+    import fcntl
+
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError as exc:
+        if exc.errno in {errno.EACCES, errno.EAGAIN}:
+            return False
+        raise
+
+
+def _unlock_exclusive_lock(fd: int) -> None:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+        import msvcrt
+
+        class _Overlapped(ctypes.Structure):
+            _fields_ = [
+                ("Internal", ctypes.c_void_p),
+                ("InternalHigh", ctypes.c_void_p),
+                ("Offset", wintypes.DWORD),
+                ("OffsetHigh", wintypes.DWORD),
+                ("hEvent", wintypes.HANDLE),
+            ]
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel.UnlockFileEx.argtypes = [
+            wintypes.HANDLE, wintypes.DWORD,
+            wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(_Overlapped),
+        ]
+        kernel.UnlockFileEx.restype = wintypes.BOOL
+        overlapped = _Overlapped(Offset=_WIN_LOCK_OFFSET, OffsetHigh=0, hEvent=None)
+        kernel.UnlockFileEx(msvcrt.get_osfhandle(fd), 0, 1, 0, ctypes.byref(overlapped))
+        return
+    import fcntl
+
+    fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 @contextlib.contextmanager
-def _exclusive_lock(lock_path: Path, *, timeout: float = 30.0) -> Iterator[None]:
+def _exclusive_lock(
+    lock_path: Path, *, timeout: float = 30.0, deadline: float | None = None,
+) -> Iterator[None]:
     _ordinary(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(lock_path, flags, 0o600)
     locked = False
-    deadline = time.monotonic() + timeout
+    wait_until = time.monotonic() + max(0.0, timeout)
+    if deadline is not None:
+        wait_until = min(wait_until, deadline)
     try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            while True:
-                try:
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-                    locked = True
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out acquiring {lock_path}") from None
-                    time.sleep(0.05)
-        else:
-            import fcntl
-
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    locked = True
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        raise TimeoutError(f"Timed out acquiring {lock_path}") from None
-                    time.sleep(0.05)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"main-marketplace lock is not a regular file: {lock_path}")
+        while True:
+            if _try_exclusive_lock(fd):
+                locked = True
+                break
+            remaining = wait_until - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError(f"Timed out acquiring {lock_path}")
+            time.sleep(min(0.05, remaining))
         yield
     finally:
         if locked:
             try:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_UN)
+                _unlock_exclusive_lock(fd)
             except OSError:
                 pass
         os.close(fd)
@@ -151,7 +206,11 @@ def _is_current(target: Path, state_path: Path, commit: str, tree: str) -> bool:
     state = _read_state(state_path)
     if state is None or state.get("commit") != commit or state.get("tree") != tree:
         return False
-    if not target.is_dir() or os.path.lexists(target / ".changefiles"):
+    if (
+        not target.is_dir()
+        or os.path.lexists(target / ".changefiles")
+        or os.path.lexists(target / IN_PROGRESS_MARKER_NAME)
+    ):
         return False
     if not (target / ".github" / "plugin" / "marketplace.json").is_file():
         return False
@@ -265,6 +324,60 @@ def _write_atomic(path: Path, data: bytes, *, executable: bool = False, deadline
         tmp_path.unlink(missing_ok=True)
 
 
+def _unlink_with_retry(path: Path, *, deadline: float | None = None) -> None:
+    retry_until = time.monotonic() + 2.0
+    if deadline is not None:
+        retry_until = min(retry_until, deadline)
+    delay = 0.005
+    while True:
+        try:
+            path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            if (
+                os.name != "nt"
+                or getattr(exc, "winerror", None) not in _WIN_REPLACE_RETRY_ERRORS
+                or time.monotonic() >= retry_until
+            ):
+                raise
+            time.sleep(min(delay, max(0.0, retry_until - time.monotonic())))
+            delay = min(delay * 2.0, 0.05)
+
+
+def _rmtree_with_retry(path: Path, *, deadline: float | None = None) -> None:
+    if path.is_symlink():
+        _unlink_with_retry(path, deadline=deadline)
+        return
+    retry_until = time.monotonic() + 2.0
+    if deadline is not None:
+        retry_until = min(retry_until, deadline)
+    delay = 0.005
+    while True:
+        try:
+            shutil.rmtree(path)
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError as exc:
+            if (
+                os.name != "nt"
+                or getattr(exc, "winerror", None) not in _WIN_REPLACE_RETRY_ERRORS
+                or time.monotonic() >= retry_until
+            ):
+                raise
+            time.sleep(min(delay, max(0.0, retry_until - time.monotonic())))
+            delay = min(delay * 2.0, 0.05)
+
+
+def _ensure_directory(path: Path, *, deadline: float | None = None) -> None:
+    if os.path.lexists(path):
+        if path.is_symlink() or not path.is_dir():
+            _unlink_with_retry(path, deadline=deadline)
+    path.mkdir(parents=True, exist_ok=True)
+
+
 def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) -> None:
     """Mirror ``src`` over ``dst`` atomically per file with zero missing-directory window."""
     src_files: set[Path] = set()
@@ -272,23 +385,29 @@ def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) 
     for root_str, dirs, files in os.walk(src, followlinks=False):
         rel_dir = Path(root_str).relative_to(src)
         target_dir = dst / rel_dir
-        target_dir.mkdir(parents=True, exist_ok=True)
+        _ensure_directory(target_dir, deadline=deadline)
         for dirname in dirs:
             src_dirs.add(rel_dir / dirname)
-            (target_dir / dirname).mkdir(parents=True, exist_ok=True)
+            _ensure_directory(target_dir / dirname, deadline=deadline)
         for filename in files:
             rel_file = rel_dir / filename
             src_files.add(rel_file)
             src_file = Path(root_str) / filename
             dst_file = dst / rel_file
             data = src_file.read_bytes()
-            if dst_file.is_file() and not dst_file.is_symlink():
-                try:
-                    if dst_file.read_bytes() == data:
-                        continue
-                except OSError:
-                    pass
             executable = os.name != "nt" and bool(src_file.stat().st_mode & 0o111)
+            if os.path.lexists(dst_file):
+                if dst_file.is_symlink():
+                    _unlink_with_retry(dst_file, deadline=deadline)
+                elif dst_file.is_dir():
+                    _rmtree_with_retry(dst_file, deadline=deadline)
+                elif dst_file.is_file():
+                    try:
+                        dst_executable = os.name != "nt" and bool(dst_file.stat().st_mode & 0o111)
+                        if dst_file.read_bytes() == data and (os.name == "nt" or dst_executable == executable):
+                            continue
+                    except OSError:
+                        pass
             _write_atomic(dst_file, data, executable=executable, deadline=deadline)
 
     for root_str, dirs, files in os.walk(dst, topdown=False, followlinks=False):
@@ -296,19 +415,15 @@ def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) 
         for filename in files:
             if filename.startswith(".") and filename.endswith(".tmp"):
                 continue
+            if rel_dir == Path(".") and filename == IN_PROGRESS_MARKER_NAME:
+                continue
             rel_file = rel_dir / filename
             if rel_file not in src_files:
-                try:
-                    (Path(root_str) / filename).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                _unlink_with_retry(Path(root_str) / filename, deadline=deadline)
         for dirname in dirs:
             rel_sub = rel_dir / dirname
             if rel_sub not in src_dirs:
-                try:
-                    shutil.rmtree(Path(root_str) / dirname, ignore_errors=True)
-                except OSError:
-                    pass
+                _rmtree_with_retry(Path(root_str) / dirname, deadline=deadline)
 
 
 def sync_main_marketplace(
@@ -316,6 +431,7 @@ def sync_main_marketplace(
     *,
     suite_root: Path | None = None,
     deadline: float | None = None,
+    lock_timeout: float = 30.0,
 ) -> Path:
     """Materialize or update ``<suite_root>/main-marketplace`` to ``resolved.commit``."""
     if not _SHA40.fullmatch(resolved.commit) or not _SHA40.fullmatch(resolved.tree):
@@ -340,7 +456,7 @@ def sync_main_marketplace(
     dev_head = provenance["pipeline_state"]["last_promotion"]["dev_head"]
 
     root.mkdir(parents=True, exist_ok=True)
-    with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME):
+    with _exclusive_lock(root / MAIN_MARKETPLACE_LOCK_NAME, timeout=lock_timeout, deadline=deadline):
         if _is_current(target, state_path, resolved.commit, resolved.tree):
             return target
         staging = root / f".main-marketplace-staging-{uuid.uuid4().hex}"
@@ -353,11 +469,28 @@ def sync_main_marketplace(
                     "Refusing to publish raw source tree (.changefiles present) to main-marketplace"
                 )
             promoted_footprint._validate_marketplace_directory(staging, content_root=staging)
-            if not os.path.lexists(target):
+            marker_path = target / IN_PROGRESS_MARKER_NAME
+            in_place = os.path.lexists(target)
+            if not in_place:
                 staging.rename(target)
             else:
                 if not target.is_dir() or target.is_symlink():
                     raise ValueError(f"main-marketplace target is not an ordinary directory: {target}")
+                _ordinary(marker_path)
+                if os.path.lexists(marker_path) and marker_path.is_dir():
+                    _rmtree_with_retry(marker_path, deadline=deadline)
+                marker_doc = {
+                    "schema": MAIN_MARKETPLACE_SCHEMA,
+                    "version": MAIN_MARKETPLACE_VERSION,
+                    "commit": resolved.commit,
+                    "tree": resolved.tree,
+                    "started_at": datetime.now(timezone.utc).isoformat(),
+                }
+                _write_atomic(
+                    marker_path,
+                    (json.dumps(marker_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
+                    deadline=deadline,
+                )
                 _sync_tree_in_place(staging, target, deadline=deadline)
             state_doc = {
                 "schema": MAIN_MARKETPLACE_SCHEMA,
@@ -373,6 +506,8 @@ def sync_main_marketplace(
                 (json.dumps(state_doc, indent=2, sort_keys=True) + "\n").encode("utf-8"),
                 deadline=deadline,
             )
+            if in_place:
+                _unlink_with_retry(marker_path, deadline=deadline)
         finally:
             if staging.exists():
                 shutil.rmtree(staging, ignore_errors=True)

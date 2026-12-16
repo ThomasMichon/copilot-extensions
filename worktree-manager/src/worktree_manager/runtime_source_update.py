@@ -354,7 +354,7 @@ def prepare_suite(
         if (
             _on_profile_new_footprint()
             and selected_footprint is None
-            and effective.branch == "main"
+            and effective.channel == "main"
             and (environment or os.environ).get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1"
         ):
             from . import main_marketplace
