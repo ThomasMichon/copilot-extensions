@@ -787,7 +787,8 @@ def test_install_sh_update_checks_forward_before_lifecycle_actions() -> None:
     assert 'Forwarded host bridge route appeared during update -- skipping drain/stop/start' in text
     assert 'Active route changed during update -- skipping drain/stop/start' in text
     assert '&& "$active_forward" != true' in body
-    assert '_update_lifecycle_drain_stop "$predecessor_signature" 30' in body
+    assert '_update_lifecycle_drain_stop "$predecessor_signature" "${AGENT_BRIDGE_DRAIN_TIMEOUT:-120}"' in body
+    assert "falling back to drain/stop/start" not in body
     assert '_update_lifecycle_start "$predecessor_signature" "Starting service..."' in body
     assert '_update_lifecycle_start "$predecessor_signature" "Restarting the previous version..."' in body
     assert '_update_lifecycle_start "$predecessor_signature" "Restarting the previous service..."' in body

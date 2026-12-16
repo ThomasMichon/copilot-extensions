@@ -1087,7 +1087,9 @@ _update_lifecycle_drain_stop() {
 
 _update_lifecycle_start() {
     local pinned="${1:-}" message="${2:-Starting service...}"
+    _UPDATE_START_SKIPPED=0
     if ! _update_lifecycle_still_targets_predecessor "$pinned" allow-absent; then
+        _UPDATE_START_SKIPPED=1
         return 1
     fi
     _step "$message"
@@ -2764,33 +2766,40 @@ _reconcile_serving_runtime() {
     fi
 }
 
+_confirm_serving_activation() {
+    local output
+    if output="$(_bridge_cli deploy --reconcile-serving --probe-serving --json \
+            --health-timeout 180 --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}")" &&
+        printf '%s' "$output" | "$VENV_DIR/bin/python" -c 'import json, sys; result = json.load(sys.stdin); sys.exit(0 if isinstance(result, dict) and result.get("ok") is True and result.get("skipped") is not True else 1)'; then
+        _ok "Serving activation confirmed"
+        return 0
+    fi
+    _fail "Update activation was not confirmed: $output"
+    _fail "Runtime selection may already have changed; no fallback restart or garbage collection attempted."
+    return 1
+}
+
 _required_graceful_cutover() {
-    local output phase
+    local output
     local mode=(deploy --require-live-predecessor)
     [[ "${1:-}" != ordinary ]] || mode=(deploy)
-    for phase in cutover readiness; do
-        if [[ "$phase" == readiness ]]; then
-            [[ "${1:-}" == ordinary ]] || break
-            mode=(deploy --reconcile-serving --probe-serving)
-        fi
-        if output="$(_bridge_cli "${mode[@]}" --json \
-                --health-timeout 180 --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}")" &&
-            printf '%s' "$output" | "$VENV_DIR/bin/python" -c 'import json, sys; result = json.load(sys.stdin); sys.exit(0 if isinstance(result, dict) and result.get("ok") is True and result.get("skipped") is not True else 1)'; then
-            continue
-        fi
+    if output="$(_bridge_cli "${mode[@]}" --json \
+            --health-timeout 180 --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}")" &&
+        printf '%s' "$output" | "$VENV_DIR/bin/python" -c 'import json, sys; result = json.load(sys.stdin); sys.exit(0 if isinstance(result, dict) and result.get("ok") is True and result.get("skipped") is not True else 1)'; then
         if [[ "${1:-}" == ordinary ]]; then
-            _fail "Update activation was not confirmed: $output"
-        else
-            _fail "Required graceful cutover was not confirmed: $output"
+            _confirm_serving_activation
+            return $?
         fi
-        _fail "Runtime selection may already have changed; no fallback restart or garbage collection attempted."
-        return 1
-    done
-    if [[ "${1:-}" == ordinary ]]; then
-        _ok "Serving activation confirmed"
-    else
         _ok "Required graceful cutover confirmed"
+        return 0
     fi
+    if [[ "${1:-}" == ordinary ]]; then
+        _fail "Update activation was not confirmed: $output"
+    else
+        _fail "Required graceful cutover was not confirmed: $output"
+    fi
+    _fail "Runtime selection may already have changed; no fallback restart or garbage collection attempted."
+    return 1
 }
 
 _lifecycle_emit() {
@@ -3015,7 +3024,11 @@ do_update() {
             _required_graceful_cutover ordinary || return 1
         fi
     else
-        _update_lifecycle_start "$predecessor_signature" "Starting service..." || true
+        if _update_lifecycle_start "$predecessor_signature" "Starting service..."; then
+            _confirm_serving_activation || return 1
+        elif [[ "${_UPDATE_START_SKIPPED:-0}" -ne 1 ]]; then
+            return 1
+        fi
     fi
 
     # Versioned layout: prune old version slots now that the new one is healthy
