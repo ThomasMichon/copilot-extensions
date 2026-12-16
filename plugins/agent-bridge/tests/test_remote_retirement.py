@@ -213,8 +213,15 @@ async def test_startup_notes_a_retiring_remote_record_for_the_heartbeat(
 
 @pytest.mark.asyncio
 async def test_a_replaced_launch_is_still_stopped_and_its_replacement_kept(
-    manager: Any, far_side: dict[str, Any],
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import time
+    from agent_bridge.session_status import SessionStatus
+
+    session = _session(manager)
+    session.status = SessionStatus.IDLE
+    manager._db.create_session("s1", "one", None, "/w", "codespace", "idle", time.time())
+    monkeypatch.setattr(manager, "_quiesce_session", AsyncMock(return_value=False))
     old = _retiring(_record())
     replacement = _record(nonce="next-launch", host_pid=950, child_pid=951, created_at=2000.0)
     manager._host_index.register(replacement)
@@ -227,6 +234,14 @@ async def test_a_replaced_launch_is_still_stopped_and_its_replacement_kept(
     assert manager._host_index.get("s1") == replacement
     assert manager.released == []
     assert manager._retirement_book()._entries == {}
+
+    # The old launch's expected fence refusal must not poison the replacement's
+    # local baseline; ending the replacement afterward still succeeds cleanly.
+    await manager.end_session("s1")
+    assert len(far_side["commands"]) == 2
+    assert hashlib.sha256(b"next-launch").hexdigest() in far_side["commands"][1]
+    assert _other_writer(manager).get("s1") is None
+    assert "s1" not in manager._sessions
 
 
 @pytest.mark.asyncio
@@ -1223,6 +1238,68 @@ async def test_dormant_session_end_after_unclean_restart_recovers_only_dead_owne
             durable = _other_writer(restarted).get("s1")
             assert durable == replacement
             assert durable is not None and durable.owner_generation == "gen-prior"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["cancel", "shutdown"])
+async def test_queued_dead_owner_claim_cancels_before_mutating_on_cancel_or_shutdown(
+    tmp_db: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str,
+) -> None:
+    """Dead-owner claim recovery runs on the index writer and honours cancel/shutdown fences."""
+    import threading
+    from agent_bridge.session_host.index_writer import IndexJob, run_index_job, shutdown_index_writer
+    from agent_bridge.session_manager import SessionManager
+
+    hosts_dir = tmp_path / "writer-hosts"
+    HostIndex.provision_root(hosts_dir)
+    prior = _record(owner_generation="gen-prior", owner_pid=999999)
+    HostIndex(hosts_dir / "index.json").register(prior)
+    restarted = SessionManager(tmp_db, session_host_state_dir=str(hosts_dir))
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_admit = restarted._host_index.admit
+
+    def blocking_admit(sid: str) -> Any:
+        if sid == "blocker":
+            entered.set()
+            release.wait(timeout=5.0)
+            return None
+        return orig_admit(sid)
+
+    monkeypatch.setattr(restarted._host_index, "admit", blocking_admit)
+    blocker = asyncio.create_task(
+        run_index_job(IndexJob(restarted._host_index, "admit", ("blocker",)), "blocker"),
+    )
+    assert await asyncio.to_thread(entered.wait, 5.0)
+
+    claim_task = asyncio.create_task(restarted._recover_dead_owner_claim("s1", prior))
+    await asyncio.sleep(0)  # let claim_task queue behind the running blocker job
+    assert not claim_task.done()
+
+    loop = asyncio.get_running_loop()
+    try:
+        if how == "cancel":
+            claim_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await claim_task
+            release.set()
+            await blocker
+        else:
+            shutting = loop.run_in_executor(None, shutdown_index_writer, loop)
+            await asyncio.sleep(0.05)
+            release.set()
+            await shutting
+            with pytest.raises(RuntimeError, match="index writer shut down"):
+                await claim_task
+            assert await blocker is None
+    finally:
+        release.set()
+
+    # The queued dead-owner claim never ran after cancellation or shutdown.
+    durable = _other_writer(restarted).get("s1")
+    assert durable == prior
+    assert durable is not None and durable.owner_generation == "gen-prior"
 
 
 @pytest.mark.asyncio

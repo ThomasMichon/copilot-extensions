@@ -331,7 +331,22 @@ class _RemoteRetirementMixin:
         return cast("dict[str, Any]", table)
 
     def _note_superseded_launch(self, session_id: str, baseline: Any) -> None:
-        """Retain the pre-supersession baseline independently of ``HostIndex``'s cache."""
+        """Retain the pre-supersession baseline when the refused op targeted it.
+
+        A stale operation targeting an older launch (e.g. a background
+        retirement finishing an old launch after a replacement was locally
+        registered) must not overwrite or poison the replacement's baseline.
+        """
+        self = cast("SessionManager", self)
+        local_baseline = getattr(self._host_index, "local_baseline", None)
+        if callable(local_baseline):
+            known = local_baseline(session_id)
+            if known is not None and (
+                baseline is None
+                or launch_identity(baseline) != launch_identity(known)
+                or is_retiring(baseline) != is_retiring(known)
+            ):
+                return
         self._superseded_launch_map().setdefault(
             session_id, _ABSENT if baseline is None else baseline,
         )
@@ -354,29 +369,24 @@ class _RemoteRetirementMixin:
         self._clear_superseded_launch(sid)
 
     async def _recover_dead_owner_claim(self, session_id: str, expected: Any) -> Any:
-        """Recover a dead predecessor's unchanged claim via ``HostIndex.claim`` off-loop."""
+        """Recover a dead predecessor's unchanged claim via the index writer."""
         self = cast("SessionManager", self)
-        import functools
-        from agent_remote_driver.session_host.osutil import pid_alive
         from single_instance_lease import AlreadyRunningError
         from .session_host.host_index import ClaimConflict, HostIndexFenceError
         from .session_host.host_inventory import HostInventoryError
-        from .session_host_launch_fence import LaunchFencePendingError, run_off_loop
+        from .session_host.index_writer import IndexJob, run_index_job
+        from .session_host_launch_fence import LaunchFencePendingError
 
         index = self._host_index
         owner = getattr(self, "_generation_id", "") or ""
-        if index is None or not owner or not callable(getattr(index, "claim", None)):
+        if index is None or not owner or not callable(getattr(index, "recover_dead_claim", None)):
             self._note_superseded_launch(session_id, expected)
             raise LaunchFencePendingError(session_id, "superseded", standing=expected)
         try:
-            claimed = await run_off_loop(
-                functools.partial(
-                    index.claim,
-                    session_id,
-                    generation=owner,
-                    owner_pid=os.getpid(),
-                    pid_alive=pid_alive,
-                    expected=expected,
+            claimed = await run_index_job(
+                IndexJob(
+                    index, "recover_dead_claim", (session_id,),
+                    {"generation": owner, "owner_pid": os.getpid(), "expected": expected},
                 ),
                 f"Session Host dead-owner claim recovery for {session_id}",
             )

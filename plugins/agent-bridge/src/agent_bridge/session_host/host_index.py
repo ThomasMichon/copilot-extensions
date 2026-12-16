@@ -739,6 +739,19 @@ class HostIndex(_IndexCache):
         self.set_local_baseline(rec)
         return rec
 
+    def recover_dead_claim(
+        self, session_id: str, *, generation: str, owner_pid: int, expected: HostRecord,
+    ) -> HostRecord:
+        """Claim an unchanged record from a dead owner (data-only for :class:`IndexJob`)."""
+        from agent_remote_driver.session_host.osutil import pid_alive
+
+        if job_expired(self._LOCK_TIMEOUT_S):
+            raise HostIndexFenceError("lock")
+        return self.claim(
+            session_id, generation=generation, owner_pid=owner_pid,
+            pid_alive=pid_alive, expected=expected,
+        )
+
     def release(self, session_id: str, generation: str, *, expected: HostRecord | None = None) -> bool:
         """Release ``session_id``'s claim, but only if ``generation`` holds it.
 
