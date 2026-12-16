@@ -19,24 +19,63 @@ worktree slots**. Operate inside an explicit concurrency band
 (`target_active_min..target_active_max`, capped by host `max_slots` and live
 CPU/memory headroom):
 
+### Continuous recurring-cycle round-robin pass
+
+Under a recorded round-robin / planned-lifecycle grant, execute slot rotation
+as a standing step on **every recurring tick** rather than waiting for manual
+intervention:
+
+1. **Check vacated and below-cap host slots.** Compare active rotating slots on
+   each reachable host against `target_active_min..target_active_max`,
+   `max_slots`, and live CPU/memory headroom.
+2. **Process verified-clean `parked-closeout` candidates.** Under a recorded
+   closeout grant, batch-finalize candidates only after verifying `ahead == 0`,
+   `dirty == 0`, zero open PRs, an empty `git stash list`, and clean claimed
+   child worktrees with no hidden stash or unmerged WIP.
+3. **Cycle out idle merged/waiting sessions and retire finished burst ACP
+   sessions.** Reclaim slots and RAM from clean milestone-complete or
+   externally-waiting headed sessions and finished headless burst/triage ACP
+   sessions (details below).
+4. **Rotate the next qualified worktree in.** Select the highest-priority
+   vision-aligned dormant or re-steered worktree that passed the mandatory
+   vision-alignment triage gate (`triage_status = aligned`, or explicitly
+   re-steered `parked-resteer`), reactivate it with explicit launch-time CLI
+   overrides for the charter's required model and reasoning effort, and verify
+   liveness and runtime metadata.
+
+### Per-slot milestone and cycle-out rules
+
 1. **Drive milestone-bounded slices.** Each rotated-in completion worktree
    executes one concrete, reviewable slice: implement, obtain independent
    review and green checks, land through normal merge and post-merge cleanup
    until clean on the default branch, update its effort journal and status
    follow-up, and signal readiness for controlled cycle-out rather than camping
    idle in an active slot.
-2. **Verify clean state before cycle-out.** Under a recorded planned-lifecycle
-   or round-robin rotation grant, confirm that the worktree is clean on the
-   default branch (`ahead == 0`, `dirty == 0`), the session sits idle at its
-   prompt (never mid-turn), and no owned background watches, schedules, or
-   helpers remain active. Issue a graceful session exit, verify the session
-   exited, record the updated milestone in the structured ledger, and rotate
-   the next qualified dormant worktree into the vacated slot. Never force-kill
-   an active turn or discard uncommitted work during routine rotation.
+2. **Verify clean state before cycle-out and retire finished burst ACP
+   sessions.** Under a recorded planned-lifecycle or round-robin rotation
+   grant, when a completion/round-robin agent finishes its milestone (PR merged
+   and reconciled clean on the default branch, `ahead == 0`, `dirty == 0`,
+   empty `git stash list`, no dirty or unmerged claimed child worktrees, idle
+   at its prompt — never mid-turn — and zero owned background watches,
+   schedules, or helpers) and is waiting on an external gate (release
+   promotion, operator decision, or cross-repo dependency):
+   - **Headed CLI sessions:** issue a graceful `/exit` (graceful session exit),
+     verify the session exited, and retain the worktree record in the
+     structured ledger as `required_wait` or `productive_wait` (naming the
+     external gate) so live host slots and RAM stay available for active
+     unblocked work and the worktree can be resumed cleanly when the gate
+     clears.
+   - **Finished headless burst/triage ACP sessions:** explicitly retire/end the
+     headless ACP session as soon as its bounded turn finishes so idle burst
+     sessions never accumulate RAM or occupy host slots.
+   - Rotate the next qualified dormant worktree into the vacated slot. Never
+     force-kill an active turn or discard uncommitted work during routine
+     rotation.
 3. **Fast-park blocked rotations.** If a rotated-in worktree confirms a hard
    external or operator dependency with no remaining unblocked local slice,
-   record the named dependency in the ledger, do not trigger documentation-only
-   churn loops, and cycle the session cleanly out so the slot serves unblocked
+   record the named dependency in the ledger (`required_wait`), do not trigger
+   documentation-only churn loops, and cycle the session cleanly out via
+   graceful `/exit` (or explicit ACP retirement) so the slot serves unblocked
    work immediately.
 
 ## Vision-aligned legacy worktree triage (pre-reactivation gate)
@@ -62,7 +101,7 @@ worktrees are never auto-reactivated:
 | `aligned` | Charter and next planned slice match current visions and active trajectories with no contradiction | Eligible for round-robin rotation; include a mandatory first-step vision-alignment check in its reactivation relay/seed |
 | `parked-resteer` | Underlying goal stays valid, but unmerged commits, dirty files, or assumptions predate newer decisions or overlap another live owner | Hold out of automatic rotation until explicitly re-steered; instruct the agent to reconcile stale WIP against current visions before committing or discarding anything |
 | `parked-superseded` | Work runs counter to current visions, duplicates a newer owner's landed architecture, or consists of retired automated-sync leftovers | **Block automatic reactivation** and present an evidence-backed closeout packet to the operator |
-| `parked-closeout` | Clean (`ahead == 0`, `dirty == 0`), work already landed or inert qualification complete | Batch for clean finalization without occupying an active round-robin slot |
+| `parked-closeout` | Clean (`ahead == 0`, `dirty == 0`), zero open PRs, empty `git stash list`, and all claimed child worktrees clean with no hidden stash or unmerged WIP; work already landed or inert qualification complete | Batch for clean finalization without occupying an active round-robin slot; if a seemingly clean worktree or any claimed child holds non-empty stash WIP, vision-triage and preserve it for salvage or operator decision rather than silently discarding it on finalize |
 
 ### Five-step closeout for counter-course worktrees
 
@@ -72,11 +111,15 @@ explicit operator authorization. Once the operator authorizes salvage-and-abando
 closeout for confirmed counter-course or superseded worktrees, execute or drive
 five ordered steps per worktree:
 
-1. **Salvage.** Inspect all unmerged commits and dirty/untracked files against
-   the current default branch and active peers. Salvage genuinely useful,
-   non-superseded code or design findings through a normal reviewed PR or a
-   documented note on the superseding tracking issue; confirm explicitly when
-   nothing unique remains.
+1. **Salvage.** Inspect all unmerged commits, dirty/untracked files,
+   `git stash list`, and any claimed child worktrees (including each child's
+   commits, working tree, and `git stash list`) against the current default
+   branch and active peers. A seemingly clean worktree or claimed child holding
+   non-empty stash WIP must be vision-triaged and preserved for salvage or
+   operator decision rather than silently discarded on reset or finalize.
+   Salvage genuinely useful, non-superseded code or design findings through a
+   normal reviewed PR or a documented note on the superseding tracking issue;
+   confirm explicitly when nothing unique remains.
 2. **Protect shared efforts.** Never abandon a shared active effort still owned
    by live peers. Mark an effort abandoned only when it is solely owned by the
    superseded worktree and no live acceptance remains.
@@ -90,10 +133,10 @@ five ordered steps per worktree:
    flow, confirm parent claims settle to at-rest, and gracefully exit the
    session once finalized.
 
-Automated system-sync leftovers with zero open PRs and zero non-generated
-dirty files may be verified read-only and batch-reset/finalized under the same
-operator closeout grant without spawning a full conversational agent per
-leftover.
+Automated system-sync leftovers with zero open PRs, zero non-generated dirty
+files, an empty `git stash list`, and no claimed child-worktree WIP may be
+verified read-only and batch-reset/finalized under the same operator closeout
+grant without spawning a full conversational agent per leftover.
 
 ## Launch-time model and reasoning-effort enforcement
 

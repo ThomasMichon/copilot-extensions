@@ -63,6 +63,14 @@ records itself.
    the set with its blocker and next step recorded. The monitor never forces a
    claim release or finalization past these gates.
 
+**Pre-closeout WIP preservation check:** before any closeout, reset, or
+finalization (Complete, Park, or operator-authorized counter-course closeout),
+verify not only `ahead == 0`, `dirty == 0`, and open PRs, but also inspect
+`git stash list` and any claimed child worktrees (including each child's
+branches, working tree, and `git stash list`). A seemingly clean worktree or
+claimed child holding non-empty stash WIP must be vision-triaged and preserved
+for salvage or operator decision rather than silently discarded on finalize.
+
 An indefinite charter, such as a standing reviewer or a host maintainer, has
 no path to finalization. Record it as `indefinite` and judge it by its own
 service measures.
@@ -121,6 +129,12 @@ continues:
 
 - Keep every agent active. An agent goes idle only when the operator is truly
   needed or a recorded special circumstance applies.
+- Under a bounded round-robin grant, keep the configured concurrency band
+  (`target_active_min..target_active_max`) productively occupied with active
+  unblocked work while cycling clean merged or externally-waiting sessions out
+  (`required_wait` or `productive_wait`, via graceful `/exit` for headed CLI
+  and explicit retirement for finished headless burst/triage ACP sessions)
+  rather than letting idle sessions exhaust host capacity or RAM.
 - Answer an agent's basic form prompt when the request is within the charter
   and its [answer scope](pending-input.md). Report other prompts with a
   recommended answer.
