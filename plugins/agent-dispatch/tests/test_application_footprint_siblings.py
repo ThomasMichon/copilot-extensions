@@ -151,6 +151,22 @@ def test_app_sibling_launch_binds_root_inprocess_and_enforces_single_process_tim
         "config": str(bridge_root),
     }
 
+    # Explicit AGENT_BRIDGE_INSTALL_DIR without AGENT_BRIDGE_CONFIG_DIR keeps both on the override.
+    custom_bridge = tmp_path / "custom-bridge"
+    override_result = subprocess.run(
+        [*bridge_prefix, "live-sessions"],
+        capture_output=True,
+        text=True,
+        env={**clean_env, "AGENT_BRIDGE_INSTALL_DIR": str(custom_bridge)},
+        timeout=15,
+        check=True,
+    )
+    assert json.loads(override_result.stdout) == {
+        "argv": ["live-sessions"],
+        "install": str(custom_bridge),
+        "config": str(custom_bridge),
+    }
+
     pr_prefix = _app_sibling_launch.launch_prefix(pr_root, Path(sys.executable), "agent_pull_requests")
     pr_result = subprocess.run(
         [*pr_prefix, "health"],

@@ -12,10 +12,7 @@ import runpy
 import sys
 from pathlib import Path
 
-_ENV_BINDINGS: dict[str, tuple[str, ...]] = {
-    "agent_bridge": ("AGENT_BRIDGE_INSTALL_DIR", "AGENT_BRIDGE_CONFIG_DIR"),
-    "agent_pull_requests": ("AGENT_PULL_REQUESTS_HOME",),
-}
+_SUPPORTED_MODULES = frozenset({"agent_bridge", "agent_pull_requests"})
 
 
 def launch_prefix(root: Path, python: Path, module: str, *, isolated: bool = False) -> list[str]:
@@ -54,12 +51,20 @@ def main(argv: list[str] | None = None) -> int:
         return 126
     root = Path(arguments[0]).expanduser()
     module = arguments[1]
-    if module not in _ENV_BINDINGS:
+    if module not in _SUPPORTED_MODULES:
         print(f"app sibling launch refused: unsupported sibling module {module!r}", file=sys.stderr)
         return 126
-    for key in _ENV_BINDINGS[module]:
-        if not os.environ.get(key):
-            os.environ[key] = str(root)
+    if module == "agent_bridge":
+        install_override = os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
+        config_override = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
+        if not install_override and not config_override:
+            os.environ["AGENT_BRIDGE_INSTALL_DIR"] = str(root)
+            os.environ["AGENT_BRIDGE_CONFIG_DIR"] = str(root)
+        elif install_override and not config_override:
+            os.environ["AGENT_BRIDGE_CONFIG_DIR"] = install_override
+    elif module == "agent_pull_requests":
+        if not os.environ.get("AGENT_PULL_REQUESTS_HOME"):
+            os.environ["AGENT_PULL_REQUESTS_HOME"] = str(root)
     _scrub_script_dir(Path(__file__))
     sys.argv = [module, *arguments[3:]]
     runpy.run_module(module, run_name="__main__", alter_sys=True)
