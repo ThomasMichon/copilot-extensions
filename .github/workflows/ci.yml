@@ -1,6 +1,7 @@
 # Unit-only PR testing. Integration remains in periodic container lanes.
 # Push CI admits source metadata; promotion executes its unit coverage once.
 name: CI
+run-name: "${{ github.event_name == 'pull_request' && (github.run_attempt == 1 && github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null) && format('CI metadata-only edit #{0}', github.event.pull_request.number) || format('CI PR #{0}', github.event.pull_request.number)) || '' }}"
 on:
   pull_request:
     branches-ignore:
@@ -420,6 +421,7 @@ jobs:
                 return json.loads(subprocess.check_output(["gh", "api", path], text=True))
 
             deadline = time.monotonic() + 780
+            metadata_title = f"CI metadata-only edit #{pr_number}"
             metadata_runs = set()
             while True:
                 pr = api(f"repos/{repo}/pulls/{pr_number}")
@@ -467,6 +469,8 @@ jobs:
                 active = False
                 newest_real = None
                 for run in candidates:
+                    if run.get("run_attempt") == 1 and run.get("display_title") == metadata_title:
+                        continue
                     run_key = (run.get("id"), run.get("run_attempt"))
                     if run.get("status") == "completed" and run_key in metadata_runs:
                         continue

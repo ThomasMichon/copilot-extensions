@@ -39,6 +39,12 @@ UNIT_GATE_NAME = (
     "${{ github.event_name == 'pull_request' && "
     "'PR gate (required check)' || 'Non-PR CI summary' }}"
 )
+UNIT_RUN_NAME = (
+    "${{ github.event_name == 'pull_request' && "
+    f"({METADATA_ONLY_PR_EDIT} && "
+    "format('CI metadata-only edit #{0}', github.event.pull_request.number) || "
+    "format('CI PR #{0}', github.event.pull_request.number)) || '' }}"
+)
 UNIT_GATE_PERMISSIONS = {
     "contents": "read",
     "actions": "read",
@@ -158,6 +164,7 @@ if metadata_only == "true":
         return json.loads(subprocess.check_output(["gh", "api", path], text=True))
 
     deadline = time.monotonic() + 780
+    metadata_title = f"CI metadata-only edit #{pr_number}"
     metadata_runs = set()
     while True:
         pr = api(f"repos/{repo}/pulls/{pr_number}")
@@ -205,6 +212,8 @@ if metadata_only == "true":
         active = False
         newest_real = None
         for run in candidates:
+            if run.get("run_attempt") == 1 and run.get("display_title") == metadata_title:
+                continue
             run_key = (run.get("id"), run.get("run_attempt"))
             if run.get("status") == "completed" and run_key in metadata_runs:
                 continue
@@ -670,6 +679,8 @@ def _validate_ci(path: Path) -> list[str]:
                 + ("" if unit_profile else " and tests")
             )
         if unit_profile and ci_jobs is not None:
+            if ci_workflow.get("run-name") != UNIT_RUN_NAME:
+                errors.append("unit-only CI must distinguish metadata-only and executable PR run names")
             if set(ci_jobs) != {"checks", "unit-tests", "pr-gate"}:
                 errors.append("unit-only CI must contain only guards, combined units and aggregate")
             check_steps = (_mapping(ci_jobs.get("checks")) or {}).get("steps", [])
