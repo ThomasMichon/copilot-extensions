@@ -1920,6 +1920,30 @@ def test_plan_engine_skips_current_when_promoted_source_commit_and_assembly_hash
         assert step_tampered.status == ""
         assert step_tampered.argv
 
+        # Restore the valid baseline so subsequent byte-change and commit-advance checks test real invalidation!
+        (rt_root / "current-version").write_text(rt_ver + "\n", encoding="utf-8")
+        _write_json(
+            rt_root / "deploy-manifest.json",
+            {
+                "schema_version": 3,
+                "service": "agent-worktrees",
+                "source": {"kind": "marketplace", "version": "1.47.8-dev1"},
+                "venv": str(slot_dir),
+                "runtime_version": rt_ver,
+                "runtime_source": {
+                    "schema": "copilot-extensions.runtime-source",
+                    "version": 1,
+                    "plugin": "agent-worktrees",
+                    "package_version": "1.47.8-dev1",
+                    "source_commit": "a" * 40,
+                    "source_tree": "b" * 40,
+                    "assembly_hash": digest,
+                    "runtime_version": rt_ver,
+                },
+            },
+        )
+        assert update_runtime_plan.plan_engine(aw_promoted, "linux", force=False).status == "SKIPPED (current)"
+
     # Mutate payload bytes between scopes (simulating a new promotion after lease release, same commit & version,
     # different assembly_hash) -> must NOT skip, and must stage source-qualified inputs without mutating promoted payload!
     src_mod.write_text('__version__ = "1.47.8-dev1"\nCHANGED = True\n', encoding="utf-8")
