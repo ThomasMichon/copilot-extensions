@@ -251,8 +251,10 @@ jobs:
     - name: Workflow concurrency and queue hygiene
       run: python tools/check-workflow-hygiene.py
     - name: gh-aw action pin guard
+      if: steps.code-impact.outputs.run == 'true'
       run: python tools/check-gh-aw-action-pins.py
     - name: gh-aw compiler version guard
+      if: steps.code-impact.outputs.run == 'true'
       run: python tools/check-gh-aw-compiler-version.py
     - name: Feed neutrality (no hardcoded public package-feed pins)
       if: steps.code-impact.outputs.run == 'true'

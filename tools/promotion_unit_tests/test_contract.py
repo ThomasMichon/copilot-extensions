@@ -428,6 +428,9 @@ def test_markdown_has_no_executable_unit_or_guard_overlap(path: str) -> None:
     b".github/workflows/example.yml\0", b"tools/deleted.py\0docs/moved.md\0", b"",
     b"tools/check-pre-uv-tier\0", b"tools/check_pre_uv_tier.py\0",
     b"tools/pre-uv-tier.txt\0", b"libs/uv-python/uv_python.py\0",
+    b".github/workflows/review.lock.yml\0", b".github/gh-aw-version.txt\0",
+    b"tools/check-gh-aw-action-pins.py\0", b"tools/check-gh-aw-compiler-version.py\0",
+    b".github/workflows/removed.lock.yml\0docs/moved.md\0",
 ])
 def test_code_guard_selection_keeps_mixed_unknown_and_empty_changes(paths: bytes) -> None:
     assert ci_requires_code_checks(
