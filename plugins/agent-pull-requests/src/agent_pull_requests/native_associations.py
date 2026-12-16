@@ -55,7 +55,7 @@ def add_parser(
         action="store_true",
         help="enrich bound tracked PR associations with on-demand native snapshots",
     )
-    parser.add_argument("--worktrees-command", required=True, type=validate_selector)
+    parser.add_argument("--worktrees-command", default=None, type=validate_selector)
     parser.add_argument("--json", action="store_true")
     parser.set_defaults(handler=handler)
 
@@ -469,7 +469,10 @@ def run(
     """Negotiate companion-pr-observations-v1, read durable associations/claims, optionally enrich live."""
     try:
         run_kwargs = claimant_run_kwargs(args)
-        launch = prefix_factory() if prefix_factory is not None else [command_path(args.worktrees_command)]
+        from .worktree_author import resolve_worktrees_prefix
+        launch = resolve_worktrees_prefix(
+            args, prefix_factory=prefix_factory, command_path_fn=command_path,
+        )
         if not launch or any(not isinstance(arg, str) or not arg or "\0" in arg for arg in launch):
             raise ValueError("invalid attributed native peer prefix")
         command_path(launch[0])
