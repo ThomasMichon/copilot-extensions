@@ -167,6 +167,23 @@ def test_app_sibling_launch_binds_root_inprocess_and_enforces_single_process_tim
         "config": str(custom_bridge),
     }
 
+    # Explicit AGENT_BRIDGE_CONFIG_DIR without AGENT_BRIDGE_INSTALL_DIR binds install to app root
+    # while preserving the explicit config override (prevents legacy fallback on older Bridge builds).
+    custom_cfg = tmp_path / "custom-bridge-cfg"
+    cfg_only_result = subprocess.run(
+        [*bridge_prefix, "live-sessions"],
+        capture_output=True,
+        text=True,
+        env={**clean_env, "AGENT_BRIDGE_CONFIG_DIR": str(custom_cfg)},
+        timeout=15,
+        check=True,
+    )
+    assert json.loads(cfg_only_result.stdout) == {
+        "argv": ["live-sessions"],
+        "install": str(bridge_root),
+        "config": str(custom_cfg),
+    }
+
     pr_prefix = _app_sibling_launch.launch_prefix(pr_root, Path(sys.executable), "agent_pull_requests")
     pr_result = subprocess.run(
         [*pr_prefix, "health"],

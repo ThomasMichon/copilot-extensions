@@ -1680,6 +1680,24 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
     assert not app_writes(process(supervisor, exe=base, pid=47694))
     assert not app_writes(process(supervisor, exe=base, pid=47698))
 
+    # Relative overrides resolve against the writer's own working directory, not the migration's.
+    elsewhere = tmp_path / "migration-cwd"
+    elsewhere.mkdir()
+    contexts: dict[int, tuple[Mapping[str, str], int, Path | None]] = {
+        47700: ({"AGENT_DISPATCH_INSTALL_DIR": ".agent-dispatch"}, 1, home),
+        47701: (
+            {"AGENT_DISPATCH_INSTALL_DIR": str(app), "AGENT_DISPATCH_RUN_DIR": ".agent-dispatch/run"},
+            1,
+            home,
+        ),
+        47702: ({"AGENT_DISPATCH_INSTALL_DIR": ".agent-dispatch"}, 1, elsewhere),
+    }
+    ctx_reader: services.ContextReader = lambda proc: contexts.get(proc.pid)
+    ctx_legacy_writes = services.state_writers([legacy], context_reader=ctx_reader)
+    assert ctx_legacy_writes(process(supervisor, exe=base, pid=47700))
+    assert ctx_legacy_writes(process(supervisor, exe=base, pid=47701))
+    assert not ctx_legacy_writes(process(supervisor, exe=base, pid=47702))
+
 
 def test_lifecycle_verbs_drop_every_footprint_pinned_runtime_location() -> None:
     legacy = r"C:\h\.agent-dispatch"

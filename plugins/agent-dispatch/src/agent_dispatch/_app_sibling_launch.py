@@ -57,11 +57,10 @@ def main(argv: list[str] | None = None) -> int:
     if module == "agent_bridge":
         install_override = os.environ.get("AGENT_BRIDGE_INSTALL_DIR")
         config_override = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
-        if not install_override and not config_override:
+        if not install_override:
             os.environ["AGENT_BRIDGE_INSTALL_DIR"] = str(root)
-            os.environ["AGENT_BRIDGE_CONFIG_DIR"] = str(root)
-        elif install_override and not config_override:
-            os.environ["AGENT_BRIDGE_CONFIG_DIR"] = install_override
+        if not config_override:
+            os.environ["AGENT_BRIDGE_CONFIG_DIR"] = install_override or str(root)
     elif module == "agent_pull_requests":
         if not os.environ.get("AGENT_PULL_REQUESTS_HOME"):
             os.environ["AGENT_PULL_REQUESTS_HOME"] = str(root)
