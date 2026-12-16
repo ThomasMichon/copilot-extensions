@@ -166,16 +166,6 @@ def application_deployed_version(plugin: str, root: Path) -> str | None:
     return str(version) if isinstance(version, str) and version else None
 
 
-def application_staleness(plugin: str, root: Path, payload_version: str | None) -> str:
-    """Return staleness for an application-footprint root without deploy-manifest.json."""
-    deployed = application_deployed_version(plugin, root)
-    if deployed is None:
-        return "missing"
-    if payload_version is not None and deployed == payload_version:
-        return "current"
-    return "stale"
-
-
 def install_footprint(home: Path) -> str:
     """Return the active install-footprint selector (``"legacy"`` or ``"new"``).
 

@@ -282,7 +282,7 @@ def _copy_versioned_runtime_helpers(payload: Path) -> None:
 def test_reconcile_build_plan_accepts_current_promoted_app_without_deploy_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#2542: up-to-date promoted apps without deploy-manifest.json emit zero diagnostics."""
+    """Up-to-date promoted apps without deploy-manifest.json emit zero diagnostics."""
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
     _set_selector(tmp_path, "new")
@@ -315,8 +315,7 @@ def test_reconcile_build_plan_accepts_current_promoted_app_without_deploy_manife
 def test_check_runtime_freshness_supports_promoted_app_slot_and_fails_closed_on_corruption(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#2542: freshness checks read canonical app-slot metadata without deploy-manifest.json."""
-    from agent_worktrees.reconcile_application_footprint import application_staleness
+    """Freshness checks read canonical app-slot metadata without deploy-manifest.json."""
     from agent_worktrees.reconcile_freshness import check_runtime_freshness
 
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
@@ -328,8 +327,6 @@ def test_check_runtime_freshness_supports_promoted_app_slot_and_fails_closed_on_
     app_root, _slot, runtime_source = _write_promoted_app_slot(
         tmp_path, "agent-codespaces", "0.8.41-dev1",
     )
-    assert application_staleness("agent-codespaces", app_root, "0.8.41-dev1") == "current"
-    assert application_staleness("agent-codespaces", app_root, "0.8.42-dev1") == "stale"
 
     # Older payload -> runtime-payload-older (NOT runtime-freshness-unavailable).
     _snap, diag = check_runtime_freshness("agent-codespaces", payload, app_root)

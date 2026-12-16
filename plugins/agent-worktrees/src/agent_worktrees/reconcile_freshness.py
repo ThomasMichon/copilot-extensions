@@ -130,11 +130,11 @@ def check_runtime_freshness(
         if expected is not None and not isinstance(expected, dict):
             raise ValueError("The cached runtime freshness snapshot is invalid")
         manifest = _document(root / "deploy-manifest.json")
-        if manifest is None:
-            from .reconcile_application_footprint import application_deployed_slot_manifest
-
-            manifest = application_deployed_slot_manifest(plugin, root)
         selected = _read(root / "current-version")
+        if manifest is None and selected is not None:
+            app_manifest_reader = getattr(reconcile, "application_deployed_slot_manifest", None)
+            if callable(app_manifest_reader):
+                manifest = app_manifest_reader(plugin, root)
         source_receipt = _document(payload / "runtime-source.json")
         payload_manifest = _document(payload / "plugin.json")
         running = reconcile._runtime_running_record(plugin, root) or {}

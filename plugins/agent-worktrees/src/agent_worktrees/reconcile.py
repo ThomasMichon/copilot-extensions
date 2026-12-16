@@ -74,7 +74,10 @@ from .installer_capabilities import posix_zero_downtime_flag_supported
 from .installation_probe import (
     run_context_resolution, run_installation_probe, strict_json_object as _strict_json_object,
 )
-from .reconcile_application_footprint import is_application_footprint_managed
+from .reconcile_application_footprint import (
+    application_deployed_slot_manifest as application_deployed_slot_manifest,
+    is_application_footprint_managed,
+)
 from .reconcile_deployment import (
     HOOK_SHIM_FILES, execution_diagnostic, publication_diagnostic,
     hook_shims_drifted as _deployed_hook_shims_drifted, run_plan_step as _run_plan_step,
