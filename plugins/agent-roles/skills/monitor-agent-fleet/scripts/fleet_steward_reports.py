@@ -439,6 +439,7 @@ def import_ledger(conn: sqlite3.Connection, payload: dict[str, Any]) -> dict[str
                 effort_ref=wt.get("effort_ref"),
                 delivery_bar=wt.get("delivery_bar"),
                 disposition=wt.get("disposition"),
+                triage_status=wt.get("triage_status"),
                 wait_class=wt.get("wait_class"),
                 blocker=wt.get("blocker"),
                 active_prs=wt.get("active_prs"),

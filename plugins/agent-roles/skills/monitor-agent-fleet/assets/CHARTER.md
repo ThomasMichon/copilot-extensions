@@ -27,8 +27,11 @@ Scope
   Exclusions: <named owners or worktrees never observed or steered;
     worktrees created in service of another worktree and other harness
     repositories are excluded by default>
-  Model requirement: <selected model targets must run, or none; verify from
-    runtime context/usage metadata, not per-turn model notices>
+  Model requirement: <selected model and reasoning effort targets must run, or
+    none; enforce at launch time with explicit CLI override flags on resumed
+    sessions, queue non-disruptive live switches for running legacy sessions,
+    and verify from runtime context/usage metadata rather than per-turn notices;
+    see references/round-robin-throughput.md>
   Observation period: <time range or "from now">
 
 Mode: read-only sweep | recurring observation | steering | dormant correction
@@ -88,6 +91,15 @@ Mode: read-only sweep | recurring observation | steering | dormant correction
   Dormant resume order: <aggregate-goal priority, then work others wait on,
     then age; host CPU/memory limits; under the recovery or
     head-reactivation grant>
+  Round-robin throughput: <disabled (default) | granted concurrency band
+    (target_active_min..target_active_max, max_slots) separating standing
+    specialists from rotating milestone-bounded slices with clean cycle-out;
+    see references/round-robin-throughput.md>
+  Vision-alignment triage gate: <pre-reactivation audit of dormant worktrees
+    against current visions persisted in worktrees.triage_status (unreviewed |
+    aligned | parked-resteer | parked-superseded | parked-closeout) while
+    preserving lifecycle disposition; counter-course salvage/reset/abandon/
+    finalize requires separate explicit operator authorization>
 
 Steering scope (only if explicitly granted; else "none")
   Recipients: <owners/selectors allowed to receive steers>

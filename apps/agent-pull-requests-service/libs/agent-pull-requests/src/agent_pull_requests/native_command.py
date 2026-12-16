@@ -64,12 +64,14 @@ def run_command(
         )
     if budget is not None and time.monotonic() >= budget.execution_deadline:
         raise NativeCommandNotStarted("native observation budget expired before process admission")
+    child_env = dict(os.environ if env is None else env)
+    child_env.setdefault("AGENT_WORKTREES_INTERNAL_PR_PEER", "1")
     return cast(
         subprocess.CompletedProcess[str],
         run_caller_owned(
             argv, timeout=timeout, input_text=input_text,
             max_stdout_bytes=max_stdout_bytes, max_stderr_bytes=65_536,
-            cwd=cwd, env=env, budget=budget,
+            cwd=cwd, env=child_env, budget=budget,
         ),
     )
 
