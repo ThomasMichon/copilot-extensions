@@ -1,6 +1,7 @@
 # Unit-only PR testing. Integration remains in periodic container lanes.
 # Push CI admits source metadata; promotion executes its unit coverage once.
 name: CI
+run-name: "${{ github.event_name == 'pull_request' && (github.run_attempt == 1 && github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null) && format('CI metadata-only edit #{0}', github.event.pull_request.number) || format('CI PR #{0}', github.event.pull_request.number)) || '' }}"
 on:
   pull_request:
     branches-ignore:
@@ -16,8 +17,9 @@ on:
     - dev
   workflow_dispatch: {}
 concurrency:
-  # A PR retry must not replace a newer pending run for the same ref.
-  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt > 1 && github.run_id || github.ref }}
+  # Retries keep a run-ID group; first-attempt metadata-only edits coalesce in
+  # their own per-PR group so bursts never cancel executable CI or hoard runners.
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_attempt > 1 && github.run_id || (github.event_name == 'pull_request' && github.run_attempt == 1 && github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null)) && format('metadata-{0}', github.ref) || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.run_attempt == 1 }}
 permissions:
   contents: read
@@ -26,7 +28,7 @@ env:
 jobs:
   checks:
     name: guards + lint
-    if: github.event_name != 'pull_request' || github.event.pull_request.state != 'closed'
+    if: github.event_name != 'pull_request' || (github.event.pull_request.state != 'closed' && !(github.run_attempt == 1 && github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null)))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -264,7 +266,7 @@ jobs:
       run: ruff check --select F,E9 --output-format=github .
   unit-tests:
     name: Eligible units with coverage
-    if: github.event_name != 'push' && (github.event_name != 'pull_request' || github.event.pull_request.state != 'closed')
+    if: github.event_name != 'push' && (github.event_name != 'pull_request' || (github.event.pull_request.state != 'closed' && !(github.run_attempt == 1 && github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null))))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -371,18 +373,164 @@ jobs:
     - checks
     - unit-tests
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     steps:
     - name: Require actual admitted unit evidence when selected
       env:
         RESULTS: ${{ toJson(needs) }}
+        METADATA_ONLY: ${{ github.run_attempt == 1 && github.event.action == 'edited' && github.event.pull_request.head.repo.full_name == github.repository && github.event.changes != null && github.event.changes.base == null && (github.event.changes.title != null || github.event.changes.body != null) }}
+        GH_TOKEN: ${{ github.token }}
+        REPO: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        BASE_REF: ${{ github.event.pull_request.base.ref }}
       run: |
         python - <<'PY'
         import json
         import os
         import re
+        import subprocess
+        import time
+
         rows = json.loads(os.environ["RESULTS"])
-        if set(rows) != {"checks", "unit-tests"} or any(row["result"] != "success" for row in rows.values()):
+        if set(rows) != {"checks", "unit-tests"}:
+            raise RuntimeError("source guard or unit-impact execution failed")
+        metadata_only = os.environ.get("METADATA_ONLY", "false")
+        if metadata_only == "true":
+            if any(row["result"] != "skipped" for row in rows.values()):
+                raise RuntimeError("metadata-only PR edit did not skip executable jobs")
+            repo = os.environ["REPO"]
+            pr_number = int(os.environ["PR_NUMBER"])
+            head_sha = os.environ["HEAD_SHA"]
+            base_sha = os.environ["BASE_SHA"]
+            base_ref = os.environ["BASE_REF"]
+            current = int(os.environ["GITHUB_RUN_ID"])
+            if (
+                not re.fullmatch(r"[\w.-]+/[\w.-]+", repo)
+                or not re.fullmatch(r"[0-9a-f]{40}", head_sha)
+                or not re.fullmatch(r"[0-9a-f]{40}", base_sha)
+            ):
+                raise RuntimeError("invalid repository or commit identity")
+
+            def api(path):
+                return json.loads(subprocess.check_output(["gh", "api", path], text=True))
+
+            deadline = time.monotonic() + 780
+            metadata_title = f"CI metadata-only edit #{pr_number}"
+            metadata_runs = set()
+            while True:
+                pr = api(f"repos/{repo}/pulls/{pr_number}")
+                if (
+                    pr.get("state") != "open"
+                    or pr.get("head", {}).get("sha") != head_sha
+                    or pr.get("head", {}).get("repo", {}).get("full_name") != repo
+                    or pr.get("base", {}).get("ref") != base_ref
+                    or pr.get("base", {}).get("sha") != base_sha
+                ):
+                    raise RuntimeError("pull request state, head, or base no longer matches this metadata edit")
+                runs = []
+                total_runs = 0
+                for page in range(1, 11):
+                    listing = api(
+                        f"repos/{repo}/actions/workflows/ci.yml/runs"
+                        f"?event=pull_request&head_sha={head_sha}&per_page=100&page={page}"
+                    )
+                    batch = listing.get("workflow_runs")
+                    if not isinstance(batch, list):
+                        raise RuntimeError("workflow run inventory unavailable")
+                    total_runs = int(listing.get("total_count", len(batch)))
+                    runs.extend(batch)
+                    if len(runs) >= total_runs or not batch:
+                        break
+                if len(runs) < total_runs:
+                    raise RuntimeError("workflow run inventory truncated")
+                candidates = sorted(
+                    (
+                        run for run in runs
+                        if isinstance(run, dict) and run.get("id") != current
+                        and run.get("head_sha") == head_sha
+                        and any(
+                            isinstance(item, dict)
+                            and item.get("number") == pr_number
+                            and item.get("base", {}).get("ref") == base_ref
+                            and item.get("base", {}).get("sha") == base_sha
+                            and item.get("head", {}).get("sha") == head_sha
+                            for item in (run.get("pull_requests") or [])
+                        )
+                    ),
+                    key=lambda run: (str(run.get("created_at", "")), int(run.get("id", 0))),
+                    reverse=True,
+                )
+                active = False
+                newest_real = None
+                for run in candidates:
+                    if run.get("run_attempt") == 1 and run.get("display_title") == metadata_title:
+                        continue
+                    run_key = (run.get("id"), run.get("run_attempt"))
+                    if run.get("status") == "completed" and run_key in metadata_runs:
+                        continue
+                    job_listing = api(f"repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")
+                    jobs = job_listing.get("jobs")
+                    if not isinstance(jobs, list) or job_listing.get("total_count", 0) > len(jobs):
+                        raise RuntimeError("workflow job inventory unavailable or truncated")
+                    by_name = {job.get("name"): job for job in jobs if isinstance(job, dict)}
+                    checks_job = by_name.get("guards + lint")
+                    units_job = by_name.get("Eligible units with coverage")
+                    if (
+                        checks_job is not None and units_job is not None
+                        and checks_job.get("status") == "completed" and checks_job.get("conclusion") == "skipped"
+                        and units_job.get("status") == "completed" and units_job.get("conclusion") == "skipped"
+                    ):
+                        if run.get("status") == "completed":
+                            metadata_runs.add(run_key)
+                        continue
+                    if run.get("status") != "completed":
+                        active = True
+                        break
+                    if newest_real is None:
+                        newest_real = (run, by_name)
+                        gate_job = by_name.get("PR gate (required check)")
+                        if (
+                            run.get("conclusion") == "success"
+                            and all(
+                                job is not None and job.get("status") == "completed"
+                                and job.get("conclusion") == "success"
+                                for job in (checks_job, units_job, gate_job)
+                            )
+                        ):
+                            break
+                if active:
+                    if time.monotonic() >= deadline:
+                        raise RuntimeError("timed out waiting for in-flight PR CI run")
+                    time.sleep(15)
+                    continue
+                if newest_real is None:
+                    raise RuntimeError(
+                        "no completed executable PR CI run matches this head and base; "
+                        "rerun this workflow to execute full CI"
+                    )
+                run, by_name = newest_real
+                gate_job = by_name.get("PR gate (required check)")
+                checks_job = by_name.get("guards + lint")
+                units_job = by_name.get("Eligible units with coverage")
+                if (
+                    run.get("conclusion") != "success"
+                    or any(
+                        job is None or job.get("status") != "completed" or job.get("conclusion") != "success"
+                        for job in (checks_job, units_job, gate_job)
+                    )
+                ):
+                    raise RuntimeError(f"latest executable PR CI run {run['id']} did not pass required jobs")
+                print(f"Metadata-only PR edit verified against executable CI run {run['id']} for {head_sha[:12]}.")
+                raise SystemExit(0)
+        if metadata_only != "false":
+            raise RuntimeError("metadata-only edit flag is missing or invalid")
+        if any(row["result"] != "success" for row in rows.values()):
             raise RuntimeError("source guard or unit-impact execution failed")
         outputs = rows["unit-tests"]["outputs"]
         selected = outputs.get("run")
