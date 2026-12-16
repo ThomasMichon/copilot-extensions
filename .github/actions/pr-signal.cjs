@@ -74,6 +74,83 @@ function groupByHead(pulls) {
   return [...groups].map(([head, numbers]) => ({ head, numbers }));
 }
 
+function groupPullsByHead(pulls) {
+  const groups = new Map();
+  for (const pr of pulls) {
+    if (!groups.has(pr.head_sha)) groups.set(pr.head_sha, []);
+    groups.get(pr.head_sha).push(pr);
+  }
+  return [...groups].map(([head, items]) => {
+    const sorted = [...items].sort((a, b) => a.number - b.number);
+    return { head, numbers: sorted.map((pr) => pr.number), pulls: sorted };
+  });
+}
+
+const COPILOT_REVIEWER_BOT = "copilot-pull-request-reviewer[bot]";
+const REVIEW_REQUEST_GRACE_MS = 5 * 60_000;
+
+function isCopilotReviewer(user) {
+  return user?.type === "Bot" && [COPILOT_REVIEWER_BOT, "Copilot"].includes(user.login);
+}
+
+// Read-only pre-filter for automatic Copilot review requests so downstream
+// isolated-PAT `request-review` VMs only boot when a collaborator PR actually
+// needs a review nudge. Transient API errors fail safe by keeping the PR so
+// the downstream job still performs its strict fail-closed eligibility check.
+async function selectReviewPulls({ github, context, core, pulls, now = Date.now() }) {
+  if (context.eventName !== "workflow_run") return [];
+  const selected = [];
+  for (const pr of pulls) {
+    if (pr.draft) continue;
+    try {
+      try {
+        await github.rest.repos.checkCollaborator({ ...context.repo, username: pr.author });
+      } catch (error) {
+        if (error.status === 404) continue;
+        throw error;
+      }
+      const request = { ...context.repo, pull_number: pr.number };
+      const { data: pending } = await github.rest.pulls.listRequestedReviewers(request);
+      if ((pending.users || []).some(isCopilotReviewer)) continue;
+      const events = await github.paginate(github.rest.issues.listEventsForTimeline, {
+        ...context.repo, issue_number: pr.number, per_page: 100,
+      });
+      let reviewEpochAt = 0;
+      let lastRequestAt = 0;
+      for (const event of events) {
+        const epoch = ["base_ref_changed", "reopened"].includes(event.event);
+        const requestEvent = event.event === "review_requested" &&
+          isCopilotReviewer(event.requested_reviewer);
+        if (!epoch && !requestEvent) continue;
+        const timestamp = Date.parse(event.created_at);
+        if (!Number.isFinite(timestamp) || timestamp > now) {
+          throw new Error("Review timeline has an invalid or future timestamp.");
+        }
+        if (epoch) reviewEpochAt = Math.max(reviewEpochAt, timestamp);
+        if (requestEvent) lastRequestAt = Math.max(lastRequestAt, timestamp);
+      }
+      if (lastRequestAt && now - lastRequestAt < REVIEW_REQUEST_GRACE_MS) continue;
+      const reviews = await github.paginate(github.rest.pulls.listReviews, {
+        ...request, per_page: 100,
+      });
+      if (reviews.some((review) =>
+        isCopilotReviewer(review.user) &&
+        ["APPROVED", "COMMENTED", "CHANGES_REQUESTED"].includes(review.state) &&
+        review.commit_id === pr.head_sha &&
+        review.submitted_at &&
+        Date.parse(review.submitted_at) > reviewEpochAt
+      )) {
+        continue;
+      }
+      selected.push(pr);
+    } catch (error) {
+      core?.warning?.(`Review pre-filter failed for PR #${pr.number}; deferring to request-review: ${error.message}`);
+      selected.push(pr);
+    }
+  }
+  return selected;
+}
+
 function runUrl(context) {
   return `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
 }
@@ -91,12 +168,17 @@ async function startStatus({ github, context, name, headSha }) {
 }
 
 // Publishes the final status for a head started by startStatus. The result only
-// counts while the PR is still open on `base` at the evaluated head; otherwise
-// it fails as superseded and the newer head's own signal re-evaluates it.
-async function finishStatus({ github, context, core, name, number, headSha, base, outcome }) {
+// counts while at least one evaluated PR is still open on `base` at the
+// evaluated head; otherwise it fails as superseded and the newer head's own
+// signal re-evaluates it.
+async function finishStatus({ github, context, core, name, number, numbers, headSha, base, outcome }) {
+  const targetNumbers = Array.isArray(numbers) && numbers.length ? numbers.map(Number) : [Number(number)];
   const isCurrent = async () => {
-    const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: number });
-    return pr.state === "open" && pr.base.ref === base && pr.head.sha === headSha;
+    for (const pullNumber of targetNumbers) {
+      const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: pullNumber });
+      if (pr.state === "open" && pr.base.ref === base && pr.head.sha === headSha) return true;
+    }
+    return false;
   };
   const repair = (ok, summary) =>
     repairLegacyCheckRuns({ github, context, core, sha: headSha, name, ok, summary });
@@ -127,8 +209,11 @@ async function finishStatus({ github, context, core, name, number, headSha, base
     throw error;
   }
   if (!ok) await repair(false, summary);
-  core.info(`PR #${number} ${headSha}: ${name} ${ok ? "success" : "failure"} - ${summary}`);
+  core.info(`PR #${targetNumbers.join(", #")} ${headSha}: ${name} ${ok ? "success" : "failure"} - ${summary}`);
   return ok;
 }
 
-module.exports = { SIGNAL, SIGNAL_PATH, selection, resolvePulls, groupByHead, startStatus, finishStatus };
+module.exports = {
+  SIGNAL, SIGNAL_PATH, selection, resolvePulls, groupByHead, groupPullsByHead,
+  selectReviewPulls, startStatus, finishStatus,
+};
