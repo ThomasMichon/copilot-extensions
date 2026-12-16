@@ -364,10 +364,11 @@ def pull_for(pr: Any, repo: Any) -> Any:
     if prcfg is None:
         number, has_repo = getattr(pr, "number", None), bool(getattr(pr, "repo", ""))
         return False if not number and not has_repo else None
-    target = trusted_target(pr, prcfg)
+    from .pr_ado_read_binding import tracked_read_target
+    target = tracked_read_target(pr, repo)
     if not target:
         return target
-    provider, slug = target
+    provider, slug, prcfg = target
     number = int(pr.number)
     try:
         from . import providers
@@ -395,12 +396,15 @@ _READS: contextvars.ContextVar[dict[Any, Any] | None] = contextvars.ContextVar("
 
 @contextlib.contextmanager
 def one_read_per_pr() -> Iterator[None]:
+    from .pr_ado_read_binding import remote_snapshots
+
     if _READS.get() is not None:
         yield
         return
     token = _READS.set({})
     try:
-        yield
+        with remote_snapshots():
+            yield
     finally:
         _READS.reset(token)
 
@@ -953,16 +957,16 @@ def assert_no_live_pr(
             print(f"  · {p.url or (f'#{p.number}' if p.number else p.branch or '(unopened)')}")
         return True
     output.err(
-        f"Worktree {worktree_id} has {len(live)} still-open tracked PR(s) -- "
-        "finalize is refused. This worktree's own attributed PR record says "
-        "the work has not landed (just verified live against the provider), "
-        "independent of any local content match with upstream:"
+        f"Worktree {worktree_id} has {len(live)} still-open or unverified tracked PR(s) -- "
+        "finalize is refused. This worktree's own attributed PR record says the work has "
+        "not landed, and no provider read confirmed it closed, independent of any local "
+        "content match with upstream:"
     )
     for p in live:
         label = p.url or (f"#{p.number}" if p.number else p.branch or "(unopened)")
         print(f"  · {label}")
     output.err(
-        "Wait for the PR to merge (then 'agent-worktrees sync' + finalize), "
+        "Check the PR on its provider. If open, wait for it to merge (then 'agent-worktrees sync' + finalize), "
         "merge it now ('agent-worktrees pr-merge <#> --now'), or -- only when "
         "it is genuinely superseded/abandoned and you have confirmed that on "
         "the provider -- pass 'finalize --force-open-pr' to override."
