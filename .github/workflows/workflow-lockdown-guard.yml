@@ -375,10 +375,6 @@ jobs:
           ref: ${{ github.workflow_sha }}
           persist-credentials: false
           fetch-depth: 0
-      - id: setup_python
-        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
-        with:
-          python-version-file: .python-version
       - name: Start workflow-lockdown-guard status
         id: check
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
@@ -390,6 +386,10 @@ jobs:
               github, context, name: "workflow-lockdown-guard", headSha: process.env.PR_HEAD,
             });
             core.setOutput("id", String(id));
+      - id: setup_python
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version-file: .python-version
       - name: Check protected-path changes are submitted by the repo owner
         uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
         env:

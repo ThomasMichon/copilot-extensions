@@ -193,6 +193,8 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
         "group": "workflow-lockdown-guard-${{ github.repository }}-${{ matrix.group.head }}",
         "cancel-in-progress": False,
     }
+    step_ids = [item.get("id") for item in guard["steps"]]
+    assert step_ids.index("check") < step_ids.index("setup_python")
     assert "source-attribution" not in jobs
     review = jobs["request-review"]
     assert review["name"] == "request-review-if-collaborator (#${{ matrix.pr.number }})"
