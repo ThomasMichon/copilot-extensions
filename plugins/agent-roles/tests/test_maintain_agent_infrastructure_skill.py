@@ -273,6 +273,7 @@ def test_role_links_resolve_and_public_entrypoints_include_it() -> None:
         "SKILL.md",
         "assets/CHARTER.md",
         "references/rollout-and-recovery.md",
+        "references/checklist-and-ledger.md",
     ):
         path = SKILL / relative
         for target in re.findall(r"\[[^\]]+\]\(([^)]+)\)", _read(relative)):
