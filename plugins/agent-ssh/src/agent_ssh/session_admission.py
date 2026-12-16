@@ -447,7 +447,10 @@ def windows_active_sessions() -> list[InteractiveSession]:
         try:
             if not buf.value or size.value < ctypes.sizeof(_WTSINFOW):
                 raise AdmissionDenied("Active session logon instance metadata is unavailable")
-            logon_time = int(ctypes.cast(buf, ctypes.POINTER(_WTSINFOW)).contents.LogonTime)
+            info = ctypes.cast(buf, ctypes.POINTER(_WTSINFOW)).contents
+            if int(info.SessionId) != session_id or info.State != _WTS_ACTIVE:
+                raise AdmissionDenied("Desktop session is no longer WTSActive")
+            logon_time = int(info.LogonTime)
             if logon_time <= 0:
                 raise AdmissionDenied("Active session logon instance time is unavailable")
             return logon_time
