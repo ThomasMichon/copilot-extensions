@@ -198,11 +198,11 @@ def _verified_project_roots(
     probed: dict[tuple[str, Path], tuple[Path | None, str | None, BaseException | None]] = {}
     if len(probe_items) > 1:
         with ThreadPoolExecutor(max_workers=min(4, len(probe_items))) as pool:
-            for name, canonical, _exp, _inp, top, actual_remote, exc in pool.map(_probe_one, probe_items):
-                probed[(name, canonical)] = (top, actual_remote, exc)
+            for name, canonical, _exp, _inp, top, actual_remote, probe_error in pool.map(_probe_one, probe_items):
+                probed[(name, canonical)] = (top, actual_remote, probe_error)
     elif len(probe_items) == 1:
-        name, canonical, _exp, _inp, top, actual_remote, exc = _probe_one(probe_items[0])
-        probed[(name, canonical)] = (top, actual_remote, exc)
+        name, canonical, _exp, _inp, top, actual_remote, probe_error = _probe_one(probe_items[0])
+        probed[(name, canonical)] = (top, actual_remote, probe_error)
 
     for kind, name, canonical, expected_identity, inputs in ordered:
         key = str(canonical)
@@ -211,19 +211,19 @@ def _verified_project_roots(
             verified[key] = inputs
             roots.append((name, canonical))
             continue
-        top, actual_remote, exc = probed[(name, canonical)]
-        if isinstance(exc, subprocess.CalledProcessError):
+        top, actual_remote, probe_error = probed[(name, canonical)]
+        if isinstance(probe_error, subprocess.CalledProcessError):
             findings.append(
                 _finding(
                     repos_path,
                     "identity-mismatch",
                     target=str(canonical),
                     owner=name,
-                    detail=str(exc),
+                    detail=str(probe_error),
                 )
             )
             continue
-        if exc is not None:
+        if probe_error is not None:
             findings.append(
                 _finding(
                     repos_path,
@@ -231,7 +231,7 @@ def _verified_project_roots(
                     status="indeterminate",
                     target=str(canonical),
                     owner=name,
-                    detail=str(exc),
+                    detail=str(probe_error),
                 )
             )
             registry_indeterminate = True

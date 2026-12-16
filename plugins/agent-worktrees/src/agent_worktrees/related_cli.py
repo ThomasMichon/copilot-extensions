@@ -411,10 +411,13 @@ def _related_conduct(anchor: str) -> int:
 
 
 def cmd_related_dispatch(argv: list[str]) -> int:
+    from contextlib import nullcontext
+
     from configuration_layers import ConfigurationError
 
+    scope = getattr(cfg, "cached_load_config_scope", nullcontext)
     try:
-        with cfg.cached_load_config_scope():
+        with scope():
             return _cmd_related_dispatch(argv)
     except ConfigurationError as error:
         if "--json" in argv:
