@@ -94,7 +94,9 @@ def validate_check_id(check_id: str) -> str:
     return cleaned
 
 
-def parse_json_arg(name: str, raw: str, expected_type: type[Any]) -> Any:
+def parse_json_arg(
+    name: str, raw: str, expected_type: type[Any] | tuple[type[Any], ...]
+) -> Any:
     """Parse a JSON CLI argument, accepting inline JSON, ``@<path>``, or ``-`` (stdin).
 
     Accepting ``@<path>`` and ``-`` avoids shell quote-stripping issues on Windows.
@@ -116,8 +118,13 @@ def parse_json_arg(name: str, raw: str, expected_type: type[Any]) -> Any:
     except json.JSONDecodeError as exc:
         raise LedgerError(f"Invalid JSON for {name}: {exc}", exit_code=2) from exc
     if not isinstance(parsed, expected_type):
+        expected_label = (
+            " or ".join(t.__name__ for t in expected_type)
+            if isinstance(expected_type, tuple)
+            else expected_type.__name__
+        )
         raise LedgerError(
-            f"Expected JSON {expected_type.__name__} for {name}, got {type(parsed).__name__}",
+            f"Expected JSON {expected_label} for {name}, got {type(parsed).__name__}",
             exit_code=2,
         )
     return parsed

@@ -365,7 +365,9 @@ def test_cli_renders_byte_capped_views_and_export_import_roundtrip(
 
     conn2 = schema.open_ledger(db2)
     try:
-        assert store.get_charter(conn2, host="host-alpha")["owner_worktree_id"] == "host-alpha-wt-1234"
+        charter2 = store.get_charter(conn2, host="host-alpha")
+        assert charter2 is not None
+        assert charter2["owner_worktree_id"] == "host-alpha-wt-1234"
         actions2 = store.list_action_items(conn2, status="open", unassigned_only=True)
         assert len(actions2) == 1
         assert actions2[0]["symptom_key"] == "supervisor-timeout"
