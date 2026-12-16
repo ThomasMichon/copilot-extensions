@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 import venv
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -145,7 +145,9 @@ def test_parse_service_arguments_rejects_static_tcp_port(
 def test_start_service_waits_for_credential_work_admission(
     monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]],
 ) -> None:
-    replies: Any = iter((None, {"ok": True, "accepting_work": False}, {"ok": True, "accepting_work": True}))
+    replies: Iterator[dict[str, bool] | None] = iter(
+        (None, {"ok": True, "accepting_work": False}, {"ok": True, "accepting_work": True}),
+    )
     seen: list[dict[str, bool] | None] = []
 
     def ping(*args: object, **kwargs: object) -> dict[str, bool] | None:
