@@ -27,6 +27,30 @@ class BridgeSessionStatus:
     session_id: str
     state: str  # idle | running | disconnected | stopped | ended | failed
     pending_queue_count: int | None = None
+    quiescent: bool | None = None
+    reattach_pending: bool = False
+    active_background_tasks: tuple[str, ...] = ()
+    active_background_shells: tuple[str, ...] = ()
+    active_schedules: tuple[str, ...] = ()
+    active_subscriptions: tuple[str, ...] = ()
+    busy_reasons: tuple[str, ...] = ()
+
+    @property
+    def is_quiescent_for_suspend(self) -> bool:
+        """True only when the session is turn-idle and holds no active async obligations."""
+        if self.state.lower() != "idle":
+            return False
+        if self.reattach_pending or self.quiescent is False:
+            return False
+        if self.pending_queue_count is not None and self.pending_queue_count > 0:
+            return False
+        return not (
+            self.active_background_tasks
+            or self.active_background_shells
+            or self.active_schedules
+            or self.active_subscriptions
+            or self.busy_reasons
+        )
 
 
 @runtime_checkable

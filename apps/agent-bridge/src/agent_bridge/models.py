@@ -151,6 +151,13 @@ class SessionInfo(BaseModel):
     resume_queued: bool = False
     remote_relationship: dict[str, Any] | None = None
     dispatch_origin: dict[str, Any] | None = None
+    active_background_tasks: list[str] = Field(default_factory=list)
+    active_background_shells: list[str] = Field(default_factory=list)
+    active_schedules: list[str] = Field(default_factory=list)
+    active_subscriptions: list[str] = Field(default_factory=list)
+    reattach_pending: bool = False
+    quiescent: bool = False
+    busy_reasons: list[str] = Field(default_factory=list)
 
 
 class WorktreeHandoffRequest(BaseModel):

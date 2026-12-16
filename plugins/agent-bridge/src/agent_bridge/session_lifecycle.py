@@ -19,6 +19,7 @@ from .session_host.host_record import is_unreapable
 from .session_launch_lock import deadline_scope, end_lock_scope
 from .session_state import publish
 from .session_status import SessionStatus
+from .session_activity import assert_not_busy_for_stop, record_legacy_host_retired
 from .spawn_target import REQUEST_OVERRIDES_KEY as _REQUEST_OVERRIDES_KEY
 from .turn_admission import drop_unsent_turn, teardown_fence
 from .session_manager import (
@@ -382,6 +383,7 @@ class _SessionLifecycleMixin:
         _automatic_reap: bool = False,
         expected_native_session_id: str | None = None,
         _pending_retry: bool = False,
+        if_quiescent: bool = False,
     ) -> None:
         """Stop a session -- shut down ACP client, preserve state for resume.
 
@@ -467,17 +469,15 @@ class _SessionLifecycleMixin:
                     raise RuntimeCustodyError("Automatic Host reaping cannot replace retained session custody")
 
         require_automatic_reap()
-        if not force and session.has_active_background_tasks:
-            if not exact:
-                session._stop_requested = False  # the stop a notice announced isn't happening
-            raise SessionBusyError(session_id, session.active_background_tasks)
+        if not force:
+            assert_not_busy_for_stop(session, self, if_quiescent=if_quiescent, exact=exact, reap_host=reap_host)
 
         if allow_background_recovery is None:
             allow_background_recovery = not cancel_turn
 
         may_run_turn = session.background_recovery_enabled or _pending_retry
         # A conditional reaping stop writes its stop intent only once it holds the lock.
-        defer_stop_intent = exact or (reap_host and not force and not _automatic_reap)
+        defer_stop_intent = exact or if_quiescent or (reap_host and not force and not _automatic_reap)
         stop_token: str | None = None
         if not allow_background_recovery and not defer_stop_intent and not _pending_retry:
             stop_token = self._db.request_cold_recovery_stop(session_id)
@@ -486,7 +486,7 @@ class _SessionLifecycleMixin:
         # Resume takes lifecycle before Codespace ownership; owned SSH startup is disjoint.
         async with contextlib.AsyncExitStack() as locks:
             try:
-                if exact:
+                if exact or (if_quiescent and not force and not _automatic_reap):
                     await before_deadline(locks.enter_async_context(session._turn_start_lock))
                 locks.enter_context(stopping_scope(session))  # register before lifecycle lock wait
                 fence = locks.enter_context(teardown_fence(session, defer_send=True))
@@ -498,10 +498,8 @@ class _SessionLifecycleMixin:
                 raise
             require_exact_stop(before_teardown=True)
             if defer_stop_intent:
-                if not force and session.has_active_background_tasks:  # started during the wait
-                    if not exact:
-                        session._stop_requested = False
-                    raise SessionBusyError(session_id, session.active_background_tasks)
+                if not force:
+                    assert_not_busy_for_stop(session, self, if_quiescent=if_quiescent, exact=exact, own_stopping_count=1, reap_host=reap_host)
                 if exact or (not allow_background_recovery and not _pending_retry):
                     stop_token = self._db.request_cold_recovery_stop(session_id, exact_stop=exact)
                     session.background_recovery_enabled = False
@@ -568,9 +566,11 @@ class _SessionLifecycleMixin:
             preserve_work = not force and (busy or (rec is not None and is_unreapable(rec)))
             relays: list[Any] = []
 
-            def commit_stopped() -> None:
+            def commit_stopped(retired_rec: Any = None) -> None:
                 # A dormant stop retires the credential relay supervisor so it cannot
                 # re-wake a stopped CodeSpace; a recoverable stop keeps it.
+                if retired_rec is not None:
+                    record_legacy_host_retired(session, retired_rec)
                 if not allow_background_recovery:
                     relays.extend(self._relays.pop(session_id, []))
                 publish(session, status=SessionStatus.STOPPED)
@@ -589,7 +589,7 @@ class _SessionLifecycleMixin:
                 require_automatic_reap()
                 if rec.boundary == "local":
                     await self._reap_launch(rec, "idle reap (#1826)")
-                    commit_stopped()
+                    commit_stopped(rec)
                 else:
                     await self._reap_remote_launch(session, rec, contain_errors=True)
 
@@ -598,7 +598,7 @@ class _SessionLifecycleMixin:
                         # only its confirmed-retired connection is now free.
                         self._release_codespace_lock(session_id)
                         self._remote_recovery_inconclusive.discard(session_id)
-                        commit_stopped()
+                        commit_stopped(rec)
 
                     self._retire_reaped_record(rec, free_connection)
             else:

@@ -498,7 +498,9 @@ class _SessionMonitoringMixin:
                 continue
             if s.subscriber_count > 0:
                 continue
-            if s.has_active_background_tasks:
+            from .session_activity import evaluate_session_quiescence
+
+            if not evaluate_session_quiescence(s, self).quiescent:
                 continue
             if sid in remote_host_sids:
                 continue

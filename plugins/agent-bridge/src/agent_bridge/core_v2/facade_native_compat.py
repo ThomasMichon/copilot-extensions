@@ -70,9 +70,9 @@ class _FacadeNativeCompatMixin:
                 raise ValueError("native_end_owner_unsupported")
 
             actor = await facade._ensure_actor_for_record(fresh)
-            bg_tasks = facade._active_background_tasks(actor)
-            if bg_tasks:
-                raise SessionBusyError(sid, bg_tasks)
+            busy_items = facade._active_async_busy_items(sid, actor, include_in_flight=if_idle)
+            if busy_items:
+                raise SessionBusyError(sid, busy_items)
 
             if if_idle:
                 if actor.driver is None and (
@@ -87,6 +87,20 @@ class _FacadeNativeCompatMixin:
                         raise RuntimeError("native_end_unconfirmed") from exc
                     if reattached is not None:
                         facade._adopted_hosts.add(sid)
+                        try:
+                            adopted_ok = await asyncio.wait_for(
+                                facade._adopt_if_reattached(
+                                    sid,
+                                    actor,
+                                    acp_session_id=fresh.acp_session_id,
+                                    timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
+                                ),
+                                timeout=_remaining(RuntimeError, "native_end_unconfirmed"),
+                            )
+                        except (TimeoutError, asyncio.TimeoutError) as exc:
+                            raise RuntimeError("native_end_unconfirmed") from exc
+                        if not adopted_ok:
+                            raise RuntimeError("native_end_unconfirmed")
                     elif actor.snapshot().state is not SessionState.STOPPED:
                         raise ValueError("native_end_not_idle")
                 facade._reconcile_pending_receipt_turns(sid)
@@ -105,6 +119,7 @@ class _FacadeNativeCompatMixin:
                     or bool(facade._registry.list_pending_receipt_turns(sid))
                     or facade._has_active_turn_task(sid)
                     or fresh.state is SessionState.RUNNING
+                    or sid in facade._reattach_pending
                     or await facade._is_adopted_turn_live(sid, actor)
                 ):
                     raise ValueError("native_end_not_idle")
@@ -116,8 +131,9 @@ class _FacadeNativeCompatMixin:
                                 or facade._registry.count_pending_prompts(sid) > 0
                                 or facade._registry.peek_next_admitted_turn(sid) is not None
                                 or bool(facade._registry.list_pending_receipt_turns(sid))
-                                or bool(facade._active_background_tasks(actor))
+                                or bool(facade._active_async_busy_items(sid, actor, include_in_flight=True))
                                 or sid in facade._adopted_hosts
+                                or sid in facade._reattach_pending
                             ),
                         ),
                         timeout=_remaining(RuntimeError, "native_end_unconfirmed"),

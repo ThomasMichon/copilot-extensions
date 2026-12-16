@@ -204,35 +204,37 @@ class _FacadeOpsMixin:
         if client is None:
             return []
         tasks = getattr(client, "active_background_tasks", None)
-        if isinstance(tasks, list):
+        if isinstance(tasks, list) and tasks:
             return list(tasks)
-        if getattr(client, "has_active_background_tasks", False):
+        shells = getattr(client, "active_background_shells", None)
+        scheds = getattr(client, "active_schedules", None)
+        if getattr(client, "has_active_background_tasks", False) and not (shells or scheds):
             return ["background"]
         return []
 
+    def _active_async_busy_items(
+        self, session_id: str, actor: SessionActor | None,
+        *, include_in_flight: bool = False, allow_unadopted: bool = False,
+    ) -> list[str]:
+        from .adopted_reconcile import active_async_busy_items
+        return active_async_busy_items(
+            cast("CoreV2SessionFacade", self), session_id, actor,
+            include_in_flight=include_in_flight, allow_unadopted=allow_unadopted,
+        )
+
     async def _adopt_if_reattached(
-        self,
-        session_id: str,
-        actor: SessionActor,
-        *,
-        acp_session_id: str | None,
+        self, session_id: str, actor: SessionActor,
+        *, acp_session_id: str | None, allow_stopping: bool = False, timeout: float | None = None,
     ) -> bool:
         """Adopt a surviving reattached Host without issuing ``session/load``."""
-        facade = cast("CoreV2SessionFacade", self)
+        from .adopted_reconcile import complete_reattached_host_adoption
         if not actor.reattached_host:
             return False
-        facade._adopted_hosts.add(session_id)
-        if actor.driver is not None:
-            with contextlib.suppress(Exception):
-                await facade._connect_driver_if_supported(
-                    actor,
-                    adopt=bool(acp_session_id),
-                )
-            client = getattr(actor.driver, "acp_client", None)
-            if client is not None:
-                with contextlib.suppress(Exception):
-                    client.adopted_hosted_turn = True
-        return True
+        _acp_sid, adopted_ok = await complete_reattached_host_adoption(
+            cast("CoreV2SessionFacade", self), session_id, actor, acp_session_id,
+            timeout=timeout, allow_stopping=allow_stopping,
+        )
+        return adopted_ok
 
     async def _is_adopted_turn_live(
         self,
@@ -271,6 +273,8 @@ class _FacadeOpsMixin:
             probe_adopted_turn_state,
         )
 
+        if session_id in facade._reattach_pending:
+            return True
         if actor.snapshot().state is SessionState.STOPPED:
             clear_adopted_turn_mark(facade, session_id)
             return False
@@ -292,6 +296,7 @@ class _FacadeOpsMixin:
             return True
         if state is False:
             clear_adopted_turn_mark(facade, session_id, client=client)
+            facade._sync_record(actor.snapshot())
             return False
         return True
 
@@ -472,6 +477,10 @@ class _FacadeOpsMixin:
                     or await facade._is_adopted_turn_live(sid, actor, recover_disconnected=True)
                 ):
                     raise ValueError(f"Session {sid} is running; cannot hand off mid-turn")
+                if busy_items := facade._active_async_busy_items(sid, actor):
+                    from agent_bridge.session_manager import SessionBusyError
+
+                    raise SessionBusyError(sid, busy_items)
 
             succ_meta: dict[str, Any] = {"predecessor_session_id": sid}
             if meta.get("requires_manual_permission"):
@@ -564,6 +573,7 @@ class _FacadeOpsMixin:
             if record.state is SessionState.STOPPED and not record.background_recovery_enabled:
                 continue
             eligible.append(record)
+            facade._reattach_pending.add(sid)
 
         async def _reattach_one(record: Any) -> bool:
             sid = record.session_id
@@ -574,6 +584,7 @@ class _FacadeOpsMixin:
                 from agent_bridge.placement_resume import v2_resume_placement_guard
 
                 actor = await facade._ensure_actor_for_record(record)
+                stop_seq = facade._stop_seqs().get(sid, 0)
                 guard = (
                     v2_resume_placement_guard(facade, record, actor=actor)
                     if claim_hosts
@@ -585,24 +596,35 @@ class _FacadeOpsMixin:
                         timeout=remaining,
                     )
                     if snap is None:
+                        if (
+                            actor.last_reattach_absent
+                            and actor.snapshot().state is SessionState.STOPPED
+                            and facade._engine.get_actor(sid) is actor
+                            and facade._stop_seqs().get(sid, 0) == stop_seq
+                            and not facade._is_stopping(sid, actor=actor)
+                        ):
+                            facade._event_log_for(sid).append("host_child_retired", {"reason": "host_absent"})
+                            facade._reattach_pending.discard(sid)
+                            facade._adopted_hosts.discard(sid)
                         raise RuntimeError("v2 reattach not attached")
-                    facade._adopted_hosts.add(sid)
-                    acp_sid: str | None = None
-                    rem_connect = deadline - _monotonic()
-                    if rem_connect > 0.0:
-                        with contextlib.suppress(Exception):
-                            acp_sid = await asyncio.wait_for(
-                                facade._connect_driver_if_supported(
-                                    actor,
-                                    adopt=bool(record.acp_session_id),
-                                ),
-                                timeout=rem_connect,
-                            )
-                    driver = actor.driver
-                    client = getattr(driver, "acp_client", None) if driver is not None else None
-                    if client is not None:
-                        with contextlib.suppress(Exception):
-                            client.adopted_hosted_turn = True
+                    from .adopted_reconcile import complete_reattached_host_adoption
+
+                    reattached_driver = actor.driver
+                    acp_sid, _adopted_ok = await complete_reattached_host_adoption(
+                        facade,
+                        sid,
+                        actor,
+                        record.acp_session_id,
+                        timeout=deadline - _monotonic(),
+                        expected_stop_seq=stop_seq,
+                    )
+                    if (
+                        facade._engine.get_actor(sid) is not actor
+                        or actor.driver is not reattached_driver
+                        or facade._stop_seqs().get(sid, 0) != stop_seq
+                        or facade._is_stopping(sid, actor=actor)
+                    ):
+                        return False
                     facade._sync_record(actor.snapshot(), acp_session_id=acp_sid)
                 facade._reconcile_pending_receipt_turns(sid)
                 facade._schedule_pending_drain(sid)
@@ -817,7 +839,8 @@ class _FacadeOpsMixin:
                 or (actor is None and record.state is SessionState.RUNNING)
                 or facade._has_active_turn_task(sid)
                 or sid in facade._adopted_hosts
-                or bool(facade._active_background_tasks(actor))
+                or sid in facade._reattach_pending
+                or bool(facade._active_async_busy_items(sid, actor, include_in_flight=True))
                 or (
                     record.venue_id != "local"
                     and (

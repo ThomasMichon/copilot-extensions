@@ -56,6 +56,34 @@ can be `running` or `idle` independently. Dispatch's [simulated Bridge model](..
 uses `absent`, `hydrating`, `running`, `suspended` and `ended`; those are not
 the values to look for in Bridge's `sessions.status`.
 
+### Turn-idle is not quiescent (safe to park)
+
+`status == "idle"` means only that no foreground prompt turn is currently
+executing. A turn-idle session can still hold live asynchronous obligations
+that die or break if its process is stopped or reaped. `SessionInfo` and
+`/status` therefore expose an explicit quiescence projection computed by
+[session_activity.py](../../plugins/agent-bridge/src/agent_bridge/session_activity.py):
+
+- `quiescent: bool` and `busy_reasons: list[str]` -- `True` only when the
+  session is `idle`, not `stopping`, and holds none of:
+  - `reattach_pending` (startup pre-reattach window before async Host
+    reattach settles; Bridge marks recoverable sessions pending before
+    opening HTTP and preserves durable `RUNNING` across restarts until Host
+    inspection confirms `turn_in_flight=False, turn_tracking_reliable=True`),
+  - `adopted_turn` (reattached Host whose turn settlement is not yet
+    reliably confirmed),
+  - `active_background_tasks` (in-process background sub-agents),
+  - `active_background_shells` (attached async `bash` / `powershell` shells;
+    explicitly detached processes are excluded),
+  - `active_schedules` (in-process `manage_schedule` timers),
+  - `active_subscriptions` (durable `bridge_status_subscriptions` rows
+    where this session is the `watcher`),
+  - queued inbound prompts or parked `ask_user` / permission waiters.
+- Automated callers parking an allegedly idle session MUST use
+  `POST /api/v1/sessions/{id}/stop?force=false&reap_host=true&if_quiescent=true`,
+  which re-checks full quiescence atomically under the session's turn lock
+  and refuses with HTTP `409 Conflict` if any obligation is active.
+
 ## Where Bridge stores each fact
 
 | Store | Key and useful fields | What it proves |

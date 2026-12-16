@@ -17,7 +17,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -30,12 +30,14 @@ from .bridge_adapter_http import (
     extract_created_worktree_id as _extract_created_worktree_id,
     extract_error_detail as _extract_error_detail,
     parse_resume_required_state as _parse_resume_required_state,
+    parse_session_status_body as _parse_session_status_body,
     session_item_scopes as _session_item_scopes,
 )
 from .models import (
     BridgeAdapterError as BridgeAdapterError,
     BridgeDeliveryTerminalError as BridgeDeliveryTerminalError,
     BridgePreAdmissionError as BridgePreAdmissionError,
+    BridgeSessionBusyError as BridgeSessionBusyError,
     BridgeSessionNotFoundError as BridgeSessionNotFoundError,
     BridgeSessionResumeRequiredError as BridgeSessionResumeRequiredError,
 )
@@ -91,6 +93,7 @@ class _CachedConnection:
     remote_directory_creation_supported: bool = False
     directory_replay_supported: bool = False
     managed_messages_supported: bool = False
+    quiescent_stop_supported: bool | None = None
 
 
 def resolve_bridge_config_dir(
@@ -278,16 +281,11 @@ class HttpKeyedBridgeClient:
             return conn
 
     def _request_json(
-        self,
-        method: str,
-        path: str,
-        *,
-        body: dict[str, Any] | None = None,
-        allow_statuses: frozenset[int] = frozenset(),
-        retry_on_conn_refresh: bool = True,
-        settle_404_on_discovered: bool = False,
+        self, method: str, path: str, *, body: dict[str, Any] | None = None,
+        allow_statuses: frozenset[int] = frozenset(), retry_on_conn_refresh: bool = True,
+        settle_404_on_discovered: bool = False, pinned_conn: _CachedConnection | None = None,
     ) -> tuple[int, Any]:
-        conn = self._connection()
+        conn = pinned_conn if pinned_conn is not None else self._connection()
         url = f"{conn.base_url}{path}"
         data = json.dumps(body).encode("utf-8") if body is not None else None
         req = urllib.request.Request(url, data=data, method=method)
@@ -427,18 +425,11 @@ class HttpKeyedBridgeClient:
             isinstance(caps, dict) and caps.get("directory_keyed_creation_replay") == 1
         )
         managed_msg_ok = isinstance(caps, dict) and caps.get("durable_managed_messages") == 1
-        updated_conn = _CachedConnection(
-            base_url=conn.base_url,
-            token=conn.token,
-            config_dir=conn.config_dir,
-            auth_mtime_ns=conn.auth_mtime_ns,
-            endpoint_mtime_ns=conn.endpoint_mtime_ns,
-            expires_at=conn.expires_at,
-            creation_supported=True,
-            directory_creation_supported=dir_ok,
-            remote_directory_creation_supported=remote_dir_ok,
-            directory_replay_supported=replay_ok,
-            managed_messages_supported=managed_msg_ok,
+        quiescent_stop_ok = isinstance(caps, dict) and caps.get("quiescent_stop") == 1
+        updated_conn = replace(
+            conn, creation_supported=True, directory_creation_supported=dir_ok,
+            remote_directory_creation_supported=remote_dir_ok, directory_replay_supported=replay_ok,
+            managed_messages_supported=managed_msg_ok, quiescent_stop_supported=quiescent_stop_ok,
         )
         with self._conn_lock:
             if self._cached_conn is conn:
@@ -691,64 +682,77 @@ class HttpKeyedBridgeClient:
         """Query live session status; returns ``None`` on 404, raises on transport/5xx errors."""
         quoted = urllib.parse.quote(bridge_session_id, safe="")
         code, body = self._request_json(
-            "GET",
-            f"/api/v1/sessions/{quoted}",
-            allow_statuses=frozenset({404}),
-            settle_404_on_discovered=True,
+            "GET", f"/api/v1/sessions/{quoted}", allow_statuses=frozenset({404}), settle_404_on_discovered=True,
         )
         if code == 404:
             return None
         if not isinstance(body, dict) or not body.get("status"):
-            raise BridgeAdapterError(
-                f"agent-bridge GET /api/v1/sessions/{bridge_session_id} returned invalid payload"
-            )
-        raw_q = body.get("pending_queue_count", body.get("queued_prompts"))
-        pending_q = int(raw_q) if isinstance(raw_q, int) and not isinstance(raw_q, bool) else None
-        raw_state = "stopping" if body.get("stopping") is True else str(body["status"]).lower()
-        return BridgeSessionStatus(
-            session_id=str(body.get("session_id") or bridge_session_id),
-            state=raw_state,
-            pending_queue_count=pending_q,
-        )
+            raise BridgeAdapterError(f"agent-bridge GET /api/v1/sessions/{bridge_session_id} returned invalid payload")
+        return _parse_session_status_body(body, bridge_session_id)
 
     def has_pending_receiver_work(self, bridge_session_id: str) -> bool:
         """Return whether Bridge still holds queued undelivered prompts for ``bridge_session_id``."""
         quoted = urllib.parse.quote(bridge_session_id, safe="")
         code, body = self._request_json(
-            "GET",
-            f"/api/v1/sessions/{quoted}/queue",
-            allow_statuses=frozenset({404}),
-            settle_404_on_discovered=True,
+            "GET", f"/api/v1/sessions/{quoted}/queue", allow_statuses=frozenset({404}), settle_404_on_discovered=True,
         )
         if code == 404:
             return False
         if not isinstance(body, dict) or not isinstance(body.get("pending"), list):
-            raise BridgeAdapterError(
-                f"agent-bridge GET /api/v1/sessions/{bridge_session_id}/queue returned invalid payload"
-            )
+            raise BridgeAdapterError(f"agent-bridge GET /api/v1/sessions/{bridge_session_id}/queue returned invalid payload")
         return len(body["pending"]) > 0
 
     def stop_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
         """Idempotently end ``bridge_session_id`` (204/200/404 all confirm stopped)."""
-        _ = dedup_key  # DELETE ?force=true is inherently idempotent on bridge_session_id.
+        _ = dedup_key
         quoted = urllib.parse.quote(bridge_session_id, safe="")
-        self._request_json(
-            "DELETE",
-            f"/api/v1/sessions/{quoted}?force=true",
-            allow_statuses=frozenset({404}),
-            settle_404_on_discovered=True,
-        )
+        self._request_json("DELETE", f"/api/v1/sessions/{quoted}?force=true", allow_statuses=frozenset({404}), settle_404_on_discovered=True)
 
-    def park_session(self, bridge_session_id: str, *, dedup_key: str) -> None:
-        """Stop ``bridge_session_id`` while preserving its state and native conversation for resume."""
-        _ = dedup_key  # POST /stop?force=true&reap_host=true is idempotent on bridge_session_id.
+    def _supports_quiescent_stop(self) -> tuple[_CachedConnection, bool]:
+        conn = self._connection()
+        if conn.quiescent_stop_supported is not None:
+            return conn, conn.quiescent_stop_supported
+        _code, health = self._request_json("GET", "/health", pinned_conn=conn, retry_on_conn_refresh=False)
+        caps = health.get("capabilities") if isinstance(health, dict) else None
+        supported = isinstance(caps, dict) and caps.get("quiescent_stop") == 1
+        updated = replace(conn, quiescent_stop_supported=supported)
+        with self._conn_lock:
+            if self._cached_conn is conn:
+                self._cached_conn = updated
+        return updated, supported
+
+    def _rediscover_after_404(self, conn: _CachedConnection) -> bool:
+        if conn.config_dir is None or self._explicit_base_url is not None:
+            return False
+        self._invalidate_connection()
+        if self._connection().base_url != conn.base_url:
+            return True
+        if self._cutover_settle_s > 0.0:
+            self._sleep_fn(self._cutover_settle_s)
+            self._invalidate_connection()
+            return self._connection().base_url != conn.base_url
+        return False
+
+    def park_session(self, bridge_session_id: str, *, dedup_key: str, if_quiescent: bool = False) -> None:
+        """Non-forced stop preserving native conversation; raises ``BridgeSessionBusyError`` on 409/unsupported."""
+        _ = dedup_key
         quoted = urllib.parse.quote(bridge_session_id, safe="")
-        self._request_json(
-            "POST",
-            f"/api/v1/sessions/{quoted}/stop?force=true&reap_host=true",
-            allow_statuses=frozenset({404}),
-            settle_404_on_discovered=True,
-        )
+        path = f"/api/v1/sessions/{quoted}/stop?{'force=false&reap_host=true&if_quiescent=true' if if_quiescent else 'force=false&reap_host=true'}"
+        for attempt in range(2):
+            conn: _CachedConnection | None = None
+            if if_quiescent:
+                conn, supported = self._supports_quiescent_stop()
+                if not supported:
+                    raise BridgeSessionBusyError(f"agent-bridge lacks quiescent_stop; skipping park of {bridge_session_id!r}")
+            code, body = self._request_json(
+                "POST", path, allow_statuses=frozenset({404, 409}),
+                settle_404_on_discovered=not if_quiescent, pinned_conn=conn,
+            )
+            if code == 404 and if_quiescent and conn is not None and attempt == 0 and self._rediscover_after_404(conn):
+                continue
+            if code == 409:
+                raise BridgeSessionBusyError(f"agent-bridge refused to park busy session {bridge_session_id!r}: {body.get('detail') if isinstance(body, dict) else body}")
+            return
 
     def resume_session(
         self,
@@ -824,20 +828,11 @@ class HttpKeyedBridgeClient:
             )
         caps = health.get("capabilities")
         managed_msg_ok = isinstance(caps, dict) and caps.get("durable_managed_messages") == 1
+        quiescent_stop_ok = isinstance(caps, dict) and caps.get("quiescent_stop") == 1
         with self._conn_lock:
             if self._cached_conn is conn:
-                self._cached_conn = _CachedConnection(
-                    base_url=conn.base_url,
-                    token=conn.token,
-                    config_dir=conn.config_dir,
-                    auth_mtime_ns=conn.auth_mtime_ns,
-                    endpoint_mtime_ns=conn.endpoint_mtime_ns,
-                    expires_at=conn.expires_at,
-                    creation_supported=conn.creation_supported,
-                    directory_creation_supported=conn.directory_creation_supported,
-                    remote_directory_creation_supported=conn.remote_directory_creation_supported,
-                    directory_replay_supported=conn.directory_replay_supported,
-                    managed_messages_supported=managed_msg_ok,
+                self._cached_conn = replace(
+                    conn, managed_messages_supported=managed_msg_ok, quiescent_stop_supported=quiescent_stop_ok,
                 )
         if not managed_msg_ok:
             raise BridgeAdapterError(

@@ -182,9 +182,19 @@ class _SessionHostReattachMixin:
             # The Host may carry a turn with no local prompt task; it stays
             # non-reapable until the Host confirms no turn is in flight.
             setattr(client, "adopted_hosted_turn", True)
-            # Bind the conversation before any stream processing, so a callback
-            # arriving during initialization forwards the retained native id.
+            # Bind the conversation and restore durable activity before any stream
+            # processing, so buffered completions arriving during initialization
+            # match the retained native id and clear restored obligations.
             client.adopt_session(native)
+            if session.event_log is not None:
+                from .session_activity import (
+                    host_record_launch_key,
+                    restore_client_activity_from_event_log,
+                )
+
+                restore_client_activity_from_event_log(
+                    client, session.event_log, launch_id=host_record_launch_key(rec),
+                )
             await asyncio.wait_for(
                 client.start_streams(
                     streams.reader, streams.writer, child_pid=rec.child_pid, closer=_closer,
@@ -312,6 +322,9 @@ class _SessionHostReattachMixin:
                             "is not confirmed gone, so the launch is kept", sid)
                 return
             await self._reap_launch(rec, "failed reattach")
+            from .session_activity import record_legacy_host_retired
+
+            record_legacy_host_retired(self._sessions.get(sid), rec)
             return
         fwd, relays = self._forwards.get(sid), tuple(self._relays.get(sid, ()))
 
