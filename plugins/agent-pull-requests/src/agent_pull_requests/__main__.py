@@ -348,13 +348,12 @@ def _cmd_merge(args: argparse.Namespace) -> int:
     from .worktree_author import resolve_project, run_worktree_merge
 
     if (
-        args.worktrees_command is None
-        and (
-            args.repo is None
-            or args.number is None
-            or getattr(args, "now", False)
-            or getattr(args, "all", False)
-            or resolve_project(args) is not None
+        args.repo is None
+        or args.number is None
+        or getattr(args, "all", False)
+        or (
+            args.worktrees_command is None
+            and (getattr(args, "now", False) or resolve_project(args) is not None)
         )
     ):
         return run_worktree_merge(
@@ -919,7 +918,16 @@ def main(
         return 0
     from .cli_convergence import rewrite_legacy_argv
     argv = rewrite_legacy_argv(argv)
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    raw_tokens = sys.argv[1:] if argv is None else list(argv)
+    cmd_idx = 0
+    while cmd_idx < len(raw_tokens) and raw_tokens[cmd_idx].startswith("-"):
+        cmd_idx += 2 if raw_tokens[cmd_idx] in ("-p", "--project") else 1
+    if cmd_idx < len(raw_tokens) and raw_tokens[cmd_idx] in ("bar", "rounds"):
+        args, extra_unknown = parser.parse_known_args(raw_tokens)
+        args.passthrough = [*extra_unknown, *list(getattr(args, "passthrough", ()) or ())]
+    else:
+        args = parser.parse_args(argv)
     if args.command == "workspace":
         from .workspace_cli import run as run_workspace
         return cast(Callable[..., int], run_workspace)(args, workspace_host)

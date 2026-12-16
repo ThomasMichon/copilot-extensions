@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any
 
 from agent_cli_core import emit_records
+from agent_procutil.owned_process import OwnedCleanupError
 
 from .cli_convergence import (
     record_created_pr_artifact,
@@ -36,6 +37,10 @@ _DEFAULT_TIMEOUT_S = 180.0
 _WAIT_DEFAULT_TIMEOUT_S = 3600.0
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def resolve_project(args: argparse.Namespace) -> str | None:
     """Return the explicit ``--project`` flag or ``AGENT_PULL_REQUESTS_PROJECT`` env."""
     explicit = getattr(args, "project", None)
@@ -47,7 +52,7 @@ def resolve_project(args: argparse.Namespace) -> str | None:
 
 def _prefer_powershell_sibling(resolved: str) -> str:
     """On Windows, prefer sibling ``.ps1`` over ``.cmd``/``.bat`` for auto-resolved PATH shims."""
-    if os.name != "nt":
+    if not _is_windows():
         return resolved
     path = Path(resolved)
     if path.suffix.lower() in (".cmd", ".bat"):
@@ -149,6 +154,31 @@ def resolve_active_pr(
     return repo.strip(), number
 
 
+def resolve_target_pr(
+    args: argparse.Namespace,
+    prefix: list[str],
+    run_kwargs: dict[str, Any],
+) -> tuple[str, int]:
+    """Resolve ``(repo, number)``, refusing to pair an explicit repo with another repo's inferred PR."""
+    repo = getattr(args, "repo", None)
+    number = getattr(args, "number", None)
+    if repo and number is not None:
+        if type(number) is not int or number < 1:
+            raise ValueError("--number must be positive")
+        return str(repo), number
+    active_repo, active_number = resolve_active_pr(args, prefix, run_kwargs)
+    if repo and str(repo).casefold() != active_repo.casefold():
+        raise ValueError(
+            f"cannot infer --number for {repo!r}: active worktree PR belongs to "
+            f"{active_repo!r} (#{active_number}); pass --number explicitly"
+        )
+    resolved_repo = str(repo) if repo else active_repo
+    resolved_number = number if number is not None else active_number
+    if type(resolved_number) is not int or resolved_number < 1:
+        raise ValueError("--number must be positive")
+    return resolved_repo, resolved_number
+
+
 def run_worktree_create(
     args: argparse.Namespace,
     *,
@@ -158,7 +188,22 @@ def run_worktree_create(
     """Delegate worktree-mode ``create`` (no ``--head``) to ``agent-worktrees create-pr``."""
     json_mode = bool(getattr(args, "json", False))
     cleanup: list[Path] = []
+    retain_temp = False
     try:
+        unsupported: list[str] = []
+        if getattr(args, "base", None) is not None:
+            unsupported.append("--base")
+        if getattr(args, "source_workspace", None) is not None:
+            unsupported.append("--source-workspace")
+        if getattr(args, "expected_head", None) is not None:
+            unsupported.append("--expected-head")
+        if str(getattr(args, "key", "") or "").strip():
+            unsupported.append("--key")
+        if unsupported:
+            raise ValueError(
+                f"{', '.join(unsupported)} require explicit --head (cross-repo or delegated create); "
+                "not supported on local worktree create"
+            )
         eff_args, cleanup = prepare_sanitized_namespace(args)
         run_kwargs = _peer_run_kwargs(eff_args)
         has_claimant = getattr(eff_args, "claimant_dir", None) is not None
@@ -211,12 +256,16 @@ def run_worktree_create(
             ):
                 record_created_pr_artifact(parsed["repo"], parsed["number"], parsed["url"])
         return _forward_completed(proc)
+    except OwnedCleanupError:
+        retain_temp = True
+        raise
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         _emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
         return 2 if isinstance(exc, ValueError) else 1
     finally:
-        for tmp in cleanup:
-            tmp.unlink(missing_ok=True)
+        if not retain_temp:
+            for tmp in cleanup:
+                tmp.unlink(missing_ok=True)
 
 
 def run_worktree_status(
@@ -237,10 +286,9 @@ def run_worktree_status(
         worktree_id = getattr(args, "worktree_id", None)
         if worktree_id:
             argv.append(str(worktree_id))
-        if getattr(args, "repo", None):
-            argv.extend(["--repo", str(args.repo)])
-        if getattr(args, "number", None) is not None:
-            argv.extend(["--pr", str(args.number)])
+        if getattr(args, "repo", None) is not None or getattr(args, "number", None) is not None:
+            resolved_repo, resolved_number = resolve_target_pr(args, prefix, run_kwargs)
+            argv.extend(["--repo", resolved_repo, "--pr", str(resolved_number)])
         for attr, flag in (
             ("all", "--all"),
             ("no_live", "--no-live"),
@@ -261,6 +309,8 @@ def run_worktree_status(
                 emit_records([parsed], fmt="jsonl")
                 return 0
         return _forward_completed(proc)
+    except OwnedCleanupError:
+        raise
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         _emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None))
         return 2 if isinstance(exc, ValueError) else 1
@@ -321,16 +371,9 @@ def run_worktree_checks(
         prefix = resolve_worktrees_prefix(
             args, prefix_factory=prefix_factory, command_resolver=command_resolver,
         )
-        repo = getattr(args, "repo", None)
-        number = getattr(args, "number", None)
-        if not repo or number is None:
-            active_repo, active_number = resolve_active_pr(args, prefix, run_kwargs)
-            repo = repo or active_repo
-            number = number if number is not None else active_number
-        if type(number) is not int or number < 1:
-            raise ValueError("--number must be positive")
+        repo, number = resolve_target_pr(args, prefix, run_kwargs)
         proc = run_command(
-            [*prefix, "pr-watch", "snapshot", str(repo), str(number), "--json"],
+            [*prefix, "pr-watch", "snapshot", repo, str(number), "--json"],
             timeout=90.0,
             **run_kwargs,
         )
@@ -347,6 +390,8 @@ def run_worktree_checks(
             columns=("name", "kind", "status", "conclusion", "rollup_state"),
         )
         return 0
+    except OwnedCleanupError:
+        raise
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         _emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None))
         return 2 if isinstance(exc, ValueError) else 1
@@ -365,15 +410,8 @@ def run_worktree_wait(
         prefix = resolve_worktrees_prefix(
             args, prefix_factory=prefix_factory, command_resolver=command_resolver,
         )
-        repo = getattr(args, "repo", None)
-        number = getattr(args, "number", None)
-        if not repo or number is None:
-            active_repo, active_number = resolve_active_pr(args, prefix, run_kwargs)
-            repo = repo or active_repo
-            number = number if number is not None else active_number
-        if type(number) is not int or number < 1:
-            raise ValueError("--number must be positive")
-        argv: list[str] = [*prefix, "pr-watch", "wait", str(repo), str(number)]
+        repo, number = resolve_target_pr(args, prefix, run_kwargs)
+        argv: list[str] = [*prefix, "pr-watch", "wait", repo, str(number)]
         if getattr(args, "until", None):
             argv.extend(["--until", str(args.until)])
         if getattr(args, "since", None):
@@ -393,6 +431,8 @@ def run_worktree_wait(
         )
         proc = run_command(argv, timeout=wait_bound, **run_kwargs)
         return _forward_completed(proc)
+    except OwnedCleanupError:
+        raise
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         _emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
         return 2 if isinstance(exc, ValueError) else 1
@@ -407,26 +447,35 @@ def run_worktree_merge(
     """Delegate worktree/policy ``merge`` to ``agent-worktrees pr-merge``."""
     json_mode = bool(getattr(args, "json", False))
     try:
+        if (
+            getattr(args, "method_explicit", False)
+            or getattr(args, "auto", False)
+            or getattr(args, "delete_branch", False)
+        ):
+            raise ValueError(
+                "worktree merge uses the target's merge policy; "
+                "--squash, --merge, --rebase, --auto and --delete-branch are not supported"
+            )
+        if str(getattr(args, "key", "") or "").strip():
+            raise ValueError(
+                "--key is not supported on worktree-mode merge; pass explicit --repo and --number "
+                "for keyed merge"
+            )
         run_kwargs = _peer_run_kwargs(args)
         prefix = resolve_worktrees_prefix(
             args, prefix_factory=prefix_factory, command_resolver=command_resolver,
         )
         argv: list[str] = [*prefix, "pr-merge"]
         sweep_all = bool(getattr(args, "all", False))
-        repo = getattr(args, "repo", None)
-        number = getattr(args, "number", None)
         if sweep_all:
-            if repo:
-                argv.append(str(repo))
+            if getattr(args, "number", None) is not None:
+                raise ValueError("--all cannot be combined with --number")
+            if getattr(args, "repo", None):
+                argv.append(str(args.repo))
             argv.append("--all")
         else:
-            if not repo or number is None:
-                active_repo, active_number = resolve_active_pr(args, prefix, run_kwargs)
-                repo = repo or active_repo
-                number = number if number is not None else active_number
-            if type(number) is not int or number < 1:
-                raise ValueError("--number must be positive")
-            argv.extend([str(repo), str(number)])
+            repo, number = resolve_target_pr(args, prefix, run_kwargs)
+            argv.extend([repo, str(number)])
         if getattr(args, "now", False) and not getattr(args, "consent", False):
             argv.append("--now")
         if getattr(args, "dry_run", False):
@@ -435,9 +484,50 @@ def run_worktree_merge(
             argv.append("--json")
         proc = run_command(argv, timeout=120.0, **run_kwargs)
         return _forward_completed(proc)
+    except OwnedCleanupError:
+        raise
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         _emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
         return 2 if isinstance(exc, ValueError) else 1
+
+
+def run_worktree_push_captured(
+    args: argparse.Namespace,
+    *,
+    prefix_factory: Callable[[], list[str]] | None = None,
+    command_resolver: Callable[[], str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run worktree-mode ``push-changes`` and return its raw CompletedProcess without emitting."""
+    unsupported: list[str] = []
+    if getattr(args, "repo", None) is not None:
+        unsupported.append("--repo")
+    if getattr(args, "expected_remote_head", None) is not None:
+        unsupported.append("--expected-remote-head")
+    if getattr(args, "publication_origin", None) is not None:
+        unsupported.append("--publication-origin")
+    if getattr(args, "publication_label", None):
+        unsupported.append("--publication-label")
+    if getattr(args, "credential_command", None) is not None:
+        unsupported.append("--credential-command")
+    if getattr(args, "config", None) is not None:
+        unsupported.append("--config")
+    if unsupported:
+        raise ValueError(
+            f"{', '.join(unsupported)} require delegated push (--workspace, --head, and --expected-head); "
+            "not supported on local worktree push"
+        )
+    run_kwargs = _peer_run_kwargs(args)
+    prefix = resolve_worktrees_prefix(
+        args, prefix_factory=prefix_factory, command_resolver=command_resolver,
+    )
+    argv: list[str] = [*prefix, "push-changes"]
+    if getattr(args, "title", None):
+        argv.extend(["--title", str(args.title)])
+    if getattr(args, "dry_run", False):
+        argv.append("--dry-run")
+    if getattr(args, "json", False):
+        argv.append("--json")
+    return run_command(argv, timeout=_DEFAULT_TIMEOUT_S, **run_kwargs)
 
 
 def run_worktree_push(
@@ -449,19 +539,12 @@ def run_worktree_push(
     """Delegate worktree-mode ``push`` (no ``--workspace``) to ``agent-worktrees push-changes``."""
     json_mode = bool(getattr(args, "json", False))
     try:
-        run_kwargs = _peer_run_kwargs(args)
-        prefix = resolve_worktrees_prefix(
+        proc = run_worktree_push_captured(
             args, prefix_factory=prefix_factory, command_resolver=command_resolver,
         )
-        argv: list[str] = [*prefix, "push-changes"]
-        if getattr(args, "title", None):
-            argv.extend(["--title", str(args.title)])
-        if getattr(args, "dry_run", False):
-            argv.append("--dry-run")
-        if json_mode:
-            argv.append("--json")
-        proc = run_command(argv, timeout=_DEFAULT_TIMEOUT_S, **run_kwargs)
         return _forward_completed(proc)
+    except OwnedCleanupError:
+        raise
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         _emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
         return 2 if isinstance(exc, ValueError) else 1
@@ -485,6 +568,8 @@ def run_worktree_simple(
         argv = _build_simple_argv(cmd, args, prefix, run_kwargs)
         proc = run_command(argv, timeout=120.0, **run_kwargs)
         return _forward_completed(proc)
+    except OwnedCleanupError:
+        raise
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         _emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))
         return 2 if isinstance(exc, ValueError) else 1
@@ -505,6 +590,11 @@ def _build_simple_argv(
             argv.extend(["--pr", str(args.number)])
         return [*argv, *json_flag]
     if cmd == "nudge":
+        if getattr(args, "repo", None) is not None or getattr(args, "number", None) is not None:
+            raise ValueError(
+                "nudge with an explicit target requires both --repo and --number; "
+                "omit both to nudge the active worktree PR"
+            )
         return [*prefix, "pr-nudge", *json_flag]
     if cmd == "complete":
         argv = [*prefix, "pr-complete"]
@@ -525,21 +615,26 @@ def _build_simple_argv(
             argv.append("--confirm")
         return [*argv, *json_flag]
     if cmd in ("cursor", "diff", "threads"):
-        repo = getattr(args, "repo", None)
-        number = getattr(args, "number", None)
-        if not repo or number is None:
-            active_repo, active_number = resolve_active_pr(args, prefix, run_kwargs)
-            repo = repo or active_repo
-            number = number if number is not None else active_number
+        repo, number = resolve_target_pr(args, prefix, run_kwargs)
         if cmd == "cursor":
-            return [*prefix, "pr-watch", "cursor", str(repo), str(number)]
-        return [*prefix, "pr-watch", cmd, str(repo), str(number), "--json"]
+            return [*prefix, "pr-watch", "cursor", repo, str(number)]
+        return [*prefix, "pr-watch", cmd, repo, str(number), "--json"]
     if cmd == "comment":
+        if getattr(args, "repo", None) is not None or getattr(args, "number", None) is not None:
+            raise ValueError(
+                "comment with explicit --repo/--number requires --expected-head and --operation-id; "
+                "omit --repo/--number to comment on the active worktree PR"
+            )
         raw_body = _read_text_arg(args)
         allow = bool(getattr(args, "allow_mentions", False))
         body = raw_body if allow else sanitize_outbound_mentions(raw_body)
         return [*prefix, "pr-comment", body, *json_flag]
     if cmd == "review":
+        if getattr(args, "repo", None) is not None or getattr(args, "number", None) is not None:
+            raise ValueError(
+                "review with explicit --repo/--number requires --expected-head and --operation-id; "
+                "omit --repo/--number to review the active worktree PR"
+            )
         event = str(getattr(args, "event", "") or "").upper()
         event_flag = {
             "APPROVE": "--approve",
@@ -562,6 +657,8 @@ def _build_simple_argv(
         return [*argv, *json_flag]
     if cmd in ("bar", "rounds"):
         extra = list(getattr(args, "passthrough", ()) or ())
+        if extra and extra[0] == "--":
+            extra = extra[1:]
         if getattr(args, "json", False) and "--json" not in extra:
             extra.append("--json")
         return [*prefix, "pr", cmd, *extra]

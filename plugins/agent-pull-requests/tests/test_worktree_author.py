@@ -326,7 +326,235 @@ def test_prefer_powershell_sibling_on_windows_auto_resolution(
     cmd_shim.write_text("@echo off\n", encoding="utf-8")
     ps1_shim.write_text("exit 0\n", encoding="utf-8")
     monkeypatch.delenv(worktree_author.WORKTREES_COMMAND_ENV, raising=False)
-    monkeypatch.setattr(os, "name", "nt")
+    monkeypatch.setattr(worktree_author, "_is_windows", lambda: True)
     args = cli.build_parser().parse_args(["status"])
     prefix = worktree_author.resolve_worktrees_prefix(args, command_resolver=lambda: str(cmd_shim))
     assert prefix == [str(ps1_shim)]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["comment", "--body", "hi", "--dry-run", "--json"],
+        ["review", "--approve", "--dry-run", "--json"],
+        ["ready", "--dry-run", "--json"],
+        ["nudge", "--dry-run", "--json"],
+    ],
+)
+def test_worktree_fallback_dry_run_never_dispatches_mutation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+    monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
+    monkeypatch.setattr(worktree_author, "run_command", lambda *_a, **_k: pytest.fail("must not mutate"))
+    rc = cli.main(argv)
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["dry_run"] is True
+
+
+def test_inferred_pr_number_refuses_explicit_mismatched_repo(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+    monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "pr-status":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({"has_pr": True, "repo": "org/a", "number": 55}),
+                stderr="",
+            )
+        pytest.fail("must refuse mismatched repo before dispatching mutation/read")
+
+    monkeypatch.setattr(worktree_author, "run_command", fake_run)
+    rc = cli.main(["merge", "--repo", "org/b", "--now", "--json"])
+    assert rc == 2
+    assert "org/a" in json.loads(capsys.readouterr().out)["error"]
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["create", "--title", "x", "--base", "main", "--json"],
+        ["create", "--title", "x", "--key", "op-1", "--json"],
+        ["create", "--title", "x", "--source-workspace", "/ws", "--expected-head", "a" * 40, "--json"],
+        ["merge", "--now", "--rebase", "--json"],
+        ["merge", "--now", "--auto", "--json"],
+        ["merge", "--now", "--delete-branch", "--json"],
+        ["merge", "--now", "--key", "op-1", "--json"],
+        ["push", "--repo", "org/other", "--json"],
+        ["push", "--expected-remote-head", "a" * 40, "--json"],
+        ["comment", "--repo", "org/other", "--number", "7", "--body", "hi", "--json"],
+        ["review", "--repo", "org/other", "--number", "7", "--approve", "--json"],
+        ["nudge", "--repo", "org/other", "--json"],
+    ],
+)
+def test_worktree_mode_refuses_unsupported_or_dropped_protections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+    monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
+    monkeypatch.setattr(worktree_author, "run_command", lambda *_a, **_k: pytest.fail("must refuse"))
+    rc = cli.main(argv)
+    assert rc == 2
+    assert "error" in json.loads(capsys.readouterr().out)
+
+
+def test_worktree_handlers_propagate_owned_cleanup_error_and_retain_temp_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_procutil.owned_process import OwnedCleanupError
+
+    aw = _fake_aw(tmp_path)
+    monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
+    body_file = tmp_path / "body.md"
+    body_file.write_text("ping @alice\n", encoding="utf-8")
+    captured_body_paths: list[Path] = []
+
+    def fail_cleanup(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--body-file" in argv:
+            captured_body_paths.append(Path(argv[argv.index("--body-file") + 1]))
+        raise OwnedCleanupError(None)
+
+    monkeypatch.setattr(worktree_author, "run_command", fail_cleanup)
+    with pytest.raises(OwnedCleanupError):
+        cli.main(["create", "--title", "Fix", "--body-file", str(body_file), "--json"])
+    assert len(captured_body_paths) == 1
+    assert captured_body_paths[0].exists()
+    captured_body_paths[0].unlink(missing_ok=True)
+
+
+def test_custom_worktrees_command_supports_implicit_target_and_sweep_merge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        if argv[1] == "pr-status":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({"has_pr": True, "repo": "org/app", "number": 44}),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+    monkeypatch.setattr(worktree_author, "run_command", fake_run)
+    assert cli.main(["merge", "--worktrees-command", str(aw), "--now", "--json"]) == 0
+    assert seen[-1] == [str(aw), "pr-merge", "org/app", "44", "--now", "--json"]
+    capsys.readouterr()
+
+    assert cli.main(["merge", "--all", "--worktrees-command", str(aw), "--json"]) == 0
+    assert seen[-1] == [str(aw), "pr-merge", "--all", "--json"]
+
+
+def test_project_flag_rewrites_legacy_alias_and_pr_watch_translates_arguments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+    monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+    monkeypatch.setattr(worktree_author, "run_command", fake_run)
+    assert cli.main(["--project", "demo", "create-pr", "--title", "Hi", "--json"]) == 0
+    assert seen[-1][:4] == [str(aw), "--project", "demo", "create-pr"]
+    assert "[CLI-RELEARN]" in capsys.readouterr().err
+
+    assert cli.main(["pr-watch", "wait", "org/repo", "42", "--until", "merged", "--timeout", "5", "--json"]) == 0
+    assert seen[-1][1:] == [
+        "pr-watch", "wait", "org/repo", "42", "--until", "merged", "--interval", "15.0", "--timeout", "5.0", "--json",
+    ]
+    capsys.readouterr()
+
+    assert cli.main(["pr-watch", "cursor", "org/repo", "42"]) == 0
+    assert seen[-1][1:] == ["pr-watch", "cursor", "org/repo", "42"]
+
+
+def test_update_push_with_empty_body_emits_one_combined_json_document(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+    monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
+    seen: list[list[str]] = []
+
+    def fake_wt_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        if argv[1] == "push-changes":
+            return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"pushed": True}), stderr="")
+        return subprocess.CompletedProcess(
+            argv, 0,
+            stdout=json.dumps({"has_pr": True, "repo": "org/app", "number": 91}),
+            stderr="",
+        )
+
+    def fake_native_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        if argv[1] == "pr-author-capabilities":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({
+                    "schema": "agent-worktrees.pr-author-capabilities", "version": 1,
+                    "repo": "org/app", "provider": "github",
+                    "operations": {"metadata-update": True},
+                }),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(
+            argv, 0,
+            stdout=json.dumps({
+                "schema": "agent-worktrees.pr-metadata", "version": 1,
+                "repo": "org/app", "number": 91, "provider": "github",
+                "publication_retained": True, "ok": True,
+                "actions": {"description": {"status": "confirmed", "changed": True}},
+            }),
+            stderr="",
+        )
+
+    monkeypatch.setattr(worktree_author, "run_command", fake_wt_run)
+    monkeypatch.setattr(native_author, "run_command", fake_native_run)
+    monkeypatch.setattr(native_cli, "run_command", fake_native_run)
+
+    rc = cli.main(["update", "--push", "--body", "", "--json"])
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["ok"] is True
+    assert payload["push"] == {"pushed": True}
+    assert any(cmd[1] == "pr-update" for cmd in seen)
+
+
+def test_complete_partial_guarded_args_refuses_cleanly_and_passthrough_accepts_leading_options(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+    monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
+    rc = cli.main(["complete", "--repo", "org/repo", "--json"])
+    assert rc == 1
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "not-attempted"
+    assert "expected-branch" in payload["error"]
+
+    seen: list[list[str]] = []
+
+    def fake_run(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+    monkeypatch.setattr(worktree_author, "run_command", fake_run)
+    assert cli.main(["rounds", "--max-rounds", "3", "--json"]) == 0
+    assert seen[-1][1:] == ["pr", "rounds", "--max-rounds", "3", "--json"]
+
+    assert cli.main(["bar", "--", "--reviewer", "someone"]) == 0
+    assert seen[-1][1:] == ["pr", "bar", "--reviewer", "someone"]

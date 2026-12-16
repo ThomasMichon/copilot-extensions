@@ -124,11 +124,52 @@ def rewrite_legacy_argv(argv: Sequence[str] | None) -> list[str] | None:
     return _rewrite_tokens(list(argv))
 
 
+def _translate_legacy_pr_watch(rest: list[str]) -> tuple[str, list[str]]:
+    """Translate ``pr-watch <wait|cursor|diff|threads|status> [<repo>] [<number>] [flags]``."""
+    subverbs = {"wait": "wait", "cursor": "cursor", "diff": "diff", "threads": "threads", "status": "status"}
+    if not rest:
+        return "wait", []
+    target_verb = subverbs.get(rest[0])
+    tail = rest[1:] if target_verb is not None else list(rest)
+    verb = target_verb or "wait"
+    translated: list[str] = []
+    positionals: list[str] = []
+    i = 0
+    flags_with_values = {
+        "--until", "--since", "--interval", "--timeout", "--repo", "--number",
+        "--claimant-dir", "--worktrees-command", "--master-config", "--host", "--token",
+    }
+    while i < len(tail):
+        tok = tail[i]
+        if tok.startswith("-"):
+            translated.append(tok)
+            if tok in flags_with_values and i + 1 < len(tail):
+                translated.append(tail[i + 1])
+                i += 2
+                continue
+        elif len(positionals) < 2:
+            positionals.append(tok)
+        else:
+            translated.append(tok)
+        i += 1
+    if len(positionals) == 2:
+        translated = ["--repo", positionals[0], "--number", positionals[1], *translated]
+    elif len(positionals) == 1:
+        if positionals[0].isdigit():
+            translated = ["--number", positionals[0], *translated]
+        else:
+            translated = ["--repo", positionals[0], *translated]
+    return verb, translated
+
+
 def _rewrite_tokens(tokens: list[str]) -> list[str]:
     if not tokens or not convergence_enabled():
         return tokens
     idx = 0
     while idx < len(tokens) and tokens[idx].startswith("-"):
+        if tokens[idx] in ("-p", "--project"):
+            idx += 2
+            continue
         idx += 1
     if idx >= len(tokens):
         return tokens
@@ -145,6 +186,9 @@ def _rewrite_tokens(tokens: list[str]) -> list[str]:
         proc_examples=PROC_EXAMPLES,
     )
     print(card, file=sys.stderr)
+    if candidate == "pr-watch":
+        verb, translated = _translate_legacy_pr_watch(tokens[idx + 1 :])
+        return [*tokens[:idx], verb, *translated]
     updated = list(tokens)
     updated[idx] = canonical
     return updated

@@ -232,21 +232,65 @@ def run(
 ) -> int:
     from . import worktree_author
 
-    if _is_worktree_native_fallback(args):
+    is_wt_fallback = _is_worktree_native_fallback(args)
+    if (
+        getattr(args, "dry_run", False)
+        and (is_wt_fallback or (args.command == "update" and getattr(args, "push", False)))
+        and args.command in ("update", "push", "ready", "nudge", "comment", "review")
+    ):
+        from .cli_convergence import build_mutation_dry_run, convergence_enabled
+        from .native_author import claimant_run_kwargs
+
+        try:
+            if not convergence_enabled():
+                raise ValueError(f"--dry-run is disabled for {args.command}")
+            claimant_run_kwargs(args)
+            plan = build_mutation_dry_run(args).to_dict()
+        except ValueError as exc:
+            if args.json:
+                print(json.dumps({"error": str(exc), "repo": getattr(args, "repo", None)}))
+            else:
+                print(f"agent-pull-requests: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(plan, indent=2, sort_keys=True))
+        return 0
+    if is_wt_fallback:
         if args.command == "push":
             return worktree_author.run_worktree_push(args, prefix_factory=prefix_factory)
         return worktree_author.run_worktree_simple(args, prefix_factory=prefix_factory)
+    push_outcome: dict[str, Any] | None = None
     if args.command == "update" and getattr(args, "push", False):
-        push_rc = worktree_author.run_worktree_push(args, prefix_factory=prefix_factory)
-        has_metadata = bool(
-            getattr(args, "title", None)
-            or getattr(args, "body", None)
-            or getattr(args, "body_file", None)
-            or getattr(args, "reviewer", None)
-            or getattr(args, "work_item", None)
+        has_metadata = (
+            getattr(args, "title", None) is not None
+            or getattr(args, "body", None) is not None
+            or getattr(args, "body_file", None) is not None
+            or bool(getattr(args, "reviewer", None))
+            or bool(getattr(args, "work_item", None))
         )
-        if push_rc != 0 or not has_metadata:
-            return push_rc
+        if not has_metadata:
+            return worktree_author.run_worktree_push(args, prefix_factory=prefix_factory)
+        try:
+            push_proc = worktree_author.run_worktree_push_captured(
+                args, prefix_factory=prefix_factory,
+            )
+        except OwnedCleanupError:
+            raise
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            if args.json:
+                print(json.dumps({"error": str(exc), "repo": getattr(args, "repo", None)}))
+            else:
+                print(f"agent-pull-requests: {exc}", file=sys.stderr)
+            return 2 if isinstance(exc, ValueError) else 1
+        if push_proc.returncode != 0:
+            return worktree_author._forward_completed(push_proc)
+        try:
+            parsed_push = json.loads(push_proc.stdout) if push_proc.stdout.strip() else {}
+        except ValueError:
+            parsed_push = {"stdout": push_proc.stdout.strip()}
+        push_outcome = parsed_push if isinstance(parsed_push, dict) else {"result": parsed_push}
+        if push_proc.stderr:
+            sys.stderr.write(push_proc.stderr)
+            sys.stderr.flush()
     if args.command == "associations":
         from .native_associations import run as associations_run
         return int(associations_run(args, prefix_factory))
@@ -273,18 +317,17 @@ def run(
                 print(f"agent-pull-requests: {diagnostic}", file=sys.stderr)
         return int(cancel_code)
     sanitized_cleanup: list[Any] = []
+    retain_temp = False
     try:
         launch = worktree_author.resolve_worktrees_prefix(
             args, prefix_factory=prefix_factory, command_path_fn=command_path,
         )
         if args.command == "update" and (args.repo is None or args.number is None):
-            active_repo, active_number = worktree_author.resolve_active_pr(
+            active_repo, active_number = worktree_author.resolve_target_pr(
                 args, launch, worktree_author._peer_run_kwargs(args),
             )
-            if args.repo is None:
-                args.repo = active_repo
-            if args.number is None:
-                args.number = active_number
+            args.repo = active_repo
+            args.number = active_number
         if (
             getattr(args, "dry_run", False)
             and args.command in (
@@ -335,6 +378,7 @@ def run(
             else:
                 code, payload = _read(args, launch)
     except OwnedCleanupError:
+        retain_temp = True
         raise
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as exc:
         code, payload = 1, {"error": str(exc), "repo": args.repo}
@@ -354,8 +398,11 @@ def run(
             from .native_close import failure as close_failure
             payload = close_failure(args, str(exc))
     finally:
-        for tmp in sanitized_cleanup:
-            tmp.unlink(missing_ok=True)
+        if not retain_temp:
+            for tmp in sanitized_cleanup:
+                tmp.unlink(missing_ok=True)
+    if push_outcome is not None:
+        payload = {**payload, "push": push_outcome}
     raw_fmt = getattr(args, "out_format", None)
     if raw_fmt == "jsonl" and not payload.get("error"):
         from agent_cli_core import emit_records
