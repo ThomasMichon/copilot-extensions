@@ -259,6 +259,17 @@ def resolve(args: argparse.Namespace, work: Callable[[], int]) -> int:
                 *command[:boundary], *Correlation(attempt_id, operation_id).options(),
                 *command[boundary:],
             ]
+        if (
+            result == 0 and getattr(args, "native_resume_session", None)
+            and isinstance(launch.get("record_path"), str)
+            and isinstance(plan.get("worktree"), dict)
+            and isinstance(plan["worktree"].get("status"), str)
+        ):
+            from .launch_seed_exec import retain_resolution_planned_status
+
+            retain_resolution_planned_status(
+                Path(launch["record_path"]), attempt_id, operation_id, plan["worktree"]["status"],
+            )
         phase = (
             "unknown" if result or "error" in plan or launch.get("action") in {"none", "error"} else
             "remote-admission-returned" if launch.get("action") == "remote" and launch.get("launch_request_id") else

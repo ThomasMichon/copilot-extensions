@@ -251,11 +251,18 @@ def _planned_status_path(record_path: Path, attempt_id: str, operation_id: str) 
 
 def _retain_planned_status(record_path: Path, execution: launch_execution.Execution) -> None:
     """Persist the preparation-time status for separate native admission callbacks."""
+    from .launch_seed_exec import read_resolution_planned_status
+
+    status = read_resolution_planned_status(
+        record_path,
+        cast(str, execution.subject["attempt_id"]),
+        cast(str, execution.subject["resolution_id"]),
+    ) or execution.planned_status
     path = _planned_status_path(
         record_path, cast(str, execution.subject["attempt_id"]), cast(str, execution.subject["operation_id"]),
     )
     launch_attempt._mkdir(path.parent)
-    launch_attempt._write(path, {"version": 1, "status": execution.planned_status})
+    launch_attempt._write(path, {"version": 1, "status": status})
 
 
 def _read_planned_status(record_path: Path, attempt_id: str, operation_id: str) -> str | None:

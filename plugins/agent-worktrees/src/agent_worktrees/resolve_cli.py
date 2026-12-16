@@ -21,7 +21,7 @@ from .resume_seed import (
     RETAINED_HANDOFF_WARNING, cold_start_error, plain_live_open,
     preserve_unconfirmed_seed, preserved_seed_selection_error, seed_for_attempt,
 )
-from .launch_seed_exec import deferred_command
+from .launch_seed_exec import deferred_command, native_resume_correlation
 from .worktree_creation import LaunchSeedStagingFailure
 from .launch_progress import preview_mode, step
 from .resolve_picker_cli import ResolvePickerContext, run_legacy_picker
@@ -916,6 +916,7 @@ def _resolve_json_mode(state: ResolveCommandState) -> int:
             prepare_native=not getattr(state.args, "dry_run", False),
             preserve_seed_id=staged_seed.seed_id if staged_seed else None,
             native_resume_session=native_resume,
+            correlation=native_resume_correlation(yaml_path, record, state.args),
             environment=env,
             mux=False,
         )

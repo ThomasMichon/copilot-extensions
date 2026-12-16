@@ -20,7 +20,7 @@ from .resume_seed import (
     RETAINED_HANDOFF_WARNING, cold_start_error, plain_live_open,
     preserve_unconfirmed_seed, seed_for_attempt,
 )
-from .launch_seed_exec import deferred_command
+from .launch_seed_exec import deferred_command, native_resume_correlation
 from .worktree_creation import LaunchSeedStagingFailure
 from .worktree_naming import prospective_session_worktree_id
 
@@ -806,6 +806,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             launch_cmd, record.yaml_path, admission_only=True, prepare_native=not args.dry_run,
             preserve_seed_id=staged_seed.seed_id if staged_seed else None,
             native_resume_session=native_resume,
+            correlation=native_resume_correlation(record.yaml_path, record, args),
             environment=merged_env,
             mux=not getattr(args, "no_mux", False),
         )

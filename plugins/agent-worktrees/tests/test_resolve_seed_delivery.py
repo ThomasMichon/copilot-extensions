@@ -1448,7 +1448,7 @@ def test_native_resume_preserves_existing_staged_seeds_without_consuming(
     assert saved.handoff_id == expected_handoff_id
     if seed_state == "unconfirmed_handoff":
         assert "opening without submitting it again" in stderr
-    monkeypatch.setattr(launch_seed_exec.sessions, "has_mux_session", lambda *_: False)
+    monkeypatch.setattr(sessions, "has_mux_session", lambda *_: False)
     monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
     for name in ("take", "finish", "restore"):
         monkeypatch.setattr(
@@ -1463,6 +1463,84 @@ def test_native_resume_preserves_existing_staged_seeds_without_consuming(
     assert isinstance(prepared, launch_seed_exec.PreparedLaunch)
     assert prepared.argv == ["copilot", "--acp", "--stdio"] and prepared.receipt is None
     assert launch_seed_state.peek(record.yaml_path) == saved
+
+
+@pytest.mark.parametrize("status", ["complete", "completed", "finalized"])
+def test_native_resume_fallback_command_executes_for_retained_completed_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    status: tracking.WorktreeStatus,
+) -> None:
+    native_id = "11111111-1111-4111-8111-111111111111"
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    record.status = status
+    record.head_session = native_id
+    record.sessions = [tracking.SessionEntry(native_id, record.started_at)]
+    tracking.save_record(record, record.yaml_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    saved = launch_seed_state.stage(record.yaml_path, kind="new", text="retained creation seed")
+    assert saved is not None
+    before_bytes = launch_seed_state.state_path(record.yaml_path).read_bytes()
+    consumer = [sys.executable, "-c", "print('acp-backend-started')"]
+    monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: consumer)
+    assert resolve_cli.cmd_resolve(_args(
+        no_resume=True, native_resume_session=native_id, no_mux=True,
+    )) == 0
+    plan = json.loads(capfd.readouterr().out)["launch"]
+    assert "--launch-attempt-id" in plan["cmd"] and "--launch-resolution-id" in plan["cmd"]
+    copilot_home = tmp_path / "copilot-home"
+    (copilot_home / "session-state" / native_id).mkdir(parents=True)
+    environment = {
+        **os.environ,
+        "COPILOT_HOME": str(copilot_home),
+        "PYTHONPATH": str(Path(resolve_cli.__file__).resolve().parents[1]),
+    }
+    admitted = push_timeout.run_bounded(plan["cmd"], cwd=None, timeout=15, env=environment)
+    assert admitted.returncode == 0, admitted.stderr
+    assert admitted.stdout.strip() == "acp-backend-started"
+    assert launch_seed_state.state_path(record.yaml_path).read_bytes() == before_bytes
+    assert launch_seed_state.peek(record.yaml_path) == saved
+
+
+def test_native_resume_fallback_command_refuses_post_resolve_terminal_transition(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    native_id = "11111111-1111-4111-8111-111111111111"
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    record.head_session = native_id
+    record.sessions = [tracking.SessionEntry(native_id, record.started_at)]
+    tracking.save_record(record, record.yaml_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    consumer = [sys.executable, "-c", "print('acp-backend-started')"]
+    monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: consumer)
+    assert resolve_cli.cmd_resolve(_args(
+        no_resume=True, native_resume_session=native_id, no_mux=True,
+    )) == 0
+    plan = json.loads(capfd.readouterr().out)["launch"]
+    updated = tracking.load_record(record.yaml_path)
+    updated.status = "finalized"
+    tracking.save_record(updated, record.yaml_path)
+    copilot_home = tmp_path / "copilot-home"
+    (copilot_home / "session-state" / native_id).mkdir(parents=True)
+    environment = {
+        **os.environ,
+        "COPILOT_HOME": str(copilot_home),
+        "PYTHONPATH": str(Path(resolve_cli.__file__).resolve().parents[1]),
+    }
+    refused = push_timeout.run_bounded(plan["cmd"], cwd=None, timeout=15, env=environment)
+    assert refused.returncode == 3
+    assert "acp-backend-started" not in refused.stdout
 
 
 @pytest.mark.parametrize("surface", ["json", "interactive"])

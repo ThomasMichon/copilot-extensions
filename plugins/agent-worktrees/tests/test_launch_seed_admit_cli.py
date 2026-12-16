@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 import sys
 
 import pytest
 
 from agent_worktrees import config as cfg, launch_seed_native as native, launch_seed_state as seeds
-from agent_worktrees import launch_seed_exec as legacy, session_liveness, tracking
+from agent_worktrees import session_liveness, sessions, tracking
 from test_launch_seed_native import record as record
 
 
 @pytest.mark.parametrize("change", ["none", "seed", "resume-live"])
-def test_admit_cli_rechecks_preserved_seed_and_native_resume(record, monkeypatch, capsys, change):
+def test_admit_cli_rechecks_preserved_seed_and_native_resume(
+    record: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], change: str,
+) -> None:
     seed = seeds.stage(record, kind="new", text="preserved")
-    monkeypatch.setattr(legacy.sessions, "has_mux_session", lambda *_: False)
+    assert seed is not None
+    monkeypatch.setattr(sessions, "has_mux_session", lambda *_: False)
     monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
     current = tracking.load_record(record)
     current.head_session = "native-original"
@@ -30,6 +34,7 @@ def test_admit_cli_rechecks_preserved_seed_and_native_resume(record, monkeypatch
     elif change == "resume-live":
         monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "alive")
     before = seeds.peek(record)
+    assert before is not None
     monkeypatch.setattr(native, "require_current_runtime", lambda root: None)
     monkeypatch.setattr(sys, "argv", [
         "launch_seed_native", "--contract-version", "1", "--root", str(cfg.install_dir()),
@@ -49,10 +54,12 @@ def test_admit_cli_rechecks_preserved_seed_and_native_resume(record, monkeypatch
 
 @pytest.mark.parametrize("status", ["complete", "completed", "finalized"])
 def test_admit_cli_allows_retained_completed_session_worktree_with_preserved_seed(
-    record, monkeypatch, capsys, status,
-):
+    record: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    status: tracking.WorktreeStatus,
+) -> None:
     seed = seeds.stage(record, kind="new", text="preserved")
-    monkeypatch.setattr(legacy.sessions, "has_mux_session", lambda *_: False)
+    assert seed is not None
+    monkeypatch.setattr(sessions, "has_mux_session", lambda *_: False)
     monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
     current = tracking.load_record(record)
     current.kind = "session"
@@ -86,9 +93,11 @@ def test_admit_cli_allows_retained_completed_session_worktree_with_preserved_see
     ("complete", "finalizing", "session"),
 ])
 def test_admit_cli_refuses_mid_launch_terminal_transition_under_native_resume(
-    record, monkeypatch, capsys, before_status, after_status, kind,
-):
-    monkeypatch.setattr(legacy.sessions, "has_mux_session", lambda *_: False)
+    record: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    before_status: tracking.WorktreeStatus, after_status: tracking.WorktreeStatus,
+    kind: tracking.WorktreeKind,
+) -> None:
+    monkeypatch.setattr(sessions, "has_mux_session", lambda *_: False)
     monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
     current = tracking.load_record(record)
     current.kind = kind
@@ -123,9 +132,10 @@ def test_admit_cli_refuses_mid_launch_terminal_transition_under_native_resume(
     ("session", "archived"),
 ])
 def test_prepare_refuses_managed_terminal_or_non_resumable_status_under_native_resume(
-    record, monkeypatch, kind, status,
-):
-    monkeypatch.setattr(legacy.sessions, "has_mux_session", lambda *_: False)
+    record: Path, monkeypatch: pytest.MonkeyPatch, kind: tracking.WorktreeKind,
+    status: tracking.WorktreeStatus,
+) -> None:
+    monkeypatch.setattr(sessions, "has_mux_session", lambda *_: False)
     monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
     current = tracking.load_record(record)
     current.kind = kind
