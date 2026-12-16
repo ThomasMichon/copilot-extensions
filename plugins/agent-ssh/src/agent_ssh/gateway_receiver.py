@@ -36,6 +36,19 @@ async def _settle(task: asyncio.Future[T]) -> T:
     return task.result()
 
 
+async def _settle_preserving_cancel(task: asyncio.Future[T]) -> T:
+    cancelled = False
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            cancelled = True
+    result = task.result()
+    if cancelled:
+        raise asyncio.CancelledError
+    return result
+
+
 async def _local(
     call: Callable[..., T], *args: Any,
     preparation: gateway_sshd.Preparation | None = None,
@@ -95,9 +108,14 @@ class NativeReceiver:
         self.admitted = admission_gate is None
         self.last_denial_reason: str | None = None
         self.listener: gateway_sshd.ForegroundIngress | None = None
+        forward_kwargs: dict[str, Any] = {
+            "remote_bind_host": "127.0.0.1",
+            "host_port": self.config["port"],
+        }
+        if admission_gate is not None:
+            forward_kwargs["reconnect_gate"] = self._forward_reconnect_allowed
         self.forward = SupervisedRelayForward(
-            transport, self.descriptor["relay_port"], remote_bind_host="127.0.0.1",
-            host_port=self.config["port"],
+            transport, self.descriptor["relay_port"], **forward_kwargs,
         )
         self.membership_current = False
         self.membership_observed_at: str | None = None
@@ -135,6 +153,17 @@ class NativeReceiver:
                 pass
             raise
 
+    async def _forward_reconnect_allowed(self) -> bool:
+        if self.admission_gate is None:
+            return True
+        if not self.admitted:
+            return False
+        try:
+            await _local(self.admission_gate.check)
+        except AdmissionDenied:
+            return False
+        return True
+
     async def _check_admission(self) -> None:
         if self.admission_gate is None:
             self.admitted = True
@@ -142,6 +171,11 @@ class NativeReceiver:
         await _local(self.admission_gate.check)
         self.admitted = True
         self.last_denial_reason = None
+
+    async def _watch_admission(self) -> None:
+        while True:
+            await asyncio.sleep(self.admission_interval)
+            await self._check_admission()
 
     async def _revoke_for_denial(self, reason: str) -> None:
         self.admitted = False
@@ -154,18 +188,15 @@ class NativeReceiver:
             or self._preparation.process is not None
             or self._preparation.job is not None
         ):
-            await _settle(asyncio.create_task(self._close()))
+            await _settle_preserving_cancel(asyncio.create_task(self._close()))
 
     async def _serve_once(self) -> None:
-        await self._check_admission()
         initial = await self._observation()
-        await self._check_admission()
         await self._start_listener(initial)
         assert self.listener is not None
         self._accepted()
         deadline = asyncio.get_running_loop().time() + self.listener_timeout
         while not await _local(self.listener.ready):
-            await self._check_admission()
             if self.listener.process.poll() is not None:
                 raise RuntimeError("Native receiver listener exited")
             if asyncio.get_running_loop().time() >= deadline:
@@ -185,9 +216,7 @@ class NativeReceiver:
             raise
         self.started.set()
         next_refresh = asyncio.get_running_loop().time() + self.refresh_interval
-        tick = min(1.0, self.refresh_interval, self.admission_interval)
         while True:
-            await self._check_admission()
             if not await _local(self.listener.ready):
                 raise RuntimeError("Native receiver lost its attributed listener")
             if asyncio.get_running_loop().time() >= next_refresh:
@@ -203,18 +232,48 @@ class NativeReceiver:
                 else:
                     self._accepted()
                 next_refresh = asyncio.get_running_loop().time() + self.refresh_interval
-            await asyncio.sleep(tick)
+            await asyncio.sleep(min(1.0, self.refresh_interval))
 
-    async def _serve(self) -> None:
+    async def _serve(self, stop: asyncio.Event) -> None:
         if self.admission_gate is None:
             await self._serve_once()
             return
-        while True:
+        while not stop.is_set():
             try:
-                await self._serve_once()
+                await self._check_admission()
             except AdmissionDenied as exc:
                 await self._revoke_for_denial(str(exc))
+                if stop.is_set():
+                    return
                 await asyncio.sleep(self.admission_interval)
+                continue
+            self._preparation = gateway_sshd.Preparation()
+            serving = asyncio.create_task(self._serve_once())
+            watchdog = asyncio.create_task(self._watch_admission())
+            try:
+                done, _ = await asyncio.wait(
+                    {serving, watchdog}, return_when=asyncio.FIRST_COMPLETED,
+                )
+                for task in done:
+                    await task
+            except AdmissionDenied as exc:
+                serving.cancel()
+                watchdog.cancel()
+                joined = asyncio.ensure_future(
+                    asyncio.gather(serving, watchdog, return_exceptions=True),
+                )
+                await _settle_preserving_cancel(joined)
+                await self._revoke_for_denial(str(exc))
+                if stop.is_set():
+                    return
+                await asyncio.sleep(self.admission_interval)
+            finally:
+                serving.cancel()
+                watchdog.cancel()
+                joined = asyncio.ensure_future(
+                    asyncio.gather(serving, watchdog, return_exceptions=True),
+                )
+                await _settle_preserving_cancel(joined)
 
     async def _close(self) -> None:
         try:
@@ -250,7 +309,7 @@ class NativeReceiver:
         self._serving = True
         self.started.clear()
         self.membership_current = False
-        worker = asyncio.create_task(self._serve())
+        worker = asyncio.create_task(self._serve(stop))
         stopping = asyncio.create_task(stop.wait())
         try:
             done, _ = await asyncio.wait({worker, stopping}, return_when=asyncio.FIRST_COMPLETED)

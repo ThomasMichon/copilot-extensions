@@ -11,6 +11,7 @@ import pytest
 from test_gateway_receiver import fixture, reached
 
 from agent_ssh import gateway_receiver as receiver
+from agent_ssh import gateway_sshd
 from agent_ssh import session_admission as admission
 from agent_ssh.session_admission import (
     AdmissionDenied,
@@ -216,6 +217,188 @@ def test_native_receiver_propagates_admission_stalled_after_revoking(
         assert "forward-stop" in selected.events
         assert "listener-close" in selected.events
         assert not selected.owner.running
+
+    asyncio.run(exercise())
+
+
+def test_native_receiver_stop_during_blocked_denial_cleanup_does_not_hang_or_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted_flag = True
+
+    class ToggleGate:
+        def check(self) -> None:
+            if not admitted_flag:
+                raise AdmissionDenied("disconnected")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=ToggleGate(),
+        admission_interval=0.01,
+    )
+    in_stop = asyncio.Event()
+    release_stop = asyncio.Event()
+    original_stop = selected.owner.forward.stop
+
+    async def slow_stop() -> None:
+        in_stop.set()
+        await release_stop.wait()
+        await original_stop()
+
+    selected.owner.forward.stop = slow_stop
+
+    async def exercise() -> None:
+        nonlocal admitted_flag
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        await reached(lambda: selected.owner.started.is_set())
+        admitted_flag = False
+        await asyncio.wait_for(in_stop.wait(), 3)
+        # Re-enable admission AND request stop while denial cleanup is blocked.
+        admitted_flag = True
+        stop.set()
+        await asyncio.sleep(0.03)
+        release_stop.set()
+        await asyncio.wait_for(running, 3)
+        assert not selected.owner.running
+        assert selected.events.count("listener-start") == 1
+        assert selected.events.count("forward-start") == 1
+        assert "listener-close" in selected.events
+
+    asyncio.run(exercise())
+
+
+def test_native_receiver_revokes_during_blocked_membership_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted_flag = True
+    in_refresh = asyncio.Event()
+    release_refresh = asyncio.Event()
+    calls = 0
+
+    class ToggleGate:
+        def check(self) -> None:
+            if not admitted_flag:
+                raise AdmissionDenied("disconnected during refresh")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=ToggleGate(),
+        admission_interval=0.01,
+    )
+    base_observe = selected.owner.observe
+
+    async def blocking_observe() -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            in_refresh.set()
+            await release_refresh.wait()
+        return await base_observe()
+
+    selected.owner.observe = blocking_observe
+
+    async def exercise() -> None:
+        nonlocal admitted_flag
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        try:
+            await asyncio.wait_for(in_refresh.wait(), 3)
+            admitted_flag = False
+            await reached(lambda: "listener-close" in selected.events)
+            assert not selected.owner.admitted
+            assert not selected.owner.started.is_set()
+            # Re-admission still recovers cleanly after the interrupted refresh.
+            admitted_flag = True
+            await reached(lambda: selected.events.count("forward-start") >= 2)
+        finally:
+            release_refresh.set()
+            stop.set()
+            await asyncio.wait_for(running, 3)
+
+    asyncio.run(exercise())
+
+
+def test_native_receiver_revokes_during_blocked_preparation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted_flag = True
+    in_prepare = threading.Event()
+    cancelled_seen = threading.Event()
+
+    class ToggleGate:
+        def check(self) -> None:
+            if not admitted_flag:
+                raise AdmissionDenied("disconnected during preparation")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=ToggleGate(),
+        admission_interval=0.01,
+    )
+
+    def blocking_prepare(_cfg: Any, _update: Any, *, preparation: Any = None) -> None:
+        in_prepare.set()
+        assert preparation is not None
+        if preparation.cancelled.wait(5):
+            cancelled_seen.set()
+            raise gateway_sshd.PreparationCancelled("cancelled")
+
+    monkeypatch.setattr(gateway_sshd, "prepare_update", blocking_prepare)
+
+    async def exercise() -> None:
+        nonlocal admitted_flag
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        try:
+            await reached(in_prepare.is_set)
+            admitted_flag = False
+            await reached(lambda: "listener-close" in selected.events)
+            assert cancelled_seen.is_set()
+            assert not selected.owner.admitted
+        finally:
+            stop.set()
+            await asyncio.wait_for(running, 3)
+
+    asyncio.run(exercise())
+
+
+def test_native_receiver_revokes_during_blocked_forward_startup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted_flag = True
+    in_forward_start = asyncio.Event()
+
+    class ToggleGate:
+        def check(self) -> None:
+            if not admitted_flag:
+                raise AdmissionDenied("disconnected during forward start")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=ToggleGate(),
+        admission_interval=0.01,
+    )
+
+    async def blocked_start() -> None:
+        in_forward_start.set()
+        await asyncio.sleep(30)
+
+    selected.owner.forward.start = blocked_start
+
+    async def exercise() -> None:
+        nonlocal admitted_flag
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        try:
+            await asyncio.wait_for(in_forward_start.wait(), 3)
+            admitted_flag = False
+            await reached(lambda: "listener-close" in selected.events)
+            assert not selected.owner.started.is_set()
+            assert not selected.owner.admitted
+        finally:
+            stop.set()
+            await asyncio.wait_for(running, 3)
 
     asyncio.run(exercise())
 
