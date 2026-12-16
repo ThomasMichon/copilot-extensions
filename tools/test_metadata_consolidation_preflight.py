@@ -157,8 +157,22 @@ def test_source_keeps_job_permissions_and_promotion_consumer(
     assert {key: value for key, value in current.items() if key != "jobs"} == {
         key: value for key, value in original.items() if key != "jobs"
     }
-    for name in ("workflow-lockdown-guard", "source-attribution"):
-        assert current["jobs"][name] == original["jobs"][name]
+    for name, expected_if in (
+        (
+            "workflow-lockdown-guard",
+            "needs.resolve.outputs.pulls != '[]' && "
+            "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')",
+        ),
+        (
+            "source-attribution",
+            "github.event_name == 'workflow_run' && "
+            "github.event.workflow_run.event != 'pull_request_review' && "
+            "needs.resolve.outputs.pulls != '[]'",
+        ),
+    ):
+        expected_job = deepcopy(original["jobs"][name])
+        expected_job["if"] = expected_if
+        assert current["jobs"][name] == expected_job
     refresh = current["jobs"]["refresh-source-attribution"]
     expected = deepcopy(original["jobs"]["refresh-source-attribution"])
     expected["steps"][-1]["env"] = {"SOURCE_PULL_REQUEST": "${{ inputs.pull_request_number }}"}
@@ -180,6 +194,10 @@ def test_source_keeps_job_permissions_and_promotion_consumer(
         "cancel-in-progress": True,
     }
     signal_original.pop("concurrency", None)
+    signal_original["run-name"] = (
+        "Pull request signal ${{ github.event.before || "
+        "(github.event_name == 'pull_request_review' && github.event.action || '') }}"
+    )
     assert signal_current == signal_original
     assert metadata_workflows[SIGNAL]["permissions"] == {}
 
