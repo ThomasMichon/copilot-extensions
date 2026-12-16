@@ -124,7 +124,14 @@ def _expected_discussions(
     verdict_votes: dict[str, int] = getattr(
         azure_owned_review,
         "ADO_VERDICT_VOTES",
-        {"APPROVED": 10, "CHANGES_REQUESTED": -10},
+        {
+            "APPROVED": 10,
+            "APPROVED_WITH_SUGGESTIONS": 5,
+            "NO_VOTE": 0,
+            "WAITING_FOR_AUTHOR": -5,
+            "CHANGES_REQUESTED": -10,
+            "REJECTED": -10,
+        },
     )
     votes = Counter(
         verdict_votes[action["verdict"]]
