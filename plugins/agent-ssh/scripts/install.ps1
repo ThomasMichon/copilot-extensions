@@ -1490,8 +1490,8 @@ if ($sourcePublication) {
         $env:COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT
     } else { (Get-Location).Path }
     $result = Invoke-Hidden -FilePath (Get-BootstrapPython) -ArgList @(
-        '-I', '-B', '-X', 'utf8', (Join-Path $sourcePath 'scripts/command_binding.py'),
-        '--payload-root', $sourcePath, '--source-payload-root', $sourcePath,
+        '-I', '-B', '-X', 'utf8', (Join-Path $PluginDir 'scripts/command_binding.py'),
+        '--payload-root', $PluginDir, '--source-payload-root', $sourcePath,
         '--plugin-id', 'agent-ssh', '--legacy-root', $InstallDir,
         '--project-root', $publicationProject, '--publish-legacy', '--write-manifest'
     ) -InputText ($manifest | ConvertTo-Json -Depth 8 -ErrorAction Stop)

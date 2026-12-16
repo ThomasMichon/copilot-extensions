@@ -2225,3 +2225,95 @@ print(json.dumps(doc, sort_keys=True))
         status = update_runtime._execute_runtime_installer_step(step)
         assert "Source target changed" in status
         assert ran is False
+
+
+def test_update_integration_preserves_incumbent_legacy_binstub_owner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Promoted-override legacy update integration keeps incumbent installed-plugins binstub ownership."""
+    from agent_worktrees import installer, manager_recovery, update_integration
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    seen_install_dir_contexts: list[str | None] = []
+
+    def _fake_install_dir() -> Path:
+        seen_install_dir_contexts.append(os.environ.get("COPILOT_EXTENSIONS_CONTEXT"))
+        return home / ".agent-worktrees"
+
+    monkeypatch.setattr(installer, "install_dir", _fake_install_dir)
+
+    _make_stale_installed_plugins(copilot_home, {"agent-worktrees": "1.47.6-dev1"})
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted",
+        plugins={"agent-worktrees": {"version": "1.47.11-dev1", "runtimeScope": "universal"}},
+    )
+    promoted_aw = (footprint / "marketplace" / "plugins" / "agent-worktrees").resolve()
+    (promoted_aw / "scripts" / "command_binding.py").write_text("# stub\n", encoding="utf-8")
+    incumbent_aw = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    _write_json(
+        home / ".agent-worktrees" / "deploy-manifest.json",
+        {
+            "schema_version": 3,
+            "service": "agent-worktrees",
+            "commandBinding": {"payloadRoot": str(incumbent_aw)},
+        },
+    )
+    _write_override_file(home, footprint)
+
+    seen_roots: list[str | None] = []
+
+    def _fake_reconcile() -> dict[str, object]:
+        seen_roots.append(os.environ.get("AGENT_WORKTREES_PAYLOAD_ROOT"))
+        return {"registered": ["demo"], "blocked": [], "preserved": []}
+
+    monkeypatch.setattr(manager_recovery, "recover", lambda: {"status": "not-adopted"})
+    monkeypatch.setattr(installer, "reconcile_binstubs", _fake_reconcile)
+    monkeypatch.setattr(
+        pfo, "refresh_managed_overlays", lambda: {"errors": [], "refreshed": []},
+    )
+
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+        # Legacy scope preserves incumbent installed-plugins owner for binstub receipts
+        # even when the caller process has an inherited COPILOT_EXTENSIONS_CONTEXT.
+        monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "inherited-cell-context")
+        assert update_integration._binstub_payload(promoted_aw, {}) == incumbent_aw
+        assert seen_install_dir_contexts == [None]
+        monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+        # Namespaced cell scope retains the selected promoted payload.
+        assert (
+            update_integration._binstub_payload(
+                promoted_aw, {"COPILOT_EXTENSIONS_CONTEXT": "cell-ctx"}
+            )
+            == promoted_aw
+        )
+        ok = update_integration.finish(promoted_aw, "linux", {})
+        assert ok is True
+        assert seen_roots == [str(incumbent_aw)]
+
+
+@pytest.mark.parametrize(
+    ("plugin", "script_name", "expected_helper", "expected_source"),
+    [
+        ("agent-mcp", "init.sh", '"$PLUGIN_DIR/scripts/command_binding.py"', '--payload-root "$PLUGIN_DIR" --source-payload-root "$SOURCE_MANIFEST_PATH"'),
+        ("agent-mcp", "init.ps1", "(Join-Path $PluginDir 'scripts/command_binding.py')", "'--payload-root', $PluginDir, '--source-payload-root', $sourceManifestPath"),
+        ("agent-machines", "init.sh", '"$PLUGIN_DIR/scripts/command_binding.py"', '--payload-root "$PLUGIN_DIR" --source-payload-root "$SOURCE_PLUGIN_DIR"'),
+        ("agent-machines", "init.ps1", "(Join-Path $PluginDir 'scripts/command_binding.py')", "'--payload-root', $PluginDir, '--source-payload-root', $sourcePluginDir"),
+        ("agent-ssh", "install.sh", '"$PLUGIN_DIR/scripts/command_binding.py"', '--payload-root "$PLUGIN_DIR" --source-payload-root "$SOURCE_PATH"'),
+        ("agent-ssh", "install.ps1", "(Join-Path $PluginDir 'scripts/command_binding.py')", "'--payload-root', $PluginDir, '--source-payload-root', $sourcePath"),
+    ],
+)
+def test_source_manifest_publication_uses_current_payload_binding_helper(
+    plugin: str, script_name: str, expected_helper: str, expected_source: str,
+) -> None:
+    """Source-pinned legacy installers must load command_binding.py from $PLUGIN_DIR, not a stale incumbent."""
+    repo_root = Path(__file__).resolve().parents[3]
+    text = (repo_root / "plugins" / plugin / "scripts" / script_name).read_text(encoding="utf-8")
+    assert expected_helper in text
+    assert expected_source in text
+
