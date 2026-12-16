@@ -384,11 +384,15 @@ def _ensure_directory(path: Path, *, deadline: float | None = None) -> None:
     path.mkdir(parents=True, exist_ok=True)
 
 
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
 def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) -> None:
     """Mirror ``src`` over ``dst`` atomically per file with zero missing-directory window."""
     src_files: set[Path] = set()
     src_dirs: set[Path] = set()
-    for root_str, dirs, files in os.walk(src, followlinks=False):
+    for root_str, dirs, files in os.walk(src, followlinks=False, onerror=_raise_walk_error):
         rel_dir = Path(root_str).relative_to(src)
         target_dir = dst / rel_dir
         _ensure_directory(target_dir, deadline=deadline)
@@ -416,7 +420,7 @@ def _sync_tree_in_place(src: Path, dst: Path, *, deadline: float | None = None) 
                         pass
             _write_atomic(dst_file, data, executable=executable, deadline=deadline)
 
-    for root_str, dirs, files in os.walk(dst, topdown=False, followlinks=False):
+    for root_str, dirs, files in os.walk(dst, topdown=False, followlinks=False, onerror=_raise_walk_error):
         rel_dir = Path(root_str).relative_to(dst)
         for filename in files:
             if filename.startswith(".") and filename.endswith(".tmp"):

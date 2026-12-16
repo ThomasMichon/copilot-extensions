@@ -306,3 +306,37 @@ def test_sync_tree_in_place_updates_executable_bit_when_bytes_unchanged(
     main_marketplace._sync_tree_in_place(src, dst)
     assert bool((dst / "run.sh").stat().st_mode & 0o111)
 
+
+def test_sync_main_marketplace_propagates_walk_error_without_advancing_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    suite_root = tmp_path / "suite"
+    selection = RuntimeSource("main", repo=str(repo))
+
+    target = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c2, c2),
+        suite_root=suite_root,
+    )
+    marker = target / main_marketplace.IN_PROGRESS_MARKER_NAME
+
+    def failing_walk(
+        top: Path | str,
+        topdown: bool = True,
+        onerror: object = None,
+        followlinks: bool = False,
+    ) -> object:
+        assert callable(onerror)
+        onerror(PermissionError("simulated directory enumeration failure"))
+        return iter(())
+
+    monkeypatch.setattr(main_marketplace.os, "walk", failing_walk)
+    with pytest.raises(PermissionError, match="simulated directory enumeration failure"):
+        main_marketplace.sync_main_marketplace(
+            ResolvedSource(selection, repo, c2, t2, c2, c2),
+            suite_root=suite_root,
+        )
+    assert marker.is_file()
+    assert json.loads((suite_root / "main-marketplace-state.json").read_text(encoding="utf-8"))["commit"] == c1
+
+

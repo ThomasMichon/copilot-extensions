@@ -1701,13 +1701,25 @@ is_verified_promoted_overlay_dir() {
         local footprint_root manifest_path pipeline_path kind commit tree field rel
         local receipt_path r_commit r_tree dev_head ledger_path entry_src entry_path
         if [[ -z "$raw_root" ]]; then
+            [[ "${COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE:-}" != "1" ]] || exit 1
             override_file="$DURABLE_HOME/promoted-footprint-override.json"
-            _path_chain_unlinked "$override_file" || exit 1
-            [[ -f "$override_file" ]] || exit 1
-            json_optional_string_into schema "$override_file" schema
-            version="$(json_optional_path "$override_file" version)"
-            [[ "$schema" == "copilot-extensions.promoted-footprint-override" && "$version" == 1 ]] || exit 1
-            json_optional_string_into raw_root "$override_file" path
+            if [[ -e "$override_file" || -L "$override_file" ]]; then
+                _path_chain_unlinked "$override_file" || exit 1
+                [[ -f "$override_file" ]] || exit 1
+                json_optional_string_into schema "$override_file" schema
+                version="$(json_optional_path "$override_file" version)"
+                [[ "$schema" == "copilot-extensions.promoted-footprint-override" && "$version" == 1 ]] || exit 1
+                json_optional_string_into raw_root "$override_file" path
+            else
+                local selector="$DURABLE_HOME/install-footprint" selector_val=""
+                _path_chain_unlinked "$selector" || exit 1
+                [[ -f "$selector" && ! -L "$selector" ]] || exit 1
+                IFS= read -r -n 10 selector_val < "$selector" || true
+                selector_val="${selector_val%$'\r'}"
+                [[ "$selector_val" == "new" ]] || exit 1
+                raw_root="$DURABLE_HOME/main-marketplace"
+                [[ -e "$raw_root" || -L "$raw_root" ]] || exit 1
+            fi
         fi
         _path_chain_unlinked "$raw_root" || exit 1
         [[ -d "$raw_root" ]] || exit 1
