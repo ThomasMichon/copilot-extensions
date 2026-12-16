@@ -2321,23 +2321,48 @@ def test_source_manifest_publication_uses_current_payload_binding_helper(
 def test_same_lineage_admits_leased_promoted_override_when_incumbent_dir_is_gone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Once Copilot CLI removes installed-plugins/agent-worktrees after switching
-    to live promoted-footprint loading, same_lineage admits the forward transition
-    only for an actively leased promoted override on the same repo/plugin."""
+    """Covers real end-to-end legacy -> footprint A -> (A removed) -> footprint B binstub
+    migration, rejects unrelated local owners, and rejects repository-selected ordinary
+    directory marketplaces (no lease / empty source_commit)."""
+    import shutil
+
     from agent_worktrees import installer, project_command_migration as pcm
 
     home = tmp_path / "home"
     copilot_home = home / ".copilot"
+    suite_root = home / ".copilot-extensions"
     monkeypatch.delenv(OVERRIDE_ENV, raising=False)
     monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(reconcile, "_home", lambda: home)
     monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
     monkeypatch.setattr(installer, "install_dir", lambda: home / ".agent-worktrees")
+    monkeypatch.setattr(installer, "local_bin", lambda: home / ".local" / "bin")
+    monkeypatch.setattr(installer, "read_projects_registry", lambda: {"projects": {"demo": {}}})
+    monkeypatch.setattr(
+        installer,
+        "_project_identity",
+        lambda project, repo_dir=None: {
+            "name": project,
+            "path": str(tmp_path / "proj"),
+            "remote": "https://example.invalid/proj.git",
+        },
+    )
 
     repo_url = "https://github.com/ThomasMichon/copilot-extensions"
-    footprint = _make_promoted_footprint(
-        tmp_path / "promoted",
+    incumbent_aw = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    _write_json(
+        incumbent_aw / "plugin.json",
+        {
+            "name": "agent-worktrees",
+            "version": "1.48.1-dev1",
+            "repository": repo_url,
+            "runtimeScope": "universal",
+        },
+    )
+    footprint_a = _make_promoted_footprint(
+        tmp_path / "promoted-a",
         plugins={
             "agent-worktrees": {
                 "version": "1.48.2-dev1",
@@ -2346,48 +2371,123 @@ def test_same_lineage_admits_leased_promoted_override_when_incumbent_dir_is_gone
             }
         },
     )
-    promoted_aw = (footprint / "marketplace" / "plugins" / "agent-worktrees").resolve()
-    _write_override_file(home, footprint)
-
-    removed_incumbent = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
-    assert not removed_incumbent.exists()
-
-    receipt = {
-        "owner": {
-            "marketplace_id": "",
-            "install_receipt": "",
-            "marketplace": "copilot-extensions",
-            "plugin": "agent-worktrees",
-            "payload_root": removed_incumbent.as_posix(),
-            "repository": repo_url,
-            "plugin_version": "1.48.1-dev1",
+    promoted_a = (footprint_a / "marketplace" / "plugins" / "agent-worktrees").resolve()
+    footprint_b = _make_promoted_footprint(
+        tmp_path / "promoted-b",
+        plugins={
+            "agent-worktrees": {
+                "version": "1.48.3-dev1",
+                "repository": repo_url,
+                "runtimeScope": "universal",
+            }
         },
-        "runtime": {"root": str(home / ".agent-worktrees")},
-    }
-    promoted_owner = {
-        "marketplace_id": "",
-        "install_receipt": "",
-        "marketplace": "local",
-        "plugin": "agent-worktrees",
-        "payload_root": promoted_aw.as_posix(),
-        "repository": repo_url,
-        "plugin_version": "1.48.2-dev1",
-    }
+    )
+    promoted_b = (footprint_b / "marketplace" / "plugins" / "agent-worktrees").resolve()
+    _write_override_file(home, footprint_a)
 
-    # Fails closed outside an active leased promoted-marketplace scope.
-    assert pcm.same_lineage(receipt, promoted_owner) is False
+    # 1. Deploy initial binstub & receipt from legacy installed-plugins, then remove incumbent dir.
+    monkeypatch.setenv("AGENT_WORKTREES_PAYLOAD_ROOT", str(incumbent_aw))
+    installer._deploy_project_binstub("demo")
+    legacy_receipt = installer._read_receipt("demo")
+    assert legacy_receipt is not None
+    assert legacy_receipt["owner"]["marketplace"] == "copilot-extensions"
+    shutil.rmtree(incumbent_aw)
+    assert not incumbent_aw.exists()
 
+    # 2. Fails closed outside an active leased promoted-marketplace scope.
+    monkeypatch.setenv("AGENT_WORKTREES_PAYLOAD_ROOT", str(promoted_a))
+    with pytest.raises(installer.BinstubOwnershipError):
+        installer._deploy_project_binstub("demo")
+
+    # 3. Legacy -> footprint A persists promoted_override provenance; downgrade/wrong-repo refused.
     with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
-        # Admitted inside the active leased promoted-marketplace scope.
-        assert pcm.same_lineage(receipt, promoted_owner) is True
-        # Arbitrary local checkout outside the leased override still refused.
-        other_local = {**promoted_owner, "payload_root": (tmp_path / "other").as_posix()}
-        assert pcm.same_lineage(receipt, other_local) is False
-        # Downgrade still refused.
-        downgrade = {**promoted_owner, "plugin_version": "1.48.0-dev1"}
-        assert pcm.same_lineage(receipt, downgrade) is False
-        # Different repository still refused.
-        other_repo = {**promoted_owner, "repository": "https://github.com/other/repo"}
-        assert pcm.same_lineage(receipt, other_repo) is False
+        owner_a = installer._binstub_owner()
+        assert owner_a["marketplace"] == "local"
+        assert owner_a.get("promoted_override") == "1"
+        assert pcm.same_lineage(legacy_receipt, owner_a) is True
+        assert pcm.same_lineage(legacy_receipt, {**owner_a, "plugin_version": "1.48.0-dev1"}) is False
+        assert pcm.same_lineage(legacy_receipt, {**owner_a, "repository": "https://github.com/other/repo"}) is False
+        installer._deploy_project_binstub("demo")
+
+    receipt_a = installer._read_receipt("demo")
+    assert receipt_a is not None
+    assert receipt_a["owner"]["marketplace"] == "local"
+    assert receipt_a["owner"].get("promoted_override") == "1"
+
+    # 4. Outside-scope same-owner refresh on A succeeds and preserves promoted_override provenance.
+    installer._deploy_project_binstub("demo")
+    receipt_a_refreshed = installer._read_receipt("demo")
+    assert receipt_a_refreshed is not None
+    assert receipt_a_refreshed["owner"].get("promoted_override") == "1"
+
+    # 5. Remove footprint A completely, switch host override to footprint B -> A -> B admitted!
+    shutil.rmtree(footprint_a)
+    assert not promoted_a.exists()
+    _write_override_file(home, footprint_b)
+    monkeypatch.setenv("AGENT_WORKTREES_PAYLOAD_ROOT", str(promoted_b))
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+        installer._deploy_project_binstub("demo")
+        owner_b = installer._binstub_owner()
+        assert owner_b.get("promoted_override") == "1"
+        # Unrelated local owner (no promoted_override) MUST remain refused!
+        unrelated_local_receipt = {
+            "owner": {
+                "marketplace_id": "",
+                "install_receipt": "",
+                "marketplace": "local",
+                "plugin": "agent-worktrees",
+                "payload_root": (tmp_path / "unrelated-checkout").as_posix(),
+                "repository": repo_url,
+                "plugin_version": "1.48.1-dev1",
+            },
+            "runtime": {"root": str(home / ".agent-worktrees")},
+        }
+        assert pcm.same_lineage(unrelated_local_receipt, owner_b) is False
+
+    receipt_b = installer._read_receipt("demo")
+    assert receipt_b is not None
+    assert receipt_b["owner"].get("promoted_override") == "1"
+    assert Path(receipt_b["owner"]["payload_root"]).resolve() == promoted_b
+
+    # 6. Repository-selected ordinary directory marketplace (no promoted-footprint.json / empty source_commit)
+    #    MUST be rejected even when plugin, repository, and forward version match!
+    ordinary_mp = tmp_path / "ordinary-dev-marketplace"
+    ordinary_aw = ordinary_mp / "plugins" / "agent-worktrees"
+    _write_json(
+        ordinary_aw / "plugin.json",
+        {
+            "name": "agent-worktrees",
+            "version": "1.48.9-dev1",
+            "repository": repo_url,
+            "runtimeScope": "universal",
+        },
+    )
+    _write_json(
+        ordinary_mp / ".github" / "plugin" / "marketplace.json",
+        {
+            "name": "copilot-extensions",
+            "plugins": [{"name": "agent-worktrees", "source": "./plugins/agent-worktrees"}],
+        },
+    )
+    dev_repo = tmp_path / "ordinary-dev-repo"
+    (dev_repo / ".git" / "info").mkdir(parents=True)
+    _write_json(
+        dev_repo / ".github" / "copilot" / "settings.local.json",
+        {
+            "extraKnownMarketplaces": {
+                "copilot-extensions": {
+                    "source": {"source": "directory", "path": ordinary_mp.as_posix()}
+                }
+            }
+        },
+    )
+    monkeypatch.setenv("AGENT_WORKTREES_PAYLOAD_ROOT", str(ordinary_aw.resolve()))
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home, repo_dir=dev_repo):
+        ordinary_owner = installer._binstub_owner()
+        assert "promoted_override" not in ordinary_owner
+        assert pcm.same_lineage(legacy_receipt, ordinary_owner) is False
+        assert pcm.same_lineage(receipt_b, ordinary_owner) is False
+        with pytest.raises(installer.BinstubOwnershipError):
+            installer._deploy_project_binstub("demo")
 
 
