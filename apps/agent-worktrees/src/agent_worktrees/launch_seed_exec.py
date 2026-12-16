@@ -6,6 +6,7 @@ import argparse
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
+import json
 import logging
 import os
 import shutil
@@ -614,11 +615,83 @@ class PreparedLaunch:
     setup_seed_id: str | None = None
 
 
+_TERMINAL_STATUSES = frozenset({"finalizing", "complete", "completed", "finalized", "archived"})
+_RESUMABLE_STATUSES = frozenset({"complete", "completed", "finalized"})
+
+
+def _resolution_planned_status_path(
+    record_path: Path, attempt_id: str, resolution_id: str,
+) -> Path:
+    from . import launch_attempt
+
+    return launch_attempt._path(
+        record_path.parent, attempt_id, resolution_id,
+    ).with_name(f"{launch_attempt.identity(resolution_id)}.planned-status.json")
+
+
+def retain_resolution_planned_status(
+    record_path: Path, attempt_id: str, resolution_id: str, status: str,
+) -> None:
+    from . import launch_attempt
+
+    path = _resolution_planned_status_path(record_path, attempt_id, resolution_id)
+    launch_attempt._mkdir(path.parent)
+    launch_attempt._write(path, {"version": 1, "status": status})
+
+
+def read_resolution_planned_status(
+    record_path: Path, attempt_id: str, resolution_id: str,
+) -> str | None:
+    try:
+        path = _resolution_planned_status_path(record_path, attempt_id, resolution_id)
+        with path.open("rb") as stream:
+            raw = stream.read(1025)
+        value = json.loads(raw) if len(raw) <= 1024 else None
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(value, dict) or set(value) != {"version", "status"}
+        or value["version"] != 1 or not isinstance(value["status"], str)
+    ):
+        return None
+    return value["status"]
+
+
+def native_resume_correlation(
+    record_path: Path, record: tracking.WorktreeRecord, args: argparse.Namespace,
+) -> launch_execution.Correlation | None:
+    """Snapshot resolve-time status for non-preview native resume launches."""
+    if not getattr(args, "native_resume_session", None) or getattr(args, "dry_run", False):
+        return None
+    if getattr(args, "require_launch_attempt", False):
+        from . import launch_attempt
+
+        active = launch_attempt.active_resolution()
+        if active is not None:
+            retain_resolution_planned_status(record_path, active[0], active[1], record.status)
+        return None
+    correlation = launch_execution.Correlation(uuid4().hex, uuid4().hex)
+    retain_resolution_planned_status(
+        record_path, correlation.attempt_id, correlation.resolution_id, record.status,
+    )
+    return correlation
+
+
+def _native_status_refused(record: tracking.WorktreeRecord, planned_status: str | None) -> bool:
+    status = record.status
+    if status not in _TERMINAL_STATUSES:
+        return False
+    if getattr(record, "kind", None) in tracking.MANAGED_KINDS:
+        return True
+    return not (planned_status == status and status in _RESUMABLE_STATUSES)
+
+
 def _prepare(
     record_path: Path, command: list[str], *, invoke: bool, seed_id: str | None,
     admission_only: bool = False, preserve_seed_id: str | None = None,
     native_resume_session: str | None = None,
     execution: launch_execution.Execution | None = None,
+    planned_status: str | None = None,
 ) -> PreparedLaunch | int:
     try:
         record = tracking.load_record(record_path)
@@ -645,12 +718,19 @@ def _prepare(
     if native_resume_session:
         from .session_liveness import session_liveness
 
+        effective_planned = planned_status
+        if effective_planned is None and execution is not None:
+            effective_planned = read_resolution_planned_status(
+                record_path,
+                cast(str, execution.subject["attempt_id"]),
+                cast(str, execution.subject["resolution_id"]),
+            )
         if (
             record.resolved_head_session != native_resume_session
             or record.pending_handoffs
             or getattr(record, "execution_leg_opaque", False)
             or getattr(record, "session_backend_opaque", False)
-            or record.status in {"finalizing", "complete", "completed", "finalized", "archived"}
+            or _native_status_refused(record, effective_planned)
             or sessions.has_mux_session(record.worktree_id)
             or session_liveness(native_resume_session) != "dead"
         ):

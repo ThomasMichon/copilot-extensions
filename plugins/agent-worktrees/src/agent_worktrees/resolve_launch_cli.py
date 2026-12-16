@@ -20,7 +20,7 @@ from .resume_seed import (
     RETAINED_HANDOFF_WARNING, cold_start_error, plain_live_open,
     preserve_unconfirmed_seed, seed_for_attempt,
 )
-from .launch_seed_exec import deferred_command
+from .launch_seed_exec import deferred_command, native_resume_correlation
 from .worktree_creation import LaunchSeedStagingFailure
 from .worktree_naming import prospective_session_worktree_id
 
@@ -603,7 +603,9 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
         output.err(error)
         _emit_plan({"action": "error", "error": error, "exit_code": 3})
         return 3
+    native_resume = getattr(args, "native_resume_session", None)
     retain_seed = preserve_unconfirmed_seed(args, staged_seed)
+    preserve_seed = retain_seed or bool(native_resume and staged_seed)
     if (interactive and not args.dry_run) or staged_seed:
         if args.dry_run:
             try:
@@ -614,7 +616,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             staged_seed = None
         if staged_seed is not None:
             seed_error = cold_start_error(verdict, staged_seed.kind, preserving=retain_seed)
-            if not seed_error and staged_seed.handoff_id and not retain_seed:
+            if not seed_error and staged_seed.handoff_id and not preserve_seed:
                 seed_error = (
                     "Previous launch-prompt handoff is unconfirmed; the seed is retained "
                     "but will not be automatically submitted twice."
@@ -632,7 +634,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             args.no_mux = False
             args.bare_resume = False
 
-    if retain_seed:
+    if retain_seed or (preserve_seed and staged_seed is not None and staged_seed.handoff_id):
         print(RETAINED_HANDOFF_WARNING, file=sys.stderr)
     bare_resume = getattr(args, "bare_resume", False)
     plan_work_dir = os.path.expanduser("~") if bare_resume else record.worktree_path
@@ -692,7 +694,6 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             except Exception:
                 pass
 
-    native_resume = getattr(args, "native_resume_session", None)
     resume_target = None
     if not getattr(args, "no_resume", False):
         resume_target = sessions.resolve_resume_target(record)
@@ -777,7 +778,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
         merged_env[_session_bind_worktree_key()] = record.worktree_id
         merged_env[_session_bind_session_key()] = resume_target
 
-    seed_pending = bool(staged_seed and not bare_resume and not retain_seed)
+    seed_pending = bool(staged_seed and not bare_resume and not preserve_seed)
     merged_env["WORKTREE_NO_PROVISION"] = "0" if getattr(args, "first_launch", False) else "1"
     if native_resume and (seed_pending or not no_resume):
         return output._json_error("Native ACP resume cannot consume a launch seed or select CLI history", exit_code=3)
@@ -805,6 +806,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
             launch_cmd, record.yaml_path, admission_only=True, prepare_native=not args.dry_run,
             preserve_seed_id=staged_seed.seed_id if staged_seed else None,
             native_resume_session=native_resume,
+            correlation=native_resume_correlation(record.yaml_path, record, args),
             environment=merged_env,
             mux=not getattr(args, "no_mux", False),
         )
@@ -839,7 +841,7 @@ def _resolve_resume_context(context: ResolveLaunchContext) -> int:
     }
     if selection.assignment is not None:
         plan["profile_assignment"] = profile_assignment.metadata(selection.assignment)
-    if retain_seed and staged_seed is not None:
+    if preserve_seed and staged_seed is not None:
         plan["seed_preserved_id"] = staged_seed.seed_id
         plan["seed_preservation_version"] = 1
     _emit_plan(plan)
