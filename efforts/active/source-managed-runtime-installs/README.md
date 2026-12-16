@@ -1309,6 +1309,10 @@ onto one branch.
 
 ## Journal
 
+- 2026-12-16: [Pre-interpreter foreground receiving continuation](journal/2026/12.16%20pre-interpreter-foreground-boundary.md)
+  identifies the missing provider contract without closing implementation,
+  native or adoption gates.
+
 - 2026-12-13: Phase 3 fleet migration advanced to **three Windows hosts live
   on `selector=new`** with active Copilot sessions and SSH preserved across
   every migration, plus five real-host migration defects fixed, merged, and
@@ -1356,6 +1360,10 @@ onto one branch.
   `apps/` publication merged (tracked on #12905). The operator adopted the
   [committed test strategy](app-footprint-transition.md#committed-test-strategy-operator-adopted)
   as the plan forward (F5). No default flip, release claim or rollout is implied.
+
+- 2026-11-25: [Python foreground receiver source merged](journal/2026/11.25%20python-foreground-receiver-merged.md)
+  in #14011. The bounded Python-provisioning subset has 40 Windows and 40 Linux
+  controls; whole-chain P4bD, caller/native qualification and adoption remain open.
 
 - [2026-11-21 - Retained legacy fixture source merged; native acceptance open](manager-worktrees-native-consumer.md#2026-11-21---fixture-source-merged-native-acceptance-remains-open).
   #12708 closes its source extension, not W1/W2, P4bD, lifetime qualification or
