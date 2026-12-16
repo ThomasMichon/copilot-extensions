@@ -1,6 +1,16 @@
 # Worktree PR Workflow (PR mode)
 
-Invoke `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
+> **Prefer `agent-pull-requests <verb>` (or `<repo> pull-requests <verb>`).**
+> Author-side PR creation, updates, status checks, waiting, merging, and
+> post-merge reconciliation have moved to `agent-pull-requests` (see the
+> `pull-requests` skill). Legacy `agent-worktrees` PR verbs referenced below
+> (`create-pr`, `pr-status`, `pr-watch`, `pr-merge`, `pr-ready`, `pr-nudge`,
+> `pr-complete`, `pr-diff`, `pr-comment`, `pr-review`, `pr-abandon`,
+> `pr-research`, `set-pr`, `pr <verb>`, and PR-mode `push-changes`) remain
+> functional as deprecated compatibility aliases and emit a one-line stderr
+> deprecation notice.
+
+Invoke `agent-pull-requests` and `agent-worktrees` directly on `PATH` (`~/.local/bin`, with `.local/bin/` in the session folder available as a compatibility forwarder when `PATH` was not inherited).
 
 Full reference for signing off a worktree through a **pull request** instead of
 direct-push finalization. See [SKILL.md](../SKILL.md) for the overview, the

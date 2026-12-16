@@ -17,7 +17,7 @@
     },
     {
       "name": "agent-pull-requests",
-      "description": "Cross-repository pull-request CLI for API-driven status/create/merge/wait flows, addressed directly by owner/repo with no local checkout required. Deployed as a self-contained versioned runtime via the shared vendored installer engine, with a real agent-pull-requests binstub; initially mediated through agent-worktrees account resolution.",
+      "description": "Canonical author-side and cross-repository pull-request CLI (`agent-pull-requests <verb>` / `<repo> pull-requests <verb>`) for worktree and checkout-free create/push/update/status/wait/merge flows across GitHub, Gitea, and Azure DevOps.",
       "version": "0.1.0-dev5",
       "source": "plugins/agent-pull-requests",
       "defaultEnabled": false

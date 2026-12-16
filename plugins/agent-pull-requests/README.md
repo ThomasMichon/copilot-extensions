@@ -14,17 +14,29 @@ subscriptions through the existing foreground service/store/observer.
 It requires explicitly selected generation-three state and executing native
 population support; unselected profiles and defaults remain unchanged.
 
-Cross-repository pull-request commands for Copilot CLI sessions that need to
-act on `owner/repo` targets **without** requiring a local checkout of that repo.
+Canonical author-side and cross-repository pull-request CLI for Copilot CLI
+sessions — covering both local worktree PRs (via `agent-pull-requests <verb>`
+or `<repo> pull-requests <verb>`) and checkout-free `--repo owner/repo` targets.
 
 Configuration: [canonical owner reference](docs/configuration.md). PR/provider
 preferences remain delegated to Worktrees; this plugin has no independent YAML.
 
-This plugin is the extraction from `agent-worktrees`' worktree-bound PR
-commands into a separate, API-first surface:
+This plugin replaces the author-side PR command surface formerly housed under
+`agent-worktrees`:
 
-- `agent-worktrees` remains unchanged and fully supported.
-- `list`, `status`, `checks`, `create`, `merge`, and `wait` are all implemented (`--format table|json|jsonl` on `[DATA]` reads; `--dry-run`, SQLite-WAL `--key` idempotency, outbound `@mention` neutralization, and `$CE_JOB_ID` emergent-PR capture on `[PROC]` mutations).
+- **Canonical author surface:** `create`, `push`, `update` (including `--push`),
+  `list`, `status`, `checks`, `wait`, `cursor`, `merge`, `ready`, `nudge`,
+  `complete`, `diff`, `threads`, `comment`, `review`, `abandon`, `set`,
+  `research`, `bar`, and `rounds` work both inside a tracked worktree (omitting
+  `--repo`/`--number`) and for explicit `--repo owner/repo` targets, and are
+  reachable via `<repo> pull-requests <verb>` through project binstubs.
+- **Backward compatibility:** legacy `agent-worktrees` PR verbs (`create-pr`,
+  `pr-status`, `pr-watch`, `pr-merge`, etc.) remain available as deprecated
+  aliases that emit a suppressible stderr notice; internal peer calls from
+  `agent-pull-requests` suppress the notice automatically.
+- `--format table|json|jsonl` on `[DATA]` reads; `--dry-run`, SQLite-WAL
+  `--key` idempotency, outbound `@mention` neutralization, and `$CE_JOB_ID`
+  emergent-PR capture on `[PROC]` mutations.
 - Native [on-demand thread reads](docs/cli-reference.md#native-threads)
   reuse the existing configured Worktrees provider owner without a target checkout.
 - Native [unified-diff reads](docs/cli-reference.md#native-diff) use that same

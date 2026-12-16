@@ -1152,9 +1152,19 @@ nothing was recorded):
 
 ## Pull-request workflow
 
+> **Deprecated author surface:** author-side PR commands have moved to
+> `agent-pull-requests <verb>` (and `<repo> pull-requests <verb>` via the
+> front-door router — see [agent-pull-requests CLI reference](../../agent-pull-requests/docs/cli-reference.md)).
+> The `agent-worktrees` author PR verbs below remain supported for backward
+> compatibility and emit a suppressible `stderr` deprecation notice (internal
+> peer calls from `agent-pull-requests` suppress it automatically; internal
+> peer/fleet verbs such as `pr-watch snapshot`/`population`/`inventory`/`checks`
+> and `pr-author-*` remain quiet).
+
 The `pr-*` family drives PR-gated landing (config `pr.enabled` / `pr.required` —
 see [config-reference.md § PR workflow](config-reference.md)). `push-changes`
-then targets the *feature* branch, never the default branch. The verbs are
+then targets the *feature* branch, never the default branch (in PR mode, prefer
+`agent-pull-requests push`). The verbs are
 self-describing: `pr-status` prints the active actor-effective `flow:` profile,
 and `pr-merge` refuses (naming the reason) on a repo where the effective flow
 does not authorize that action. Full narrative in

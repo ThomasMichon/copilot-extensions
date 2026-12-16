@@ -1,0 +1,141 @@
+---
+name: pull-requests
+description: >
+  Author-side and cross-repo pull-request workflow using `agent-pull-requests`
+  (and `<repo> pull-requests <verb>`). Use whenever creating, updating, pushing,
+  checking, waiting on, reviewing, or merging pull requests across GitHub,
+  Gitea, and Azure DevOps — replaces the deprecated `agent-worktrees` PR verbs.
+  Trigger phrases include:
+  - 'create PR'
+  - 'open a pull request'
+  - 'update PR'
+  - 'push PR'
+  - 'pr status'
+  - 'pr checks'
+  - 'wait for PR'
+  - 'merge PR'
+  - 'pr ready'
+  - 'pr nudge'
+  - 'pr complete'
+  - 'agent-pull-requests'
+  - 'pull-requests'
+---
+
+# Pull Requests (`agent-pull-requests`)
+
+> **Canonical author-side PR surface.** Use `agent-pull-requests <verb>` (or
+> `<repo> pull-requests <verb>` through a project binstub) for every PR
+> operation. Legacy `agent-worktrees` PR verbs (`create-pr`, `pr-status`,
+> `pr-watch`, `pr-merge`, `pr-ready`, `pr-nudge`, `pr-complete`, `pr-diff`,
+> `pr-comment`, `pr-review`, `pr-abandon`, `pr-research`, `set-pr`, and
+> PR-mode `push-changes`) remain available as deprecated compatibility aliases
+> and emit a stderr notice.
+
+Invoke `agent-pull-requests` directly on `PATH` (`~/.local/bin`, with
+`.local/bin/agent-pull-requests` in the session folder available when `PATH`
+was not inherited). Worktrees remains the single owner of repository bindings,
+account resolution, worktree tracking, and PR claims; `agent-pull-requests`
+delegates through that peer automatically with internal-peer suppression.
+
+## Two Addressing Modes
+
+1. **Inside a tracked worktree (zero boilerplate):** omit `--repo` and
+   `--number` — `agent-pull-requests` resolves the current worktree's tracked
+   PR and configured provider automatically (GitHub, Gitea, or Azure DevOps).
+   From outside a project, `<repo> pull-requests <verb>` (or `-p <repo>`)
+   threads the registered project name while preserving the caller's working
+   directory for relative `--body-file` paths.
+2. **Checkout-free cross-repo (`--repo <owner/repo>`):** address any registered
+   target repository directly from your claimant worktree (or via
+   `--claimant-dir <abs-path>`) without creating a local checkout of the target.
+
+Never fall back to raw `gh pr create` / `az repos pr` / `git push` to bypass
+the configured provider binding, attribution, tracking, or claim obligations.
+
+## Core Author Workflow
+
+```bash
+# 1. Inspect the target repo's configured flow profile first
+agent-worktrees get pr-profile   # direct | pr-human-merge | pr-agent-merge | pr-self-merge
+
+# 2. Open a PR from the current worktree (squashes, pushes head, opens & records PR)
+agent-pull-requests create --title "Concise PR title" --body-file <path> --json
+# (or: <repo> pull-requests create --title "..." --body-file <path> --json)
+
+# 3. Wait for review / CI transitions (run in background for long waits)
+agent-pull-requests wait --until any --timeout 0 --json
+
+# 4. Peek at live state or check status anytime (one-shot, non-blocking)
+agent-pull-requests status --json
+agent-pull-requests checks --json
+
+# 5. Address review feedback: commit, then push (and optionally update title/body)
+agent-pull-requests push --json
+agent-pull-requests update --push --title "..." --body-file <path> --json
+
+# 6. Merge according to the repo's profile
+agent-pull-requests merge --json        # pr-agent-merge: signals merge consent / auto-complete
+agent-pull-requests merge --now --json  # pr-self-merge: direct merge once review + required CI pass
+
+# 7. Reconcile the worktree after merge, then finalize when the objective is done
+agent-pull-requests complete --json
+agent-worktrees finalize --json
+```
+
+## Command Reference
+
+| Verb | Purpose |
+|------|---------|
+| `create` | Open a PR from the current worktree (`--title`, `--body`/`--body-file`, `--draft`, `--new`, `--no-open`, `--dry-run`) or cross-repo (`--repo`, `--head`, `--base`, `--key`) |
+| `push` | Push local feedback/rebase commits to the active worktree's open PR branch (`--rewrite-pr`, `--dry-run`) |
+| `update` | Update PR title/body metadata (and push commits in one call with `--push`) |
+| `status` | One-shot live PR state, verdict, mergeability, checks, and effective flow profile (`--all`, `--no-live`, `--threads`, `--resolve-threads`, `--format table\|json\|jsonl`) |
+| `checks` | List CI check runs and commit statuses (`--format table\|json\|jsonl`) |
+| `list` | List PRs in a target repository (`--repo`, `--state`, `--limit`, `--format`) |
+| `wait` | Block until PR review/CI/conflict/merge transitions occur (`--until`, `--since`, `--interval`, `--timeout`) |
+| `cursor` | Capture a race-proof baseline cursor for `wait --since` |
+| `merge` | Signal merge consent (`pr-agent-merge`) or merge directly with `--now` (`pr-self-merge`) |
+| `ready` | Move a draft PR to ready-for-review (does not grant merge consent) |
+| `nudge` | Request an automated reviewer re-review (e.g., bound bot reviewer) |
+| `complete` | Reconcile the worktree onto upstream after its PR merges (distinct from `agent-worktrees finalize`) |
+| `diff` | Read the PR's unified diff |
+| `threads` | Read review discussion threads (and native reply fingerprints) |
+| `comment` | Post a general comment (`--body` / `--body-file`) |
+| `review` | Submit a review verdict (`--approve` / `--request-changes` / `--comment`, `--body`) |
+| `abandon` | Two-step confirmed closure of a superseded PR (`--reason`, `--confirm`) or unpublished creation cancellation |
+| `set` | Record PR metadata (`--url`, `--number`, `--state`, `--branch`) on a worktree |
+| `research` | Read-only inspection of a repository's provider settings -> PR policy matrix |
+| `bar` / `rounds` | Evaluate merge-bar clauses or review-round convergence |
+| `associations` | Read tracked PRs and claimed cross-repo PR obligations for a worktree |
+| `attribution` | Parse, sweep, or decode source-attribution markers (`parse` / `sweep` / `decode`) |
+| `watch` | Non-blocking subscriptions against the shared watch daemon (`subscribe` / `unsubscribe` / `status` / `health`) |
+
+## Flow Profiles & Merge Rules
+
+- **`pr-human-merge`:** open and iterate with `create`/`wait`/`push`/`status`; a human approves and merges (`merge` does not apply).
+- **`pr-agent-merge`:** after live-head approval, run `agent-pull-requests merge` to apply the repo's consent marker / auto-complete; re-arm `wait` until `merged`.
+- **`pr-self-merge`:** once the configured review and every required check pass with no unresolved threads or change requests, run `agent-pull-requests merge --now --json`.
+- Always check `status --json` / `wait` payloads rather than assuming a repo's profile; follow any refusal's stated process.
+
+## Migration from Deprecated `agent-worktrees` PR Verbs
+
+| Deprecated `agent-worktrees` command | Canonical `agent-pull-requests` command |
+|--------------------------------------|-----------------------------------------|
+| `agent-worktrees create-pr` / `pr-create` | `agent-pull-requests create` (or `<repo> pull-requests create`) |
+| `agent-worktrees push-changes` *(PR mode)* | `agent-pull-requests push` (or `update --push`) |
+| `agent-worktrees pr-status` | `agent-pull-requests status` |
+| `agent-worktrees pr-watch wait ...` | `agent-pull-requests wait` |
+| `agent-worktrees pr-watch cursor ...` | `agent-pull-requests cursor` |
+| `agent-worktrees pr-merge` | `agent-pull-requests merge` |
+| `agent-worktrees pr-ready` | `agent-pull-requests ready` |
+| `agent-worktrees pr-nudge` | `agent-pull-requests nudge` |
+| `agent-worktrees pr-complete` | `agent-pull-requests complete` |
+| `agent-worktrees pr-diff` / `pr-comment` / `pr-review` | `agent-pull-requests diff` / `comment` / `review` |
+| `agent-worktrees pr-abandon` / `pr-research` / `set-pr` | `agent-pull-requests abandon` / `research` / `set` |
+| `agent-worktrees pr bar` / `pr rounds` | `agent-pull-requests bar` / `rounds` |
+
+Worktree lifecycle (`create`, `list`, `status`, `finalize`, `cleanup`, `gc`,
+`claims`, `repos`, `related`, and direct-push `push-changes`) stays on
+`agent-worktrees` — see the `worktree` skill. For full flag details, see
+[docs/cli-reference.md](../../docs/cli-reference.md) and
+[docs/author-operations.md](../../docs/author-operations.md).
