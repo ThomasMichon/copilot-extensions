@@ -232,3 +232,59 @@ def test_global_and_nonlocal_alias_bindings_propagate_to_declared_scope(
     _write_repo(tmp_path, {"services/example/src/service.py": body})
     problems = GUARD.verify(tmp_path)
     assert any(expected_site in problem for problem in problems)
+
+
+def test_method_free_name_lookup_skips_enclosing_class_namespace_but_class_body_keeps_its_own(
+    tmp_path: Path,
+) -> None:
+    _write_repo(tmp_path, {
+        "services/example/src/service.py": (
+            "import asyncio, subprocess\n"
+            "launch = subprocess.Popen\n"
+            "class Server:\n"
+            "    launch = asyncio.start_server\n"
+            "    started = launch(None)\n"
+            "    def run(self, argv):\n"
+            "        return launch(argv)\n"
+        ),
+    })
+    problems = GUARD.verify(tmp_path)
+    assert any("::Server::start_server: unclassified" in problem for problem in problems)
+    assert any("::Server.run::Popen: unclassified" in problem for problem in problems)
+
+
+@pytest.mark.parametrize("body,expected_site", [
+    (
+        "def outer(argv):\n"
+        "    from subprocess import Popen as launch\n"
+        "    def inner(proc=launch(argv)):\n"
+        "        global launch\n"
+        "        return proc\n"
+        "    return inner\n",
+        "::outer.inner::Popen: unclassified",
+    ),
+    (
+        "def outer(argv):\n"
+        "    from subprocess import Popen as launch\n"
+        "    @launch(argv)\n"
+        "    def inner():\n"
+        "        global launch\n"
+        "        return None\n"
+        "    return inner\n",
+        "::outer.inner::Popen: unclassified",
+    ),
+    (
+        "def outer(argv):\n"
+        "    from subprocess import Popen as launch\n"
+        "    class Child(launch(argv)):\n"
+        "        launch = None\n"
+        "    return Child\n",
+        "::outer.Child::Popen: unclassified",
+    ),
+], ids=["default-arg-with-global-body", "decorator-with-global-body", "class-base-with-shadowed-body"])
+def test_definition_header_calls_resolve_in_enclosing_evaluation_scope(
+    tmp_path: Path, body: str, expected_site: str,
+) -> None:
+    _write_repo(tmp_path, {"services/example/src/service.py": body})
+    problems = GUARD.verify(tmp_path)
+    assert any(expected_site in problem for problem in problems)

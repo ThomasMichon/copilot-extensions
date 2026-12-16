@@ -100,14 +100,17 @@ def python_sites(
         if identifier in nonlocals_by_scope.get(caller_scope, ()):
             target_scope = enclosing_function_scope(caller_scope, identifier)
             return scoped_aliases.get(target_scope, {}).get(identifier, identifier)
-        prefix = caller_scope
-        while True:
-            bound = scoped_aliases.get(prefix)
-            if bound is not None and identifier in bound:
-                return bound[identifier]
-            if not prefix:
-                return identifier
+        bound = scoped_aliases.get(caller_scope)
+        if bound is not None and identifier in bound:
+            return bound[identifier]
+        prefix = parent_scope(caller_scope)
+        while prefix:
+            if scope_kinds.get(prefix) != "class":
+                bound = scoped_aliases.get(prefix)
+                if bound is not None and identifier in bound:
+                    return bound[identifier]
             prefix = parent_scope(prefix)
+        return scoped_aliases.get("", {}).get(identifier, identifier)
 
     def api_name(value: ast.AST, caller_scope: str = "") -> str:
         node_type = type(value)
@@ -139,7 +142,7 @@ def python_sites(
 
     imports: list[tuple[str, str, str]] = []
     assigns: list[tuple[str, ast.Assign]] = []
-    calls: list[tuple[str, ast.expr]] = []
+    calls: list[tuple[str, str, ast.expr]] = []
     functions: dict[str, ast.AST] = {}
     scope: list[str] = []
 
@@ -155,12 +158,11 @@ def python_sites(
         elif isinstance(target, ast.Starred):
             record_local_target(current_scope, target.value)
 
-    def walk_node(node: ast.AST) -> None:
+    def walk_node(node: ast.AST, eval_scope: str) -> None:
         node_type = type(node)
         if node_type is ast.FunctionDef or node_type is ast.AsyncFunctionDef:
             assert isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
-            enclosing = ".".join(scope)
-            local_defs.setdefault(enclosing, set()).add(node.name)
+            local_defs.setdefault(eval_scope, set()).add(node.name)
             scope.append(node.name)
             current = ".".join(scope)
             scope_kinds[current] = "function"
@@ -173,90 +175,100 @@ def python_sites(
                 params.add(node.args.kwarg.arg)
             if collect_functions:
                 functions[current] = node
-            for child in ast.iter_child_nodes(node):
-                walk_node(child)
+            for decorator in node.decorator_list:
+                walk_node(decorator, eval_scope)
+            for type_param in getattr(node, "type_params", ()):
+                walk_node(type_param, eval_scope)
+            walk_node(node.args, eval_scope)
+            if node.returns is not None:
+                walk_node(node.returns, eval_scope)
+            for statement in node.body:
+                walk_node(statement, current)
             scope.pop()
             return
         if node_type is ast.ClassDef:
             assert isinstance(node, ast.ClassDef)
-            enclosing = ".".join(scope)
-            local_defs.setdefault(enclosing, set()).add(node.name)
+            local_defs.setdefault(eval_scope, set()).add(node.name)
             scope.append(node.name)
-            scope_kinds[".".join(scope)] = "class"
-            for child in ast.iter_child_nodes(node):
-                walk_node(child)
+            current = ".".join(scope)
+            scope_kinds[current] = "class"
+            for decorator in node.decorator_list:
+                walk_node(decorator, eval_scope)
+            for type_param in getattr(node, "type_params", ()):
+                walk_node(type_param, eval_scope)
+            for base in node.bases:
+                walk_node(base, eval_scope)
+            for keyword in node.keywords:
+                walk_node(keyword, eval_scope)
+            for statement in node.body:
+                walk_node(statement, current)
             scope.pop()
             return
         if node_type is ast.Global:
             assert isinstance(node, ast.Global)
-            globals_by_scope.setdefault(".".join(scope), set()).update(node.names)
+            globals_by_scope.setdefault(eval_scope, set()).update(node.names)
             return
         if node_type is ast.Nonlocal:
             assert isinstance(node, ast.Nonlocal)
-            nonlocals_by_scope.setdefault(".".join(scope), set()).update(node.names)
+            nonlocals_by_scope.setdefault(eval_scope, set()).update(node.names)
             return
         if node_type is ast.Import:
             assert isinstance(node, ast.Import)
-            current = ".".join(scope)
             for alias in node.names:
-                local_defs.setdefault(current, set()).add(
+                local_defs.setdefault(eval_scope, set()).add(
                     alias.asname or alias.name.split(".", 1)[0],
                 )
             return
         if node_type is ast.ImportFrom:
             assert isinstance(node, ast.ImportFrom)
-            current = ".".join(scope)
             for alias in node.names:
                 if alias.name == "*":
                     continue
                 bound_name = alias.asname or alias.name
-                local_defs.setdefault(current, set()).add(bound_name)
+                local_defs.setdefault(eval_scope, set()).add(bound_name)
                 if node.module == "uvicorn" and alias.name == "run":
-                    imports.append((current, bound_name, "uvicorn.run"))
+                    imports.append((eval_scope, bound_name, "uvicorn.run"))
                 elif alias.name in APIS:
-                    imports.append((current, bound_name, alias.name))
+                    imports.append((eval_scope, bound_name, alias.name))
             return
         if node_type is ast.Assign:
             assert isinstance(node, ast.Assign)
-            current = ".".join(scope)
             for target in node.targets:
-                record_local_target(current, target)
-            assigns.append((current, node))
+                record_local_target(eval_scope, target)
+            assigns.append((eval_scope, node))
         elif node_type is ast.AnnAssign or node_type is ast.AugAssign or node_type is ast.NamedExpr:
             assert isinstance(node, (ast.AnnAssign, ast.AugAssign, ast.NamedExpr))
-            record_local_target(".".join(scope), node.target)
+            record_local_target(eval_scope, node.target)
         elif node_type is ast.For or node_type is ast.AsyncFor:
             assert isinstance(node, (ast.For, ast.AsyncFor))
-            record_local_target(".".join(scope), node.target)
+            record_local_target(eval_scope, node.target)
         elif node_type is ast.With or node_type is ast.AsyncWith:
             assert isinstance(node, (ast.With, ast.AsyncWith))
-            current = ".".join(scope)
             for item in node.items:
-                record_local_target(current, item.optional_vars)
+                record_local_target(eval_scope, item.optional_vars)
         elif node_type is ast.ExceptHandler:
             assert isinstance(node, ast.ExceptHandler)
             if node.name is not None:
-                local_defs.setdefault(".".join(scope), set()).add(node.name)
+                local_defs.setdefault(eval_scope, set()).add(node.name)
         elif node_type is ast.Delete:
             assert isinstance(node, ast.Delete)
-            current = ".".join(scope)
             for target in node.targets:
-                record_local_target(current, target)
+                record_local_target(eval_scope, target)
         elif node_type is ast.MatchAs or node_type is ast.MatchStar:
             assert isinstance(node, (ast.MatchAs, ast.MatchStar))
             if node.name is not None:
-                local_defs.setdefault(".".join(scope), set()).add(node.name)
+                local_defs.setdefault(eval_scope, set()).add(node.name)
         elif node_type is ast.MatchMapping:
             assert isinstance(node, ast.MatchMapping)
             if node.rest is not None:
-                local_defs.setdefault(".".join(scope), set()).add(node.rest)
+                local_defs.setdefault(eval_scope, set()).add(node.rest)
         elif node_type is ast.Call:
             assert isinstance(node, ast.Call)
-            calls.append((".".join(scope), node.func))
+            calls.append((".".join(scope), eval_scope, node.func))
         for child in ast.iter_child_nodes(node):
-            walk_node(child)
+            walk_node(child, eval_scope)
 
-    walk_node(tree)
+    walk_node(tree, "")
     for current, names in local_defs.items():
         names -= globals_by_scope.get(current, set())
         names -= nonlocals_by_scope.get(current, set())
@@ -286,10 +298,10 @@ def python_sites(
             break
         seen_states.add(state)
     sites: Counter[tuple[str, str]] = Counter()
-    for caller_scope, func in calls:
-        name = api_name(func, caller_scope)
+    for census_scope, call_eval_scope, func in calls:
+        name = api_name(func, call_eval_scope)
         if name in APIS or (finite and name == "subprocess.run"):
-            sites[(caller_scope or "<module>", name)] += 1
+            sites[(census_scope or "<module>", name)] += 1
     return sites, functions
 
 
