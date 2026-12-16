@@ -14,14 +14,6 @@ from .review_feedback import FeedbackUnavailable, ReviewFeedback
 from .review_workspace import _digest, _generation, _record, _revision, _scope
 
 
-_ADO_VERDICT_VOTES: dict[str, int] = {
-    "APPROVED": 10,
-    "APPROVED_WITH_SUGGESTIONS": 5,
-    "NO_VOTE": 0,
-    "WAITING_FOR_AUTHOR": -5,
-    "CHANGES_REQUESTED": -10,
-    "REJECTED": -10,
-}
 _LEGACY_VERDICTS: frozenset[str] = frozenset({"APPROVED", "CHANGES_REQUESTED"})
 
 
@@ -127,12 +119,13 @@ def _expected_discussions(
             expected[thread_id]["lastUpdatedDate"] = actual[thread_id]["lastUpdatedDate"]
         else:
             expected[thread_id].pop("lastUpdatedDate", None)
+    from agent_worktrees.providers.azure_observation import identity as native_identity, property_value, thread_evidence
+    from agent_worktrees.providers.azure_owned_review import ADO_VERDICT_VOTES
     votes = Counter(
-        _ADO_VERDICT_VOTES[action["verdict"]]
+        ADO_VERDICT_VOTES[action["verdict"]]
         for action, state in zip(operation["intent"]["actions"], operation["actions"])
         if action["kind"] == "verdict" and state["state"] == "confirmed"
     )
-    from agent_worktrees.providers.azure_observation import identity as native_identity, property_value, thread_evidence
     raw = {thread.get("id"): thread for thread in raw_discussions}
     for identity, thread in actual.items():
         if identity in expected:
