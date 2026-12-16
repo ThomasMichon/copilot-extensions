@@ -66,9 +66,19 @@ def python_sites(
         compile(text, filename, "exec", dont_inherit=True)
         return Counter(), {}
     tree = ast.parse(text, filename=filename)
-    aliases: dict[str, str] = {}
+    scoped_aliases: dict[str, dict[str, str]] = {}
 
-    def api_name(value: ast.AST) -> str:
+    def resolve_alias(caller_scope: str, identifier: str) -> str:
+        prefix = caller_scope
+        while True:
+            bound = scoped_aliases.get(prefix)
+            if bound is not None and identifier in bound:
+                return bound[identifier]
+            if not prefix:
+                return identifier
+            prefix = prefix.rsplit(".", 1)[0] if "." in prefix else ""
+
+    def api_name(value: ast.AST, caller_scope: str = "") -> str:
         node_type = type(value)
         if node_type is ast.Attribute:
             assert isinstance(value, ast.Attribute)
@@ -85,7 +95,7 @@ def python_sites(
             return value.attr
         if node_type is ast.Name:
             assert isinstance(value, ast.Name)
-            return aliases.get(value.id, value.id)
+            return resolve_alias(caller_scope, value.id)
         if (
             node_type is ast.Call
             and isinstance(value, ast.Call)
@@ -96,7 +106,7 @@ def python_sites(
             return value.args[1].value
         return ""
 
-    assigns: list[ast.Assign] = []
+    assigns: list[tuple[str, ast.Assign]] = []
     calls: list[tuple[str, ast.expr]] = []
     functions: dict[str, ast.AST] = {}
     scope: list[str] = []
@@ -121,38 +131,48 @@ def python_sites(
             return
         if node_type is ast.ImportFrom:
             assert isinstance(node, ast.ImportFrom)
+            current = ".".join(scope)
             for alias in node.names:
                 if node.module == "uvicorn" and alias.name == "run":
-                    aliases[alias.asname or alias.name] = "uvicorn.run"
+                    scoped_aliases.setdefault(current, {})[alias.asname or alias.name] = "uvicorn.run"
                 elif alias.name in APIS:
-                    aliases[alias.asname or alias.name] = alias.name
+                    scoped_aliases.setdefault(current, {})[alias.asname or alias.name] = alias.name
             return
         if node_type is ast.Assign:
             assert isinstance(node, ast.Assign)
-            assigns.append(node)
+            assigns.append((".".join(scope), node))
         elif node_type is ast.Call:
             assert isinstance(node, ast.Call)
-            calls.append((".".join(scope) or "<module>", node.func))
+            calls.append((".".join(scope), node.func))
         for child in ast.iter_child_nodes(node):
             walk_node(child)
 
     walk_node(tree)
-    # Resolve chained aliases regardless of declaration order in one file.
-    changed = True
-    while changed and assigns:
-        changed = False
-        for assign in assigns:
-            name = api_name(assign.value)
+    def alias_state() -> tuple[tuple[str, tuple[tuple[str, str], ...]], ...]:
+        return tuple(
+            (key, tuple(sorted(mapping.items())))
+            for key, mapping in sorted(scoped_aliases.items())
+        )
+
+    # Resolve chained aliases per scope with guaranteed termination even on
+    # competing or cyclic assignments within the same scope.
+    seen_states = {alias_state()}
+    for _ in range(len(assigns)):
+        for assign_scope, assign in assigns:
+            name = api_name(assign.value, assign_scope)
             if name in APIS:
                 for target in assign.targets:
-                    if type(target) is ast.Name and aliases.get(target.id) != name:
-                        aliases[target.id] = name
-                        changed = True
+                    if type(target) is ast.Name:
+                        scoped_aliases.setdefault(assign_scope, {})[target.id] = name
+        state = alias_state()
+        if state in seen_states:
+            break
+        seen_states.add(state)
     sites: Counter[tuple[str, str]] = Counter()
     for caller_scope, func in calls:
-        name = api_name(func)
+        name = api_name(func, caller_scope)
         if name in APIS or (finite and name == "subprocess.run"):
-            sites[(caller_scope, name)] += 1
+            sites[(caller_scope or "<module>", name)] += 1
     return sites, functions
 
 

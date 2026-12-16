@@ -112,3 +112,43 @@ def test_only_declared_entrypoint_files_retain_function_asts(
         "services/example/src/entry.py": True,
         "services/example/src/other.py": False,
     }
+
+
+def test_competing_and_cyclic_alias_assignments_terminate_and_classify(
+    tmp_path: Path,
+) -> None:
+    _write_repo(tmp_path, {
+        "services/example/src/service.py": (
+            "import os, subprocess\n"
+            "launch = subprocess.Popen\n"
+            "launch = os.fork\n"
+            "first = subprocess.Popen\n"
+            "second = os.fork\n"
+            "first = second\n"
+            "second = first\n"
+            "def go(argv):\n"
+            "    launch(argv)\n"
+            "    first(argv)\n"
+        ),
+    })
+    problems = GUARD.verify(tmp_path)
+    assert any("::go::fork: unclassified" in problem for problem in problems)
+
+
+def test_reused_local_alias_names_across_functions_stay_scoped_and_terminate(
+    tmp_path: Path,
+) -> None:
+    _write_repo(tmp_path, {
+        "services/example/src/service.py": (
+            "import os, subprocess\n"
+            "def first(argv):\n"
+            "    launch = subprocess.Popen\n"
+            "    return launch(argv)\n"
+            "def second():\n"
+            "    launch = os.fork\n"
+            "    return launch()\n"
+        ),
+    })
+    problems = GUARD.verify(tmp_path)
+    assert any("::first::Popen: unclassified" in problem for problem in problems)
+    assert any("::second::fork: unclassified" in problem for problem in problems)
