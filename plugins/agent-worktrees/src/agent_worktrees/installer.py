@@ -571,7 +571,8 @@ def _binstub_owner(repo_dir: str | Path | None = None) -> dict[str, str]:
             raise BinstubOwnershipError(
                 "validated installation context omitted command ownership identity"
             )
-    return owner
+    from .project_command_migration import annotate_promoted_owner
+    return annotate_promoted_owner(owner)
 
 
 def _project_identity(project: str, repo_dir: str | Path | None = None) -> dict[str, str]:
@@ -860,6 +861,8 @@ def _project_binstub_context(
         if not transfer:
             raise
         receipt = None
+    if not transfer:
+        migration.annotate_promoted_owner(owner, receipt)
     if admitted is None:
         admitted = (
             migration.admit_transfer(project) if transfer

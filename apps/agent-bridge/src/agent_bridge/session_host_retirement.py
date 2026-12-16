@@ -47,6 +47,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import math
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
 # Six attempts, 30 s apart at first and doubling: about 15 minutes in all.
 _RETRY_BASE_S = 30.0
 _RETRY_ATTEMPTS = 6
+_ABSENT = object()
 
 
 @dataclass
@@ -321,6 +323,141 @@ class _RemoteRetirementMixin:
         reserve_retiring_target(self, current)
         self._stop_retiring_handles(rec, current)
         return True
+
+    def _superseded_launch_map(self) -> dict[str, Any]:
+        table = vars(self).get("_superseded_launches")
+        if not isinstance(table, dict):
+            table = vars(self).setdefault("_superseded_launches", {})
+        return cast("dict[str, Any]", table)
+
+    def _note_superseded_launch(self, session_id: str, baseline: Any) -> None:
+        """Retain the pre-supersession baseline when the refused op targeted it.
+
+        A stale operation targeting an older launch (e.g. a background
+        retirement finishing an old launch after a replacement was locally
+        registered) must not overwrite or poison the replacement's baseline.
+        """
+        self = cast("SessionManager", self)
+        local_baseline = getattr(self._host_index, "local_baseline", None)
+        if callable(local_baseline):
+            known = local_baseline(session_id)
+            if known is not None and (
+                baseline is None
+                or launch_identity(baseline) != launch_identity(known)
+                or is_retiring(baseline) != is_retiring(known)
+            ):
+                return
+        self._superseded_launch_map().setdefault(
+            session_id, _ABSENT if baseline is None else baseline,
+        )
+
+    def _clear_superseded_launch(self, session_id: str) -> None:
+        """Clear superseded lifecycle state once this daemon legitimately owns ``session_id``."""
+        table = vars(self).get("_superseded_launches")
+        if isinstance(table, dict):
+            table.pop(session_id, None)
+
+    def _note_adopted_launch(self, rec: Any) -> None:
+        """Record a launch this daemon legitimately reattached or registered."""
+        self = cast("SessionManager", self)
+        sid = getattr(rec, "session_id", None)
+        if not isinstance(sid, str) or not sid:
+            return
+        setter = getattr(self._host_index, "set_local_baseline", None)
+        if callable(setter):
+            setter(rec)
+        self._clear_superseded_launch(sid)
+
+    async def _recover_dead_owner_claim(self, session_id: str, expected: Any) -> Any:
+        """Recover a dead predecessor's unchanged claim via the index writer."""
+        self = cast("SessionManager", self)
+        from single_instance_lease import AlreadyRunningError
+        from .session_host.host_index import ClaimConflict, HostIndexFenceError
+        from .session_host.host_inventory import HostInventoryError
+        from .session_host.index_writer import IndexJob, run_index_job
+        from .session_host_launch_fence import LaunchFencePendingError
+
+        index = self._host_index
+        owner = getattr(self, "_generation_id", "") or ""
+        if index is None or not owner or not callable(getattr(index, "recover_dead_claim", None)):
+            self._note_superseded_launch(session_id, expected)
+            raise LaunchFencePendingError(session_id, "superseded", standing=expected)
+        try:
+            claimed = await run_index_job(
+                IndexJob(
+                    index, "recover_dead_claim", (session_id,),
+                    {"generation": owner, "owner_pid": os.getpid(), "expected": expected},
+                ),
+                f"Session Host dead-owner claim recovery for {session_id}",
+            )
+        except ClaimConflict:
+            self._note_superseded_launch(session_id, expected)
+            raise LaunchFencePendingError(session_id, "superseded", standing=expected) from None
+        except HostInventoryError as exc:
+            if "changed before claim" in str(exc):
+                self._note_superseded_launch(session_id, expected)
+                raise LaunchFencePendingError(
+                    session_id, "superseded", standing=index.get(session_id),
+                ) from None
+            raise LaunchFencePendingError(session_id, "read") from None
+        except KeyError:
+            return None
+        except (HostIndexFenceError, AlreadyRunningError, OSError):
+            raise LaunchFencePendingError(session_id, "lock") from None
+        return claimed
+
+    async def _admit_lifecycle_launch(self, session_id: str, *, strict: bool = True) -> Any:
+        """Strictly read ``session_id``'s launch before an idle reap or explicit end.
+
+        When ``strict`` is ``True`` (idle reap and explicit end), reads the
+        durable index under its cross-process lock rather than trusting this
+        daemon's in-memory cache (:meth:`HostIndex.get`). An unreadable or
+        locked index raises :class:`LaunchFencePendingError` so the session,
+        handles and target locks stay retained and no far-side stop is sent.
+        Compares against this instance's per-session baseline (retained
+        independently of whole-file cache refreshes from unrelated sessions'
+        admissions) so re-adopted, replaced, or foreign-claimed Hosts stay
+        refused from the first attempt across retries. An unchanged claim still
+        held by a dead predecessor (e.g. a dormant session skipped on startup
+        after an unclean restart) is recovered through :meth:`HostIndex.claim`;
+        a live foreign owner raises :class:`LaunchFencePendingError`.
+        """
+        self = cast("SessionManager", self)
+        from .session_host_launch_fence import LaunchFencePendingError
+
+        index = self._host_index
+        if index is None:
+            return None
+        if not strict:
+            return index.get(session_id)
+        superseded = self._superseded_launch_map()
+        local_baseline = getattr(index, "local_baseline", None)
+        known = local_baseline(session_id) if callable(local_baseline) else index.get(session_id)
+        baseline = superseded[session_id] if session_id in superseded else known
+        current = await self._admitted_record_off_loop(session_id)
+        if current is None:
+            superseded.pop(session_id, None)
+            return None
+        if baseline is _ABSENT:
+            raise LaunchFencePendingError(session_id, "superseded", standing=current)
+        if baseline is not None and (
+            launch_identity(current) != launch_identity(baseline)
+            or (is_retiring(baseline) and not is_retiring(current))
+        ):
+            superseded[session_id] = baseline
+            raise LaunchFencePendingError(session_id, "superseded", standing=current)
+        owner = getattr(self, "_generation_id", "") or ""
+        if current.owner_generation and current.owner_generation != owner:
+            if baseline is None or current.owner_generation != baseline.owner_generation:
+                superseded.setdefault(session_id, _ABSENT if baseline is None else baseline)
+                raise LaunchFencePendingError(session_id, "superseded", standing=current)
+            recovered = await self._recover_dead_owner_claim(session_id, current)
+            if recovered is None:
+                superseded.pop(session_id, None)
+                return None
+            superseded.pop(session_id, None)
+            return recovered
+        return current
 
     def _stop_retiring_handles(self, rec: Any, current: Any) -> None:
         """Tear down this daemon's forward and relays for ``rec``'s retiring launch.

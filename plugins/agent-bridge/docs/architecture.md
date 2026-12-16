@@ -1618,15 +1618,17 @@ of a record with no adoptable session. Under the launch fence the reap marks the
 record `retiring`, then runs the stop in the background. It retires the record only on
 `gone`, by the same compare-and-set, and releases the session's container and
 CodeSpace locks only when no other launch is indexed. Before each stop, from
-the heartbeat or from a resume finishing the retirement, it reads the record
-strictly from the durable index, not this daemon's cache: a re-adoption of the
-same far-side Host by any writer cancels the stop, with no teardown or
-retirement (a resume then stays pending and the next one reattaches), and an
-unreadable index leaves the attempt pending. A recovered record keeps its
-launch's nonce, PIDs and creation time, so the stop treats the same launch
-without the `retiring` marker as re-adopted, and the index's commit-time fence
-refuses any replacement that clears a committed marker. The fence also
-refuses to delete a `retiring` record without a verified stop. A recovery
+the heartbeat, a resume finishing the retirement, an idle reap
+(`stop_session(..., reap_host=True)`), or an explicit `end_session`, it reads
+the record strictly from the durable index, not this daemon's cache: a
+re-adoption of the same far-side Host by any writer cancels the stop, with no
+teardown or retirement (a resume then stays pending and the next one
+reattaches), and an unreadable index leaves the attempt pending. A recovered
+record keeps its launch's nonce, PIDs and creation time, so both the stop and
+the index's commit-time fence treat the same launch without the `retiring`
+marker as re-adopted, and the fence refuses any replacement that clears a
+committed marker. The fence also refuses to delete a `retiring` record without
+a verified stop. A recovery
 that finds no authority file has not proved exit, so if another writer marks
 the launch during that inspection, the record and its target locks stay for
 the retirement. A pending, failed or
