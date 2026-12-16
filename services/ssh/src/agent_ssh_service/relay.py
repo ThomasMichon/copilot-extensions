@@ -119,12 +119,18 @@ def authorization(rows: list[Document]) -> bytes:
     return "".join(lines).encode("ascii")
 
 
-def native_config(selected: Document, root: Path) -> bytes:
+def _render_native_config(
+    selected: Document, root: Path, *, loopback_permits: bool,
+) -> bytes:
     def quoted(path: str | Path) -> str:
         text = str(path)
         check(not any(char in text for char in '"%\r\n'), "invalid-native-relay-path")
         return '"' + text + '"'
 
+    permits = (
+        ("PermitListen 127.0.0.1:*", "PermitOpen 127.0.0.1:*")
+        if loopback_permits else ()
+    )
     return ("\n".join((
         "# agent-ssh-service native forward-only relay v1",
         "Port " + str(selected["port"]),
@@ -140,13 +146,21 @@ def native_config(selected: Document, root: Path) -> bytes:
         "HostbasedAuthentication no", "GSSAPIAuthentication no", "UsePAM no",
         "PermitRootLogin no", "PermitEmptyPasswords no", "StrictModes yes",
         "AllowTcpForwarding yes", "GatewayPorts no",
-        "PermitListen 127.0.0.1:*", "PermitOpen 127.0.0.1:*",
+        *permits,
         "AllowStreamLocalForwarding no", "AllowAgentForwarding no",
         "X11Forwarding no", "PermitTunnel no", "PermitTTY no",
         "PermitUserEnvironment no", "PermitUserRC no", "MaxSessions 0",
         "UseDNS no", "LoginGraceTime 30", "MaxAuthTries 3",
         "MaxStartups 8:30:16", "LogLevel VERBOSE", "",
     ))).encode("utf-8")
+
+
+def native_config(selected: Document, root: Path) -> bytes:
+    return _render_native_config(selected, root, loopback_permits=True)
+
+
+def _legacy_native_config(selected: Document, root: Path) -> bytes:
+    return _render_native_config(selected, root, loopback_permits=False)
 
 
 def verify_host_pin(derived: str, expected: str) -> None:
@@ -224,7 +238,11 @@ class NativeRelay:
         self.configuration = content
         config = self.root / "sshd_config"
         if config.exists():
-            check(config.read_bytes() == content, "native-relay-config-drift")
+            existing = config.read_bytes()
+            if existing == _legacy_native_config(selected, self.root):
+                write(config, content)
+            else:
+                check(existing == content, "native-relay-config-drift")
         else:
             write(config, content)
         result = run_caller_owned(

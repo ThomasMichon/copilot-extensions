@@ -8,7 +8,13 @@ from typing import TYPE_CHECKING
 from agent_ssh_service.config import Document, ServiceConfig, SSHServiceError, canonical, decode
 from agent_ssh_service.gateway import SSHService
 from agent_ssh_service.hosting import registered_lifetime
-from agent_ssh_service.relay import authorization, native_config, verify_host_pin
+from agent_ssh_service.relay import (
+    NativeRelay,
+    _legacy_native_config,
+    authorization,
+    native_config,
+    verify_host_pin,
+)
 from agent_ssh_service.store import DirectoryStore
 
 if TYPE_CHECKING:
@@ -190,6 +196,68 @@ def test_authorization_omits_port_forwarding_when_both_directions_disabled() -> 
         "reverse_port": None, "relay_public_key": key(30),
     }]).decode().splitlines()
     assert lines == [f'restrict,command="/bin/false" {key(30)}']
+
+
+def test_prepare_migrates_exact_legacy_sshd_config_and_rejects_unrelated_edits(
+    config: ServiceConfig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import sys
+    import agent_ssh_service.relay as relay_mod
+    import agent_procutil.owned_process as owned_mod
+    from types import SimpleNamespace
+
+    selected = ServiceConfig.from_dict(relay_document(config))
+    store = DirectoryStore(selected)
+    store.enroll("principal-worker-a", join(0))
+    relay_spec = selected.to_dict()["relay"]
+    host_key = Path(relay_spec["host_key_file"])
+    host_key.write_text("fixture-key", encoding="ascii")
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "geteuid", lambda: 1000, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "pwd",
+        SimpleNamespace(getpwuid=lambda _uid: SimpleNamespace(pw_name="owner", pw_dir="/tmp")),
+    )
+    monkeypatch.setattr(relay_mod, "private", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        relay_mod,
+        "write",
+        lambda path, content: Path(path).write_bytes(content),
+    )
+
+    def fake_run(argv: list[str], **_kwargs: object) -> SimpleNamespace:
+        if argv[0] == relay_spec["ssh_keygen"]:
+            return SimpleNamespace(returncode=0, stdout=relay_spec["host_public_key"] + "\n")
+        return SimpleNamespace(returncode=0, stdout="")
+
+    monkeypatch.setattr(owned_mod, "run_caller_owned", fake_run)
+
+    # Simulate an existing bidirectional deployment upgraded from prior generated artifacts.
+    relay = NativeRelay(store)
+    relay.root.mkdir(mode=0o700, exist_ok=True)
+    owner = canonical({
+        "schema": "agent-ssh.native-relay", "version": 1,
+        **{name: store.config.authority[name] for name in (
+            "fleet", "gateway", "slot", "controller",
+        )}, "relay": relay_spec,
+    })
+    (relay.root / "owner.json").write_bytes(owner)
+    legacy = _legacy_native_config(relay_spec, relay.root)
+    assert b"PermitListen 127.0.0.1:*" not in legacy
+    (relay.root / "sshd_config").write_bytes(legacy)
+
+    relay.prepare()
+    migrated = (relay.root / "sshd_config").read_bytes()
+    assert migrated == native_config(relay_spec, relay.root)
+    assert b"PermitListen 127.0.0.1:*\nPermitOpen 127.0.0.1:*\n" in migrated
+
+    # Unrelated hand edits must still be refused as drift.
+    (relay.root / "sshd_config").write_bytes(legacy + b"# hand-edit\n")
+    with pytest.raises(SSHServiceError, match="native-relay-config-drift"):
+        relay.prepare()
 
 
 def test_native_policy_cannot_change_under_the_same_config_revision(config: ServiceConfig) -> None:
