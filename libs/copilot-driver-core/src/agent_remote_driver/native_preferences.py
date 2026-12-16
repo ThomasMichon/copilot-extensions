@@ -487,11 +487,13 @@ async def spawn_native_direct(
 ) -> tuple[Any, dict[str, Any]]:
     """Create a declared direct child and reap only this child on any refusal."""
     snapshot = validate_native_launch(declaration, argv, env, cwd)
+    spawn_argv = [str(snapshot.declared_image), *argv[1:]]
+    spawn_cwd = str(snapshot.workspace)
     child: Any = None
     try:
-        child = await spawn(argv, cwd, snapshot.normalized_env)
+        child = await spawn(spawn_argv, spawn_cwd, snapshot.normalized_env)
         receipt = build_native_receipt(
-            child, declaration, argv, snapshot.normalized_env, cwd, snapshot=snapshot,
+            child, declaration, spawn_argv, snapshot.normalized_env, spawn_cwd, snapshot=snapshot,
         )
         return child, receipt
     except BaseException:

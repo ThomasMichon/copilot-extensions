@@ -441,6 +441,82 @@ async def test_windows_executable_replacement_during_spawn_refuses_and_reaps(
     assert len(spawned) == 1 and spawned[0].returncode is not None
 
 
+@pytest.mark.skipif(_UNSUPPORTED_OS, reason="Native preference authority supports Windows and Linux only")
+@pytest.mark.asyncio
+async def test_spawn_uses_captured_resolved_workspace_even_if_symlink_retargets(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    real_ws = tmp_path / "real-workspace"
+    real_ws.mkdir()
+    other_ws = tmp_path / "retargeted-workspace"
+    other_ws.mkdir()
+    link_ws = tmp_path / "link-workspace"
+    link_ws.mkdir()
+    target_copilot = _write_settings(
+        tmp_path / "target-copilot", {"model": "ws-model", "effortLevel": "medium"},
+    )
+    executable = str(Path(sys.executable).resolve())
+    platform = "windows" if sys.platform == "win32" else "linux"
+    current_target = real_ws
+    original_resolve = Path.resolve
+
+    def resolving(self: Path, strict: bool = False) -> Path:
+        if self == link_ws:
+            return current_target
+        return original_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", resolving)
+    seen_cwd: list[str | None] = []
+    seen_argv: list[list[str]] = []
+
+    async def recording_spawn(
+        argv: list[str], cwd: str | None, env: dict[str, str] | None,
+    ) -> SimpleNamespace:
+        nonlocal current_target
+        current_target = other_ws
+        seen_argv.append(argv)
+        seen_cwd.append(cwd)
+        return SimpleNamespace(pid=777)
+
+    if platform == "windows":
+        monkeypatch.setattr(
+            n, "_observe_windows_child",
+            lambda _c, _d, _id, _e, ws: (
+                "12345",
+                {
+                    "user": "a" * 64, "home": "b" * 64,
+                    "settings": n._path_hash(target_copilot), "cwd": n._path_hash(ws),
+                },
+            ),
+        )
+    else:
+        monkeypatch.setattr(
+            n, "_observe_linux_child",
+            lambda _c, _d, _id, _e, ws: (
+                "12345",
+                {
+                    "uid": 1000, "namespace": "a" * 64, "home": "b" * 64,
+                    "settings": n._path_hash(target_copilot), "cwd": n._path_hash(ws),
+                },
+            ),
+        )
+
+    declaration = n.NativePreferenceDeclaration(
+        platform=platform, space="native-space", user="user", executable=executable,
+    )
+    _child, receipt = await n.spawn_native_direct(
+        declaration,
+        [executable, "--flag"],
+        str(link_ws),
+        {"COPILOT_HOME": str(target_copilot)},
+        recording_spawn,
+    )
+    assert seen_cwd == [str(real_ws)]
+    assert seen_argv == [[executable, "--flag"]]
+    assert receipt["authority"]["space"]["cwd"] == n._path_hash(real_ws)
+    assert receipt["authority"]["space"]["cwd"] != n._path_hash(other_ws)
+
+
 def test_linux_native_adapter_binds_uid_namespace_and_executable_identity(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
