@@ -316,6 +316,8 @@ def validate(
     try:
         primary = loaded[spec.primary]
         packet = primary[1]
+        if not isinstance(packet, dict):
+            raise ValueError(f"{spec.label} packet must be a JSON object")
         probes = packet.get("checked_probes")
         if not isinstance(probes, dict) or any(
             type(name) is not str or type(count) is not int

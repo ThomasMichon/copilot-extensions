@@ -11,4 +11,6 @@ from test_bridge_http52_probe_selection import (
     as test_probe_count_json_types_cannot_impersonate_integer_evidence,
     test_export_validation_rejects_coerced_probe_counts
     as test_export_validation_rejects_coerced_probe_counts,
+    test_nonobject_packet_is_reported_without_aborting_registry_validation
+    as test_nonobject_packet_is_reported_without_aborting_registry_validation,
 )

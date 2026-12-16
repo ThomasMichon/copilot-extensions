@@ -96,16 +96,18 @@ The synthetic original-checkpoint test pins the complete original probe-map
 digest, not merely the replaced timeout entry, so it remains meaningful after
 the on-disk primary is recaptured. The original required CI unit manifest and
 manual historical guard selection did not include this new tools test.
-The fourteen synthetic cases are now re-exported under `tools/promotion_unit_tests/`
+The seventeen synthetic cases are now re-exported under `tools/promotion_unit_tests/`
 for the existing required unit runner and its coverage/effect contract. The
 on-disk packet is release-excluded input, so its read is not admitted there.
-The manual capture job explicitly executes all fifteen cases, including that
+The manual capture job explicitly executes all eighteen cases, including that
 on-disk comparison, under a two-minute step bound after recapturing the primary.
 No unsupported standalone PR pytest step, widened release scope, new job,
 matrix, secret, privilege or full-capture completion claim is introduced.
 Eight cases reject boolean, float, null and string probe counts through both
 registry validation and export/materialization. The exact-type check belongs
 to the shared packet validator, so no publication path bypasses it.
+Three more cases ensure a null, array or string packet reports a validation
+error rather than aborting the registry check.
 
 The required whole-file typing ratchet also exposed legacy untyped helpers in
 the touched cache/contract test modules. Explicit fixture/callback annotations,
@@ -129,7 +131,7 @@ satisfy those witnesses. The affected selection still passes 175 cases in
 The final cache/contract selection passes 138 cases in 16.93 seconds, including
 an explicit identity check for Bridge's supported protocol facade and all ten
 Driver-owned reexports. Probe counts require exact JSON integer types; the
-fifteen local checkpoint cases pass, and the fourteen synthetic cases are selected
+eighteen local checkpoint cases pass, and the seventeen synthetic cases are selected
 by the required unit export. All seven touched Python files pass strict Linux
 and Windows type targets.
 

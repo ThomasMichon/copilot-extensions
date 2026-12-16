@@ -88,3 +88,10 @@ def test_export_validation_rejects_coerced_probe_counts(count: object) -> None:
         with patch.object(common, "safe", return_value=target):
             with pytest.raises(ValueError, match="invalid checked-probe JSON types"):
                 evidence.validate_outputs(Path("."), snapshot, outputs)
+
+
+@pytest.mark.parametrize("packet", [None, [], "not-a-packet"])
+def test_nonobject_packet_is_reported_without_aborting_registry_validation(packet: object) -> None:
+    errors: list[str] = []
+    evidence.validate(Path("."), {}, {evidence.PRIMARY: ("unused", packet)}, errors)
+    assert errors == ["HTTP-52 execution closure: HTTP-52 packet must be a JSON object"]
