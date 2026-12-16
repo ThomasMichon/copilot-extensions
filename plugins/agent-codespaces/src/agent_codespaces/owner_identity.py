@@ -11,10 +11,14 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 import json
+import logging
 import os
 from pathlib import Path
 import tempfile
 from typing import Any
+
+log = logging.getLogger("agent-codespaces")
+_last_barrier: str | None = None
 
 
 def beacon_identity(raw: dict) -> str | None:
@@ -210,17 +214,48 @@ def retain_legacy_exclusion(recorded: Any) -> None:
         _write_exclusions([*entries, entry])
 
 
+def _barrier_message(root: Path, error: Exception) -> str:
+    return (
+        f"Connection Owner runtime directory {root} failed ownership/barrier "
+        f"validation ({error}); ensure the current user owns it with private "
+        "permissions, then restart the owner"
+    )
+
+
+def runtime_barrier_issue() -> str | None:
+    """Read-only readiness check for the durable work barrier; never creates or prunes."""
+    from . import connection_owner as owner
+
+    root = Path(owner.RUNTIME_DIR)
+    if not os.path.lexists(root):
+        return None
+    try:
+        _read_exclusions()
+    except (OSError, ValueError) as exc:
+        return _barrier_message(root, exc)
+    return None
+
+
 def legacy_work_blocked() -> bool:
     """Retire only positively settled native births; caller holds registry lock.
 
     The separate durable record is never withdrawn with a process's beacon.
-    Unknown evidence or an unconfirmed prune leaves work excluded, not startup.
+    Unknown evidence or an unconfirmed prune leaves work excluded, not startup;
+    each distinct barrier failure is logged once so a blocked owner is visible.
     """
+    global _last_barrier
+    from . import connection_owner as owner
+
     try:
         entries = _read_exclusions()
         remaining = [entry for entry in entries if predecessor_still_running(entry)]
         if remaining != entries:
             _write_exclusions(remaining)
-        return bool(remaining)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        message = _barrier_message(Path(owner.RUNTIME_DIR), exc)
+        if message != _last_barrier:
+            _last_barrier = message
+            log.warning("%s", message)
         return True
+    _last_barrier = None
+    return bool(remaining)

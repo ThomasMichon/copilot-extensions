@@ -8,6 +8,7 @@ import types
 import json
 import hashlib
 import importlib.util
+import logging
 import os
 import shutil
 import time
@@ -521,6 +522,41 @@ def test_uncertain_durable_barrier_blocks_only_work_and_survives_beacon_clear(
     assert path.read_bytes() == before
     with owner._owner_lock():
         assert identity.legacy_work_blocked()
+
+
+def test_foreign_owned_runtime_barrier_stays_fail_closed_and_warns_once(
+    tmp_path, monkeypatch, caplog,
+):
+    from agent_procutil import _daemon_instance_store as store
+    from agent_codespaces import owner_identity as identity
+
+    monkeypatch.setattr(owner, "RUNTIME_DIR", tmp_path)
+    monkeypatch.setattr(identity, "_last_barrier", None)
+    plain, foreign = store._plain, [True]
+
+    def checked(path, **kwargs):
+        if foreign[0]:
+            raise OSError("daemon instance path has a foreign owner")
+        return plain(path, **kwargs)
+
+    def warnings():
+        return [
+            record.getMessage() for record in caplog.records
+            if record.name == "agent-codespaces" and record.levelno == logging.WARNING
+        ]
+
+    monkeypatch.setattr(store, "_plain", checked)
+    caplog.set_level(logging.WARNING, logger="agent-codespaces")
+    assert identity.legacy_work_blocked()
+    assert identity.legacy_work_blocked()
+    assert len(warnings()) == 1
+    assert str(tmp_path) in warnings()[0]
+    assert "foreign owner" in warnings()[0]
+    foreign[0] = False
+    assert not identity.legacy_work_blocked()
+    foreign[0] = True
+    assert identity.legacy_work_blocked()
+    assert len(warnings()) == 2
 
 
 @pytest.mark.portfolio_tier("T2")

@@ -1,0 +1,9 @@
+{
+  "comment": "Surface Connection Owner runtime-directory ownership/barrier errors in logs and installer-readiness",
+  "changes": [
+    {
+      "plugin": "agent-codespaces",
+      "type": "patch"
+    }
+  ]
+}

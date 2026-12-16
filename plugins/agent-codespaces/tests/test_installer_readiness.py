@@ -1,16 +1,30 @@
 from __future__ import annotations
 
 import json
+import os
 from types import SimpleNamespace
 from pathlib import Path
 
+import pytest
+
 from agent_codespaces import __main__ as cli
+from agent_codespaces import connection_owner
 from agent_codespaces.config import (
     CodespacesConfig,
+    ConnectionOwnerConfig,
     CredentialsConfig,
     CredentialSourceConfig,
 )
 from agent_codespaces.installer_readiness import emit, evaluate
+from agent_codespaces.owner_identity import runtime_barrier_issue
+
+
+@pytest.fixture(autouse=True)
+def runtime_dir(monkeypatch, tmp_path):
+    """Keep readiness hermetic from the host's real owner runtime directory."""
+    runtime = tmp_path / "runtime"
+    monkeypatch.setattr(connection_owner, "RUNTIME_DIR", runtime)
+    return runtime
 
 
 def _provider_reports(*, plugin_findings=(), active_configs=(), config_d_findings=()):
@@ -243,3 +257,75 @@ def test_stale_pointer_for_active_declaration_does_not_block_readiness(
     assert result["state"] == "ready"
     assert owner in result["detail"]
     assert "missing-target" in result["detail"]
+
+
+def _unconfigured_cli(monkeypatch):
+    monkeypatch.setattr(cli, "_gh_auth_preflight", lambda: [])
+    monkeypatch.setattr(cli, "scan_config_providers", _provider_reports)
+    monkeypatch.setattr(cli, "load_merged_config", lambda **_: CodespacesConfig())
+    monkeypatch.setattr(cli, "load_adopted_repos", lambda: [])
+
+
+def test_missing_runtime_dir_is_not_a_barrier_and_is_not_created(
+    monkeypatch, capsys, runtime_dir,
+):
+    _unconfigured_cli(monkeypatch)
+
+    assert runtime_barrier_issue() is None
+    assert cli._cmd_installer_readiness() == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "configuration-empty"
+    assert not os.path.lexists(runtime_dir)
+
+
+def test_foreign_owned_runtime_dir_fails_readiness(monkeypatch, capsys, runtime_dir):
+    from agent_procutil import _daemon_instance_store as store
+
+    def foreign(path, **_):
+        raise OSError("daemon instance path has a foreign owner")
+
+    runtime_dir.mkdir()
+    monkeypatch.setattr(store, "_plain", foreign)
+    _unconfigured_cli(monkeypatch)
+
+    assert cli._cmd_installer_readiness() == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "failed"
+    assert str(runtime_dir) in result["detail"]
+    assert "foreign owner" in result["detail"]
+
+
+def test_corrupt_legacy_exclusion_evidence_fails_readiness(
+    monkeypatch, capsys, runtime_dir,
+):
+    runtime_dir.mkdir(mode=0o700)
+    evidence = runtime_dir / "connection-owner.predecessors.json"
+    evidence.write_bytes(b"{")
+    evidence.chmod(0o600)
+    _unconfigured_cli(monkeypatch)
+
+    assert cli._cmd_installer_readiness() == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "failed"
+    assert str(runtime_dir) in result["detail"]
+    assert "Expecting property name" in result["detail"]
+
+
+def test_disabled_connection_owner_ignores_broken_runtime_barrier(
+    monkeypatch, capsys, runtime_dir,
+):
+    runtime_dir.mkdir(mode=0o700)
+    evidence = runtime_dir / "connection-owner.predecessors.json"
+    evidence.write_bytes(b"{")
+    evidence.chmod(0o600)
+    _unconfigured_cli(monkeypatch)
+    monkeypatch.setattr(
+        cli,
+        "load_merged_config",
+        lambda **_: CodespacesConfig(
+            connection_owner=ConnectionOwnerConfig(enabled=False),
+        ),
+    )
+
+    assert runtime_barrier_issue() is not None
+    assert cli._cmd_installer_readiness() == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "configuration-empty"
