@@ -1099,6 +1099,28 @@ def test_setup_provider_identity_refuses_invalid_pid_before_queries_or_effects(
     assert not (record.parent / "launch-attempts").exists()
 
 
+def test_headed_prepare_strips_inherited_daemon_instance_environment(
+    record: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_procutil.daemon_instances import INSTANCE_ENV, REGISTRY_ENV
+    from agent_remote_driver.headed import launcher, receipt
+
+    monkeypatch.setenv(INSTANCE_ENV, "a" * 32)
+    monkeypatch.setenv(REGISTRY_ENV, str(tmp_path / "foreign-registry"))
+    monkeypatch.setenv("KEEP_HEADED_CALLER_VAR", "preserved")
+    monkeypatch.setattr(
+        launcher, "prepare_headed_command",
+        lambda argv, **_kwargs: ["physical-python", "retained-core", *argv],
+    )
+    reply = native.prepare(record, ["copilot", "--model", "auto"], seed_id=None, headed=True)
+    env = reply["environment"]
+    assert all(key.upper() != INSTANCE_ENV for key in env)
+    assert all(key.upper() != REGISTRY_ENV for key in env)
+    assert env["KEEP_HEADED_CALLER_VAR"] == "preserved"
+    assert len(env[receipt.NONCE_ENV]) == 64
+
+
+
 @pytest.mark.parametrize("birth", [None, ""])
 def test_setup_refuses_unavailable_provider_identity_before_any_effects(record: Path, monkeypatch: pytest.MonkeyPatch, birth: Any) -> None:
     seed = seeds.stage(record, kind="new", text="unclaimed")
