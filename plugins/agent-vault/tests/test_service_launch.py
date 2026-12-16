@@ -177,6 +177,69 @@ def test_delayed_start_service_acquirer_rechecks_readiness_without_spawning(
     assert spawns == []
 
 
+def test_slow_start_preserves_pending_ownership_across_caller_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _SlowChild:
+        pid = os.getpid()
+
+        def poll(self) -> None:
+            return None
+
+    spawns: list[list[str]] = []
+
+    def fake_spawn(args: Sequence[str]) -> _SlowChild:
+        spawns.append(list(args))
+        return _SlowChild()
+
+    monkeypatch.setattr(launch, "spawn_service", fake_spawn)
+
+    # First caller's readiness poll expires while the spawned child is still booting.
+    monkeypatch.setattr(cli, "_startup_ping", lambda: None)
+    assert cli.start_service(0) is False
+    assert spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
+    assert (tmp_path / "startup-pending.json").is_file()
+
+    # Second caller arrives before the slow child publishes its endpoint, must not
+    # spawn a duplicate, and succeeds once the slow child becomes ready during wait.
+    second_polls: Iterator[dict[str, bool] | None] = iter(
+        (None, None, {"ok": True, "accepting_work": True}),
+    )
+    monkeypatch.setattr(
+        cli, "_startup_ping",
+        lambda: next(second_polls, {"ok": True, "accepting_work": True}),
+    )
+    assert cli.ensure_service(0) is True
+    assert len(spawns) == 1
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
+def test_dead_pending_start_record_is_cleared_so_next_caller_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    (tmp_path / "startup-pending.json").write_text(
+        json.dumps({"pid": os.getpid(), "birth": "stale-nonmatching-birth"}),
+        encoding="utf-8",
+    )
+
+    spawns: list[list[str]] = []
+    monkeypatch.setattr(launch, "spawn_service", lambda args: spawns.append(list(args)))
+    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": True} if spawns else None)
+
+    assert cli.start_service(0) is True
+    assert spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
 def test_concurrent_ensure_service_serializes_through_startup_lock(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:

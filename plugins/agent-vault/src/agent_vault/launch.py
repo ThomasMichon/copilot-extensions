@@ -9,6 +9,7 @@ from __future__ import annotations
 from agent_procutil.daemon_instances import DaemonInstanceSpec
 
 import contextlib
+import json
 import os
 import subprocess
 import sys
@@ -41,6 +42,80 @@ _PATH_OVERRIDES = (
 
 _STARTUP_LOCK_WAIT_SECONDS = 10.0
 _STARTUP_LOCK_POLL_SECONDS = 0.05
+_PENDING_START_FILE = "startup-pending.json"
+
+
+def _pending_start_path(root: Path) -> Path:
+    return root / _PENDING_START_FILE
+
+
+def _clear_pending_start(root: Path) -> None:
+    try:
+        _pending_start_path(root).unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def _read_pending_start(root: Path) -> tuple[int, str] | None:
+    path = _pending_start_path(root)
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        raw = path.read_bytes()
+        if len(raw) > 4096:
+            return None
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid, birth = data.get("pid"), data.get("birth")
+    if type(pid) is not int or pid <= 0 or not isinstance(birth, str) or not birth:
+        return None
+    return pid, birth
+
+
+def _write_pending_start(root: Path, pid: int, birth: str) -> None:
+    path = _pending_start_path(root)
+    payload = json.dumps({"pid": pid, "birth": birth}, ensure_ascii=True).encode("utf-8")
+    tmp = root / f".{_PENDING_START_FILE}.{os.getpid()}.tmp"
+    try:
+        tmp.write_bytes(payload)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _process_identity(process: object) -> tuple[int, str] | None:
+    from agent_procutil._daemon_instance_identity import birth_identity, created_process_identity
+
+    observed = created_process_identity(process)
+    if observed is not None:
+        return int(observed[0]), str(observed[1])
+    pid = getattr(process, "pid", None)
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        return pid, str(birth_identity(pid))
+    except (OSError, ValueError):
+        return None
+
+
+def _pending_start_live(root: Path) -> bool:
+    from agent_procutil._daemon_instance_identity import identity_state
+
+    pending = _read_pending_start(root)
+    if pending is None:
+        return False
+    if identity_state(pending[0], pending[1]) == "matching":
+        return True
+    _clear_pending_start(root)
+    return False
 
 
 @contextlib.contextmanager
@@ -83,18 +158,38 @@ def start_serialized(
     ping: Callable[[], dict[str, Any] | None],
     ready: Callable[[dict[str, Any] | None], bool],
 ) -> bool:
-    """Acquire the single-flight startup lock, recheck readiness, launch persistently if needed, and wait."""
+    """Acquire the single-flight startup lock, preserve live slow starts, and wait."""
     from single_instance_lease.operation import OperationLockedError
 
+    root = service_root()
     try:
         with startup_lock():
             resp = ping()
             if resp and resp.get("ok"):
+                _clear_pending_start(root)
                 return True if ready(resp) else wait_for_ready(ping, ready)
+            if _pending_start_live(root):
+                if wait_for_ready(ping, ready):
+                    _clear_pending_start(root)
+                    return True
+                if _pending_start_live(root):
+                    return False
             # spawn_daemon already detaches; --foreground avoids POSIX self-daemonize,
             # --persistent disables the 10m inactivity timeout for managed starts.
-            spawn_service(["--tcp-port", str(tcp_port), "--foreground", "--persistent"])
-            return wait_for_ready(ping, ready)
+            process = spawn_service(["--tcp-port", str(tcp_port), "--foreground", "--persistent"])
+            identity = _process_identity(process)
+            if identity is not None:
+                _write_pending_start(root, identity[0], identity[1])
+            if wait_for_ready(ping, ready):
+                _clear_pending_start(root)
+                return True
+            if identity is not None:
+                polled = getattr(process, "poll", None)
+                if callable(polled) and polled() is not None:
+                    _clear_pending_start(root)
+                else:
+                    _pending_start_live(root)
+            return False
     except OperationLockedError:
         return ready(ping())
 
