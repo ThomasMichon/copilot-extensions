@@ -397,7 +397,11 @@ def _observe_linux_child(
     from .session_host.host_custody import _is_unreaped_child
 
     pid = getattr(child, "pid", None)
-    if type(pid) is not int or pid <= 0 or not _is_unreaped_child(pid):
+    if (
+        type(pid) is not int or pid <= 0
+        or getattr(child, "returncode", None) is not None
+        or not _is_unreaped_child(pid)
+    ):
         raise ValueError("native preference Linux child is not an owned unreaped child")
     expected_uid = user_uid(declaration.user.strip())
     geteuid = getattr(os, "geteuid", None)
@@ -411,6 +415,10 @@ def _observe_linux_child(
         raise ValueError("native preference Linux child UID does not match Host UID")
     if _file_identity(exe_path) != declared_id:
         raise ValueError("native preference Linux child executable does not match declared image")
+    # Reconfirm unreaped ownership after all PID-based /proc and file-ID reads
+    # so a concurrent child-watcher reap + PID reuse cannot be attested.
+    if getattr(child, "returncode", None) is not None or not _is_unreaped_child(pid):
+        raise ValueError("native preference Linux child ownership ended during observation")
     space = {
         "uid": host_uid,
         "namespace": child_ns,

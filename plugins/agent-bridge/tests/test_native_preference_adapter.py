@@ -571,3 +571,21 @@ def test_linux_native_adapter_binds_uid_namespace_and_executable_identity(
         n.build_native_receipt(
             child, declaration, [str(fake_exe)], {"COPILOT_HOME": str(target_copilot)}, str(tmp_path),
         )
+
+    # Child reaped mid-observation (ownership disappears before reads finish) must fail closed.
+    owned = True
+
+    def disappearing_facts(_pid: int) -> tuple[str, tuple[int, ...], str, Path]:
+        nonlocal owned
+        owned = False
+        return ("789", (1000, 1000, 1000, 1000), ns_hash, fake_exe)
+
+    monkeypatch.setattr(
+        "agent_remote_driver.session_host.host_custody._is_unreaped_child",
+        lambda pid: pid == 456 and owned,
+    )
+    monkeypatch.setattr(n, "_linux_child_facts", disappearing_facts)
+    with pytest.raises(ValueError, match="ownership ended during observation"):
+        n.build_native_receipt(
+            child, declaration, [str(fake_exe)], {"COPILOT_HOME": str(target_copilot)}, str(tmp_path),
+        )
