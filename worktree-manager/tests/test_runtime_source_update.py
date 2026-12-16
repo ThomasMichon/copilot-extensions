@@ -704,6 +704,8 @@ def test_e22_prepare_suite_scales_preparation_budget_for_new_footprint_portfolio
 
     # Simulate selector=new with 12 updatable apps + 2 protected SSH carriers.
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
     monkeypatch.setattr("worktree_manager.application_footprints.install_footprint", lambda *_a, **_kw: "new")
     monkeypatch.setattr(ec, "engine_base_command", lambda: ["selected-engine"])
     monkeypatch.setattr(update, "default_root", lambda: tmp_path / "manager")
@@ -754,15 +756,231 @@ def test_e22_prepare_suite_scales_preparation_budget_for_new_footprint_portfolio
         seen_deadlines.append(("prepare", kwargs["deadline"]))
         return {name: output / "profiles" / name / "snapshot" for name in names}
 
+    synced_calls: list[tuple[ResolvedSource, float | None]] = []
+
+    def fake_sync(resolved: ResolvedSource, *, deadline: float | None = None, **_kw: Any) -> Path:
+        synced_calls.append((resolved, deadline))
+        return tmp_path / "main-marketplace"
+
     monkeypatch.setattr(update, "acquire", fake_acquire)
     monkeypatch.setattr(update, "prepare_applications", fake_prepare)
+    monkeypatch.setattr("worktree_manager.main_marketplace.sync_main_marketplace", fake_sync)
 
     prepared = update.prepare_suite(None, [])
     assert seen_names == [tuple(sorted(non_ssh))]
     assert seen_deadlines == [("acquire", 4600.0), ("prepare", 4600.0)]
+    assert len(synced_calls) == 1
+    assert synced_calls[0][1] == 4600.0
     packet = json.loads(prepared.arguments[prepared.arguments.index("--runtime-sources") + 1])
     assert set(packet["sources"]) == set(non_ssh)
     assert "agent-ssh" not in packet["sources"] and "agent-ssh-service" not in packet["sources"]
+
+
+@pytest.mark.parametrize(
+    ("source", "disable_env", "expect_sync"),
+    [
+        (config.RuntimeSource("marketplace"), None, True),
+        (config.RuntimeSource("main"), None, True),
+        (config.RuntimeSource("stable", ref="v1.0.0"), None, False),
+        (config.RuntimeSource("exact", ref="a" * 40), None, False),
+        (config.RuntimeSource("dev", allow_dev=True), None, False),
+        (config.RuntimeSource("main"), "1", False),
+    ],
+)
+def test_prepare_suite_gates_main_marketplace_sync_on_main_channel(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    source: config.RuntimeSource,
+    disable_env: str | None,
+    expect_sync: bool,
+) -> None:
+    """Only effective.channel == 'main' on selector=new (when not disabled) syncs main-marketplace."""
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
+    if disable_env is None:
+        monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+    else:
+        monkeypatch.setenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", disable_env)
+    monkeypatch.setattr("worktree_manager.application_footprints.install_footprint", lambda *_a, **_kw: "new")
+    monkeypatch.setattr(update, "configured_source", lambda: source)
+    monkeypatch.setattr(ec, "engine_base_command", lambda: ["selected-engine"])
+    monkeypatch.setattr(update, "default_root", lambda: tmp_path / "manager")
+    monkeypatch.setattr(update, "_preparer", lambda: tmp_path / "trusted-preparer")
+    doc = {
+        "contract": 1,
+        "entries": [
+            {"id": "agent-worktrees", "title": "agent-worktrees", "kind": "universal", "enabled": "yes",
+             "installed": True, "payload": "1.0.0", "selected": "1.0.0", "running": "",
+             "source": "main", "updatable": True, "limitation": ""},
+        ],
+        "runtime_sources": {
+            "schema": update.SCHEMA,
+            "version": update.CONTRACT,
+            "application_footprint_targeting": 1,
+            "application_profiles": {},
+        },
+    }
+    monkeypatch.setattr(ec, "run_json", lambda *_a, **_kw: doc)
+
+    @contextmanager
+    def fake_acquire(selection: config.RuntimeSource, **_kw: Any) -> Iterator[ResolvedSource]:
+        yield ResolvedSource(selection, tmp_path / "src", "a" * 40, "b" * 40, "a" * 40, "a" * 40)
+
+    def fake_prepare(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, **_kw: Any,
+    ) -> dict[str, Path]:
+        return {name: output / "profiles" / name / "snapshot" for name in names}
+
+    synced: list[ResolvedSource] = []
+
+    def fake_sync(resolved: ResolvedSource, **_kw: Any) -> Path:
+        synced.append(resolved)
+        return tmp_path / "main-marketplace"
+
+    monkeypatch.setattr(update, "acquire", fake_acquire)
+    monkeypatch.setattr(update, "prepare_applications", fake_prepare)
+    monkeypatch.setattr("worktree_manager.main_marketplace.sync_main_marketplace", fake_sync)
+
+    prepared = update.prepare_suite(None, [])
+    assert bool(synced) is expect_sync
+    assert prepared.promoted_footprint is None
+    assert (prepared.payload_marketplace is not None) is expect_sync
+
+
+def test_prepare_suite_recovers_interrupted_main_marketplace_through_inventory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An interrupted main-marketplace mirror bypasses only pre-sync inventory and heals via prepare_suite()."""
+    from worktree_manager import main_marketplace
+    from test_main_marketplace import _make_promoted_repo
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+    suite_root = tmp_path / ".copilot-extensions"
+    suite_root.mkdir(parents=True)
+    (suite_root / "install-footprint").write_text("new\n", encoding="utf-8")
+    monkeypatch.setattr("worktree_manager.application_footprints.install_footprint", lambda *_a, **_kw: "new")
+    monkeypatch.setattr(main_marketplace, "default_suite_root", lambda: suite_root)
+    monkeypatch.setattr(update, "configured_source", lambda: config.RuntimeSource("marketplace"))
+    monkeypatch.setattr(ec, "engine_base_command", lambda: ["selected-engine"])
+    monkeypatch.setattr(update, "default_root", lambda: tmp_path / "manager")
+    monkeypatch.setattr(update, "_preparer", lambda: tmp_path / "trusted-preparer")
+
+    repo, (c1, t1), (c2, t2) = _make_promoted_repo(tmp_path)
+    selection = config.RuntimeSource("main", repo=str(repo))
+    target = main_marketplace.sync_main_marketplace(
+        ResolvedSource(selection, repo, c1, t1, c2, c2), suite_root=suite_root,
+    )
+    marker = target / main_marketplace.IN_PROGRESS_MARKER_NAME
+    marker.write_text('{"interrupted": true}\n', encoding="utf-8")
+    assert main_marketplace.has_interrupted_mirror(suite_root)
+
+    seen_inventory_disable: list[str | None] = []
+    doc = {
+        "contract": 1,
+        "entries": [
+            {"id": "agent-worktrees", "title": "agent-worktrees", "kind": "universal", "enabled": "yes",
+             "installed": True, "payload": "1.0.0", "selected": "1.0.0", "running": "",
+             "source": "main", "updatable": True, "limitation": ""},
+        ],
+        "runtime_sources": {
+            "schema": update.SCHEMA,
+            "version": update.CONTRACT,
+            "application_footprint_targeting": 1,
+            "application_profiles": {},
+        },
+    }
+
+    def fake_run_json(_project: Any, _args: list[str], **kwargs: Any) -> dict[str, Any]:
+        env = kwargs.get("environment") or {}
+        seen_inventory_disable.append(env.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE"))
+        if env.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE") != "1":
+            raise ec.EngineError("simulated promoted_marketplace_scope failure on interrupted mirror")
+        return doc
+
+    @contextmanager
+    def fake_acquire(_sel: config.RuntimeSource, **_kw: Any) -> Iterator[ResolvedSource]:
+        yield ResolvedSource(selection, repo, c2, t2, c2, c2)
+
+    def fake_prepare(
+        _tool: Path, _resolved: ResolvedSource, names: tuple[str, ...], output: Path, **_kw: Any,
+    ) -> dict[str, Path]:
+        return {name: output / "profiles" / name / "snapshot" for name in names}
+
+    monkeypatch.setattr(ec, "run_json", fake_run_json)
+    monkeypatch.setattr(update, "acquire", fake_acquire)
+    monkeypatch.setattr(update, "prepare_applications", fake_prepare)
+
+    prepared = update.prepare_suite(None, [])
+    assert seen_inventory_disable == ["1"]
+    assert not marker.exists()
+    assert prepared.promoted_footprint is None
+    assert prepared.payload_marketplace == target
+    assert json.loads((suite_root / "main-marketplace-state.json").read_text(encoding="utf-8"))["commit"] == c2
+
+
+def test_payload_marketplace_handoff_preserves_manager_isolation_and_engine_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """payload_marketplace passes OVERRIDE_ENV to engine passthrough without redirecting Manager self-update."""
+    from worktree_manager import manager_update_check, self_install, update_orchestration
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT", raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+    mp = tmp_path / ".copilot-extensions" / "main-marketplace"
+    mp.mkdir(parents=True)
+    prepared = update.PreparedSuite(
+        arguments=["--runtime-sources", "{}"],
+        engine_command=["selected-engine"],
+        promoted_footprint=None,
+        payload_marketplace=mp,
+    )
+
+    manager_env_seen: dict[str, str | None] = {}
+    captured_child_env: dict[str, str] = {}
+
+    def fake_self_update(*, dry_run: bool = False) -> self_install.SelfUpdateResult:
+        assert dry_run is False
+        manager_env_seen["override"] = os.environ.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT")
+        manager_env_seen["disable"] = os.environ.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE")
+        return self_install.SelfUpdateResult(action="already-current", version="1.0.0", reason="")
+
+    def fake_subprocess_run(_cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        captured_child_env.update(kwargs["env"])
+        return SimpleNamespace(returncode=0)
+
+    class _FakeRun:
+        def child_environment(self, env: dict[str, str] | None = None) -> dict[str, str]:
+            return dict(os.environ if env is None else env)
+
+        @contextmanager
+        def self_update_phase(self) -> Iterator[None]:
+            yield
+
+        def say(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def record_self_update(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+        def record_engine_error(self, *_a: Any, **_kw: Any) -> None:
+            pass
+
+    monkeypatch.setattr(update_orchestration, "preflight_runtime_source", lambda *_a, **_kw: True)
+    monkeypatch.setattr(update, "prepare_suite", lambda *_a, **_kw: prepared)
+    monkeypatch.setattr(self_install, "self_update", fake_self_update)
+    monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
+    monkeypatch.setattr("worktree_manager.picker_review.require_writable", lambda: None)
+    monkeypatch.setattr("worktree_manager.engine_toolchain_context.require_context", lambda *_a, **_kw: None)
+    monkeypatch.setattr("worktree_manager.engine_update_process.subprocess.run", fake_subprocess_run)
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "isolated-test")
+
+    rc = update_orchestration.run_update_steps([], _FakeRun(), version="1.0.0")  # type: ignore[arg-type]
+    assert rc == 0
+    assert manager_env_seen == {"override": None, "disable": "1"}
+    assert captured_child_env.get("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT") == str(mp)
+    assert "COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE" not in captured_child_env
 
 
 def test_e22_repair_application_engine_uses_1800s_budget(

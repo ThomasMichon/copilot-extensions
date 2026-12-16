@@ -207,14 +207,15 @@ def run_update_steps(
         run.say("Updating harness plugins + runtimes via agent-worktrees")
         options: PassthroughOptions = {}
         passthrough_env = dict(environment) if environment is not None else None
-        if prepared.promoted_footprint is not None:
+        engine_marketplace = prepared.promoted_footprint or prepared.payload_marketplace
+        if engine_marketplace is not None:
             import os
             from . import promoted_footprint as _pf
 
             if passthrough_env is None:
                 passthrough_env = dict(os.environ)
             if not passthrough_env.get(_pf.OVERRIDE_ENV):
-                passthrough_env[_pf.OVERRIDE_ENV] = str(prepared.promoted_footprint)
+                passthrough_env[_pf.OVERRIDE_ENV] = str(engine_marketplace)
             passthrough_env.pop(_pf.OVERRIDE_DISABLE_ENV, None)
         if passthrough_env is not None:
             options["environment"] = passthrough_env
