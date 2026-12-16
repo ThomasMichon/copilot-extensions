@@ -244,6 +244,9 @@ async def _serve(config: ServiceConfig, scope: LaunchScope, stop: asyncio.Event)
                 "filter_definitions": config.repositories.definitions,
                 "filter_sponsors": config.repositories.sponsors,
             } if config.filtered else {}),
+            **({
+                "stale_reminders": config.repositories.stale_reminders_map,
+            } if config.repositories.stale_reminders else {}),
             **native_options,
         )
     else:

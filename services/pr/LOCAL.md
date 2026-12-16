@@ -235,7 +235,26 @@ The separately selected [reviewer-action capability](REVIEWER.md) adds
 Every continuing target also accepts the read-only
 [`audit` operation](REVIEWER.md#operator-audit).
 Activity-enabled targets additionally advertise read-only
-[`worklists`](REVIEWER.md#dispatcher-worklists) for scoped actor and dispatcher views.
+[`worklists`](REVIEWER.md#dispatcher-worklists) for scoped actor and dispatcher views,
+and read-only `stale-reminders` for evaluating configurable author-wait staleness
+milestones (`thresholds`, `exclude_authors`, `actions`, `not_before`).
+
+### Native stale-PR reminders and opt-in comment writes
+
+When `reviewer_actions: true`, a repository entry may also configure an optional
+`stale_reminders` block (`thresholds`, `exclude_authors`, `actions`, `not_before`)
+so `WatchService` evaluates due author-wait milestones after each observation cycle
+and publishes durable `stale_reminder_due` events onto the continuing event stream.
+Per-subscription `exclude_authors` filters `stale_reminder_due` events as well.
+
+By default, PR observation remains strictly read-only (`forge_comment_status: "disabled"`).
+Enabling in-PR `@mention` comments requires an explicit `stale_reminders.comments`
+block with `enabled: true` and its own separate `credential_command` (plus optional
+`dry_run: true`, `attribution_header`, and `auth_scheme`). Before posting, the service
+inspects PR conversation comments for the canonical durable marker
+(`<!-- agent-pull-requests:stale-reminder v=1 milestone=<label> review=<id> due=<YYYY-MM-DD> -->`),
+skips duplicates even after local state loss, and persists a single-writer ledger at
+`<root>/stale-reminders.json`.
 
 ### Original-request recovery
 

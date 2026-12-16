@@ -219,13 +219,19 @@ def validate(value: object, namespace: str, *, version: int = 1, activity: bool 
         if (
             row["target"] not in targets or row["kind"] not in (
                 "baseline", "entry", "change", "departure", "terminal", "coverage",
+                "stale_reminder_due",
             ) or not isinstance(row["event_id"], str) or len(row["event_id"]) != 32
             or row["facts"] is not None and not isinstance(row["facts"], dict)
         ):
             raise ValueError("invalid durable repository event")
         if row["number"] is not None:
             _integer(row["number"], 1)
-        if row["facts"] is not None:
+        if row["kind"] == "stale_reminder_due":
+            if row["number"] is None or row["facts"] is None:
+                raise ValueError("invalid stale_reminder_due event")
+            from .repository_stale_reminders import validate_event_facts
+            validate_event_facts(row["facts"])
+        elif row["facts"] is not None:
             if row["kind"] == "coverage":
                 _fields(row["facts"], "outcome error")
                 if row["facts"]["outcome"] not in ("complete", "partial", "unavailable") or (

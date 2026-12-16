@@ -37,6 +37,11 @@ class RepositoryConfig:
     socket_path: Path
     definitions: Any = None
     sponsors: tuple[dict[str, Any], ...] = ()
+    stale_reminders: tuple[tuple[str, Any], ...] = ()
+
+    @property
+    def stale_reminders_map(self) -> dict[str, Any]:
+        return dict(self.stale_reminders)
 
     @classmethod
     def parse(cls, value: object, namespace: str, root: Path, *, filtered: bool = False) -> RepositoryConfig:
@@ -67,14 +72,20 @@ class RepositoryConfig:
             raise ValueError("ambiguous local peer mapping")
         identities: list[tuple[str, RepositoryIdentity]] = []
         observations: list[NativeObservationBinding] = []
+        stale_reminders: list[tuple[str, Any]] = []
         for raw in selected["repositories"]:
             names = {"target", "identity", "prefix", "credential_command", "source_config"}
-            options = {name for name in ("snapshot_batch", "inventory_query") if (
+            query_options = {name for name in ("snapshot_batch", "inventory_query") if (
                 isinstance(raw, dict) and name in raw
             )}
-            entry = _fields(raw, names | options)
-            if options and (filtered or any(entry[name] is None for name in options)):
-                raise ValueError("query profiles require explicit unfiltered protocol selection")
+            reminder_options = {"stale_reminders"} if (
+                isinstance(raw, dict) and "stale_reminders" in raw
+            ) else set()
+            entry = _fields(raw, names | query_options | reminder_options)
+            if (query_options or reminder_options) and (
+                filtered or any(entry[name] is None for name in query_options | reminder_options)
+            ):
+                raise ValueError("query profiles and stale reminders require explicit unfiltered protocol selection")
             if "snapshot_batch" in entry:
                 try:
                     from agent_pull_requests.snapshot_batch_native import CHECK_IDENTITY
@@ -103,11 +114,17 @@ class RepositoryConfig:
             if identity.namespace != namespace:
                 raise ValueError("repository selection namespace differs from host")
             prefix, credential = _argv(entry["prefix"]), _argv(entry["credential_command"])
+            if "stale_reminders" in entry:
+                from agent_pull_requests.repository_stale_comments import StaleReminderTargetConfig
+                stale_cfg = StaleReminderTargetConfig.parse(
+                    entry["stale_reminders"], provider=identity.provider,
+                )
+                stale_reminders.append((identity.key, stale_cfg))
             identities.append((target, identity))
             observations.append(NativeObservationBinding(
                 identity.key, identity.repo, prefix[0], prefix, credential,
                 identity, entry["source_config"],
-                **{name: entry[name] for name in options},
+                **{name: entry[name] for name in query_options},
             ))
         if len({target for target, _ in identities}) != len(identities) or (
             len({identity.key for _, identity in identities}) != len(identities)
@@ -149,4 +166,4 @@ class RepositoryConfig:
                 definitions.resolve(text(sponsor["definition"]))
                 sponsors.append(dict(sponsor))
         return cls(tuple(identities), tuple(observations), tuple(bindings), tuple(peers), socket_path,
-                   definitions, tuple(sponsors))
+                   definitions, tuple(sponsors), tuple(stale_reminders))

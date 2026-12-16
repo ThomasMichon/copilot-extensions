@@ -230,6 +230,8 @@ class LocalHostConfig:
             github_snapshot_batches=batches,
             stale_pending_cooldown_seconds=stale_cooldown,
         )
+        if config.repositories.stale_reminders and not reviewer_actions:
+            raise ValueError("stale_reminders requires reviewer_actions (repository activity storage)")
         if not batches and any(
             getattr(binding, name, None) is not None
             for binding in config.observations for name in ("snapshot_batch", "inventory_query")
@@ -240,7 +242,9 @@ class LocalHostConfig:
         writer = SingleInstance(config.root, service="agent-pull-requests-watch")
         if config.repositories.socket_path in {
             config.status_path, store.path, store._lock().path,
-            config.root / "watch-subscriptions.json", writer.lock_path,
+            config.root / "watch-subscriptions.json",
+            config.root / "stale-reminders.json",
+            writer.lock_path,
         }:
             raise ValueError("local repository socket collides with readiness or storage ownership")
         return config

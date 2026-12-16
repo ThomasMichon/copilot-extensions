@@ -81,6 +81,7 @@ class WatchService:
         filter_sponsors: Iterable[Document] = (),
         native_read_concurrency: int | None = None,
         min_wake_interval: float = 5.0,
+        stale_reminders: Mapping[str, Any] | None = None,
     ) -> None:
         if not callable(authority) or not callable(checkpoint):
             raise ValueError("current service authority is required")
@@ -109,6 +110,16 @@ class WatchService:
             {"native_read_concurrency": native_read_concurrency} if native_read_concurrency is not None else {}
         )
         self.observer = ReplayObserver(store, bindings=observations, **native_options)
+        self._stale_reminders: Any = None
+        if stale_reminders:
+            if self.observer.repositories is None or store.repository_filtered:
+                raise ValueError("stale reminders require unfiltered continuing repository storage")
+            from .repository_stale_comments import StaleReminderRunner
+            from .repository_projection import RepositoryProjection
+            self._stale_reminders = StaleReminderRunner(
+                cast(RepositoryProjection, self.observer.repositories),
+                stale_reminders,
+            )
         self.filter_sponsors = tuple(filter_sponsors)
         if filter_definitions is not None:
             if not store.repository_filtered:
@@ -220,6 +231,19 @@ class WatchService:
                 raise
             if self._last_cycle is not None and self._last_cycle["status"] != "observed":
                 raise RuntimeError("watch observation outcome uncertain")
+            if self._stale_reminders is not None and not self._stop.is_set():
+                try:
+                    await asyncio.to_thread(
+                        self._stale_reminders.process_cycle,
+                        expires_at=self._authority(),
+                        checkpoint=self._check,
+                    )
+                except (OperationLockedError, RepositoryBackpressure, ReplayCallerExpired):
+                    pass
+                except RequestDisconnected:
+                    if self._stop.is_set():
+                        return
+                    raise
             poll_deadline = time.monotonic() + self.interval
             stop_task = asyncio.create_task(self._stop.wait())
             wake_task = asyncio.create_task(self._wake.wait())
