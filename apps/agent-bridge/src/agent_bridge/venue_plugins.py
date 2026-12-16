@@ -301,7 +301,7 @@ async def venue_plugin_plan(
     """Select current-controller plugins independently of the receiver transport.
 
     ``layered_related`` reads related selections from the Worktrees owner's
-    layered view (container preparation); CodeSpace and SSH plans keep the
+    layered view (container and SSH preparation); CodeSpace plans keep the
     committed ``related.yaml`` lane.
     """
     from .related_plugins import (

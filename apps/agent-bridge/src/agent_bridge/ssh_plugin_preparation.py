@@ -182,7 +182,7 @@ async def prepare_ssh_plugins(
     # installed identical plugin is reused instead of re-installed per worktree. Absent or
     # mismatched inventory still falls back to the receiver's install path.
     plan = {
-        **await venue_plugin_plan({"repo": target.project}, caller=target),
+        **await venue_plugin_plan({"repo": target.project}, caller=target, layered_related=True),
         "local_mode": "reference",
     }
     output = await _run_python(

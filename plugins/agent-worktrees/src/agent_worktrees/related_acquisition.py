@@ -68,6 +68,9 @@ def parse_file(
             if entry.get("pr") is not None and not isinstance(entry["pr"], dict):
                 failed(diagnostics, str(path), "related-file", "invalid-entry",
                        "pr must be a mapping or null")
+            if entry.get("plugins") is not None and not isinstance(entry["plugins"], list):
+                failed(diagnostics, str(path), "related-file", "invalid-entry",
+                       "plugins must be a list or null")
             try:
                 related[str(name)] = r.RelatedEntry(
                     name=str(name),
@@ -81,6 +84,7 @@ def parse_file(
                     audience=r.normalize_audience(entry.get("audience")),
                     ai_attribution=r._parse_ai_attribution(entry.get("ai_attribution")),
                     plugins=r._parse_plugins(entry.get("plugins")),
+                    plugins_declared="plugins" in entry,
                     pr=r._parse_related_pr(entry.get("pr")),
                     pr_declared="pr" in entry,
                     doc_root=str(path.parent),
@@ -141,9 +145,16 @@ def overlay_path(anchor: Path, observations: list[SourceObservation] | None = No
 
 
 def _overlay_entry(previous: RelatedEntry | None, entry: RelatedEntry) -> RelatedEntry:
-    if previous is not None and not entry.pr_declared and not entry.pr:
-        return replace(entry, pr=dict(previous.pr), pr_declared=previous.pr_declared)
-    return entry
+    if previous is None:
+        return entry
+    updates: dict[str, Any] = {}
+    if not entry.pr_declared and not entry.pr:
+        updates["pr"] = dict(previous.pr)
+        updates["pr_declared"] = previous.pr_declared
+    if not entry.plugins_declared and not entry.plugins:
+        updates["plugins"] = [dict(item) for item in previous.plugins]
+        updates["plugins_declared"] = previous.plugins_declared
+    return replace(entry, **updates) if updates else entry
 
 
 def read(anchor: str | Path, observations: list[SourceObservation] | None = None) -> RelatedConfig:
