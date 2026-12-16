@@ -526,6 +526,8 @@ def test_custom_legacy_install_dir_uses_own_policy_and_does_not_inherit_default(
 def test_redirected_home_or_userprofile_env_cannot_change_admission(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from process_telemetry import finite_owner
+
     fake_home = tmp_path / "redirected-home"
     fake_install = fake_home / ".agent-pull-requests"
     fake_install.mkdir(parents=True)
@@ -547,14 +549,26 @@ def test_redirected_home_or_userprofile_env_cannot_change_admission(
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setenv("HOME", str(fake_home))
     monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(fake_install))
     monkeypatch.setattr(sys, "prefix", str(outside))
     monkeypatch.setattr(sys, "base_prefix", str(outside))
+
+    # Stub policy loading so real profile resolution runs without touching host policy.
+    looked_up: list[Path] = []
+
+    def _stub_load_policy(directory: Path) -> Any:
+        looked_up.append(Path(directory))
+        return finite_owner.LEGACY
+
+    monkeypatch.setattr(finite_owner, "load_policy", _stub_load_policy)
 
     resolved = consumer_telemetry.install_dir()
     assert resolved != fake_install
     if resolved is not None:
         assert resolved.resolve() != fake_install.resolve()
     assert _run(monkeypatch, ["status", "--json"], lambda: 0) == 0
+    assert looked_up == ([resolved] if resolved is not None else [])
+    assert all(path.resolve() != fake_install.resolve() for path in looked_up)
     assert _readback(fake_harness) == []
 
 
