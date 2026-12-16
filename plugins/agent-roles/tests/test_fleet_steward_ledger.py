@@ -523,3 +523,427 @@ def test_triage_status_round_trip_filter_and_legacy_db_migration(
         writer.rollback()
     finally:
         writer.close()
+
+
+def test_tick_digest_above_fold_delta_cross_tz_and_full_audit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "tick.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        store.upsert_worktree(
+            conn, "host-a-ok-1001", host="host-a", disposition="running",
+            triage_status="aligned", brief="steady", updated_at="2026-12-16T08:00:00+00:00",
+        )
+        store.upsert_worktree(
+            conn, "host-a-old-1002", host="host-a", disposition="dormant",
+            triage_status="unreviewed", brief="legacy dormant", updated_at="2026-12-16T08:00:00+00:00",
+        )
+        store.upsert_thread(
+            conn, thread_id="T-main", kind="main", origin="op", owner="steward",
+            status="open", next_check="30m", exit_criterion="indefinite",
+        )
+        store.upsert_thread(
+            conn, thread_id="T-soak", kind="charter", origin="op", owner="d853",
+            status="open", next_check="next sweep", exit_criterion="48h clean",
+        )
+        store.upsert_thread(
+            conn, thread_id="T-gate", kind="side-quest", origin="op", owner="operator",
+            status="waiting", next_check="on reply", exit_criterion="operator decision",
+        )
+        store.add_grant_hold(
+            conn, grant_id="h-1", target_or_class="fleet", kind="hold",
+            verbatim_text="Keep hold", origin_ref="op-1", created_at="2026-12-16T08:00:00+00:00",
+        )
+        conn.execute("UPDATE threads SET updated_at = '2026-12-16T08:00:00+00:00'")
+        conn.execute("UPDATE grants_holds SET updated_at = '2026-12-16T08:00:00+00:00'")
+        # Sweep #1 recorded with local -08:00 offset (= 2026-12-16T08:30:00+00:00 UTC).
+        conn.execute(
+            """
+            INSERT INTO sweeps (at, host_coverage_json, deltas_json, healthy_streak, coverage_gaps_count, waste_count, cadence)
+            VALUES ('2026-12-16T00:30:00-08:00', '{}', '[]', 5, 0, 0, '30m')
+            """
+        )
+        conn.commit()
+        # Mutate a worktree AFTER Sweep #1 in UTC (+00:00) to verify cross-TZ delta comparison.
+        store.upsert_worktree(
+            conn, "host-a-bad-1003", host="host-a", disposition="waste",
+            triage_status="aligned", blocker="looping", updated_at="2026-12-16T08:45:00+00:00",
+        )
+    finally:
+        conn.close()
+
+    # Compact default digest: strictly <= 2048 bytes, surfaces waste/open thread/unreviewed dormant + delta.
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    assert res["full"] is False
+    assert res["bytes"] <= 2048
+    assert res["baseline_sweep_id"] == 1
+    assert res["delta_counts"]["worktrees"] == 1
+    md = res["markdown"]
+    assert "ALERT `1003`" in md
+    assert "THREAD `T-soak`" in md
+    assert "TRIAGE NEEDED (1 unreviewed dormant): `1002`" in md
+    assert "THREAD `T-main`" not in md  # standing T-main stays below the fold
+    assert "## Below the Fold" in md
+    assert "tick digest --full" in md
+
+    # Tight byte cap strictly enforced, and Below the Fold stays pinned when budget allows.
+    assert cli.main(["--db", str(db), "tick", "digest", "--max-bytes", "350", "--json"]) == 0
+    tight = json.loads(capsys.readouterr().out)
+    assert tight["bytes"] <= 350
+
+    assert cli.main(["--db", str(db), "tick", "digest", "--max-bytes", "700", "--json"]) == 0
+    pinned = json.loads(capsys.readouterr().out)
+    assert pinned["bytes"] <= 700
+    assert "## Below the Fold" in pinned["markdown"]
+
+    # Full on-demand audit includes waiting threads, T-main, holds, and all non-finalized worktrees.
+    assert cli.main(["--db", str(db), "tick", "digest", "--full", "--json"]) == 0
+    full_res = json.loads(capsys.readouterr().out)
+    assert full_res["full"] is True
+    assert full_res["max_bytes"] is None
+    assert "T-gate" in full_res["markdown"]
+    assert "T-main" in full_res["markdown"]
+    assert "`h-1`" in full_res["markdown"]
+    assert "`1001`" in full_res["markdown"]
+
+    # Unknown --since-sweep exits non-zero cleanly.
+    assert cli.main(["--db", str(db), "tick", "digest", "--since-sweep", "999"]) == 2
+    capsys.readouterr()
+
+
+def test_tick_digest_review_regressions(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "tick_regressions.sqlite3"
+    conn = schema.open_ledger(db)
+    try:
+        # 1) Ambiguous short_id across two hosts -> canonical worktree_id must be surfaced.
+        store.upsert_worktree(
+            conn, "host-a-alpha-abcd", host="host-a", disposition="waste",
+            triage_status="aligned", blocker="looping on host-a",
+            updated_at="2026-12-16T09:00:00+00:00",
+        )
+        store.upsert_worktree(
+            conn, "host-b-beta-abcd", host="host-b", disposition="dormant",
+            triage_status="unreviewed", brief="dormant on host-b",
+            updated_at="2026-12-16T09:00:00+00:00",
+        )
+        # 2) Long multiline hold & thread exit criterion with pipes and punctuation (for --full verbatim check).
+        long_hold = (
+            "NEVER touch host-a | host-b without explicit approval.\n"
+            "Exceptions:\n"
+            "- Read-only probes (`status` | `list`) only\n"
+            "- Wait until 2026-12-20T00:00:00-08:00 & confirm with operator " + ("x" * 140)
+        )
+        long_exit = (
+            "Exit only when ALL conditions hold:\n"
+            "1. Soak >= 48h | zero waste events\n"
+            "2. Operator confirms sign-off & closes tracker " + ("y" * 140)
+        )
+        long_next = "After soak check 2026-12-18T00:00:00-08:00 | verify logs & metrics " + ("n" * 80)
+        long_blocker = "Detailed blocker resolution steps: verify PR #1 | check host-a & host-b " + ("b" * 130)
+        store.add_grant_hold(
+            conn, grant_id="h-multiline", target_or_class="fleet", kind="hold",
+            verbatim_text=long_hold, origin_ref="op-2", created_at="2026-12-16T09:00:00+00:00",
+        )
+        store.upsert_thread(
+            conn, thread_id="T-multiline", kind="charter", origin="op", owner="steward",
+            status="open", next_check=long_next, exit_criterion=long_exit,
+        )
+        store.upsert_worktree(
+            conn, "host-b-beta-abcd", blocker=long_blocker, updated_at="2026-12-16T09:00:00+00:00",
+        )
+        conn.execute("UPDATE grants_holds SET updated_at = '2026-12-16T09:00:00+00:00'")
+        conn.execute("UPDATE threads SET updated_at = '2026-12-16T09:00:00+00:00'")
+        # Sweep #1 at 09:30:00Z
+        conn.execute(
+            """
+            INSERT INTO sweeps (at, host_coverage_json, deltas_json, healthy_streak, coverage_gaps_count, waste_count, cadence)
+            VALUES ('2026-12-16T09:30:00+00:00', '{}', '[]', 2, 0, 0, '30m')
+            """
+        )
+        conn.commit()
+
+        # 3) Same-second mutations immediately after Sweep #1 (all 4 entity types).
+        store.upsert_worktree(
+            conn, "host-a-alpha-abcd", disposition="waste", blocker="still looping",
+            updated_at="2026-12-16T09:30:00+00:00",
+        )
+        store.upsert_thread(
+            conn, thread_id="T-same-sec", kind="one-shot", origin="op", owner="steward",
+            status="open", next_check="now", exit_criterion="done",
+        )
+        conn.execute(
+            "UPDATE threads SET updated_at = '2026-12-16T09:30:00+00:00' WHERE id = 'T-same-sec'"
+        )
+        store.add_grant_hold(
+            conn, grant_id="g-same-sec", target_or_class="fleet", kind="directive",
+            verbatim_text="Same-second directive", origin_ref="op-3",
+            created_at="2026-12-16T09:30:00+00:00",
+        )
+        conn.execute(
+            "UPDATE grants_holds SET updated_at = '2026-12-16T09:30:00+00:00' WHERE id = 'g-same-sec'"
+        )
+        st = store.record_steer(
+            conn, worktree_id="host-a-alpha-abcd", issue_key="loop-fix",
+            sent_at="2026-12-16T09:30:00+00:00",
+        )
+        # 4) Adopt the steer BEFORE the next tick -> absent from Attention, present in Delta with status!
+        store.update_steer(conn, st["id"], status="adopted", delivery_stage="adopted")
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Check compact digest: same-second writes surfaced, adopted steer in delta (not attention),
+    # canonical IDs on short_id collision, targeted lookup + labeled bulk views in footer.
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    res = json.loads(capsys.readouterr().out)
+    md = res["markdown"]
+    assert res["baseline_valid"] is True
+    assert res["delta_counts"] == {"worktrees": 1, "threads": 1, "grants_holds": 1, "steers": 1}
+    assert "ALERT `host-a-alpha-abcd`" in md
+    assert "TRIAGE NEEDED (1 unreviewed dormant): `host-b-beta-abcd`" in md
+    assert "WT `host-a-alpha-abcd`" in md
+    assert "[same-second; possible change]" in md
+    assert f"STEER #{st['id']} `host-a-alpha-abcd` [loop-fix] -> `adopted`" in md
+    # Adopted steer must NOT show under Attention.
+    attention_section = md.split("## Change From Last Time")[0]
+    assert f"STEER #{st['id']}" not in attention_section
+    assert "Targeted lookup: `worktree get <worktree_id>`" in md
+    assert "Bulk views:" in md
+
+    # 5) Tight-cap regression: drill-down commands survive even under heavy alerts and tight --max-bytes.
+    conn = schema.open_ledger(db)
+    try:
+        for i in range(12):
+            store.upsert_worktree(
+                conn, f"host-c-noise-{2000 + i:04x}", host="host-c", disposition="waste",
+                triage_status="aligned", blocker=f"noisy alert number {i} with plenty of detail",
+                updated_at="2026-12-16T09:35:00+00:00",
+            )
+    finally:
+        conn.close()
+
+    for cap in (256, 350, 500):
+        assert cli.main(["--db", str(db), "tick", "digest", "--max-bytes", str(cap), "--json"]) == 0
+        tight = json.loads(capsys.readouterr().out)
+        assert tight["bytes"] <= cap
+        assert "worktree get <worktree_id>" in tight["markdown"]
+        assert "tick digest --full" in tight["markdown"]
+
+    # 6) --full preserves full unclipped verbatim holds, thread next_check/exit criteria, and worktree details.
+    assert cli.main(["--db", str(db), "tick", "digest", "--full", "--json"]) == 0
+    full_res = json.loads(capsys.readouterr().out)
+    assert long_hold in full_res["markdown"]
+    assert long_exit in full_res["markdown"]
+    assert long_next in full_res["markdown"]
+    assert long_blocker in full_res["markdown"]
+    assert "`host-a-alpha-abcd`" in full_res["markdown"]
+    assert "`host-b-beta-abcd`" in full_res["markdown"]
+
+    # 7) Invalid baseline sweep timestamp reports explicit warning instead of "No changes detected".
+    conn = schema.open_ledger(db)
+    try:
+        conn.execute(
+            """
+            INSERT INTO sweeps (at, host_coverage_json, deltas_json, healthy_streak, coverage_gaps_count, waste_count, cadence)
+            VALUES ('not-a-valid-timestamp', '{}', '[]', 0, 0, 0, '15m')
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(db), "tick", "digest", "--json"]) == 0
+    bad_base = json.loads(capsys.readouterr().out)
+    assert bad_base["baseline_valid"] is False
+    assert "No changes detected" not in bad_base["markdown"]
+    assert "unparseable timestamp" in bad_base["markdown"] or "invalid timestamp" in bad_base["markdown"].lower()
+
+    # 8) Out-of-range --since-sweep (overflows SQLite signed int64 or <= 0) returns exit-2 cleanly.
+    for bad_id in ("0", "-1", "9223372036854775808"):
+        assert cli.main(["--db", str(db), "tick", "digest", "--since-sweep", bad_id]) == 2
+        capsys.readouterr()
+
+    # 9) Heavy alert backlog still reserves sweep summary + first actual change + footer at default cap,
+    # and a steer sent BEFORE the baseline but adopted AFTER it appears in the delta.
+    backlog_db = tmp_path / "tick_backlog.sqlite3"
+    conn = schema.open_ledger(backlog_db)
+    try:
+        pre_st = store.record_steer(
+            conn, worktree_id="host-a-old-0001", issue_key="pre-base-steer",
+            sent_at="2026-12-16T08:00:00+00:00",
+        )
+        for i in range(25):
+            store.upsert_worktree(
+                conn, f"host-a-alert-{3000 + i:04x}", host="host-a", disposition="waste",
+                triage_status="aligned", blocker=f"persistent backlog alert #{i} with long diagnostic context",
+                updated_at="2026-12-16T08:00:00+00:00",
+            )
+        conn.execute(
+            """
+            INSERT INTO sweeps (at, host_coverage_json, deltas_json, healthy_streak, coverage_gaps_count, waste_count, cadence)
+            VALUES ('2026-12-16T08:30:00+00:00', '{}', '[]', 7, 1, 25, '15m')
+            """
+        )
+        conn.commit()
+        # Adopt pre-baseline steer AFTER sweep #1, and add a new hold change.
+        store.update_steer(
+            conn, pre_st["id"], status="adopted", delivery_stage="adopted",
+            adopted_at="2026-12-16T08:40:00+00:00",
+        )
+        store.add_grant_hold(
+            conn, grant_id="h-new-change", target_or_class="fleet", kind="hold",
+            verbatim_text="New post-sweep hold", origin_ref="op-4",
+            created_at="2026-12-16T08:45:00+00:00",
+        )
+        conn.execute("UPDATE grants_holds SET updated_at = '2026-12-16T08:45:00+00:00' WHERE id = 'h-new-change'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(backlog_db), "tick", "digest", "--json"]) == 0
+    bk = json.loads(capsys.readouterr().out)
+    assert bk["bytes"] <= 2000
+    assert bk["delta_counts"]["grants_holds"] == 1
+    assert bk["delta_counts"]["steers"] == 1
+    assert "## Change From Last Time" in bk["markdown"]
+    assert "Sweep #1" in bk["markdown"]
+    assert "G5a streak=7" in bk["markdown"]
+    assert "HOLD `h-new-change`" in bk["markdown"]
+    assert "## Below the Fold" in bk["markdown"]
+
+    # 10) Shadowed short_id (another row's canonical worktree_id equals this row's short_id)
+    # surfaces the canonical worktree_id so `worktree get <handle>` resolves to the alerted row,
+    # and UTC-conversion OverflowError baseline timestamp yields invalid-baseline warning cleanly.
+    edge_db = tmp_path / "tick_edges.sqlite3"
+    conn = schema.open_ledger(edge_db)
+    try:
+        store.upsert_worktree(
+            conn, "1234", short_id="9999", host="host-a", disposition="running",
+            triage_status="aligned", brief="canonical 1234", updated_at="2026-12-16T08:00:00+00:00",
+        )
+        store.upsert_worktree(
+            conn, "host-a-1234", short_id="1234", host="host-a", disposition="waste",
+            triage_status="aligned", blocker="shadowed alert", updated_at="2026-12-16T08:00:00+00:00",
+        )
+        conn.execute(
+            """
+            INSERT INTO sweeps (at, host_coverage_json, deltas_json, healthy_streak, coverage_gaps_count, waste_count, cadence)
+            VALUES ('0001-01-01T00:00:00+01:00', '{}', '[]', 0, 0, 1, '15m')
+            """
+        )
+        conn.commit()
+        # Verify delta queries use B-tree index range scans (no full-table SCAN).
+        for sql, params in (
+            ("SELECT id FROM threads WHERE updated_at >= ? OR updated_at < '0'", ("2026-12-15",)),
+            ("SELECT id FROM grants_holds WHERE updated_at >= ? OR updated_at < '0'", ("2026-12-15",)),
+            (
+                "SELECT worktree_id FROM worktrees WHERE updated_at >= ? OR updated_at < '0' "
+                "UNION SELECT worktree_id FROM worktrees WHERE last_delta_at >= ? OR last_delta_at < '0'",
+                ("2026-12-15", "2026-12-15"),
+            ),
+            (
+                "SELECT id FROM steers WHERE sent_at >= ? OR sent_at < '0' "
+                "UNION SELECT id FROM steers WHERE adopted_at >= ? OR adopted_at < '0'",
+                ("2026-12-15", "2026-12-15"),
+            ),
+            (
+                "SELECT lower(short_id) FROM worktrees WHERE lower(short_id) IN (?) GROUP BY lower(short_id) HAVING COUNT(*) > 1",
+                ("1234",),
+            ),
+            ("SELECT worktree_id FROM worktrees WHERE worktree_id IN (?)", ("1234",)),
+        ):
+            plan = " ".join(str(r[3]) for r in conn.execute(f"EXPLAIN QUERY PLAN {sql}", params).fetchall())
+            assert "USING INDEX" in plan or "USING COVERING INDEX" in plan, plan
+            assert "SCAN " not in plan, plan
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(edge_db), "tick", "digest", "--json"]) == 0
+    edge = json.loads(capsys.readouterr().out)
+    assert edge["baseline_valid"] is False
+    assert "ALERT `host-a-1234`" in edge["markdown"]
+    conn = schema.open_ledger(edge_db)
+    try:
+        resolved = schema.resolve_worktree_row(conn, "host-a-1234")
+        assert resolved["worktree_id"] == "host-a-1234"
+    finally:
+        conn.close()
+
+    # 11) Imported timestamps with leading whitespace still surface in indexed delta queries.
+    ws_db = tmp_path / "tick_import_ws.sqlite3"
+    conn = schema.open_ledger(ws_db)
+    try:
+        reports.import_ledger(
+            conn,
+            {
+                "sweeps": [
+                    {
+                        "at": "2026-12-16T08:30:00+00:00",
+                        "host_coverage": {"host-a": "read"},
+                        "deltas": [],
+                        "healthy_streak": 1,
+                        "coverage_gaps_count": 0,
+                        "waste_count": 0,
+                        "cadence": "30m",
+                    }
+                ],
+                "worktrees": [
+                    {
+                        "worktree_id": "host-a-ws-4321",
+                        "short_id": "4321",
+                        "host": "host-a",
+                        "disposition": "running",
+                        "triage_status": "aligned",
+                        "brief": "imported with leading space",
+                        "updated_at": " 2026-12-16T08:45:00+00:00",
+                    }
+                ],
+                "threads": [
+                    {
+                        "id": "T-ws",
+                        "kind": "one-shot",
+                        "origin": "op",
+                        "owner": "steward",
+                        "status": "open",
+                        "next_check": "now",
+                        "exit_criterion": "done",
+                    }
+                ],
+            },
+        )
+        # import_ledger preserves worktrees.updated_at, while upsert_thread stamps utc_now();
+        # seed the legacy leading-whitespace thread timestamp explicitly and assert both persisted.
+        conn.execute(
+            "UPDATE threads SET updated_at = ' 2026-12-16T08:46:00+00:00' WHERE id = 'T-ws'"
+        )
+        conn.commit()
+        wt_ts = conn.execute(
+            "SELECT updated_at FROM worktrees WHERE worktree_id = 'host-a-ws-4321'"
+        ).fetchone()[0]
+        th_ts = conn.execute("SELECT updated_at FROM threads WHERE id = 'T-ws'").fetchone()[0]
+        assert str(wt_ts).startswith(" "), wt_ts
+        assert str(th_ts).startswith(" "), th_ts
+    finally:
+        conn.close()
+
+    assert cli.main(["--db", str(ws_db), "tick", "digest", "--json"]) == 0
+    ws_res = json.loads(capsys.readouterr().out)
+    assert ws_res["delta_counts"]["worktrees"] == 1
+    assert ws_res["delta_counts"]["threads"] == 1
+    assert "WT `4321`" in ws_res["markdown"]
+    assert "THREAD `T-ws`" in ws_res["markdown"]
+
+    # 12) Missing --db path fails cleanly via mode=rw without creating a fresh database or parent dir.
+    missing_db = tmp_path / "nonexistent_dir" / "typo.sqlite3"
+    assert cli.main(["--db", str(missing_db), "tick", "digest"]) == 1
+    err = capsys.readouterr().err
+    assert "Unable to open ledger database" in err
+    assert not missing_db.exists()
+    assert not missing_db.parent.exists()
+
+
+
