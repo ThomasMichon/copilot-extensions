@@ -567,9 +567,8 @@ class StaleReminderRunner:
                 raise ForgeCommentError("stale-reminder cycle authority expired")
             return rem
 
+        pending_work: list[tuple[int, int, str, RepositoryIdentity, StaleReminderTargetConfig, dict[str, Any], str, dict[str, Any]]] = []
         for target_key, target_cfg in self.targets.items():
-            if processed >= MAX_CANDIDATES_PER_CYCLE:
-                break
             identity = self.projection.identities[target_key]
 
             def _eval_target(
@@ -590,8 +589,6 @@ class StaleReminderRunner:
                 continue
 
             for candidate in evaluation["due"]:
-                if processed >= MAX_CANDIDATES_PER_CYCLE:
-                    break
                 number = int(candidate["pr"])
                 review_id = str(candidate["waiting_review_id"])
                 milestone = str(candidate["milestone"])
@@ -605,118 +602,140 @@ class StaleReminderRunner:
                     or prev_status in ("posted", "already_present")
                 )
                 if event_already and comment_done:
+                    # Keep active deduplication records fresh while the waiting cause remains open.
+                    if int(existing.get("updated_at") or 0) + 86_400 <= now:
+                        existing["updated_at"] = now
+                        entries[lkey] = existing
+                        changed = True
                     continue
                 retry_after = existing.get("retry_after")
                 if event_already and isinstance(retry_after, int) and now < retry_after:
                     continue
-                if float(expires_at) - float(self.store.clock()) < MIN_AUTHORITY_SECONDS:
-                    break
+                # Prioritize fresh/unemitted reminders ahead of failed comment retries so
+                # persistent comment failures can never starve newly due PRs or other targets.
+                priority = 1 if event_already else 0
+                order_ts = int(retry_after or 0) if event_already else number
+                pending_work.append(
+                    (priority, order_ts, target_key, identity, target_cfg, candidate, lkey, existing)
+                )
 
-                processed += 1
-                comment_status = "disabled"
-                comment_id: int | None = None
-                comment_url: str | None = None
-                comment_error = ""
-                next_retry_after: int | None = None
+        pending_work.sort(key=lambda item: (item[0], item[1], item[2], int(item[5]["pr"])))
 
-                if target_cfg.comments.enabled:
-                    client = self._client_factory(target_cfg.comments)
-                    try:
+        for _prio, _ts, target_key, identity, target_cfg, candidate, lkey, existing in pending_work:
+            if processed >= MAX_CANDIDATES_PER_CYCLE:
+                break
+            if float(expires_at) - float(self.store.clock()) < MIN_AUTHORITY_SECONDS:
+                break
+            number = int(candidate["pr"])
+            review_id = str(candidate["waiting_review_id"])
+            milestone = str(candidate["milestone"])
+            event_already = bool(existing.get("event_emitted"))
+
+            processed += 1
+            comment_status = "disabled"
+            comment_id: int | None = None
+            comment_url: str | None = None
+            comment_error = ""
+            next_retry_after: int | None = None
+
+            if target_cfg.comments.enabled:
+                client = self._client_factory(target_cfg.comments)
+                try:
+                    _remaining_authority()
+                    comments = client.list_comments(
+                        identity, number, remaining_budget=_remaining_authority,
+                    )
+                    matched = find_comment_for_milestone(
+                        comments,
+                        review=review_id,
+                        milestone=milestone,
+                        thresholds=target_cfg.policy.thresholds,
+                    )
+                    if matched is not None:
+                        comment_status = "already_present"
+                        raw_id = matched.get("id")
+                        comment_id = raw_id if type(raw_id) is int and raw_id > 0 else None
+                        raw_url = matched.get("url")
+                        comment_url = (
+                            raw_url
+                            if isinstance(raw_url, str) and raw_url.startswith("https://")
+                            else None
+                        )
+                        already_present += 1
+                    elif target_cfg.comments.dry_run:
+                        render_stale_reminder_comment(
+                            candidate,
+                            attribution_header=target_cfg.comments.attribution_header,
+                            provider=identity.provider,
+                        )
+                        comment_status = "dry_run"
+                        dry_run_count += 1
+                    else:
                         _remaining_authority()
-                        comments = client.list_comments(
-                            identity, number, remaining_budget=_remaining_authority,
+                        body = render_stale_reminder_comment(
+                            candidate,
+                            attribution_header=target_cfg.comments.attribution_header,
+                            provider=identity.provider,
                         )
-                        matched = find_comment_for_milestone(
-                            comments,
-                            review=review_id,
-                            milestone=milestone,
-                            thresholds=target_cfg.policy.thresholds,
+                        receipt = client.post_comment(
+                            identity,
+                            number,
+                            body,
+                            marker=str(candidate["marker"]),
+                            remaining_budget=_remaining_authority,
                         )
-                        if matched is not None:
-                            comment_status = "already_present"
-                            raw_id = matched.get("id")
-                            comment_id = raw_id if type(raw_id) is int and raw_id > 0 else None
-                            raw_url = matched.get("url")
-                            comment_url = (
-                                raw_url
-                                if isinstance(raw_url, str) and raw_url.startswith("https://")
-                                else None
-                            )
-                            already_present += 1
-                        elif target_cfg.comments.dry_run:
-                            render_stale_reminder_comment(
-                                candidate,
-                                attribution_header=target_cfg.comments.attribution_header,
-                                provider=identity.provider,
-                            )
-                            comment_status = "dry_run"
-                            dry_run_count += 1
-                        else:
-                            _remaining_authority()
-                            body = render_stale_reminder_comment(
-                                candidate,
-                                attribution_header=target_cfg.comments.attribution_header,
-                                provider=identity.provider,
-                            )
-                            receipt = client.post_comment(
-                                identity,
-                                number,
-                                body,
-                                marker=str(candidate["marker"]),
-                                remaining_budget=_remaining_authority,
-                            )
-                            comment_status = "posted"
-                            comment_id = receipt["id"]
-                            comment_url = receipt.get("url")
-                            posted += 1
-                    except (ForgeCommentError, ValueError) as exc:
-                        comment_status = "failed"
-                        comment_error = str(exc)[:256]
-                        next_retry_after = now + self._retry_backoff_seconds
-                        failed += 1
-                        LOG.warning(
-                            "stale-reminder comment failed for %s#%s (%s): %s",
-                            identity.repo, number, milestone, comment_error,
-                        )
-
-                event_id = existing.get("event_id")
-                if not event_already:
-                    event_facts = build_event_facts(
-                        candidate,
-                        forge_comment_status=comment_status,
-                        forge_comment_id=comment_id,
-                        forge_comment_url=comment_url,
-                        forge_comment_error=comment_error,
+                        comment_status = "posted"
+                        comment_id = receipt["id"]
+                        comment_url = receipt.get("url")
+                        posted += 1
+                except (ForgeCommentError, ValueError) as exc:
+                    comment_status = "failed"
+                    comment_error = str(exc)[:256]
+                    next_retry_after = now + self._retry_backoff_seconds
+                    failed += 1
+                    LOG.warning(
+                        "stale-reminder comment failed for %s#%s (%s): %s",
+                        identity.repo, number, milestone, comment_error,
                     )
-                    outcome = self.projection.emit_stale_reminder(
-                        target_key,
-                        number,
-                        event_facts,
-                        expires_at=expires_at,
-                        checkpoint=checkpoint,
-                    )
-                    event_id = outcome["event_id"]
-                    if outcome["status"] == "emitted":
-                        emitted += 1
-                    event_already = True
 
-                entries[lkey] = {
-                    "target": target_key,
-                    "repo": identity.repo,
-                    "pr": number,
-                    "waiting_review_id": review_id,
-                    "milestone": milestone,
-                    "marker": candidate["marker"],
-                    "event_emitted": event_already,
-                    "event_id": event_id,
-                    "comment_status": comment_status,
-                    "comment_id": comment_id,
-                    "comment_url": comment_url,
-                    "comment_error": comment_error,
-                    "retry_after": next_retry_after,
-                    "updated_at": now,
-                }
-                changed = True
+            event_id = existing.get("event_id")
+            if not event_already:
+                event_facts = build_event_facts(
+                    candidate,
+                    forge_comment_status=comment_status,
+                    forge_comment_id=comment_id,
+                    forge_comment_url=comment_url,
+                    forge_comment_error=comment_error,
+                )
+                outcome = self.projection.emit_stale_reminder(
+                    target_key,
+                    number,
+                    event_facts,
+                    expires_at=expires_at,
+                    checkpoint=checkpoint,
+                )
+                event_id = outcome["event_id"]
+                if outcome["status"] == "emitted":
+                    emitted += 1
+                event_already = True
+
+            entries[lkey] = {
+                "target": target_key,
+                "repo": identity.repo,
+                "pr": number,
+                "waiting_review_id": review_id,
+                "milestone": milestone,
+                "marker": candidate["marker"],
+                "event_emitted": event_already,
+                "event_id": event_id,
+                "comment_status": comment_status,
+                "comment_id": comment_id,
+                "comment_url": comment_url,
+                "comment_error": comment_error,
+                "retry_after": next_retry_after,
+                "updated_at": now,
+            }
+            changed = True
 
         if changed:
             self._ledger.save(entries, now=now)

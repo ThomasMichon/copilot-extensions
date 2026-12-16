@@ -126,7 +126,7 @@ def _observe_prs(
                 "merged": p.get("merged", False),
                 "head_sha": p.get("head_sha", "a" * 40),
                 "base_ref": "main",
-                "base_sha": "b" * 40,
+                "base_sha": p.get("base_sha", "b" * 40),
                 "mergeable": p.get("mergeable", True),
                 "checks_state": p.get("checks_state", "success"),
                 "checks_complete": True,
@@ -705,20 +705,20 @@ def test_review_hardening_not_before_truncation_authority_ado_and_bot_shadowing(
     first_conflict_id = due_by_pr[41]["waiting_review_id"]
     assert first_conflict_id.startswith("conflict:")
 
-    # Clear conflict on PR 41, then re-introduce conflict later on same head1 -> new event_id!
+    # New base commit introduces a recurring conflict on same head1 -> deterministic new token!
     now_box[0] += 10
     _observe_prs(
-        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "mergeable": True}],
+        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "base_sha": "e" * 40, "mergeable": True}],
         now=int(now_box[0]),
     )
     now_box[0] += 10
     _observe_prs(
-        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "mergeable": False}],
+        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "base_sha": "f" * 40, "mergeable": False}],
         now=int(now_box[0]),
     )
     now_box[0] += 2 * 86_400
     _observe_prs(
-        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "mergeable": False}],
+        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "base_sha": "f" * 40, "mergeable": False}],
         now=int(now_box[0]),
     )
     res2 = subs.execute(
@@ -727,3 +727,4 @@ def test_review_hardening_not_before_truncation_authority_ado_and_bot_shadowing(
     )
     second_conflict_id = {row["pr"]: row for row in res2["due"]}[41]["waiting_review_id"]
     assert second_conflict_id != first_conflict_id
+    assert second_conflict_id == f"conflict:{head1[:12]}:{'f' * 12}"

@@ -28,7 +28,6 @@ ALLOWED_ACTIONS = frozenset({
     "address_review",
     "re_request_review",
     "rebase",
-    "mark_ready",
 })
 COMMENT_STATUSES = frozenset({
     "disabled",
@@ -491,26 +490,22 @@ def evaluate_pull(
         waiting_since, waiting_review_id, waiting_reviewer = standing
     elif action_name == "rebase":
         cause = activity.get("conflict")
+        base_sha = str(facts.get("base_sha") or "")
         if (
             not isinstance(cause, dict)
             or type(cause.get("since")) is not int
-            or not isinstance(cause.get("event_id"), str)
-            or not cause["event_id"]
+            or not head_sha
         ):
             return {"pr": number, "author": author, "eligible": False, "reason": "conflict-activity-unavailable"}
         waiting_since = cause["since"]
-        waiting_review_id = f"conflict:{cause['event_id'][:16]}"
+        # Deterministic forge-derived key survives cache rebuilds while distinguishing base changes.
+        waiting_review_id = (
+            f"conflict:{head_sha[:12]}:{base_sha[:12]}"
+            if base_sha
+            else f"conflict:{head_sha[:12]}"
+        )
     else:
-        cause = activity.get("candidate")
-        if (
-            not isinstance(cause, dict)
-            or type(cause.get("since")) is not int
-            or not isinstance(cause.get("event_id"), str)
-            or not cause["event_id"]
-        ):
-            return {"pr": number, "author": author, "eligible": False, "reason": "activity-unavailable"}
-        waiting_since = cause["since"]
-        waiting_review_id = f"draft:{cause['event_id'][:16]}"
+        return {"pr": number, "author": author, "eligible": False, "reason": "unsupported-action"}
 
     if policy.not_before is not None and waiting_since < policy.not_before:
         return {

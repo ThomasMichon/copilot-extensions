@@ -230,8 +230,12 @@ class LocalHostConfig:
             github_snapshot_batches=batches,
             stale_pending_cooldown_seconds=stale_cooldown,
         )
-        if config.repositories.stale_reminders and not reviewer_actions:
-            raise ValueError("stale_reminders requires reviewer_actions (repository activity storage)")
+        if config.repositories.stale_reminders:
+            if not reviewer_actions:
+                raise ValueError("stale_reminders requires reviewer_actions (repository activity storage)")
+            from agent_pull_requests.watch_service import WatchService
+            if "stale_reminders" not in inspect.signature(WatchService).parameters:
+                raise ValueError("selected core WatchService does not support stale_reminders")
         if not batches and any(
             getattr(binding, name, None) is not None
             for binding in config.observations for name in ("snapshot_batch", "inventory_query")
