@@ -7,11 +7,14 @@ import os
 import uuid
 from collections.abc import Callable
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from zdd import diagnostics, process_exit, routing
 
-from .serving_reconcile import ServingReconcileError, compare_serving_version
+from .protocol import HTTP_PROTOCOL_VERSION
+from .serving_reconcile import (
+    ServingReconcileError, compare_serving_version, parse_protocol_version,
+)
 
 if TYPE_CHECKING:
     from .client import BridgeClient
@@ -38,11 +41,13 @@ def record_worker(root: Path, launch_id: str) -> None:
 class ServingCandidate:
     def __init__(
         self, root: Path, port: int, version: str,
-        health: Callable[[], dict | None], make_client: Callable[[], BridgeClient],
+        health: Callable[[], dict[str, Any] | None], make_client: Callable[[], BridgeClient],
         *, drain_timeout: float = 10.0,
         before_shutdown: Callable[[], None] | None = None,
+        expected_protocol: int = HTTP_PROTOCOL_VERSION,
     ) -> None:
         self.root, self.port, self.version = root, port, version
+        self.expected_protocol = expected_protocol
         self.launch_id = uuid.uuid4().hex
         self.launcher: object | None = None
         self.process: process_exit.ProcessExitReference | None = None
@@ -61,16 +66,20 @@ class ServingCandidate:
             except (FileNotFoundError, json.JSONDecodeError):
                 # The worker can still be importing or writing its receipt.
                 return None
-            if not isinstance(data, dict) or data.get("launch_id") != self.launch_id:
+            raw_pid = data.get("pid") if isinstance(data, dict) else None
+            raw_start = data.get("process_start_time") if isinstance(data, dict) else None
+            if (
+                not isinstance(data, dict) or data.get("launch_id") != self.launch_id
+                or type(raw_pid) is not int or not isinstance(raw_start, str)
+            ):
                 raise ServingReconcileError("successor launch receipt is invalid")
-            self.process = process_exit.open_process(
-                data.get("pid"), data.get("process_start_time"),
-            )
+            self.process = process_exit.open_process(raw_pid, raw_start)
         return self.process.pid
 
-    def verify_health(self, body: dict | None, *, ready: bool = True) -> None:
+    def verify_health(self, body: dict[str, Any] | None, *, ready: bool = True) -> None:
         pid = self.pid
         slot = body.get("slot") if isinstance(body, dict) else None
+        version = body.get("version") if isinstance(body, dict) else None
         active = (routing.read_table(self.root, strict=True) or {}).get("active")
         owns_route = isinstance(active, dict) and active.get("pid") == pid
         role = "active" if owns_route else "passive" if active else "unknown"
@@ -82,13 +91,15 @@ class ServingCandidate:
             or (ready and (
                 body.get("status") != "ok" or body.get("ready") is not True
                 or body.get("draining") is True
+                or parse_protocol_version(body) != self.expected_protocol
             ))
-            or compare_serving_version(body.get("version"), self.version) != "current"
+            or not isinstance(version, str)
+            or compare_serving_version(version, self.version) != "current"
             or not isinstance(slot, dict) or type(slot.get("pid")) is not int
             or slot["pid"] != pid
             or slot.get("active") != active
             or slot.get("role") != role
-            or (owns_route and (
+            or (owns_route and isinstance(active, dict) and (
                 active.get("port") != self.port
                 or active.get("process_start_time") != self.process.start_time
             ))
@@ -153,7 +164,7 @@ class ServingCandidate:
                     ) from failure
             raise
 
-    def _verify_active_publication(self, body: dict | None) -> dict:
+    def _verify_active_publication(self, body: dict[str, Any] | None) -> dict[str, Any]:
         self.verify_health(body, ready=False)
         active = (routing.read_table(self.root, strict=True) or {}).get("active")
         if (

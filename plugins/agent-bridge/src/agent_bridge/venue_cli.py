@@ -196,6 +196,7 @@ def _cmd_deploy(
     if getattr(args, "require_live_predecessor", False) and serving is None:
         from .serving_reconcile import (
             ServingReconcileError, compare_serving_version, observe_serving,
+            verify_target_protocol,
         )
 
         if (
@@ -207,6 +208,7 @@ def _cmd_deploy(
             if observed is None:
                 raise ServingReconcileError("required cutover has no verified live local predecessor")
             if compare_serving_version(observed.version, __version__) == "current":
+                verify_target_protocol(getattr(observed, "protocol_version", None))
                 current_result = {"ok": True, "serving_reconcile": "current", "skipped": False}
                 if getattr(args, "json", False):
                     core = _core()
@@ -598,6 +600,7 @@ def _cmd_deploy(
     if res.ok and serving is not None:
         from .serving_reconcile import (
             ServingReconcileError, compare_serving_version, observe_serving,
+            verify_target_protocol,
         )
 
         try:
@@ -607,6 +610,7 @@ def _cmd_deploy(
                     or compare_serving_version(current.version, __version__) != "current"
                 ):
                     raise ServingReconcileError("cutover did not converge the serving runtime")
+                verify_target_protocol(getattr(current, "protocol_version", None))
         except ServingReconcileError as exc:
             res.ok = False
             res.error = str(exc)
