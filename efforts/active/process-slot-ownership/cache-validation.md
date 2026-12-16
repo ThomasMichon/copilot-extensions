@@ -82,6 +82,21 @@ fixture assertions must not be presented as a passing whole-tree registry
 attestation. No source hash, provenance record or historical artifact was
 updated merely to erase that evidence.
 
+The independent evidence-capture runner also still needs reconciliation:
+`tools/bridge_http52_evidence.py` selects the removed withdrawal test name.
+Its live selection/counts must use the current timeout case (one), cleanup/
+reopen cases (four) and expiry cases (three) before a fresh full capture can
+pass its count check. Restoring module collection is not execution or repair
+of that runner. Its frozen historical inventory remains unchanged.
+
+The required whole-file typing ratchet also exposed legacy untyped helpers in
+the touched cache/contract test modules. Explicit fixture/callback annotations,
+owner imports, typed test-double boundaries and Optional assertions now pass
+strict MyPy for both Linux and Windows targets. The same bounded behavioral
+selection then passed **175 cases, 1,268 deselected in 23.41 seconds**, cleanup
+verified. The health assertion pins `"live_message_inspection": 1` literally,
+independently of the producer's capability constants.
+
 ## Next acceptance
 
 The three fixture failures and two import errors are corrected in the bounded

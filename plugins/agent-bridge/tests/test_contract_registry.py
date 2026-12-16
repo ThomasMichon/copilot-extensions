@@ -9,19 +9,24 @@ import os
 import subprocess
 import struct
 import sys
+import time
 import types
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any, Literal, TypedDict, cast
 
 import pytest
 import agent_bridge_contract_registry as registry_codec
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from agent_bridge import protocol as bridge_protocol
-from agent_bridge.models import StartSessionRequest, StartSessionResponse
+from agent_bridge.agent_registry import AgentResolver
+from agent_bridge.db import Database
+from agent_bridge.models import StartSessionResponse
 from agent_bridge.routes import health as health_route
 from agent_bridge.routes.sessions import start_session
-from agent_bridge.session_host import protocol as host_protocol
+from agent_bridge.session_start_models import StartSessionRequest
+from agent_remote_driver.session_host import protocol as host_protocol
 
 pytestmark = pytest.mark.guard
 
@@ -49,12 +54,24 @@ _GIT_ENV_NAMES = {
     "GIT_CONFIG_NOSYSTEM",
     "GIT_CONFIG_COUNT",
 }
+_GIT_CREATION_FLAGS = 0
+if sys.platform == "win32":
+    _GIT_CREATION_FLAGS = subprocess.CREATE_NO_WINDOW
 
 
-def _fixture(relative: str) -> dict:
+class _GitOptions(TypedDict):
+    check: bool
+    capture_output: bool
+    text: Literal[True]
+    env: dict[str, str]
+    timeout: int
+    creationflags: int
+
+
+def _fixture(relative: str) -> dict[str, Any]:
     if relative == "registry.json":
         return registry_codec.load(REPO).materialized
-    return json.loads((CONTRACT / relative).read_text(encoding="utf-8"))
+    return cast(dict[str, Any], json.loads((CONTRACT / relative).read_text(encoding="utf-8")))
 
 
 def test_http_declared_generation_matches_current_fixture() -> None:
@@ -154,7 +171,7 @@ def test_startup_readiness_fixture_matches_typed_wire_and_legacy_omission() -> N
 
 
 @pytest.mark.parametrize("status", ["failed", "unsupported"])
-def test_startup_readiness_fixture_does_not_report_failure_as_ready(status) -> None:
+def test_startup_readiness_fixture_does_not_report_failure_as_ready(status: str) -> None:
     from agent_bridge.plugin_readiness import PluginReadinessResult
 
     fixture = _fixture("fixtures/http/current/startup-plugin-readiness-generation-44.json")
@@ -194,8 +211,8 @@ def test_startup_readiness_wire_ignores_future_fields_without_relaxing_ownership
     )),
 )
 async def test_startup_golden_replays_through_public_http_and_durable_inbox(
-    name, tmp_db, monkeypatch,
-):
+    name: str, tmp_db: Database, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from fastapi import FastAPI
     from httpx import ASGITransport, AsyncClient
     from agent_bridge.routes import live_sessions
@@ -204,7 +221,7 @@ async def test_startup_golden_replays_through_public_http_and_durable_inbox(
     body = fixture["request"]
     session_id = body["expected_session_id"]
     expected_context = fixture["queued_message"]["plugin_readiness"]
-    monkeypatch.setattr(live_sessions.time, "time", lambda: 100.0)
+    monkeypatch.setattr(time, "time", lambda: 100.0)
     tmp_db.register_live_session(
         session_id, machine="synthetic", cwd=body["plugin_readiness"]["cwd"],
         worktree_id="example-worktree", repo="example", branch=None, pid=None, role=None, now=100.0,
@@ -268,7 +285,9 @@ async def test_startup_golden_replays_through_public_http_and_durable_inbox(
 
 @pytest.mark.parametrize("mode", ["acp", "cli"])
 @pytest.mark.parametrize("allow_retry", [True, False])
-def test_native_resume_fixture_selects_mode_qualified_client_route(monkeypatch, mode, allow_retry):
+def test_native_resume_fixture_selects_mode_qualified_client_route(
+    monkeypatch: pytest.MonkeyPatch, mode: str, allow_retry: bool,
+) -> None:
     from agent_bridge.client import BridgeClient
     from unittest.mock import Mock
 
@@ -289,7 +308,7 @@ def test_native_resume_fixture_selects_mode_qualified_client_route(monkeypatch, 
 
 
 @pytest.mark.asyncio
-async def test_owner_record_fixture_matches_real_cold_lookup(monkeypatch):
+async def test_owner_record_fixture_matches_real_cold_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
     from agent_bridge.agent_registry import AgentConfig
     from agent_bridge.routes import worktree_probe, worktrees
     from unittest.mock import AsyncMock
@@ -299,7 +318,9 @@ async def test_owner_record_fixture_matches_real_cold_lookup(monkeypatch):
     resolver = SimpleNamespace(agents={"example": owner})
     command = AsyncMock(return_value=json.dumps(fixture["required_owner_record"]))
     monkeypatch.setattr(worktrees, "_run_for_agent", command)
-    match = await worktree_probe.probe_live_worktree("example-worktree", resolver)
+    match = await worktree_probe.probe_live_worktree(
+        "example-worktree", cast(AgentResolver, resolver),
+    )
     assert match is not None
     agent, entry = match
     assert agent == "example" and entry.id == "example-worktree"
@@ -313,6 +334,7 @@ def test_provider_creation_fixture_requires_explicit_capability() -> None:
     assert request.provider_instance and request.creation_key
     assert fixture["capability"]["provider_creation"] == bridge_protocol.PROVIDER_CREATION_PROTOCOL_VERSION
     response = StartSessionResponse.model_validate(fixture["response"])
+    assert response.creation is not None
     assert response.creation["native_session_id"] and response.creation["venue"]["instance_id"]
     assert response.creation["venue"]["capabilities"]["instance_pinned_exec"] is True
     assert "worktree" not in response.creation
@@ -331,7 +353,7 @@ def test_workspace_creation_fixture_matches_additive_models_and_capability_floor
 
 
 @pytest.mark.parametrize("generation", [35, 45])
-def test_qualified_peer_contract_matches_current_fixture(generation) -> None:
+def test_qualified_peer_contract_matches_current_fixture(generation: int) -> None:
     from agent_bridge.live_peer_address import LivePeerAddress
     from agent_bridge.remote_operations import REMOTE_PEER_REPLY_MIN_VERSION, REMOTE_RECEIPT_REPLY_MIN_VERSION
     from agent_bridge.routes.remote import RemoteLiveMessageRequest
@@ -367,7 +389,7 @@ def test_live_registration_fixture_preserves_opt_in_wire_shape_and_default() -> 
 
 @pytest.mark.parametrize("generation", [35, 36, 37, 38, 39, 40, 41, 42, 43, 44])
 @pytest.mark.parametrize("owner", ["prompt_models", "routes-prompts"])
-def test_native_bound_wire_is_preserved_at_later_generations(owner, generation) -> None:
+def test_native_bound_wire_is_preserved_at_later_generations(owner: str, generation: int) -> None:
     from agent_bridge.prompt_models import SubmitPromptRequest, SubmitPromptResponse
 
     previous = _fixture(f"fixtures/http/current/native-bound-extracted-{owner}-generation-33.json")
@@ -398,14 +420,16 @@ def test_worktree_render_contract_declares_versioned_opt_in_and_retained_holder(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("generation", [38, 39, 40, 41, 42, 43, 44])
-async def test_remote_acp_route_matches_independent_expected_wire(monkeypatch, generation):
+async def test_remote_acp_route_matches_independent_expected_wire(
+    monkeypatch: pytest.MonkeyPatch, generation: int,
+) -> None:
     from agent_bridge import remote_acp_sessions
-    from agent_bridge.models import SessionStatus
+    from agent_bridge.session_status import SessionStatus
 
     fixture = _fixture(f"fixtures/http/current/remote-acp-models-generation-{generation}.json")
-    observed = []
+    observed: list[tuple[str, dict[str, object]]] = []
 
-    async def connect(manager, name, **kwargs):
+    async def connect(manager: object, name: str, **kwargs: object) -> SimpleNamespace:
         observed.append((name, kwargs))
         return SimpleNamespace(
             session_id="bridge-example", name="example-agent",
@@ -421,7 +445,7 @@ async def test_remote_acp_route_matches_independent_expected_wire(monkeypatch, g
         session_manager=manager, resolver=None, ready=True,
     )))
     response = await start_session(
-        StartSessionRequest.model_validate(fixture["request"]["json"]), request,
+        StartSessionRequest.model_validate(fixture["request"]["json"]), cast(Request, request),
     )
     expected = {**fixture["response"], "protocol_version": bridge_protocol.HTTP_PROTOCOL_VERSION}
     actual = response.model_dump(mode="json", exclude_none=True)
@@ -435,15 +459,22 @@ async def test_remote_acp_route_matches_independent_expected_wire(monkeypatch, g
 
 
 @pytest.mark.parametrize("generation", [38, 39, 40, 41, 42, 43, 44])
-def test_remote_acp_clients_retain_native_request_identity(generation):
+def test_remote_acp_clients_retain_native_request_identity(
+    generation: int, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from agent_bridge.client import BridgeClient, BridgeClientError
 
     fixture = _fixture(f"fixtures/http/current/remote-acp-models-generation-{generation}.json")
     assert fixture["capability"]["remote_acp"] == bridge_protocol.REMOTE_ACP_PROTOCOL_VERSION
     client = BridgeClient.__new__(BridgeClient)
     client._daemon_proto = (generation, 1)
-    calls = []
-    client._request = lambda *args, **kwargs: calls.append((args, kwargs)) or {}
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def request(*args: object, **kwargs: object) -> dict[str, object]:
+        calls.append((args, kwargs))
+        return {}
+
+    monkeypatch.setattr(client, "_request", request)
     client.start_session(**fixture["request"]["json"])
     expected = {**fixture["client_requests"]["start"], "protocol_version": bridge_protocol.HTTP_PROTOCOL_VERSION}
     assert calls[-1][0][2] == expected
@@ -488,7 +519,7 @@ def test_current_workspace_fixture_preserves_original_creation_floor() -> None:
 
 
 def test_live_message_receipt_generation_and_typed_fixture() -> None:
-    from agent_bridge.models import SendMessageRequest, SendMessageResult
+    from agent_bridge.live_message_models import SendMessageRequest, SendMessageResult
 
     fixture = _fixture("fixtures/http/current/live-message-receipt.json")
     assert fixture["capability"]["required_protocol_version"] == (
@@ -560,13 +591,41 @@ def test_http_protocol_constant_fixture_matches_production() -> None:
     }
 
 
-def test_health_fixture_matches_route_serialization(tmp_path, monkeypatch) -> None:
+def test_health_fixture_matches_route_serialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import managed_stop_state
+    from agent_bridge.acquisition_worktree_writer import CAPABILITY as RETAINED_WRITER_CAPABILITY
+    from agent_bridge.acquisition_writer_inspection import CAPABILITY as WRITER_INSPECTION_CAPABILITY
+    from agent_bridge.client_worktree_exact_resume import CAPABILITY as WORKTREE_EXACT_RESUME_CAPABILITY
+    from agent_bridge.creation_worktree_writer import (
+        CAPABILITY as CREATION_WRITER_CAPABILITY,
+        RESUME_CAPABILITY as CREATION_WRITER_RESUME_CAPABILITY,
+    )
+    from agent_bridge.creation_writer_inspection import CAPABILITY as CREATION_WRITER_INSPECTION_CAPABILITY
+    from agent_bridge.dispatch_cli_origin import CAPABILITY as DISPATCH_CLI_ORIGIN_CAPABILITY
+    from agent_bridge.dispatch_origin import CAPABILITY as DISPATCH_ORIGIN_CAPABILITY
+    from agent_bridge.hosting_admission_cli import HOSTING_CAPABILITY, HOSTING_CAPABILITY_VERSION
+    from agent_bridge.live_delivery_state import CAPABILITY as LIVE_DELIVERY_OBSERVATION_CAPABILITY
+    from agent_bridge.live_exact_notify import CAPABILITY as LIVE_EXACT_NOTIFY_CAPABILITY
+    from agent_bridge.live_keyed_receipt import CAPABILITY as LIVE_KEYED_RECEIPT_CAPABILITY
+    from agent_bridge.live_questions import CAPABILITY as LIVE_QUESTION_ANSWERS_CAPABILITY
+    from agent_bridge.managed_exact_end import CAPABILITY as MANAGED_EXACT_END_CAPABILITY
+    from agent_bridge.managed_messages import CAPABILITY as MANAGED_MESSAGES_CAPABILITY
+    from agent_bridge.mux_questions import CAPABILITY as MUX_QUESTION_ANSWERS_CAPABILITY
+    from agent_bridge.native_send_settlement import CAPABILITY as NATIVE_SEND_SETTLEMENT_CAPABILITY
+    from agent_bridge.owner_membership import CAPABILITY as OWNER_MEMBERSHIP
+    from agent_bridge.placement_admission import CAPABILITY as PLACEMENT_ADMISSION_CAPABILITY
+    from agent_bridge.queued_resume import CAPABILITY as STATE_GATED_SEND_RESUME_CAPABILITY
+    from agent_bridge.session_observation_contract import CURRENT_REQUESTS, HISTORY, OBSERVATIONS, TOOL_STATISTICS
+    from agent_bridge.status_schema import CAPABILITY as HOST_STATUS_CAPABILITY
+
     fixture = _fixture("fixtures/http/current/health.json")
     expected = fixture["response"]["json"]
 
     class CarrierManager:
-        def carrier_diagnostics(self):
-            return expected["ssh_carriers"]
+        def carrier_diagnostics(self) -> dict[str, Any]:
+            return cast(dict[str, Any], expected["ssh_carriers"])
 
     monkeypatch.setattr(health_route, "__version__", expected["version"])
     monkeypatch.setattr(health_route, "get_default_manager", CarrierManager)
@@ -587,37 +646,37 @@ def test_health_fixture_matches_route_serialization(tmp_path, monkeypatch) -> No
             )
         )
     )
-    actual = asyncio.run(health_route.health(request))
+    actual = asyncio.run(health_route.health(cast(Request, request)))
     assert actual.pop("capabilities") == {
-        health_route.HOSTING_CAPABILITY: health_route.HOSTING_CAPABILITY_VERSION,
+        HOSTING_CAPABILITY: HOSTING_CAPABILITY_VERSION,
         bridge_protocol.NATIVE_SEND_RECEIPT_CAPABILITY:
             bridge_protocol.NATIVE_SEND_RECEIPT_CAPABILITY_VERSION,
         bridge_protocol.NATIVE_SEND_NO_RESUME_CAPABILITY:
             bridge_protocol.NATIVE_SEND_NO_RESUME_CAPABILITY_VERSION,
-        health_route.LIVE_KEYED_RECEIPT_CAPABILITY: 1,
-        health_route.LIVE_EXACT_NOTIFY_CAPABILITY: 1,
-        health_route.OBSERVATIONS: 1,
-        health_route.HISTORY: 1,
-        health_route.CURRENT_REQUESTS: 1,
-        health_route.OWNER_MEMBERSHIP: 1,
-        health_route.TOOL_STATISTICS: 1,
-        health_route.PORTABLE_MUX_CAPABILITY: 1,
-        health_route.READONLY_PLUGIN_CONTROLS_CAPABILITY: 1,
-        health_route.PORTABLE_INBOX_CAPABILITY: 1,
+        LIVE_KEYED_RECEIPT_CAPABILITY: 1,
+        LIVE_EXACT_NOTIFY_CAPABILITY: 1,
+        OBSERVATIONS: 1,
+        HISTORY: 1,
+        CURRENT_REQUESTS: 1,
+        OWNER_MEMBERSHIP: 1,
+        TOOL_STATISTICS: 1,
+        bridge_protocol.PORTABLE_MUX_CAPABILITY: 1,
+        bridge_protocol.READONLY_PLUGIN_CONTROLS_CAPABILITY: 1,
+        bridge_protocol.PORTABLE_INBOX_CAPABILITY: 1,
         "worktree_record_delegation": 1,
-        health_route.RETAINED_WRITER_CAPABILITY: 1,
-        health_route.WRITER_INSPECTION_CAPABILITY: 1,
-        health_route.CREATION_WRITER_CAPABILITY: 1,
-        health_route.CREATION_WRITER_RESUME_CAPABILITY: 1,
-        health_route.CREATION_WRITER_INSPECTION_CAPABILITY: 1,
+        RETAINED_WRITER_CAPABILITY: 1,
+        WRITER_INSPECTION_CAPABILITY: 1,
+        CREATION_WRITER_CAPABILITY: 1,
+        CREATION_WRITER_RESUME_CAPABILITY: 1,
+        CREATION_WRITER_INSPECTION_CAPABILITY: 1,
         "retained_native_session_recovery": 1,
-        health_route.LIVE_QUESTION_ANSWERS_CAPABILITY: 1,
-        health_route.LIVE_DELIVERY_OBSERVATION_CAPABILITY: 1,
-        health_route.MUX_QUESTION_ANSWERS_CAPABILITY: 1,
-        health_route.HOST_STATUS_CAPABILITY: 1,
-        health_route.NATIVE_SEND_SETTLEMENT_CAPABILITY: 1,
-        health_route.MANAGED_MESSAGES_CAPABILITY: 1,
-        health_route.STATE_GATED_SEND_RESUME_CAPABILITY: 1,
+        LIVE_QUESTION_ANSWERS_CAPABILITY: 1,
+        LIVE_DELIVERY_OBSERVATION_CAPABILITY: 1,
+        MUX_QUESTION_ANSWERS_CAPABILITY: 1,
+        HOST_STATUS_CAPABILITY: 1,
+        NATIVE_SEND_SETTLEMENT_CAPABILITY: 1,
+        MANAGED_MESSAGES_CAPABILITY: 1,
+        STATE_GATED_SEND_RESUME_CAPABILITY: 1,
         "retained_native_metadata_adoption": 1,
         "retained_worktree_resume": 1,
         "retained_keyed_native_admission": 1,
@@ -633,12 +692,12 @@ def test_health_fixture_matches_route_serialization(tmp_path, monkeypatch) -> No
         "remote_native_prompt": 1,
         "remote_exact_live_prompt": 1,
         "worktree_metadata_hydration": 1,
-        health_route.WORKTREE_EXACT_RESUME_CAPABILITY: 1,
-        health_route.managed_stop_state.READ_CAPABILITY: 1,
-        health_route.MANAGED_EXACT_END_CAPABILITY: 1,
-        health_route.PLACEMENT_ADMISSION_CAPABILITY: 1,
-        health_route.DISPATCH_ORIGIN_CAPABILITY: 1,
-        health_route.DISPATCH_CLI_ORIGIN_CAPABILITY: 1,
+        WORKTREE_EXACT_RESUME_CAPABILITY: 1,
+        managed_stop_state.READ_CAPABILITY: 1,
+        MANAGED_EXACT_END_CAPABILITY: 1,
+        PLACEMENT_ADMISSION_CAPABILITY: 1,
+        DISPATCH_ORIGIN_CAPABILITY: 1,
+        DISPATCH_CLI_ORIGIN_CAPABILITY: 1,
         "compatible_native_inbox": 1,
         "durable_live_inbox": 1,
         "retained_delivery_reattempt": 1,
@@ -646,8 +705,7 @@ def test_health_fixture_matches_route_serialization(tmp_path, monkeypatch) -> No
         "native_consumption_inbox": 1,
         "versioned_messages": 1,
         "quiescent_stop": 1,
-        health_route.LIVE_MESSAGE_INSPECTION_CAPABILITY:
-            health_route.LIVE_MESSAGE_INSPECTION_CAPABILITY_VERSION,
+        "live_message_inspection": 1,
     }
     expected["protocol_version"] = bridge_protocol.HTTP_PROTOCOL_VERSION
     expected["drain_contract"] = _fixture("inputs/http47/negotiated-drain.json")["advertised"]["drain_contract"]
@@ -752,7 +810,7 @@ async def test_agents_list_response_fixture_matches_route_serialization() -> Non
             ),
         ),
     )
-    actual = await list_agents(request)
+    actual = await list_agents(cast(Request, request))
     assert actual == expected
 
 
@@ -773,14 +831,14 @@ def test_representative_error_fixture_matches_route() -> None:
         asyncio.run(
             start_session(
                 StartSessionRequest(agent="example-agent"),
-                request,
+                cast(Request, request),
             )
         )
     assert raised.value.status_code == fixture["response"]["status_code"]
     assert {"detail": raised.value.detail} == fixture["response"]["json"]
 
 
-def _historical_protocol(commit: str):
+def _historical_protocol(commit: str) -> types.ModuleType:
     environment = {
         key: value
         for key, value in os.environ.items()
@@ -790,9 +848,9 @@ def _historical_protocol(commit: str):
     environment["GIT_NO_LAZY_FETCH"] = "1"
     environment["GIT_NO_REPLACE_OBJECTS"] = "1"
     command = ["git", "-c", f"safe.directory={REPO}", "-C", str(REPO)]
-    options = {
+    options: _GitOptions = {
         "check": False, "capture_output": True, "text": True, "env": environment,
-        "timeout": 10, "creationflags": subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        "timeout": 10, "creationflags": _GIT_CREATION_FLAGS,
     }
     available = subprocess.run(
         [*command, "rev-parse", "--verify", "--quiet", f"{commit}^{{commit}}"], **options,
@@ -820,7 +878,9 @@ def _historical_protocol(commit: str):
     return module
 
 
-def test_historical_protocol_without_commit_uses_hash_verified_source(monkeypatch) -> None:
+def test_historical_protocol_without_commit_uses_hash_verified_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(
         a[0], 1, "", "",
     ))
@@ -829,7 +889,9 @@ def test_historical_protocol_without_commit_uses_hash_verified_source(monkeypatc
     assert protocol.PROTOCOL_VERSION == 1
 
 
-def test_historical_protocol_rejects_corrupted_frozen_source(monkeypatch) -> None:
+def test_historical_protocol_rejects_corrupted_frozen_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(
         a[0], 1, "", "",
     ))
@@ -840,7 +902,9 @@ def test_historical_protocol_rejects_corrupted_frozen_source(monkeypatch) -> Non
         _historical_protocol(captured["captured_from"]["commit"])
 
 
-def test_historical_protocol_preserves_unrelated_git_failures(monkeypatch) -> None:
+def test_historical_protocol_preserves_unrelated_git_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess(
         a[0], 128, "", "fatal: failed to read repository",
     ))
@@ -848,8 +912,10 @@ def test_historical_protocol_preserves_unrelated_git_failures(monkeypatch) -> No
         _historical_protocol("4ed08dcdd0e72377b95a67d6bd22aec819bf7fec")
 
 
-def test_available_historical_commit_with_missing_source_never_uses_frozen_fallback(monkeypatch):
-    def git(command, **kwargs):
+def test_available_historical_commit_with_missing_source_never_uses_frozen_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def git(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         return subprocess.CompletedProcess(
             command, 0 if "rev-parse" in command else 128, "",
             "" if "rev-parse" in command else "fatal: path missing from existing commit",
@@ -870,9 +936,9 @@ def empty_protocol_repository(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -
     environment["GIT_CONFIG_NOSYSTEM"] = "1"
     environment["GIT_CONFIG_GLOBAL"] = os.devnull
     command = ["git", "-c", "core.hooksPath=" + os.devnull, "-C", str(tmp_path)]
-    options = {
+    options: _GitOptions = {
         "check": True, "capture_output": True, "text": True, "env": environment,
-        "timeout": 10, "creationflags": subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        "timeout": 10, "creationflags": _GIT_CREATION_FLAGS,
     }
     subprocess.run([*command, "init", "--quiet"], **options)
     subprocess.run([
@@ -912,7 +978,7 @@ def test_real_existing_commit_without_source_refuses_frozen_fallback(
     assert "show" in raised.value.cmd
 
 
-def _message_frames(protocol) -> dict[str, dict[str, str]]:
+def _message_frames(protocol: types.ModuleType) -> dict[str, dict[str, str]]:
     u32 = struct.Struct(">I")
     messages = {
         "attach": (
@@ -1007,7 +1073,9 @@ async def test_session_host_fixture_frames_decode(relative: str) -> None:
         reader = asyncio.StreamReader()
         reader.feed_data(base64.b64decode(encoded_message["frame_base64"]))
         reader.feed_eof()
-        message_type, payload = await host_protocol.read_message(reader)
+        message = await host_protocol.read_message(reader)
+        assert message is not None
+        message_type, payload = message
         if name == "unknown":
             assert message_type is None
         else:
