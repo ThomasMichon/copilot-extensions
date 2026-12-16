@@ -973,7 +973,7 @@ def test_payload_marketplace_handoff_preserves_manager_isolation_and_engine_over
     monkeypatch.setattr(manager_update_check, "invalidate", lambda: None)
     monkeypatch.setattr("worktree_manager.picker_review.require_writable", lambda: None)
     monkeypatch.setattr("worktree_manager.engine_toolchain_context.require_context", lambda *_a, **_kw: None)
-    monkeypatch.setattr(engine_update_process.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr("worktree_manager.engine_update_process.subprocess.run", fake_subprocess_run)
     monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", "isolated-test")
 
     rc = update_orchestration.run_update_steps([], _FakeRun(), version="1.0.0")  # type: ignore[arg-type]
