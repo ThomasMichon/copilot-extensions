@@ -2004,6 +2004,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                 return 3
         from .supervisor_source import try_self_update, wait_or_handoff
         daemon_audit(self, "start", "singleton-acquired" if single_instance else "unguarded-run", outcome="ok")
+        reconnect_streak = 0
         try:
             while True:
                 if self._source_handoff is not None and self._source_handoff["phase"] == "withdrawing":
@@ -2068,6 +2069,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     if on_cycle is not None:
                         on_cycle(summary)
                     cycle_finished = True
+                    reconnect_streak = 0
                 except KeyboardInterrupt:
                     break
                 except CompanionIndeterminate:
@@ -2092,6 +2094,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     log.exception("supervisor reconcile cycle failed")
                     if _is_connection_error(exc) or _is_coordinator_demoted(exc):
                         reconnected = self._reconnect()
+                        reconnect_streak = reconnect_streak + 1 if reconnected else 0
                 if try_self_update(self):
                     self.self_update_triggered = True
                     break
@@ -2099,7 +2102,7 @@ class SupervisorDaemon(BoundedReconciliation, SupervisorCycleReconciliation):
                     break
                 try:
                     interval = min(self.poll_interval, 5.0) if self.pool_publication_enabled else self.poll_interval
-                    if wait_or_handoff(self, interval, reconnected=reconnected):
+                    if wait_or_handoff(self, interval, reconnected=reconnected, reconnect_attempt=reconnect_streak):
                         self.self_update_triggered = True
                         break
                 except KeyboardInterrupt:

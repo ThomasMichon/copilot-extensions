@@ -821,4 +821,98 @@ def test_serve_cuts_over_promptly_after_managed_uncertainty_and_coordinator_503_
     assert sleeps == [2.0, 1.0, 1.0]
 
 
+def test_serve_backs_off_repeatedly_failing_reconnects_and_resets_on_recovery() -> None:
+    """Consecutive failing replacement clients must back off exponentially toward
+    poll_interval rather than spinning at 1s indefinitely, and reset after a
+    successful reconcile."""
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    sleeps: list[float] = []
+    cycles = [0]
+
+    class _SequenceClient(_StubClient):
+        def list_registrations(self, **_kwargs: Any) -> list[dict[str, Any]]:
+            cycles[0] += 1
+            if cycles[0] <= 6:
+                raise ConnectionRefusedError("persistent outage")
+            if cycles[0] == 7:
+                return []  # recovery resets reconnect_streak
+            raise ConnectionRefusedError("later transient blip")
+
+    def bounded_sleep(duration: float) -> None:
+        sleeps.append(duration)
+        if len(sleeps) >= 8:
+            raise KeyboardInterrupt()
+
+    daemon = SupervisorDaemon(
+        _SequenceClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=_Lock(granted=True),
+        client_factory=_SequenceClient,
+        poll_interval=30.0,
+        sleep=bounded_sleep,
+    )
+    assert daemon.serve(once=False) == 0
+    assert sleeps == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0, 30.0, 1.0]
+
+
+def test_wait_or_handoff_throttles_probes_and_backs_off_persistent_managed_uncertainty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Across repeated serve() iterations with a changed current-version marker and
+    persistent _managed_uncertain, wait_or_handoff must back off its wake window
+    and throttle _maybe_self_update() via _SUPERSESSION_RETRY_S across calls."""
+    from agent_dispatch import supervisor_source
+    from agent_dispatch.supervisor_daemon import SupervisorDaemon
+
+    old_version = "0.28.18-dev1+source." + "a" * 40 + "." + "b" * 16 + ".profile." + "c" * 16
+    new_version = "0.28.19-dev1+source." + "d" * 40 + "." + "e" * 16 + ".profile." + "f" * 16
+    (tmp_path / "current-version").write_text(new_version, encoding="utf-8")
+
+    clock = [100.0]
+    daemon = SupervisorDaemon(
+        _StubClient(),
+        "host",
+        launcher=_NoopLauncher(),
+        lock=_Lock(granted=True),
+        poll_interval=30.0,
+        clock=lambda: clock[0],
+        self_update_enabled=True,
+        self_update_poll_interval=60.0,
+        self_update_argv=["supervise", "serve"],
+        self_update_install_dir=lambda: tmp_path,
+        self_update_running_version=old_version,
+    )
+    daemon._managed_uncertain.add("managed-companion-stuck")
+
+    probe_times: list[float] = []
+
+    def _record_probe() -> bool:
+        probe_times.append(clock[0])
+        return False
+
+    monkeypatch.setattr(daemon, "_maybe_self_update", _record_probe)
+
+    call_durations: list[float] = []
+    for _ in range(6):
+        call_sleeps: list[float] = []
+
+        def _sleep(duration: float) -> None:
+            call_sleeps.append(duration)
+            clock[0] += duration
+
+        daemon.sleep = _sleep
+        assert supervisor_source.wait_or_handoff(daemon, 30.0) is False
+        call_durations.append(sum(call_sleeps))
+
+    assert call_durations == [1.0, 2.0, 4.0, 8.0, 16.0, 30.0]
+    # Consecutive probes across separate wait_or_handoff() calls are always >= 5s apart.
+    assert len(probe_times) >= 2
+    assert all(
+        b - a >= supervisor_source._SUPERSESSION_RETRY_S
+        for a, b in zip(probe_times, probe_times[1:])
+    )
+
+
 
