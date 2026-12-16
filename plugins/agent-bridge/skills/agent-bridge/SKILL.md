@@ -953,9 +953,11 @@ two capabilities without the destructive take-over:
   a *series of sessions in one worktree*).
 - **Supervised venue workers.** A detached venue launch records its launching
   worktree as `venue.supervisor_ref` on its registration record (`GET
-  /api/v1/live-sessions?supervisor=<machine/project/worktree_id>`). The unified
-  `list`/`show` inventory omits `venue.supervisor_ref`, so callers filtering by
-  supervisor read the retained HTTP registration API directly.
+  /api/v1/live-sessions`). That endpoint accepts only `worktree_id` and
+  `include_dead` query parameters (no `supervisor` parameter), and the unified
+  `list`/`show` inventory omits `venue.supervisor_ref`, so callers finding
+  supervised workers fetch `GET /api/v1/live-sessions` and filter entries
+  client-side by `venue.supervisor_ref == "<machine/project/worktree_id>"`.
 - **Reading conversations uniformly (CLI).**
   `agent-bridge list --active --all-projects --json`,
   `agent-bridge list --active --fleet --json`, and
@@ -963,9 +965,10 @@ two capabilities without the destructive take-over:
   are the canonical CLI commands across both CLI and ACP conversations (replacing
   the retired `agent-bridge live-sessions` listing/resolve commands). They
   project unified inventory fields (`session_id`, `worktree_id`, `project`,
-  `machine`, `hosting`, `control`, `status`, `activity`, `route`, and
-  `driven_by` when present), while omitting representation-only registration
-  diagnostics (`turn_state`, `liveness`, and the full `latest_progress` record).
+  `machine`, `hosting`, `control`, `status`, `active`, `activity_reason`,
+  `disposition.activity`, `route`, and `controller` when present), while omitting
+  representation-only registration diagnostics (`turn_state`, `liveness`, and the
+  full `latest_progress` record).
   **agent-dispatch** separately joins against the Bridge's HTTP registration
   surface (`/api/v1/live-sessions/resolve`) to overlay `turn_state`, `liveness`,
   `driven_by`, and `latest_progress` on `agent-dispatch show`/`list` <!-- marketplace-isolation: allow agent-dispatch-management -->

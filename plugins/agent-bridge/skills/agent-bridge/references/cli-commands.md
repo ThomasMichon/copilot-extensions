@@ -326,7 +326,7 @@ The session is an ordinary **live session** from then on -- observe and steer it
 with bounded reads instead of streaming its transcript into your context:
 
 ```bash
-agent-bridge show <sid> --all-projects --json                # unified inventory: status, hosting, control, activity, route
+agent-bridge show <sid> --all-projects --json                # unified inventory: status, hosting, control, active, activity_reason, disposition.activity, controller, route
 agent-bridge list --active --all-projects --json             # active conversations on this host
 agent-bridge list --active --fleet --json                    # active conversations across the fleet
 agent-bridge result <sid> --json --max-items 5 --max-text-chars 2000 [--position <p>]
