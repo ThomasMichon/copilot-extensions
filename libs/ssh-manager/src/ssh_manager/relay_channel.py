@@ -18,6 +18,7 @@ port stays stable (dotfiles #855).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import os
@@ -25,7 +26,7 @@ import signal
 import sys
 import time
 import uuid
-from collections.abc import Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -186,6 +187,8 @@ class SupervisedRelayForward:
         self._initial_preflight_delay: float | None = None
         self._teardown_failures = 0
         self._generation = 0
+        self._lifecycle_lock = asyncio.Lock()
+        self._lifecycle_owner: asyncio.Task[Any] | None = None
         self._monitor_wake: asyncio.Event | None = None
         self._probe_tasks: set[asyncio.Task[Any]] = set()
         self._proc: asyncio.subprocess.Process | None = None
@@ -327,6 +330,19 @@ class SupervisedRelayForward:
         self._last_preflight_retry_after = None
         return resolved
 
+    @contextlib.asynccontextmanager
+    async def _lifecycle_section(self) -> AsyncIterator[None]:
+        current = asyncio.current_task()
+        if current is not None and self._lifecycle_owner is current:
+            yield
+            return
+        async with self._lifecycle_lock:
+            self._lifecycle_owner = current
+            try:
+                yield
+            finally:
+                self._lifecycle_owner = None
+
     @redacted_exit("credential relay establish", passthrough=(_VenueStopped, RelayPreflightDenied))
     async def establish(self) -> None:
         """Spawn the reverse-forward process and wait for it to stay alive.
@@ -339,181 +355,187 @@ class SupervisedRelayForward:
         time to release. If ssh exits immediately, stderr is captured and
         surfaced as a :class:`ConnectionError`.
         """
-        if self.is_alive:
-            if self._auth_deadline is None or self._now() < self._auth_deadline:
-                return
-            await self._cancel_process()
-        if self._proc is not None:
-            self._proc = None
+        async with self._lifecycle_section():
+            if self.is_alive:
+                if self._auth_deadline is None or self._now() < self._auth_deadline:
+                    return
+                await self._cancel_process()
+            if self._proc is not None:
+                self._proc = None
 
-        host_port = self._resolve_host_port()
-        spec = f"{self._relay_port}:127.0.0.1:{host_port}"
-        if self._remote_bind_host is not None:
-            host = "[::1]" if self._remote_bind_host == "::1" else self._remote_bind_host
-            spec = f"{host}:{spec}"
-        last_err = ""
-        for attempt in range(1, _ESTABLISH_ATTEMPTS + 1):
-            # A monitor-driven reconnect re-checks the gate before every spawn:
-            # the venue may have been stopped during the backoff below.
-            if self._gated_establish and attempt > 1:
-                allowed = await self._reconnect_allowed()
-                if allowed is not True:
-                    message = (
-                        "credential relay reconnect to "
-                        f"{self._target()} declined by its reconnect gate"
+            host_port = self._resolve_host_port()
+            spec = f"{self._relay_port}:127.0.0.1:{host_port}"
+            if self._remote_bind_host is not None:
+                host = "[::1]" if self._remote_bind_host == "::1" else self._remote_bind_host
+                spec = f"{host}:{spec}"
+            last_err = ""
+            for attempt in range(1, _ESTABLISH_ATTEMPTS + 1):
+                # A monitor-driven reconnect re-checks the gate before every spawn:
+                # the venue may have been stopped during the backoff below.
+                if self._gated_establish and attempt > 1:
+                    allowed = await self._reconnect_allowed()
+                    if allowed is not True:
+                        message = (
+                            "credential relay reconnect to "
+                            f"{self._target()} declined by its reconnect gate"
+                        )
+                        if allowed is False:
+                            raise _VenueStopped(message)
+                        raise self._connection_error(message)
+                deadline = await self._run_preflight()
+                args = build_forward_ssh_args(
+                    self._config,
+                    None,
+                    None,
+                    reverse_forwards=[spec],
+                    exit_on_forward_failure=True,
+                )
+                log.debug(
+                    "Establishing credential relay reverse-forward "
+                    "(attempt %d/%d): %s",
+                    attempt,
+                    _ESTABLISH_ATTEMPTS,
+                    "<redacted>" if self._redact else " ".join(args),
+                )
+                proc = await create_ssh_subprocess(
+                    *args,
+                    config=self._config,
+                    env=ssh_process_env(self._config, {_OWNER_ENV: self._owner_token}),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                    **redaction_kwargs(self._redact),
+                )
+                self._proc = proc
+                self._generation += 1
+                self._auth_deadline = deadline
+                self._notify_pid_change()
+                try:
+                    settled = await self._wait_settled(proc)
+                except asyncio.CancelledError:
+                    await self._terminate(proc)
+                    if self._proc is proc:
+                        self._proc = None
+                        self._generation += 1
+                        self._auth_deadline = None
+                        self._teardown_failures = 0
+                    raise
+                if settled.ready:
+                    if deadline is not None and self._now() >= deadline:
+                        await self._cancel_process(expected_proc=proc)
+                        self._preflight_blocked = True
+                        message = (
+                            "credential relay preflight denied"
+                            if self._redact
+                            else "preflight authorization expired during establish"
+                        )
+                        self._last_preflight_error = "preflight denied" if self._redact else message
+                        raise RelayPreflightDenied(message)
+                    self._auth_deadline = deadline
+                    self._preflight_blocked = False
+                    self._last_preflight_error = None
+                    self._initial_preflight_delay = None
+                    self._established_host_port = host_port
+                    self._notify_pid_change()
+                    self._wake_monitor()
+                    log.info(
+                        "Credential relay reverse-forward up on %s (-R %s)",
+                        self._target(),
+                        spec,
                     )
-                    if allowed is False:
-                        raise _VenueStopped(message)
-                    raise self._connection_error(message)
-            deadline = await self._run_preflight()
-            args = build_forward_ssh_args(
-                self._config,
-                None,
-                None,
-                reverse_forwards=[spec],
-                exit_on_forward_failure=True,
-            )
-            log.debug(
-                "Establishing credential relay reverse-forward "
-                "(attempt %d/%d): %s",
-                attempt,
-                _ESTABLISH_ATTEMPTS,
-                "<redacted>" if self._redact else " ".join(args),
-            )
-            proc = await create_ssh_subprocess(
-                *args,
-                config=self._config,
-                env=ssh_process_env(self._config, {_OWNER_ENV: self._owner_token}),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-                **redaction_kwargs(self._redact),
-            )
-            self._proc = proc
-            self._generation += 1
-            self._auth_deadline = deadline
-            self._notify_pid_change()
-            try:
-                settled = await self._wait_settled(proc)
-            except asyncio.CancelledError:
+                    return
+
+                stderr = settled.stderr or await self._drain_stderr(proc)
+                last_err = stderr or last_err or "ssh exited"
+                if self._redact:
+                    # Only which way it failed, never what ssh or the far side said.
+                    stderr = last_err = (
+                        "remote port forwarding failed" if settled.remote_forward_failed
+                        else "ssh exited" if proc.returncode is not None
+                        else "not ready"
+                    )
+                exited_early = proc.returncode is not None
                 await self._terminate(proc)
                 if self._proc is proc:
                     self._proc = None
+                    self._generation += 1
                     self._auth_deadline = None
                     self._teardown_failures = 0
-                raise
-            if settled.ready:
-                if deadline is not None and self._now() >= deadline:
-                    await self._cancel_process()
-                    self._preflight_blocked = True
-                    message = (
-                        "credential relay preflight denied"
-                        if self._redact
-                        else "preflight authorization expired during establish"
+
+                # This channel runs with ExitOnForwardFailure, so an early exit is
+                # almost always the remote bind failing -- and under a CodeSpace's
+                # LogLevel=quiet ssh may exit without saying so. Retry either way.
+                if (settled.remote_forward_failed or exited_early) \
+                        and attempt < _ESTABLISH_ATTEMPTS:
+                    delay = min(
+                        self._backoff_max,
+                        max(2.0, self._backoff_base * (2 ** (attempt - 1))),
                     )
-                    self._last_preflight_error = "preflight denied" if self._redact else message
-                    raise RelayPreflightDenied(message)
-                self._auth_deadline = deadline
-                self._preflight_blocked = False
-                self._last_preflight_error = None
-                self._established_host_port = host_port
-                self._notify_pid_change()
-                log.info(
-                    "Credential relay reverse-forward up on %s (-R %s)",
-                    self._target(),
-                    spec,
-                )
-                return
+                    log.warning(
+                        "Credential relay remote -R bind failed on %s "
+                        "(attempt %d/%d); retrying in %.1fs: %s",
+                        self._target(),
+                        attempt,
+                        _ESTABLISH_ATTEMPTS,
+                        delay,
+                        stderr.strip() or "remote port forwarding failed",
+                    )
+                    woken = await self._sleep_interruptible(delay)
+                    if woken and self.is_alive:
+                        return
+                    continue
+                break
 
-            stderr = settled.stderr or await self._drain_stderr(proc)
-            last_err = stderr or last_err or "ssh exited"
-            if self._redact:
-                # Only which way it failed, never what ssh or the far side said.
-                stderr = last_err = (
-                    "remote port forwarding failed" if settled.remote_forward_failed
-                    else "ssh exited" if proc.returncode is not None
-                    else "not ready"
-                )
-            exited_early = proc.returncode is not None
-            await self._terminate(proc)
-            if self._proc is proc:
-                self._proc = None
+            if not self.is_alive:
                 self._auth_deadline = None
-                self._teardown_failures = 0
-
-            # This channel runs with ExitOnForwardFailure, so an early exit is
-            # almost always the remote bind failing -- and under a CodeSpace's
-            # LogLevel=quiet ssh may exit without saying so. Retry either way.
-            if (settled.remote_forward_failed or exited_early) \
-                    and attempt < _ESTABLISH_ATTEMPTS:
-                delay = min(
-                    self._backoff_max,
-                    max(2.0, self._backoff_base * (2 ** (attempt - 1))),
-                )
-                log.warning(
-                    "Credential relay remote -R bind failed on %s "
-                    "(attempt %d/%d); retrying in %.1fs: %s",
-                    self._target(),
-                    attempt,
-                    _ESTABLISH_ATTEMPTS,
-                    delay,
-                    stderr.strip() or "remote port forwarding failed",
-                )
-                woken = await self._sleep_interruptible(delay)
-                if woken and self.is_alive:
-                    return
-                continue
-            break
-
-        if not self.is_alive:
-            self._auth_deadline = None
-        raise self._connection_error(
-            "credential relay reverse-forward to "
-            f"{self._target()} did not come up: {last_err}"
-        )
+            raise self._connection_error(
+                "credential relay reverse-forward to "
+                f"{self._target()} did not come up: {last_err}"
+            )
 
     @redacted_exit("credential relay start")
     async def start(self) -> None:
         """Establish the relay channel and start the self-healing monitor."""
-        self._stopped = False
-        self._retired = False
-        was_alive = self.is_alive
-        prior_proc = self._proc
-        if self.is_alive:
-            if self._auth_deadline is not None and self._now() >= self._auth_deadline:
-                await self._cancel_process()
-        if not self.is_alive:
-            self._auth_deadline = None
-            self._preflight_blocked = False
-            self._last_preflight_error = None
-            self._last_preflight_retry_after = None
-            self._initial_preflight_delay = None
-            self._teardown_failures = 0
-        try:
-            await self.establish()
-        except RelayPreflightDenied as exc:
-            delay = self._preflight_delay(exc)
-            self._initial_preflight_delay = delay
-            log.warning(
-                "Credential relay preflight denied on %s; retrying in %.1fs: %s",
-                self._target(),
-                delay,
-                self._detail(exc),
-            )
-        else:
-            self._initial_preflight_delay = None
-        if self._monitor_task is None or self._monitor_task.done():
-            self._monitor_wake = asyncio.Event()
-            self._monitor_task = asyncio.create_task(
-                redacted_body(self._redact, "credential relay monitor", self._monitor),
-                name="ssh-manager-relay-monitor",
-            )
-            if self._redact:
-                self._monitor_task.add_done_callback(
-                    retrieve_outcome("credential relay monitor", log),
+        async with self._lifecycle_section():
+            self._stopped = False
+            self._retired = False
+            was_alive = self.is_alive
+            prior_proc = self._proc
+            if self.is_alive:
+                if self._auth_deadline is not None and self._now() >= self._auth_deadline:
+                    await self._cancel_process()
+            if not self.is_alive:
+                self._auth_deadline = None
+                self._preflight_blocked = False
+                self._last_preflight_error = None
+                self._last_preflight_retry_after = None
+                self._initial_preflight_delay = None
+                self._teardown_failures = 0
+            try:
+                await self.establish()
+            except RelayPreflightDenied as exc:
+                delay = self._preflight_delay(exc)
+                self._initial_preflight_delay = delay
+                log.warning(
+                    "Credential relay preflight denied on %s; retrying in %.1fs: %s",
+                    self._target(),
+                    delay,
+                    self._detail(exc),
                 )
-        elif not was_alive or self._proc is not prior_proc:
-            self._wake_monitor()
+            else:
+                self._initial_preflight_delay = None
+            if self._monitor_task is None or self._monitor_task.done():
+                self._monitor_wake = asyncio.Event()
+                self._monitor_task = asyncio.create_task(
+                    redacted_body(self._redact, "credential relay monitor", self._monitor),
+                    name="ssh-manager-relay-monitor",
+                )
+                if self._redact:
+                    self._monitor_task.add_done_callback(
+                        retrieve_outcome("credential relay monitor", log),
+                    )
+            elif not was_alive or self._proc is not prior_proc:
+                self._wake_monitor()
 
     @redacted_exit("credential relay stop")
     async def stop(self) -> None:
@@ -754,8 +776,9 @@ class SupervisedRelayForward:
             return self._generation == captured_generation and self._proc is captured_proc
 
         async def _expire_captured() -> None:
-            if _still_current():
-                await self._cancel_process()
+            async with self._lifecycle_section():
+                if _still_current():
+                    await self._cancel_process(expected_proc=captured_proc)
 
         return await run_bounded_serving_probe(
             probe,
@@ -909,18 +932,23 @@ class SupervisedRelayForward:
             return ""
         return raw.decode(errors="replace")
 
-    async def _cancel_process(self) -> None:
-        proc = self._proc
-        if proc is not None:
-            await self._terminate(proc)
-            self._proc = None
-            self._generation += 1
-            self._auth_deadline = None
-            self._teardown_failures = 0
-            self._notify_pid_change()
-        else:
-            self._auth_deadline = None
-            self._teardown_failures = 0
+    async def _cancel_process(
+        self, *, expected_proc: asyncio.subprocess.Process | None = None,
+    ) -> None:
+        async with self._lifecycle_section():
+            proc = self._proc
+            if expected_proc is not None and proc is not expected_proc:
+                return
+            if proc is not None:
+                await self._terminate(proc)
+                self._proc = None
+                self._generation += 1
+                self._auth_deadline = None
+                self._teardown_failures = 0
+                self._notify_pid_change()
+            else:
+                self._auth_deadline = None
+                self._teardown_failures = 0
 
     @staticmethod
     async def _drain_stderr(proc: asyncio.subprocess.Process) -> str:

@@ -1142,3 +1142,134 @@ async def test_forward_replacement_during_blocked_probe_rearms_deadline(
         assert relay.auth_deadline == 400.0
     finally:
         await relay.stop()
+
+
+async def test_concurrent_establish_and_teardown_serialize_without_untracked_children(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    preflight_entered = asyncio.Event()
+    release_preflight = asyncio.Event()
+    terminate_entered = asyncio.Event()
+    release_terminate = asyncio.Event()
+    preflight_calls = 0
+
+    async def blocking_preflight() -> float | None:
+        nonlocal preflight_calls
+        preflight_calls += 1
+        if preflight_calls == 1:
+            preflight_entered.set()
+            await release_preflight.wait()
+            return 105.0
+        return 250.0
+
+    relay, spawned = _supervised(monkeypatch, preflight_gate=blocking_preflight)
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    orig_terminate = relay._terminate
+    pause_terminate = False
+
+    async def gated_terminate(proc: asyncio.subprocess.Process) -> None:
+        if pause_terminate:
+            terminate_entered.set()
+            await release_terminate.wait()
+        await orig_terminate(proc)
+
+    monkeypatch.setattr(relay, "_terminate", gated_terminate)
+
+    try:
+        # 1. Overlapping establish() / start() calls suspended in preflight must
+        # serialize so only one child is spawned and tracked.
+        first_task = asyncio.create_task(relay.establish())
+        await asyncio.wait_for(preflight_entered.wait(), 2.0)
+        second_task = asyncio.create_task(relay.establish())
+        await asyncio.sleep(0)
+        release_preflight.set()
+        await asyncio.gather(first_task, second_task)
+        assert len(spawned) == 1
+        assert preflight_calls == 1
+        first = spawned[0]
+        assert relay.process_pid == first.pid
+
+        # 2. A suspended expiry teardown must finish before a concurrent establish()
+        # installs its successor, so the teardown cannot clobber the new child.
+        clock[0] = 110.0
+        pause_terminate = True
+        teardown_task = asyncio.create_task(relay._cancel_process())
+        await asyncio.wait_for(terminate_entered.wait(), 2.0)
+        replacement_task = asyncio.create_task(relay.establish())
+        await asyncio.sleep(0)
+        assert len(spawned) == 1, "successor must not spawn while teardown is still in flight"
+        pause_terminate = False
+        release_terminate.set()
+        await asyncio.gather(teardown_task, replacement_task)
+        assert first.returncode == -9
+        assert len(spawned) == 2
+        assert relay.process_pid == spawned[1].pid
+        assert relay.is_alive is True
+        assert relay.auth_deadline == 250.0
+    finally:
+        release_preflight.set()
+        release_terminate.set()
+        await relay.stop()
+
+
+async def test_direct_establish_after_denied_start_wakes_sleeping_monitor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    sleeps: list[float] = []
+    long_sleep_entered = asyncio.Event()
+    long_sleep_cancelled = asyncio.Event()
+    outcomes: list[Exception | float | None] = [
+        RelayPreflightDenied("denied", retry_after=60.0),
+        104.0,
+        200.0,
+    ]
+
+    async def preflight() -> float | None:
+        item = outcomes.pop(0) if outcomes else 200.0
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        preflight_gate=preflight,
+        monitor_interval=15.0,
+        preflight_retry_interval=60.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def custom_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        sleeps.append(delay)
+        if delay == 60.0:
+            long_sleep_entered.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                long_sleep_cancelled.set()
+                raise
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", custom_sleep)
+
+    try:
+        await relay.start()
+        assert not spawned
+        await asyncio.wait_for(long_sleep_entered.wait(), 2.0)
+
+        # Direct establish() (not start()) must wake the sleeping monitor.
+        await relay.establish()
+        assert len(spawned) == 1
+        first = spawned[0]
+        assert relay.auth_deadline == 104.0
+
+        await asyncio.wait_for(long_sleep_cancelled.wait(), 2.0)
+        await _settle(lambda: len(spawned) == 2 and relay.is_alive)
+        assert first.returncode == -9
+        assert relay.auth_deadline == 200.0
+        assert sleeps[:2] == [pytest.approx(60.0), pytest.approx(4.0)]
+    finally:
+        await relay.stop()
