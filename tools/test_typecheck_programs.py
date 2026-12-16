@@ -181,3 +181,92 @@ def test_manifest_refuses_invalid_or_cross_program_imports(
     }), encoding="utf-8")
     with pytest.raises(typecheck.TypecheckError):
         typecheck.load_projects(tmp_path)
+
+
+def test_real_threads_overlap_disjoint_environments_and_serialize_shared_environment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    import threading
+    from tools import typecheck_programs
+
+    first = typecheck.Project("alpha", ("a.py",), (), "strict", "3.10", ("linux",), "req-a.txt")
+    second = typecheck.Project("beta", ("b.py",), (), "strict", "3.10", ("linux",), "req-b.txt")
+    third = typecheck.Project("gamma", ("c.py",), (), "strict", "3.10", ("linux",), "req-a-copy.txt")
+    env_a = tmp_path / "env-a"
+    env_b = tmp_path / "env-b"
+    env_map = {"alpha": env_a, "beta": env_b, "gamma": env_a}
+    barrier = threading.Barrier(2, timeout=5)
+    same_env_active = False
+    same_env_order: list[str] = []
+
+    def run_item(project: typecheck.Project, _files: tuple[str, ...]) -> int:
+        nonlocal same_env_active
+        if project.name in {"alpha", "gamma"}:
+            assert not same_env_active, "same environment path must never run concurrently"
+            same_env_active = True
+            try:
+                if project.name == "alpha":
+                    barrier.wait()
+                same_env_order.append(project.name)
+                typecheck_programs.emit_output(f"out:{project.name}")
+                typecheck_programs.emit_output(f"err:{project.name}", err=True)
+            finally:
+                same_env_active = False
+            return 0
+        barrier.wait()
+        typecheck_programs.emit_output(f"out:{project.name}")
+        return 1
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
+    failed = typecheck_programs.run_disjoint_groups(
+        [(0, first, ("a.py",)), (2, second, ("b.py",)), (3, third, ("c.py",))],
+        {1: "skipped:1"},
+        group_key=lambda project: env_map[project.name],
+        run_item=run_item,
+        max_workers=2,
+    )
+    assert failed is True
+    assert same_env_order == ["alpha", "gamma"]
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == ["out:alpha", "skipped:1", "out:beta", "out:gamma"]
+    assert captured.err.splitlines() == ["err:alpha", "err:gamma"]
+
+
+def test_real_threads_settle_before_raising_earliest_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import os
+    import threading
+    from tools import typecheck_programs
+
+    first = typecheck.Project("first", ("a.py",), (), "strict", "3.10", ("linux",), "req-1.txt")
+    second = typecheck.Project("second", ("b.py",), (), "strict", "3.10", ("linux",), "req-2.txt")
+    third = typecheck.Project("third", ("c.py",), (), "strict", "3.10", ("linux",), "req-1.txt")
+    env_map = {"first": tmp_path / "env-1", "second": tmp_path / "env-2", "third": tmp_path / "env-1"}
+    started = threading.Barrier(2, timeout=5)
+    settled: list[str] = []
+
+    def run_item(project: typecheck.Project, _files: tuple[str, ...]) -> int:
+        if project.name == "first":
+            started.wait()
+            typecheck_programs.emit_output("before-first-error")
+            raise typecheck.TypecheckError("first failure")
+        if project.name == "second":
+            started.wait()
+            settled.append("second-finished")
+            raise RuntimeError("later failure")
+        settled.append("third-should-not-run")
+        return 0
+
+    monkeypatch.setattr(os, "cpu_count", lambda: 2)
+    with pytest.raises(typecheck.TypecheckError, match="first failure"):
+        typecheck_programs.run_disjoint_groups(
+            [(0, first, ("a.py",)), (1, second, ("b.py",)), (2, third, ("c.py",))],
+            {},
+            group_key=lambda project: env_map[project.name],
+            run_item=run_item,
+            max_workers=2,
+        )
+    assert settled == ["second-finished"]
+    assert capsys.readouterr().out.splitlines() == ["before-first-error"]
