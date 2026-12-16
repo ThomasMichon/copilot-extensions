@@ -141,7 +141,7 @@ def test_worktree_checks_reads_provider_neutral_snapshot_for_active_pr(
                 "head_sha": "abc123",
                 "checks_state": "failure",
                 "check_failures": [
-                    {"name": "unit-tests", "kind": "check_run", "status": "COMPLETED", "conclusion": "FAILURE"},
+                    {"name": "unit-tests", "source": "check_run", "state": "failure", "url": ""},
                 ],
             }),
             stderr="",
@@ -153,7 +153,8 @@ def test_worktree_checks_reads_provider_neutral_snapshot_for_active_pr(
     assert seen[1][1:] == ["pr-watch", "snapshot", "org/gitea-repo", "77", "--json"]
     row = json.loads(capsys.readouterr().out.strip())
     assert row["name"] == "unit-tests"
-    assert row["conclusion"] == "FAILURE"
+    assert row["kind"] == "check_run"
+    assert row["conclusion"] == "failure"
 
 
 def test_worktree_merge_supports_now_consent_all_and_active_pr_inference(
@@ -558,3 +559,50 @@ def test_complete_partial_guarded_args_refuses_cleanly_and_passthrough_accepts_l
 
     assert cli.main(["bar", "--", "--reviewer", "someone"]) == 0
     assert seen[-1][1:] == ["pr", "bar", "--reviewer", "someone"]
+
+
+def test_round3_create_no_open_with_head_config_refusal_ready_abandon_mismatch_and_aliases(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    aw = _fake_aw(tmp_path)
+    monkeypatch.setenv(worktree_author.WORKTREES_COMMAND_ENV, str(aw))
+    monkeypatch.setattr(cli, "_github_create", lambda *_a, **_k: pytest.fail("must not open PR"))
+    assert cli.main([
+        "create", "--repo", "org/app", "--head", "feat", "--title", "Fix", "--no-open", "--json",
+    ]) == 2
+    assert "--no-open" in json.loads(capsys.readouterr().out)["error"]
+
+    def fake_active_a(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[1] == "pr-status":
+            return subprocess.CompletedProcess(
+                argv, 0,
+                stdout=json.dumps({"has_pr": True, "repo": "org/a", "number": 55}),
+                stderr="",
+            )
+        pytest.fail(f"must not mutate mismatched repo: {argv}")
+
+    monkeypatch.setattr(worktree_author, "run_command", fake_active_a)
+    assert cli.main(["ready", "--repo", "org/b", "--json"]) == 2
+    assert "org/a" in json.loads(capsys.readouterr().out)["error"]
+    assert cli.main(["abandon", "--repo", "org/b", "--reason", "dup", "--confirm", "--json"]) == 2
+    assert "org/a" in json.loads(capsys.readouterr().out)["error"]
+
+    monkeypatch.setattr(worktree_author, "run_command", lambda *_a, **_k: pytest.fail("must refuse --config"))
+    assert cli.main(["comment", "--body", "hi", "--config", "policy.yaml", "--json"]) == 2
+    assert "--config" in json.loads(capsys.readouterr().out)["error"]
+    assert cli.main(["ready", "--config", "policy.yaml", "--json"]) == 2
+    assert "--config" in json.loads(capsys.readouterr().out)["error"]
+
+    seen: list[list[str]] = []
+
+    def fake_ok(argv: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps({"ok": True}), stderr="")
+
+    monkeypatch.setattr(worktree_author, "run_command", fake_ok)
+    assert cli.main(["pr-comment", "hello", "--json"]) == 0
+    assert seen[-1][1:3] == ["pr-comment", "hello"]
+    capsys.readouterr()
+
+    assert cli.main(["pr-research", "org/app", "--json"]) == 0
+    assert seen[-1][1:] == ["pr-research", "org/app", "--json"]

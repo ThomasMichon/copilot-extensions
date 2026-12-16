@@ -334,7 +334,7 @@ def _snapshot_check_rows(snapshot: dict[str, Any]) -> list[dict[str, object]]:
                     "head_sha": head_sha,
                     "rollup_state": rollup_state,
                     "name": str(item.get("name") or item.get("context") or ""),
-                    "kind": str(item.get("kind") or "check"),
+                    "kind": str(item.get("source") or item.get("kind") or "check"),
                     "status": str(item.get("status") or "COMPLETED"),
                     "conclusion": str(item.get("conclusion") or item.get("state") or "FAILURE"),
                     "details_url": str(item.get("details_url") or item.get("url") or ""),
@@ -581,13 +581,16 @@ def _build_simple_argv(
     prefix: list[str],
     run_kwargs: dict[str, Any],
 ) -> list[str]:
+    if getattr(args, "config", None) is not None:
+        raise ValueError(
+            f"--config requires explicit native target arguments; not supported on worktree-mode {cmd}"
+        )
     json_flag = ["--json"] if getattr(args, "json", False) else []
     if cmd == "ready":
         argv = [*prefix, "pr-ready"]
-        if getattr(args, "repo", None):
-            argv.extend(["--repo", str(args.repo)])
-        if getattr(args, "number", None) is not None:
-            argv.extend(["--pr", str(args.number)])
+        if getattr(args, "repo", None) is not None or getattr(args, "number", None) is not None:
+            repo, number = resolve_target_pr(args, prefix, run_kwargs)
+            argv.extend(["--repo", repo, "--pr", str(number)])
         return [*argv, *json_flag]
     if cmd == "nudge":
         if getattr(args, "repo", None) is not None or getattr(args, "number", None) is not None:
@@ -603,12 +606,13 @@ def _build_simple_argv(
         return [*argv, *json_flag]
     if cmd == "abandon":
         argv = [*prefix, "pr-abandon", "--reason", str(args.reason)]
-        if getattr(args, "repo", None):
-            argv.extend(["--repo", str(args.repo)])
-        if getattr(args, "number", None) is not None:
-            argv.extend(["--pr", str(args.number)])
         if getattr(args, "creation", None):
+            if getattr(args, "repo", None):
+                argv.extend(["--repo", str(args.repo)])
             argv.extend(["--creation", str(args.creation)])
+        elif getattr(args, "repo", None) is not None or getattr(args, "number", None) is not None:
+            repo, number = resolve_target_pr(args, prefix, run_kwargs)
+            argv.extend(["--repo", repo, "--pr", str(number)])
         if getattr(args, "expected_revision", None) is not None:
             argv.extend(["--expected-revision", str(args.expected_revision)])
         if getattr(args, "confirm", False):

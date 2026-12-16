@@ -317,6 +317,21 @@ def _cmd_create(args: argparse.Namespace) -> int:
         msg = "creating a pull request with --head requires both --repo and --title"
         print(json.dumps({"error": msg}) if args.json else f"agent-pull-requests: {msg}", file=sys.stdout if args.json else sys.stderr)
         return 2
+    wt_only = [
+        flag for attr, flag in (
+            ("no_open", "--no-open"),
+            ("branch", "--branch"),
+            ("topic", "--topic"),
+            ("new", "--new"),
+            ("no_attribution", "--no-attribution"),
+            ("confirm_fork", "--confirm-fork"),
+        )
+        if getattr(args, attr, False)
+    ]
+    if wt_only:
+        msg = f"{', '.join(wt_only)} cannot be used with --head; omit --head for local worktree creation"
+        print(json.dumps({"error": msg, "repo": args.repo}) if args.json else f"agent-pull-requests: {msg}", file=sys.stdout if args.json else sys.stderr)
+        return 2
     from .cli_convergence import run_converged_create
 
     return run_converged_create(

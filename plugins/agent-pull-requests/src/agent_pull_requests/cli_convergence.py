@@ -162,6 +162,32 @@ def _translate_legacy_pr_watch(rest: list[str]) -> tuple[str, list[str]]:
     return verb, translated
 
 
+def _translate_single_positional(
+    rest: list[str], *, target_flag: str, skip_if_present: set[str], flags_with_values: set[str],
+) -> list[str]:
+    """Promote one legacy positional operand into ``target_flag`` when absent."""
+    if any(tok in skip_if_present or any(tok.startswith(f + "=") for f in skip_if_present) for tok in rest):
+        return list(rest)
+    translated: list[str] = []
+    promoted = False
+    i = 0
+    while i < len(rest):
+        tok = rest[i]
+        if tok.startswith("-"):
+            translated.append(tok)
+            if tok in flags_with_values and i + 1 < len(rest):
+                translated.append(rest[i + 1])
+                i += 2
+                continue
+        elif not promoted:
+            translated.extend([target_flag, tok])
+            promoted = True
+        else:
+            translated.append(tok)
+        i += 1
+    return translated
+
+
 def _rewrite_tokens(tokens: list[str]) -> list[str]:
     if not tokens or not convergence_enabled():
         return tokens
@@ -189,6 +215,22 @@ def _rewrite_tokens(tokens: list[str]) -> list[str]:
     if candidate == "pr-watch":
         verb, translated = _translate_legacy_pr_watch(tokens[idx + 1 :])
         return [*tokens[:idx], verb, *translated]
+    if candidate == "pr-comment":
+        translated = _translate_single_positional(
+            tokens[idx + 1 :],
+            target_flag="--body",
+            skip_if_present={"--body", "--body-file"},
+            flags_with_values={"--repo", "--number", "--expected-head", "--operation-id", "--claimant-dir", "--worktrees-command", "--config"},
+        )
+        return [*tokens[:idx], canonical, *translated]
+    if candidate == "pr-research":
+        translated = _translate_single_positional(
+            tokens[idx + 1 :],
+            target_flag="--repo",
+            skip_if_present={"--repo"},
+            flags_with_values={"--default-branch", "--claimant-dir", "--worktrees-command"},
+        )
+        return [*tokens[:idx], canonical, *translated]
     updated = list(tokens)
     updated[idx] = canonical
     return updated
