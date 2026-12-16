@@ -25,6 +25,13 @@ from typing import Any
 
 from work_coalescing_singleton import CoalescingServer
 
+from .dynamic_subscriptions import DynamicSubscriptionStore
+from .dynamic_subscriptions_daemon import (
+    DYNAMIC_KINDS,
+    DYNAMIC_MUTATION_KINDS,
+    handle_dynamic_request,
+    has_dynamic_pr_demand,
+)
 from .watch_contract import ALL_TRANSITIONS, DEFAULT_UNTIL, Baseline, PRSnapshot
 from .watch_delivery import Deliveries
 from .watch_notification import (
@@ -136,6 +143,10 @@ class WatchDaemon:
         if supports_callback_cwd and persist:
             raise ValueError("callback cwd persistence requires isolated v2 storage")
         self._registry = WatchRegistry()
+        self._dynamic = DynamicSubscriptionStore(
+            state_root=state_root if state_root is not None else (state_dir() if persist else None),
+            persist=persist,
+        )
         self._fetch = fetch
         self._native_fetch = native_fetch
         self._effect_guard = effect_guard
@@ -186,12 +197,13 @@ class WatchDaemon:
         immediately resume polling each restored key -- no caller needs to
         re-``subscribe``; the reattach is transparent to them."""
         entries = self._read_state()
-        if not entries:
-            return
-        self._registry.restore_state(entries, strict=isinstance(entries, VersionedSubscriptions))
-        self._deliveries.resume()
-        for key in self._registry.active_keys():
-            self._ensure_poller(key)
+        if entries:
+            self._registry.restore_state(entries, strict=isinstance(entries, VersionedSubscriptions))
+            self._deliveries.resume()
+            for key in self._registry.active_keys():
+                self._ensure_poller(key)
+        for repo, number in self._dynamic.active_pr_targets():
+            self._ensure_poller(WatchKey(repo=repo, number=number))
 
     def _read_state(self) -> list[dict[str, Any]]:
         try:
@@ -330,7 +342,7 @@ class WatchDaemon:
     # -- control-plane entrypoint -----------------------------------
 
     def compute(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if kind not in {"register", "unregister"}:
+        if kind not in {"register", "unregister"} and kind not in DYNAMIC_MUTATION_KINDS:
             return self._compute_request(kind, payload)
         with self._admission:
             if not self._accepting_mutations:
@@ -344,6 +356,11 @@ class WatchDaemon:
                 self._admission.notify_all()
 
     def _compute_request(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if kind in DYNAMIC_KINDS:
+            return handle_dynamic_request(
+                kind, payload, store=self._dynamic,
+                ensure_poller=self._ensure_poller, fetch=self._fetch,
+            )
         if kind == "register":
             return self._handle_register(payload)
         if kind == "unregister":
@@ -800,14 +817,15 @@ class WatchDaemon:
     def _poll_loop(self, key: WatchKey) -> None:
         idle_since: float | None = None
         while not self._shutdown_event.is_set():
-            if self._registry.subscriber_count(key) == 0:
+            dyn_demand = has_dynamic_pr_demand(self._dynamic, key)
+            if self._registry.subscriber_count(key) == 0 and not dyn_demand:
                 idle_since = idle_since or time.monotonic()
                 if time.monotonic() - idle_since >= self._idle_exit:
                     break
                 self._shutdown_event.wait(timeout=0.5)
                 continue
             idle_since = None
-            if not self._registry.watching_count(key):
+            if not self._registry.watching_count(key) and not dyn_demand:
                 self._deliveries.resume()
                 break
             fetch_revision = self._registry.revision()
@@ -833,6 +851,8 @@ class WatchDaemon:
                     self._observation_errors[str(key)] = "native_snapshot_unavailable"
             if self._shutdown_event.is_set():
                 break
+            if snap is not None and not key.worktrees_command:
+                self._dynamic.observe_snapshot(key.repo, key.number, snap)
             try:
                 with self._persist_lock:
                     before = self._registry.revision()
@@ -902,7 +922,9 @@ class WatchDaemon:
             # replaced it otherwise).
             if self._pollers.get(key) is threading.current_thread():
                 del self._pollers[key]
-        if not self._shutdown_event.is_set() and self._registry.watching_count(key):
+        if not self._shutdown_event.is_set() and (
+            self._registry.watching_count(key) or has_dynamic_pr_demand(self._dynamic, key)
+        ):
             self._ensure_poller(key)
 
     def status(self) -> dict[str, Any]:

@@ -920,6 +920,10 @@ def build_parser() -> argparse.ArgumentParser:
     version = subparsers.add_parser("version", help="print the agent-pull-requests version and exit")
     version.set_defaults(handler=_cmd_version)
 
+    from .dynamic_subscriptions_cli import add_dynamic_subscription_parsers
+
+    add_dynamic_subscription_parsers(subparsers, watch_request=_watch_request)
+
     return parser
 
 
