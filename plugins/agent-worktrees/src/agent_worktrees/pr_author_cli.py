@@ -108,6 +108,10 @@ def add_parsers(sub: argparse._SubParsersAction[argparse.ArgumentParser]) -> Non
             parser.add_argument("--expected-head", required=True)
             parser.add_argument("--expected-remote-head",
                                 help="Optional exact old remote tip; empty means first push")
+            parser.add_argument(
+                "--credential-command",
+                help="Trusted non-secret JSON argv for typed ADO provider reads; not Git transport credentials",
+            )
 
 
 def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
@@ -124,6 +128,7 @@ def capabilities(config: cfg.Config, repository: str) -> dict[str, Any]:
             "qualified-create": all_providers,
             "metadata-update": all_providers,
             "source-push": all_providers, "remote-evidence": False,
+            "source-push-observe-credentials": pr.enabled and pr.provider == "azure-devops",
             "worker-policy-config": thread_supported,
             "worker-policy-export": True,
             "draft-ready": thread_supported,
@@ -420,10 +425,22 @@ def cmd_push(args: argparse.Namespace) -> int:
         prcfg = resolution.repo_config.pr
         if origin is not None:
             labels.validate_policy(prcfg, origin)
+        credential_options: dict[str, Any] = {}
+        if getattr(args, "credential_command", None) is not None:
+            from .pr_credential_command import command_source
+
+            if origin is not None:
+                raise ValueError("Typed observation credentials cannot reconcile publication labels")
+            if not prcfg.enabled or prcfg.provider != "azure-devops":
+                raise ValueError("Typed source-push observation requires an enabled Azure DevOps target")
+            credential_options["credential_source"] = command_source(
+                args.credential_command, max_acquisitions=2,
+            )
         result = pr_source_publication.publish_source(
             identity, config, target_repo=args.repo, workspace=args.workspace,
             branch=args.branch, expected_head=args.expected_head,
             expected_remote_head=args.expected_remote_head,
+            **credential_options,
         )
         if result.get("ok") and origin is not None:
             try:

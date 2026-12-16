@@ -131,6 +131,10 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             author.add_argument("--head", required=True)
             author.add_argument("--expected-head", required=True)
             author.add_argument("--expected-remote-head", default=None)
+            author.add_argument(
+                "--credential-command",
+                help="Trusted non-secret JSON argv for typed ADO provider observation, not Git credentials",
+            )
 
 
 def config_options(args: Any) -> list[str]:
@@ -241,12 +245,22 @@ def _run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
                 "merge-dry-run": True,
                 "comment-post": True,
                 "review-submit": True,
+                "source-push-observe-credentials": True,
             },
         }
     if args.command == "ready" and args.number < 1:
         raise ValueError("--number must be positive")
     operation = {"update": "metadata-update", "push": "source-push", "ready": "draft-ready"}[args.command]
     support = capability(args, prefix, operation)
+    credential_command = getattr(args, "credential_command", None) if args.command == "push" else None
+    if credential_command is not None and (
+        support.get("provider") != "azure-devops"
+        or support["operations"].get("source-push-observe-credentials") is not True
+    ):
+        raise ValueError(
+            "Selected Worktrees runtime does not advertise typed source-push observation; "
+            "no source push or credential fallback was attempted"
+        )
     command = {"update": "pr-update", "push": "pr-push", "ready": "pr-author-ready"}[args.command]
     argv = [command, f"--repo={args.repo}", "--json"]
     argv.extend(config_options(args))
@@ -274,6 +288,8 @@ def _run(args: Any, prefix: list[str]) -> tuple[int, dict[str, Any]]:
         ))
         if args.expected_remote_head is not None:
             argv.append(f"--expected-remote-head={args.expected_remote_head}")
+        if credential_command is not None:
+            argv.append(f"--credential-command={credential_command}")
     if getattr(args, "publication_origin", None):
         argv.append(f"--publication-origin={args.publication_origin}")
     argv.extend(f"--publication-label={label}" for label in getattr(args, "publication_label", ()))
@@ -346,6 +362,8 @@ def _execute(args: Any, prefix: list[str], argv: list[str],
     if args.command == "push" and (
         payload.get("head") != args.expected_head or payload.get("observed_head") != args.expected_head
         or payload.get("branch") != args.head or payload.get("publication_state") != "pushed"
+        or (getattr(args, "credential_command", None) is not None
+            and payload.get("provider_observed_head") != args.expected_head)
     ):
         raise RuntimeError("Native source response does not confirm the selected candidate; reconcile before retrying")
     return 0, payload
