@@ -3695,18 +3695,27 @@ def test_stage_precompiles_slot_bytecode_and_app_launcher_runs_venv_directly_wit
     assert not list((slot / ".venv").rglob("*.pyc")), "bytecode must stay outside the immutable slot"
     mtimes_before = {str(path): path.stat().st_mtime_ns for path in fixture_pycs}
 
-    # Strip uv from PATH and poison ambient PYTHONPYCACHEPREFIX; ordinary staged launch
-    # must still succeed directly through the slot .venv interpreter and reuse precompiled .pyc.
-    empty = caller / "no-uv-bin"
-    empty.mkdir()
+    # Prepend a failing uv shim on PATH and poison ambient PYTHONPYCACHEPREFIX;
+    # ordinary staged launch must succeed directly through the slot .venv interpreter
+    # without invoking uv and reuse precompiled .pyc.
+    shim_bin = caller / "fail-uv-bin"
+    shim_bin.mkdir()
+    if os.name == "nt":
+        (shim_bin / "uv.cmd").write_text(
+            "@echo off\r\n>&2 echo unexpected uv invocation\r\nexit /b 99\r\n",
+            encoding="utf-8", newline="",
+        )
+        (shim_bin / "uv.exe").write_text("not-an-exe", encoding="utf-8")
+    posix_uv = shim_bin / "uv"
+    posix_uv.write_text("#!/bin/sh\necho unexpected uv invocation >&2\nexit 99\n", encoding="utf-8", newline="\n")
+    posix_uv.chmod(0o700)
     poison_cache = caller / "ambient-pycache"
     direct_env = dict(environment, PYTHONPYCACHEPREFIX=str(poison_cache))
     if extension == ".sh":
-        # Keep POSIX shell utilities available while ensuring uv is absent.
         _shell, utilities = _posix_shell()
-        direct_env["PATH"] = utilities
+        direct_env["PATH"] = str(shim_bin) + os.pathsep + utilities
     else:
-        direct_env["PATH"] = str(empty)
+        direct_env["PATH"] = str(shim_bin)
     result = invoke(slot / ("fixture-app" + extension), ["probe-arg"], caller, direct_env)
     assert result.returncode == 0, result.stdout + result.stderr
     facts = json.loads(result.stdout)
@@ -3716,4 +3725,48 @@ def test_stage_precompiles_slot_bytecode_and_app_launcher_runs_venv_directly_wit
     assert not list((slot / ".venv").rglob("*.pyc"))
     mtimes_after = {str(path): path.stat().st_mtime_ns for path in fixture_pycs}
     assert mtimes_after == mtimes_before
+
+
+@pytest.mark.parametrize("application", ["standalone-service"], indirect=True)
+@pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
+def test_qualification_accepts_slot_external_pycache_and_refuses_unprefixed(
+    application: tuple[Path, Path, Path, dict[str, str]], extension: str,
+) -> None:
+    """qualify_installed_application accepts slot-scoped pycache_prefix and refuses unprefixed writes."""
+    root, slot, caller, environment = application
+    environment["UV_PYTHON"] = sys.executable
+    installed = invoke(slot / ("install" + extension), [], caller, environment)
+    assert installed.returncode == 0, installed.stdout + installed.stderr
+    python = str(engine.runtime.slot_python(root, slot.name))
+    native_python = engine._native_retained_path(python)
+    cache_dir = root / "cache" / "python" / slot.name
+    cache_arg = ("\\\\?\\" + str(cache_dir)) if os.name == "nt" else str(cache_dir)
+    probe_code = (
+        "import importlib.util, json, pathlib, sys; "
+        "slot = pathlib.Path(sys.argv[1]); "
+        "spec = importlib.util.spec_from_file_location('q', slot / 'install.py'); "
+        "api = importlib.util.module_from_spec(spec); sys.modules['q'] = api; spec.loader.exec_module(api); "
+        "res = api.qualify_installed_application(slot, component='ssh-service', command='agent-ssh-service', entry_point='fixture_app:cli'); "
+        "print(json.dumps({'slot': str(res.slot), 'no_bc': sys.dont_write_bytecode, 'prefix': sys.pycache_prefix}))"
+    )
+    ok = subprocess.run(
+        [native_python, "-I", "-X", "utf8", "-X", f"pycache_prefix={cache_arg}", "-c", probe_code, str(slot)],
+        executable=native_python, cwd=caller, env=environment, capture_output=True, text=True, timeout=30,
+        creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
+    )
+    assert ok.returncode == 0, ok.stdout + ok.stderr
+    facts = json.loads(ok.stdout)
+    assert facts["no_bc"] is False and facts["prefix"] == cache_arg
+    assert not list((slot / ".venv").rglob("*.pyc"))
+
+    # Unprefixed writable execution and wrong external prefix must still be refused.
+    for bad_flags in ([], ["-X", f"pycache_prefix={caller / 'wrong-cache'}"]):
+        rejected = subprocess.run(
+            [native_python, "-I", "-X", "utf8", *bad_flags, "-c", probe_code, str(slot)],
+            executable=native_python, cwd=caller, env=environment, capture_output=True, text=True, timeout=30,
+            creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
+        )
+        assert rejected.returncode != 0
+        assert "isolated no-bytecode Python" in rejected.stderr
+
 
