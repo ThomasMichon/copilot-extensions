@@ -320,14 +320,55 @@ sys.exit(0 if ready else 1)
     return result.returncode == 0
 
 
+def _promoted_scope(repo_dir: Path | None, *, inherit_repo: bool = False) -> Any:
+    import contextlib
+
+    try:
+        from ._promoted_payload import promoted_marketplace_scope
+    except ImportError:
+        return contextlib.nullcontext()
+    return promoted_marketplace_scope(
+        home=reconcile._home(),
+        copilot_home=reconcile._copilot_home(),
+        repo_dir=repo_dir,
+        inherit_repo=inherit_repo,
+    )
+
+
+def _namespaced_cell_active(name: str) -> bool:
+    try:
+        from ._promoted_payload import namespaced_cell_active
+    except ImportError:
+        return False
+    return namespaced_cell_active(name)
+
+
 def plan_registered(
     name: str, platform_name: str, *, force: bool, gate_context: Path | None = None,
     source: PreparedRuntimeSource | None = None,
     repository_contexts: tuple[Path, ...] | None = (),
     check_footprint: bool = True,
 ) -> RuntimeUpdateStep:
+    with _promoted_scope(gate_context) as active_override:
+        if active_override is not None and not _namespaced_cell_active(name):
+            pdir = active_override.plugin_dir(name)
+        else:
+            pdir = reconcile.core_installed_payload_dir(name)
+        return _plan_registered_scoped(
+            name, platform_name, force=force, gate_context=gate_context,
+            source=source, repository_contexts=repository_contexts,
+            check_footprint=check_footprint,
+            pdir=pdir,
+        )
 
-    pdir = reconcile.core_installed_payload_dir(name)
+
+def _plan_registered_scoped(
+    name: str, platform_name: str, *, force: bool, gate_context: Path | None = None,
+    source: PreparedRuntimeSource | None = None,
+    repository_contexts: tuple[Path, ...] | None = (),
+    check_footprint: bool = True,
+    pdir: Path | None = None,
+) -> RuntimeUpdateStep:
     step = RuntimeUpdateStep(name, "runtime_reconcile", pdir or Path())
     if repository_contexts is None:
         detail = "SSH" if name == "agent-ssh" else "Vault"
@@ -569,8 +610,9 @@ def plan_modules(
         name = mod["name"]
         if selected_plugins and name not in selected_plugins:
             continue
-        pdir = plugin_dir.parent / mod.get("source", name)
         target = targets.get(name) if targets is not None else None
+        target_ctx = target.context if target is not None else None
+        pdir = plugin_dir.parent / mod.get("source", name)
         if skip_modules and name in skip_modules:
             step = RuntimeUpdateStep(name, "module_update", pdir, status="SKIPPED")
         elif targets is not None and (target is None or not target.required):
@@ -578,12 +620,36 @@ def plan_modules(
                 name, "module_update", pdir, status="SKIPPED (inactive inventory)", required=False,
             )
         else:
-            step = plan_module(
-                name, pdir, platform_name, force=force or name in force_runtimes,
-                gate_context=target.context if target else None,
-                repository_contexts=target.planning_contexts(name) if target else (),
-                source=sources.get(name) if sources is not None else None,
-            )
+            with _promoted_scope(target_ctx) as active_override:
+                if active_override is not None:
+                    if _namespaced_cell_active(name):
+                        cell_pdir = reconcile.core_installed_payload_dir(name) or pdir
+                        step = plan_module(
+                            name, cell_pdir, platform_name, force=force or name in force_runtimes,
+                            gate_context=target_ctx,
+                            repository_contexts=target.planning_contexts(name) if target else (),
+                            source=sources.get(name) if sources is not None else None,
+                        )
+                    else:
+                        promoted_pdir = active_override.plugin_dir(name)
+                        if promoted_pdir is None:
+                            step = RuntimeUpdateStep(
+                                name, "module_update", Path(), status="payload not installed",
+                            )
+                        else:
+                            step = plan_module(
+                                name, promoted_pdir, platform_name, force=force or name in force_runtimes,
+                                gate_context=target_ctx,
+                                repository_contexts=target.planning_contexts(name) if target else (),
+                                source=sources.get(name) if sources is not None else None,
+                            )
+                else:
+                    step = plan_module(
+                        name, pdir, platform_name, force=force or name in force_runtimes,
+                        gate_context=target_ctx,
+                        repository_contexts=target.planning_contexts(name) if target else (),
+                        source=sources.get(name) if sources is not None else None,
+                    )
         steps.append(step)
     return tuple(steps)
 
@@ -596,36 +662,37 @@ def plan_portfolio(
     isolated_engine: bool = False,
 ) -> tuple[RuntimeUpdateStep | None, tuple[RuntimeUpdateStep, ...], tuple[RuntimeUpdateStep, ...]]:
     """Collect the engine, module and remaining active registered runtime owners."""
-    engine = plan_engine(
-        plugin_dir, platform_name, force=force or "agent-worktrees" in force_runtimes,
-        source=sources.get("agent-worktrees") if sources is not None else None,
-    ) if not selected_plugins or "agent-worktrees" in selected_plugins else None
-    if isolated_engine and engine is not None and not engine.blocked:
-        from .installation_updates import isolated_engine_step
+    with _promoted_scope(None, inherit_repo=True):
+        engine = plan_engine(
+            plugin_dir, platform_name, force=force or "agent-worktrees" in force_runtimes,
+            source=sources.get("agent-worktrees") if sources is not None else None,
+        ) if not selected_plugins or "agent-worktrees" in selected_plugins else None
+        if isolated_engine and engine is not None and not engine.blocked:
+            from .installation_updates import isolated_engine_step
 
-        isolate: Callable[[RuntimeUpdateStep], RuntimeUpdateStep] = isolated_engine_step
-        try:
-            engine = isolate(engine)
-        except (OSError, ValueError) as error:
-            engine = dataclasses.replace(engine, status=f"isolated engine update blocked: {error}")
-    modules = () if set(selected_plugins) == {"agent-worktrees"} else plan_modules(
-        plugin_dir, platform_name, skip_modules, force=force,
-        targets=targets, force_runtimes=force_runtimes,
-        sources=sources, selected_plugins=selected_plugins,
-    )
-    excluded = {step.name for step in modules} | {"agent-worktrees"} | set(skip_modules or ())
-    registered = tuple(
-        plan_registered(
-            name, platform_name, force=force or name in force_runtimes,
-            gate_context=target.context,
-            repository_contexts=target.planning_contexts(name),
-            source=sources.get(name) if sources is not None else None,
+            isolate: Callable[[RuntimeUpdateStep], RuntimeUpdateStep] = isolated_engine_step
+            try:
+                engine = isolate(engine)
+            except (OSError, ValueError) as error:
+                engine = dataclasses.replace(engine, status=f"isolated engine update blocked: {error}")
+        modules = () if set(selected_plugins) == {"agent-worktrees"} else plan_modules(
+            plugin_dir, platform_name, skip_modules, force=force,
+            targets=targets, force_runtimes=force_runtimes,
+            sources=sources, selected_plugins=selected_plugins,
         )
-        for name, target in sorted(targets.items())
-        if target.required and name not in excluded
-        and not (skip_modules is not None and not skip_modules)
-    )
-    return engine, modules, registered
+        excluded = {step.name for step in modules} | {"agent-worktrees"} | set(skip_modules or ())
+        registered = tuple(
+            plan_registered(
+                name, platform_name, force=force or name in force_runtimes,
+                gate_context=target.context,
+                repository_contexts=target.planning_contexts(name),
+                source=sources.get(name) if sources is not None else None,
+            )
+            for name, target in sorted(targets.items())
+            if target.required and name not in excluded
+            and not (skip_modules is not None and not skip_modules)
+        )
+        return engine, modules, registered
 
 
 def plan_engine(
