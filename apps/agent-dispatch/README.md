@@ -3687,6 +3687,12 @@ configuration over token flags where process arguments may be observable.
   one. Other local client verbs lazy-start a detached coordinator unless
   `AGENT_DISPATCH_NO_AUTOSTART` is set, a remote `--url`/`--shared` is used, or
   the caller is in WSL (the Windows host owns the coordinator).
+- `agent-dispatch control-readiness` explicitly probes configured control
+  authority against the dedicated read-only `GET /control-readiness` guard
+  without starting a coordinator, reading `service.env`, mutating queue state,
+  or echoing credentials. It reports redacted source (`direct`, `command`,
+  `missing`), presence/authorization, server control availability, and a safe
+  diagnostic, exiting `0` only when verified authorized.
 - `scripts/install.{sh,ps1} status` reports the deployed version/manifest, the
   coordinator service, and every supervisor profile. `agent-dispatch logs`
   discovers the **local** installation's active, archived and known native/

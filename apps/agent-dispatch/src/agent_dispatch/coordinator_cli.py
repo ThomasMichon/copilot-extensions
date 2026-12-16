@@ -173,6 +173,80 @@ def _cmd_health(args: argparse.Namespace) -> int:
     return _emit(_resolve_cli_module()._client(args, ensure=False).health())
 
 
+def _cmd_control_readiness(args: argparse.Namespace) -> int:
+    """Explicit, read-only, redacted control-authority readiness probe."""
+    from .client_authority import client_authority
+    from .control_readiness import (
+        CONTROL_READINESS_PATH,
+        _auth_headers,
+        _result,
+        emit,
+        evaluate_control_readiness,
+        resolve_control_source,
+    )
+
+    cli = _resolve_cli_module()
+    authority = client_authority(args)
+    explicit_url = getattr(args, "url", None)
+    explicit_token = getattr(args, "token", None)
+    shared_flag = bool(getattr(args, "shared", False))
+    use_shared_control = False
+
+    if explicit_url:
+        url = str(explicit_url)
+        data_token = explicit_token or _config.client_token()
+        use_shared_control = shared_flag or authority == "central"
+    elif authority == "local":
+        url = _config.client_url(local=True)
+        data_token = explicit_token or _config.client_token()
+    elif authority == "central" or shared_flag:
+        surl = _config.shared_url()
+        use_shared_control = True
+        if not surl:
+            probe = resolve_control_source(args, shared=True)
+            return emit(
+                _result(
+                    probe,
+                    ready=False,
+                    authorized=False,
+                    server_control_configured=None,
+                    status="coordinator_unreachable",
+                    retryable=False,
+                    diagnostic="no shared coordinator URL configured",
+                )
+            )
+        url = surl
+        # Control-only central probes do not require an ordinary shared data
+        # bearer because GET /control-readiness accepts the control bearer alone.
+        data_token = explicit_token or _config.shared_token()
+    else:
+        surl = _config.shared_url()
+        if surl and not _live_local_coordinator():
+            url = surl
+            data_token = explicit_token or _config.shared_token()
+            use_shared_control = True
+        else:
+            url = _config.client_url()
+            data_token = explicit_token or _config.client_token()
+
+    probe = resolve_control_source(args, shared=use_shared_control)
+    if data_token and not (
+        data_token.isascii() and "\r" not in data_token and "\n" not in data_token
+    ):
+        data_token = None
+    with cli.DispatchClient(url, token=data_token, control_token=None) as client:
+        def request_probe(control_token: str | None) -> Any:
+            headers = _auth_headers(control_token) if control_token is not None else None
+            return client._http.get(CONTROL_READINESS_PATH, headers=headers)
+
+        result = evaluate_control_readiness(
+            probe,
+            request_probe=request_probe,
+            has_data_token=bool(data_token),
+        )
+    return emit(result)
+
+
 def _cmd_print_endpoint(args: argparse.Namespace) -> int:
     """Print this machine's local coordinator base URL (``http://host:port``).
 
@@ -897,6 +971,12 @@ def register_coordinator_commands(
 
     p = sub.add_parser("health", help="check coordinator health")
     p.set_defaults(func=_cmd_health)
+
+    p = sub.add_parser(
+        "control-readiness",
+        help="verify configured control authority against the read-only control probe",
+    )
+    p.set_defaults(func=_cmd_control_readiness)
 
     p = sub.add_parser(
         "installer-readiness",

@@ -690,6 +690,7 @@ def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
     """
     import shlex
     import subprocess
+    from agent_procutil import no_window_kwargs
 
     try:
         argv = shlex.split(command)
@@ -699,13 +700,28 @@ def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
         return None, "empty command"
     try:
         proc = subprocess.run(  # noqa: S603 -- fixed argv (shlex.split), no shell
-            argv, check=False, capture_output=True, text=True, timeout=30
+            argv,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            capture_output=True,
+            timeout=30,
+            **no_window_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return None, "timed out"
     except (OSError, subprocess.SubprocessError) as exc:
         return None, f"could not run ({type(exc).__name__})"
-    return token_from_output(proc.returncode, proc.stdout)
+    if proc.returncode != 0:
+        return None, f"exited {proc.returncode}"
+    raw_stdout: bytes | str | None = proc.stdout
+    if isinstance(raw_stdout, bytes):
+        try:
+            decoded_stdout: str | None = raw_stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            return None, "invalid UTF-8 output"
+    else:
+        decoded_stdout = raw_stdout
+    return token_from_output(proc.returncode, decoded_stdout)
 
 
 def token_from_output(returncode: int | None, stdout: str | None) -> tuple[str | None, str | None]:

@@ -102,6 +102,7 @@ from .supervisor_registration import registration_scope as _registration_scope  
 from .supervisor_status_io import runtime_status_path as _supervisor_runtime_status_path  # noqa: F401 -- compatibility export
 from .coordinator_cli import (  # noqa: F401 -- re-exported for existing call sites/tests
     _add_cutover_flags,
+    _cmd_control_readiness,
     _cmd_cutover,
     _cmd_federation_run,
     _cmd_federation_status,
