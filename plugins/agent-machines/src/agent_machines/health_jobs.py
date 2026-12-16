@@ -60,35 +60,53 @@ def _systemd_directory(value: str) -> str:
 
 
 def _windows_health_xml_logon_type() -> str:
-    """Resolve XML LogonType without sibling imports (health_jobs loads standalone)."""
+    """Resolve XML LogonType without sibling imports (health_jobs loads standalone).
+
+    Defaults to ``InteractiveToken`` only when the per-machine policy file is
+    absent. Rejects symlinked, unreadable, oversized, or malformed policy files
+    fail-closed so invalid config never silently downgrades an S4U task.
+    """
     override = os.environ.get("COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY", "").strip()
     target = (
         Path(override)
         if override
         else Path.home() / ".copilot-extensions" / "windows-task-policy.json"
     )
-    if target.is_symlink() or not target.is_file():
+    if target.is_symlink() or target.parent.is_symlink():
+        raise JobError("invalid-windows-task-policy")
+    if not target.exists():
         return "InteractiveToken"
+    if not target.is_file():
+        raise JobError("invalid-windows-task-policy")
     try:
         if target.stat().st_size > 16384:
-            return "InteractiveToken"
+            raise JobError("invalid-windows-task-policy")
         raw = json.loads(target.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, json.JSONDecodeError):
-        return "InteractiveToken"
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise JobError("invalid-windows-task-policy") from exc
     if (
-        isinstance(raw, dict)
-        and raw.get("schema") == "copilot-extensions.windows-task-policy"
-        and type(raw.get("version")) is int
-        and raw.get("version") == 1
-        and str(raw.get("logon_type", "")).strip().lower() == "s4u"
+        not isinstance(raw, dict)
+        or raw.get("schema") != "copilot-extensions.windows-task-policy"
+        or type(raw.get("version")) is not int
+        or raw.get("version") != 1
+        or set(raw.keys()) - {"schema", "version", "logon_type"}
     ):
+        raise JobError("invalid-windows-task-policy")
+    value = raw.get("logon_type")
+    if not isinstance(value, str):
+        raise JobError("invalid-windows-task-policy")
+    normalized = value.strip().lower()
+    if normalized == "s4u":
         return "S4U"
-    return "InteractiveToken"
+    if normalized == "interactive":
+        return "InteractiveToken"
+    raise JobError("invalid-windows-task-policy")
 
 
 def prepare(
     *, platform: str, payload: str, store: str, policy_token: str,
     user_id: str = "", windows_root: str = "", gui_python: str = "", runtime_site: str = "",
+    logon_type: str | None = None,
 ) -> JobPreparation:
     """Render inert definitions for explicit review, never touch a scheduler."""
     if re.fullmatch(r"[a-f0-9]{64}", policy_token) is None:
@@ -132,7 +150,12 @@ def prepare(
         element(repetition, "StopAtDurationEnd", "false")
         element(trigger, "StartBoundary", "2000-01-01T00:00:15Z")
         element(trigger, "Enabled", "false")
-        xml_logon = _windows_health_xml_logon_type()
+        if logon_type is not None:
+            if logon_type not in ("InteractiveToken", "S4U"):
+                raise JobError("invalid-windows-task-policy")
+            xml_logon = logon_type
+        else:
+            xml_logon = _windows_health_xml_logon_type()
         principal = element(element(task, "Principals"), "Principal", id="Author")
         element(principal, "UserId", user_id)
         element(principal, "LogonType", xml_logon)
@@ -184,6 +207,7 @@ def prepare(
 def installed_definition(
     *, slot: str, python: str, gui_python: str, identity: str, store: str,
     policy_token: str, user_id: str, windows_root: str, owner: str, enabled: bool,
+    logon_type: str | None = None,
 ) -> str:
     """Render only an installation-selected closure, never a configurable action."""
     if re.fullmatch(r"[a-f0-9]{32}:[a-f0-9]{64}", identity) is None:
@@ -197,6 +221,7 @@ def installed_definition(
         platform="win32", payload=slot, store=store, policy_token=policy_token,
         user_id=user_id, windows_root=windows_root, gui_python=gui_python,
         runtime_site=str(PureWindowsPath(python).parent.parent / "Lib" / "site-packages"),
+        logon_type=logon_type,
     )
     root = ET.fromstring(prepared["artifacts"][f"{NAME}.xml"])
     info = ET.Element(f"{{{NS}}}RegistrationInfo")

@@ -2483,7 +2483,7 @@ function Register-ScheduledTask_ {
             Set-ScheduledTask @setArgs | Out-Null
             Write-Ok "Scheduled task updated ($modeLabel)"
         } else {
-            if ($principalChange) { Remove-RegisteredTask $TaskName }
+            if ($principalChange -and $ForceTaskRepair) { Remove-RegisteredTask $TaskName }
             Register-ScheduledTask @regArgs -Force | Out-Null
             Write-Ok "Scheduled task registered ($modeLabel)"
         }

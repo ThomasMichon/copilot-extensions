@@ -304,6 +304,14 @@ def test_health_jobs_xml_honors_s4u_policy(
     s4u_xml = jobs.prepare(**kwargs)["artifacts"]["agent-machines-health.xml"]
     assert "<LogonType>S4U</LogonType>" in s4u_xml
 
+    # Malformed policy fails closed instead of silently downgrading to Interactive.
+    policy_file.write_text("{bad-json", encoding="utf-8")
+    with pytest.raises(jobs.JobError, match="invalid-windows-task-policy"):
+        jobs.prepare(**kwargs)
+    # Explicit historical logon_type overrides live selector for recovery validation.
+    recovered_xml = jobs.prepare(**kwargs, logon_type="S4U")["artifacts"]["agent-machines-health.xml"]
+    assert "<LogonType>S4U</LogonType>" in recovered_xml
+
 
 def test_task_definition_matches_triggers_both_mode_transitions(tmp_path: Path) -> None:
     from agent_machines import self_update_tasks

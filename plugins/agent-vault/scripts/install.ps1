@@ -1622,10 +1622,15 @@ exit `$_exitCode
                 if ($matchesDesired) {
                     Write-Ok "Scheduled task already correct ($TaskName) -- left registered as-is"
                 } elseif (-not $logonCurrent) {
-                    Register-ScheduledTask -TaskName $TaskName `
-                        -Action $desiredTaskAction -Trigger $trigger -Settings $settings -Principal $principal `
-                        -Description 'agent-vault -- local KeePassXC-backed secret store.' -Force | Out-Null
-                    Write-Ok "Scheduled task updated ($TaskName, LogonType=$vaultLogonType, 15s delay)"
+                    try {
+                        Register-ScheduledTask -TaskName $TaskName `
+                            -Action $desiredTaskAction -Trigger $trigger -Settings $settings -Principal $principal `
+                            -Description 'agent-vault -- local KeePassXC-backed secret store.' -Force -ErrorAction Stop | Out-Null
+                        Write-Ok "Scheduled task updated ($TaskName, LogonType=$vaultLogonType, 15s delay)"
+                    } catch {
+                        if ($Action -eq 'schedule') { throw }
+                        Write-Warn "Scheduled task LogonType migration ($vaultLogonType) requires elevation; incumbent task preserved and runtime readiness continues: $($_.Exception.Message.Trim())"
+                    }
                 } else {
                     Set-ScheduledTask -TaskName $TaskName -Action $desiredTaskAction -ErrorAction Stop | Out-Null
                     Write-Ok "Scheduled task updated ($TaskName, at logon, 15s delay)"
@@ -1633,10 +1638,15 @@ exit `$_exitCode
             }
         } else {
             if ($vaultLogonType -ceq 'S4U') {
-                Register-ScheduledTask -TaskName $TaskName `
-                    -Action $desiredTaskAction -Trigger $trigger -Settings $settings -Principal $principal `
-                    -Description 'agent-vault -- local KeePassXC-backed secret store.' | Out-Null
-                Write-Ok "Scheduled task registered ($TaskName, S4U, 15s delay)"
+                try {
+                    Register-ScheduledTask -TaskName $TaskName `
+                        -Action $desiredTaskAction -Trigger $trigger -Settings $settings -Principal $principal `
+                        -Description 'agent-vault -- local KeePassXC-backed secret store.' -ErrorAction Stop | Out-Null
+                    Write-Ok "Scheduled task registered ($TaskName, S4U, 15s delay)"
+                } catch {
+                    if ($Action -eq 'schedule') { throw }
+                    Write-Warn "Scheduled task S4U registration requires elevation; runtime readiness continues: $($_.Exception.Message.Trim())"
+                }
             } else {
                 Register-ScheduledTask -TaskName $TaskName `
                     -Action $desiredTaskAction -Trigger $trigger -Settings $settings `

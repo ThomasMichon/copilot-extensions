@@ -59,6 +59,7 @@ class Installation:
 
     def definition(
         self, desired: Document, owner: str, *, enabled: bool,
+        logon_type: str | None = None,
     ) -> str | health_jobs.LinuxDefinition:
         if self.platform == "linux":
             return health_jobs.installed_linux_definition(
@@ -70,7 +71,7 @@ class Installation:
             slot=str(self.slot), python=str(self.python), gui_python=self.gui,
             identity=self.identity, store=desired["store"], policy_token=desired["policy_token"],
             user_id=desired["user_id"], windows_root=os.environ["SystemRoot"],
-            owner=owner, enabled=enabled,
+            owner=owner, enabled=enabled, logon_type=logon_type,
         )
 
 
@@ -473,8 +474,18 @@ class Enrollment:
         installation = self.selector(self.root, record["version"])
         if installation.identity != record["identity"]:
             raise slots.HealthError("health-task-recovery-build-changed")
+        recorded_logon: str | None = None
+        if isinstance(record.get("definition"), str):
+            try:
+                root = ET.fromstring(record["definition"])
+                node = root.find("t:Principals/t:Principal/t:LogonType", {"t": health_jobs.NS})
+                if node is not None and node.text in ("InteractiveToken", "S4U"):
+                    recorded_logon = node.text
+            except ET.ParseError:
+                pass
         expected = installation.definition(
             record["desired"], self.owner, enabled=record["desired"]["enabled"],
+            logon_type=recorded_logon,
         )
         if self._signature(record["definition"]) != self._signature(expected):
             raise slots.HealthError("health-task-recovery-closure-changed")
