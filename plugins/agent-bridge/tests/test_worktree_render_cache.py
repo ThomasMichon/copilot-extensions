@@ -41,7 +41,9 @@ def test_stable_row_owner_preserves_the_complete_serialized_fixture() -> None:
         Path(__file__).parents[1] / "contract" / "fixtures" / "http" / "current"
         / "worktree-render-worktree_entry-generation-36.json"
     ).read_text(encoding="utf-8"))
-    assert entry().to_dict() == {**fixture["rendered_row"], "live_session_ids": None}
+    assert json.dumps(entry().to_dict(), sort_keys=True) == json.dumps(
+        {**fixture["rendered_row"], "live_session_ids": None}, sort_keys=True,
+    )
     assert getattr(wt, "_WorktreeEntry") is WorktreeEntry
 
 

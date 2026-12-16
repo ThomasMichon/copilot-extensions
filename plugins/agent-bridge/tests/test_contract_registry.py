@@ -707,7 +707,7 @@ def test_health_fixture_matches_route_serialization(
     expected_slot = expected.pop("slot")
     assert isinstance(actual_slot["pid"], int)
     assert actual_slot == {**expected_slot, "pid": actual_slot["pid"]}
-    assert actual == expected
+    assert json.dumps(actual, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
 @pytest.mark.parametrize(
@@ -746,12 +746,15 @@ def test_historical_health_fixture_preserves_complete_route_shape(
 def test_session_create_request_fixture_proves_unknown_field_tolerance() -> None:
     fixture = _fixture("fixtures/http/current/session-create-request.json")
     request = StartSessionRequest.model_validate(fixture["request"])
-    assert request.model_dump(mode="json") == {
+    expected = {
         **fixture["accepted_model"], "creation_key": None, "creation_prompt": None,
         "provider_instance": False, "remote_session_id": None,
         "worktree_writer": None, "preference_source": None, "context": None,
         "anchor_break_glass": None, "anchor_direct": False, "dispatch_origin": None,
     }
+    assert json.dumps(request.model_dump(mode="json"), sort_keys=True) == json.dumps(
+        expected, sort_keys=True,
+    )
     assert "future_option" not in request.model_fields_set
 
 
