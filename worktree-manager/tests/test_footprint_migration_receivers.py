@@ -1622,7 +1622,7 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
             "HOME": str(home),
             "AGENT_DISPATCH_INSTALL_DIR": "~/.agent-dispatch",
         },
-        # App-slot launch without explicit AGENT_DISPATCH_INSTALL_DIR targets app, never legacy.
+        # Stale inherited VIRTUAL_ENV does not select sys.prefix; shared-base supervisor still writes legacy.
         47694: {
             "USERPROFILE": str(home),
             "HOME": str(home),
@@ -1636,6 +1636,12 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
         },
         # Marked -X agent_dispatch_install_dir=... with neither env var set also attributes to app, not legacy.
         47697: {"USERPROFILE": str(home), "HOME": str(home)},
+        # Dot-segment install and run directory overrides canonicalize before matching.
+        47698: {"AGENT_DISPATCH_INSTALL_DIR": str(home / "parent" / ".." / ".agent-dispatch")},
+        47699: {
+            "AGENT_DISPATCH_INSTALL_DIR": str(app),
+            "AGENT_DISPATCH_RUN_DIR": str(home / "parent" / ".." / ".agent-dispatch" / "run"),
+        },
     }
     marked_app_supervisor = (
         f'"{base}" -X "agent_dispatch_install_dir={app}" -m agent_dispatch supervise '
@@ -1649,9 +1655,11 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
     assert legacy_writes(process(supervisor, exe=base, pid=47691))
     assert legacy_writes(process(supervisor, exe=base, pid=47692))
     assert legacy_writes(process(supervisor, exe=base, pid=47693))
+    assert legacy_writes(process(supervisor, exe=base, pid=47694))
+    assert legacy_writes(process(supervisor, exe=base, pid=47698))
+    assert legacy_writes(process(supervisor, exe=base, pid=47699))
     assert not legacy_writes(process(supervisor, exe=base, pid=32512))
     assert not legacy_writes(process(supervisor, exe=base, pid=47690))
-    assert not legacy_writes(process(supervisor, exe=base, pid=47694))
     assert not legacy_writes(process(supervisor, exe=base, pid=47696))
     assert not legacy_writes(process(marked_app_supervisor, exe=base, pid=47697))
     assert not legacy_writes(process(supervisor, exe=base, pid=99999))
@@ -1662,13 +1670,15 @@ def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution
     app_writes = services.state_writers([app], env_reader=reader)
     assert app_writes(process(supervisor, exe=base, pid=32512))
     assert app_writes(process(supervisor, exe=base, pid=47691))
-    assert app_writes(process(supervisor, exe=base, pid=47694))
     assert app_writes(process(supervisor, exe=base, pid=47696))
     assert app_writes(process(marked_app_supervisor, exe=base, pid=47697))
+    assert app_writes(process(supervisor, exe=base, pid=47699))
     assert not app_writes(process(supervisor, exe=base, pid=47688))
     assert not app_writes(process(supervisor, exe=base, pid=47689))
     assert not app_writes(process(supervisor, exe=base, pid=47692))
     assert not app_writes(process(supervisor, exe=base, pid=47693))
+    assert not app_writes(process(supervisor, exe=base, pid=47694))
+    assert not app_writes(process(supervisor, exe=base, pid=47698))
 
 
 def test_lifecycle_verbs_drop_every_footprint_pinned_runtime_location() -> None:

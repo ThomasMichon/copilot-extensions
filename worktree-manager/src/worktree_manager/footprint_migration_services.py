@@ -266,6 +266,19 @@ def _expand_process_home(raw: str, home: str) -> str:
     return raw
 
 
+def _canonical_candidates(raw: str, home: str) -> tuple[str, ...]:
+    expanded = _expand_process_home(raw, home)
+    normalized = os.path.normpath(expanded)
+    candidates = [normalized]
+    try:
+        resolved = str(Path(normalized).resolve())
+    except OSError:
+        resolved = ""
+    if resolved and resolved not in candidates:
+        candidates.append(resolved)
+    return tuple(candidates)
+
+
 _APP_SLOT_ROOT = re.compile(r"^(.*?[/\\]apps[/\\]agent-dispatch)[/\\]versions[/\\]", re.IGNORECASE)
 _DISPATCH_INSTALL_MARKER = re.compile(
     r'(?:^|\s)-X\s+(?:"agent_dispatch_install_dir=([^"]+)"|agent_dispatch_install_dir=([^\s"]+))',
@@ -280,7 +293,6 @@ def _dispatch_app_slot_root(process: ProcessInfo, env: Mapping[str, str]) -> str
             return marker.group(1) or marker.group(2)
     for candidate in (
         _env_value(env, "__PYVENV_LAUNCHER__"),
-        _env_value(env, "VIRTUAL_ENV"),
         process.exe or "",
         *(process.argv[:1] if process.argv else ()),
     ):
@@ -298,21 +310,30 @@ def _dispatch_env_matches(
     env = reader(process)
     if env is None:
         return False
-    patterns = [_root_pattern(root) for root in dispatch_roots]
+    root_paths: list[Path] = []
+    for root in dispatch_roots:
+        root_paths.append(root)
+        try:
+            resolved_root = root.resolve()
+        except OSError:
+            resolved_root = root
+        if resolved_root != root:
+            root_paths.append(resolved_root)
+    patterns = [_root_pattern(root) for root in root_paths]
     home = _env_value(env, "USERPROFILE" if os.name == "nt" else "HOME") or str(Path.home())
     run_dir = _env_value(env, "AGENT_DISPATCH_RUN_DIR")
-    if run_dir and _under(_expand_process_home(run_dir, home), patterns):
+    if run_dir and any(_under(path, patterns) for path in _canonical_candidates(run_dir, home)):
         return True
     install = _env_value(env, "AGENT_DISPATCH_INSTALL_DIR")
     if install:
-        return _under(_expand_process_home(install, home), patterns)
+        return any(_under(path, patterns) for path in _canonical_candidates(install, home))
     if _env_value(env, "COPILOT_EXTENSIONS_CONTEXT"):
         return False
     slot_root = _dispatch_app_slot_root(process, env)
     if slot_root is not None:
-        return _under(slot_root, patterns)
+        return any(_under(path, patterns) for path in _canonical_candidates(slot_root, home))
     legacy = str(Path(home) / ".agent-dispatch")  # marketplace-isolation: allow legacy-compatibility
-    return _under(legacy, patterns)
+    return any(_under(path, patterns) for path in _canonical_candidates(legacy, home))
 
 
 def state_writers(
