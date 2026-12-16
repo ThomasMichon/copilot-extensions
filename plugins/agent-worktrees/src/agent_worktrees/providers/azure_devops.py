@@ -161,6 +161,7 @@ class AzureDevOpsProvider:
 
     def observe_branch(
         self, repo: str, branch: str, *, api_base: str = "", token: str | None = None,
+        credential_source: Any = None,
     ) -> dict[str, str]:
         """Read an exact authoritative remote branch tip, never local Git state."""
         import re
@@ -173,9 +174,19 @@ class AzureDevOpsProvider:
         if (not branch or branch.startswith("refs/")
                 or any(ord(char) < 33 for char in branch)):
             raise ProviderError("Branch observation needs a nonempty branch name")
-        auth, error = self._auth_header(token)
-        if error:
-            raise ProviderError(error)
+        if credential_source is not None:
+            from .observation_credentials import ObservationCredentials
+
+            if token is not None:
+                raise ProviderError("Typed branch observation cannot be combined with a raw token")
+            credentials = ObservationCredentials(
+                credential_source, provider=self.name, api_base=api_base, repository=repo,
+            )
+            auth = "Authorization: " + credentials.authorization()
+        else:
+            auth, error = self._auth_header(token)
+            if error:
+                raise ProviderError(error)
         url = (f"{api_base.rstrip('/')}/{quote(project, safe='')}/_apis/git/repositories/"
                f"{quote(name, safe='')}/refs?filter={quote('heads/' + branch, safe='')}"
                "&api-version=7.1")

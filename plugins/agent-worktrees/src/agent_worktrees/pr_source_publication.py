@@ -14,6 +14,8 @@ from . import config as cfg, git_ops, hooks, pr_config, pr_publish
 from . import pr_publication_checks, pr_worker_config, publication_deadline, repos, tracking
 from .git_push_transport import observed_ref, pinned_destination
 from .providers.pr_source import same_repository
+from .providers.base import ProviderError
+from .providers.observation_credentials import CredentialSource
 
 
 class SourcePublicationError(pr_publication_checks.CheckError):
@@ -145,7 +147,8 @@ def _caller(worktree_id: str, config: cfg.Config):
 
 def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
                    workspace: str | Path, branch: str, expected_head: str,
-                   expected_remote_head: str | None = None) -> dict:
+                   expected_remote_head: str | None = None,
+                   credential_source: CredentialSource | None = None) -> dict:
     """Publish only the reviewed source tip, preserving existing remote history.
 
     No automatic fetch, merge, squash or rebase is performed. When remote history
@@ -161,6 +164,13 @@ def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
         if not resolution.resolved:
             raise SourcePublicationError(resolution.error or "Target repository binding is unresolved")
         repo = resolution.repo_config
+        observer = None
+        if credential_source is not None:
+            if repo.pr.provider != "azure-devops":
+                raise SourcePublicationError("Typed source-push observation is supported only for Azure DevOps")
+            from .providers import get_provider
+
+            observer = get_provider(repo.pr.provider)
         timeout = publication_deadline.configured(repo.pr)
         from .providers.attribution import validate_effective_head
         validate_effective_head(
@@ -174,6 +184,12 @@ def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
             evidence = source_evidence(repo, target_repo, workspace, branch, expected_head)
         root, remote = evidence["workspace"], evidence["remote"]
         binding = {key: value for key, value in evidence.items() if key != "publication_checks"}
+        provider_base = None
+        if observer is not None:
+            provider_base = observer.observe_branch(
+                target_repo, repo.default_branch, api_base=repo.pr.api_base,
+                credential_source=credential_source,
+            )["head_sha"]
 
         def validate_transport_source():
             with pr_publish.metadata_lock(worktree_id, project=config.repo_name,
@@ -203,6 +219,8 @@ def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
                               f"refs/remotes/{remote}/{default_branch}^{{commit}}")
             if not base_head or local_base != base_head:
                 raise SourcePublicationError("Target base changed; fetch and review against the current base")
+            if provider_base is not None and provider_base != base_head:
+                raise SourcePublicationError("Provider target base differs from the reviewed Git base")
             result.update(publication_checks=evidence["publication_checks"],
                           expected_remote_head=old_head, head_identity=evidence["head_identity"],
                           publication_state="unknown")
@@ -221,6 +239,15 @@ def publish_source(worktree_id: str, config: cfg.Config, *, target_repo: str,
             if actual != expected_head:
                 return {**result, "error": "Push completed, but remote head readback differs",
                         "observed_head": actual}
+            result["observed_head"] = actual
+            if observer is not None:
+                result["provider_observed_head"] = observer.observe_branch(
+                    target_repo, branch, api_base=repo.pr.api_base,
+                    credential_source=credential_source,
+                )["head_sha"]
+                if result["provider_observed_head"] != expected_head:
+                    return {**result, "error": "Source pushed, but provider head readback differs",
+                            "observed_head": actual}
             return {**result, "ok": True, "observed_head": actual}
-    except (ValueError, OSError, git_ops.GitError, TimeoutError, subprocess.SubprocessError) as exc:
+    except (ValueError, OSError, git_ops.GitError, TimeoutError, subprocess.SubprocessError, ProviderError) as exc:
         return {**result, "error": str(exc)}

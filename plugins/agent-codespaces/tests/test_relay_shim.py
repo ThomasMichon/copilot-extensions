@@ -15,6 +15,7 @@ import sys
 import threading
 import re
 import shutil
+import time
 
 import pytest
 
@@ -556,6 +557,89 @@ def _run_bare_token(port: int, mode: str, keymat: str, cache_dir, ttl: int = 150
          str(port), mode, keymat, "", str(cache_dir), str(ttl)],
         text=True, capture_output=True, timeout=10, check=False,
     )
+
+
+def _forge_credential_python() -> str:
+    client = asset_text("ado-auth-helper-relay")
+    return client.split("<<'FORGE_PY'\n", 1)[1].split("\nFORGE_PY\n", 1)[0]
+
+
+def _run_forge_credential(port, *options):
+    return subprocess.run(
+        [sys.executable, "-c", _forge_credential_python(), str(port), "synthetic-relay-auth",
+         "--api-base", "https://dev.azure.com/example", "--repository", "Project/repository", *options],
+        text=True, capture_output=True, timeout=15, check=False,
+    )
+
+
+def test_forge_credential_preserves_real_relay_expiry_and_gated_azure_action():
+    expiry = int(time.time()) + 600
+    with _OneShotRelay(f"token=synthetic-bearer\nexpires_on={expiry}\n\n") as relay:
+        result = _run_forge_credential(relay.port)
+    assert result.returncode == 0, result.stderr
+    credential = json.loads(result.stdout)
+    assert credential == {
+        "schema": "fleet-manager.forge-credential", "version": 1,
+        "token": "synthetic-bearer", "expires_at": expiry,
+        "forge": {
+            "provider": "azure-devops", "api_base": "https://dev.azure.com/example",
+            "repository": "Project/repository", "permission": "observe", "authentication": "bearer",
+        },
+    }
+    assert relay.request == (
+        b"get-azure-token\nscope=499b84ac-1321-427f-aa17-267ca6975798\n"
+        b"auth=synthetic-relay-auth\n\n"
+    )
+    assert not result.stderr
+
+
+@pytest.mark.parametrize("response", [
+    "token=synthetic-secret\n\n",
+    "token=synthetic-secret\nexpires_on=1\n\n",
+    "token=synthetic-secret\nexpires_on=nan\n\n",
+    "token=synthetic-secret\nexpires_on=inf\n\n",
+    "token=synthetic-secret\nexpires_on=invalid\n\n",
+    "token=synthetic-secret\ntoken=other\nexpires_on=9999999999\n\n",
+    "token=synthetic-secret\nexpires_on=9999999999\nerror=access_denied\n\n",
+])
+def test_forge_credential_never_invents_lifetime_or_falls_back_after_denial(response):
+    with _OneShotRelay(response) as relay:
+        result = _run_forge_credential(relay.port)
+    assert result.returncode != 0 and not result.stdout
+    assert "unavailable or denied" in result.stderr
+    assert "synthetic-secret" not in result.stderr
+
+
+@pytest.mark.parametrize("options", [
+    ("--api-base", "http://dev.azure.com/example"),
+    ("--api-base", "https://user:secret@dev.azure.com/example"),
+    ("--api-base", "https://example.invalid"),
+    ("--repository", "Project/repository\ninjected"),
+])
+def test_forge_credential_rejects_invalid_targets_before_connect(options):
+    result = _run_forge_credential(0, *options)
+    assert result.returncode != 0 and not result.stdout
+    assert "secret" not in result.stderr
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="requires Node.js")
+def test_typed_wrapper_refuses_instead_of_using_raw_vscode_fallback():
+    wrapper = asset_text("ado-auth-helper-wrapper")
+    start = wrapper.index('if (process.argv[2] === "get-forge-credential") {')
+    end = wrapper.index("\n// Relay-first, then", start)
+    program = """
+process.argv = ["node", "helper", "get-forge-credential", "--api-base", "https://dev.azure.com/example"];
+const RELAY_CLIENT = "fixture";
+function isExecutable() { return true; }
+function resolveRelay() { return null; }
+function failQuietly(message) { console.error(message); process.exit(1); }
+function useRelay() { throw new Error("unexpected relay"); }
+""" + wrapper[start:end] + '\nconsole.log("raw helper fallback");'
+    result = subprocess.run(
+        ["node", "-e", program], text=True, capture_output=True, timeout=10, check=False,
+    )
+    assert result.returncode == 1 and not result.stdout
+    assert "require the authorized relay" in result.stderr
 
 
 def _decoded_chunked_payloads(cmd: str) -> list[str]:

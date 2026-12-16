@@ -173,6 +173,71 @@ def test_native_source_push_preserves_lease_and_unknown_effect(command, monkeypa
     assert "--branch=users/demo/fix" in calls[1]
 
 
+@pytest.mark.parametrize("peer", ["current", "legacy", "rollback", "wrong-provider"])
+def test_typed_source_push_probes_selected_peer_before_forwarding(
+    command, monkeypatch, capsys, tmp_path, peer,
+):
+    support = author_capabilities()
+    if peer in ("current", "wrong-provider"):
+        support["operations"]["source-push-observe-credentials"] = True
+    elif peer == "rollback":
+        support["operations"]["source-push-observe-credentials"] = False
+    if peer == "wrong-provider":
+        support["provider"] = "github"
+    value = {
+        "ok": True, "repo": "project/repo", "head": "a" * 40, "branch": "users/demo/fix",
+        "observed_head": "a" * 40, "provider_observed_head": "a" * 40, "publication_state": "pushed",
+    }
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(support if len(calls) == 1 else value), "")
+
+    serialized = json.dumps([sys.executable, "-m", "credential_fixture"])
+    monkeypatch.setattr(native_author, "run_command", run)
+    result = cli.main([
+        "push", "--repo", "project/repo", "--head", "users/demo/fix",
+        "--workspace", str(tmp_path), "--expected-head", "a" * 40,
+        "--credential-command", serialized, "--worktrees-command", command, "--json",
+    ])
+    payload = json.loads(capsys.readouterr().out)
+    if peer == "current":
+        assert result == 0 and payload == value
+        assert len(calls) == 2 and f"--credential-command={serialized}" in calls[1]
+    else:
+        assert result != 0 and len(calls) == 1
+        assert "does not advertise typed source-push" in payload["error"]
+
+
+@pytest.mark.parametrize("provider_head", [None, "b" * 40])
+def test_typed_push_cannot_report_success_without_selected_provider_readback(
+    command, monkeypatch, capsys, tmp_path, provider_head,
+):
+    support = author_capabilities()
+    support["operations"]["source-push-observe-credentials"] = True
+    value = {
+        "ok": True, "repo": "project/repo", "head": "a" * 40, "branch": "users/demo/fix",
+        "observed_head": "a" * 40, "publication_state": "pushed",
+    }
+    if provider_head is not None:
+        value["provider_observed_head"] = provider_head
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(support if len(calls) == 1 else value), "")
+
+    monkeypatch.setattr(native_author, "run_command", run)
+    assert cli.main([
+        "push", "--repo", "project/repo", "--head", "users/demo/fix",
+        "--workspace", str(tmp_path), "--expected-head", "a" * 40,
+        "--credential-command", "[]", "--worktrees-command", command, "--json",
+    ]) != 0
+    assert len(calls) == 2
+    assert "reconcile before retrying" in json.loads(capsys.readouterr().out)["error"]
+
+
 def ready_result(status="confirmed"):
     result = {
         "schema": "agent-worktrees.pr-ready", "version": 1,
