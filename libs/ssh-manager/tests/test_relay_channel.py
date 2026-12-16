@@ -1273,3 +1273,119 @@ async def test_direct_establish_after_denied_start_wakes_sleeping_monitor(
         assert sleeps[:2] == [pytest.approx(60.0), pytest.approx(4.0)]
     finally:
         await relay.stop()
+
+
+async def test_paused_reconnect_gate_false_does_not_retire_concurrent_successor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    gate_entered = asyncio.Event()
+    release_gate = asyncio.Event()
+    gate_calls = 0
+    outcomes: list[float | None] = [500.0, 104.0, 300.0]
+
+    async def preflight() -> float | None:
+        return outcomes.pop(0) if outcomes else 300.0
+
+    async def reconnect() -> bool:
+        nonlocal gate_calls
+        gate_calls += 1
+        if gate_calls == 1:
+            gate_entered.set()
+            await release_gate.wait()
+            return False
+        return True
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        gate=reconnect,
+        preflight_gate=preflight,
+        monitor_interval=1.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def advancing_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", advancing_sleep)
+
+    try:
+        await relay.start()
+        assert len(spawned) == 1
+        spawned[0].returncode = 255
+        await asyncio.wait_for(gate_entered.wait(), 2.0)
+
+        # Concurrent start() installs a live successor while reconnect_gate is paused.
+        await relay.start()
+        assert len(spawned) == 2
+        successor = spawned[1]
+        assert relay.auth_deadline == 104.0
+
+        # Stale reconnect_gate False must NOT retire or clear the successor's deadline.
+        release_gate.set()
+        await _settle(lambda: successor.returncode == -9 and relay.is_alive)
+        assert relay.retired is False
+        assert relay.auth_deadline == 300.0
+    finally:
+        release_gate.set()
+        await relay.stop()
+
+
+async def test_stale_monitor_restart_does_not_cancel_successor_from_concurrent_establish(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    preflight_entered = asyncio.Event()
+    release_preflight = asyncio.Event()
+    preflight_calls = 0
+
+    async def preflight() -> float | None:
+        nonlocal preflight_calls
+        preflight_calls += 1
+        if preflight_calls == 1:
+            return 500.0
+        if preflight_calls == 2:
+            preflight_entered.set()
+            await release_preflight.wait()
+            return 250.0
+        raise RelayPreflightDenied("later retry denied")
+
+    relay, spawned = _supervised(
+        monkeypatch, preflight_gate=preflight, monitor_interval=1.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    try:
+        await relay.establish()
+        assert len(spawned) == 1
+        first = spawned[0]
+        first.returncode = 255
+        observed_generation = relay._generation
+        observed_proc = relay._proc
+
+        # Foreground establish() acquires the lifecycle lock and pauses in preflight.
+        fg_task = asyncio.create_task(relay.establish())
+        await asyncio.wait_for(preflight_entered.wait(), 2.0)
+
+        # Monitor queues _restart_with_backoff() for the exited first child.
+        monitor_restart = asyncio.create_task(
+            relay._restart_with_backoff(
+                "process exited",
+                expected_generation=observed_generation,
+                expected_proc=observed_proc,
+            ),
+        )
+        await asyncio.sleep(0)
+        release_preflight.set()
+        await fg_task
+        assert await monitor_restart is True
+
+        assert len(spawned) == 2
+        assert spawned[1].returncode is None
+        assert relay.is_alive is True
+        assert relay.auth_deadline == 250.0
+        assert preflight_calls == 2
+    finally:
+        release_preflight.set()
+        await relay.stop()

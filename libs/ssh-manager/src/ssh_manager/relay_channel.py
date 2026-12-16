@@ -422,7 +422,8 @@ class SupervisedRelayForward:
                     raise
                 if settled.ready:
                     if deadline is not None and self._now() >= deadline:
-                        await self._cancel_process(expected_proc=proc)
+                        if self._proc is proc:
+                            await self._cancel_process()
                         self._preflight_blocked = True
                         message = (
                             "credential relay preflight denied"
@@ -711,9 +712,15 @@ class SupervisedRelayForward:
                         return
                     if woken:
                         continue
+                    observed_generation = self._generation
+                    observed_proc = self._proc
                     reason = await self._restart_reason()
                     if reason is not None:
-                        if not await self._restart_with_backoff(reason):
+                        if not await self._restart_with_backoff(
+                            reason,
+                            expected_generation=observed_generation,
+                            expected_proc=observed_proc,
+                        ):
                             return
                 except asyncio.CancelledError:
                     raise
@@ -733,7 +740,8 @@ class SupervisedRelayForward:
     def _retire(self, reason: str) -> bool:
         """End supervision because the venue is stopped; returns ``False``."""
         self._preflight_blocked = False
-        self._auth_deadline = None
+        if not self.is_alive:
+            self._auth_deadline = None
         if not self._stopped:
             self._retired = True
             log.info(
@@ -778,7 +786,7 @@ class SupervisedRelayForward:
         async def _expire_captured() -> None:
             async with self._lifecycle_section():
                 if _still_current():
-                    await self._cancel_process(expected_proc=captured_proc)
+                    await self._cancel_process()
 
         return await run_bounded_serving_probe(
             probe,
@@ -808,14 +816,32 @@ class SupervisedRelayForward:
                 )
         return await self._run_serving_probe()
 
-    async def _restart_with_backoff(self, reason: str) -> bool:
+    async def _restart_with_backoff(
+        self,
+        reason: str,
+        *,
+        expected_generation: int | None = None,
+        expected_proc: asyncio.subprocess.Process | None = None,
+    ) -> bool:
         """Re-establish the relay; return ``False`` when the monitor should end."""
         failures = 0
         while not self._stopped:
-            await self._cancel_process()
+            async with self._lifecycle_section():
+                if expected_generation is not None and self._generation != expected_generation:
+                    if self.is_alive:
+                        return True
+                    expected_proc = self._proc
+                if expected_proc is None or self._proc is expected_proc:
+                    await self._cancel_process()
+                checked_generation = self._generation
+                expected_generation = checked_generation
+                expected_proc = self._proc
             allowed = await self._reconnect_allowed()
             if allowed is False:
-                return self._retire(reason)
+                async with self._lifecycle_section():
+                    if self._generation != checked_generation and self.is_alive:
+                        return True
+                    return self._retire(reason)
             if allowed is None:
                 failures += 1
                 delay = min(
@@ -840,9 +866,14 @@ class SupervisedRelayForward:
             except asyncio.CancelledError:
                 raise
             except _VenueStopped:
-                # A definitive "stopped" from a retry's gate check is final.
-                await self._cancel_process()
-                return self._retire(reason)
+                # A definitive "stopped" from a retry's gate check is final
+                # unless a concurrent caller already installed a live successor.
+                async with self._lifecycle_section():
+                    if self._generation != checked_generation and self.is_alive:
+                        return True
+                    if expected_proc is None or self._proc is expected_proc:
+                        await self._cancel_process()
+                    return self._retire(reason)
             except RelayPreflightDenied as exc:
                 failures = 0
                 delay = self._preflight_delay(exc)
@@ -932,13 +963,9 @@ class SupervisedRelayForward:
             return ""
         return raw.decode(errors="replace")
 
-    async def _cancel_process(
-        self, *, expected_proc: asyncio.subprocess.Process | None = None,
-    ) -> None:
+    async def _cancel_process(self) -> None:
         async with self._lifecycle_section():
             proc = self._proc
-            if expected_proc is not None and proc is not expected_proc:
-                return
             if proc is not None:
                 await self._terminate(proc)
                 self._proc = None
