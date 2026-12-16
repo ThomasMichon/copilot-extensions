@@ -525,15 +525,21 @@ def _watch_request(
             result["ambiguous_cancellation"] = True
         return result
 
+    if kind in ("register", "unregister", "ensure_subscription", "retire_subscription") or (
+        kind == "cached_snapshot" and payload.get("ensure_temp")
+    ):
+        req_key = uuid.uuid4().hex
+    elif kind in ("list_subscriptions", "cached_snapshot"):
+        req_key = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    else:
+        req_key = f"{payload.get('repo', '')}#{payload.get('number', '')}"
+
     return call_with_fallback(
         dial=_watch_dial,
         boot=_watch_boot if boot else None,
         boot_wait_s=boot_wait_s,
         kind=kind,
-        key=(
-            uuid.uuid4().hex if kind in ("register", "unregister")
-            else f"{payload.get('repo', '')}#{payload.get('number', '')}"
-        ),
+        key=req_key,
         payload=payload,
         request_deadline_s=(
             27.0 if kind == "register" and payload.get("worktrees_command") else 5.0

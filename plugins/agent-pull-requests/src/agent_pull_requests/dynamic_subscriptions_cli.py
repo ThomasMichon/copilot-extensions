@@ -76,6 +76,8 @@ def add_dynamic_subscription_parsers(
     abandon.add_argument("--repo", required=True)
     abandon.add_argument("--number", required=True, type=int)
     abandon.add_argument("--perspective", choices=("author", "reviewer"), default=None)
+    abandon.add_argument("--protocol", choices=("github", "gitea", "azure-devops"), default=None)
+    abandon.add_argument("--api-base", default=None)
     abandon.add_argument("--local-only", action="store_true")
     abandon.add_argument("--json", action="store_true")
     abandon.set_defaults(handler=lambda args: _cmd_abandon(args, watch_request))
@@ -174,7 +176,8 @@ def _cmd_list(args: argparse.Namespace, watch_request: WatchRequest) -> int:
                 include_retired=bool(args.include_retired),
             ),
             "active_pr_targets": [
-                {"repo": r, "number": n} for r, n in store.active_pr_targets()
+                {"repo": r, "number": n, "protocol": p, "api_base": a}
+                for r, n, p, a in store.active_pr_targets()
             ],
             "active_repo_targets": store.active_repo_targets(),
         }
@@ -192,7 +195,8 @@ def _cmd_list(args: argparse.Namespace, watch_request: WatchRequest) -> int:
                     include_retired=bool(args.include_retired),
                 ),
                 "active_pr_targets": [
-                    {"repo": r, "number": n} for r, n in store.active_pr_targets()
+                    {"repo": r, "number": n, "protocol": p, "api_base": a}
+                    for r, n, p, a in store.active_pr_targets()
                 ],
                 "active_repo_targets": store.active_repo_targets(),
             }
@@ -229,16 +233,24 @@ def _cmd_abandon(args: argparse.Namespace, watch_request: WatchRequest) -> int:
         "repo": args.repo,
         "number": args.number,
         "perspective": args.perspective,
+        "protocol": args.protocol,
+        "api_base": args.api_base,
     }
     if args.local_only:
         store = DynamicSubscriptionStore(state_root=state_dir(), persist=True)
-        retired = store.abandon_pr(args.repo, args.number, perspective=args.perspective)
+        retired = store.abandon_pr(
+            args.repo, args.number,
+            protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,
+        )
         result: dict[str, Any] = {"ok": bool(retired), "retired": retired}
     else:
         result = watch_request("retire_subscription", payload, boot_wait_s=0.0, boot=False)
         if result.get("error"):
             store = DynamicSubscriptionStore(state_root=state_dir(), persist=True)
-            retired = store.abandon_pr(args.repo, args.number, perspective=args.perspective)
+            retired = store.abandon_pr(
+                args.repo, args.number,
+                protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,
+            )
             result = {"ok": bool(retired), "retired": retired}
     return _emit(result, json_mode=bool(args.json))
 

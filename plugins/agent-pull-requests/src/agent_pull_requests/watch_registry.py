@@ -28,10 +28,13 @@ class WatchKey:
     repo: str
     number: int
     worktrees_command: str = ""
+    protocol: str = ""
+    api_base: str = ""
 
     def __str__(self) -> str:
         prefix = f"native:{self.worktrees_command}:" if self.worktrees_command else ""
-        return f"{prefix}{self.repo}#{self.number}"
+        binding = f"{self.protocol}@{self.api_base}:" if self.protocol else ""
+        return f"{prefix}{binding}{self.repo}#{self.number}"
 
 
 @dataclass

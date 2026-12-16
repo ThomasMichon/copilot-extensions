@@ -70,7 +70,14 @@ def test_resolve_repo_config_layers_global_inrepo_and_project_overrides(tmp_path
         encoding="utf-8",
     )
     (wt_home / "repos.yaml").write_text(
-        f"repos:\n  demo-gitea:\n    anchor: {anchor.as_posix()}\n",
+        "\n".join([
+            "repos:",
+            "  demo-gitea:",
+            f"    windows: {anchor.as_posix()}",
+            f"    linux: {anchor.as_posix()}",
+            f"    wsl: {anchor.as_posix()}",
+            "    default_branch: registry-branch",
+        ]) + "\n",
         encoding="utf-8",
     )
     (wt_home / "config.yaml").write_text(
@@ -80,7 +87,14 @@ def test_resolve_repo_config_layers_global_inrepo_and_project_overrides(tmp_path
     proj_dir = home / ".demo-gitea"
     proj_dir.mkdir(parents=True)
     (proj_dir / "config.yaml").write_text(
-        "pr:\n  perspective: reviewer\n  merge_actor: consent-gate\n",
+        "\n".join([
+            "pr:",
+            "  perspective: reviewer",
+            "  merge_actor: consent-gate",
+            "repos:",
+            "  demo-gitea:",
+            "    default_branch: release",
+        ]) + "\n",
         encoding="utf-8",
     )
 
@@ -92,13 +106,21 @@ def test_resolve_repo_config_layers_global_inrepo_and_project_overrides(tmp_path
     assert cfg.perspective == "reviewer"
     assert cfg.api_base == "https://gitea.internal.test"
     assert cfg.token_command == "vault get gitea-token"
-    assert cfg.default_branch == "master"
+    assert cfg.default_branch == "release"
     assert cfg.reviewer == "bot-reviewer"
     assert cfg.review_blocking is True
     assert cfg.automerge_label == "auto-merge"
     assert cfg.hold_labels == ("do-not-merge", "wip")
     assert cfg.merge_actor == "consent-gate"
     assert cfg.source == "project"
+
+    # Unrelated owner sharing the same repo basename must NOT inherit demo-gitea's config.
+    other = resolve_repo_config(
+        "other-owner/demo-gitea", home=home, worktrees_home=wt_home, cwd=tmp_path,
+    )
+    assert other.protocol == "github"
+    assert other.api_base == ""
+    assert other.source == "global"
 
     # Secret-free subscription descriptor must never expose credential commands or env vars.
     descriptor = cfg.subscription_descriptor()
@@ -164,21 +186,44 @@ def test_dynamic_subscriptions_three_tiers_lifecycle_and_persistence(tmp_path: P
         max_staleness_seconds=600, now=t0,
     )
     assert author_pr["created"] is True and reviewer_pr["created"] is True
-    assert store.active_pr_targets(now=t0 + 10.0) == [("org/app", 42)]
+    assert store.active_pr_targets(now=t0 + 10.0) == [
+        ("org/app", 42, "gitea", "https://gitea.example.test"),
+    ]
+
+    # Same slug/number on a different provider stays isolated (never overwritten or retired together).
+    gh_pr = store.ensure(
+        scope="pr", repo="org/app", number=42, protocol="github",
+        perspective="author", max_staleness_seconds=600, now=t0 + 15.0,
+    )
+    assert gh_pr["created"] is True
+    assert gh_pr["subscription"]["subscription_id"] != author_pr["subscription"]["subscription_id"]
+    gh_retired = store.observe_snapshot(
+        "org/app", 42,
+        PRSnapshot(pr_state="closed", merged=True, head_sha="gh999", provider="github"),
+        protocol="github", api_base="", now=t0 + 20.0,
+    )
+    assert len(gh_retired) == 1 and gh_retired[0]["protocol"] == "github"
+    # Gitea PR #42 remains active!
+    assert store.active_pr_targets(now=t0 + 25.0) == [
+        ("org/app", 42, "gitea", "https://gitea.example.test"),
+    ]
 
     # Activity update advances staleness clock.
     retired_open = store.observe_snapshot(
         "org/app", 42,
         PRSnapshot(pr_state="open", head_sha="aaa111", updated_at="2026-12-16T10:00:00Z", provider="gitea"),
-        now=t0 + 400.0,
+        protocol="gitea", api_base="https://gitea.example.test", now=t0 + 400.0,
     )
     assert retired_open == []
     assert store.sweep_expired(now=t0 + 800.0) == []
 
-    # Cached snapshot serves hit.
-    hit = store.cached_snapshot("org/app", 42, now=t0 + 810.0)
+    # Cached snapshot serves hit strictly for matching provider binding.
+    hit = store.cached_snapshot(
+        "org/app", 42, protocol="gitea", api_base="https://gitea.example.test", now=t0 + 810.0,
+    )
     assert hit is not None
     assert hit["snapshot"]["head_sha"] == "aaa111"
+    assert store.cached_snapshot("org/app", 42, protocol="github", api_base="", now=t0 + 810.0) is None
 
     # Exceeding max_staleness_seconds without PR update retires as stale.
     stale_pr = store.ensure(
@@ -195,14 +240,14 @@ def test_dynamic_subscriptions_three_tiers_lifecycle_and_persistence(tmp_path: P
         perspective="author", now=t0 + 820.0,
     )
     assert abandoned_pr["created"] is True
-    abandoned = store.abandon_pr("org/app", 77, now=t0 + 825.0)
+    abandoned = store.abandon_pr("org/app", 77, protocol="gitea", api_base="", now=t0 + 825.0)
     assert len(abandoned) == 1 and abandoned[0]["state"] == "abandoned"
 
-    # Observing MERGED retires both Author and Reviewer lifetime subscriptions on PR #42.
+    # Observing MERGED retires both Author and Reviewer lifetime subscriptions on Gitea PR #42.
     merged_retired = store.observe_snapshot(
         "org/app", 42,
         PRSnapshot(pr_state="closed", merged=True, head_sha="aaa111", provider="gitea"),
-        now=t0 + 830.0,
+        protocol="gitea", api_base="https://gitea.example.test", now=t0 + 830.0,
     )
     assert len(merged_retired) == 2
     assert all(r["state"] == "merged" for r in merged_retired)
@@ -220,7 +265,7 @@ def test_dynamic_subscriptions_three_tiers_lifecycle_and_persistence(tmp_path: P
     }
     repo_sub = store.ensure(
         scope="repo", repo="org/app", protocol="gitea", perspective="reviewer",
-        subscriber_id="wheatley-emitter",
+        subscriber_id="reviewer-emitter",
         filter_intent=valid_filter,
         ttl_seconds=3600,
         now=t0 + 840.0,
@@ -233,13 +278,26 @@ def test_dynamic_subscriptions_three_tiers_lifecycle_and_persistence(tmp_path: P
     assert targets[0]["perspectives"] == ["reviewer"]
     assert targets[0]["filters"] == [valid_filter]
 
-    # Reload from disk into a fresh store instance.
+    # Independent store instance does not overwrite prior writes (inter-process lock + reload).
+    peer_store = DynamicSubscriptionStore(state_root=tmp_path, persist=True)
+    peer_sub = peer_store.ensure(
+        scope="pr", repo="peer/repo", number=3, protocol="github",
+        perspective="author", now=t0 + 855.0,
+    )
+    assert peer_sub["created"] is True
+    # Original store mutating another PR preserves peer_store's subscription.
+    store.ensure(
+        scope="pr", repo="orig/repo", number=4, protocol="github",
+        perspective="author", now=t0 + 856.0,
+    )
     reloaded = DynamicSubscriptionStore(state_root=tmp_path, persist=True)
-    active = reloaded.list_subscriptions(now=t0 + 860.0)
-    assert len(active) == 1
-    assert active[0]["subscription_id"] == repo_sub["subscription"]["subscription_id"]
-    # Expires after TTL.
-    assert reloaded.list_subscriptions(now=t0 + 5000.0) == []
+    active_ids = {s["subscription_id"] for s in reloaded.list_subscriptions(now=t0 + 860.0)}
+    assert {
+        repo_sub["subscription"]["subscription_id"],
+        peer_sub["subscription"]["subscription_id"],
+    } <= active_ids
+    # Listing is read-only and respects TTL without clobbering disk.
+    assert reloaded.list_subscriptions(scope="repo", now=t0 + 5000.0) == []
 
 
 def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path) -> None:
@@ -259,29 +317,55 @@ def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path)
             review_decision="REVIEW_REQUIRED", checks_state="pending", provider="github",
         )
 
-    daemon = WatchDaemon(
-        fetch=_fetch, poll_interval=0.05, idle_exit=0.1, persist=True, state_root=tmp_path,
+    # 1. Isolate synchronous cache hit check from background polling (long poll_interval)
+    # and verify unsupported non-GitHub bindings refuse when no bound_fetch is wired.
+    cache_dir = tmp_path / "cache-only"
+    cache_daemon = WatchDaemon(
+        fetch=_fetch, poll_interval=60.0, idle_exit=60.0, persist=True, state_root=cache_dir,
     )
     try:
-        # One-off cached_snapshot with ensure_temp auto-enrolls + fetches once + starts poller.
-        miss = daemon.compute("cached_snapshot", {
+        refused = cache_daemon.compute("ensure_subscription", {
+            "scope": "pr", "repo": "org/gitea-app", "number": 1,
+            "protocol": "gitea", "api_base": "https://gitea.example.test",
+            "perspective": "author",
+        })
+        assert refused["ok"] is False
+        assert "unsupported provider binding" in refused["error"]
+
+        miss = cache_daemon.compute("cached_snapshot", {
             "repo": "octo/demo", "number": 7, "ensure_temp": True,
             "protocol": "github", "perspective": "author",
         })
         assert miss["ok"] is True and miss["enrolled"] is True
         assert miss["snapshot"]["head_sha"] == "aaa111"
-
-        # Immediate second read hits cache without another fetch.
-        calls_before_hit = calls
-        hit = daemon.compute("cached_snapshot", {"repo": "octo/demo", "number": 7})
+        calls_after_miss = calls
+        hit = cache_daemon.compute("cached_snapshot", {
+            "repo": "octo/demo", "number": 7, "protocol": "github",
+        })
         assert hit["ok"] is True and hit["hit"] is True
         assert hit["snapshot"]["head_sha"] == "aaa111"
-        assert calls == calls_before_hit
+        assert calls == calls_after_miss
+    finally:
+        cache_daemon.close()
 
-        # Enroll Author lifetime PR subscription and verify poller retires it on MERGED.
+    # 2. Fast-polling daemon retires Author PR subscription on MERGED and resumes via
+    # governed reload_state() + resume_effects() across cutover.
+    live_dir = tmp_path / "live"
+    bound_seen: list[tuple[str, int, str, str]] = []
+
+    def _bound_fetch(repo: str, number: int, protocol: str, api_base: str) -> PRSnapshot:
+        bound_seen.append((repo, number, protocol, api_base))
+        return _fetch(repo, number)
+
+    daemon = WatchDaemon(
+        fetch=_fetch, bound_fetch=_bound_fetch, poll_interval=0.05, idle_exit=0.1,
+        persist=True, state_root=live_dir,
+    )
+    try:
         enrolled = daemon.compute("ensure_subscription", {
             "scope": "pr", "repo": "octo/demo", "number": 7,
-            "protocol": "github", "perspective": "author",
+            "protocol": "gitea", "api_base": "https://gitea.example.test",
+            "perspective": "author",
         })
         assert enrolled["ok"] is True
         merged_gate.set()
@@ -293,13 +377,14 @@ def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path)
             time.sleep(0.05)
         listed = daemon.compute("list_subscriptions", {"repo": "octo/demo", "include_retired": True})
         assert all(sub["state"] == "merged" for sub in listed["subscriptions"])
+        assert ("octo/demo", 7, "gitea", "https://gitea.example.test") in bound_seen
 
-        # Persisted active dynamic PR subscription resumes polling across daemon restart
-        # even when classic watch-subscriptions.json is empty.
+        # Persist a fresh active PR subscription for governed reload_state + resume_effects.
         merged_gate.clear()
         enrolled2 = daemon.compute("ensure_subscription", {
             "scope": "pr", "repo": "octo/demo", "number": 8,
-            "protocol": "github", "perspective": "reviewer",
+            "protocol": "gitea", "api_base": "https://gitea.example.test",
+            "perspective": "reviewer",
         })
         assert enrolled2["ok"] is True
     finally:
@@ -307,16 +392,21 @@ def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path)
 
     resumed_seen = threading.Event()
 
-    def _fetch_resumed(repo: str, number: int) -> PRSnapshot:
-        if repo == "octo/demo" and number == 8:
+    def _bound_resumed(repo: str, number: int, protocol: str, api_base: str) -> PRSnapshot:
+        if (repo, number, protocol, api_base) == ("octo/demo", 8, "gitea", "https://gitea.example.test"):
             resumed_seen.set()
-        return PRSnapshot(pr_state="open", head_sha="ccc333", provider="github")
+        return PRSnapshot(pr_state="open", head_sha="ccc333", provider=protocol)
 
+    # Simulate governed WatchWriter cutover: constructed with active=False, activated via
+    # reload_state() + resume_effects().
     daemon2 = WatchDaemon(
-        fetch=_fetch_resumed, poll_interval=0.05, idle_exit=0.1, persist=True, state_root=tmp_path,
+        fetch=_fetch, bound_fetch=_bound_resumed, poll_interval=0.05, idle_exit=0.1,
+        persist=True, active=False, state_root=live_dir,
     )
     try:
-        assert resumed_seen.wait(3.0), "persisted dynamic PR subscription did not resume polling"
+        daemon2.reload_state(read_state=lambda: [])
+        daemon2.resume_effects()
+        assert resumed_seen.wait(3.0), "governed reload_state/resume_effects did not resume dynamic PR poller"
     finally:
         daemon2.close()
 

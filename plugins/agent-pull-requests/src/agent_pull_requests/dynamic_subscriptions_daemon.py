@@ -11,10 +11,13 @@ from .dynamic_subscriptions import (
     DEFAULT_TEMP_IDLE_TTL_SECONDS,
     DynamicSubscriptionStore,
     Scope,
+    _normalize_api_base,
 )
 from .repo_config import normalize_perspective, normalize_protocol
 from .watch_contract import PRSnapshot
 from .watch_registry import WatchKey
+
+BoundFetch = Callable[[str, int, str, str], PRSnapshot]
 
 DYNAMIC_KINDS = frozenset({
     "ensure_subscription",
@@ -30,13 +33,47 @@ DYNAMIC_MUTATION_KINDS = frozenset({
 
 
 def has_dynamic_pr_demand(store: DynamicSubscriptionStore, key: WatchKey) -> bool:
-    """Return True when any active dynamic subscription covers ``(key.repo, key.number)``."""
+    """Read-only check whether any active dynamic subscription covers ``key``."""
     if key.worktrees_command:
         return False
     repo_cf = key.repo.casefold()
+    norm_api = _normalize_api_base(key.api_base)
     return any(
-        r.casefold() == repo_cf and n == key.number
-        for r, n in store.active_pr_targets()
+        r.casefold() == repo_cf
+        and n == key.number
+        and (not key.protocol or (proto == key.protocol and api == norm_api))
+        for r, n, proto, api in store.active_pr_targets()
+    )
+
+
+def _supports_polling_binding(
+    protocol: str,
+    api_base: str,
+    *,
+    bound_fetch: BoundFetch | None,
+) -> bool:
+    if bound_fetch is not None:
+        return True
+    # Without an explicit bound_fetch (or federated master wrapper), the default
+    # WatchDaemon fetcher only speaks public GitHub.
+    return protocol == "github" and not _normalize_api_base(api_base)
+
+
+def _fetch_for_binding(
+    repo: str,
+    number: int,
+    protocol: str,
+    api_base: str,
+    *,
+    fetch: Callable[[str, int], PRSnapshot],
+    bound_fetch: BoundFetch | None,
+) -> PRSnapshot:
+    if bound_fetch is not None:
+        return bound_fetch(repo, number, protocol, api_base)
+    if protocol == "github" and not _normalize_api_base(api_base):
+        return fetch(repo, number)
+    raise ValueError(
+        f"unsupported provider binding for standalone polling: protocol={protocol!r}, api_base={api_base!r}"
     )
 
 
@@ -47,6 +84,7 @@ def handle_dynamic_request(
     store: DynamicSubscriptionStore,
     ensure_poller: Callable[[WatchKey], None],
     fetch: Callable[[str, int], PRSnapshot],
+    bound_fetch: BoundFetch | None = None,
 ) -> dict[str, Any]:
     """Execute one dynamic-subscription control-plane request on ``WatchDaemon``."""
     try:
@@ -70,6 +108,13 @@ def handle_dynamic_request(
             api_base = payload.get("api_base", "")
             if not isinstance(api_base, str):
                 raise ValueError("api_base must be a string")
+            norm_api = _normalize_api_base(api_base)
+            if number is not None and not _supports_polling_binding(
+                protocol, norm_api, bound_fetch=bound_fetch,
+            ):
+                raise ValueError(
+                    f"unsupported provider binding for polling: protocol={protocol!r}, api_base={norm_api!r}"
+                )
             subscriber_id = payload.get("subscriber_id", "")
             if not isinstance(subscriber_id, str):
                 raise ValueError("subscriber_id must be a string")
@@ -79,7 +124,7 @@ def handle_dynamic_request(
                 protocol=protocol,
                 perspective=perspective,
                 number=number,
-                api_base=api_base,
+                api_base=norm_api,
                 subscriber_id=subscriber_id,
                 filter_intent=payload.get("filter_intent"),
                 idle_ttl_seconds=payload.get("idle_ttl_seconds", DEFAULT_TEMP_IDLE_TTL_SECONDS),
@@ -90,7 +135,10 @@ def handle_dynamic_request(
             )
             sub = result["subscription"]
             if sub["number"] is not None:
-                ensure_poller(WatchKey(repo=sub["repo"], number=sub["number"]))
+                ensure_poller(WatchKey(
+                    repo=sub["repo"], number=sub["number"],
+                    protocol=sub["protocol"], api_base=sub["api_base"],
+                ))
             return {"ok": True, **result}
 
         if kind == "retire_subscription":
@@ -109,7 +157,17 @@ def handle_dynamic_request(
             persp = normalize_perspective(persp_raw) if persp_raw is not None else None
             if persp_raw is not None and persp is None:
                 raise ValueError(f"invalid perspective: {persp_raw!r}")
-            retired = store.abandon_pr(repo.strip(), number, perspective=persp)
+            proto_raw = payload.get("protocol")
+            proto = normalize_protocol(proto_raw) if proto_raw is not None else None
+            if proto_raw is not None and proto is None:
+                raise ValueError(f"invalid protocol: {proto_raw!r}")
+            api_raw = payload.get("api_base")
+            if api_raw is not None and not isinstance(api_raw, str):
+                raise ValueError("api_base must be a string")
+            retired = store.abandon_pr(
+                repo.strip(), number,
+                protocol=proto, api_base=api_raw, perspective=persp,
+            )
             return {"ok": bool(retired), "retired": retired}
 
         if kind == "list_subscriptions":
@@ -123,6 +181,13 @@ def handle_dynamic_request(
             validated_persp = normalize_perspective(persp_raw) if persp_raw is not None else None
             if persp_raw is not None and validated_persp is None:
                 raise ValueError(f"invalid perspective filter: {persp_raw!r}")
+            proto_raw = payload.get("protocol")
+            validated_proto = normalize_protocol(proto_raw) if proto_raw is not None else None
+            if proto_raw is not None and validated_proto is None:
+                raise ValueError(f"invalid protocol filter: {proto_raw!r}")
+            api_filter = payload.get("api_base")
+            if api_filter is not None and not isinstance(api_filter, str):
+                raise ValueError("api_base filter must be a string")
             repo_filter = payload.get("repo")
             if repo_filter is not None and not isinstance(repo_filter, str):
                 raise ValueError("repo filter must be a string")
@@ -131,13 +196,16 @@ def handle_dynamic_request(
                 scope=validated_scope,
                 perspective=validated_persp,
                 repo=repo_filter,
+                protocol=validated_proto,
+                api_base=api_filter,
                 include_retired=include_retired,
             )
             return {
                 "ok": True,
                 "subscriptions": subs,
                 "active_pr_targets": [
-                    {"repo": r, "number": n} for r, n in store.active_pr_targets()
+                    {"repo": r, "number": n, "protocol": p, "api_base": a}
+                    for r, n, p, a in store.active_pr_targets()
                 ],
                 "active_repo_targets": store.active_repo_targets(),
             }
@@ -147,31 +215,50 @@ def handle_dynamic_request(
             number = payload.get("number")
             if not isinstance(repo, str) or not repo.strip() or type(number) is not int or number <= 0:
                 raise ValueError("cached_snapshot requires repo and positive number")
-            cached = store.cached_snapshot(repo.strip(), number)
+            proto_raw = payload.get("protocol")
+            proto = normalize_protocol(proto_raw) if proto_raw is not None else None
+            if proto_raw is not None and proto is None:
+                raise ValueError(f"invalid protocol: {proto_raw!r}")
+            api_raw = payload.get("api_base")
+            if api_raw is not None and not isinstance(api_raw, str):
+                raise ValueError("api_base must be a string")
+            cached = store.cached_snapshot(repo.strip(), number, protocol=proto, api_base=api_raw)
             if cached is not None:
                 return {"ok": True, "hit": True, **cached}
             if not payload.get("ensure_temp", False):
                 return {"ok": True, "hit": False, "snapshot": None}
-            protocol = normalize_protocol(payload.get("protocol", "github"))
-            if protocol is None:
-                raise ValueError(f"invalid protocol: {payload.get('protocol')!r}")
+            enroll_proto = proto or "github"
+            enroll_api = _normalize_api_base(api_raw or "")
+            if not _supports_polling_binding(enroll_proto, enroll_api, bound_fetch=bound_fetch):
+                raise ValueError(
+                    f"unsupported provider binding for polling: protocol={enroll_proto!r}, api_base={enroll_api!r}"
+                )
             perspective = normalize_perspective(payload.get("perspective", "author"))
             if perspective is None:
                 raise ValueError(f"invalid perspective: {payload.get('perspective')!r}")
             enrolled = store.ensure(
                 scope="temp",
                 repo=repo.strip(),
-                protocol=protocol,
+                protocol=enroll_proto,
                 perspective=perspective,
                 number=number,
-                api_base=str(payload.get("api_base") or ""),
+                api_base=enroll_api,
                 idle_ttl_seconds=payload.get("idle_ttl_seconds", DEFAULT_TEMP_IDLE_TTL_SECONDS),
             )
-            key = WatchKey(repo=repo.strip(), number=number)
+            key = WatchKey(
+                repo=repo.strip(), number=number, protocol=enroll_proto, api_base=enroll_api,
+            )
             if payload.get("fetch_on_miss", True):
-                snap = fetch(repo.strip(), number)
-                retired = store.observe_snapshot(repo.strip(), number, snap)
-                fresh = store.cached_snapshot(repo.strip(), number)
+                snap = _fetch_for_binding(
+                    repo.strip(), number, enroll_proto, enroll_api,
+                    fetch=fetch, bound_fetch=bound_fetch,
+                )
+                retired = store.observe_snapshot(
+                    repo.strip(), number, snap, protocol=enroll_proto, api_base=enroll_api,
+                )
+                fresh = store.cached_snapshot(
+                    repo.strip(), number, protocol=enroll_proto, api_base=enroll_api,
+                )
                 if not retired:
                     ensure_poller(key)
                 if fresh is not None:
@@ -200,6 +287,6 @@ def handle_dynamic_request(
                 "subscription": enrolled["subscription"],
                 "snapshot": None,
             }
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, OSError) as exc:
         return {"ok": False, "error": str(exc)}
     return {"ok": False, "error": f"unknown dynamic subscription kind {kind!r}"}

@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import os
 import re
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
+from agent_procutil import no_window_kwargs
 
 Protocol = Literal["github", "gitea", "azure-devops"]
 Perspective = Literal["author", "reviewer"]
@@ -243,7 +245,65 @@ def _find_git_root(start: Path) -> Path | None:
     return None
 
 
-def _load_inrepo_config(root: Path) -> tuple[dict[str, Any], str]:
+def _current_platform() -> str:
+    if os.name == "nt":
+        return "windows"
+    if os.environ.get("WSL_DISTRO_NAME"):
+        return "wsl"
+    try:
+        if "microsoft" in Path("/proc/version").read_text(encoding="utf-8", errors="ignore").lower():
+            return "wsl"
+    except OSError:
+        pass
+    return "linux"
+
+
+def _platform_anchor_from_meta(meta: dict[str, Any], *, platform: str) -> Path | None:
+    """Resolve canonical platform path (`windows`/`wsl`/`linux`), then legacy path keys."""
+    for key in (platform, "anchor", "path", "local_path"):
+        raw = meta.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return Path(raw.strip()).expanduser()
+    return None
+
+
+def _load_committed_inrepo_config(root: Path, *, default_branch: str) -> tuple[dict[str, Any], str]:
+    """Read committed in-repo config from the resolved default branch before disk fallback."""
+    refs: list[str] = []
+    branch = default_branch.strip()
+    if branch:
+        refs.extend([f"origin/{branch}", branch])
+    refs.append("HEAD")
+    for ref in refs:
+        for rel in _INREPO_CANDIDATES:
+            spec = f"{ref}:{rel.as_posix()}"
+            try:
+                proc = subprocess.run(
+                    ["git", "-C", str(root), "show", spec],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    check=False,
+                    timeout=5.0,
+                    **no_window_kwargs(),
+                )
+            except (OSError, subprocess.SubprocessError):
+                return {}, ""
+            if proc.returncode == 0 and proc.stdout.strip():
+                try:
+                    loaded = yaml.safe_load(proc.stdout)
+                except yaml.YAMLError:
+                    continue
+                if isinstance(loaded, dict) and loaded:
+                    return loaded, "inrepo-committed"
+    return {}, ""
+
+
+def _load_inrepo_config(root: Path, *, default_branch: str = "") -> tuple[dict[str, Any], str]:
+    committed, committed_src = _load_committed_inrepo_config(root, default_branch=default_branch)
+    if committed:
+        return committed, committed_src
     for rel in _INREPO_CANDIDATES:
         candidate = root / rel
         if candidate.is_file():
@@ -291,6 +351,21 @@ def _known_gitea_hosts(global_cfg: dict[str, Any]) -> frozenset[str]:
     return frozenset(hosts)
 
 
+def _repo_override_block(
+    project_cfg: dict[str, Any], *, repo: str, project_name: str,
+) -> dict[str, Any]:
+    repos_map = project_cfg.get("repos")
+    if not isinstance(repos_map, dict):
+        return {}
+    for candidate in (repo, project_name):
+        if not candidate:
+            continue
+        entry = repos_map.get(candidate)
+        if isinstance(entry, dict):
+            return entry
+    return {}
+
+
 def _match_registered_repo(
     repo: str,
     *,
@@ -298,26 +373,45 @@ def _match_registered_repo(
     worktrees_home: Path,
     project: str | None,
     gitea_hosts: frozenset[str],
-) -> tuple[str, Path | None, str]:
-    """Match ``repo`` to ``(project_name, anchor_path, remote_url)`` from agent-worktrees files."""
+    platform: str,
+) -> tuple[str, Path | None, str, str]:
+    """Match ``repo`` to ``(project_name, anchor_path, remote_url, registry_default_branch)``.
+
+    Requires an explicit ``--project`` match or an exact full-repository identity
+    match (never matching by basename alone across unrelated owners).
+    """
     target_cf = repo.casefold()
-    repo_tail = repo.split("/", 1)[-1].casefold()
-    best: tuple[int, str, Path | None, str] | None = None
+    best: tuple[int, str, Path | None, str, str] | None = None
 
     for name, meta in _iter_registered_repos(worktrees_home):
-        anchor_raw = meta.get("anchor") or meta.get("path") or meta.get("local_path") or ""
-        anchor = Path(str(anchor_raw)).expanduser() if isinstance(anchor_raw, str) and anchor_raw else None
-        remote = str(meta.get("remote") or meta.get("url") or meta.get("origin") or "")
+        proj_cfg = _load_yaml(home / f".{name}" / "config.yaml")
+        machine_repo = _repo_override_block(proj_cfg, repo=repo, project_name=name)
+
+        anchor: Path | None = None
+        for raw_anchor in (machine_repo.get("anchor"), proj_cfg.get("anchor")):
+            if isinstance(raw_anchor, str) and raw_anchor.strip():
+                anchor = Path(raw_anchor.strip()).expanduser()
+                break
+        if anchor is None:
+            anchor = _platform_anchor_from_meta(meta, platform=platform)
+
+        remote = str(
+            machine_repo.get("remote")
+            or meta.get("remote")
+            or meta.get("url")
+            or meta.get("origin")
+            or ""
+        )
         if not remote and anchor is not None and anchor.is_dir():
             remote = _read_git_origin_url(anchor)
         slug, _, _ = parse_remote_slug_and_protocol(remote, gitea_hosts=gitea_hosts)
-        # Also check ~/.{name}/config.yaml for an explicit pr.repository slug.
-        proj_cfg = _load_yaml(home / f".{name}" / "config.yaml")
+
         raw_proj_pr = proj_cfg.get("pr")
         proj_pr: dict[str, Any] = raw_proj_pr if isinstance(raw_proj_pr, dict) else {}
-        explicit_repo = str(proj_pr.get("repository") or "")
-        if not anchor and isinstance(proj_cfg.get("anchor"), str) and proj_cfg["anchor"]:
-            anchor = Path(proj_cfg["anchor"]).expanduser()
+        raw_repo_pr = machine_repo.get("pr")
+        repo_pr: dict[str, Any] = raw_repo_pr if isinstance(raw_repo_pr, dict) else {}
+        explicit_repo = str(repo_pr.get("repository") or proj_pr.get("repository") or "")
+        reg_branch = str(meta.get("default_branch") or "").strip()
 
         score = 0
         if project and name.casefold() == project.casefold():
@@ -326,20 +420,19 @@ def _match_registered_repo(
             score = 3
         elif slug and slug.casefold() == target_cf:
             score = 3
-        elif name.casefold() == repo_tail:
-            score = 2
         if score > 0 and (best is None or score > best[0]):
-            best = (score, name, anchor, remote)
+            best = (score, name, anchor, remote, reg_branch)
 
     if best is not None:
-        return best[1], best[2], best[3]
+        return best[1], best[2], best[3], best[4]
     if project:
         proj_cfg = _load_yaml(home / f".{project}" / "config.yaml")
-        anchor_raw = proj_cfg.get("anchor")
+        machine_repo = _repo_override_block(proj_cfg, repo=repo, project_name=project)
+        anchor_raw = machine_repo.get("anchor") or proj_cfg.get("anchor")
         anchor = Path(str(anchor_raw)).expanduser() if isinstance(anchor_raw, str) and anchor_raw else None
         remote = _read_git_origin_url(anchor) if anchor is not None and anchor.is_dir() else ""
-        return project, anchor, remote
-    return "", None, ""
+        return project, anchor, remote, ""
+    return "", None, "", ""
 
 
 def resolve_perspective(
@@ -396,26 +489,41 @@ def resolve_repo_config(
             f"cannot resolve repository slug ({effective_repo!r}); pass --repo owner/name"
         )
 
-    matched_project, anchor, matched_remote = _match_registered_repo(
+    matched_project, anchor, matched_remote, registry_default_branch = _match_registered_repo(
         effective_repo,
         home=resolved_home,
         worktrees_home=wt_home,
         project=project,
         gitea_hosts=gitea_hosts,
+        platform=_current_platform(),
     )
 
+    project_cfg = _load_yaml(resolved_home / f".{matched_project}" / "config.yaml") if matched_project else {}
+    machine_repo = _repo_override_block(
+        project_cfg, repo=effective_repo, project_name=matched_project,
+    )
+    hint_branch = str(
+        machine_repo.get("default_branch")
+        or project_cfg.get("default_branch")
+        or registry_default_branch
+        or global_cfg.get("default_branch")
+        or ""
+    ).strip()
+
     # Prefer in-repo config from the active checkout when it matches the target repo,
-    # otherwise read the registered anchor's in-repo config.
+    # otherwise read the registered anchor's committed default-branch config.
     inrepo_root: Path | None = None
     if checkout is not None and checkout_slug and checkout_slug.casefold() == effective_repo.casefold():
         inrepo_root = checkout
     elif anchor is not None and anchor.is_dir():
         inrepo_root = anchor
 
-    inrepo_cfg, inrepo_src = _load_inrepo_config(inrepo_root) if inrepo_root is not None else ({}, "")
-    project_cfg = _load_yaml(resolved_home / f".{matched_project}" / "config.yaml") if matched_project else {}
+    inrepo_cfg, inrepo_src = (
+        _load_inrepo_config(inrepo_root, default_branch=hint_branch)
+        if inrepo_root is not None else ({}, "")
+    )
 
-    # Layer PR sections: global defaults < in-repo config < machine-local project override.
+    # Layer PR sections: global defaults < in-repo config < project config < repos.<name>.pr.
     merged_pr: dict[str, Any] = {}
     source = "inferred"
     if isinstance(global_cfg.get("pr"), dict):
@@ -427,16 +535,9 @@ def resolve_repo_config(
     if isinstance(project_cfg.get("pr"), dict):
         merged_pr = _merge_pr_section(merged_pr, project_cfg["pr"])
         source = "project"
-    # Optional per-repo override nested under `repos.<name>.pr` in project config.
-    repos_map = project_cfg.get("repos")
-    if isinstance(repos_map, dict):
-        repo_tail = effective_repo.split("/", 1)[-1]
-        for key_candidate in (effective_repo, repo_tail, matched_project):
-            entry = repos_map.get(key_candidate) if key_candidate else None
-            if isinstance(entry, dict) and isinstance(entry.get("pr"), dict):
-                merged_pr = _merge_pr_section(merged_pr, entry["pr"])
-                source = "project"
-                break
+    if isinstance(machine_repo.get("pr"), dict):
+        merged_pr = _merge_pr_section(merged_pr, machine_repo["pr"])
+        source = "project"
 
     remote_for_inference = matched_remote or (
         checkout_remote if checkout_slug and checkout_slug.casefold() == effective_repo.casefold() else ""
@@ -459,8 +560,10 @@ def resolve_repo_config(
         or (checkout_api if checkout_slug and checkout_slug.casefold() == effective_repo.casefold() else "")
     )
     default_branch = str(
-        project_cfg.get("default_branch")
+        machine_repo.get("default_branch")
+        or project_cfg.get("default_branch")
         or inrepo_cfg.get("default_branch")
+        or registry_default_branch
         or global_cfg.get("default_branch")
         or "main"
     )

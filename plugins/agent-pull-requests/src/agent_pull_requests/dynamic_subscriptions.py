@@ -20,10 +20,13 @@ import json
 import math
 import os
 import re
+import sys
 import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -82,6 +85,12 @@ def _validate_scope(raw: object) -> Scope:
     if raw == "repo":
         return "repo"
     raise ValueError(f"invalid subscription scope: {raw!r} (expected 'temp', 'pr', or 'repo')")
+
+
+def _normalize_api_base(raw: object) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return raw.strip().rstrip("/").lower()
 
 
 def _validate_bound(value: object, *, label: str, minimum: int, maximum: int) -> int:
@@ -143,14 +152,43 @@ class DynamicSubscription:
     retired_at: float | None = None
     last_snapshot: dict[str, Any] | None = None
 
-    def identity_key(self) -> tuple[str, str, int, str, str]:
+    def identity_key(self) -> tuple[str, str, int, str, str, str, str]:
         return (
             self.scope,
             self.repo.casefold(),
             self.number or 0,
+            self.protocol,
+            _normalize_api_base(self.api_base),
             self.perspective,
             self.subscriber_id,
         )
+
+    def matches_target(
+        self,
+        repo: str,
+        number: int,
+        *,
+        protocol: str | None = None,
+        api_base: str | None = None,
+    ) -> bool:
+        if self.repo.casefold() != repo.casefold() or self.number != number:
+            return False
+        if protocol is not None and self.protocol != protocol:
+            return False
+        if api_base is not None and _normalize_api_base(self.api_base) != _normalize_api_base(api_base):
+            return False
+        return True
+
+    def is_active_at(self, now: float) -> bool:
+        if self.state != "active":
+            return False
+        if self.scope == "temp" and (now - self.last_accessed_at) >= self.idle_ttl_seconds:
+            return False
+        if self.scope == "pr" and (now - self.last_activity_at) >= self.max_staleness_seconds:
+            return False
+        if self.scope == "repo" and self.expires_at is not None and now >= self.expires_at:
+            return False
+        return True
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -279,8 +317,51 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+@contextmanager
+def _interprocess_lock(lock_path: Path, *, timeout: float = 5.0) -> Iterator[None]:
+    """Cross-platform inter-process lock guarding read-modify-write ledger updates."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    deadline = time.monotonic() + timeout
+    locked = False
+    try:
+        while True:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = True
+                break
+            except OSError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError(f"dynamic subscription ledger lock timed out: {lock_path}")
+                time.sleep(0.01)
+        yield
+    finally:
+        if locked:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
 class DynamicSubscriptionStore:
-    """Thread-safe, durably persisted 3-tier dynamic subscription manager."""
+    """Thread-safe, inter-process-locked 3-tier dynamic subscription manager."""
 
     def __init__(self, *, state_root: Path | None = None, persist: bool = True) -> None:
         self._lock = threading.Lock()
@@ -288,14 +369,37 @@ class DynamicSubscriptionStore:
         self._persist = persist
         self._subscriptions: dict[str, DynamicSubscription] = {}
         if persist and state_root is not None:
-            self._load()
+            with self._lock:
+                self._load_locked()
 
     def _state_path(self) -> Path | None:
         if self._state_root is None:
             return None
         return self._state_root / STATE_FILENAME
 
-    def _load(self) -> None:
+    def _lock_path(self) -> Path | None:
+        if self._state_root is None:
+            return None
+        return self._state_root / f"{STATE_FILENAME}.lock"
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        """Serialize in-process and cross-process mutations with fresh reload."""
+        lock_path = self._lock_path() if self._persist else None
+        with self._lock:
+            if lock_path is not None:
+                with _interprocess_lock(lock_path):
+                    self._load_locked()
+                    yield
+            else:
+                yield
+
+    def reload(self) -> None:
+        """Reload persisted state from disk (used on governed ownership transfer)."""
+        with self._transaction():
+            pass
+
+    def _load_locked(self) -> None:
         path = self._state_path()
         if path is None or not path.is_file():
             return
@@ -308,6 +412,7 @@ class DynamicSubscriptionStore:
         entries = raw.get("subscriptions")
         if not isinstance(entries, list):
             return
+        loaded: dict[str, DynamicSubscription] = {}
         for item in entries:
             if not isinstance(item, dict):
                 continue
@@ -315,7 +420,8 @@ class DynamicSubscriptionStore:
                 sub = DynamicSubscription.from_dict(item)
             except ValueError:
                 continue
-            self._subscriptions[sub.subscription_id] = sub
+            loaded[sub.subscription_id] = sub
+        self._subscriptions = loaded
 
     def _save_locked(self) -> None:
         if not self._persist:
@@ -379,7 +485,7 @@ class DynamicSubscriptionStore:
 
     def sweep_expired(self, *, now: float | None = None) -> list[dict[str, Any]]:
         ts = time.time() if now is None else float(now)
-        with self._lock:
+        with self._transaction():
             return [sub.to_dict() for sub in self._sweep_locked(ts)]
 
     def ensure(
@@ -441,20 +547,23 @@ class DynamicSubscriptionStore:
         )
         ts = time.time() if now is None else float(now)
         expires_at = (ts + validated_ttl) if validated_scope == "repo" else None
+        norm_api = _normalize_api_base(api_base)
         target_key = (
             validated_scope,
             validated_repo.casefold(),
             number or 0,
+            validated_proto,
+            norm_api,
             validated_persp,
             effective_sub_id,
         )
 
-        with self._lock:
+        with self._transaction():
             self._sweep_locked(ts)
             for existing in self._subscriptions.values():
                 if existing.state == "active" and existing.identity_key() == target_key:
                     existing.protocol = validated_proto
-                    existing.api_base = api_base.strip()
+                    existing.api_base = norm_api
                     existing.last_accessed_at = ts
                     existing.idle_ttl_seconds = validated_idle
                     existing.max_staleness_seconds = validated_stale
@@ -477,7 +586,7 @@ class DynamicSubscriptionStore:
                 number=number,
                 protocol=validated_proto,
                 perspective=validated_persp,
-                api_base=api_base.strip(),
+                api_base=norm_api,
                 subscriber_id=effective_sub_id,
                 filter_intent=clean_filter,
                 filter_revision=filter_rev,
@@ -526,20 +635,21 @@ class DynamicSubscriptionStore:
         number: int,
         snap: PRSnapshot,
         *,
+        protocol: str | None = None,
+        api_base: str | None = None,
         now: float | None = None,
     ) -> list[dict[str, Any]]:
         """Update cached snapshot on matching subscriptions and retire on merge/close."""
         ts = time.time() if now is None else float(now)
         snap_dict = _snapshot_to_dict(snap, observed_at=ts)
-        repo_cf = repo.casefold()
         retired: list[dict[str, Any]] = []
         changed = False
-        with self._lock:
+        with self._transaction():
             self._sweep_locked(ts)
             for sub in self._subscriptions.values():
                 if sub.state != "active":
                     continue
-                if sub.repo.casefold() != repo_cf or sub.number != number:
+                if not sub.matches_target(repo, number, protocol=protocol, api_base=api_base):
                     continue
                 if _snapshot_changed(sub.last_snapshot, snap_dict):
                     sub.last_activity_at = ts
@@ -562,19 +672,20 @@ class DynamicSubscriptionStore:
         repo: str,
         number: int,
         *,
+        protocol: str | None = None,
+        api_base: str | None = None,
         perspective: Perspective | None = None,
         now: float | None = None,
     ) -> list[dict[str, Any]]:
         """Explicitly retire active single-PR / temp subscriptions on abandon."""
         ts = time.time() if now is None else float(now)
-        repo_cf = repo.casefold()
         retired: list[dict[str, Any]] = []
-        with self._lock:
+        with self._transaction():
             self._sweep_locked(ts)
             for sub in self._subscriptions.values():
                 if sub.state != "active":
                     continue
-                if sub.repo.casefold() != repo_cf or sub.number != number:
+                if not sub.matches_target(repo, number, protocol=protocol, api_base=api_base):
                     continue
                 if perspective is not None and sub.perspective != perspective:
                     continue
@@ -587,7 +698,7 @@ class DynamicSubscriptionStore:
 
     def cancel(self, subscription_id: str, *, now: float | None = None) -> dict[str, Any] | None:
         ts = time.time() if now is None else float(now)
-        with self._lock:
+        with self._transaction():
             self._sweep_locked(ts)
             sub = self._subscriptions.get(subscription_id)
             if sub is None or sub.state != "active":
@@ -602,18 +713,18 @@ class DynamicSubscriptionStore:
         repo: str,
         number: int,
         *,
+        protocol: str | None = None,
+        api_base: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any] | None:
-        """Return the freshest cached snapshot across active subscriptions for ``(repo, number)``."""
+        """Read-only lookup of the freshest cached snapshot across matching active subscriptions."""
         ts = time.time() if now is None else float(now)
-        repo_cf = repo.casefold()
         best: tuple[float, DynamicSubscription] | None = None
         with self._lock:
-            self._sweep_locked(ts)
             for sub in self._subscriptions.values():
-                if sub.state != "active":
+                if not sub.is_active_at(ts):
                     continue
-                if sub.repo.casefold() != repo_cf or sub.number != number:
+                if not sub.matches_target(repo, number, protocol=protocol, api_base=api_base):
                     continue
                 if sub.last_snapshot is None:
                     continue
@@ -623,13 +734,12 @@ class DynamicSubscriptionStore:
             if best is None:
                 return None
             observed_at, sub = best
-            sub.last_accessed_at = ts
-            self._save_locked()
             return {
                 "subscription_id": sub.subscription_id,
                 "scope": sub.scope,
                 "perspective": sub.perspective,
                 "protocol": sub.protocol,
+                "api_base": sub.api_base,
                 "age_seconds": max(0.0, ts - observed_at),
                 "snapshot": copy.deepcopy(sub.last_snapshot),
             }
@@ -640,16 +750,20 @@ class DynamicSubscriptionStore:
         scope: Scope | None = None,
         perspective: Perspective | None = None,
         repo: str | None = None,
+        protocol: str | None = None,
+        api_base: str | None = None,
         include_retired: bool = False,
         now: float | None = None,
     ) -> list[dict[str, Any]]:
+        """Read-only listing of subscriptions (never mutates or persists the ledger)."""
         ts = time.time() if now is None else float(now)
         repo_cf = repo.casefold() if repo else None
+        norm_api = _normalize_api_base(api_base) if api_base is not None else None
         with self._lock:
-            self._sweep_locked(ts)
             out: list[dict[str, Any]] = []
             for sub in sorted(self._subscriptions.values(), key=lambda s: s.created_at):
-                if not include_retired and sub.state != "active":
+                active = sub.is_active_at(ts)
+                if not include_retired and not active:
                     continue
                 if scope is not None and sub.scope != scope:
                     continue
@@ -657,43 +771,50 @@ class DynamicSubscriptionStore:
                     continue
                 if repo_cf is not None and sub.repo.casefold() != repo_cf:
                     continue
-                out.append(sub.to_dict())
+                if protocol is not None and sub.protocol != protocol:
+                    continue
+                if norm_api is not None and _normalize_api_base(sub.api_base) != norm_api:
+                    continue
+                row = sub.to_dict()
+                if not active and row["state"] == "active":
+                    row["state"] = "stale" if sub.scope == "pr" else "expired"
+                out.append(row)
             return out
 
-    def active_pr_targets(self, *, now: float | None = None) -> list[tuple[str, int]]:
-        """Deduplicated ``(repo, number)`` targets across active ``pr`` and targeted ``temp`` rows."""
+    def active_pr_targets(self, *, now: float | None = None) -> list[tuple[str, int, Protocol, str]]:
+        """Read-only deduplicated ``(repo, number, protocol, api_base)`` active PR targets."""
         ts = time.time() if now is None else float(now)
-        seen: set[tuple[str, int]] = set()
-        out: list[tuple[str, int]] = []
+        seen: set[tuple[str, int, str, str]] = set()
+        out: list[tuple[str, int, Protocol, str]] = []
         with self._lock:
-            self._sweep_locked(ts)
             for sub in self._subscriptions.values():
-                if sub.state != "active" or sub.number is None:
+                if not sub.is_active_at(ts) or sub.number is None:
                     continue
-                key = (sub.repo.casefold(), sub.number)
+                norm_api = _normalize_api_base(sub.api_base)
+                key = (sub.repo.casefold(), sub.number, sub.protocol, norm_api)
                 if key not in seen:
                     seen.add(key)
-                    out.append((sub.repo, sub.number))
+                    out.append((sub.repo, sub.number, sub.protocol, norm_api))
         return out
 
     def active_repo_targets(self, *, now: float | None = None) -> list[dict[str, Any]]:
-        """Deduplicated active whole-repo demand (union of ``repo`` and untargeted ``temp``)."""
+        """Read-only deduplicated active whole-repo demand grouped by provider binding."""
         ts = time.time() if now is None else float(now)
-        grouped: dict[str, dict[str, Any]] = {}
+        grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
         with self._lock:
-            self._sweep_locked(ts)
             for sub in self._subscriptions.values():
-                if sub.state != "active":
+                if not sub.is_active_at(ts):
                     continue
                 if sub.scope not in {"repo", "temp"} or (sub.scope == "temp" and sub.number is not None):
                     continue
-                key = sub.repo.casefold()
+                norm_api = _normalize_api_base(sub.api_base)
+                key = (sub.repo.casefold(), sub.protocol, norm_api)
                 bucket = grouped.setdefault(
                     key,
                     {
                         "repo": sub.repo,
                         "protocol": sub.protocol,
-                        "api_base": sub.api_base,
+                        "api_base": norm_api,
                         "perspectives": [],
                         "filters": [],
                         "subscription_ids": [],
