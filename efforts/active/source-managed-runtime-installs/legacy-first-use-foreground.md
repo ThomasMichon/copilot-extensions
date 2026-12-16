@@ -22,8 +22,9 @@ none is closed by this narrower source slice.
 The final source passes 40 receiver, authority and self-wait controls on each of
 Windows and Linux through the canonical contained runner at original limits.
 Linux validation uses an immutable committed snapshot on native storage.
-The [source and validation journal](journal/2026/11.20%20first-use-foreground-contract.md)
-retains the exact merge, earlier runs and unknown-cause failures. This proves the
+The [source merge record](journal/2026/11.25%20python-foreground-receiver-merged.md)
+and [validation history](journal/2026/11.20%20first-use-foreground-contract.md)
+retain the exact merge, earlier runs and unknown-cause failures. This proves the
 bounded Python receiving/parser/store/process controls at that source, not
 native foundation construction, installed-peer rollback, legacy `-Wait`
 activation or accepted-service independence. Historical timeout causes remain
@@ -176,9 +177,17 @@ general-purpose caller-identity override is introduced.
    unsupported receiving boundary.
 2. **Expand selected-generation discovery.** Advertise the actual
    pre-interpreter caller-owned semantics through that owner's passive,
-   versioned descriptor. Python-provision-only and independent native-bootstrap
-   declarations are insufficient. Preserve old/new and rollback behavior;
-   reject a required unsupported form before enrollment or mutable work.
+   versioned descriptor. Before enrollment, interpreter acquisition/construction
+   or other mutable installation work, require passive evidence for both the
+   selected cold provider and the selected Python foreground receiver that will
+   execute next. Extend the existing descriptor owner if it cannot represent
+   both stages; do not discover a missing Python receiver only after building
+   it. Bind both declarations to the actual selected immutable generations,
+   not a newer payload. Recheck the constructed receiver against that admitted
+   selection before handoff; that recheck is not deferred initial discovery.
+   Python-provision-only and independent native-bootstrap declarations alone
+   are insufficient for the complete chain. Preserve old/new and rollback
+   behavior; reject a required unsupported form before enrollment or mutable work.
    No package-version equality, effectful probe followed by replay, implicit
    background fallback or per-call discovery process is added.
 3. **Connect one complete finite chain.** Only after provider support is
@@ -210,14 +219,41 @@ acquisition/construction, after foundation publication, at queue commit/start
 and during provisioning. Preserve original durable identities, receipt/history,
 strict argument parsing, peer isolation and no replay after an uncertain exit.
 Actual successful consumer flow, not a lifecycle flag, proves the full chain.
-Exercise missing/partial/old/new providers and rollback in both directions,
-both before and after the service owner's actual independent acceptance.
+The compatibility matrix exercises missing, partial and incompatible providers,
+old/new peers and rollback in both directions. Unsupported required chains
+refuse before enrollment, interpreter construction or other installation
+effects; assert that no service acceptance occurs. Do not send an unsupported
+request through service-lifetime acceptance to satisfy another test.
+
+A separate lifetime matrix uses only complete, passively admitted supported
+chains. Exercise cancellation before service acceptance and after the service
+owner's actual independent acceptance; accepted work remains independent while
+unaccepted finite work retains caller custody.
 Root/parent exit alone is not whole-tree settlement or proof about all caller
 cleanup Jobs. Preserve existing lease, birth-pin, output, timeout and cleanup
 owners; do not extend deadlines, clear containment or omit a negative control.
 Real first-touch, installed-peer and native-lifetime evidence still requires
 its separately admitted venue/packet. A contained pass is not deployment or
 permission to rerun an earlier failed native request.
+
+### Authoritative replacement assessment
+
+This increment follows the installer's
+[authoritative runtime replacement](../../../visions/installer/README.md#authoritative-runtime-replacement)
+and does not exempt a legacy route from that target.
+
+| Boundary | Required outcome and remaining acceptance |
+|---|---|
+| Incoming readiness and complete selection | Admit both selected receiving stages before installation effects, then prove the complete finite chain and actual ready/current selections. The broader required-app stage barrier remains the parent Goal's gate. Metadata or a plan merge is not readiness. |
+| Incumbent recovery and manual continuation | Healthy old executables, old provenance and outgoing cleanup are not prerequisites for staging incoming inputs. The existing owner still owes bounded manual continuation through stale/unsupported state without replay or overlapping writes; uncertain queue/foundation effects need positive identity-bound recovery, not root rotation or a permanent incumbent veto. This implementation/adoption work remains open. |
+| Automatic/manual classification | Preserve the actual request's trigger and mode through construction and handoff. Automatic-only holds stay scoped to automatic work, not silently imposed on explicit manual requests. This plan enables no new automatic caller or scheduling. |
+| State and sessions | Preserve configuration, authoritative data, durable outcomes, original operation identities, sessions and connectivity. Cancellation does not discard uncertain effects or authorize another writer. Actual state/consumer controls remain required. |
+| Separate retirement | Only the existing central lifecycle/cleanup owner retires outgoing slots after its identity, live-reference and rollback checks. Incoming readiness does not wait on delayed retirement; the finite caller may settle only its own admitted tree. Accepted service work keeps its separate owner. No general deletion, process retirement or migration authority is added. |
+
+Focused controls above score compatibility separately from supported lifetime
+and service cases. Whole-chain native construction, bounded stale-state manual
+continuation, installed rollback, first-touch, containing release and authorized
+adoption remain open in this contract and the parent's P4bD/L1-L6 acceptance.
 
 ## Delivery plan (agent-recommended)
 
