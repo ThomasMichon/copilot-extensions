@@ -2046,7 +2046,7 @@ def parse_record_data(
         resources=resources_list,
         last_finalize_released=last_finalize_released_list,
         bound_agent=(str(data["bound_agent"]) if data.get("bound_agent") and str(data["bound_agent"]).strip() else None),
-        **dict(zip(("sparse_mode", "sparse_paths"), sparse_checkout.record_fields_from_mapping(data))),
+        sparse_mode=sparse_checkout.record_fields_from_mapping(data)[0], sparse_paths=sparse_checkout.record_fields_from_mapping(data)[1],
         model_selection=_session_model_state.from_mapping(data),
         pending_seed=(str(data["pending_seed"]) if data.get("pending_seed") else None),
         pending_seed_revision=int(data.get("pending_seed_revision", 0) or 0),
