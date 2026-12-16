@@ -293,7 +293,7 @@ def _apply_promoted_command_binding(step: RuntimeUpdateStep) -> RuntimeUpdateSte
     artifact = step.artifact
     try:
         staged_pair = stage_promoted_source_payload(step.name, step.payload)
-    except (OSError, ValueError) as error:
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
         return dataclasses.replace(step, status=str(error), argv=(), fallback_argv=())
     if staged_pair is not None:
         staged_dir, source_pin = staged_pair
@@ -318,6 +318,12 @@ def _apply_promoted_command_binding(step: RuntimeUpdateStep) -> RuntimeUpdateSte
         artifact = staged_dir
         environment["COPILOT_EXTENSIONS_RUNTIME_SOURCE_PIN"] = source_pin
     incumbent = incumbent_legacy_owner(step.name, step.payload, step.runtime_root)
+    if (
+        incumbent is None
+        and staged_pair is not None
+        and (artifact / "scripts" / "command_binding.py").is_file()
+    ):
+        incumbent = step.payload
     if incumbent is not None:
         project_root = step.project_root or Path.cwd()
 

@@ -1997,7 +1997,7 @@ def test_promoted_legacy_installers_wrap_command_binding_with_incumbent_owner(
         assert reg_gen_switch.argv[reg_gen_switch.argv.index("--source-payload-root") + 1] == str(gen_a_mcp)
         assert reg_gen_switch.environment.get("COPILOT_PLUGIN_STAGED_FROM") == str(gen_a_mcp.resolve())
 
-        # If deploy-manifest.json is already bound directly to the current promoted payload, do NOT wrap!
+        # If deploy-manifest.json is already bound directly to the current promoted payload (without staging), do NOT wrap!
         _write_json(
             home / ".agent-mcp" / "deploy-manifest.json",
             {
@@ -2010,3 +2010,68 @@ def test_promoted_legacy_installers_wrap_command_binding_with_incumbent_owner(
         assert reg_direct.status == ""
         assert str(promoted_mcp / "scripts" / "command_binding.py") not in reg_direct.argv
         assert "COPILOT_PLUGIN_STAGED_FROM" not in reg_direct.environment
+
+    # Standalone plan_registered (NO enclosing promoted_marketplace_scope) with source-capable payload:
+    # 1) Staged installer + working directory survive plan_registered() returning!
+    # 2) Directly-bound promoted payload preserves the original promoted directory as --source-payload-root!
+    import shutil
+    import subprocess
+
+    repo_root = Path(__file__).resolve().parents[3]
+    real_scripts = repo_root / "plugins" / "agent-worktrees" / "scripts"
+    (promoted_mcp / "pyproject.toml").write_text(
+        '[project]\nname = "agent-mcp"\nversion = "0.4.28-dev1"\n', encoding="utf-8"
+    )
+    mcp_src = promoted_mcp / "src" / "agent_mcp" / "__init__.py"
+    mcp_src.parent.mkdir(parents=True, exist_ok=True)
+    mcp_src.write_text('__version__ = "0.4.28-dev1"\n', encoding="utf-8")
+    for src_script in real_scripts.glob("versioned_runtime*.py"):
+        if src_script.is_file():
+            shutil.copy2(src_script, promoted_mcp / "scripts" / src_script.name)
+
+    standalone_step = update_runtime_plan.plan_registered("agent-mcp", "linux", force=True)
+    assert standalone_step.status == ""
+    assert standalone_step.artifact != promoted_mcp
+    assert standalone_step.artifact.is_dir()
+    assert (standalone_step.artifact / "runtime-source.json").is_file()
+    assert standalone_step.argv[standalone_step.argv.index("--source-payload-root") + 1] == str(promoted_mcp)
+    assert standalone_step.environment.get("COPILOT_PLUGIN_STAGED_FROM") == str(promoted_mcp.resolve())
+
+    # 3) Staging timeout (subprocess.TimeoutExpired) produces a blocked step rather than escaping!
+    from agent_worktrees import _promoted_payload
+
+    monkeypatch.setattr(
+        _promoted_payload,
+        "stage_promoted_source_payload",
+        lambda *_a, **_kw: (_ for _ in ()).throw(subprocess.TimeoutExpired(["python"], 30)),
+    )
+    timed_out_step = update_runtime_plan.plan_registered("agent-mcp", "linux", force=True)
+    assert timed_out_step.blocked is True
+    assert timed_out_step.argv == ()
+
+    # 4) Pipeline-promoted checkout (source_commit present, NO promoted-footprint.json / source_tree):
+    #    active_promoted_commit() returns "" so healthy plain-version runtimes stay current!
+    from plugin_resolve import PromotedMarketplaceOverride
+
+    pipeline_override = PromotedMarketplaceOverride(
+        footprint_root=tmp_path / "pipeline-checkout",
+        generation_root=tmp_path / "pipeline-checkout",
+        marketplace_dir=tmp_path / "pipeline-checkout",
+        source_commit="d" * 40,
+        generation_dir=None,
+        plugins={"agent-mcp": promoted_mcp},
+    )
+    (tmp_path / "pipeline-checkout").mkdir(parents=True, exist_ok=True)
+    token = _promoted_payload._ACTIVE_SCOPE.set(
+        _promoted_payload._ScopeEntry(
+            key=_promoted_payload._current_scope_key(home=home, copilot_home=copilot_home),
+            active=True,
+            override=pipeline_override,
+            machine_override=pipeline_override,
+            global_override=pipeline_override,
+        )
+    )
+    try:
+        assert _promoted_payload.active_promoted_commit("agent-mcp", promoted_mcp) == ""
+    finally:
+        _promoted_payload._ACTIVE_SCOPE.reset(token)

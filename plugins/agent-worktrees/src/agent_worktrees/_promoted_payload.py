@@ -53,12 +53,26 @@ class _ScopeEntry:
     staged_sources: dict[tuple[str, str], tuple[Path, str]] = field(
         default_factory=dict
     )
+    owns_staging: bool = False
     cell_active_cache: dict[str, bool] = field(default_factory=dict)
 
 
 _ACTIVE_SCOPE: contextvars.ContextVar[_ScopeEntry | None] = contextvars.ContextVar(
     "agent_worktrees_promoted_marketplace_scope", default=None
 )
+_PROCESS_STAGING_DIRS: list[object] = []
+
+
+def _allocate_staging_root(name: str, existing: _ScopeEntry) -> Path:
+    import atexit
+    import tempfile
+
+    td = tempfile.TemporaryDirectory(prefix=f"ce-promoted-src-{name}-")
+    if existing.owns_staging and existing.leases is not None:
+        return Path(existing.leases.enter_context(td))
+    _PROCESS_STAGING_DIRS.append(td)
+    atexit.register(td.cleanup)
+    return Path(td.name)
 
 
 def _lexical_path(path: Path) -> str:
@@ -308,6 +322,7 @@ def promoted_marketplace_scope(
     copilot_home: Path,
     repo_dir: Path | None = None,
     inherit_repo: bool = False,
+    owns_staging: bool = False,
 ) -> Iterator[PromotedMarketplaceOverride | None]:
     """Hold the shared promoted-footprint read lease and reuse one validated mapping.
 
@@ -400,6 +415,11 @@ def promoted_marketplace_scope(
                 external_overrides=externals,
                 acquired_overrides=acquired_map,
                 staged_sources=staged_map,
+                owns_staging=(
+                    existing.owns_staging
+                    if same_parent and existing is not None
+                    else owns_staging
+                ),
                 cell_active_cache=(
                     parent_cell_cache if parent_cell_cache is not None else {}
                 ),
@@ -658,9 +678,13 @@ def _matching_leased_override(
 
 
 def active_promoted_commit(name: str, payload: Path) -> str:
-    """Return the leased promoted override's ``source_commit`` when ``payload`` belongs to it."""
+    """Return the leased promoted override's ``source_commit`` when source-qualified staging applies."""
     matched = _matching_leased_override(name, payload)
-    if matched is None or not matched.source_commit:
+    if (
+        matched is None
+        or len(matched.source_commit) != 40
+        or not _read_promoted_source_tree(matched)
+    ):
         return ""
     return matched.source_commit
 
@@ -754,10 +778,9 @@ def _read_promoted_source_tree(override: PromotedMarketplaceOverride) -> str:
 def stage_promoted_source_payload(
     name: str, payload: Path
 ) -> tuple[Path, str] | None:
-    """Stage a source-qualified copy of a promoted payload inside the active scope's ExitStack."""
+    """Stage a source-qualified copy of a promoted payload with lifetime bound to execution."""
     import subprocess
     import sys
-    import tempfile
 
     existing = _ACTIVE_SCOPE.get()
     if existing is None or existing.suppressed or existing.leases is None:
@@ -775,11 +798,7 @@ def stage_promoted_source_payload(
     cached = existing.staged_sources.get(cache_key)
     if cached is not None and cached[0].is_dir():
         return cached
-    staging_root = Path(
-        existing.leases.enter_context(
-            tempfile.TemporaryDirectory(prefix=f"ce-promoted-src-{name}-")
-        )
-    )
+    staging_root = _allocate_staging_root(name, existing)
     staged = staging_root / name
     _copy_ordinary_tree(payload, staged)
     helper = """
@@ -896,7 +915,7 @@ def run_with_promoted_marketplace_scope(
 
     try:
         with promoted_marketplace_scope(
-            home=home, copilot_home=copilot_home, repo_dir=repo_dir
+            home=home, copilot_home=copilot_home, repo_dir=repo_dir, owns_staging=True
         ):
             return fn()
     except PromotedOverrideError as error:
