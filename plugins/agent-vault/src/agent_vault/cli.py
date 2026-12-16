@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-from contextvars import ContextVar
 from functools import partial
 import json
 import os
@@ -342,9 +341,6 @@ def _runtime_active() -> bool:
     return True
 
 
-_RECHECK_ON_START: ContextVar[bool] = ContextVar("_agent_vault_recheck_on_start", default=False)
-
-
 def start_service(tcp_port: int | None = None) -> bool:
     """Start the vault service in the background."""
     if tcp_port is not None and tcp_port != 0:
@@ -361,10 +357,7 @@ def start_service(tcp_port: int | None = None) -> bool:
         and config.BIND_PORT_ENV not in os.environ and _start_service_systemd()
     ):
         return True
-    return launch.start_serialized(
-        bound_port, ping=_startup_ping, ready=_ready_for_work,
-        recheck=_RECHECK_ON_START.get(),
-    )
+    return launch.start_serialized(bound_port, ping=_startup_ping, ready=_ready_for_work)
 
 
 def ensure_service(tcp_port: int | None = None) -> bool:
@@ -397,14 +390,7 @@ def ensure_service(tcp_port: int | None = None) -> bool:
         discovered = _discover_endpoint(config.resolve_context())
         if discovered is not None and discovered.source == "windows":
             return False
-    recheck = globals().get("_RECHECK_ON_START")
-    if recheck is None:
-        return start_service(tcp_port)
-    token = recheck.set(True)
-    try:
-        return start_service(tcp_port)
-    finally:
-        recheck.reset(token)
+    return start_service(tcp_port)
 
 
 # ---------------------------------------------------------------------------

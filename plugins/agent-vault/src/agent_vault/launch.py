@@ -82,17 +82,15 @@ def start_serialized(
     tcp_port: int, *,
     ping: Callable[[], dict[str, Any] | None],
     ready: Callable[[dict[str, Any] | None], bool],
-    recheck: bool = False,
 ) -> bool:
-    """Acquire the single-flight startup lock, launch persistently if needed, and wait."""
+    """Acquire the single-flight startup lock, recheck readiness, launch persistently if needed, and wait."""
     from single_instance_lease.operation import OperationLockedError
 
     try:
-        with startup_lock() as waited:
-            if recheck or waited:
-                resp = ping()
-                if resp and resp.get("ok"):
-                    return True if ready(resp) else wait_for_ready(ping, ready)
+        with startup_lock():
+            resp = ping()
+            if resp and resp.get("ok"):
+                return True if ready(resp) else wait_for_ready(ping, ready)
             # spawn_daemon already detaches; --foreground avoids POSIX self-daemonize,
             # --persistent disables the 10m inactivity timeout for managed starts.
             spawn_service(["--tcp-port", str(tcp_port), "--foreground", "--persistent"])

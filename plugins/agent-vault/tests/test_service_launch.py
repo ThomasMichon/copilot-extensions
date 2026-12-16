@@ -31,7 +31,7 @@ def _cache_args(argv: Sequence[str], root: Path) -> None:
 def recorded_spawns(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     calls: list[list[str]] = []
     monkeypatch.setattr(launch, "spawn_service", lambda args: calls.append(list(args)))
-    monkeypatch.setattr(cli, "send_command", lambda *_a, **_k: {"ok": True})
+    monkeypatch.setattr(cli, "send_command", lambda *_a, **_k: {"ok": True} if calls else None)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
     return calls
@@ -145,18 +145,34 @@ def test_parse_service_arguments_rejects_static_tcp_port(
 def test_start_service_waits_for_credential_work_admission(
     monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]],
 ) -> None:
-    replies = iter(({"ok": True, "accepting_work": False}, {"ok": True, "accepting_work": True}))
-    seen = []
+    replies: Any = iter((None, {"ok": True, "accepting_work": False}, {"ok": True, "accepting_work": True}))
+    seen: list[dict[str, bool] | None] = []
 
-    def ping(*args: object, **kwargs: object) -> dict[str, bool]:
+    def ping(*args: object, **kwargs: object) -> dict[str, bool] | None:
         response = next(replies)
         seen.append(response)
         return response
 
     monkeypatch.setattr(cli, "send_command", ping)
     assert cli.start_service(0)
-    assert len(seen) == 2
+    assert len(seen) == 3
     assert recorded_spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
+
+
+def test_delayed_start_service_acquirer_rechecks_readiness_without_spawning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    spawns: list[list[str]] = []
+    monkeypatch.setattr(launch, "spawn_service", lambda args: spawns.append(list(args)))
+    # Simulate another starter having completed and released the lock before
+    # this delayed start_service() caller acquires it uncontended.
+    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": True})
+
+    assert cli.start_service(0) is True
+    assert spawns == []
 
 
 def test_concurrent_ensure_service_serializes_through_startup_lock(
