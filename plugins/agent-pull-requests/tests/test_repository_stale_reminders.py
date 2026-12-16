@@ -854,6 +854,14 @@ def test_storage_compatibility_adoption_rollback_trickle_deadline_and_expiry_led
         {"registration_id": sub["registration_id"], "event_id": evs[-1]["event_id"]},
         expires_at=int(now_box[0]) + 1000,
     )
+    # Dry-run preview verifies constraints and reports proposed removals without changing disk state.
+    before_dry = new_store.path.read_bytes()
+    preview = retire_stale_reminders(
+        new_store, lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000, dry_run=True,
+    )
+    assert preview == {"status": "dry_run", "would_retire": True, "removed_events": 1}
+    assert new_store.path.read_bytes() == before_dry
+
     retired = retire_stale_reminders(
         new_store, lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
     )

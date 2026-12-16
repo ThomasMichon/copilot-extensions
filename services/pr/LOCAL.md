@@ -250,8 +250,9 @@ Per-subscription `exclude_authors` filters `stale_reminder_due` events as well.
 Removing per-repository `stale_reminders` while keeping `stale_reminders_storage: true`
 disables new reminder production while preserving read compatibility and retained
 subscription events. To explicitly roll back storage to `repository_activity_version:1`
-once subscribers have acknowledged reminder events, run
-`agent-pull-requests-service retire-stale-reminders --config <path>`.
+once subscribers have acknowledged reminder events, preview with
+`agent-pull-requests-service retire-stale-reminders --config <path> --dry-run`
+and then run `agent-pull-requests-service retire-stale-reminders --config <path>`.
 
 By default, PR observation remains strictly read-only (`forge_comment_status: "disabled"`).
 Enabling in-PR `@mention` comments requires an explicit `stale_reminders.comments`

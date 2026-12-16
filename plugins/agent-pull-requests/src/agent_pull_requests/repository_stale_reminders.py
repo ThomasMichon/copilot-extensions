@@ -800,6 +800,7 @@ def retire(
     lifecycle_checkpoint: Any,
     expires_at: int,
     checkpoint: Any = None,
+    dry_run: bool = False,
 ) -> dict[str, Any]:
     """Explicit rollback to ``repository_activity_version:1`` once reminder events are settled."""
     import copy
@@ -808,6 +809,8 @@ def retire(
 
     if not store.repository_stale_reminders or not callable(lifecycle_checkpoint):
         raise ValueError("selected stale-reminders owner and reader lifecycle required")
+    if type(dry_run) is not bool:
+        raise ValueError("dry_run must be a boolean")
     store.check_current(expires_at, checkpoint)
     with store._lock() as lock:
         store.check_current(expires_at, checkpoint)
@@ -817,7 +820,11 @@ def retire(
             prior = copy.copy(store)
             prior.repository_stale_reminders = False
             prior._validate_owner(document)
-            return {"status": "already_retired", "removed_events": 0}
+            return {
+                "status": "dry_run" if dry_run else "already_retired",
+                "would_retire": False,
+                "removed_events": 0,
+            }
         store._validate_owner(document)
         selected = copy.deepcopy(document)
         state = selected["repository_cache"]
@@ -837,6 +844,8 @@ def retire(
         prior = copy.copy(store)
         prior.repository_stale_reminders = False
         prior._validate_owner(selected)
+        if dry_run:
+            return {"status": "dry_run", "would_retire": True, "removed_events": removed}
         lock.assert_owned()
         lifecycle_checkpoint()
         store.check_current(expires_at, checkpoint)
