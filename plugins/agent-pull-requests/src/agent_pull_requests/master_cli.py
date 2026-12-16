@@ -130,7 +130,7 @@ def serve_governed(
         )
         wrapped = wrap_daemon_fetch(effective_fetch, state_root=state_root)
         bound = wrap_daemon_bound_fetch(
-            None if fetch is None else fetch,
+            None if fetch in (None, standalone_github_snapshot) else fetch,
             state_root=state_root,
         )
         return serve_passive(

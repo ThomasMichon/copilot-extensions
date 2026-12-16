@@ -28,8 +28,10 @@ from .repo_config import (
     Protocol,
     ResolvedRepoConfig,
     _home_dir,
+    _iter_registered_repos,
     _resolve_worktrees_root,
     normalize_protocol,
+    parse_remote_slug_and_protocol,
     resolve_repo_config,
 )
 from .watch_contract import PRSnapshot
@@ -119,6 +121,42 @@ def resolve_driver_and_config(
     return get_protocol_driver(config.protocol), config
 
 
+def _resolve_matching_registered_binding(
+    repo: str,
+    protocol: Protocol,
+    norm_api: str,
+    *,
+    cwd: Path | None,
+    home: Path | None,
+    worktrees_home: Path | None,
+    worktrees_root: Path,
+) -> ResolvedRepoConfig | None:
+    """Resolve a registered project matching ``(repo, protocol, norm_api)`` unambiguously."""
+    candidates: list[ResolvedRepoConfig] = []
+    for proj_name, meta in _iter_registered_repos(worktrees_root):
+        remote = meta.get("remote")
+        if not isinstance(remote, str) or not remote.strip():
+            continue
+        slug, _, _ = parse_remote_slug_and_protocol(remote)
+        if not slug or slug.casefold() != repo.casefold():
+            continue
+        try:
+            resolved = resolve_repo_config(
+                repo=repo,
+                project=proj_name,
+                cwd=cwd,
+                home=home,
+                worktrees_home=worktrees_home,
+            )
+        except ValueError:
+            continue
+        if resolved.protocol == protocol and _normalize_api_base(resolved.api_base) == norm_api:
+            candidates.append(replace(resolved, protocol=protocol, api_base=norm_api))
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
 def _config_for_binding(
     repo: str,
     protocol: Protocol,
@@ -131,11 +169,12 @@ def _config_for_binding(
 ) -> ResolvedRepoConfig:
     """Resolve repo credentials/policy for ``(repo, protocol, api_base)`` without cross-endpoint leakage.
 
-    Always inspects the repository's *original* configured ``(protocol, api_base)``
-    BEFORE applying subscription overrides. Configured ``token_command`` /
-    ``token_env`` are retained ONLY when the repository's original protocol AND
-    endpoint match the requested binding exactly, preventing credentials configured
-    for forge A from ever being sent to forge B.
+    Disambiguates multi-server registrations sharing the same slug by checking
+    each matching project's genuine configured ``(protocol, api_base)`` BEFORE
+    applying subscription overrides. Configured ``token_command`` /
+    ``token_env`` are retained ONLY when the original protocol AND endpoint
+    match the requested binding exactly, preventing credentials configured for
+    forge A from ever being sent to forge B.
     """
     norm_api = _normalize_api_base(api_base)
     eff_home = _home_dir(home)
@@ -157,23 +196,35 @@ def _config_for_binding(
     bare = ResolvedRepoConfig(
         repo=repo, protocol=protocol, perspective="author", api_base=norm_api,
     )
-    try:
-        # Resolve WITHOUT passing api_base override so we observe the repo's genuine configured endpoint.
-        resolved = resolve_repo_config(
-            repo=repo,
-            protocol=protocol,
-            cwd=cwd,
-            home=home,
-            worktrees_home=worktrees_home,
-        )
-        orig_api = _normalize_api_base(resolved.api_base)
-        if resolved.protocol != protocol or orig_api != norm_api:
-            # Endpoint mismatch: never leak another forge's credentials or policy onto this binding.
+    matched = _resolve_matching_registered_binding(
+        repo,
+        protocol,
+        norm_api,
+        cwd=cwd,
+        home=home,
+        worktrees_home=worktrees_home,
+        worktrees_root=eff_wt,
+    )
+    if matched is not None:
+        result = matched
+    else:
+        try:
+            # Fallback for unregistered repos / global machine defaults: resolve WITHOUT
+            # api_base override so we verify the original configured endpoint matches.
+            resolved = resolve_repo_config(
+                repo=repo,
+                protocol=protocol,
+                cwd=cwd,
+                home=home,
+                worktrees_home=worktrees_home,
+            )
+            orig_api = _normalize_api_base(resolved.api_base)
+            if resolved.protocol != protocol or orig_api != norm_api:
+                result = bare
+            else:
+                result = replace(resolved, protocol=protocol, api_base=norm_api)
+        except ValueError:
             result = bare
-        else:
-            result = replace(resolved, protocol=protocol, api_base=norm_api)
-    except ValueError:
-        result = bare
 
     with _CACHE_LOCK:
         _CONFIG_CACHE[cache_key] = (time.monotonic() + cache_ttl_s, result)

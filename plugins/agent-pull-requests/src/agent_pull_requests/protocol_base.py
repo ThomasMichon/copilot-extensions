@@ -29,7 +29,6 @@ from .repo_config import (
     Protocol,
     ResolvedRepoConfig,
     _home_dir,
-    _load_yaml,
     _resolve_worktrees_root,
     _validate_api_base,
 )
@@ -322,7 +321,36 @@ def _normalize_gh_host(hostname: str) -> str:
     cleaned = hostname.strip().lower()
     if not cleaned or cleaned in {"api.github.com", "api.github.com:443", "github.com:443"}:
         return "github.com"
+    if cleaned.startswith("api.") and cleaned.endswith(".ghe.com"):
+        return cleaned[4:]
     return cleaned
+
+
+def _load_repos_registry_strict(path: Path) -> dict[str, Any]:
+    """Read ``repos.yaml`` strictly; fail closed if present but unreadable or malformed."""
+    if not path.exists() and not path.is_symlink():
+        return {}
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ProtocolError(
+            f"GitHub account registry {path} is unreadable: {exc}; refusing ambient authentication"
+        ) from exc
+    try:
+        import yaml
+
+        loaded = yaml.safe_load(text)
+    except Exception as exc:
+        raise ProtocolError(
+            f"GitHub account registry {path} is malformed: {exc}; refusing ambient authentication"
+        ) from exc
+    if loaded is None:
+        return {}
+    if not isinstance(loaded, dict):
+        raise ProtocolError(
+            f"GitHub account registry {path} must be a YAML mapping; refusing ambient authentication"
+        )
+    return loaded
 
 
 def resolve_github_account(
@@ -346,7 +374,7 @@ def resolve_github_account(
     target_host = _normalize_gh_host(hostname)
     resolved_home = _home_dir(home)
     wt_root, _ = _resolve_worktrees_root(resolved_home, worktrees_home)
-    raw = _load_yaml(wt_root / "repos.yaml")
+    raw = _load_repos_registry_strict(wt_root / "repos.yaml")
     if not raw:
         return None, False
 
@@ -451,7 +479,7 @@ def resolve_github_account(
 
 
 def github_hostname_from_api_base(api_base: str) -> str:
-    """Derive the GitHub hostname (``github.com`` or GHE host) from ``api_base``."""
+    """Derive the GitHub auth/web hostname (``github.com`` or GHE host) from ``api_base``."""
     cleaned = _validate_api_base(api_base) if api_base else ""
     if not cleaned:
         return "github.com"
@@ -459,6 +487,8 @@ def github_hostname_from_api_base(api_base: str) -> str:
     host = (parsed.hostname or "").lower()
     if not host or host == "api.github.com":
         return "github.com"
+    if host.startswith("api.") and host.endswith(".ghe.com"):
+        host = host[4:]
     if parsed.port is not None and parsed.port != 443:
         return f"{host}:{parsed.port}"
     return host
@@ -566,27 +596,24 @@ def resolve_driver_token(
             )
             return ResolvedToken(value=env_tok, auth_kind=kind)
 
-    # 2. Protocol-specific native CLI credential stores (never ambient fallback over explicit account).
+    # 2. Protocol-specific native CLI credential stores (fail closed without a mapped account).
     if config.protocol == "github":
         hostname = github_hostname_from_api_base(config.api_base)
-        login, configured = resolve_github_account(
+        login, _configured = resolve_github_account(
             config.repo, hostname=hostname, home=home, worktrees_home=worktrees_home,
         )
-        if login:
-            tok = _gh_auth_token(hostname, user=login)
-            if tok:
-                return ResolvedToken(value=tok, auth_kind="bearer", account=login)
-            if configured:
-                raise ProtocolError(
-                    f"GitHub credential unavailable for configured account {login!r} on "
-                    f"{hostname}; refusing ambient authentication"
-                )
-        ambient = _gh_auth_token(hostname)
-        if ambient:
-            return ResolvedToken(value=ambient, auth_kind="bearer")
+        if not login:
+            raise ProtocolError(
+                f"no mapped GitHub account for {config.repo} on {hostname}; "
+                "refusing ambient gh authentication. Map an account in repos.yaml or "
+                "configure pr.token_command/pr.token_env"
+            )
+        tok = _gh_auth_token(hostname, user=login)
+        if tok:
+            return ResolvedToken(value=tok, auth_kind="bearer", account=login)
         raise ProtocolError(
-            f"GitHub authentication unavailable for {config.repo} on {hostname}; "
-            "configure pr.token_command/pr.token_env or sign in with gh auth login"
+            f"GitHub credential unavailable for configured account {login!r} on "
+            f"{hostname}; refusing ambient authentication"
         )
 
     if config.protocol == "gitea":

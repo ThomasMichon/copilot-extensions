@@ -431,7 +431,7 @@ def test_azure_devops_standalone_driver_end_to_end() -> None:
             ]})
         if method == "GET" and path == f"{base_prefix}/15/iterations?api-version=7.1":
             return _json_resp(200, {"value": [{"id": 1}]})
-        if method == "GET" and path == f"{base_prefix}/15/iterations/1/changes?api-version=7.1":
+        if method == "GET" and path.startswith(f"{base_prefix}/15/iterations/1/changes?api-version=7.1"):
             return _json_resp(200, {"changeEntries": [{"changeType": "edit", "item": {"path": "/src/a.py"}}]})
         if method == "POST" and path == f"{base_prefix}?api-version=7.1":
             return _json_resp(201, {"pullRequestId": 15, "title": "ADO Change", "isDraft": True, "lastMergeSourceCommit": {"commitId": "adosha1"}})
@@ -873,3 +873,233 @@ def test_review_fixes_wildcard_default_and_host_qualified_github_accounts_and_da
     snap = daemon_fetch("octo/direct", 7)
     assert snap.head_sha == "direct1"
     assert seen == [("octo/direct", 7, "github", "")]
+
+
+def test_review_round2_fixes_ado_head_guard_guid_pagination_gh_fail_closed_multi_gitea_and_serve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import argparse
+    import shutil
+    from types import SimpleNamespace
+
+    from agent_pull_requests import __main__ as cli_main
+    from agent_pull_requests import (
+        master_cli,
+        watch_entry,
+        watch_transition_active,
+        watch_transition_fresh,
+    )
+    from agent_pull_requests.protocol_base import github_hostname_from_api_base
+    from agent_pull_requests.protocol_drivers import clear_binding_caches
+
+    # 1. Enterprise Cloud API URL normalizes to web/auth hostname for credential lookup.
+    assert github_hostname_from_api_base("https://api.acme.ghe.com") == "acme.ghe.com"
+
+    # 2. Unmapped repo and malformed repos.yaml refuse ambient gh authentication.
+    home = tmp_path / "home"
+    wt_home = home / ".agent-worktrees"
+    wt_home.mkdir(parents=True)
+    (wt_home / "repos.yaml").write_text("repos: {}\n", encoding="utf-8")
+    gh_calls: list[tuple[str, str | None]] = []
+
+    def _stub_gh_token(host: str, *, user: str | None = None) -> str:
+        gh_calls.append((host, user))
+        return "tok-stub"
+
+    monkeypatch.setattr("agent_pull_requests.protocol_base._gh_auth_token", _stub_gh_token)
+    with pytest.raises(ProtocolError, match="no mapped GitHub account"):
+        resolve_driver_token(
+            ResolvedRepoConfig(repo="unmapped/repo", protocol="github", perspective="author"),
+            home=home, worktrees_home=wt_home,
+        )
+    assert gh_calls == []
+
+    (wt_home / "repos.yaml").write_text("repos: [bad: yaml\n", encoding="utf-8")
+    with pytest.raises(ProtocolError, match="malformed"):
+        resolve_driver_token(
+            ResolvedRepoConfig(repo="unmapped/repo", protocol="github", perspective="author"),
+            home=home, worktrees_home=wt_home,
+        )
+    assert gh_calls == []
+
+    # Enterprise Cloud api.acme.ghe.com resolves account mapped under acme.ghe.com.
+    (wt_home / "repos.yaml").write_text(
+        "account_map:\n  'acme.ghe.com:org': ghe-cloud-user\n", encoding="utf-8",
+    )
+    tok_ghe = resolve_driver_token(
+        ResolvedRepoConfig(
+            repo="org/app", protocol="github", perspective="author",
+            api_base="https://api.acme.ghe.com",
+        ),
+        home=home, worktrees_home=wt_home,
+    )
+    assert tok_ghe.account == "ghe-cloud-user"
+    assert gh_calls == [("acme.ghe.com", "ghe-cloud-user")]
+
+    # 3. ADO: stale expected_head_sha refuses auto-complete with ZERO PATCHes,
+    #    GUID targets verify cleanly, and iteration changes paginate nextSkip/nextTop.
+    ado_patches = 0
+    proj_guid = "11111111-1111-1111-1111-111111111111"
+    repo_guid = "22222222-2222-2222-2222-222222222222"
+
+    def _ado_handler(
+        method: str, path: str, _headers: dict[str, str], _raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        nonlocal ado_patches
+        if method == "PATCH":
+            ado_patches += 1
+            return _json_resp(200, {"pullRequestId": 21, "status": "active"})
+        if method == "GET" and path.endswith("/pullRequests/21?api-version=7.1"):
+            return _json_resp(200, {
+                "pullRequestId": 21, "status": "active", "mergeStatus": "succeeded",
+                "lastMergeSourceCommit": {"commitId": "live-head-21"},
+                "repository": {
+                    "id": repo_guid, "name": "RepoName",
+                    "project": {"id": proj_guid, "name": "ProjName"},
+                },
+            })
+        if method == "GET" and path.endswith("/pullRequests/21/statuses?api-version=7.1"):
+            return _json_resp(200, {"value": []})
+        if method == "GET" and path.endswith("/pullRequests/21/iterations?api-version=7.1"):
+            return _json_resp(200, {"value": [{"id": 2}]})
+        if method == "GET" and "/iterations/2/changes?" in path:
+            if "$skip=0" in path:
+                return _json_resp(200, {
+                    "changeEntries": [{"changeType": "edit", "item": {"path": "/p1.py"}}],
+                    "nextSkip": 1, "nextTop": 100,
+                })
+            return _json_resp(200, {
+                "changeEntries": [{"changeType": "add", "item": {"path": "/p2.py"}}],
+            })
+        return _json_resp(404, {})
+
+    ado_srv = _LoopbackServer(_ado_handler)
+    try:
+        ado_drv = AzureDevOpsProtocolDriver()
+        ado_tok = ResolvedToken(value="ado-pat", auth_kind="basic-pat")
+        guid_cfg = ResolvedRepoConfig(
+            repo=f"{proj_guid}/{repo_guid}", protocol="azure-devops",
+            perspective="author", api_base=ado_srv.base_url,
+        )
+        snap = ado_drv.get_snapshot(f"{proj_guid}/{repo_guid}", 21, config=guid_cfg, token=ado_tok)
+        assert snap.head_sha == "live-head-21"
+        diff_res = ado_drv.get_diff(f"{proj_guid}/{repo_guid}", 21, config=guid_cfg, token=ado_tok)
+        assert [c["path"] for c in diff_res["changed_files"]] == ["/p1.py", "/p2.py"]
+        assert diff_res["truncated"] is False
+        with pytest.raises(ProtocolError, match="head moved"):
+            ado_drv.merge_pull(
+                f"{proj_guid}/{repo_guid}", 21, auto=True,
+                expected_head_sha="stale-sha", config=guid_cfg, token=ado_tok,
+            )
+        assert ado_patches == 0
+    finally:
+        ado_srv.close()
+
+    # 4. Two registered Gitea servers sharing org/same-slug disambiguate cleanly by full binding.
+    clear_binding_caches()
+    monkeypatch.setenv("TOK_GT_ONE", "secret-one")
+    monkeypatch.setenv("TOK_GT_TWO", "secret-two")
+    seen_one: list[str] = []
+    seen_two: list[str] = []
+
+    def _make_gt(sink: list[str], sha: str) -> Callable[[str, str, dict[str, str], bytes], tuple[int, dict[str, str], bytes]]:
+        def _h(_m: str, path: str, headers: dict[str, str], _b: bytes) -> tuple[int, dict[str, str], bytes]:
+            sink.append(headers.get("authorization", ""))
+            if path.endswith("/pulls/1"):
+                return _json_resp(200, {
+                    "number": 1, "title": "T", "state": "open", "merged": False,
+                    "mergeable": True, "head": {"sha": sha}, "base": {"ref": "main"},
+                })
+            if "/reviews?" in path:
+                return 200, {"Content-Type": "application/json", "X-Total-Count": "0"}, b"[]"
+            if "/commits/" in path:
+                return _json_resp(200, {"state": "success", "statuses": []})
+            return _json_resp(404, {})
+        return _h
+
+    gt1 = _LoopbackServer(_make_gt(seen_one, "sha-one"))
+    gt2 = _LoopbackServer(_make_gt(seen_two, "sha-two"))
+    try:
+        mhome = tmp_path / "multi-home"
+        mwt = mhome / ".agent-worktrees"
+        mwt.mkdir(parents=True)
+        (mwt / "repos.yaml").write_text(
+            "\n".join([
+                "repos:",
+                "  app-one:",
+                f"    remote: {gt1.base_url}/org/shared.git",
+                "  app-two:",
+                f"    remote: {gt2.base_url}/org/shared.git",
+            ]) + "\n",
+            encoding="utf-8",
+        )
+        (mhome / ".app-one").mkdir(parents=True)
+        (mhome / ".app-one" / "config.yaml").write_text(
+            f"pr:\n  provider: gitea\n  api_base: {gt1.base_url}\n  token_env: TOK_GT_ONE\n",
+            encoding="utf-8",
+        )
+        (mhome / ".app-two").mkdir(parents=True)
+        (mhome / ".app-two" / "config.yaml").write_text(
+            f"pr:\n  provider: gitea\n  api_base: {gt2.base_url}\n  token_env: TOK_GT_TWO\n",
+            encoding="utf-8",
+        )
+        s1 = standalone_bound_fetch("org/shared", 1, "gitea", gt1.base_url, home=mhome, worktrees_home=mwt)
+        s2 = standalone_bound_fetch("org/shared", 1, "gitea", gt2.base_url, home=mhome, worktrees_home=mwt)
+        assert s1.head_sha == "sha-one" and s2.head_sha == "sha-two"
+        assert seen_one and all(a == gitea_token_auth_header("secret-one") for a in seen_one)
+        assert seen_two and all(a == gitea_token_auth_header("secret-two") for a in seen_two)
+    finally:
+        clear_binding_caches()
+        gt1.close()
+        gt2.close()
+
+    # 5. Production serve_governed and _serve_legacy wire standalone GitHub driver without agent-worktrees.
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+    direct_calls: list[tuple[str, int, str, str]] = []
+
+    def _stub_direct(repo: str, num: int, proto: str, api: str = "") -> PRSnapshot:
+        direct_calls.append((repo, num, proto, api))
+        return PRSnapshot(pr_state="open", head_sha="prod-direct", provider=proto)
+
+    monkeypatch.setattr("agent_pull_requests.protocol_drivers.standalone_bound_fetch", _stub_direct)
+
+    captured_governed: dict[str, Any] = {}
+
+    def _capture_passive(_inv: Any, _args: Any, **kw: Any) -> int:
+        captured_governed.update(kw)
+        return 0
+
+    monkeypatch.setattr(watch_entry, "serve_passive", _capture_passive)
+    gov_state = tmp_path / "gov-state"
+    gov_state.mkdir()
+    fake_inv = SimpleNamespace(fresh_installation=lambda: SimpleNamespace(state_root=gov_state))
+    rc_gov = master_cli.serve_governed(
+        fake_inv,
+        argparse.Namespace(passive_instance="inst-1", poll_interval=30.0),
+        fetch=None,
+        native_fetch=lambda _r, _n, _c: PRSnapshot(),
+    )
+    assert rc_gov == 0
+    assert captured_governed["fetch"]("octo/gov", 1).head_sha == "prod-direct"
+    assert captured_governed["bound_fetch"]("octo/gov", 2, "github", "").head_sha == "prod-direct"
+
+    captured_legacy: dict[str, Any] = {}
+
+    def _capture_isolated(_r: Any, **kw: Any) -> int:
+        captured_legacy.update(kw)
+        return 0
+
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(tmp_path / "legacy-state"))
+    monkeypatch.setattr(watch_transition_fresh, "bootstrap_fresh_isolated_root", lambda _r: None)
+    monkeypatch.setattr(watch_transition_active, "preflight_watch_state", lambda _r: "active")
+    monkeypatch.setattr(watch_transition_active, "serve_active_isolated", _capture_isolated)
+    rc_leg = cli_main._serve_legacy(argparse.Namespace(poll_interval=30.0))
+    assert rc_leg == 0
+    assert captured_legacy["fetch"]("octo/leg", 3).head_sha == "prod-direct"
+    assert captured_legacy["bound_fetch"]("octo/leg", 4, "github", "").head_sha == "prod-direct"
+    assert direct_calls == [
+        ("octo/gov", 1, "github", ""),
+        ("octo/gov", 2, "github", ""),
+        ("octo/leg", 3, "github", ""),
+        ("octo/leg", 4, "github", ""),
+    ]

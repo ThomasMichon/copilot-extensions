@@ -177,13 +177,17 @@ class AzureDevOpsProtocolDriver:
         if not isinstance(repo_obj, dict):
             return
         actual_repo = str(repo_obj.get("name") or "")
+        actual_repo_id = str(repo_obj.get("id") or "")
         proj_obj = repo_obj.get("project")
         actual_proj = str(proj_obj.get("name") or "") if isinstance(proj_obj, dict) else ""
-        if actual_repo and actual_repo.casefold() != name.casefold():
+        actual_proj_id = str(proj_obj.get("id") or "") if isinstance(proj_obj, dict) else ""
+        repo_candidates = {c.casefold() for c in (actual_repo, actual_repo_id) if c}
+        if repo_candidates and name.casefold() not in repo_candidates:
             raise ProtocolError(
                 f"Azure DevOps PR repository mismatch: expected {repo!r}, got {actual_proj}/{actual_repo}"
             )
-        if actual_proj and actual_proj.casefold() != project.casefold():
+        proj_candidates = {c.casefold() for c in (actual_proj, actual_proj_id) if c}
+        if proj_candidates and project.casefold() not in proj_candidates:
             raise ProtocolError(
                 f"Azure DevOps PR project mismatch: expected {repo!r}, got {actual_proj}/{actual_repo}"
             )
@@ -436,27 +440,44 @@ class AzureDevOpsProtocolDriver:
                 "changed_files": [],
             }
         latest_id = int(iterations[-1].get("id") or 1)
-        changes_url = (
-            f"{self._pr_base(config, repo)}/{number}/iterations/{latest_id}/changes?{_API_VERSION}"
-        )
-        c_status, c_data = self._request("GET", changes_url, token=tok)
-        if c_status != 200 or not isinstance(c_data, dict):
-            raise ProtocolError(
-                f"Azure DevOps PR #{number} changes failed (HTTP {c_status}): {_error_detail(c_data)}",
-                transient=is_transient_status(c_status),
-                http_status=c_status,
-            )
         changed_files: list[dict[str, str]] = []
-        for entry in c_data.get("changeEntries") or []:
-            if not isinstance(entry, dict):
+        skip = 0
+        top = 100
+        truncated = False
+        max_pages = 20
+        for page in range(max_pages):
+            changes_url = (
+                f"{self._pr_base(config, repo)}/{number}/iterations/{latest_id}/changes"
+                f"?{_API_VERSION}&$top={top}&$skip={skip}"
+            )
+            c_status, c_data = self._request("GET", changes_url, token=tok)
+            if c_status != 200 or not isinstance(c_data, dict):
+                raise ProtocolError(
+                    f"Azure DevOps PR #{number} changes failed (HTTP {c_status}): {_error_detail(c_data)}",
+                    transient=is_transient_status(c_status),
+                    http_status=c_status,
+                )
+            for entry in c_data.get("changeEntries") or []:
+                if not isinstance(entry, dict):
+                    continue
+                item = entry.get("item") or {}
+                path = str(item.get("path") or "") if isinstance(item, dict) else ""
+                if path:
+                    changed_files.append({
+                        "path": path,
+                        "change_type": str(entry.get("changeType") or ""),
+                    })
+            raw_next_skip = c_data.get("nextSkip")
+            raw_next_top = c_data.get("nextTop")
+            if isinstance(raw_next_skip, int) and raw_next_skip > skip:
+                if page + 1 >= max_pages:
+                    truncated = True
+                    break
+                skip = raw_next_skip
+                if isinstance(raw_next_top, int) and raw_next_top > 0:
+                    top = raw_next_top
                 continue
-            item = entry.get("item") or {}
-            path = str(item.get("path") or "") if isinstance(item, dict) else ""
-            if path:
-                changed_files.append({
-                    "path": path,
-                    "change_type": str(entry.get("changeType") or ""),
-                })
+            break
         return {
             "repo": repo,
             "number": number,
@@ -465,6 +486,7 @@ class AzureDevOpsProtocolDriver:
             "error": "Azure DevOps REST API exposes changed file entries rather than raw unified diff",
             "diff": "",
             "changed_files": changed_files,
+            "truncated": truncated,
         }
 
     def get_threads(
@@ -655,12 +677,20 @@ class AzureDevOpsProtocolDriver:
             "deleteSourceBranch": bool(delete_branch),
         }
         patch: dict[str, Any] = {"completionOptions": completion_options}
-        if bypass_policy or not auto:
+        live_head_sha = ""
+        if expected_head_sha.strip() or bypass_policy or not auto:
             pr = self._fetch_pr_raw(repo, number, config=config, token=tok)
             head_commit = pr.get("lastMergeSourceCommit") or {}
-            head_sha = expected_head_sha or (
-                str(head_commit.get("commitId") or "") if isinstance(head_commit, dict) else ""
-            )
+            live_head_sha = str(head_commit.get("commitId") or "") if isinstance(head_commit, dict) else ""
+            if expected_head_sha.strip() and (
+                not live_head_sha or live_head_sha.casefold() != expected_head_sha.strip().casefold()
+            ):
+                raise ProtocolError(
+                    f"Azure DevOps PR #{number} head moved: expected {expected_head_sha.strip()!r}, "
+                    f"observed {live_head_sha!r}; refusing merge/auto-complete"
+                )
+        if bypass_policy or not auto:
+            head_sha = expected_head_sha.strip() or live_head_sha
             if not head_sha:
                 raise ProtocolError(f"could not determine lastMergeSourceCommit for {repo}#{number}")
             if bypass_policy:
