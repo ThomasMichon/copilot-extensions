@@ -11,6 +11,8 @@ from collections.abc import Callable, Coroutine
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
+from ..reader_admission import ReaderAdmission
+
 if TYPE_CHECKING:
     from ..agent_registry import AgentResolver
     from ..agent_registry_common import AgentConfig
@@ -21,6 +23,8 @@ LIVE_WAIT_SECONDS = 10.0
 SHUTDOWN_WAIT_SECONDS = 0.1
 FRESH_SECONDS = 30.0
 RETRY_SECONDS = 10.0
+MAX_CRAWL_CONCURRENCY = 4
+WORKTREE_TIMEOUT_SENTINEL = "worktree_owner_timeout"
 _Row = TypeVar("_Row")
 
 
@@ -201,6 +205,7 @@ class WorktreeRefreshOwner:
         self.generation = 0
         self.token: tuple[Any, ...] | None = None
         self.sources: dict[str, SourceEvidence] = {}
+        self._admissions: dict[str, ReaderAdmission] = {}
         self.task: asyncio.Task[None] | None = None
         self._live_task: asyncio.Task[None] | None = None
         self._holder_epoch = 0
@@ -230,8 +235,19 @@ class WorktreeRefreshOwner:
             previous = {source[0]: source for source in self.token[1]}
             kept = {source[0] for source in token[1] if previous.get(source[0]) == source}
         evidence = {name: value for name, value in self.sources.items() if name in kept}
+        admissions = {
+            name: ReaderAdmission(
+                consecutive_overruns=value.consecutive_overruns,
+                retry_at=value.retry_at,
+                probing=False,
+                suppressed=value.suppressed,
+            )
+            for name, value in self._admissions.items()
+            if name in kept
+        }
         if self.bind(token, [name for name, _ in eligible], available=resolver is not None):
             self.sources.update(evidence)
+            self._admissions.update(admissions)
             for verdicts in unsupported:
                 verdicts.intersection_update(kept)
             return {name: entries for name, entries in rows.items() if name in kept}
@@ -243,12 +259,51 @@ class WorktreeRefreshOwner:
         self.token = token
         self.epoch += 1
         self.sources = {name: SourceEvidence() for name in names}
+        self._admissions = {name: ReaderAdmission() for name in names}
         self.available = available
         self.initialized = False
         self.last_attempt = None
         self.last_duration = None
         self.last_outcome = None
         return True
+
+    def _admission(self, name: str) -> ReaderAdmission:
+        admission = self._admissions.get(name)
+        if admission is None:
+            admission = ReaderAdmission()
+            self._admissions[name] = admission
+        return admission
+
+    def admit_source(self, name: str, *, epoch: int) -> bool:
+        if not self.current(epoch):
+            # A superseded-epoch coroutine cannot mutate current admission state;
+            # let it finish under its existing epoch fences rather than faking
+            # a circuit-open diagnostic for the replacement source.
+            return True
+        return self._admission(name).admit(time.monotonic())
+
+    def complete_source(
+        self, name: str, *, epoch: int, timed_out: bool, native_success: bool,
+    ) -> None:
+        if not self.current(epoch):
+            return
+        self._admission(name).complete(
+            time.monotonic(), timed_out=timed_out, native_success=native_success,
+        )
+
+    def cancel_source_probe(self, name: str, *, epoch: int) -> None:
+        if not self.current(epoch):
+            return
+        admission = self._admissions.get(name)
+        if admission is not None:
+            admission.probing = False
+
+    def source_suppressed(self, name: str, *, now: float | None = None) -> bool:
+        admission = self._admissions.get(name)
+        if admission is None or admission.retry_at is None:
+            return False
+        current = time.monotonic() if now is None else now
+        return current < admission.retry_at or admission.probing
 
     @property
     def pending(self) -> bool:
@@ -353,13 +408,17 @@ class WorktreeRefreshOwner:
         now = time.monotonic()
         if self.last_attempt is not None and now - self.last_attempt < RETRY_SECONDS:
             return False
-        return not self.initialized or any(
-            source.updated is None or source.diagnostic is not None
-            or (
-                now >= source.valid_until if source.valid_until is not None
-                else now - source.updated >= max_age
+        if not self.initialized:
+            return True
+        return any(
+            not self.source_suppressed(name, now=now) and (
+                source.updated is None or source.diagnostic is not None
+                or (
+                    now >= source.valid_until if source.valid_until is not None
+                    else now - source.updated >= max_age
+                )
             )
-            for source in self.sources.values()
+            for name, source in self.sources.items()
         )
 
     def warm(
