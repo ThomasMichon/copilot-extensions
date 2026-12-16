@@ -151,13 +151,22 @@ def _master_binding_matches(
 
 
 def wrap_daemon_bound_fetch(
-    fallback_github_fetch: Callable[[str, int], PRSnapshot],
+    fallback_github_fetch: Callable[[str, int], PRSnapshot] | None = None,
     *,
     explicit: str | Path | None = None,
     state_root: Path | None = None,
 ) -> Callable[[str, int, str, str], PRSnapshot]:
-    """Return an exact provider/endpoint-checked fetcher for dynamic PR subscriptions."""
+    """Return an exact provider/endpoint-checked fetcher for dynamic PR subscriptions.
+
+    Routing precedence:
+    1. Configured federated master when its binding matches ``(repo, protocol, api_base)``
+       (fail-closed on master outage for covered bindings).
+    2. Optional ``fallback_github_fetch`` for public github.com (``api_base == ""``).
+    3. Standalone in-process protocol drivers (GitHub/GHE, Gitea, Azure DevOps) —
+       never falling back to ``agent-worktrees`` PR commands.
+    """
     from .dynamic_subscriptions import _normalize_api_base
+    from .protocol_drivers import standalone_bound_fetch, standalone_supports_binding
     from .repo_config import normalize_protocol
 
     client = resolve_client(explicit=explicit, state_root=state_root)
@@ -166,14 +175,17 @@ def wrap_daemon_bound_fetch(
         expected_proto = normalize_protocol(protocol)
         if expected_proto is None:
             return False
-        norm_api = _normalize_api_base(api_base)
+        try:
+            norm_api = _normalize_api_base(api_base)
+        except ValueError:
+            return False
         if client is not None:
             try:
                 if _master_binding_matches(client, repo, expected_proto, norm_api):
                     return True
             except (MasterUnavailableError, ValueError, OSError):
                 pass
-        return expected_proto == "github" and not norm_api
+        return standalone_supports_binding(expected_proto, norm_api)
 
     def _bound_fetch(repo: str, number: int, protocol: str, api_base: str) -> PRSnapshot:
         expected_proto = normalize_protocol(protocol)
@@ -187,13 +199,15 @@ def wrap_daemon_bound_fetch(
                     f"master snapshot provider mismatch: expected {expected_proto!r}, got {snap.provider!r}"
                 )
             return snap
-        if expected_proto == "github" and not norm_api:
+        if expected_proto == "github" and not norm_api and fallback_github_fetch is not None:
             snap = fallback_github_fetch(repo, number)
             if snap.provider and normalize_protocol(snap.provider) != "github":
                 raise ValueError(
                     f"fallback snapshot provider mismatch: expected 'github', got {snap.provider!r}"
                 )
             return snap
+        if standalone_supports_binding(expected_proto, norm_api):
+            return standalone_bound_fetch(repo, number, expected_proto, norm_api)
         raise ValueError(
             f"unsupported provider binding for polling: protocol={expected_proto!r}, api_base={norm_api!r}"
         )

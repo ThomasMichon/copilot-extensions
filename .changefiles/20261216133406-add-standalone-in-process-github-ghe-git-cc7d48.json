@@ -1,0 +1,9 @@
+{
+  "comment": "Add standalone in-process GitHub/GHE, Gitea, and Azure DevOps protocol drivers wired into WatchDaemon",
+  "changes": [
+    {
+      "plugin": "agent-pull-requests",
+      "type": "minor"
+    }
+  ]
+}

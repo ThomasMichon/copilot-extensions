@@ -619,10 +619,10 @@ def test_same_slug_across_forges_disambiguates_by_checkout_or_protocol_and_refus
     assert by_proto.api_base == ""
 
 
-def test_bound_fetch_rejects_unmastered_gitea_and_mismatched_master_endpoint(
+def test_bound_fetch_routes_unmastered_forges_standalone_and_isolates_master_endpoints(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_pull_requests import master_cli
+    from agent_pull_requests import master_cli, protocol_drivers
     from agent_pull_requests.master_cli import wrap_daemon_bound_fetch
     from agent_pull_requests.master_federation import _TargetBinding
 
@@ -638,14 +638,14 @@ def test_bound_fetch_rejects_unmastered_gitea_and_mismatched_master_endpoint(
         poll_interval=60.0, idle_exit=60.0, persist=True, state_root=tmp_path,
     )
     try:
-        # Unmastered Gitea subscription must be rejected at enrollment even with bound_fetch wired.
-        gitea_refused = daemon.compute("ensure_subscription", {
+        # Gitea subscription without api_base is still rejected fail-closed at enrollment.
+        gitea_missing_base = daemon.compute("ensure_subscription", {
             "scope": "pr", "repo": "org/unmastered", "number": 1,
-            "protocol": "gitea", "api_base": "https://gitea-b.example.test",
+            "protocol": "gitea", "api_base": "",
             "perspective": "author",
         })
-        assert gitea_refused["ok"] is False
-        assert "unsupported provider binding" in gitea_refused["error"]
+        assert gitea_missing_base["ok"] is False
+        assert "unsupported provider binding" in gitea_missing_base["error"]
 
         res = daemon.compute("cached_snapshot", {
             "repo": "octo/demo", "number": 1, "ensure_temp": True, "protocol": "github",
@@ -659,7 +659,8 @@ def test_bound_fetch_rejects_unmastered_gitea_and_mismatched_master_endpoint(
     finally:
         daemon.close()
 
-    # Master serving Gitea forge A must NOT satisfy or fetch a subscription for Gitea forge B.
+    # Master serving Gitea forge A must serve forge A, while forge B routes to standalone driver
+    # (never leaking forge A's master snapshot into forge B).
     class _FakeMaster:
         def resolve_target(self, repo: str) -> str | None:
             return "forge-a" if repo.casefold() == "org/app" else None
@@ -674,14 +675,24 @@ def test_bound_fetch_rejects_unmastered_gitea_and_mismatched_master_endpoint(
         def fetch_pr(self, repo: str, number: int, *, expected_provider: str | None = None) -> tuple[PRSnapshot, dict[str, Any]]:
             return PRSnapshot(pr_state="open", head_sha="a1", provider="gitea"), {}
 
+    standalone_calls: list[tuple[str, int, str, str]] = []
+
+    def _fake_standalone(repo: str, number: int, protocol: str, api_base: str = "") -> PRSnapshot:
+        standalone_calls.append((repo, number, protocol, api_base))
+        return PRSnapshot(pr_state="open", head_sha="b2-standalone", provider=protocol)
+
     monkeypatch.setattr(master_cli, "resolve_client", lambda **_kw: _FakeMaster())
+    monkeypatch.setattr(protocol_drivers, "standalone_bound_fetch", _fake_standalone)
     master_bound = wrap_daemon_bound_fetch(_wrong_provider_fetch, state_root=tmp_path)
     supports = getattr(master_bound, "supports_binding")
     assert supports("org/app", "gitea", "https://forge-a.example.test") is True
-    assert supports("org/app", "gitea", "https://forge-b.example.test") is False
+    assert supports("org/app", "gitea", "https://forge-b.example.test") is True
+    assert supports("org/app", "gitea", "") is False
     assert master_bound("org/app", 1, "gitea", "https://forge-a.example.test").head_sha == "a1"
+    assert master_bound("org/app", 1, "gitea", "https://forge-b.example.test").head_sha == "b2-standalone"
+    assert standalone_calls == [("org/app", 1, "gitea", "https://forge-b.example.test")]
     with pytest.raises(ValueError, match="unsupported provider binding"):
-        master_bound("org/app", 1, "gitea", "https://forge-b.example.test")
+        master_bound("org/app", 1, "gitea", "")
 
 
 def test_watch_daemon_polls_and_retires_dynamic_pr_subscriptions(tmp_path: Path) -> None:
