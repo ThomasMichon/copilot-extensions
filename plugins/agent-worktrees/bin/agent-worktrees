@@ -87,6 +87,12 @@ if [ -z "${AGENT_WORKTREES_NO_SELFPROVISION:-}" ]; then
   mkdir -p "$_awroot" 2>/dev/null || true
   _awstatus="$_awroot/.provision-status"
   _awinstall="$(cat "$_awroot/payload-dir" 2>/dev/null)/scripts/install.sh"
+  # A binstub still inside its payload (a staged or repo-local plugin) owns
+  # the installer beside it; the published `~/.local/bin` copy has no
+  # sibling plugin.json, so it skips this and uses the globs below.
+  if [ ! -f "$_awinstall" ] && [ -f "$_aw_payload_root/plugin.json" ]; then
+    _awinstall="$_aw_payload_root/scripts/install.sh"
+  fi
   [ -f "$_awinstall" ] || _awinstall="$(ls "$HOME"/.copilot/installed-plugins/*/agent-worktrees/scripts/install.sh 2>/dev/null | head -n1)"
   # A `copilot plugin install <repo>:<path>` direct (non-marketplace) install
   # has no nested `agent-worktrees/` segment: it lands at

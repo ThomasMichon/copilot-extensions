@@ -1,0 +1,9 @@
+{
+  "comment": "Allow POSIX agent-worktrees binstub to self-provision from its own payload root",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}

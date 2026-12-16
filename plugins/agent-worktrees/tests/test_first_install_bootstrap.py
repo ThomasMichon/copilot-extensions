@@ -265,9 +265,16 @@ def test_posix_binstub_self_provisions_from_a_direct_install_layout(tmp_path: Pa
     env["HOME"] = str(home)
     env["AGENT_WORKTREES_NO_SELFPROVISION"] = ""
     env.pop("AGENT_RT_ROOT", None)
+    # Run a published-style copy (no sibling plugin.json, like
+    # `~/.local/bin/agent-worktrees`) so the repo payload's own installer
+    # cannot win before `_direct` discovery is reached.
+    published = tmp_path / "local" / "bin"
+    published.mkdir(parents=True)
+    for name in ("agent-worktrees", "agent-worktrees-update-entry.sh"):
+        shutil.copy2(PLUGIN / "bin" / name, published / name)
 
     proc = subprocess.run(
-        ["sh", str(PLUGIN / "bin" / "agent-worktrees"), "--version"],
+        ["sh", str(published / "agent-worktrees"), "--version"],
         capture_output=True,
         text=True,
         env=env,
