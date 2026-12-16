@@ -419,50 +419,32 @@ def _session_info(s: Session, manager: SessionManager | None = None) -> SessionI
     """Convert an internal Session to the public SessionInfo model."""
     from datetime import datetime, timezone
     from ..remote_relationships import inspection
+    from ..session_activity import evaluate_session_quiescence
 
     status, at_rest, liveness = s.public_state()
+    q = evaluate_session_quiescence(s, manager)
     is_stopping = bool(getattr(s, "stopping", False) or s.status == SessionStatus.STOPPING or getattr(s, "_stop_settling", False) or getattr(s, "_stopping_count", 0) > 0)
     return SessionInfo(
-        session_id=s.session_id,
-        name=s.name,
-        agent_name=s.agent_name,
+        session_id=s.session_id, name=s.name, agent_name=s.agent_name,
         caller_id=s.caller_id, caller_session_id=getattr(s, "caller_session_id", None),
-        acp_session_id=s.acp_session_id,
-        durable_session_id=s.acp_session_id or s.session_id,
-        target_dir=s.target.cwd,
-        target_type=cast(Literal["local", "ssh", "command", "remote-acp"], s.target.type),
-        target_host=s.target.host,
-        project=getattr(s.target, "project", None),
-        worktree_id=s.target.worktree_id,
+        acp_session_id=s.acp_session_id, durable_session_id=s.acp_session_id or s.session_id,
+        target_dir=s.target.cwd, target_type=cast(Literal["local", "ssh", "command", "remote-acp"], s.target.type),
+        target_host=s.target.host, project=getattr(s.target, "project", None), worktree_id=s.target.worktree_id,
         dispatch_origin=inspect_dispatch_origin(manager.db.get_session(s.session_id)) if manager else None,
-        elevated=s.target.elevated,
-        read_only=False,
-        remote_relationship=(
-            inspection(manager, s)
-            if manager is not None and s.target.type == "remote-acp" else None
-        ),
+        elevated=s.target.elevated, read_only=False,
+        remote_relationship=(inspection(manager, s) if manager is not None and s.target.type == "remote-acp" else None),
         status=SessionStatus.IDLE if is_stopping else status, stopping=is_stopping, resume_queued=bool(getattr(s, "resume_queued", False)), pid=s.pid,
-        turn_count=s.turn_count,
-        context_size=s.context_size,
-        context_used=s.context_used,
-        context_pct=s.context_pct,
+        turn_count=s.turn_count, context_size=s.context_size, context_used=s.context_used, context_pct=s.context_pct,
         usage_model=s.usage_model,
-        last_usage_at=(
-            datetime.fromtimestamp(s.last_usage_at, tz=timezone.utc).isoformat()
-            if s.last_usage_at else None
-        ),
+        last_usage_at=(datetime.fromtimestamp(s.last_usage_at, tz=timezone.utc).isoformat() if s.last_usage_at else None),
         created_at=datetime.fromtimestamp(s.created_at, tz=timezone.utc),
         updated_at=datetime.fromtimestamp(s.updated_at, tz=timezone.utc),
-        last_output_at=(
-            datetime.fromtimestamp(s.last_output_at, tz=timezone.utc).isoformat()
-            if s.last_output_at else None
-        ),
-        last_heartbeat_at=(
-            datetime.fromtimestamp(s.last_heartbeat_at, tz=timezone.utc).isoformat()
-            if s.last_heartbeat_at else None
-        ),
-        liveness=liveness,
-        at_rest=at_rest,
+        last_output_at=(datetime.fromtimestamp(s.last_output_at, tz=timezone.utc).isoformat() if s.last_output_at else None),
+        last_heartbeat_at=(datetime.fromtimestamp(s.last_heartbeat_at, tz=timezone.utc).isoformat() if s.last_heartbeat_at else None),
+        liveness=liveness, at_rest=at_rest,
+        active_background_tasks=q.active_background_tasks, active_background_shells=q.active_background_shells,
+        active_schedules=q.active_schedules, active_subscriptions=q.active_subscriptions,
+        reattach_pending=q.reattach_pending, quiescent=q.quiescent, busy_reasons=q.busy_reasons,
     )
 
 
@@ -905,6 +887,9 @@ async def get_session_status(
     head_id = mgr.db.get_max_event_id(session_id)
     last_acked = mgr.db.get_cursor(_cursor_key(caller_id), session_id)
 
+    from ..session_activity import evaluate_session_quiescence
+
+    q = evaluate_session_quiescence(session, mgr)
     return {
         "session_id": session.session_id,
         "name": session.name,
@@ -919,7 +904,9 @@ async def get_session_status(
         "last_acked_id": last_acked,
         "behind": max(0, head_id - last_acked),
         "active_tool": active,
-        "active_background_tasks": session.active_background_tasks,
+        "active_background_tasks": q.active_background_tasks, "active_background_shells": q.active_background_shells,
+        "active_schedules": q.active_schedules, "active_subscriptions": q.active_subscriptions,
+        "reattach_pending": q.reattach_pending, "quiescent": q.quiescent, "busy_reasons": q.busy_reasons,
         "pending_ask_user": (
             session.client.pending_ask_user() if session.client else []
         ),
@@ -1383,22 +1370,22 @@ async def ack_cursor(
 
 @router.post("/{session_id}/stop", status_code=204)
 async def stop_session(
-    session_id: str, request: Request, force: bool = False, reap_host: bool = False
+    session_id: str, request: Request, force: bool = False, reap_host: bool = False, if_quiescent: bool = False,
 ) -> None:
     """Stop a session, preserving state for resume.
 
-    ``reap_host=true`` additionally FREES the Session-Host child immediately
-    (the same primitive the idle-reaper uses) instead of merely detaching
-    it. A caller that never reattaches over the bridge (e.g. the AI
-    reviewer, which resumes from on-disk session-state + worktree via a
-    fresh child) uses this to reclaim the ~280 MB child on the spot rather
-    than waiting out the idle-reaper TTL -- while the session stays
-    STOPPED and resumable via ``load_session`` replay. Default ``false``
-    keeps the reattach-friendly behavior for fronts like Neuron Forge.
+    ``reap_host=true`` frees the Session-Host child immediately while staying
+    resumable via ``load_session`` replay. ``if_quiescent=true`` (with
+    ``force=false``) refuses with HTTP 409 unless the session is turn-idle and
+    holds zero async obligations (background tasks/shells, schedules, status
+    subscriptions, queued prompts, or unsettled adopted/reattach turns).
     """
     mgr: SessionManager = request.app.state.session_manager
     try:
-        await mgr.stop_session(session_id, force=force, reap_host=reap_host)
+        if if_quiescent:
+            await mgr.stop_session(session_id, force=force, reap_host=reap_host, if_quiescent=True)
+        else:
+            await mgr.stop_session(session_id, force=force, reap_host=reap_host)
     except SessionBusyError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
     except KeyError:

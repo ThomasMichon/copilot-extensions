@@ -24,7 +24,6 @@ from .models import (
     BridgeDeliveryTerminalError,
     BridgeSessionNotFoundError,
     BridgeSessionResumePendingError,
-    TaskStoreError,
     normalize_labels,
 )
 from .store import (
@@ -666,7 +665,7 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                                     report.errors.append(f"steer:{task.id}:{exc}")
                     elif (
                         self._auto_suspend_on_idle
-                        and bridge_state == "idle"
+                        and status.is_quiescent_for_suspend
                         and (
                             task.round_started_at is None
                             or (ts - task.round_started_at) >= self._idle_suspend_grace_seconds
@@ -676,46 +675,10 @@ class SupervisorV2(_SupervisorSubmittedMixin, _SupervisorRoundsMixin):
                             self, task, ts=ts, report=report
                         )
                     ):
-                        try:
-                            self._store.suspend_task(
-                                task.id,
-                                self._supervisor_id,
-                                reason="idle_turn",
-                                expected_attempt=task.attempt,
-                                now=ts,
-                            )
-                            report.auto_suspended.append(task.id)
-                            park_fn = getattr(self._bridge, "park_session", None)
-                            if callable(park_fn):
-                                fresh = self._store.get_task(task.id)
-                                fresh_att = self._store.active_attachment(task.id)
-                                if (
-                                    fresh is not None
-                                    and fresh.status is TaskStatusV2.SUSPENDED
-                                    and fresh.attempt == task.attempt
-                                    and fresh_att is not None
-                                    and fresh_att.id == att.id
-                                    and fresh_att.bridge_session_id == att.bridge_session_id
-                                    and not self._store.peek_unconsumed_inbox(task.id)
-                                ):
-                                    with contextlib.suppress(Exception):
-                                        park_fn(
-                                            att.bridge_session_id,
-                                            dedup_key=park_dedup_key_for(
-                                                task.id, att.bridge_session_id, task.attempt
-                                            ),
-                                        )
-                                        self._store.mark_suspended_parked(
-                                            task.id, expected_attempt=task.attempt, now=ts
-                                        )
-                                        self._park_failures.pop(att.id, None)
-                                        self._suspended_next_probe[att.id] = (
-                                            ts + self._suspended_probe_interval_seconds
-                                        )
-                                        report.parked_sessions.append(task.id)
-                        except (LeaseOwnershipError, TaskStoreError):
-                            pass
-                    elif not self._auto_suspend_on_idle and bridge_state == "idle":
+                        self._try_auto_suspend_quiescent(
+                            task, att.id, att.bridge_session_id, ts=ts, report=report
+                        )
+                    elif not self._auto_suspend_on_idle and status.is_quiescent_for_suspend:
                         self._maybe_nudge_idle_worker(
                             task, att.id, att.bridge_session_id, status=status, ts=ts, report=report
                         )

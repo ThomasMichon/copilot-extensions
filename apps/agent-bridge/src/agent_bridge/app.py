@@ -430,8 +430,9 @@ async def _lifespan(app: FastAPI) -> AsyncIterator[None]:
         try:
             mgr._reserve_retiring_targets()
         except Exception:
-            logging.getLogger("agent-bridge").warning(
-                "Retiring Session Host target reservation failed", exc_info=True)
+            logging.getLogger("agent-bridge").warning("Retiring Session Host target reservation failed", exc_info=True)
+    if not getattr(app.state, "passive", False):
+        (_mark_pending := getattr(mgr, "mark_startup_reattach_pending", None)) and _mark_pending()
     reattach_task = asyncio.create_task(_reattach_session_hosts_bg())
     app.state.cold_initial_recovery_task = reattach_task
 

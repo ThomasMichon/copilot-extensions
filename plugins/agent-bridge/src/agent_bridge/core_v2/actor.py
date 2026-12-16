@@ -111,6 +111,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._stop_settled_event.set()
         self._confirmed_stopped = False
         self._reattached_host = False
+        self._last_reattach_absent = False
         self._closing = False
 
     @property
@@ -136,6 +137,10 @@ class SessionActor(_SessionActorLifecycleMixin):
     @property
     def reattached_host(self) -> bool:
         return self._reattached_host
+
+    @property
+    def last_reattach_absent(self) -> bool:
+        return self._last_reattach_absent
 
     def has_pending_work(self) -> bool:
         """True when a turn is running, queued in memory, or mid-admission."""
@@ -174,6 +179,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         self._registration = connected.registration
         self._launch_id = connected.registration.launch_id
         self._reattached_host = reattached
+        self._last_reattach_absent = False
         self._driver = self._driver_factory(connected)
         self._last_error = None
         self._state = SessionState.IDLE
@@ -360,6 +366,7 @@ class SessionActor(_SessionActorLifecycleMixin):
         admitted_gen = self._stop_generation
         admitted_detach_gen = self._detach_generation
         async with self._ensure_lock:
+            self._last_reattach_absent = False
             if (
                 self._closing
                 or self._stopping
@@ -417,6 +424,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 self._bind_connected(reconcile.connected, reattached=True)
                 return self.snapshot()
             if reconcile.outcome is ReconcileOutcome.ABSENT:
+                self._last_reattach_absent = True
                 self._state = SessionState.STOPPED
                 self._last_error = reconcile.reason
                 self._fail_queued(SessionStoppedError("SessionHost is no longer running on target"))
@@ -466,6 +474,7 @@ class SessionActor(_SessionActorLifecycleMixin):
                 return self.snapshot()
 
             self._confirmed_stopped = False
+            self._last_reattach_absent = False
             await self._cancel_reconnect_task()
             if (
                 self._closing

@@ -541,6 +541,13 @@ class _SessionHostConnectionMixin(
             )
             if on_registered is not None and hosted_launch is None:
                 on_registered(record)
+        if record is not None:
+            from .session_activity import host_record_launch_key
+
+            bound_key = host_record_launch_key(record)
+            if bound_key:
+                with contextlib.suppress(Exception):
+                    on_acp_event("host_launch_bound", {"launch_id": bound_key})
         if hosted_launch is not None:
             # A transport child is not a local copilot: no local privileged
             # launch evidence or worktree bridge lock describes it.
