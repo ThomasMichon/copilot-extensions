@@ -167,6 +167,30 @@ def _ensure_schema(conn: sqlite3.Connection) -> None:
             time.sleep(0.05)
     conn.execute("PRAGMA foreign_keys = ON")
 
+    expected_tables = {
+        "schema_meta",
+        "charter",
+        "worktrees",
+        "grants_holds",
+        "threads",
+        "steers",
+        "sweeps",
+    }
+    existing_tables = {
+        str(r[0])
+        for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+    }
+    if expected_tables <= existing_tables:
+        wt_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(worktrees)").fetchall()
+        }
+        has_version = (
+            conn.execute("SELECT 1 FROM schema_meta WHERE key = 'version'").fetchone() is not None
+        )
+        if "triage_status" in wt_cols and has_version:
+            return
+
     ddl_statements = (
         """
         CREATE TABLE IF NOT EXISTS schema_meta (

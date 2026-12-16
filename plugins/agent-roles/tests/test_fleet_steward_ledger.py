@@ -509,3 +509,17 @@ def test_triage_status_round_trip_filter_and_legacy_db_migration(
     finally:
         src.close()
         dst.close()
+
+    # 3) Opening a reader on a migrated WAL ledger succeeds immediately while a writer holds BEGIN IMMEDIATE.
+    writer = schema.open_ledger(legacy_db)
+    try:
+        writer.execute("BEGIN IMMEDIATE")
+        reader = schema.open_ledger(legacy_db)
+        try:
+            rows = store.list_worktrees(reader, triage_status="aligned")
+            assert [w["short_id"] for w in rows] == ["2222"]
+        finally:
+            reader.close()
+        writer.rollback()
+    finally:
+        writer.close()
