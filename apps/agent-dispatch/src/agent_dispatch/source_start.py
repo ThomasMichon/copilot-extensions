@@ -889,7 +889,9 @@ exit $LASTEXITCODE
                     with pending.open("x", encoding="utf-8", newline="\n") as stream:
                         created = True
                         stream.write(rendered)
-                    os.replace(pending, path)
+                    from .windows_replace_retry import replace_with_retry
+
+                    replace_with_retry(pending, path, attempts=8, backoff_seconds=0.025)
                 finally:
                     if created:
                         pending.unlink(missing_ok=True)

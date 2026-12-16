@@ -5,12 +5,14 @@ from __future__ import annotations
 import dataclasses
 from pathlib import Path
 import subprocess
+from typing import Any
 
 from . import launch_seed_exec, launch_seed_state
 
 
 def existing_launch(
-    args, *, wt_id, work_dir, deferred, cfg, sessions, output, tracking_write,
+    args: Any, *, wt_id: Any, work_dir: Any, deferred: Any, cfg: Any, sessions: Any,
+    output: Any, tracking_write: Any,
     native_seed_id: str | None = None,
 ) -> int:
     from . import agent_policy
@@ -22,7 +24,7 @@ def existing_launch(
         try:
             receipt = launch_seed_state.claim_creation(cfg.tracking_dir() / f"{wt_id}.yaml")
         except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld) as exc:
-            return output._json_error(f"Could not hand off staged New prompt: {exc}", exit_code=3)
+            return int(output._json_error(f"Could not hand off staged New prompt: {exc}", exit_code=3))
         if receipt["seed"]:
             if refusal := agent_policy.json_refusal(work_dir):
                 return refusal
@@ -96,9 +98,10 @@ def prepare_mux_command(
 
 
 def complete_launch(
-    args, *, wt_id, work_dir, record, acquisition, deferred, explicit_seed, seed,
-    prepared_context, resume_target, driver, selection, result, cfg, sessions,
-    output, launch_seed_state, tracking_write, profile_assignment, clock,
+    args: Any, *, wt_id: Any, work_dir: Any, record: Any, acquisition: Any, deferred: Any,
+    explicit_seed: Any, seed: Any, prepared_context: Any, resume_target: Any, driver: Any,
+    selection: Any, result: Any, cfg: Any, sessions: Any, output: Any,
+    launch_seed_state: Any, tracking_write: Any, profile_assignment: Any, clock: Any,
     native_seed_id: str | None = None,
 ) -> int:
     from . import agent_policy
@@ -107,10 +110,10 @@ def complete_launch(
     try:
         agent_policy.require(work_dir)
     except AgentHostingError as exc:
-        return output._json_error(str(exc), exit_code=3)
+        return int(output._json_error(str(exc), exit_code=3))
     if result.get("created") is False:
         if acquisition:
-            return output._json_error("a live mux holds the bridge acquisition target", exit_code=3)
+            return int(output._json_error("a live mux holds the bridge acquisition target", exit_code=3))
         output._json_output({
             "ok": True, **deferred, "worktree_id": wt_id,
             "session": result["session"], "work_dir": work_dir,
@@ -131,7 +134,7 @@ def complete_launch(
         try:
             creation_receipt = launch_seed_state.claim_creation(cfg.tracking_dir() / f"{wt_id}.yaml")
         except (ValueError, OSError, TimeoutError, tracking_write.AmbiguousWriteOutcome, tracking_write.ResidentRecoveryHeld) as exc:
-            return output._json_error(f"Could not hand off staged New prompt: {exc}", exit_code=3)
+            return int(output._json_error(f"Could not hand off staged New prompt: {exc}", exit_code=3))
         claimed_seed = creation_receipt["seed"]["text"] if creation_receipt["seed"] else None
         if not explicit_seed:
             seed = claimed_seed
@@ -200,8 +203,9 @@ def complete_launch(
             ),
         } if verification_error else {}),
         "verify_hint": (
-            f"agent-bridge live-sessions | grep {wt_id}  "
-            "(the embodied Copilot auto-registers with the local bridge)"
+            f"agent-bridge show {wt_id} --all-projects --json  "
+            "(or `agent-bridge list --active --all-projects --json`; "
+            "the embodied Copilot auto-registers with the local bridge)"
         ),
     }
     if selection.assignment is not None:

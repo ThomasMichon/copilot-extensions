@@ -227,14 +227,15 @@ agent-bridge status                 # prints the live loopback URL (dynamic port
 ## 5. Test It
 
 ```bash
-# List available machines
-agent-bridge machines
+# List active conversations across projects (CLI and ACP)
+agent-bridge list --active --all-projects --json
 
-# List available agents
+# List available machines and topology agents
+agent-bridge machines
 agent-bridge agents
 
-# Send a prompt to an agent
-agent-bridge send my-agent "Hello, are you there?"
+# Send a prompt to a topology agent profile (explicit legacy profile selector)
+agent-bridge send my-agent "Hello, are you there?" --legacy-selector
 ```
 
 ## Updating

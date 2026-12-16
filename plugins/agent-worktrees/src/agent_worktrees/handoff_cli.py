@@ -767,8 +767,9 @@ def _cmd_embody_anchor(args: argparse.Namespace, config: cfg.Config, target: dic
         "seed_reason": seed_result.get("reason") if seed else None,
         "mux_verified": verified,
         "verify_hint": (
-            f"agent-bridge live-sessions | grep {wt_id}  "
-            "(the embodied Copilot auto-registers with the local bridge)"
+            f"agent-bridge show {wt_id} --all-projects --json  "
+            "(or `agent-bridge list --active --all-projects --json`; "
+            "the embodied Copilot auto-registers with the local bridge)"
         ),
     })
     return 0
