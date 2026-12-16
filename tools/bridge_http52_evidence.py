@@ -224,7 +224,7 @@ EXTRA_PATHS = (
       for name in declaration.files),
 )
 EXTRA_PATHS = tuple(_current_source(path) for path in EXTRA_PATHS)
-PROBES = {
+_RETAINED_PROBES = {
     **retained.PROBES,
     "test_versioned_enrollment_migrates_24_legacy_replays_without_effects": 4,
     "test_versioned_rejection_is_terminal_and_sender_correlated": 12,
@@ -322,9 +322,7 @@ PROBES = {
     "test_terminal_completion_restart_and_process_replacement_revoke_observation": 1,
     "test_question_answers_do_not_follow_session_aliases": 1,
     "test_native_rejection_and_uncertainty_are_not_acceptance": 2,
-    "test_wait_timeout_keeps_answer_queued_and_missing_required_field_refuses": 1,
-    "test_accepted_answer_survives_registration_cleanup_and_database_reopen": 4,
-    "test_inspection_expires_only_overdue_unclaimed_answers": 3,
+    "test_unclaimed_timeout_withdraws_and_missing_required_field_refuses": 1,
     "test_old_provider_refuses_before_mutation_and_new_provider_gets_pinned_shape": 1,
     "test_cli_live_branch_preserves_owned_answer_and_permission_boundaries": 1,
     "test_http_choice_and_freeform_are_verified_audited_and_single_use": 2,
@@ -463,6 +461,15 @@ PROBES = {
     "test_adopted_record_keeps_epoch_through_later_stop_resume_and_provider_refresh": 2,
     "test_completed_metadata_recovery_admits_its_journaled_handoff_successor": 1,
 }
+PROBES = {
+    name: count for name, count in _RETAINED_PROBES.items()
+    if name != "test_unclaimed_timeout_withdraws_and_missing_required_field_refuses"
+}
+PROBES.update({
+    "test_wait_timeout_keeps_answer_queued_and_missing_required_field_refuses": 1,
+    "test_accepted_answer_survives_registration_cleanup_and_database_reopen": 4,
+    "test_inspection_expires_only_overdue_unclaimed_answers": 3,
+})
 TEST = "plugins/agent-bridge/tests/test_http52_capture_probes.py"
 CAPABILITY_VERSIONS = {
     "native_send_settlement": 1,
@@ -499,15 +506,6 @@ SPEC = common.EvidenceSpec(
     ),
 )
 _RETAINED_CHECKPOINT = "e1857617f2581808e95450c10d8e1d97f99494e4"
-_RETAINED_PROBES = {
-    name: count for name, count in PROBES.items()
-    if name not in {
-        "test_wait_timeout_keeps_answer_queued_and_missing_required_field_refuses",
-        "test_accepted_answer_survives_registration_cleanup_and_database_reopen",
-        "test_inspection_expires_only_overdue_unclaimed_answers",
-    }
-}
-_RETAINED_PROBES["test_unclaimed_timeout_withdraws_and_missing_required_field_refuses"] = 1
 _RETAINED_SPEC = replace(SPEC, probes=_RETAINED_PROBES)
 encode = common.encode
 digest = common.digest
@@ -524,7 +522,9 @@ def validate(
     require_tree: bool = False,
 ) -> None:
     primary = loaded.get(PRIMARY)
-    checkpoint = primary[1].get("captured_from", {}).get("commit") if primary else None
+    packet = primary[1] if isinstance(primary, (tuple, list)) and len(primary) > 1 else None
+    captured = packet.get("captured_from") if isinstance(packet, dict) else None
+    checkpoint = captured.get("commit") if isinstance(captured, dict) else None
     spec = _RETAINED_SPEC if checkpoint == _RETAINED_CHECKPOINT else SPEC
     common.validate(spec, root, registry, loaded, errors, require_tree=require_tree)
 

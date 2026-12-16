@@ -7,18 +7,30 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+import pytest
+
 import bridge_http52_evidence as evidence
 import bridge_http_retained_evidence as common
 
 
-def test_original_packet_keeps_its_exact_probe_map() -> None:
+def test_original_checkpoint_keeps_its_probe_map_when_live_selection_changes() -> None:
+    packet = {"captured_from": {"commit": "e1857617f2581808e95450c10d8e1d97f99494e4"}}
+    with patch.dict(evidence.PROBES, {"new_live_probe": 9}):
+        with patch.object(common, "validate") as validate:
+            evidence.validate(Path("."), {}, {evidence.PRIMARY: ("unused", packet)}, [])
+    spec = validate.call_args.args[0]
+    assert "new_live_probe" not in spec.probes
+    assert spec.probes["test_unclaimed_timeout_withdraws_and_missing_required_field_refuses"] == 1
+    assert "test_wait_timeout_keeps_answer_queued_and_missing_required_field_refuses" not in spec.probes
+
+
+def test_on_disk_packet_matches_the_probe_map_for_its_checkpoint() -> None:
     root = Path(__file__).resolve().parents[1]
     packet = json.loads((root / evidence.PRIMARY).read_bytes())
     with patch.object(common, "validate") as validate:
         evidence.validate(root, {}, {evidence.PRIMARY: ("unused", packet)}, [])
     spec = validate.call_args.args[0]
     assert spec.probes == packet["checked_probes"]
-    assert spec is not evidence.SPEC
 
 
 def test_later_capture_uses_new_cases_without_accepting_old_packet_identity() -> None:
@@ -31,3 +43,13 @@ def test_later_capture_uses_new_cases_without_accepting_old_packet_identity() ->
     assert spec.probes["test_accepted_answer_survives_registration_cleanup_and_database_reopen"] == 4
     assert spec.probes["test_inspection_expires_only_overdue_unclaimed_answers"] == 3
     assert "test_unclaimed_timeout_withdraws_and_missing_required_field_refuses" not in spec.probes
+
+
+@pytest.mark.parametrize("captured", [None, [], ["not-provenance"], "not-provenance"])
+def test_malformed_provenance_reaches_shared_validation(captured: object) -> None:
+    packet = {"captured_from": captured}
+    errors: list[str] = []
+    with patch.object(common, "validate") as validate:
+        evidence.validate(Path("."), {}, {evidence.PRIMARY: ("unused", packet)}, errors)
+    assert validate.call_args.args[0] is evidence.SPEC
+    assert validate.call_args.args[4] is errors
