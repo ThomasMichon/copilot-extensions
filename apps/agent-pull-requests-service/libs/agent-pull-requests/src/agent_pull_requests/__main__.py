@@ -126,6 +126,9 @@ def _watch_github_snapshot(repo: str, number: int) -> PRSnapshot:
     return _watch_snapshot_from_payload(repo, number, payload)
 
 
+_LEGACY_WATCH_GITHUB_SNAPSHOT = _watch_github_snapshot
+
+
 def _watch_native_snapshot(repo: str, number: int, command: str) -> PRSnapshot:
     from .watch_provider import fetch_snapshot
 
@@ -597,31 +600,13 @@ def _cmd_watch_status(args: argparse.Namespace) -> int:
 
 
 def _cmd_serve(args: argparse.Namespace) -> int:
-    """Ensure the governed owner or run the legacy foreground daemon.
-
-    For the legacy foreground daemon, a long-lived host is deferred to a
-    follow-up per ``docs/patterns/service-lifecycle-supervision.md`` -- this
-    first slice is manually invocable and auto-booted on demand by
-    ``_watch_boot`` (``call_with_fallback``'s own boot path), matching
-    ``agent-worktrees``' resident status-monitor's own bootstrap shape
-    before its own supervised-task wiring landed. The single-instance lease
-    (not just "last rendezvous-file write wins") is what actually makes two
-    racing ``_watch_boot`` callers safe: the loser raises
-    ``AlreadyRunningError`` and exits 0 immediately rather than silently
-    running a second, orphaned daemon nobody will ever discover.
-
-    On startup the daemon reattaches every subscription a prior generation
-    persisted (``WatchDaemon``'s own ``_reattach_from_disk``) -- a
-    ``serve stop`` followed by ``serve restart`` (the update path) never
-    silently drops a caller that's suspended waiting on this daemon to wake
-    it.
-    """
+    """Ensure the governed owner or run the legacy foreground daemon."""
     if _WATCH_INVOCATION is not None:
-        from .master_cli import serve_governed
+        from .master_cli import select_daemon_github_fetch, serve_governed
 
+        _, bound_fallback = select_daemon_github_fetch(_watch_github_snapshot, _LEGACY_WATCH_GITHUB_SNAPSHOT)
         return serve_governed(
-            _WATCH_INVOCATION, args,
-            fetch=_watch_github_snapshot, native_fetch=_watch_native_snapshot,
+            _WATCH_INVOCATION, args, fetch=bound_fallback, native_fetch=_watch_native_snapshot,
         )
     if getattr(args, "passive_instance", None) or getattr(args, "port", 0):
         raise PermissionError("watch passive entry requires an explicit installation context")
@@ -640,15 +625,18 @@ def _serve_legacy(args: argparse.Namespace) -> int:
     from single_instance_lease import AlreadyRunningError, SingleInstance
     from work_coalescing_singleton import CoalescingServer
 
-    from .master_cli import wrap_daemon_bound_fetch, wrap_daemon_fetch
+    from .master_cli import select_daemon_github_fetch, wrap_daemon_bound_fetch, wrap_daemon_fetch
     from .watch_daemon import WatchDaemon, rendezvous_fields, state_dir, write_lock_data
     from .watch_retirement import WatchRetirement
     from .watch_transition_active import preflight_watch_state, serve_active_isolated
     from .watch_transition_fresh import bootstrap_fresh_isolated_root
 
     root = state_dir()
-    fetch = wrap_daemon_fetch(_watch_github_snapshot, state_root=root)
-    bound_fetch = wrap_daemon_bound_fetch(_watch_github_snapshot, state_root=root)
+    gh_fetch, bound_fallback = select_daemon_github_fetch(
+        _watch_github_snapshot, _LEGACY_WATCH_GITHUB_SNAPSHOT,
+    )
+    fetch = wrap_daemon_fetch(gh_fetch, state_root=root)
+    bound_fetch = wrap_daemon_bound_fetch(bound_fallback, state_root=root)
     bootstrap_fresh_isolated_root(root)
     mode = preflight_watch_state(root)
     if mode == "active":

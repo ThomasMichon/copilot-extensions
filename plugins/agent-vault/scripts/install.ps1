@@ -1558,8 +1558,43 @@ exit `$_exitCode
             -Execute 'conhost.exe' `
             -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$TaskLauncher`"" `
             -WorkingDirectory $InstallDir
-        $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-        $trigger.Delay = 'PT15S'
+        # Optional per-machine S4U logon policy (~/.copilot-extensions/windows-task-policy.json).
+        # Note: when S4U is opted in, headless Vault unlock prompts route via desktop presence / broker.
+        $vaultPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+            $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+        } elseif ($env:USERPROFILE) {
+            Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+        } else { '' }
+        $vaultLogonType = 'Interactive'
+        if ($vaultPolicyPath -and (Test-Path -LiteralPath $vaultPolicyPath)) {
+            $vpItem = Get-Item -LiteralPath $vaultPolicyPath -Force -ErrorAction Stop
+            if ($vpItem.PSIsContainer -or ($vpItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $vpItem.Length -gt 16384) {
+                throw 'Windows task policy must be a bounded ordinary file'
+            }
+            $vpDoc = [IO.File]::ReadAllText($vpItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+            if ($vpDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+                $vpDoc.version -ne 1 -or
+                ($vpDoc.version -isnot [int] -and $vpDoc.version -isnot [long])) {
+                throw 'Unsupported windows-task-policy document'
+            }
+            $vpVal = ([string]$vpDoc.logon_type).Trim().ToLowerInvariant()
+            if ($vpVal -ceq 's4u') { $vaultLogonType = 'S4U' }
+            elseif ($vpVal -ceq 'interactive') { $vaultLogonType = 'Interactive' }
+            else { throw "Unsupported windows-task-policy logon_type: $($vpDoc.logon_type)" }
+        }
+        $principal = $null
+        if ($vaultLogonType -ceq 'S4U') {
+            $bootTrigger = New-ScheduledTaskTrigger -AtStartup
+            $bootTrigger.Delay = 'PT15S'
+            $logonTrigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+            $logonTrigger.Delay = 'PT15S'
+            $trigger = @($bootTrigger, $logonTrigger)
+            $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U -RunLevel Limited
+        } else {
+            $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+            $trigger.Delay = 'PT15S'
+            $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
+        }
         $settings = New-ScheduledTaskSettingsSet `
             -AllowStartIfOnBatteries `
             -DontStopIfGoingOnBatteries `
@@ -1573,22 +1608,51 @@ exit `$_exitCode
         # runtime cutover; change the task definition only on an explicit opt-in.
         $existing = Get-SchedulingPolicyTask -Policy $policy
         if ($existing) {
-            $existingAction = $existing.Actions | Select-Object -First 1
-            $matchesDesired = $existingAction -and
-                $existingAction.Execute -eq $desiredTaskAction.Execute -and
-                $existingAction.Arguments -eq $desiredTaskAction.Arguments -and
-                $existingAction.WorkingDirectory -eq $desiredTaskAction.WorkingDirectory
-            if ($matchesDesired) {
-                Write-Ok "Scheduled task already correct ($TaskName, at logon, 15s delay) -- left registered as-is"
+            if ($disabled) {
+                Write-Ok "Scheduled task is disabled ($TaskName) -- startup hold preserved; skipping mode migration"
             } else {
-                Set-ScheduledTask -TaskName $TaskName -Action $desiredTaskAction -ErrorAction Stop | Out-Null
-                Write-Ok "Scheduled task updated ($TaskName, at logon, 15s delay)"
+                $existingAction = $existing.Actions | Select-Object -First 1
+                $existingLogon = if ($existing.Principal) { "$($existing.Principal.LogonType)" } else { '' }
+                $logonCurrent = (-not $existingLogon) -or ($existingLogon -eq $vaultLogonType)
+                $matchesDesired = $existingAction -and
+                    $existingAction.Execute -eq $desiredTaskAction.Execute -and
+                    $existingAction.Arguments -eq $desiredTaskAction.Arguments -and
+                    $existingAction.WorkingDirectory -eq $desiredTaskAction.WorkingDirectory -and
+                    $logonCurrent
+                if ($matchesDesired) {
+                    Write-Ok "Scheduled task already correct ($TaskName) -- left registered as-is"
+                } elseif (-not $logonCurrent) {
+                    try {
+                        Register-ScheduledTask -TaskName $TaskName `
+                            -Action $desiredTaskAction -Trigger $trigger -Settings $settings -Principal $principal `
+                            -Description 'agent-vault -- local KeePassXC-backed secret store.' -Force -ErrorAction Stop | Out-Null
+                        Write-Ok "Scheduled task updated ($TaskName, LogonType=$vaultLogonType, 15s delay)"
+                    } catch {
+                        if ($Action -eq 'schedule') { throw }
+                        Write-Warn "Scheduled task LogonType migration ($vaultLogonType) requires elevation; incumbent task preserved and runtime readiness continues: $($_.Exception.Message.Trim())"
+                    }
+                } else {
+                    Set-ScheduledTask -TaskName $TaskName -Action $desiredTaskAction -ErrorAction Stop | Out-Null
+                    Write-Ok "Scheduled task updated ($TaskName, at logon, 15s delay)"
+                }
             }
         } else {
-            Register-ScheduledTask -TaskName $TaskName `
-                -Action $desiredTaskAction -Trigger $trigger -Settings $settings `
-                -Description 'agent-vault -- local KeePassXC-backed secret store.' | Out-Null
-            Write-Ok "Scheduled task registered ($TaskName, at logon, 15s delay)"
+            if ($vaultLogonType -ceq 'S4U') {
+                try {
+                    Register-ScheduledTask -TaskName $TaskName `
+                        -Action $desiredTaskAction -Trigger $trigger -Settings $settings -Principal $principal `
+                        -Description 'agent-vault -- local KeePassXC-backed secret store.' -ErrorAction Stop | Out-Null
+                    Write-Ok "Scheduled task registered ($TaskName, S4U, 15s delay)"
+                } catch {
+                    if ($Action -eq 'schedule') { throw }
+                    Write-Warn "Scheduled task S4U registration requires elevation; runtime readiness continues: $($_.Exception.Message.Trim())"
+                }
+            } else {
+                Register-ScheduledTask -TaskName $TaskName `
+                    -Action $desiredTaskAction -Trigger $trigger -Settings $settings `
+                    -Description 'agent-vault -- local KeePassXC-backed secret store.' | Out-Null
+                Write-Ok "Scheduled task registered ($TaskName, at logon, 15s delay)"
+            }
         }
 
         if ($Action -ne 'schedule' -and -not $disabled) {

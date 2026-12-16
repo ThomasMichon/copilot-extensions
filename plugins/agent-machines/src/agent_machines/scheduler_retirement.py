@@ -719,7 +719,7 @@ def windows_definition_owned(
         and all(type(getattr(snapshot, name, None)) is int for name in _WINDOWS_INTEGER_FIELDS)
         and snapshot.action_count == snapshot.trigger_count == 1
         and (snapshot.execute or "").casefold() == "conhost.exe"
-        and snapshot.logon_type == "Interactive"
+        and snapshot.logon_type in ("Interactive", "S4U")
         and snapshot.run_level == "Limited"
         and bool(expected_user)
         and (snapshot.user_id or "").casefold() == (expected_user or "").casefold()

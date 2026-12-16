@@ -1876,8 +1876,7 @@ async def _settle_codespace_on_disconnect(
         # (resource-obligation-settlement item 2). Best-effort: needs the L2
         # token from L1; a no-token / degraded mirror never fails the disconnect.
         from . import lease as _lease
-        token = _lease.lease_token_for(name)
-        if coordination.mirror_disposition(name, "at-rest", token):
+        if _lease.mirror_disposition(name, "at-rest"):
             log.debug("Mirrored CodeSpace %s disposition -> at-rest on lease", name)
         return True
     return False

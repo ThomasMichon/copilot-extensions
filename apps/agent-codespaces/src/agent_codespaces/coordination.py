@@ -626,22 +626,37 @@ def acquire(
 
 
 def renew(
-    key: str, token: str, *, ttl: int | None = DEFAULT_L2_TTL, origin: str | None = None
+    key: str,
+    token: str,
+    *,
+    ttl: int | None = DEFAULT_L2_TTL,
+    disposition: str | None = None,
+    origin: str | None = None,
+    bookkeeping: bool = False,
 ) -> L2Result:
-    """Renew the L2 lease with its current fencing token; best-effort."""
+    """Renew the L2 lease with its current fencing token; best-effort.
+
+    ``bookkeeping`` degrades a context refusal to ``unavailable`` instead of
+    raising and skips the conflict-holder lookup, for callers riding on a
+    disconnect or release.
+    """
     if not token:
         return L2Result("unavailable", detail="no L2 token")
     args = ["lease", "renew", KIND, key, "--token", token]
     if ttl is not None:
         args += ["--ttl", str(ttl)]
+    if disposition:
+        args += ["--disposition", disposition]
     if origin:
         args += ["--origin", origin]
-    proc = _run(args)
+    proc = _bookkeeping_run(args) if bookkeeping else _run(args)
     if proc is None:
         return L2Result("unavailable")
     if proc.returncode == _EXIT_OK:
         return L2Result("ok", token=_parse_token(proc))
     if proc.returncode == _EXIT_CONFLICT:
+        if bookkeeping:
+            return L2Result("conflict", detail=(proc.stderr or "").strip())
         return _lease_conflict(key, proc, origin)
     return L2Result("unavailable", detail=(proc.stderr or "").strip())
 

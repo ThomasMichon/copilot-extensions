@@ -289,10 +289,12 @@ class AzLoginSource:
 
                 # Handle both "2024-01-15 12:00:00.000000" and ISO formats
                 dt_str = str(expires_on).replace(" ", "T")
-                if "+" not in dt_str and "Z" not in dt_str:
-                    dt_str += "+00:00"
+                if dt_str.endswith("Z"):
+                    dt_str = dt_str[:-1] + "+00:00"
                 dt = datetime.fromisoformat(dt_str)
-                return dt.replace(tzinfo=timezone.utc).timestamp() - _EXPIRY_SAFETY_MARGIN
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                return dt.timestamp() - _EXPIRY_SAFETY_MARGIN
             except (ValueError, TypeError):
                 log.warning("Could not parse token expiry: %s", expires_on)
 
