@@ -359,7 +359,8 @@ class SessionActivityTracker:
                         self.background_shells.pop(sh_id, None)
                 elif kind == "background_shell_started":
                     sh_id = data.get("shell_id")
-                    if isinstance(sh_id, str) and sh_id and sh_id not in self.detached_shells:
+                    if isinstance(sh_id, str) and sh_id:
+                        self.detached_shells.discard(sh_id)
                         self.background_shells[sh_id] = str(data.get("tool_call_id") or "")
                 elif kind == "background_shell_finished":
                     sh_id = data.get("shell_id")
@@ -531,15 +532,17 @@ class SessionActivityTracker:
                             "tool_call_id": tool_call_id,
                         })
                     launched = True
-                elif shell_id not in self.detached_shells and shell_id not in self.background_shells:
-                    self.background_shells[shell_id] = tool_call_id
-                    launched = True
-                    log.info("background shell started: %s", shell_id)
-                    self._emit("background_shell_started", {
-                        "shell_id": shell_id,
-                        "tool_call_id": tool_call_id,
-                        "active_background_shells": self.active_background_shells,
-                    })
+                else:
+                    self.detached_shells.discard(shell_id)
+                    if shell_id not in self.background_shells:
+                        self.background_shells[shell_id] = tool_call_id
+                        launched = True
+                        log.info("background shell started: %s", shell_id)
+                        self._emit("background_shell_started", {
+                            "shell_id": shell_id,
+                            "tool_call_id": tool_call_id,
+                            "active_background_shells": self.active_background_shells,
+                        })
                 break
         if launched:
             return

@@ -1530,6 +1530,28 @@ async def test_round9_cross_turn_late_input_permissions_stop_race_and_end_if_idl
     with pytest.raises(SessionBusyError):
         await f_ho.handoff_session(sid_ho, seed=False)
     assert {r.session_id for r in reg_ho.list_all()} == before_ids
+    # 18. Reusing a previously detached shellId for a new attached launch tracks it live AND on replay!
+    ev_reuse = EventLog()
+
+    def _rec_reuse(k: str, d: dict[str, Any]) -> None:
+        ev_reuse.append(k, d)
+
+    c_reuse = AcpClient(on_event=_rec_reuse)
+    _emit_settled_tool(
+        c_reuse, tool_call_id="r-det", title="bash",
+        raw_input={"command": "srv", "mode": "async", "detach": True, "shellId": "sh-reuse"},
+        output_text="Command started in background with shellId: sh-reuse",
+    )
+    assert c_reuse.active_background_shells == []
+    _emit_settled_tool(
+        c_reuse, tool_call_id="r-att", title="bash",
+        raw_input={"command": "build", "mode": "async", "shellId": "sh-reuse"},
+        output_text="Command started in background with shellId: sh-reuse",
+    )
+    assert c_reuse.active_background_shells == ["sh-reuse"]
+    c_reuse_replay = AcpClient()
+    restore_client_activity_from_event_log(c_reuse_replay, ev_reuse)
+    assert c_reuse_replay.active_background_shells == ["sh-reuse"]
     db_ho.close()
     db_13.close()
     db_p.close()
