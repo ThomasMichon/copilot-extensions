@@ -267,6 +267,7 @@ async def test_the_watch_reaps_orphans_and_starts_shutdown_on_a_hidden_exit(
     monkeypatch.setattr(host_shutdown, "ORPHAN_REAP_INTERVAL_S", 0.01)
     monkeypatch.setattr(host_shutdown, "is_child_subreaper", lambda: True)
     children = {4242, 7001}
+    monkeypatch.setattr(host_shutdown, "has_exited_child", lambda: 7001 in children)
     monkeypatch.setattr(host_shutdown, "list_children", lambda: set(children))
     reaped: list[int] = []
     killed: list[int] = []
