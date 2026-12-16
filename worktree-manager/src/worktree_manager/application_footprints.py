@@ -487,31 +487,32 @@ def _preflight(applications: tuple[Application, ...]) -> tuple[Any, str]:
     return installer, shell
 
 
-def _clamp_uv_cache_fn(process: Any) -> Callable[..., dict[str, str]] | None:
+def _clamp_slot_uv_cache(
+    process: Any, environment: dict[str, str], slot: Path, *, fallback_cache: Path, cwd: str,
+) -> dict[str, str]:
     clamp = getattr(process, "clamp_same_volume_uv_cache", None)
     if callable(clamp):
-        return cast(Callable[..., dict[str, str]], clamp)
-    health_path = Path(__file__).resolve().parents[3] / "libs" / "installer-engine" / "installer_engine_health.py"
-    if health_path.is_file():
-        import importlib.util
-
-        engine_dir = str(health_path.parent)
-        previous = sys.path[:]
-        try:
-            if engine_dir not in sys.path:
-                sys.path.insert(0, engine_dir)
-            spec = importlib.util.spec_from_file_location("_canonical_installer_engine_health", health_path)
-            if spec is not None and spec.loader is not None:
-                module = importlib.util.module_from_spec(spec)
-                spec.loader.exec_module(module)
-                loaded = getattr(module, "clamp_same_volume_uv_cache", None)
-                if callable(loaded):
-                    return cast(Callable[..., dict[str, str]], loaded)
-        except Exception:
-            return None
-        finally:
-            sys.path[:] = previous
-    return None
+        return cast(dict[str, str], clamp(
+            environment, slot, fallback_cache=fallback_cache, cwd=cwd,
+        ))
+    # Fallback for un-materialized dev checkouts whose local scripts/ copy predates clamping.
+    cache_keys = [key for key in environment if key.upper() == "UV_CACHE_DIR"]
+    if not cache_keys:
+        return environment
+    raw = environment.get("UV_CACHE_DIR", environment[cache_keys[-1]]).strip()
+    if os.name == "nt":
+        slot_drive = os.path.splitdrive(str(slot.resolve()))[0].lower()
+        cache_drive = os.path.splitdrive(str(Path(raw).resolve()) if raw else "")[0].lower() if raw else ""
+        if raw and slot_drive and cache_drive == slot_drive:
+            return environment
+        updated = {key: value for key, value in environment.items() if key.upper() != "UV_CACHE_DIR"}
+        updated["UV_CACHE_DIR"] = str(fallback_cache)
+        return updated
+    if not raw:
+        updated = dict(environment)
+        updated["UV_CACHE_DIR"] = str(fallback_cache)
+        return updated
+    return environment
 
 
 def install(
@@ -585,9 +586,10 @@ def install(
                     }
                 }
                 environment["UV_NO_CACHE"] = "0"
-                clamp = _clamp_uv_cache_fn(process)
-                if clamp is not None:
-                    environment = clamp(environment, application.slot, cwd=str(child_cwd))
+                environment = _clamp_slot_uv_cache(
+                    process, environment, application.slot,
+                    fallback_cache=application.root / "cache" / "uv", cwd=str(child_cwd),
+                )
                 environment.update(roots)
                 environment.update(participant_environment())
                 if not staging:

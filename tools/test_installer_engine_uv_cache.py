@@ -175,6 +175,10 @@ def test_clamp_overrides_posix_cross_filesystem_and_whitespace_cache(
     assert blank["UV_CACHE_DIR"] == expected
 
     monkeypatch.setattr(
+        "installer_engine_health._target_existing_stat_dev",
+        lambda path: 20 if str(path).startswith("/mnt/other") else 10,
+    )
+    monkeypatch.setattr(
         "installer_engine_health._nearest_existing_stat_dev",
         lambda path: 20 if str(path).startswith("/mnt/other") else 10,
     )
@@ -187,6 +191,66 @@ def test_clamp_overrides_posix_cross_filesystem_and_whitespace_cache(
         {"UV_CACHE_DIR": "/home/alice/.cache/uv"}, slot, is_windows=False, cwd="/home/alice",
     )
     assert same["UV_CACHE_DIR"] == "/home/alice/.cache/uv"
+
+    # Unset UV_CACHE_DIR on POSIX when default HOME/.cache/uv is on another filesystem.
+    unset_cross = clamp_same_volume_uv_cache(
+        {"HOME": "/mnt/other/home"},
+        "/tmp/tools-0/bin/python",
+        fallback_cache="/tmp/uv-cache",
+        is_windows=False,
+        cwd="/tmp",
+    )
+    assert unset_cross["UV_CACHE_DIR"] == "/tmp/uv-cache"
+
+    # Explicit fallback_cache is used for temporary venvs outside a versions/ layout.
+    temp_cross = clamp_same_volume_uv_cache(
+        {"UV_CACHE_DIR": "/mnt/other/uv-cache"},
+        "/tmp/tools-0/bin/python",
+        fallback_cache="/tmp/uv-cache",
+        is_windows=False,
+        cwd="/tmp",
+    )
+    assert temp_cross["UV_CACHE_DIR"] == "/tmp/uv-cache"
+
+
+def test_source_build_tool_tree_allows_hardlinks_and_eligibility_accepts_disabled_no_cache(
+    tmp_path: Path,
+) -> None:
+    import os
+    import time
+    from types import SimpleNamespace
+    import installer_source_build as source_build
+    from installer_wheel_inputs import WheelError
+
+    cache_file = tmp_path / "cached.py"
+    cache_file.write_text("VALUE = 1\n", encoding="utf-8")
+    tool_dir = tmp_path / "tools-purelib"
+    tool_dir.mkdir()
+    linked_tool = tool_dir / "pkg.py"
+    os.link(cache_file, linked_tool)
+    assert linked_tool.stat().st_nlink > 1
+
+    deadline = time.monotonic() + 30
+    tree = source_build._tool_tree(tool_dir, deadline)
+    assert "pkg.py" in tree
+    with pytest.raises(WheelError):
+        source_build._tree(tool_dir, deadline, installed=False)
+
+    uv_cfg = tmp_path / "uv.toml"
+    uv_cfg.write_text("", encoding="utf-8")
+    ok_inputs = SimpleNamespace(
+        packages=(),
+        transaction=SimpleNamespace(environment={"UV_NO_CACHE": "0", "UV_CONFIG_FILE": str(uv_cfg)}),
+    )
+    _manifests, reason = source_build._eligibility(ok_inputs)  # type: ignore[arg-type]
+    assert reason is None
+
+    blocked_inputs = SimpleNamespace(
+        packages=(),
+        transaction=SimpleNamespace(environment={"UV_NO_CACHE": "1", "UV_CONFIG_FILE": str(uv_cfg)}),
+    )
+    _manifests, blocked_reason = source_build._eligibility(blocked_inputs)  # type: ignore[arg-type]
+    assert blocked_reason == "custom-build-environment"
 
 
 def test_application_staging_environment_neutralizes_no_cache_and_link_mode(

@@ -72,3 +72,46 @@ def run_interpreter(
         [str(python), *arguments], executable=executable, input=input_text,
         capture_output=True, text=True, env=environment, **execution_options(deadline),
     )
+
+
+def clamp_toolchain_uv_cache(
+    env: dict[str, str], target: Path, *, fallback_cache: Path,
+) -> dict[str, str]:
+    """Keep UV_CACHE_DIR on the staging venv's volume/filesystem for hardlinking."""
+    if os.name == "nt":
+        target_drive = os.path.splitdrive(str(target.resolve()))[0].lower()
+        if not target_drive:
+            return env
+        cache_keys = [key for key in env if key.upper() == "UV_CACHE_DIR"]
+        if not cache_keys:
+            local = next((val for key, val in env.items() if key.upper() == "LOCALAPPDATA"), "").strip()
+            local_drive = os.path.splitdrive(str(Path(local).resolve()))[0].lower() if local else ""
+            if local_drive and local_drive != target_drive:
+                return {**env, "UV_CACHE_DIR": str(fallback_cache)}
+            return env
+        raw = env.get("UV_CACHE_DIR", env[cache_keys[-1]]).strip()
+        cache_drive = os.path.splitdrive(str(Path(raw).resolve()))[0].lower() if raw else ""
+        if raw and cache_drive == target_drive:
+            return env
+        updated = {key: value for key, value in env.items() if key.upper() != "UV_CACHE_DIR"}
+        updated["UV_CACHE_DIR"] = str(fallback_cache)
+        return updated
+    target_dir = target.parent
+    target_dev = next((os.stat(p).st_dev for p in (target_dir, *target_dir.parents) if p.exists()), None)
+    if target_dev is None:
+        return env
+    posix_raw = env.get("UV_CACHE_DIR")
+    if posix_raw is None:
+        default_base = env.get("XDG_CACHE_HOME", "").strip()
+        home = env.get("HOME", "").strip()
+        probe = Path(default_base) / "uv" if default_base else (Path(home) / ".cache" / "uv" if home else None)
+    elif not posix_raw.strip():
+        return {**env, "UV_CACHE_DIR": str(fallback_cache)}
+    else:
+        probe = Path(posix_raw)
+    if probe is None:
+        return env
+    cache_dev = next((os.stat(p).st_dev for p in (probe, *probe.parents) if p.exists()), None)
+    if cache_dev is not None and cache_dev != target_dev:
+        return {**env, "UV_CACHE_DIR": str(fallback_cache)}
+    return env

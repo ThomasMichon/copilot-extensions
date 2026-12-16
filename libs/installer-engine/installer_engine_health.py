@@ -7,11 +7,14 @@ import json
 import os
 from pathlib import Path, PurePosixPath, PureWindowsPath
 import subprocess
+from typing import TYPE_CHECKING
 
 from installer_dependency_policy import DependencyPolicyError, _native_retained_path
-from installer_source_build import SourceWheelInputs
 from installer_wheel_inputs import WheelDeadlineError, WheelError, _ordinary
 from installer_wheel_snapshot import WheelInstallInputs, WheelReuseInputs, _digest, _open, _unchanged
+
+if TYPE_CHECKING:
+    from installer_source_build import SourceWheelInputs
 
 
 _ORDERED_WHEEL_MEMBER_CHECK = """
@@ -149,6 +152,36 @@ def _nearest_existing_stat_dev(path: PurePosixPath | Path) -> int | None:
     return None
 
 
+def _target_existing_stat_dev(path: PurePosixPath | Path) -> int | None:
+    """Measure the destination directory's filesystem, never a symlinked venv interpreter."""
+    if os.name == "nt":
+        return None
+    import stat as _stat
+
+    candidate_path = Path(str(path))
+    for candidate in (candidate_path, *candidate_path.parents):
+        try:
+            info = candidate.lstat()
+        except OSError:
+            continue
+        if _stat.S_ISDIR(info.st_mode):
+            return info.st_dev
+        if candidate.parent != candidate:
+            continue
+        return info.st_dev
+    return None
+
+
+def _posix_default_uv_cache(env: dict[str, str]) -> PurePosixPath | None:
+    xdg = env.get("XDG_CACHE_HOME", "").strip()
+    if xdg:
+        return PurePosixPath(xdg) / "uv"
+    home = env.get("HOME", "").strip()
+    if home:
+        return PurePosixPath(home) / ".cache" / "uv"
+    return None
+
+
 def _resolve_windows_reparse_target(raw: str, *, cwd: str) -> str:
     """Resolve an existing Windows junction/symlink ancestor when running on Windows."""
     cleaned = _strip_windows_extended_prefix(raw)
@@ -179,13 +212,33 @@ def clamp_same_volume_uv_cache(
     windows = (os.name == "nt") if is_windows is None else is_windows
     base_cwd = os.getcwd() if cwd is None else cwd
     if not windows:
-        if "UV_CACHE_DIR" not in env:
-            return env
-        raw_cache = env.get("UV_CACHE_DIR", "")
         chosen = (
             str(fallback_cache) if fallback_cache is not None
             else _slot_fallback_uv_cache(target, windows=False)
         )
+        target_path = PurePosixPath(str(target))
+        if not target_path.is_absolute():
+            target_path = PurePosixPath(base_cwd) / target_path
+        if "UV_CACHE_DIR" not in env:
+            default_cache = _posix_default_uv_cache(env)
+            if default_cache is None or chosen is None:
+                return env
+            if not default_cache.is_absolute():
+                default_cache = PurePosixPath(base_cwd) / default_cache
+            target_dev = _target_existing_stat_dev(target_path)
+            default_dev = _nearest_existing_stat_dev(default_cache)
+            if target_dev is None or default_dev is None or default_dev == target_dev:
+                return env
+            chosen_path = PurePosixPath(chosen)
+            if not chosen_path.is_absolute():
+                chosen_path = PurePosixPath(base_cwd) / chosen_path
+            chosen_dev = _target_existing_stat_dev(chosen_path)
+            if chosen_dev is None or chosen_dev == target_dev:
+                updated = dict(env)
+                updated["UV_CACHE_DIR"] = chosen
+                return updated
+            return env
+        raw_cache = env.get("UV_CACHE_DIR", "")
         if not raw_cache.strip():
             updated = dict(env)
             if chosen is not None:
@@ -193,13 +246,10 @@ def clamp_same_volume_uv_cache(
             else:
                 updated.pop("UV_CACHE_DIR", None)
             return updated
-        target_path = PurePosixPath(str(target))
-        if not target_path.is_absolute():
-            target_path = PurePosixPath(base_cwd) / target_path
         cache_path = PurePosixPath(raw_cache)
         if not cache_path.is_absolute():
             cache_path = PurePosixPath(base_cwd) / cache_path
-        target_dev = _nearest_existing_stat_dev(target_path)
+        target_dev = _target_existing_stat_dev(target_path)
         cache_dev = _nearest_existing_stat_dev(cache_path)
         if target_dev is None or cache_dev is None or cache_dev == target_dev:
             return env
@@ -208,7 +258,7 @@ def clamp_same_volume_uv_cache(
             chosen_path = PurePosixPath(chosen)
             if not chosen_path.is_absolute():
                 chosen_path = PurePosixPath(base_cwd) / chosen_path
-            chosen_dev = _nearest_existing_stat_dev(chosen_path)
+            chosen_dev = _target_existing_stat_dev(chosen_path)
             if chosen_dev is None or chosen_dev == target_dev:
                 updated["UV_CACHE_DIR"] = chosen
             else:

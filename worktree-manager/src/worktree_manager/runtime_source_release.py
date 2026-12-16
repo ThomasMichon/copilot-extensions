@@ -106,9 +106,12 @@ def _preparation_python(
             key: value for key, value in environment.items()
             if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
         }
+        install_env["UV_NO_CACHE"] = "0"
         clamp = getattr(engine, "clamp_same_volume_uv_cache", None)
         if callable(clamp):
-            install_env = clamp(install_env, python, cwd=str(root))
+            install_env = clamp(
+                install_env, python, fallback_cache=root / "uv-cache", cwd=str(root),
+            )
         with engine.retain_uv_install(
             uv, ["--python", str(python), "--link-mode", "hardlink", "packaging>=25"],
             env=install_env, cwd=root, deadline=deadline,

@@ -312,6 +312,7 @@ def retained_input_graph(
         key: value for key, value in os.environ.items()
         if key.upper() not in ("PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV", "UV_NO_CACHE", "UV_LINK_MODE")
     }
+    environment["UV_NO_CACHE"] = "0"
     from installer_engine_health import clamp_same_volume_uv_cache, resolve_uv_working_directory
     retention_cwd = resolve_uv_working_directory(inputs.plugin.resolve(), environment)
     environment = clamp_same_volume_uv_cache(environment, python, cwd=retention_cwd)
@@ -465,14 +466,15 @@ def _source_progress(deadline: float | _SourceProgress) -> None:
 
 
 def _digest_file(
-    path: Path, limit: int, deadline: float | _SourceProgress, *, before: os.stat_result | None = None,
+    path: Path, limit: int, deadline: float | _SourceProgress, *,
+    before: os.stat_result | None = None, allow_hardlinks: bool = False,
 ) -> str:
     if before is None:
-        before = _ordinary(path)
+        before = _ordinary(path, allow_hardlinks=allow_hardlinks)
     with _open(path) as stream:
-        opened = _unchanged(path, before, stream)
+        opened = _unchanged(path, before, stream, allow_hardlinks=allow_hardlinks)
         digest, _size = _digest(stream, limit, _source_deadline(deadline))
-        _unchanged(path, before, stream, opened=opened)
+        _unchanged(path, before, stream, opened=opened, allow_hardlinks=allow_hardlinks)
     return digest
 
 
@@ -530,7 +532,7 @@ def _tree(
                 not installed and _ignored_source(relative, excluded)
             ):
                 continue
-            info = _ordinary(path)
+            info = _ordinary(path, allow_hardlinks=installed)
             if len(files) >= _MAX_SOURCE_FILES or info.st_size > _MAX_SOURCE_BYTES - total:
                 raise WheelError("source wheel input tree exceeds its byte or file budget")
             files.append((path, relative, info))
@@ -542,7 +544,7 @@ def _tree(
         digest = (
             _manifest_digest(path, info.st_size, deadline, before=info)
             if not installed and relative == Path("pyproject.toml")
-            else _digest_file(path, info.st_size, deadline, before=info)
+            else _digest_file(path, info.st_size, deadline, before=info, allow_hardlinks=installed)
         )
         return relative.as_posix(), (digest, stat.S_IMODE(info.st_mode))
 
@@ -580,10 +582,14 @@ def _eligibility(inputs: FrozenInputs) -> tuple[list[dict[str, Any]], str | None
     if any(
         name.upper().startswith(("UV_BUILD_", "UV_NO_BUILD", "UV_NO_BINARY", "UV_CONFIG_SETTINGS"))
         or name.upper() in {
-            "UV_CONSTRAINT", "UV_OVERRIDE", "UV_REQUIREMENT", "UV_NO_CACHE",
+            "UV_CONSTRAINT", "UV_OVERRIDE", "UV_REQUIREMENT",
             "UV_REFRESH", "UV_REFRESH_PACKAGE", "UV_REINSTALL", "UV_REINSTALL_PACKAGE",
         }
-        for name in environment
+        or (
+            name.upper() == "UV_NO_CACHE"
+            and value.strip().lower() not in ("", "0", "false", "no", "off")
+        )
+        for name, value in environment.items()
     ):
         return [], "custom-build-environment"
     config = tomllib.loads(Path(environment["UV_CONFIG_FILE"]).read_text(encoding="utf-8"))
@@ -816,12 +822,15 @@ def retained_source_wheels(
             )
             python = tooling / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
             from installer_engine_health import clamp_same_volume_uv_cache
+            tools_env = {
+                key: value for key, value in transaction.environment.items()
+                if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
+            }
+            tools_env["UV_NO_CACHE"] = "0"
             tools_env = clamp_same_volume_uv_cache(
-                {
-                    key: value for key, value in transaction.environment.items()
-                    if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
-                },
+                tools_env,
                 python,
+                fallback_cache=workspace / "uv-cache",
                 cwd=str(transaction.cwd) if transaction.cwd is not None else None,
             )
             with retain_uv_install(

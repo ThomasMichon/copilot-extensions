@@ -81,6 +81,7 @@ else:
     from seasoned_uv import DependencyPolicyError, run_uv_install
 from installer_dependency_policy import retain_uv_install  # noqa: E402
 from build_toolchain_queries import (  # noqa: E402
+    clamp_toolchain_uv_cache as _clamp_toolchain_uv_cache,
     execution_options as _execution_options, query_versions, run_interpreter,
     remaining_timeout as _remaining_timeout,
 )
@@ -739,9 +740,11 @@ def resolve_toolchain_lock(
                 key: value for key, value in sanitized_env.items()
                 if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
             }
+            install_env["UV_NO_CACHE"] = "0"
             install_env["UV_CONFIG_FILE"] = str(index_config_path)
-            from installer_engine_health import clamp_same_volume_uv_cache
-            install_env = clamp_same_volume_uv_cache(install_env, staging_venv_python)
+            install_env = _clamp_toolchain_uv_cache(
+                install_env, staging_venv_python, fallback_cache=target_dir.parent / ".uv-cache",
+            )
             install = _seasoned_install(
                 [
                     *(["--only-binary", ":all:"] if public else []),
