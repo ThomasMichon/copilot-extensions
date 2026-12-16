@@ -969,5 +969,5 @@ def main(
 
 
 if __name__ == "__main__":
-    from ._process_entry import run as _process_entry
-    raise SystemExit(_process_entry(main))
+    from ._process_entry import main as _process_entry_main
+    raise SystemExit(_process_entry_main())

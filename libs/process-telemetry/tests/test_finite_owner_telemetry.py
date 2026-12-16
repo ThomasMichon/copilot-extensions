@@ -146,6 +146,32 @@ def test_pr_activity_projection_has_no_identity_fields() -> None:
     }
 
 
+def test_pull_requests_schema_registered_and_projects_closed_actions() -> None:
+    assert SOURCES["agent-pull-requests"] == ("pull_requests.lifecycle.v1",)
+    owner = SinkSlot().configure_commands(source="agent-pull-requests")
+    assert owner.source_schema == "pull_requests.lifecycle.v1"
+
+    offered, project = for_schema("pull_requests.lifecycle.v1")
+    event = {
+        "kind": "pr", "action": "wait", "outcome": "success", "reason": "none",
+        "duration_ms": 250, "repo": "example/alpha", "number": 99,
+        "title": "sensitive title", "url": "https://example.test/pull/99",
+    }
+    assert project(offered(event)) == {
+        "kind": "pr", "action": "wait", "outcome": "success", "reason": "none",
+        "duration_ms": 250,
+    }
+
+    with pytest.raises(ValueError):
+        project(offered({
+            "kind": "pr", "action": "unknown_verb", "outcome": "success", "reason": "none",
+        }))
+    with pytest.raises(ValueError):
+        project(offered({
+            "kind": "stage", "stage": "claim", "outcome": "success", "reason": "none",
+        }))
+
+
 def test_hook_journal_reports_an_earlier_run_that_never_finished(tmp_path: Path) -> None:
     journal = tmp_path / "journal"
     first = hook_journal.HookRun.begin(journal, "agent-worktrees", "sessionStart")

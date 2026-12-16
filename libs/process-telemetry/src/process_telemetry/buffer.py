@@ -144,8 +144,8 @@ class BufferedSink:
                 target=self._run, name="diagnostic-telemetry", daemon=True,
             )
             self._thread = thread
-            thread.start()
             self._started = True
+        thread.start()
         return self
 
     def __call__(self, event: dict[str, Any]) -> None:
@@ -224,11 +224,14 @@ class BufferedSink:
             except Exception:
                 next(self._counts["sink_failed"])
         while not self._closed:
-            with self._lock:
-                batch = [
-                    self._queue.popleft()
-                    for _ in range(min(self._batch_size, len(self._queue)))
-                ]
+            if self._queue:
+                with self._lock:
+                    batch = [
+                        self._queue.popleft()
+                        for _ in range(min(self._batch_size, len(self._queue)))
+                    ]
+            else:
+                batch = []
             if self._batch_sink and batch and not self._closed:
                 try:
                     cast(Callable[[list[dict[str, Any]]], None], self._sink)(batch)
@@ -254,9 +257,10 @@ class BufferedSink:
                     self._on_iteration()
                 except Exception:
                     next(self._counts["sink_failed"])
-            with self._lock:
-                if not self._queue:
-                    self._idle = True
+            if not self._idle:
+                with self._lock:
+                    if not self._queue:
+                        self._idle = True
             self._stop.wait(0.025)
         with self._lock:
             while self._queue:
