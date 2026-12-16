@@ -26,7 +26,7 @@ SCHEMA = 1
 _ERROR_MAX = 200
 
 
-def _core():
+def _core() -> Any:
     from . import __main__ as core
 
     return core
@@ -69,7 +69,7 @@ def read_current_attention(client: Any, refs: list[str]) -> list[dict[str, Any]]
 
 def _cmd_attention(args: argparse.Namespace) -> None:
     core = _core()
-    client = core._get_client(ensure=False)
+    client = core._get_client()
     entries = read_current_attention(client, list(args.sessions))
     if args.json:
         core._json_out({"schema": SCHEMA, "sessions": entries})
@@ -84,7 +84,7 @@ def _cmd_attention(args: argparse.Namespace) -> None:
         print(f"  {entry['ref']} [{entry.get('registry')} {entry.get('session_id')}]: {reason}{late}{detail}")
 
 
-def register_attention_commands(sub: argparse._SubParsersAction) -> None:
+def register_attention_commands(sub: argparse._SubParsersAction[Any]) -> None:
     p = sub.add_parser(
         "attention",
         help="Each session's current attention reason (input/permission/policy required, failed, ...), "

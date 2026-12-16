@@ -118,7 +118,7 @@ def test_real_cli_client_contract_and_parent_router_reach_metadata_read(
                 return reply.json()
 
     def get_client(*, ensure: bool = True) -> Provider:
-        assert ensure is False
+        assert ensure is True
         return Provider()
 
     monkeypatch.setattr(cli, "_get_client", get_client)

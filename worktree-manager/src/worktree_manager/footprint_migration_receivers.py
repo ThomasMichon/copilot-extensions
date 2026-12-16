@@ -1,24 +1,9 @@
-"""The real step receivers ``footprint migrate`` drives.
+"""Step receivers for ``footprint migrate`` (stage, quiesce, switch, rollback, keep, resume, restore_deferred).
 
-Stage prepares the app footprint, either from an explicit prepared footprint or
-by acquiring a source and preparing it, and stages every installed application
-into ``apps/``. Quiesce stops each running service through its global
-launcher's declared stop verb; other holders are named operator steps that the
-drain waits for. Switch snapshots the launchers, activates the staged
-applications (setup rewrites the launchers, and Manager activation retires the
-outgoing Manager daemon) and starts the stopped services through the incoming
-launchers. Activation defers dispatch supervisors and the Bridge daemon, which
-undoing a failed switch could not stop, and stage refuses a footprint whose
-applications would not defer them. A rollback restores the launchers the
-applied migration recorded, ensures the legacy Manager daemon, retires the
-app-footprint one and starts the services, plus any a kept failure of that
-migration left stopped. Undo after a
-failed switch stops what the switch started and puts the outgoing launchers back
-while the incoming side is still selected, so a failure there keeps the incoming
-footprint whole; once the selector is back, the Manager daemon is handed back
-under that selection and resume restarts services. A failed stop reports the
-stops it confirmed. Starting services always tries every one and reports every
-failure together, so one failing service never leaves the others stopped.
+Stage prepares/stages ``apps/``; quiesce stops running services; switch snapshots
+launchers, activates apps, and starts services; undo/rollback restore outgoing
+launchers and services; restore_deferred starts restore-only services after
+maintenance releases.
 """
 
 from __future__ import annotations
@@ -52,8 +37,8 @@ SERVICE_TIMEOUT_S = 300.0
 _NOT_RUNNING = {"agent-vault": 1}
 _TIMED_OUT, _UNLAUNCHABLE = 124, 127
 DEFERRED = (
-    "activation started no dispatch supervisor or Bridge daemon: start the supervisor again "
-    "after the migration; the Bridge daemon starts on its first use"
+    "activation started no dispatch supervisor: start the supervisor again "
+    "after the migration; agent-bridge is restored on completion or resume"
 )
 
 Runner = Callable[[Sequence[str], Mapping[str, str], float, Path], int]
@@ -317,15 +302,12 @@ class ReceiverSteps:
         self.service_timeout = service_timeout
         self.stage_deadline = stage_deadline
         self.apps: list[AppPlan] = []
-        # Every stop quiesce confirmed, plus the one whose outcome a failure left unknown.
         self.stopped: list[str] = []
-        # Global options a service's lifecycle verbs carry (the vault's configuration root).
         self.service_options: dict[str, tuple[str, ...]] = {}
         self.retired: list[dict[str, Any]] = []
-        # Services an earlier kept failure left down; a rollback's switch, and a keep
-        # after it, start them beside the ones quiesce stopped.
         self.owed: list[str] = []
         self.started: list[str] = []
+        self._incoming_start_blocked: bool = False
         self.activated = False
         self.activation_failed = False
         self.incoming_snapshot: Path | None = None
@@ -455,6 +437,7 @@ class ReceiverSteps:
 
     def _verb(
         self, context: Context, app: str, verb: tuple[str, ...], *, side: str | None = None,
+        extra_env: Mapping[str, str] | None = None, admit_maintenance: bool = True,
     ) -> int:
         if side is not None:
             path, pin_root = services.side_launcher(context.home, app, side)
@@ -466,10 +449,11 @@ class ReceiverSteps:
             env = services.scrubbed_environment()
         if path is None:
             raise RuntimeError(f"{app}: no launcher for '{' '.join(verb)}'")
+        if extra_env:
+            env = {**env, **extra_env}
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
-        maintenance = getattr(context, "maintenance", None)
+        maintenance = getattr(context, "maintenance", None) if admit_maintenance else None
         token = maintenance.token if maintenance is not None else None
-        # The token goes only into this child's environment: never argv, never the log.
         return self.runner(
             services.launcher_argv(path, verb),
             lifecycle.admitted_environment(env, token),
@@ -491,7 +475,7 @@ class ReceiverSteps:
         app whose stop did not run.
         """
         done: list[str] = []
-        order = [service.app for service in services.SERVICES]
+        order = services.service_order()
         for app in sorted(set(apps), key=order.index, reverse=True):
             verb = services.service(app).stop
             if attempted is not None:
@@ -568,20 +552,22 @@ class ReceiverSteps:
 
     def _attempt_start(
         self, context: Context, apps: Sequence[str], *, side: str | None = None,
+        admit_maintenance: bool = True,
     ) -> tuple[list[str], list[str], list[str]]:
         """Start every app, continuing past failures: ``(started, failures, advice)``."""
         done: list[str] = []
         failures: list[str] = []
         advice: list[str] = []
-        order = [service.app for service in services.SERVICES]
+        order = services.service_order()
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
+            entry = services.service(app)
             options = self.service_options.get(app, ())
-            verb = (*options, *services.service(app).start)
+            verb = (*options, *entry.start)
             offset = log.stat().st_size if log.is_file() else 0
             try:
-                code = self._verb(context, app, verb, side=side)
+                code = self._verb(context, app, verb, side=side, admit_maintenance=admit_maintenance)
             except Exception as error:  # noqa: BLE001 - every later service still starts
                 failures.append(f"{app} start failed: {_failure(error)}")
                 continue
@@ -596,6 +582,15 @@ class ReceiverSteps:
                         continue
                 failures.append(f"{app} start exited {code}")
                 continue
+            if entry.verify:
+                vcode = self._verb(
+                    context, app, (*options, *entry.verify), side=side,
+                    extra_env=dict(entry.verify_env), admit_maintenance=admit_maintenance,
+                )
+                if vcode != 0:
+                    self.started.pop()
+                    failures.append(f"{app} readiness check exited {vcode}")
+                    continue
             done.append(app)
         return done, failures, advice
 
@@ -707,7 +702,7 @@ class ReceiverSteps:
         folder = self._snapshot_dir(home, context.migration_id)
         # An earlier kept failure may have left services down; its journal names them,
         # and this switch (or a keep after it) owes them a start too.
-        known = {service.app for service in services.SERVICES}
+        known = set(services.service_order())
         self.owed = [
             app for app in states.owed_starts(
                 home, forward=context.direction == FORWARD, current=context.migration_id,
@@ -901,12 +896,14 @@ class ReceiverSteps:
                     context.home, record, self.incoming_snapshot,
                 )
             except Exception as error:  # noqa: BLE001 - nothing may start on mixed launchers
+                self._incoming_start_blocked = True
                 raise StepFailed(
                     [_failure(error), "services not started: the incoming launchers could "
                      "not be restored"], result,
                 ) from error
         problems = self._unqualified(context)
         if problems:
+            self._incoming_start_blocked = True
             result["started"] = []
             result["unqualified"] = problems
             recovery = "--rollback" if context.direction == FORWARD else "--apply"
@@ -970,6 +967,15 @@ class ReceiverSteps:
         if failures:
             raise StepFailed(failures, result)
         return result
+
+    def restore_deferred(self, context: Context, *, outgoing: bool) -> dict[str, Any]:
+        """Start restore-only services after maintenance releases."""
+        if not outgoing and getattr(self, "_incoming_start_blocked", False):
+            return {"started": [], "failures": [], "notes": ["deferred services left stopped: incoming footprint did not qualify"]}
+        side = self._side(context, outgoing=outgoing)
+        apps = services.restore_on_complete(context.home, self.apps, side=side, already=())
+        started, failures, advice = self._attempt_start(context, apps, side=side, admit_maintenance=False)
+        return {"started": started, "failures": failures, "notes": advice}
 
     def verify(self, context: Context) -> list[dict[str, Any]]:
         home = context.home

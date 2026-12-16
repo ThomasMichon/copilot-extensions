@@ -805,8 +805,8 @@ def test_source_cli_negotiates_and_reads_real_inventory_without_native_execution
             "_get_client",
             lambda **kwargs: (
                 bridge
-                if kwargs == {"ensure": False}
-                else pytest.fail("listing ensured the service")
+                if kwargs.get("ensure", True) is True
+                else pytest.fail("listing skipped default ensure")
             ),
         )
         argv = [

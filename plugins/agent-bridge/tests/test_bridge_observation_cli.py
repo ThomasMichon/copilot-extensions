@@ -126,7 +126,7 @@ def client_for(
         client.resolve_remote_live_session = registration
 
     def get_client(**kwargs: Any) -> SimpleNamespace:
-        assert kwargs == {"ensure": False}
+        assert kwargs == {}
         return client
 
     monkeypatch.setattr(cli, "_get_client", get_client)
@@ -1017,7 +1017,7 @@ def test_bridge_wait_shares_deadline_with_real_http_and_protocol_requests(
     monkeypatch.setattr(bridge, "resolve_bridge", client.resolve_bridge)
 
     def get_client(**kwargs: Any) -> BridgeClient:
-        assert kwargs == {"ensure": False}
+        assert kwargs == {}
         if phase == "client":
             bridge.assert_client_supported()
         return bridge

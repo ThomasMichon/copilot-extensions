@@ -459,11 +459,13 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
     """
     stopped = [app for entry in _step_results(result, "quiesce") for app in entry.get("stopped", ())]
     started = [
-        app for name in ("switch", "keep", "resume") for entry in _step_results(result, name)
+        app for name in ("switch", "keep", "resume", "restore-deferred")
+        for entry in _step_results(result, name)
         for app in entry.get("started", ())
     ]
     notes = sorted({
-        note for name in ("quiesce", "switch") for entry in _step_results(result, name)
+        note for name in ("quiesce", "switch", "restore-deferred")
+        for entry in _step_results(result, name)
         for note in entry.get("notes", ())
     })
     waiting = [
@@ -499,6 +501,11 @@ def summarize(result: dict[str, Any], selector: str | None = None) -> dict[str, 
         advice.append("nothing changed: resolve the refusals, then retry")
     elif not result.get("uncertain"):
         advice.append(_failed_advice(result, selector))
+    if result.get("restoreError"):
+        advice.append(
+            f"deferred service restoration failed ({result['restoreError']}): "
+            "start the affected service manually (e.g. 'agent-bridge service start')"
+        )
     return {
         "stopped": stopped, "started": started, "operatorSteps": waiting,
         "notes": notes, "advice": advice,

@@ -603,7 +603,7 @@ def test_remote_cli_observation_pins_host_owner_and_rechecks_registration(
     results: list[dict[str, Any]] = []
 
     def get_client(**kwargs: Any) -> Any:
-        assert kwargs == {"ensure": False}
+        assert kwargs == {}
         return client
 
     core = SimpleNamespace(
@@ -1033,7 +1033,7 @@ def test_bridge_send_adapter_pins_native_owner_and_never_uses_legacy_selection(
     client = SimpleNamespace(resolve_bridge=resolve, submit_managed_message=accept)
 
     def get_client(**options: Any) -> Any:
-        assert options == {"ensure": False, "propagate_errors": True}
+        assert options == {"propagate_errors": True}
         return client
 
     core = SimpleNamespace(

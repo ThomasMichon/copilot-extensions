@@ -86,7 +86,7 @@ def _cmd(args: argparse.Namespace) -> None:
     if args.reconcile != bool(args.consumer_incarnation):
         raise SystemExit("--reconcile and --consumer-incarnation must be supplied together")
     try:
-        result = execute(core._get_client(ensure=False), args)
+        result = execute(core._get_client(), args)
     except (BridgeClientError, BridgeConnectionError, OSError) as exc:
         print(
             json.dumps(

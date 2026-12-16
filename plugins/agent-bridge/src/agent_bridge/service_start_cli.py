@@ -496,7 +496,7 @@ def _cmd_status(args: argparse.Namespace) -> None:
     if getattr(args, "full", False):
         print("[FAIL] status --full requires a session ID", file=sys.stderr)
         sys.exit(2)
-    client = core._get_client(ensure=False)
+    client = core._get_client(ensure=not getattr(args, "_service_status_probe", False))
     base = getattr(client, "_base", "")
     try:
         info = client.health()
@@ -512,10 +512,8 @@ def _cmd_status(args: argparse.Namespace) -> None:
         raise
     except Exception as exc:
         suffix = f" at {base}" if base else ""
-        if getattr(args, "json", False):
-            print(f"[FAIL] agent-bridge is not responding{suffix}: {exc}", file=sys.stderr)
-        else:
-            print(f"[FAIL] agent-bridge is not responding{suffix}")
+        detail = f": {exc}" if (getattr(args, "json", False) or not base) else ""
+        print(f"[FAIL] agent-bridge is not responding{suffix}{detail}", file=sys.stderr)
         sys.exit(1)
 
 
@@ -532,7 +530,7 @@ def _cmd_session_status(args: argparse.Namespace) -> None:
     from .client import BridgeClientError
 
     core = _core()
-    client = core._get_client(ensure=False)
+    client = core._get_client()
     sid = args.session_id
     try:
         if getattr(args, "full", False):
@@ -680,7 +678,7 @@ def _cmd_remote(args: argparse.Namespace) -> None:
     from .client import BridgeClientError, BridgeConnectionError
 
     core = _core()
-    client = core._get_client(ensure=False)
+    client = core._get_client()
     try:
         if args.remote_action == "status":
             result = client.get_remote_session_status(

@@ -28,7 +28,7 @@ def recording_client(calls: list[dict[str, Any]], result: dict[str, Any]) -> Sim
         ["list", "-p", "demo", "--json"],
     ],
 )
-def test_list_json_keeps_explicit_project_and_does_not_ensure(
+def test_list_json_keeps_explicit_project_with_default_ensure(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     argv: list[str],
@@ -37,7 +37,7 @@ def test_list_json_keeps_explicit_project_and_does_not_ensure(
     result = {"version": 1, "bridges": [], "sources": {}, "complete": False}
 
     def get_client(**kwargs: Any) -> Any:
-        assert kwargs == {"ensure": False}
+        assert kwargs == {}
         return recording_client(calls, result)
 
     monkeypatch.setattr(cli, "_get_client", get_client)
@@ -242,14 +242,14 @@ def test_live_sessions_fleet_selection_retains_the_original_host_routes(
         get_client,
     )
     cli.main(["live-sessions", "list", "--host", "host-a", "--host", "host-b", "--json"])
-    assert calls[0][0] == {"ensure": False}
+    assert calls[0][0] == {}
     assert calls[0][1]["hosts"] == ["host-a", "host-b"]
     assert calls[0][1]["live"] is True
     assert calls[0][1]["all_projects"] is True
     assert json.loads(capsys.readouterr().out)["complete"] is False
 
 
-def test_show_forwards_exact_selector_and_explicit_scope_without_ensuring(
+def test_show_forwards_exact_selector_and_explicit_scope_with_default_ensure(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -257,7 +257,7 @@ def test_show_forwards_exact_selector_and_explicit_scope_without_ensuring(
     result = {"version": 1, "bridge": {"handle": "workspace-a"}, "sources": {}, "complete": False}
 
     def get_client(**kwargs: Any) -> SimpleNamespace:
-        assert kwargs == {"ensure": False}
+        assert kwargs == {}
 
         def resolve(handle: str, **scope: Any) -> dict[str, Any]:
             calls.append((handle, scope))

@@ -48,7 +48,7 @@ def command(args: argparse.Namespace) -> None:
         scope["excluded_hosts"] = args.excluded_hosts
     if getattr(args, "archived", False):
         scope["archived"] = True
-    result = core._get_client(ensure=False).list_bridges(**scope)
+    result = core._get_client().list_bridges(**scope)
     worktree_id = getattr(args, "worktree_id", None)
     if worktree_id:
         result = {
@@ -93,7 +93,7 @@ def show(args: argparse.Namespace) -> None:
     scope = _scope(args)
     if getattr(args, "hosts", None):
         scope["hosts"] = args.hosts
-    result = core._get_client(ensure=False).resolve_bridge(args.target, **scope)
+    result = core._get_client().resolve_bridge(args.target, **scope)
     if args.json:
         core._json_out(result)
         return
@@ -115,7 +115,7 @@ def potential_targets(args: argparse.Namespace) -> None:
     from . import __main__ as core
 
     scope = _scope(args)
-    result = core._get_client(ensure=False).list_potential_targets(**scope)
+    result = core._get_client().list_potential_targets(**scope)
     if args.json:
         core._json_out(result)
         return
