@@ -1,0 +1,9 @@
+{
+  "comment": "Read canonical application-footprint slot metadata (current-version + application.json + runtime-source.json) in reconcile and freshness checks when deploy-manifest.json is absent",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
