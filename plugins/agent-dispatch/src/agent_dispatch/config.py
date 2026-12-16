@@ -690,6 +690,7 @@ def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
     """
     import shlex
     import subprocess
+    from agent_procutil import no_window_kwargs
 
     try:
         argv = shlex.split(command)
@@ -699,7 +700,13 @@ def run_token_command_detailed(command: str) -> tuple[str | None, str | None]:
         return None, "empty command"
     try:
         proc = subprocess.run(  # noqa: S603 -- fixed argv (shlex.split), no shell
-            argv, check=False, capture_output=True, text=True, timeout=30
+            argv,
+            stdin=subprocess.DEVNULL,
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            **no_window_kwargs(),
         )
     except subprocess.TimeoutExpired:
         return None, "timed out"

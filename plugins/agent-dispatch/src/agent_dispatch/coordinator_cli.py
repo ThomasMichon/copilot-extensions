@@ -173,6 +173,43 @@ def _cmd_health(args: argparse.Namespace) -> int:
     return _emit(_resolve_cli_module()._client(args, ensure=False).health())
 
 
+def _cmd_control_readiness(args: argparse.Namespace) -> int:
+    """Explicit, read-only, redacted control-authority readiness probe."""
+    from .client_authority import client_authority
+    from .control_readiness import (
+        CONTROL_READINESS_PATH,
+        _auth_headers,
+        emit,
+        evaluate_control_readiness,
+        resolve_control_source,
+    )
+
+    cli = _resolve_cli_module()
+    url, data_token = cli._resolve_client_target(args)
+    authority = client_authority(args)
+    use_shared_control = (
+        bool(getattr(args, "shared", False))
+        or authority == "central"
+        or (
+            authority == "legacy"
+            and _config.shared_url() is not None
+            and url == _config.shared_url()
+        )
+    )
+    probe = resolve_control_source(args, shared=use_shared_control)
+    with cli.DispatchClient(url, token=data_token, control_token=None) as client:
+        def request_probe(control_token: str | None) -> Any:
+            headers = _auth_headers(control_token) if control_token is not None else None
+            return client._http.get(CONTROL_READINESS_PATH, headers=headers)
+
+        result = evaluate_control_readiness(
+            probe,
+            request_probe=request_probe,
+            has_data_token=bool(data_token),
+        )
+    return emit(result)
+
+
 def _cmd_print_endpoint(args: argparse.Namespace) -> int:
     """Print this machine's local coordinator base URL (``http://host:port``).
 
@@ -897,6 +934,12 @@ def register_coordinator_commands(
 
     p = sub.add_parser("health", help="check coordinator health")
     p.set_defaults(func=_cmd_health)
+
+    p = sub.add_parser(
+        "control-readiness",
+        help="verify configured control authority against the read-only control probe",
+    )
+    p.set_defaults(func=_cmd_control_readiness)
 
     p = sub.add_parser(
         "installer-readiness",
