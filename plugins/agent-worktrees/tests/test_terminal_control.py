@@ -1320,6 +1320,272 @@ def test_wezterm_cold_launch_spawns_visible_gui_and_recovers_past_dead_socket(
     assert slow_backend._preferred_gui_socket is None
 
 
+def test_wezterm_dead_gui_sock_pid_pruning_and_focused_pane_reporting(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dead gui-sock-<pid> files never wedge list/open, and runtime list exposes focused_pane_id."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    cli_bin = bin_dir / ("wezterm.exe" if os.name == "nt" else "wezterm")
+    gui_bin = bin_dir / ("wezterm-gui.exe" if os.name == "nt" else "wezterm-gui")
+    cli_bin.write_text("", encoding="utf-8")
+    gui_bin.write_text("", encoding="utf-8")
+
+    wez_dir = tmp_path / ".local" / "share" / "wezterm"
+    wez_dir.mkdir(parents=True)
+    dead_sock = wez_dir / "gui-sock-3476"
+    _make_mock_sock(dead_sock)
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    monkeypatch.delenv("WEZTERM_UNIX_SOCKET", raising=False)
+
+    # 1. Two consecutive listings with only a confirmed-dead gui-sock-<pid> on disk:
+    #    both fail fast with 'unavailable' and zero subprocess invocations.
+    cli_invocations: list[list[str]] = []
+
+    def _never_run(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        cli_invocations.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    dead_only = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_never_run,
+        pid_alive=lambda pid: pid != 3476,
+    )
+    for _ in range(2):
+        with pytest.raises(terminal_control.TerminalControlError) as exc_info:
+            dead_only.list_panes()
+        assert exc_info.value.code == "unavailable"
+    assert cli_invocations == []
+
+    # 2. open_pane(new_window=True) with two stale sockets and the first initially preferred:
+    #    never passes no_auto_start=False on initial or retry attempt, and cold-launches visible GUI.
+    dead_sock_2 = wez_dir / "gui-sock-4444"
+    _make_mock_sock(dead_sock_2)
+    live_sock = wez_dir / "gui-sock-8888"
+    spawn_flags: list[list[str]] = []
+
+    class _FakeGui:
+        pid = 8888
+
+        def poll(self) -> int | None:
+            return None
+
+    def _spawner(argv: list[str], **_kw: Any) -> _FakeGui:
+        _make_mock_sock(live_sock)
+        return _FakeGui()
+
+    def _runner_open(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sock = (kwargs.get("env") or {}).get("WEZTERM_UNIX_SOCKET", "")
+        if "spawn" in argv:
+            spawn_flags.append(list(argv))
+        if Path(sock).name in {dead_sock.name, dead_sock_2.name}:
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr=f"failed to connect to Socket({sock}): connection refused",
+            )
+        if "spawn" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout="7\n", stderr="")
+        if "list-clients" in argv:
+            return subprocess.CompletedProcess(argv, 0, stdout='[{"focused_pane_id": 7}]', stderr="")
+        if "list" in argv:
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                stdout=(
+                    '[{"pane_id": 5, "tab_id": 5, "window_id": 0, "title": "pwsh", "is_active": true},'
+                    ' {"pane_id": 7, "tab_id": 7, "window_id": 0, "title": "psmux", "is_active": true}]'
+                ),
+                stderr="",
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+
+    indeterminate_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner_open,
+        gui_spawner=_spawner,
+        pid_alive=lambda _pid: None,
+    )
+    indeterminate_backend._preferred_gui_socket = dead_sock
+    opened = indeterminate_backend.open_pane(argv=["psmux"], new_window=True, tab_title="calm-otter-1a2b [dev/win]")
+    assert opened["pane_id"] == 7
+    assert spawn_flags and all("--no-auto-start" in call for call in spawn_flags)
+    dead_sock_2.unlink()
+
+    # 3. Coexisting dead + live gui-sock-* on a fresh backend with indeterminate PID:
+    #    list_panes probes past dead_sock, selects live_sock, and runtime list exposes focused_pane_id.
+    fresh_coexist = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner_open,
+        pid_alive=lambda _pid: None,
+    )
+    rt = terminal_control.TerminalControlRuntime(backend=fresh_coexist)
+    rt.activate()
+    try:
+        listed = rt.handle({"contract_version": 1, "op": "list"})
+        assert listed["ok"] is True, listed
+        assert listed["focused_pane_id"] == 7
+        by_id = {p["pane_id"]: p for p in listed["panes"]}
+        assert by_id[7]["is_focused"] is True
+        assert by_id[5]["is_focused"] is False
+    finally:
+        rt.close()
+
+    # 4. Disappeared socket before focus query returns None without unpinned list-clients call.
+    unpinned_focus_calls: list[list[str]] = []
+
+    def _focus_guard_runner(argv: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        unpinned_focus_calls.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, stdout='[{"focused_pane_id": 99}]', stderr="")
+
+    disappeared_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_focus_guard_runner,
+        pid_alive=lambda _pid: False,
+    )
+    assert disappeared_backend.focused_pane_ids(expected_incarnation="wezterm:sock:gone:1:1") is None
+    assert unpinned_focus_calls == []
+
+    # 5. Stale XDG socket falls through to live home-directory GUI socket for both list_panes and open_pane.
+    xdg_root = tmp_path / "xdg"
+    xdg_wez = xdg_root / "wezterm"
+    xdg_wez.mkdir(parents=True)
+    stale_xdg = xdg_wez / "gui-sock-1111"
+    _make_mock_sock(stale_xdg)
+    dead_sock.unlink()
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(xdg_root))
+    cold_launches_xdg: list[list[str]] = []
+
+    def _fail_if_cold(argv: list[str], **_kw: Any) -> _FakeGui:
+        cold_launches_xdg.append(list(argv))
+        return _FakeGui()
+
+    fallback_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_runner_open,
+        gui_spawner=_fail_if_cold,
+        pid_alive=lambda pid: pid == 8888,
+    )
+    panes_fb = fallback_backend.list_panes()
+    assert [p.pane_id for p in panes_fb] == [5, 7]
+    open_fb = fallback_backend.open_pane(argv=["psmux"], new_window=True, tab_title="calm-otter-1a2b [dev/win]")
+    assert open_fb["pane_id"] == 7
+    assert cold_launches_xdg == []
+
+    # 6. All-refused multi-GUI probe returns unavailable without an unpinned fallback call.
+    monkeypatch.delenv("XDG_RUNTIME_DIR", raising=False)
+    live_sock.unlink()
+    refused_a = wez_dir / "gui-sock-7001"
+    refused_b = wez_dir / "gui-sock-7002"
+    _make_mock_sock(refused_a)
+    _make_mock_sock(refused_b)
+    unpinned_calls: list[str | None] = []
+
+    def _all_refused_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sock = (kwargs.get("env") or {}).get("WEZTERM_UNIX_SOCKET")
+        unpinned_calls.append(sock)
+        return subprocess.CompletedProcess(
+            argv, 1, stdout="", stderr=f"failed to connect to Socket({sock}): connection refused",
+        )
+
+    all_refused = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_all_refused_runner,
+        pid_alive=lambda _pid: None,
+    )
+    with pytest.raises(terminal_control.TerminalControlError) as exc_refused:
+        all_refused.list_panes()
+    assert exc_refused.value.code == "unavailable"
+    assert len(unpinned_calls) == 2 and all(s is not None for s in unpinned_calls)
+
+    # 7. Stale GUI socket + stale default-org.wezfurlong.wezterm alias alongside a live native 'sock'
+    #    probes past the stale native alias to the live 'sock' (and skips focus enrichment when serving_inc is None).
+    refused_b.unlink()
+    stale_native = wez_dir / "default-org.wezfurlong.wezterm"
+    _make_mock_sock(stale_native)
+    native_sock = wez_dir / "sock"
+    _make_mock_sock(native_sock)
+    native_focus_calls: list[list[str]] = []
+    native_probed: list[str] = []
+
+    def _native_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        sock = (kwargs.get("env") or {}).get("WEZTERM_UNIX_SOCKET", "")
+        if "list-clients" in argv:
+            native_focus_calls.append(list(argv))
+            return subprocess.CompletedProcess(argv, 0, stdout='[{"focused_pane_id": 5}]', stderr="")
+        sock_name = Path(sock).name
+        native_probed.append(sock_name)
+        if sock_name == stale_native.name:
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr=f"failed to connect to Socket({sock}): connection refused",
+            )
+        assert sock_name == "sock"
+        # Simulate a concurrent unrelated GUI socket appearing mid-listing.
+        _make_mock_sock(wez_dir / "gui-sock-9991")
+        return subprocess.CompletedProcess(
+            argv, 0,
+            stdout='[{"pane_id": 5, "tab_id": 5, "window_id": 0, "title": "pwsh", "is_active": true}, {"pane_id": 6, "tab_id": 6, "window_id": 0, "title": "psmux", "is_active": true}]',
+            stderr="",
+        )
+
+    native_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_native_runner,
+        pid_alive=lambda pid: pid != 7001,
+    )
+    rt_nat = terminal_control.TerminalControlRuntime(backend=native_backend)
+    rt_nat.activate()
+    try:
+        nat_res = rt_nat.handle({"contract_version": 1, "op": "list"})
+        assert nat_res["ok"] is True, nat_res
+        assert [p["pane_id"] for p in nat_res["panes"]] == [5, 6]
+        assert "focused_pane_id" not in nat_res
+        assert native_focus_calls == []
+        assert stale_native.name in native_probed and native_probed.count("sock") == 1
+    finally:
+        rt_nat.close()
+
+    # Verify list_panes_with_incarnation passes the serving native socket identity and reuses probe JSON.
+    (wez_dir / "gui-sock-9991").unlink()
+    native_probed.clear()
+    nat_panes, nat_inc = native_backend.list_panes_with_incarnation()
+    assert [p.pane_id for p in nat_panes] == [5, 6]
+    assert nat_inc == native_backend._socket_key(native_sock)
+    assert native_probed == ["sock"]
+
+    # 8. A dead alias resolving to an already-excluded dead gui-sock incarnation is skipped without probing.
+    (wez_dir / "gui-sock-9991").unlink()
+    native_sock.unlink()
+    stale_native.unlink()
+    alias_probe_calls: list[str] = []
+
+    def _alias_runner(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        alias_probe_calls.append(str((kwargs.get("env") or {}).get("WEZTERM_UNIX_SOCKET")))
+        return subprocess.CompletedProcess(argv, 0, stdout="[]", stderr="")
+
+    alias_backend = terminal_control.WezTermCliBackend(
+        executable=str(cli_bin),
+        runner=_alias_runner,
+        pid_alive=lambda pid: pid != 7001,
+    )
+    alias_path = wez_dir / "default-org.wezfurlong.wezterm"
+    _make_mock_sock(alias_path)
+    dead_key = alias_backend._socket_key(refused_a)
+    assert dead_key is not None
+    orig_sock_key = alias_backend._socket_key
+    monkeypatch.setattr(
+        alias_backend,
+        "_socket_key",
+        lambda p: dead_key if Path(p).name == alias_path.name else orig_sock_key(p),
+    )
+    with pytest.raises(terminal_control.TerminalControlError) as exc_alias:
+        alias_backend.list_panes()
+    assert exc_alias.value.code == "unavailable"
+    assert alias_probe_calls == []
+
+
+
 
 
 
