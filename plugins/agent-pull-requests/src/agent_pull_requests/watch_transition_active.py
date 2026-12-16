@@ -709,6 +709,7 @@ def serve_active_isolated(
     root: Path, *,
     fetch: Fetch,
     native_fetch: NativeFetch | None,
+    bound_fetch: Any = None,
     poll_interval: float,
     drain_timeout: float,
 ) -> int:
@@ -721,7 +722,8 @@ def serve_active_isolated(
     canonical = root.resolve(strict=True)
     writer = WatchWriter(
         root=canonical, authorize=lambda _: None,
-        fetch=fetch, native_fetch=native_fetch, poll_interval=poll_interval,
+        fetch=fetch, native_fetch=native_fetch, bound_fetch=bound_fetch,
+        poll_interval=poll_interval,
     )
     try:
         try:

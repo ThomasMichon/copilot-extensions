@@ -14,7 +14,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 from uuid import UUID, uuid4
 
 from work_coalescing_singleton import CoalescingServer
@@ -30,6 +30,9 @@ from .watch_journal import _passive_health, authorize_cleanup, authorize_control
 from .watch_notification import default_notify, positive_seconds
 from .watch_runtime import WatchInstance
 from .watch_writer import WatchWriter
+
+if TYPE_CHECKING:
+    from .dynamic_subscriptions_daemon import BoundFetch
 
 log = logging.getLogger(__name__)
 _INSTALLATION_CONTEXT_ERROR: type[BaseException] = cast(
@@ -75,6 +78,7 @@ class WatchControlOwner:
         notify: Notify = default_notify, poll_interval: float = 30.0,
         instance_id: str | None = None,
         native_fetch: NativeFetch | None = None,
+        bound_fetch: BoundFetch | None = None,
         master_config: str | None = None,
     ) -> None:
         self.invocation = invocation
@@ -87,7 +91,7 @@ class WatchControlOwner:
         self.writer = WatchWriter(
             root=invocation.installation.state_root, authorize=self._authorize,
             fetch=fetch, notify=notify, poll_interval=poll_interval,
-            native_fetch=native_fetch,
+            native_fetch=native_fetch, bound_fetch=bound_fetch,
         )
 
     def _installation(self) -> WatchInstallation:

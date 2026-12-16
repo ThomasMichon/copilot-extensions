@@ -973,10 +973,22 @@ class CodeSpaceSpawner:
         nonce: str,
     ) -> dict[str, Any]:
         """Poll the far-side state file until the Host reports port + child."""
+        # Direct-mode SSH (Windows, no ControlMaster) opens a fresh tunnel per
+        # poll (~11-20s). Match the 30s floor used by other remote probes while
+        # still honoring short ready_timeout values in unit tests.
+        min_poll_timeout = 30.0
+        max_poll_timeout = 45.0
         deadline = time.time() + self._ready_timeout
         cmd = f"cat {shlex.quote(state_remote)} 2>/dev/null || true"
+        poll_floor = min(min_poll_timeout, max(1.0, self._ready_timeout))
+        last_rc: int | None = None
+        last_err = ""
         while time.time() < deadline:
-            _rc, out, _err = await self._transport.run(cmd, timeout=15.0)
+            remaining = max(0.0, deadline - time.time())
+            poll_timeout = min(max_poll_timeout, max(remaining, poll_floor))
+            rc, out, err = await self._transport.run(cmd, timeout=poll_timeout)
+            last_rc = rc
+            last_err = (err or "").strip()
             out = (out or "").strip()
             if out:
                 data: dict[str, Any]
@@ -997,11 +1009,16 @@ class CodeSpaceSpawner:
         try:
             _rc, tail, _e = await self._transport.run(
                 f"tail -n 40 {shlex.quote(log_remote)} 2>/dev/null || true",
-                timeout=15.0,
+                timeout=poll_floor,
             )
         except Exception:
             pass  # best-effort diagnostics only
+        poll_detail = ""
+        if last_rc not in (None, 0):
+            poll_detail = f"; last poll rc={last_rc}"
+            if last_err:
+                poll_detail += f" ({last_err[:200]})"
         raise TimeoutError(
             f"remote Session Host did not report ready within "
-            f"{self._ready_timeout}s (state={state_remote}); log tail:\n{tail}"
+            f"{self._ready_timeout}s (state={state_remote}{poll_detail}); log tail:\n{tail}"
         )

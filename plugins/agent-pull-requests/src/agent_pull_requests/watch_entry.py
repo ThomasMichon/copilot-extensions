@@ -255,6 +255,7 @@ def stop(invocation: WatchInvocation, *, timeout: float = 120.0) -> bool:
 def serve_passive(
     invocation: WatchInvocation, args: argparse.Namespace, *, fetch: Fetch,
     native_fetch: NativeFetch | None = None,
+    bound_fetch: Any = None,
     master_config: str | None = None,
 ) -> int:
     if not args.passive_instance or not 0 < args.port <= 65535:
@@ -263,6 +264,7 @@ def serve_passive(
         invocation, fetch=fetch, poll_interval=args.poll_interval,
         instance_id=args.passive_instance,
         native_fetch=native_fetch,
+        bound_fetch=bound_fetch,
         master_config=master_config,
     )
     writer = owner.writer

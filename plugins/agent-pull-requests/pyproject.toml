@@ -25,6 +25,7 @@ dependencies = [
     "agent-procutil",
     "agent-single-instance-lease",
     "agent-zdd",
+    "pyyaml>=6.0.3",
 ]
 
 [tool.uv.sources]

@@ -26,6 +26,9 @@ bypass a required binding.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 import json
 import logging
 import shutil
@@ -36,6 +39,7 @@ from typing import Any
 from agent_procutil import no_window_flags
 
 log = logging.getLogger("agent-codespaces")
+_RUN_CWD: ContextVar[str | None] = ContextVar("agent_codespaces_coordination_cwd", default=None)
 
 #: Exit codes from ``agent-worktrees lease`` (see lease_cli.run_lease).
 _EXIT_OK = 0
@@ -156,12 +160,25 @@ def _creationflags() -> int:
     return no_window_flags()
 
 
-def _run(args: list[str], *, timeout: float = 45.0) -> subprocess.CompletedProcess[str] | None:
+@contextmanager
+def working_directory(cwd: str | None) -> Iterator[None]:
+    """Scope ``agent-worktrees`` lease/claim probes to an explicit owner checkout."""
+    token = _RUN_CWD.set(cwd)
+    try:
+        yield
+    finally:
+        _RUN_CWD.reset(token)
+
+
+def _run(
+    args: list[str], *, timeout: float = 45.0, cwd: str | None = None,
+) -> subprocess.CompletedProcess[str] | None:
     """Run ``agent-worktrees <args>``; return the process, or None if unrunnable."""
     from . import worktrees
 
+    effective_cwd = cwd if cwd is not None else _RUN_CWD.get()
     if worktrees.explicit_context():
-        return worktrees.run(*args, timeout=timeout)
+        return worktrees.run(*args, timeout=timeout, cwd=effective_cwd)
     aw = _aw()
     if not aw:
         return None
@@ -169,6 +186,7 @@ def _run(args: list[str], *, timeout: float = 45.0) -> subprocess.CompletedProce
         return subprocess.run(
             [aw, *args],
             capture_output=True, text=True, timeout=timeout,
+            cwd=effective_cwd,
             creationflags=_creationflags(),
         )
     except Exception as exc:  # binstub vanished / exec error -> unavailable
@@ -259,7 +277,7 @@ def preflight(holder_ref: str) -> PreflightResult:
         )
     ready = payload.get("ready")
     code = payload.get("code")
-    message = payload.get("error")
+    payload_error = payload.get("error")
     if ready is True and code == "ready" and proc.returncode == _EXIT_OK:
         capabilities = payload.get("capabilities")
         supported = (
@@ -273,10 +291,10 @@ def preflight(holder_ref: str) -> PreflightResult:
         ready is False
         and code in _PREFLIGHT_REJECTION_CODES
         and proc.returncode == _EXIT_CONFLICT
-        and isinstance(message, str)
-        and message
+        and isinstance(payload_error, str)
+        and payload_error
     ):
-        return PreflightResult("rejected", code=code, detail=message)
+        return PreflightResult("rejected", code=code, detail=payload_error)
     if explicit_context() and proc.returncode != _EXIT_OK:
         return PreflightResult(
             "rejected", code="context-refused", detail="Same-cell readiness probe failed",
@@ -295,7 +313,10 @@ def _bookkeeping_run(args: list[str]) -> subprocess.CompletedProcess[str] | None
 
 
 def _confirmed_bookkeeping(
-    proc: subprocess.CompletedProcess[str], holder_ref: str, ref: str, **expected: object,
+    proc: subprocess.CompletedProcess[str],
+    holder_ref: str,
+    ref: str,
+    **expected: Any,
 ) -> bool:
     try:
         payload = json.loads(proc.stdout)
@@ -820,9 +841,8 @@ def list_cleanliness(*, origin: str | None = None) -> dict[str, CleanRecord] | N
         key = str(res.get("key", "")) if isinstance(res, dict) else ""
         if not key:
             continue
-        ctx = rec.get("context")
-        if not isinstance(ctx, dict):
-            ctx = {}
+        raw_ctx = rec.get("context")
+        ctx: dict[str, Any] = raw_ctx if isinstance(raw_ctx, dict) else {}
         result[key] = CleanRecord(
             key=key,
             known=_clean_bool(ctx.get("known")),

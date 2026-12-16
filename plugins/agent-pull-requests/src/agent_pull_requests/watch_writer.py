@@ -23,6 +23,7 @@ from .watch_notification import default_notify, positive_seconds
 if TYPE_CHECKING:
     from zdd.cutover_lock import CutoverLock
 
+    from .dynamic_subscriptions_daemon import BoundFetch
     from .watch_installation import WatchInstallation
     from .watch_transition_active import ActiveAuthority
 
@@ -36,6 +37,7 @@ class WatchWriter:
         self, *, root: Path, authorize: Callable[[str], None], fetch: Fetch,
         notify: Notify = default_notify, poll_interval: float = 30.0,
         native_fetch: NativeFetch | None = None,
+        bound_fetch: BoundFetch | None = None,
     ) -> None:
         if not root.is_absolute():
             raise ValueError("watch writer state root must be absolute")
@@ -47,6 +49,7 @@ class WatchWriter:
             fetch=fetch, notify=notify, poll_interval=poll_interval,
             active=False, state_root=root,
             native_fetch=native_fetch,
+            bound_fetch=bound_fetch,
             effect_guard=self._check_callback_effects,
             on_storage_refusal=self._reject_preparation,
         )
