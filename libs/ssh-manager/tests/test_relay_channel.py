@@ -12,7 +12,11 @@ import pytest
 
 import ssh_manager.relay_channel as relay_mod
 from ssh_manager.config_sources import SSHConfig
-from ssh_manager.relay_channel import SupervisedRelayForward, _SettleResult
+from ssh_manager.relay_channel import (
+    RelayPreflightDenied,
+    SupervisedRelayForward,
+    _SettleResult,
+)
 
 
 class _FakeProc:
@@ -389,3 +393,278 @@ async def test_definitive_stop_seen_on_inner_retry_is_final(monkeypatch: pytest.
     assert relay.retired is True
     assert answers == [True, True], "no gate re-check after a definitive stop"
     assert len(spawned) == 1
+
+
+@pytest.mark.parametrize("bad_interval", [True, False, 0, -5.0, float("nan"), float("inf"), "60"])
+def test_preflight_validation_rejects_invalid_retry_intervals(bad_interval: Any) -> None:
+    with pytest.raises(ValueError, match="preflight_retry_interval"):
+        SupervisedRelayForward(
+            SSHConfig(host_alias="box"), 41000, preflight_retry_interval=bad_interval,
+        )
+    with pytest.raises(ValueError, match="retry_after"):
+        RelayPreflightDenied("denied", retry_after=bad_interval)
+
+
+@pytest.mark.parametrize("bad_result", [True, False, "100", float("nan"), float("inf")])
+async def test_establish_rejects_invalid_preflight_return_without_spawning_ssh(
+    monkeypatch: pytest.MonkeyPatch, bad_result: Any,
+) -> None:
+    async def gate() -> Any:
+        return bad_result
+
+    relay, spawned = _supervised(monkeypatch, preflight_gate=gate)
+    with pytest.raises(ValueError, match="finite monotonic deadline"):
+        await relay.establish()
+    assert not spawned
+    assert relay.auth_deadline is None
+
+
+async def test_establish_denies_explicit_or_already_expired_preflight_without_spawning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+
+    async def denied_gate() -> float | None:
+        raise RelayPreflightDenied("auth token missing", retry_after=45.0)
+
+    relay, spawned = _supervised(monkeypatch, preflight_gate=denied_gate)
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+    with pytest.raises(RelayPreflightDenied, match="auth token missing") as err:
+        await relay.establish()
+    assert err.value.retry_after == 45.0
+    assert not spawned
+    assert relay.preflight_blocked is True
+    assert relay.last_preflight_error == "auth token missing"
+    assert relay.auth_deadline is None
+
+    async def expired_gate() -> float | None:
+        return 100.0  # <= now
+
+    relay2, spawned2 = _supervised(monkeypatch, preflight_gate=expired_gate)
+    monkeypatch.setattr(relay2, "_now", lambda: clock[0])
+    with pytest.raises(RelayPreflightDenied, match="already expired"):
+        await relay2.establish()
+    assert not spawned2
+    assert relay2.preflight_blocked is True
+    assert relay2.auth_deadline is None
+
+
+async def test_establish_terminates_child_if_preflight_deadline_expires_during_settle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+
+    async def gate() -> float | None:
+        return 100.5
+
+    relay, spawned = _supervised(monkeypatch, preflight_gate=gate)
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def slow_settle(self: SupervisedRelayForward, proc: _FakeProc) -> _SettleResult:
+        clock[0] = 101.0
+        return _SettleResult(True, "", False)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_wait_settled", slow_settle)
+
+    with pytest.raises(RelayPreflightDenied, match="expired during establish"):
+        await relay.establish()
+    assert len(spawned) == 1
+    assert spawned[0].returncode == -9
+    assert relay.is_alive is False
+    assert relay.auth_deadline is None
+    assert relay.preflight_blocked is True
+
+
+async def test_start_backs_off_on_initial_preflight_denial_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [1000.0]
+    sleeps: list[float] = []
+    outcomes: list[Exception | float | None] = [
+        RelayPreflightDenied("login needed"),
+        RelayPreflightDenied("still waiting", retry_after=90.0),
+        1300.0,
+    ]
+
+    async def gate() -> float | None:
+        item = outcomes.pop(0) if outcomes else 1300.0
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        preflight_gate=gate,
+        preflight_retry_interval=60.0,
+        monitor_interval=15.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def recording_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        sleeps.append(delay)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", recording_sleep)
+
+    try:
+        await relay.start()
+        assert not spawned, "initial preflight denial must not spawn ssh"
+        assert relay.is_alive is False
+        assert relay.preflight_blocked is True
+        assert relay.last_preflight_error == "login needed"
+        assert relay.auth_deadline is None
+
+        await _settle(lambda: relay.is_alive)
+        assert len(spawned) == 1
+        assert relay.preflight_blocked is False
+        assert relay.last_preflight_error is None
+        assert relay.auth_deadline == 1300.0
+        assert sleeps[:2] == [60.0, 90.0]
+    finally:
+        await relay.stop()
+    assert relay.auth_deadline is None
+    assert relay.preflight_blocked is False
+
+
+async def test_monitor_proactively_tears_down_at_auth_deadline_and_handles_renewal_or_denial(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    sleeps: list[float] = []
+    outcomes: list[Exception | float | None] = [
+        104.0,  # shorter than monitor_interval=15.0: monitor must wake at 4.0s
+        RelayPreflightDenied("cached token expired"),
+        200.0,
+    ]
+
+    async def gate() -> float | None:
+        item = outcomes.pop(0) if outcomes else 200.0
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        preflight_gate=gate,
+        preflight_retry_interval=60.0,
+        monitor_interval=15.0,
+    )
+    monkeypatch.setattr(relay, "_now", lambda: clock[0])
+
+    async def advancing_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        sleeps.append(delay)
+        clock[0] += delay
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", advancing_sleep)
+
+    try:
+        await relay.start()
+        assert len(spawned) == 1
+        assert relay.auth_deadline == 104.0
+        first = spawned[0]
+
+        await _settle(lambda: len(spawned) == 2 and relay.is_alive)
+        assert first.returncode == -9, "expired forward must be torn down before re-preflight"
+        assert relay.auth_deadline == 200.0
+        assert relay.preflight_blocked is False
+        assert sleeps[0] == pytest.approx(4.0)
+        assert sleeps[1] == pytest.approx(60.0)
+    finally:
+        await relay.stop()
+
+
+async def test_reconnect_gate_retires_relay_waiting_on_preflight_without_spawning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preflight_calls = 0
+
+    async def preflight() -> float | None:
+        nonlocal preflight_calls
+        preflight_calls += 1
+        raise RelayPreflightDenied("token absent")
+
+    async def reconnect() -> bool:
+        return False
+
+    relay, spawned = _supervised(
+        monkeypatch,
+        gate=reconnect,
+        preflight_gate=preflight,
+        preflight_retry_interval=30.0,
+    )
+    try:
+        await relay.start()
+        await _settle(lambda: relay.retired)
+        assert preflight_calls == 1, "retired relay must not re-run preflight"
+        assert not spawned
+        assert relay.preflight_blocked is False
+        assert relay.auth_deadline is None
+    finally:
+        await relay.stop()
+
+
+async def test_preflight_redaction_withholds_private_error_values(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+) -> None:
+    secret = "private-edge-host.internal"
+
+    async def denied() -> float | None:
+        raise RelayPreflightDenied(f"token for {secret} expired", retry_after=42.0)
+
+    relay, spawned = _supervised(
+        monkeypatch, preflight_gate=denied, redact_diagnostics=True,
+    )
+    with caplog.at_level("WARNING", logger="ssh-manager.relay"):
+        with pytest.raises(RelayPreflightDenied) as err:
+            await relay.establish()
+    assert err.value.retry_after is None
+    assert secret not in str(err.value)
+    assert err.value.__cause__ is None
+    assert relay.last_preflight_error is not None
+    assert secret not in relay.last_preflight_error
+    assert secret not in caplog.text
+    assert not spawned
+
+    sleeps: list[float] = []
+    outcomes: list[Exception | float | None] = [
+        RelayPreflightDenied(f"token for {secret} expired", retry_after=42.0),
+        None,
+    ]
+
+    async def recovering() -> float | None:
+        item = outcomes.pop(0) if outcomes else None
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    relay_start, spawned_start = _supervised(
+        monkeypatch, preflight_gate=recovering, redact_diagnostics=True,
+    )
+
+    async def rec_sleep(self: SupervisedRelayForward, delay: float) -> None:
+        sleeps.append(delay)
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(SupervisedRelayForward, "_sleep", rec_sleep)
+    with caplog.at_level("WARNING", logger="ssh-manager.relay"):
+        try:
+            await relay_start.start()
+            await _settle(lambda: relay_start.is_alive)
+        finally:
+            await relay_start.stop()
+    assert sleeps[:1] == [42.0]
+    assert len(spawned_start) == 1
+    assert secret not in caplog.text
+
+    async def boom() -> float | None:
+        raise RuntimeError(f"unexpected failure for {secret}")
+
+    relay2, spawned2 = _supervised(
+        monkeypatch, preflight_gate=boom, redact_diagnostics=True,
+    )
+    with pytest.raises(ConnectionError) as err2:
+        await relay2.establish()
+    assert secret not in str(err2.value)
+    assert err2.value.__cause__ is None
+    assert not spawned2

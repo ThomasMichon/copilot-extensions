@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
 import os
 import signal
 import sys
+import time
 import uuid
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -55,6 +57,31 @@ _REMOTE_FORWARD_FAILURE_MARKERS = (
 
 class _VenueStopped(ConnectionError):
     """A reconnect gate definitively reported the remote venue as stopped."""
+
+
+class RelayPreflightDenied(ConnectionError):
+    """A driver preflight gate declined launching the relay forward.
+
+    Unlike a transient SSH connect failure, preflight denial indicates
+    missing, expired, or uncached transport authorization and backs off at
+    ``retry_after`` (or the relay's ``preflight_retry_interval``) without
+    launching ``ssh`` or busy-looping.
+    """
+
+    def __init__(
+        self,
+        message: str = "relay preflight denied",
+        *,
+        retry_after: float | None = None,
+    ) -> None:
+        if retry_after is not None and (
+            type(retry_after) not in (int, float)
+            or not math.isfinite(retry_after)
+            or retry_after <= 0
+        ):
+            raise ValueError("retry_after must be a finite positive number of seconds")
+        super().__init__(message)
+        self.retry_after = float(retry_after) if retry_after is not None else None
 
 
 @dataclass(frozen=True)
@@ -99,6 +126,15 @@ class SupervisedRelayForward:
     that raises is inconclusive and the attempt is skipped (no connect) and
     retried after backoff. The initial ``start()`` is never gated.
 
+    ``preflight_gate`` (optional) is consulted before **both** initial
+    ``start()`` / ``establish()`` and monitor-driven reconnects. It returns
+    either ``None`` (no expiry) or a finite ``time.monotonic()`` deadline after
+    which the active forward is proactively torn down and re-preflighted. A
+    gate that raises :class:`RelayPreflightDenied` (or returns an already-
+    expired deadline) prevents ``ssh`` from spawning and backs off in the
+    monitor at ``retry_after`` / ``preflight_retry_interval`` without
+    busy-looping.
+
     ``redact_diagnostics`` (default off) keeps every log record, every error
     leaving ``establish``/``start``/``stop`` and every background task's
     outcome value-free: no ssh argv, destination, stderr or exception text,
@@ -121,6 +157,8 @@ class SupervisedRelayForward:
         host_port_resolver: Callable[[], int] | None = None,
         on_pid_change: Callable[[], None] | None = None,
         reconnect_gate: Callable[[], Awaitable[bool]] | None = None,
+        preflight_gate: Callable[[], Awaitable[float | None]] | None = None,
+        preflight_retry_interval: float = 60.0,
         redact_diagnostics: bool = False,
         remote_bind_host: str | None = None,
         host_port: int | None = None,
@@ -134,6 +172,14 @@ class SupervisedRelayForward:
                 raise ValueError("reverse target requires a positive TCP port")
             if host_port_resolver is not None:
                 raise ValueError("select either a fixed reverse target or a resolver")
+        if (
+            type(preflight_retry_interval) not in (int, float)
+            or not math.isfinite(preflight_retry_interval)
+            or preflight_retry_interval <= 0
+        ):
+            raise ValueError(
+                "preflight_retry_interval must be a finite positive number of seconds"
+            )
         self._config = config
         self._redact = bool(redact_diagnostics)
         self._relay_port = int(relay_port)
@@ -152,6 +198,13 @@ class SupervisedRelayForward:
         self._serving_probe = serving_probe
         self._on_pid_change = on_pid_change
         self._reconnect_gate = reconnect_gate
+        self._preflight_gate = preflight_gate
+        self._preflight_retry_interval = float(preflight_retry_interval)
+        self._auth_deadline: float | None = None
+        self._preflight_blocked = False
+        self._last_preflight_error: str | None = None
+        self._last_preflight_retry_after: float | None = None
+        self._initial_preflight_delay: float | None = None
         self._proc: asyncio.subprocess.Process | None = None
         self._monitor_task: asyncio.Task[None] | None = None
         self._stopped = False
@@ -169,6 +222,21 @@ class SupervisedRelayForward:
     def retired(self) -> bool:
         """Whether the monitor gave up because the reconnect gate said stop."""
         return self._retired
+
+    @property
+    def auth_deadline(self) -> float | None:
+        """Monotonic expiry deadline for the active preflighted forward, if any."""
+        return self._auth_deadline
+
+    @property
+    def preflight_blocked(self) -> bool:
+        """Whether the relay is currently backing off after a preflight denial."""
+        return self._preflight_blocked
+
+    @property
+    def last_preflight_error(self) -> str | None:
+        """Last preflight denial message (value-free when redacting), if any."""
+        return self._last_preflight_error
 
     @property
     def process_pid(self) -> int | None:
@@ -230,7 +298,53 @@ class SupervisedRelayForward:
                 return resolved
         return self._relay_port
 
-    @redacted_exit("credential relay establish", passthrough=(_VenueStopped,))
+    def _now(self) -> float:
+        return time.monotonic()
+
+    def _preflight_delay(self, exc: RelayPreflightDenied) -> float:
+        if exc.retry_after is not None:
+            return exc.retry_after
+        if self._last_preflight_retry_after is not None:
+            return self._last_preflight_retry_after
+        return self._preflight_retry_interval
+
+    async def _run_preflight(self) -> float | None:
+        gate = self._preflight_gate
+        if gate is None:
+            return None
+        try:
+            deadline = await gate()
+        except asyncio.CancelledError:
+            raise
+        except RelayPreflightDenied as exc:
+            self._auth_deadline = None
+            self._preflight_blocked = True
+            self._last_preflight_retry_after = exc.retry_after
+            self._last_preflight_error = "preflight denied" if self._redact else str(exc)
+            raise
+        if deadline is None:
+            self._last_preflight_retry_after = None
+            return None
+        if type(deadline) not in (int, float) or not math.isfinite(deadline):
+            self._auth_deadline = None
+            self._last_preflight_retry_after = None
+            raise ValueError("preflight_gate must return None or a finite monotonic deadline")
+        resolved = float(deadline)
+        if resolved <= self._now():
+            self._auth_deadline = None
+            self._preflight_blocked = True
+            self._last_preflight_retry_after = None
+            message = (
+                "credential relay preflight denied"
+                if self._redact
+                else "preflight authorization deadline already expired"
+            )
+            self._last_preflight_error = "preflight denied" if self._redact else message
+            raise RelayPreflightDenied(message)
+        self._last_preflight_retry_after = None
+        return resolved
+
+    @redacted_exit("credential relay establish", passthrough=(_VenueStopped, RelayPreflightDenied))
     async def establish(self) -> None:
         """Spawn the reverse-forward process and wait for it to stay alive.
 
@@ -266,6 +380,7 @@ class SupervisedRelayForward:
                     if allowed is False:
                         raise _VenueStopped(message)
                     raise self._connection_error(message)
+            deadline = await self._run_preflight()
             args = build_forward_ssh_args(
                 self._config,
                 None,
@@ -299,6 +414,23 @@ class SupervisedRelayForward:
                     self._proc = None
                 raise
             if settled.ready:
+                if deadline is not None and self._now() >= deadline:
+                    await self._terminate(proc)
+                    if self._proc is proc:
+                        self._proc = None
+                    self._notify_pid_change()
+                    self._auth_deadline = None
+                    self._preflight_blocked = True
+                    message = (
+                        "credential relay preflight denied"
+                        if self._redact
+                        else "preflight authorization expired during establish"
+                    )
+                    self._last_preflight_error = "preflight denied" if self._redact else message
+                    raise RelayPreflightDenied(message)
+                self._auth_deadline = deadline
+                self._preflight_blocked = False
+                self._last_preflight_error = None
                 self._established_host_port = host_port
                 self._notify_pid_change()
                 log.info(
@@ -344,6 +476,7 @@ class SupervisedRelayForward:
                 continue
             break
 
+        self._auth_deadline = None
         raise self._connection_error(
             "credential relay reverse-forward to "
             f"{self._target()} did not come up: {last_err}"
@@ -354,7 +487,22 @@ class SupervisedRelayForward:
         """Establish the relay channel and start the self-healing monitor."""
         self._stopped = False
         self._retired = False
-        await self.establish()
+        self._auth_deadline = None
+        self._preflight_blocked = False
+        self._last_preflight_error = None
+        self._last_preflight_retry_after = None
+        self._initial_preflight_delay = None
+        try:
+            await self.establish()
+        except RelayPreflightDenied as exc:
+            delay = self._preflight_delay(exc)
+            self._initial_preflight_delay = delay
+            log.warning(
+                "Credential relay preflight denied on %s; retrying in %.1fs: %s",
+                self._target(),
+                delay,
+                self._detail(exc),
+            )
         if self._monitor_task is None or self._monitor_task.done():
             self._monitor_task = asyncio.create_task(
                 redacted_body(self._redact, "credential relay monitor", self._monitor),
@@ -369,6 +517,9 @@ class SupervisedRelayForward:
     async def stop(self) -> None:
         """Stop monitoring and tear down the relay process (idempotent)."""
         self._stopped = True
+        self._initial_preflight_delay = None
+        self._preflight_blocked = False
+        self._auth_deadline = None
         task = self._monitor_task
         self._monitor_task = None
         if task is not None and not task.done():
@@ -389,6 +540,9 @@ class SupervisedRelayForward:
         Idempotent.
         """
         self._stopped = True
+        self._initial_preflight_delay = None
+        self._preflight_blocked = False
+        self._auth_deadline = None
         task = self._monitor_task
         self._monitor_task = None
         if task is not None and not task.done():
@@ -486,11 +640,23 @@ class SupervisedRelayForward:
         # exited (``terminate_ssh_process_tree`` only runs for a live root).
         await run_process_cleanup(proc)
 
+    def _next_monitor_delay(self) -> float:
+        if self._initial_preflight_delay is not None:
+            delay = self._initial_preflight_delay
+            self._initial_preflight_delay = None
+            return delay
+        if self.is_alive and self._auth_deadline is not None:
+            remaining = max(0.0, self._auth_deadline - self._now())
+            return min(self._monitor_interval, remaining)
+        return self._monitor_interval
+
     async def _monitor(self) -> None:
         try:
             while not self._stopped:
                 try:
-                    await self._sleep(self._monitor_interval)
+                    await self._sleep(self._next_monitor_delay())
+                    if self._stopped:
+                        return
                     reason = await self._restart_reason()
                     if reason is not None:
                         if not await self._restart_with_backoff(reason):
@@ -506,6 +672,8 @@ class SupervisedRelayForward:
 
     def _retire(self, reason: str) -> bool:
         """End supervision because the venue is stopped; returns ``False``."""
+        self._preflight_blocked = False
+        self._auth_deadline = None
         if not self._stopped:
             self._retired = True
             log.info(
@@ -537,7 +705,9 @@ class SupervisedRelayForward:
 
     async def _restart_reason(self) -> str | None:
         if not self.is_alive:
-            return "process exited"
+            return "preflight retry" if self._preflight_blocked else "process exited"
+        if self._auth_deadline is not None and self._now() >= self._auth_deadline:
+            return "preflight authorization expired"
         if self._established_host_port is not None:
             current = self._resolve_host_port()
             if current != self._established_host_port:
@@ -560,7 +730,7 @@ class SupervisedRelayForward:
     async def _restart_with_backoff(self, reason: str) -> bool:
         """Re-establish the relay; return ``False`` when the monitor should end."""
         failures = 0
-        while True:
+        while not self._stopped:
             await self._cancel_process()
             allowed = await self._reconnect_allowed()
             if allowed is False:
@@ -589,6 +759,17 @@ class SupervisedRelayForward:
                 # A definitive "stopped" from a retry's gate check is final.
                 await self._cancel_process()
                 return self._retire(reason)
+            except RelayPreflightDenied as exc:
+                failures = 0
+                delay = self._preflight_delay(exc)
+                log.warning(
+                    "Credential relay preflight denied on %s; retrying in %.1fs: %s",
+                    self._target(),
+                    delay,
+                    self._detail(exc),
+                )
+                await self._sleep(delay)
+                continue
             except Exception as exc:
                 if not self._retry_establish_failure(exc):
                     log.warning("Credential relay reconnect held: %s", self._detail(exc))
@@ -606,6 +787,7 @@ class SupervisedRelayForward:
                     delay,
                 )
                 await self._sleep(delay)
+        return False
 
     def _retry_establish_failure(self, exc: Exception) -> bool:
         """Fixed-port relays retain their existing reconnect behavior."""
@@ -663,6 +845,7 @@ class SupervisedRelayForward:
         return raw.decode(errors="replace")
 
     async def _cancel_process(self) -> None:
+        self._auth_deadline = None
         proc = self._proc
         if proc is not None:
             await self._terminate(proc)
