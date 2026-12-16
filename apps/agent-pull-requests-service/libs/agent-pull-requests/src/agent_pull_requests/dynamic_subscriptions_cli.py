@@ -1,0 +1,283 @@
+"""CLI subcommands for unified dynamic PR & whole-repo filter-intent subscriptions."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from .dynamic_subscriptions import (
+    DEFAULT_PR_MAX_STALENESS_SECONDS,
+    DEFAULT_REPO_TTL_SECONDS,
+    DEFAULT_TEMP_IDLE_TTL_SECONDS,
+    DynamicSubscriptionStore,
+    _validate_scope,
+)
+from .repo_config import resolve_repo_config
+from .watch_storage import state_dir
+
+WatchRequest = Callable[..., dict[str, Any]]
+StateRootResolver = Callable[[], Path]
+
+
+def add_dynamic_subscription_parsers(
+    subparsers: Any,
+    *,
+    watch_request: WatchRequest,
+    state_root_resolver: StateRootResolver | None = None,
+) -> None:
+    """Register ``subscribe`` and ``subscriptions`` subcommands on the CLI parser."""
+    resolve_root: StateRootResolver = state_root_resolver or state_dir
+    sub = subparsers.add_parser(
+        "subscribe",
+        help="enroll a single-PR lifetime, temporary one-off, or whole-repo filter-intent subscription",
+    )
+    sub.add_argument("--repo", default=None, help="target owner/repo (inferred from checkout if omitted)")
+    sub.add_argument("--number", type=int, default=None, help="PR number (omit for whole-repo subscription)")
+    sub.add_argument("--scope", choices=("temp", "pr", "repo"), default=None)
+    sub.add_argument("--perspective", choices=("author", "reviewer"), default=None)
+    sub.add_argument("--protocol", choices=("github", "gitea", "azure-devops"), default=None)
+    sub.add_argument("--api-base", default=None)
+    sub.add_argument("--filter", dest="filter_json", default=None, help="pr_filters JSON expression for whole-repo intent")
+    sub.add_argument("--subscriber-id", default="", help="caller identity for deduplication/renewal")
+    sub.add_argument("--ttl", type=int, default=DEFAULT_REPO_TTL_SECONDS, help="whole-repo subscription TTL (seconds)")
+    sub.add_argument("--idle-ttl", type=int, default=DEFAULT_TEMP_IDLE_TTL_SECONDS, help="temp subscription idle TTL (seconds)")
+    sub.add_argument(
+        "--max-staleness",
+        type=int,
+        default=DEFAULT_PR_MAX_STALENESS_SECONDS,
+        help="single-PR max staleness age without update before retirement (seconds)",
+    )
+    sub.add_argument("--local-only", action="store_true", help="persist directly to local store without booting daemon")
+    sub.add_argument("--json", action="store_true")
+    sub.set_defaults(handler=lambda args: _cmd_subscribe(args, watch_request, resolve_root))
+
+    manage = subparsers.add_parser(
+        "subscriptions",
+        help="list, cancel, abandon, or inspect resolved per-repo config for dynamic subscriptions",
+    )
+    manage_sub = manage.add_subparsers(dest="subscriptions_command", required=True)
+
+    ls = manage_sub.add_parser("list", help="list active dynamic subscriptions")
+    ls.add_argument("--scope", choices=("temp", "pr", "repo"), default=None)
+    ls.add_argument("--perspective", choices=("author", "reviewer"), default=None)
+    ls.add_argument("--repo", default=None)
+    ls.add_argument("--include-retired", action="store_true")
+    ls.add_argument("--local-only", action="store_true")
+    ls.add_argument("--json", action="store_true")
+    ls.set_defaults(handler=lambda args: _cmd_list(args, watch_request, resolve_root))
+
+    cancel = manage_sub.add_parser("cancel", help="cancel a dynamic subscription by ID")
+    cancel.add_argument("subscription_id")
+    cancel.add_argument("--local-only", action="store_true")
+    cancel.add_argument("--json", action="store_true")
+    cancel.set_defaults(handler=lambda args: _cmd_cancel(args, watch_request, resolve_root))
+
+    abandon = manage_sub.add_parser("abandon", help="retire tracked subscriptions for an abandoned PR")
+    abandon.add_argument("--repo", required=True)
+    abandon.add_argument("--number", required=True, type=int)
+    abandon.add_argument("--perspective", choices=("author", "reviewer"), default=None)
+    abandon.add_argument("--protocol", choices=("github", "gitea", "azure-devops"), default=None)
+    abandon.add_argument("--api-base", default=None)
+    abandon.add_argument("--local-only", action="store_true")
+    abandon.add_argument("--json", action="store_true")
+    abandon.set_defaults(handler=lambda args: _cmd_abandon(args, watch_request, resolve_root))
+
+    cfg = manage_sub.add_parser("resolve-config", help="show resolved protocol and perspective from agent-worktrees config")
+    cfg.add_argument("--repo", default=None)
+    cfg.add_argument("--perspective", choices=("author", "reviewer"), default=None)
+    cfg.add_argument("--protocol", choices=("github", "gitea", "azure-devops"), default=None)
+    cfg.add_argument("--api-base", default=None)
+    cfg.add_argument("--verb", default="")
+    cfg.add_argument("--json", action="store_true")
+    cfg.set_defaults(handler=_cmd_resolve_config)
+
+
+def _emit(payload: dict[str, Any], *, json_mode: bool) -> int:
+    ok = bool(payload.get("ok", not payload.get("error")))
+    if json_mode:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    elif not ok:
+        print(f"agent-pull-requests: {payload.get('error', 'operation failed')}", file=sys.stderr)
+    else:
+        print(json.dumps(payload, indent=2, sort_keys=True))
+    return 0 if ok else 1
+
+
+def _cmd_subscribe(
+    args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
+) -> int:
+    try:
+        resolved = resolve_repo_config(
+            args.repo,
+            project=getattr(args, "project", None),
+            perspective=args.perspective,
+            protocol=args.protocol,
+            api_base=args.api_base,
+        )
+        filter_intent: dict[str, Any] | None = None
+        if args.filter_json is not None:
+            parsed = json.loads(args.filter_json)
+            if not isinstance(parsed, dict):
+                raise ValueError("--filter must be a JSON object")
+            filter_intent = parsed
+        raw_scope = args.scope or ("pr" if args.number is not None else "repo")
+        scope = _validate_scope(raw_scope)
+        payload: dict[str, Any] = {
+            "scope": scope,
+            "repo": resolved.repo,
+            "number": args.number,
+            "protocol": resolved.protocol,
+            "perspective": resolved.perspective,
+            "api_base": resolved.api_base,
+            "subscriber_id": args.subscriber_id,
+            "filter_intent": filter_intent,
+            "ttl_seconds": args.ttl,
+            "idle_ttl_seconds": args.idle_ttl,
+            "max_staleness_seconds": args.max_staleness,
+        }
+        if args.local_only:
+            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+            result = {
+                "ok": True,
+                **store.ensure(
+                    scope=scope,
+                    repo=resolved.repo,
+                    protocol=resolved.protocol,
+                    perspective=resolved.perspective,
+                    number=args.number,
+                    api_base=resolved.api_base,
+                    subscriber_id=args.subscriber_id,
+                    filter_intent=filter_intent,
+                    idle_ttl_seconds=args.idle_ttl,
+                    max_staleness_seconds=args.max_staleness,
+                    ttl_seconds=args.ttl,
+                ),
+            }
+        else:
+            result = watch_request("ensure_subscription", payload)
+    except (ValueError, RuntimeError, OSError) as exc:
+        result = {"ok": False, "error": str(exc)}
+    return _emit(result, json_mode=bool(args.json))
+
+
+def _cmd_list(
+    args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
+) -> int:
+    payload: dict[str, Any] = {
+        "scope": args.scope,
+        "perspective": args.perspective,
+        "repo": args.repo,
+        "include_retired": bool(args.include_retired),
+    }
+    if args.local_only:
+        store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+        result: dict[str, Any] = {
+            "ok": True,
+            "subscriptions": store.list_subscriptions(
+                scope=args.scope,
+                perspective=args.perspective,
+                repo=args.repo,
+                include_retired=bool(args.include_retired),
+            ),
+            "active_pr_targets": [
+                {"repo": r, "number": n, "protocol": p, "api_base": a}
+                for r, n, p, a in store.active_pr_targets()
+            ],
+            "active_repo_targets": store.active_repo_targets(),
+        }
+    else:
+        result = watch_request("list_subscriptions", payload, boot_wait_s=0.0, boot=False)
+        if result.get("error"):
+            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+            result = {
+                "ok": True,
+                "source": "disk",
+                "subscriptions": store.list_subscriptions(
+                    scope=args.scope,
+                    perspective=args.perspective,
+                    repo=args.repo,
+                    include_retired=bool(args.include_retired),
+                ),
+                "active_pr_targets": [
+                    {"repo": r, "number": n, "protocol": p, "api_base": a}
+                    for r, n, p, a in store.active_pr_targets()
+                ],
+                "active_repo_targets": store.active_repo_targets(),
+            }
+    return _emit(result, json_mode=bool(args.json))
+
+
+def _cmd_cancel(
+    args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
+) -> int:
+    if args.local_only:
+        store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+        cancelled = store.cancel(args.subscription_id)
+        result: dict[str, Any] = {
+            "ok": cancelled is not None,
+            "retired": [cancelled] if cancelled is not None else [],
+        }
+    else:
+        result = watch_request(
+            "retire_subscription",
+            {"subscription_id": args.subscription_id},
+            boot_wait_s=0.0,
+            boot=False,
+        )
+        if result.get("error"):
+            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+            cancelled = store.cancel(args.subscription_id)
+            result = {
+                "ok": cancelled is not None,
+                "retired": [cancelled] if cancelled is not None else [],
+            }
+    return _emit(result, json_mode=bool(args.json))
+
+
+def _cmd_abandon(
+    args: argparse.Namespace, watch_request: WatchRequest, resolve_root: StateRootResolver,
+) -> int:
+    payload: dict[str, Any] = {
+        "repo": args.repo,
+        "number": args.number,
+        "perspective": args.perspective,
+        "protocol": args.protocol,
+        "api_base": args.api_base,
+    }
+    if args.local_only:
+        store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+        retired = store.abandon_pr(
+            args.repo, args.number,
+            protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,
+        )
+        result: dict[str, Any] = {"ok": bool(retired), "retired": retired}
+    else:
+        result = watch_request("retire_subscription", payload, boot_wait_s=0.0, boot=False)
+        if result.get("error"):
+            store = DynamicSubscriptionStore(state_root=resolve_root(), persist=True)
+            retired = store.abandon_pr(
+                args.repo, args.number,
+                protocol=args.protocol, api_base=args.api_base, perspective=args.perspective,
+            )
+            result = {"ok": bool(retired), "retired": retired}
+    return _emit(result, json_mode=bool(args.json))
+
+
+def _cmd_resolve_config(args: argparse.Namespace) -> int:
+    try:
+        resolved = resolve_repo_config(
+            args.repo,
+            project=getattr(args, "project", None),
+            perspective=args.perspective,
+            protocol=args.protocol,
+            api_base=args.api_base,
+            verb=args.verb,
+        )
+        payload: dict[str, Any] = {"ok": True, **resolved.subscription_descriptor()}
+    except ValueError as exc:
+        payload = {"ok": False, "error": str(exc)}
+    return _emit(payload, json_mode=bool(args.json))

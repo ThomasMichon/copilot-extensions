@@ -25,6 +25,15 @@ from typing import Any
 
 from work_coalescing_singleton import CoalescingServer
 
+from .dynamic_subscriptions import DynamicSubscriptionStore
+from .dynamic_subscriptions_daemon import (
+    BoundFetch,
+    DYNAMIC_KINDS,
+    DYNAMIC_MUTATION_KINDS,
+    handle_dynamic_request,
+    has_dynamic_pr_demand,
+    poll_dynamic_key,
+)
 from .watch_contract import ALL_TRANSITIONS, DEFAULT_UNTIL, Baseline, PRSnapshot
 from .watch_delivery import Deliveries
 from .watch_notification import (
@@ -129,6 +138,7 @@ class WatchDaemon:
         active: bool = True,
         state_root: Path | None = None,
         native_fetch: NativeFetch | None = None,
+        bound_fetch: BoundFetch | None = None,
         effect_guard: Callable[[], None] | None = None,
         on_storage_refusal: Callable[[], None] | None = None,
         supports_callback_cwd: bool = False,
@@ -136,8 +146,14 @@ class WatchDaemon:
         if supports_callback_cwd and persist:
             raise ValueError("callback cwd persistence requires isolated v2 storage")
         self._registry = WatchRegistry()
+        self._dynamic = DynamicSubscriptionStore(
+            state_root=state_root if state_root is not None else (state_dir() if persist else None),
+            persist=persist,
+            before_write=self._check_dynamic_write_guards,
+        )
         self._fetch = fetch
         self._native_fetch = native_fetch
+        self._bound_fetch = bound_fetch
         self._effect_guard = effect_guard
         self._storage_refusal = on_storage_refusal
         self._notify = notify
@@ -186,12 +202,13 @@ class WatchDaemon:
         immediately resume polling each restored key -- no caller needs to
         re-``subscribe``; the reattach is transparent to them."""
         entries = self._read_state()
-        if not entries:
-            return
-        self._registry.restore_state(entries, strict=isinstance(entries, VersionedSubscriptions))
-        self._deliveries.resume()
-        for key in self._registry.active_keys():
-            self._ensure_poller(key)
+        if entries:
+            self._registry.restore_state(entries, strict=isinstance(entries, VersionedSubscriptions))
+            self._deliveries.resume()
+            for key in self._registry.active_keys():
+                self._ensure_poller(key)
+        for repo, number, protocol, api_base in self._dynamic.active_pr_targets():
+            self._ensure_poller(WatchKey(repo=repo, number=number, protocol=protocol, api_base=api_base))
 
     def _read_state(self) -> list[dict[str, Any]]:
         try:
@@ -264,6 +281,17 @@ class WatchDaemon:
         if guard is not None and guard() is not None:
             raise PermissionError("watch source guard validation did not complete")
 
+    def _check_dynamic_write_guards(self) -> None:
+        if self._persistence_guard is None and self._effect_guard is None:
+            return
+        try:
+            self._check_guard(self._effect_guard)
+            self._check_guard(self._persistence_guard)
+        except Exception:
+            if self._guarded_storage:
+                self._refuse_guarded_work()
+            raise
+
     def _before_notify(self) -> None:
         if self._persistence_guard is None and self._effect_guard is None:
             return
@@ -330,7 +358,7 @@ class WatchDaemon:
     # -- control-plane entrypoint -----------------------------------
 
     def compute(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
-        if kind not in {"register", "unregister"}:
+        if kind not in {"register", "unregister"} and kind not in DYNAMIC_MUTATION_KINDS:
             return self._compute_request(kind, payload)
         with self._admission:
             if not self._accepting_mutations:
@@ -344,6 +372,12 @@ class WatchDaemon:
                 self._admission.notify_all()
 
     def _compute_request(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+        if kind in DYNAMIC_KINDS:
+            return handle_dynamic_request(
+                kind, payload, store=self._dynamic,
+                ensure_poller=self._ensure_poller, fetch=self._fetch,
+                bound_fetch=self._bound_fetch,
+            )
         if kind == "register":
             return self._handle_register(payload)
         if kind == "unregister":
@@ -686,6 +720,7 @@ class WatchDaemon:
             )
             self._check_lifecycle_deadline(deadline)
             self._registry = registry
+            self._dynamic.reload()
             self._deliveries = Deliveries(
                 registry, self._notify, self._persist, self._persist_lock, self._shutdown_event,
                 before_notify=self._before_notify,
@@ -737,6 +772,9 @@ class WatchDaemon:
             for key in self._registry.active_keys():
                 self._check_lifecycle_deadline(deadline)
                 self._ensure_poller(key)
+            for repo, number, protocol, api_base in self._dynamic.active_pr_targets():
+                self._check_lifecycle_deadline(deadline)
+                self._ensure_poller(WatchKey(repo=repo, number=number, protocol=protocol, api_base=api_base))
             # Commit admission and guard removal against the same boundary as worker refusal.
             with self._persist_lock, self._admission:
                 self._check_lifecycle_deadline(deadline)
@@ -799,110 +837,120 @@ class WatchDaemon:
 
     def _poll_loop(self, key: WatchKey) -> None:
         idle_since: float | None = None
-        while not self._shutdown_event.is_set():
-            if self._registry.subscriber_count(key) == 0:
-                idle_since = idle_since or time.monotonic()
-                if time.monotonic() - idle_since >= self._idle_exit:
-                    break
-                self._shutdown_event.wait(timeout=0.5)
-                continue
-            idle_since = None
-            if not self._registry.watching_count(key):
-                self._deliveries.resume()
-                break
-            fetch_revision = self._registry.revision()
-            try:
-                if key.worktrees_command:
-                    if self._native_fetch is None:
-                        raise ValueError("native snapshot capability is unavailable")
-                    snap = self._native_fetch(key.repo, key.number, key.worktrees_command)
-                    from .watch_provider import target_id
-
-                    if (
-                        snap.provider != "azure-devops"
-                        or snap.observation is None and not (snap.merged or snap.closed_unmerged)
-                        or not self._registry.target_matches(key, target_id(snap))
-                    ):
-                        raise ValueError("native target no longer matches its registration")
-                else:
-                    snap = self._fetch(key.repo, key.number)
-                self._observation_errors.pop(str(key), None)
-            except Exception:
-                snap = None
-                if key.worktrees_command:
-                    self._observation_errors[str(key)] = "native_snapshot_unavailable"
-            if self._shutdown_event.is_set():
-                break
-            try:
-                with self._persist_lock:
-                    before = self._registry.revision()
-                    previous = self._registry.snapshot_state()
-                    previous_sids = {
-                        (
-                            entry["repo"], entry["number"], entry["subscriber_id"],
-                            entry.get("worktrees_command", ""),
-                        ): self._registry.storage_id_for(
-                            entry["repo"], entry["number"], entry["subscriber_id"],
-                            entry.get("worktrees_command", ""),
-                        )
-                        for entry in previous
-                    }
-                    fired = (
-                        self._registry.apply_snapshot(
-                            key, snap, fetch_revision=fetch_revision,
-                        ) if snap is not None
-                        else self._registry.sweep_timeouts((key,))
-                    )
-                    if self._registry.revision() != before or self._persistence_error is not None:
-                        try:
-                            self._persist()
-                        except StateCommitUncertain:
-                            for event in fired:
-                                if not event.subscriber.acknowledged:
-                                    self._deliveries.legacy(event)
-                            raise
-                        except OSError:
-                            missing = [
-                                entry for entry in previous
-                                if self._registry.subscriber(
-                                    WatchKey(
-                                        entry["repo"], entry["number"],
-                                        entry.get("worktrees_command", ""),
-                                    ), entry["subscriber_id"],
-                                ) is None
-                            ]
-                            if missing:
-                                sids = tuple(
-                                    sid for entry in missing
-                                    if (sid := previous_sids.get((
-                                        entry["repo"], entry["number"], entry["subscriber_id"],
-                                        entry.get("worktrees_command", ""),
-                                    ))) is not None
-                                )
-                                rollback = VersionedSubscriptions(
-                                    missing,
-                                    storage_ids=sids if len(sids) == len(missing) else None,
-                                    allow_callback_cwd=self._supports_callback_cwd,
-                                )
-                                self._registry.restore_state(rollback)
-                            raise
-            except OSError:
-                self._shutdown_event.wait(timeout=self._poll_interval)
-                continue
-            self._deliveries.resume()
-            for event in fired:
-                if event.subscriber.acknowledged:
+        try:
+            while not self._shutdown_event.is_set():
+                dyn_demand = has_dynamic_pr_demand(self._dynamic, key)
+                if self._registry.subscriber_count(key) == 0 and not dyn_demand:
+                    idle_since = idle_since or time.monotonic()
+                    if time.monotonic() - idle_since >= self._idle_exit:
+                        break
+                    self._shutdown_event.wait(timeout=0.5)
                     continue
-                self._deliveries.legacy(event)
-            self._shutdown_event.wait(timeout=self._poll_interval)
-        with self._pollers_lock:
-            # Another register() may have raced in right as we decided to
-            # exit -- only remove our own thread object, and only if it's
-            # still the one on file (a fresh _ensure_poller already
-            # replaced it otherwise).
-            if self._pollers.get(key) is threading.current_thread():
-                del self._pollers[key]
-        if not self._shutdown_event.is_set() and self._registry.watching_count(key):
+                idle_since = None
+                if not self._registry.watching_count(key) and not dyn_demand:
+                    self._deliveries.resume()
+                    break
+                fetch_revision = self._registry.revision()
+                try:
+                    if key.worktrees_command:
+                        if self._native_fetch is None:
+                            raise ValueError("native snapshot capability is unavailable")
+                        snap = self._native_fetch(key.repo, key.number, key.worktrees_command)
+                        from .watch_provider import target_id
+
+                        if (
+                            snap.provider != "azure-devops"
+                            or snap.observation is None and not (snap.merged or snap.closed_unmerged)
+                            or not self._registry.target_matches(key, target_id(snap))
+                        ):
+                            raise ValueError("native target no longer matches its registration")
+                    elif key.protocol:
+                        snap = poll_dynamic_key(key, fetch=self._fetch, bound_fetch=self._bound_fetch)
+                    else:
+                        snap = self._fetch(key.repo, key.number)
+                    self._observation_errors.pop(str(key), None)
+                except Exception:
+                    snap = None
+                    if key.worktrees_command:
+                        self._observation_errors[str(key)] = "native_snapshot_unavailable"
+                if self._shutdown_event.is_set():
+                    break
+                if snap is not None and key.protocol and not key.worktrees_command:
+                    try:
+                        self._dynamic.observe_snapshot(
+                            key.repo, key.number, snap, protocol=key.protocol, api_base=key.api_base,
+                        )
+                    except (OSError, PermissionError):
+                        self._persistence_error = "dynamic_state_write_failed"
+                try:
+                    with self._persist_lock:
+                        before = self._registry.revision()
+                        previous = self._registry.snapshot_state()
+                        previous_sids = {
+                            (
+                                entry["repo"], entry["number"], entry["subscriber_id"],
+                                entry.get("worktrees_command", ""),
+                            ): self._registry.storage_id_for(
+                                entry["repo"], entry["number"], entry["subscriber_id"],
+                                entry.get("worktrees_command", ""),
+                            )
+                            for entry in previous
+                        }
+                        fired = (
+                            self._registry.apply_snapshot(
+                                key, snap, fetch_revision=fetch_revision,
+                            ) if snap is not None
+                            else self._registry.sweep_timeouts((key,))
+                        )
+                        if self._registry.revision() != before or self._persistence_error is not None:
+                            try:
+                                self._persist()
+                            except StateCommitUncertain:
+                                for event in fired:
+                                    if not event.subscriber.acknowledged:
+                                        self._deliveries.legacy(event)
+                                raise
+                            except OSError:
+                                missing = [
+                                    entry for entry in previous
+                                    if self._registry.subscriber(
+                                        WatchKey(
+                                            entry["repo"], entry["number"],
+                                            entry.get("worktrees_command", ""),
+                                        ), entry["subscriber_id"],
+                                    ) is None
+                                ]
+                                if missing:
+                                    sids = tuple(
+                                        sid for entry in missing
+                                        if (sid := previous_sids.get((
+                                            entry["repo"], entry["number"], entry["subscriber_id"],
+                                            entry.get("worktrees_command", ""),
+                                        ))) is not None
+                                    )
+                                    rollback = VersionedSubscriptions(
+                                        missing,
+                                        storage_ids=sids if len(sids) == len(missing) else None,
+                                        allow_callback_cwd=self._supports_callback_cwd,
+                                    )
+                                    self._registry.restore_state(rollback)
+                                raise
+                except OSError:
+                    self._shutdown_event.wait(timeout=self._poll_interval)
+                    continue
+                self._deliveries.resume()
+                for event in fired:
+                    if event.subscriber.acknowledged:
+                        continue
+                    self._deliveries.legacy(event)
+                self._shutdown_event.wait(timeout=self._poll_interval)
+        finally:
+            with self._pollers_lock:
+                if self._pollers.get(key) is threading.current_thread():
+                    del self._pollers[key]
+        if not self._shutdown_event.is_set() and (
+            self._registry.watching_count(key) or has_dynamic_pr_demand(self._dynamic, key)
+        ):
             self._ensure_poller(key)
 
     def status(self) -> dict[str, Any]:
