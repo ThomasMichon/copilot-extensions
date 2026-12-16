@@ -12,6 +12,12 @@ CONFIG_DIR_ENV = "AGENT_BRIDGE_CONFIG_DIR"
 LEGACY_INSTALL_DIRNAME = ".agent-bridge"  # marketplace-isolation: allow legacy-compatibility
 ELEVATED_SUBDIR = "elevated"
 SCOPED_SERVICE_HASH_LENGTH = 12
+LEGACY_DEFAULT_PORT = 9280
+
+
+def default_port() -> int:
+    """Legacy client-fallback port when no active routing table exists."""
+    return LEGACY_DEFAULT_PORT
 
 
 def normalized_path(path: Path) -> str:

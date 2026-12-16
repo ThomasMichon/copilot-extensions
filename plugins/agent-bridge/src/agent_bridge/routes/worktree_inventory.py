@@ -50,17 +50,28 @@ async def _read_posix(
     )
 
 
-async def read(project: str, args: list[str], *, timeout: float) -> tuple[str | None, str]:
+async def read(
+    project: str,
+    args: list[str],
+    *,
+    timeout: float,
+    prefix: list[str] | tuple[str, ...] | None = None,
+    environment: dict[str, str] | None = None,
+) -> tuple[str | None, str]:
     from ..session_lifecycle_cli import (
         _agent_worktrees_environment, _agent_worktrees_launch_prefix,
     )
     from .worktrees import _kill_process_tree
 
     try:
-        prefix = _agent_worktrees_launch_prefix(allow_path_fallback=False)
+        if prefix is None:
+            prefix = await asyncio.to_thread(
+                _agent_worktrees_launch_prefix, allow_path_fallback=False,
+            )
         if not prefix:
             return None, "worktree_owner_unavailable"
-        environment = _agent_worktrees_environment()
+        if environment is None:
+            environment = await asyncio.to_thread(_agent_worktrees_environment)
         if os.name != "nt":
             return await _read_posix(
                 [*prefix, "--project", project, *args], timeout=timeout, env=environment,

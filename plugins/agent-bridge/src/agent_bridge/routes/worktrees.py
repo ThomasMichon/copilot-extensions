@@ -306,6 +306,10 @@ class WorktreeDiscoveryCache:
         Only the refresh owner starts this operation. Publication is atomic
         and fenced against source replacement or shutdown.
         """
+        if not fresh:
+            # Yield one loop turn so a caller-triggered warm_if_stale() /
+            # render_snapshot() response flushes before crawl subprocesses start.
+            await asyncio.sleep(0)
         self._sync_sources(self._resolver if self._resolver is not None else resolver)
         if resolver is None or not self._refresh.current(epoch):
             return
@@ -313,8 +317,29 @@ class WorktreeDiscoveryCache:
             (name, cfg) for name, cfg in worktree_sources(resolver).items()
             if cfg.project and cfg.worktree_discovery
         ]
+        inventory_only_names = getattr(resolver, "inventory_sources", None) or {}
+        shared_prefix: list[str] | None = None
+        shared_env: dict[str, str] | None = None
+        if any(name in inventory_only_names and not cfg.host for name, cfg in eligible):
+            from ..session_lifecycle_cli import (
+                _agent_worktrees_environment, _agent_worktrees_launch_prefix,
+            )
+
+            try:
+                shared_prefix = await asyncio.to_thread(
+                    _agent_worktrees_launch_prefix, allow_path_fallback=False,
+                )
+                if shared_prefix:
+                    shared_env = await asyncio.to_thread(_agent_worktrees_environment)
+            except (OSError, ValueError, RuntimeError):
+                shared_prefix = None
+                shared_env = None
         results = await asyncio.gather(
-            *(self._crawl_agent(name, cfg, resolver, epoch=epoch, classify=classify, **({"fresh": True} if fresh else {}))
+            *(self._crawl_agent(
+                name, cfg, resolver, epoch=epoch, classify=classify,
+                shared_inventory_prefix=shared_prefix, shared_inventory_env=shared_env,
+                **({"fresh": True} if fresh else {}),
+            )
               for name, cfg in eligible),
             return_exceptions=True,
         )
@@ -341,6 +366,8 @@ class WorktreeDiscoveryCache:
         epoch: int | None = None,
         classify: bool = True,
         fresh: bool = False,
+        shared_inventory_prefix: list[str] | None = None,
+        shared_inventory_env: dict[str, str] | None = None,
     ) -> list[_WorktreeEntry]:
         """List worktrees for a single agent via subprocess or SSH.
 
@@ -386,7 +413,10 @@ class WorktreeDiscoveryCache:
                     from .worktree_inventory import read
 
                     return await read(
-                        project, args, timeout=_CMD_TIMEOUT if timeout is None else timeout,
+                        project, args,
+                        timeout=_CMD_TIMEOUT if timeout is None else timeout,
+                        prefix=shared_inventory_prefix,
+                        environment=shared_inventory_env,
                     )
                 return await _run_local_ex(project, args, timeout=timeout)
             return await _run_ssh_ex(
@@ -508,7 +538,7 @@ async def _run_local_ex(
 ) -> tuple[str | None, str]:
     """Like :func:`_run_local`, also returning stderr (empty on success) so
     a caller can distinguish a timeout/crash from a rejected flag."""
-    binstub_str = _resolve_local_binstub(project)
+    binstub_str = await asyncio.to_thread(_resolve_local_binstub, project)
     cmd = [binstub_str, *(args if args is not None else ["list", "--json"])]
     return await _exec_ex(cmd, timeout=timeout)
 
