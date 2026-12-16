@@ -506,5 +506,26 @@ def test_plan_pre_launch_never_schedules_legacy_installer_for_promoted_agent_wor
     assert "updates" not in plan
     assert plan["diagnostics"][0]["reason"] == "application-footprint-managed"
 
+    # Also when a compat deploy-manifest.json coexists with the promoted app slot.
+    (app_root / "deploy-manifest.json").write_text(
+        json.dumps({
+            "service": "agent-worktrees",
+            "version": "1.48.8-dev1",
+            "runtime_version": _slot,
+            "source": {
+                "kind": "source",
+                "plugin": "agent-worktrees",
+                "version": "1.48.8-dev1",
+                "runtime_source": runtime_source,
+            },
+            "runtime_source": runtime_source,
+        }),
+        encoding="utf-8",
+    )
+    plan_with_manifest = update_cli.plan_pre_launch()
+    assert plan_with_manifest["action"] == "continue"
+    assert "updates" not in plan_with_manifest
+    assert plan_with_manifest["diagnostics"][0]["reason"] == "application-footprint-managed"
+
 
 
