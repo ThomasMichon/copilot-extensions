@@ -140,7 +140,7 @@ def load(root: Path) -> Selection | None:
         raise ValueError("relay-auth-invalid")
     for item in auth.values():
         text(item)
-    if auth.get("resource") == "*":
+    if auth.get("resource") == "*" or auth.get("tenant") == "*":
         raise ValueError("relay-auth-invalid")
     grants = value["grants"]
     grant_fields = {"principal", "source", "account", "recipient", "host", "action"}
@@ -155,7 +155,8 @@ def load(root: Path) -> Selection | None:
         for item in grant.values():
             text(item)
         if grant["action"] == "get-azure-token":
-            if set(grant) != grant_fields | azure_extra or grant["resource"] == "*":
+            if (set(grant) != grant_fields | azure_extra
+                    or grant["resource"] == "*" or grant["tenant"] == "*"):
                 raise ValueError("relay-grants-invalid")
             normalized_grants.append({
                 "principal": grant["principal"], "source": grant["source"],

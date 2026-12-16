@@ -56,7 +56,7 @@ class AccountSourceGrant:
             raise ValueError("invalid-account-source-grant")
         if self.action == "get-azure-token":
             if (not _text(self.resource) or self.resource == "*"
-                    or not _text(self.tenant)):
+                    or not _text(self.tenant) or self.tenant == "*"):
                 raise ValueError("invalid-account-source-grant")
         elif self.resource is not None or self.tenant is not None:
             raise ValueError("invalid-account-source-grant")

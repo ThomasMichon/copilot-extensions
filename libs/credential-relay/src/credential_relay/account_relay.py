@@ -346,7 +346,7 @@ class AccountRelay:
                         return None
                     for field_name in ("account", "host", "resource", "tenant"):
                         _text(provider[field_name])
-                    if provider["resource"] == "*":
+                    if provider["resource"] == "*" or provider["tenant"] == "*":
                         return None
                     if (
                         "require_account_verification" in provider

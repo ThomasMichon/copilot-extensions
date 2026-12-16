@@ -80,6 +80,7 @@ def test_azure_grant_preserves_resource_and_tenant_alongside_github_grant(tmp_pa
     {k: v for k, v in _azure_grant().items() if k != "resource"},
     {k: v for k, v in _azure_grant().items() if k != "tenant"},
     _azure_grant(resource="*"),
+    _azure_grant(tenant="*"),
     _azure_grant(action="get-custom-token"),
     _github_grant(resource=RESOURCE, tenant=TENANT),
     _github_grant(resource=RESOURCE),
