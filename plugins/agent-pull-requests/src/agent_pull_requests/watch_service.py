@@ -105,6 +105,7 @@ class WatchService:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._last_cycle: Document | None = None
         self._disk: asyncio.Task[Document | None] | None = None
+        self._reminder_task: asyncio.Task[Document | None] | None = None
         self._tasks: tuple[asyncio.Task[None], ...] = ()
         native_options: _NativeReadSelection = (
             {"native_read_concurrency": native_read_concurrency} if native_read_concurrency is not None else {}
@@ -231,19 +232,12 @@ class WatchService:
                 raise
             if self._last_cycle is not None and self._last_cycle["status"] != "observed":
                 raise RuntimeError("watch observation outcome uncertain")
-            if self._stale_reminders is not None and not self._stop.is_set():
-                try:
-                    await asyncio.to_thread(
-                        self._stale_reminders.process_cycle,
-                        expires_at=self._authority(),
-                        checkpoint=self._check,
-                    )
-                except (OperationLockedError, RepositoryBackpressure, ReplayCallerExpired):
-                    pass
-                except RequestDisconnected:
-                    if self._stop.is_set():
-                        return
-                    raise
+            if (
+                self._stale_reminders is not None
+                and not self._stop.is_set()
+                and (self._reminder_task is None or self._reminder_task.done())
+            ):
+                self._reminder_task = asyncio.create_task(self._run_stale_reminders())
             poll_deadline = time.monotonic() + self.interval
             stop_task = asyncio.create_task(self._stop.wait())
             wake_task = asyncio.create_task(self._wake.wait())
@@ -273,6 +267,21 @@ class WatchService:
                         await asyncio.wait_for(self._stop.wait(), cooldown)
                     except asyncio.TimeoutError:
                         pass
+
+    async def _run_stale_reminders(self) -> Document | None:
+        if self._stale_reminders is None or self._stop.is_set():
+            return None
+        try:
+            return cast(
+                Document,
+                await asyncio.to_thread(
+                    self._stale_reminders.process_cycle,
+                    expires_at=self._authority(),
+                    checkpoint=self._check,
+                ),
+            )
+        except (OperationLockedError, RepositoryBackpressure, ReplayCallerExpired, RequestDisconnected):
+            return None
 
     def _observe_cycle(self) -> Document:
         authority: Authority = {"expires_at": self._authority(), "checkpoint": self._check}
@@ -460,6 +469,8 @@ class WatchService:
             tasks: set[asyncio.Task[object]] = set(self._tasks)
             if self._disk is not None:
                 tasks.add(self._disk)
+            if self._reminder_task is not None:
+                tasks.add(self._reminder_task)
             remaining = deadline - loop.time()
             if remaining <= 0:
                 raise TimeoutError("watch service is not drained")

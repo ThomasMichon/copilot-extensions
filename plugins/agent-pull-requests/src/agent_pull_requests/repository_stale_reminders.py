@@ -28,9 +28,7 @@ ALLOWED_ACTIONS = frozenset({
     "address_review",
     "re_request_review",
     "rebase",
-    "fix_checks",
     "mark_ready",
-    "merge_consent",
 })
 COMMENT_STATUSES = frozenset({
     "disabled",
@@ -64,6 +62,7 @@ _MARKER_STRICT_RE = re.compile(
 _SELF_ECHO_RE = re.compile(r"<!--\s*agent-pull-requests:stale-reminder\b[^>]*-->")
 _MENTION_RE = re.compile(r"(?<![A-Za-z0-9_/`])@([A-Za-z0-9][A-Za-z0-9_.-]{0,127})")
 _AUTHOR_LOGIN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _CHANGES_STATES = frozenset(("REQUEST_CHANGES", "CHANGES_REQUESTED"))
 _BOT_LOGINS = frozenset({
     "copilot",
@@ -338,6 +337,7 @@ def render_stale_reminder_comment(
     candidate: Mapping[str, Any],
     *,
     attribution_header: str = DEFAULT_ATTRIBUTION_HEADER,
+    provider: str = "github",
 ) -> str:
     """Render an attributed, mention-safe in-PR stale reminder carrying the canonical marker."""
     if (
@@ -368,11 +368,12 @@ def render_stale_reminder_comment(
     if isinstance(reviewer, str) and reviewer.strip():
         safe_reviewer = sanitize_mentions(reviewer.strip())
         reviewer_note = f" from `{safe_reviewer}`"
+    mention = f"@<{author}>" if provider == "azure-devops" and _UUID_RE.fullmatch(author) else f"@{author}"
     lines = [
         attribution_header.strip(),
         "",
         (
-            f"@{author} — reminder (`{milestone}`): this pull request has been waiting on author "
+            f"{mention} — reminder (`{milestone}`): this pull request has been waiting on author "
             f"action since `{_format_utc(waiting_since)}` ({summary}{reviewer_note})."
         ),
         "",
@@ -432,27 +433,49 @@ def evaluate_pull(
     if author.casefold() in set(policy.exclude_authors):
         return {"pr": number, "author": author, "eligible": False, "reason": "excluded-author"}
 
-    action_doc = next_action(pull, now=now, max_age_seconds=policy.max_age_seconds)
+    # Filter bot reviews BEFORE selecting standing verdicts so a bot change request on the
+    # current head cannot shadow a human change request on an earlier head.
+    eval_pull = pull
+    had_bot_changes = False
+    if policy.ignore_bot_reviewers and isinstance(facts.get("reviews"), list):
+        raw_reviews = facts["reviews"]
+        filtered_reviews = []
+        for rev in raw_reviews:
+            if isinstance(rev, dict) and is_bot_login(rev.get("user")):
+                if rev.get("state") in _CHANGES_STATES and rev.get("dismissed") is False:
+                    had_bot_changes = True
+                continue
+            filtered_reviews.append(rev)
+        if len(filtered_reviews) != len(raw_reviews):
+            eval_pull = {**pull, "facts": {**facts, "reviews": filtered_reviews}}
+
+    action_doc = next_action(eval_pull, now=now, max_age_seconds=policy.max_age_seconds)
     action_name = action_doc["action"]
     action_reason = action_doc["reason"]
     if action_name not in policy.actions:
+        skip_reason = (
+            "bot-only-review"
+            if had_bot_changes and action_name not in ("unknown", "none")
+            else (action_reason if action_name in ("unknown", "none") else "not-waiting-on-author")
+        )
         return {
             "pr": number,
             "author": author,
             "action": action_name,
             "eligible": False,
-            "reason": action_reason if action_name in ("unknown", "none") else "not-waiting-on-author",
+            "reason": skip_reason,
         }
 
     head_sha = str(facts.get("head_sha") or "")
     observed_at = pull.get("observed_at")
-    activity = pull.get("activity") if isinstance(pull.get("activity"), dict) else {}
+    raw_activity = pull.get("activity")
+    activity: dict[str, Any] = raw_activity if isinstance(raw_activity, dict) else {}
     waiting_reviewer: str | None = None
     if action_name in ("address_review", "re_request_review"):
         if type(observed_at) is not int:
             return {"pr": number, "author": author, "eligible": False, "reason": "observation-unavailable"}
         standing = _standing_review_wait(
-            facts,
+            eval_pull["facts"],
             observed_at,
             list(action_doc.get("evidence") or ()),
             ignore_bot_reviewers=policy.ignore_bot_reviewers,
@@ -466,15 +489,28 @@ def evaluate_pull(
                 "reason": "bot-only-review" if policy.ignore_bot_reviewers else "review-evidence-unavailable",
             }
         waiting_since, waiting_review_id, waiting_reviewer = standing
+    elif action_name == "rebase":
+        cause = activity.get("conflict")
+        if (
+            not isinstance(cause, dict)
+            or type(cause.get("since")) is not int
+            or not isinstance(cause.get("event_id"), str)
+            or not cause["event_id"]
+        ):
+            return {"pr": number, "author": author, "eligible": False, "reason": "conflict-activity-unavailable"}
+        waiting_since = cause["since"]
+        waiting_review_id = f"conflict:{cause['event_id'][:16]}"
     else:
-        cause = activity.get("conflict") if action_name == "rebase" else None
-        if not isinstance(cause, dict):
-            cause = activity.get("candidate")
-        if not isinstance(cause, dict) or type(cause.get("since")) is not int:
+        cause = activity.get("candidate")
+        if (
+            not isinstance(cause, dict)
+            or type(cause.get("since")) is not int
+            or not isinstance(cause.get("event_id"), str)
+            or not cause["event_id"]
+        ):
             return {"pr": number, "author": author, "eligible": False, "reason": "activity-unavailable"}
         waiting_since = cause["since"]
-        short_head = head_sha[:12] if head_sha else "unknown"
-        waiting_review_id = f"{action_name}:{short_head}"
+        waiting_review_id = f"draft:{cause['event_id'][:16]}"
 
     if policy.not_before is not None and waiting_since < policy.not_before:
         return {

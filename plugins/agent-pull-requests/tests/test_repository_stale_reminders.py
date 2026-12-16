@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 from datetime import datetime, timezone
+from email.message import Message
 import io
 import json
 from pathlib import Path
@@ -19,6 +20,7 @@ from agent_pull_requests.repository_projection import RepositoryProjection
 from agent_pull_requests.repository_stale_comments import (
     CommentWriteConfig,
     ForgeCommentClient,
+    ForgeCommentError,
     StaleReminderRunner,
     StaleReminderTargetConfig,
     build_auth_header,
@@ -39,6 +41,7 @@ from agent_pull_requests.repository_stale_reminders import (
     sanitize_mentions,
 )
 from agent_pull_requests.repository_subscriptions import RepositorySubscriptions, contract
+from agent_pull_requests.watch_contract import PRSnapshot
 from agent_pull_requests.watch_provider import decode_snapshot
 from agent_pull_requests.watch_replay_store import ReplayStore
 
@@ -73,7 +76,9 @@ class _FakeOpener(urllib.request.OpenerDirector):
         self.calls.append({"method": method, "url": url, "headers": headers, "body": body})
         status, payload = self._handler(method, url, headers, body)
         if status >= 400:
-            raise HTTPError(url, status, "error", {}, io.BytesIO(json.dumps(payload).encode("utf-8")))
+            raise HTTPError(
+                url, status, "error", Message(), io.BytesIO(json.dumps(payload).encode("utf-8")),
+            )
         return _FakeHTTPResponse(status, payload)
 
 
@@ -106,7 +111,7 @@ def _observe_prs(
     now: int,
 ) -> None:
     numbers = [int(p["pr"]) for p in pulls]
-    snaps = {}
+    snaps: dict[tuple[str, str, int], PRSnapshot | None] = {}
     for p in pulls:
         num = int(p["pr"])
         snaps[(identity.key, identity.repo, num)] = decode_snapshot(
@@ -162,9 +167,11 @@ def test_canonical_marker_roundtrip_self_echo_and_higher_milestone_dedupe() -> N
     assert existing_milestones_for_review(comments, review="90123") == {"3d"}
 
     thresholds = parse_thresholds(["1d", "3d", "7d"])
-    assert find_comment_for_milestone(comments, review="90123", milestone="3d", thresholds=thresholds)["id"] == 2
+    hit_3d = find_comment_for_milestone(comments, review="90123", milestone="3d", thresholds=thresholds)
+    assert hit_3d is not None and hit_3d["id"] == 2
     # Higher milestone (3d) already present suppresses lower (1d) but allows 7d.
-    assert find_comment_for_milestone(comments, review="90123", milestone="1d", thresholds=thresholds)["id"] == 2
+    hit_1d = find_comment_for_milestone(comments, review="90123", milestone="1d", thresholds=thresholds)
+    assert hit_1d is not None and hit_1d["id"] == 2
     assert find_comment_for_milestone(comments, review="90123", milestone="7d", thresholds=thresholds) is None
     assert find_comment_for_milestone(comments, review="99999", milestone="3d", thresholds=thresholds) is None
 
@@ -272,9 +279,12 @@ def test_highest_due_only_backlog_protection_and_exclusions(tmp_path: Path) -> N
 
     # Capability advertisement confirms read-only cache-backed stale-reminders contract.
     cap = contract(reviewer_actions=True)
-    assert cap["stale_reminders"]["protocol"] == STALE_PROTOCOL
-    assert cap["stale_reminders"]["event_kind"] == "stale_reminder_due"
-    assert "stale-reminders" in cap["author_exclusions"]["operations"]
+    sr_cap = cap["stale_reminders"]
+    ae_cap = cap["author_exclusions"]
+    assert isinstance(sr_cap, dict) and isinstance(ae_cap, dict)
+    assert sr_cap["protocol"] == STALE_PROTOCOL
+    assert sr_cap["event_kind"] == "stale_reminder_due"
+    assert "stale-reminders" in ae_cap["operations"]
 
 
 def test_comment_rendering_sanitizes_unintended_mentions_and_rejects_bot_author() -> None:
@@ -440,7 +450,7 @@ def test_runner_emits_events_enforces_forge_marker_durability_and_subscription_e
 
     opener = _FakeOpener(handler)
     cfg = StaleReminderTargetConfig(
-        policy=StaleReminderPolicy(thresholds=(("1d", 86_400), ("3d", 259_200))),
+        policy=StaleReminderPolicy(thresholds=(("1d", 86_400), ("3d", 259_200)), not_before=base - 60),
         comments=CommentWriteConfig(
             enabled=True,
             dry_run=False,
@@ -528,7 +538,7 @@ def test_runner_read_only_mode_and_comment_failure_retry_without_duplicate_event
 
     opener = _FakeOpener(failing_then_ok)
     cfg = StaleReminderTargetConfig(
-        policy=StaleReminderPolicy(thresholds=(("1d", 86_400),)),
+        policy=StaleReminderPolicy(thresholds=(("1d", 86_400),), not_before=base - 60),
         comments=CommentWriteConfig(
             enabled=True,
             dry_run=False,
@@ -556,3 +566,164 @@ def test_runner_read_only_mode_and_comment_failure_retry_without_duplicate_event
     now_box[0] += 60
     r3 = runner.process_cycle(expires_at=int(now_box[0]) + 1000)
     assert r3["posted"] == 1 and r3["emitted"] == 0
+
+
+def test_review_hardening_not_before_truncation_authority_ado_and_bot_shadowing(
+    tmp_path: Path,
+) -> None:
+    # 1. Live comments require explicit not_before backlog protection; dry_run is permitted without it.
+    with pytest.raises(ValueError, match="not_before"):
+        StaleReminderTargetConfig(
+            policy=StaleReminderPolicy(thresholds=(("1d", 86_400),)),
+            comments=CommentWriteConfig(
+                enabled=True,
+                dry_run=False,
+                credential_command=(sys.executable, "-c", "print('tok')"),
+            ),
+        )
+    dry_cfg = StaleReminderTargetConfig(
+        policy=StaleReminderPolicy(thresholds=(("1d", 86_400),)),
+        comments=CommentWriteConfig(
+            enabled=True,
+            dry_run=True,
+            credential_command=(sys.executable, "-c", "print('tok')"),
+        ),
+    )
+    assert dry_cfg.comments.dry_run is True
+
+    # 2. Truncated comment history at MAX_COMMENT_PAGES fails closed instead of allowing duplicates.
+    gh_ident = RepositoryIdentity("test", "github", "https://github.com", "writer", "owner/repo")
+    full_page = [{"id": i, "body": "c", "user": {"login": "u"}} for i in range(1, 101)]
+    trunc_opener = _FakeOpener(lambda _m, _u, _h, _b: (200, full_page))
+    client = ForgeCommentClient(
+        dry_cfg.comments,
+        token_provider=lambda _a, _t: "write_tok",
+        opener=trunc_opener,
+    )
+    with pytest.raises(ForgeCommentError, match="truncated"):
+        client.list_comments(gh_ident, 99)
+
+    # 3. Expired authority refuses POST before hitting the forge.
+    post_calls = [0]
+
+    def _count_post(method: str, _u: str, _h: dict[str, str], _b: Any) -> tuple[int, Any]:
+        if method == "POST":
+            post_calls[0] += 1
+        return 201, {"id": 1, "body": "ok"}
+
+    budget_client = ForgeCommentClient(
+        dry_cfg.comments,
+        token_provider=lambda _a, _t: "write_tok",
+        opener=_FakeOpener(_count_post),
+    )
+    marker = format_marker("1d", "77", "2026-12-08")
+    with pytest.raises(ForgeCommentError, match="budget exhausted"):
+        budget_client.post_comment(gh_ident, 99, f"hi\n{marker}", marker=marker, remaining_budget=lambda: 0.2)
+    assert post_calls[0] == 0
+
+    # 4. Azure DevOps GUID author renders @<GUID> instead of @GUID.
+    ado_body = render_stale_reminder_comment(
+        {
+            "author": "12345678-1234-1234-1234-123456789abc",
+            "milestone": "1d",
+            "waiting_since": 1_765_000_000,
+            "action": "address_review",
+            "marker": marker,
+        },
+        provider="azure-devops",
+    )
+    assert "@<12345678-1234-1234-1234-123456789abc>" in ado_body
+
+    # 5. Bot CHANGES_REQUESTED on current head does not shadow human CHANGES_REQUESTED on earlier head,
+    #    and distinct conflict occurrences produce distinct waiting_review_ids.
+    base = 1_765_000_000
+    now_box = [float(base)]
+    _store, identity, projection, subs = _provision(tmp_path, now_box)
+    head1 = "1" * 40
+    head2 = "2" * 40
+    _observe_prs(
+        projection,
+        identity,
+        [
+            {
+                "pr": 40,
+                "author": "alice",
+                "head_sha": head1,
+                "reviews": [{
+                    "id": 700,
+                    "state": "CHANGES_REQUESTED",
+                    "user": "human_rev",
+                    "commit_id": head1,
+                    "dismissed": False,
+                    "submitted_at": _iso(base),
+                }],
+            },
+            {"pr": 41, "author": "bob", "head_sha": head1, "mergeable": False},
+        ],
+        now=base,
+    )
+    now_box[0] = float(base + 2 * 86_400)
+    # Advance PR 40 to head2 with a bot CHANGES_REQUESTED on head2 alongside standing human on head1.
+    _observe_prs(
+        projection,
+        identity,
+        [
+            {
+                "pr": 40,
+                "author": "alice",
+                "head_sha": head2,
+                "reviews": [
+                    {
+                        "id": 700,
+                        "state": "CHANGES_REQUESTED",
+                        "user": "human_rev",
+                        "commit_id": head1,
+                        "dismissed": False,
+                        "submitted_at": _iso(base),
+                    },
+                    {
+                        "id": 701,
+                        "state": "CHANGES_REQUESTED",
+                        "user": "lint-bot[bot]",
+                        "commit_id": head2,
+                        "dismissed": False,
+                        "submitted_at": _iso(base + 3600),
+                    },
+                ],
+            },
+            {"pr": 41, "author": "bob", "head_sha": head1, "mergeable": False},
+        ],
+        now=int(now_box[0]),
+    )
+    res1 = subs.execute(
+        identity.key, "c", "stale-reminders", {"thresholds": ["1d"]},
+        expires_at=int(now_box[0]) + 1000,
+    )
+    due_by_pr = {row["pr"]: row for row in res1["due"]}
+    assert 40 in due_by_pr and due_by_pr[40]["waiting_review_id"] == "700"
+    assert due_by_pr[40]["action"] == "re_request_review"
+    first_conflict_id = due_by_pr[41]["waiting_review_id"]
+    assert first_conflict_id.startswith("conflict:")
+
+    # Clear conflict on PR 41, then re-introduce conflict later on same head1 -> new event_id!
+    now_box[0] += 10
+    _observe_prs(
+        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "mergeable": True}],
+        now=int(now_box[0]),
+    )
+    now_box[0] += 10
+    _observe_prs(
+        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "mergeable": False}],
+        now=int(now_box[0]),
+    )
+    now_box[0] += 2 * 86_400
+    _observe_prs(
+        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "mergeable": False}],
+        now=int(now_box[0]),
+    )
+    res2 = subs.execute(
+        identity.key, "c", "stale-reminders", {"thresholds": ["1d"]},
+        expires_at=int(now_box[0]) + 1000,
+    )
+    second_conflict_id = {row["pr"]: row for row in res2["due"]}[41]["waiting_review_id"]
+    assert second_conflict_id != first_conflict_id

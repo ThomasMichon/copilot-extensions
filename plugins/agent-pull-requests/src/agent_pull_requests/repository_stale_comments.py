@@ -2,9 +2,12 @@
 
 Read-only PR observation remains strictly isolated from comment-posting authority:
 posting comments requires an explicit ``comments`` configuration carrying its own
-separate ``credential_command``. Every post inspects the PR's conversation history
-first for the canonical durable milestone marker so local state loss or host
-replacement never produces duplicate comments.
+separate ``credential_command`` and a ``not_before`` backlog activation boundary
+for live writes. Every post inspects complete PR conversation history first for
+the canonical durable milestone marker so local state loss or host replacement
+never produces duplicate comments. ``ForgeCommentClient`` supports GitHub, Gitea,
+and Azure DevOps; the unfiltered ``repository-local/v1`` observer profile currently
+serves GitHub and Gitea targets.
 """
 
 from __future__ import annotations
@@ -45,8 +48,9 @@ MAX_LEDGER_ENTRIES = 4096
 LEDGER_RETENTION_SECONDS = 90 * 86_400
 MAX_RESPONSE_BYTES = 1_048_576
 MAX_COMMENT_PAGES = 10
-MAX_CANDIDATES_PER_CYCLE = 16
+MAX_CANDIDATES_PER_CYCLE = 4
 DEFAULT_RETRY_BACKOFF_SECONDS = 300
+MIN_AUTHORITY_SECONDS = 1.0
 VALID_AUTH_SCHEMES = frozenset({"auto", "bearer", "token", "basic_pat"})
 
 
@@ -183,6 +187,12 @@ class StaleReminderTargetConfig:
     policy: StaleReminderPolicy
     comments: CommentWriteConfig = CommentWriteConfig()
 
+    def __post_init__(self) -> None:
+        if self.comments.enabled and not self.comments.dry_run and self.policy.not_before is None:
+            raise ValueError(
+                "enabling live stale-reminder PR comments requires an explicit not_before backlog boundary"
+            )
+
     @classmethod
     def parse(cls, raw: object, *, provider: str) -> StaleReminderTargetConfig:
         if not isinstance(raw, dict):
@@ -211,7 +221,7 @@ def _run_credential_command(argv: tuple[str, ...], timeout: float) -> str:
         raise ForgeCommentError("comment credential command timed out or failed") from None
     if proc.returncode != 0:
         raise ForgeCommentError("comment credential command exited non-zero")
-    token = proc.stdout.strip()
+    token = str(proc.stdout or "").strip()
     if not token:
         raise ForgeCommentError("comment credential command returned empty output")
     return token
@@ -242,10 +252,13 @@ class ForgeCommentClient:
             urllib.request.HTTPSHandler(context=context),
         )
 
-    def _token(self) -> str:
+    def _token(self, *, timeout: float | None = None) -> str:
         if not self.config.credential_command:
             raise ForgeCommentError("no separate comment credential_command configured")
-        return self._token_provider(self.config.credential_command, self.config.timeout_seconds)
+        effective = self.config.timeout_seconds if timeout is None else min(self.config.timeout_seconds, timeout)
+        if effective < MIN_AUTHORITY_SECONDS:
+            raise ForgeCommentError("comment authority budget exhausted before credential lookup")
+        return self._token_provider(self.config.credential_command, effective)
 
     def _request_json(
         self,
@@ -255,7 +268,11 @@ class ForgeCommentClient:
         *,
         body: dict[str, Any] | None = None,
         token: str,
+        timeout: float | None = None,
     ) -> tuple[int, Any]:
+        effective = self.config.timeout_seconds if timeout is None else min(self.config.timeout_seconds, timeout)
+        if effective < MIN_AUTHORITY_SECONDS:
+            raise ForgeCommentError("comment authority budget exhausted before HTTP request")
         headers = {
             "Accept": (
                 "application/vnd.github+json"
@@ -274,7 +291,7 @@ class ForgeCommentClient:
             url, data=raw_body, headers=headers, method=method,
         )
         try:
-            with self._get_opener().open(req, timeout=self.config.timeout_seconds) as resp:
+            with self._get_opener().open(req, timeout=effective) as resp:
                 status = int(getattr(resp, "status", 200))
                 raw = resp.read(MAX_RESPONSE_BYTES + 1)
                 if len(raw) > MAX_RESPONSE_BYTES:
@@ -288,15 +305,26 @@ class ForgeCommentClient:
         except (urllib.error.URLError, OSError, TimeoutError, UnicodeDecodeError, ValueError) as exc:
             raise ForgeCommentError(f"forge comment request failed: {exc}") from None
 
-    def list_comments(self, identity: RepositoryIdentity, number: int) -> list[dict[str, Any]]:
-        """Read bounded PR conversation comments to check durable milestone markers."""
-        token = self._token()
+    def list_comments(
+        self,
+        identity: RepositoryIdentity,
+        number: int,
+        *,
+        remaining_budget: Callable[[], float] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Read complete bounded PR conversation comments; fail closed if pagination truncates."""
+        budget = remaining_budget() if remaining_budget is not None else None
+        token = self._token(timeout=budget)
         api_base = resolve_api_base(identity)
         if identity.provider == "github":
             comments: list[dict[str, Any]] = []
+            page_size = 100
             for page in range(1, MAX_COMMENT_PAGES + 1):
-                url = f"{api_base}/repos/{identity.repo}/issues/{number}/comments?per_page=100&page={page}"
-                status, data = self._request_json(identity, "GET", url, token=token)
+                step_budget = remaining_budget() if remaining_budget is not None else None
+                url = f"{api_base}/repos/{identity.repo}/issues/{number}/comments?per_page={page_size}&page={page}"
+                status, data = self._request_json(
+                    identity, "GET", url, token=token, timeout=step_budget,
+                )
                 if status != 200 or not isinstance(data, list):
                     raise ForgeCommentError(f"unexpected GitHub comments response (HTTP {status})")
                 for row in data:
@@ -309,14 +337,20 @@ class ForgeCommentClient:
                         "author": user.get("login") if isinstance(user, dict) else "",
                         "url": row.get("html_url"),
                     })
-                if len(data) < 100:
-                    break
-            return comments
+                if len(data) < page_size:
+                    return comments
+            raise ForgeCommentError(
+                "GitHub PR comment history truncated at page limit; refusing to assume marker absent"
+            )
         if identity.provider == "gitea":
             comments = []
+            page_size = 50
             for page in range(1, MAX_COMMENT_PAGES + 1):
-                url = f"{api_base}/repos/{identity.repo}/issues/{number}/comments?limit=50&page={page}"
-                status, data = self._request_json(identity, "GET", url, token=token)
+                step_budget = remaining_budget() if remaining_budget is not None else None
+                url = f"{api_base}/repos/{identity.repo}/issues/{number}/comments?limit={page_size}&page={page}"
+                status, data = self._request_json(
+                    identity, "GET", url, token=token, timeout=step_budget,
+                )
                 if status != 200 or not isinstance(data, list):
                     raise ForgeCommentError(f"unexpected Gitea comments response (HTTP {status})")
                 for row in data:
@@ -329,9 +363,11 @@ class ForgeCommentClient:
                         "author": user.get("login") if isinstance(user, dict) else "",
                         "url": row.get("html_url"),
                     })
-                if len(data) < 50:
-                    break
-            return comments
+                if len(data) < page_size:
+                    return comments
+            raise ForgeCommentError(
+                "Gitea PR comment history truncated at page limit; refusing to assume marker absent"
+            )
         if identity.provider == "azure-devops":
             project, repository = identity.repo.split("/", 1)
             p_enc = urllib.parse.quote(project, safe="")
@@ -340,7 +376,10 @@ class ForgeCommentClient:
                 f"{api_base}/{p_enc}/_apis/git/repositories/{r_enc}"
                 f"/pullRequests/{number}/threads?api-version=7.1"
             )
-            status, data = self._request_json(identity, "GET", url, token=token)
+            step_budget = remaining_budget() if remaining_budget is not None else None
+            status, data = self._request_json(
+                identity, "GET", url, token=token, timeout=step_budget,
+            )
             if status != 200 or not isinstance(data, dict) or not isinstance(data.get("value"), list):
                 raise ForgeCommentError(f"unexpected ADO threads response (HTTP {status})")
             comments = []
@@ -365,15 +404,23 @@ class ForgeCommentClient:
         raise ForgeCommentError(f"unsupported provider: {identity.provider!r}")
 
     def post_comment(
-        self, identity: RepositoryIdentity, number: int, body: str, *, marker: str,
+        self,
+        identity: RepositoryIdentity,
+        number: int,
+        body: str,
+        *,
+        marker: str,
+        remaining_budget: Callable[[], float] | None = None,
     ) -> dict[str, Any]:
         """Post one PR conversation comment and verify readback contains the canonical marker."""
-        token = self._token()
+        budget = remaining_budget() if remaining_budget is not None else None
+        token = self._token(timeout=budget)
         api_base = resolve_api_base(identity)
         if identity.provider in ("github", "gitea"):
             url = f"{api_base}/repos/{identity.repo}/issues/{number}/comments"
+            step_budget = remaining_budget() if remaining_budget is not None else None
             status, data = self._request_json(
-                identity, "POST", url, body={"body": body}, token=token,
+                identity, "POST", url, body={"body": body}, token=token, timeout=step_budget,
             )
             if status not in (200, 201) or not isinstance(data, dict):
                 raise ForgeCommentError(f"comment post failed (HTTP {status})")
@@ -383,7 +430,10 @@ class ForgeCommentClient:
             readback_body = data.get("body")
             if not isinstance(readback_body, str) or marker not in readback_body:
                 rb_url = f"{api_base}/repos/{identity.repo}/issues/comments/{comment_id}"
-                rb_status, rb_data = self._request_json(identity, "GET", rb_url, token=token)
+                rb_budget = remaining_budget() if remaining_budget is not None else None
+                rb_status, rb_data = self._request_json(
+                    identity, "GET", rb_url, token=token, timeout=rb_budget,
+                )
                 if (
                     rb_status != 200
                     or not isinstance(rb_data, dict)
@@ -407,7 +457,10 @@ class ForgeCommentClient:
                 "comments": [{"parentCommentId": 0, "content": body, "commentType": 1}],
                 "status": 1,
             }
-            status, data = self._request_json(identity, "POST", url, body=payload, token=token)
+            step_budget = remaining_budget() if remaining_budget is not None else None
+            status, data = self._request_json(
+                identity, "POST", url, body=payload, token=token, timeout=step_budget,
+            )
             if status not in (200, 201) or not isinstance(data, dict):
                 raise ForgeCommentError(f"ADO thread post failed (HTTP {status})")
             thread_id = data.get("id")
@@ -506,14 +559,30 @@ class StaleReminderRunner:
         failed = 0
         processed = 0
 
+        def _remaining_authority() -> float:
+            if checkpoint is not None:
+                checkpoint()
+            rem = float(expires_at) - float(self.store.clock())
+            if rem < MIN_AUTHORITY_SECONDS:
+                raise ForgeCommentError("stale-reminder cycle authority expired")
+            return rem
+
         for target_key, target_cfg in self.targets.items():
             if processed >= MAX_CANDIDATES_PER_CYCLE:
                 break
             identity = self.projection.identities[target_key]
+
+            def _eval_target(
+                state: dict[str, Any],
+                _ident: RepositoryIdentity = identity,
+                _pol: StaleReminderPolicy = target_cfg.policy,
+            ) -> dict[str, Any]:
+                return evaluate_repository(
+                    state, _ident, "stale-reminder-runner", now=now, policy=_pol,
+                )
+
             evaluation = self.projection._transaction(
-                lambda state, ident=identity, pol=target_cfg.policy: evaluate_repository(
-                    state, ident, "stale-reminder-runner", now=now, policy=pol,
-                ),
+                _eval_target,
                 expires_at=expires_at,
                 checkpoint=checkpoint,
             )
@@ -540,6 +609,8 @@ class StaleReminderRunner:
                 retry_after = existing.get("retry_after")
                 if event_already and isinstance(retry_after, int) and now < retry_after:
                     continue
+                if float(expires_at) - float(self.store.clock()) < MIN_AUTHORITY_SECONDS:
+                    break
 
                 processed += 1
                 comment_status = "disabled"
@@ -549,11 +620,12 @@ class StaleReminderRunner:
                 next_retry_after: int | None = None
 
                 if target_cfg.comments.enabled:
-                    if checkpoint is not None:
-                        checkpoint()
                     client = self._client_factory(target_cfg.comments)
                     try:
-                        comments = client.list_comments(identity, number)
+                        _remaining_authority()
+                        comments = client.list_comments(
+                            identity, number, remaining_budget=_remaining_authority,
+                        )
                         matched = find_comment_for_milestone(
                             comments,
                             review=review_id,
@@ -572,20 +644,26 @@ class StaleReminderRunner:
                             )
                             already_present += 1
                         elif target_cfg.comments.dry_run:
-                            # Validate rendering in dry-run without posting.
                             render_stale_reminder_comment(
                                 candidate,
                                 attribution_header=target_cfg.comments.attribution_header,
+                                provider=identity.provider,
                             )
                             comment_status = "dry_run"
                             dry_run_count += 1
                         else:
+                            _remaining_authority()
                             body = render_stale_reminder_comment(
                                 candidate,
                                 attribution_header=target_cfg.comments.attribution_header,
+                                provider=identity.provider,
                             )
                             receipt = client.post_comment(
-                                identity, number, body, marker=str(candidate["marker"]),
+                                identity,
+                                number,
+                                body,
+                                marker=str(candidate["marker"]),
+                                remaining_budget=_remaining_authority,
                             )
                             comment_status = "posted"
                             comment_id = receipt["id"]

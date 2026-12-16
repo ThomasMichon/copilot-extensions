@@ -249,12 +249,15 @@ Per-subscription `exclude_authors` filters `stale_reminder_due` events as well.
 
 By default, PR observation remains strictly read-only (`forge_comment_status: "disabled"`).
 Enabling in-PR `@mention` comments requires an explicit `stale_reminders.comments`
-block with `enabled: true` and its own separate `credential_command` (plus optional
+block with `enabled: true` and its own separate `credential_command` (plus an
+explicit `not_before` backlog activation boundary for live writes, and optional
 `dry_run: true`, `attribution_header`, and `auth_scheme`). Before posting, the service
-inspects PR conversation comments for the canonical durable marker
+inspects complete PR conversation history for the canonical durable marker
 (`<!-- agent-pull-requests:stale-reminder v=1 milestone=<label> review=<id> due=<YYYY-MM-DD> -->`),
-skips duplicates even after local state loss, and persists a single-writer ledger at
-`<root>/stale-reminders.json`.
+refuses to post if comment history is truncated, skips duplicates even after local
+state loss, and persists a single-writer ledger at `<root>/stale-reminders.json`.
+The unfiltered `repository-local/v1` observer profile currently configures GitHub
+and Gitea targets.
 
 ### Original-request recovery
 
