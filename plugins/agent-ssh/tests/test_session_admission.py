@@ -534,6 +534,94 @@ def test_native_receiver_serializes_overlapping_admission_gate_evaluations(
     asyncio.run(exercise())
 
 
+def test_native_receiver_retains_listener_handle_when_denial_close_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted_flag = True
+
+    class ToggleGate:
+        def check(self) -> None:
+            if not admitted_flag:
+                raise AdmissionDenied("disconnected")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=ToggleGate(),
+        admission_interval=0.01,
+    )
+    attempts = 0
+
+    def flaky_close() -> None:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError("temporary Job close refusal")
+        selected.events.append("listener-close")
+
+    selected.listener.close.side_effect = flaky_close
+
+    async def exercise() -> None:
+        nonlocal admitted_flag
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        await reached(lambda: selected.owner.started.is_set())
+        admitted_flag = False
+        # First close fails inside denial revocation; run()'s final close() retries and succeeds.
+        with pytest.raises(OSError, match="temporary Job close refusal"):
+            await asyncio.wait_for(running, 3)
+        assert attempts >= 2
+        assert "listener-close" in selected.events
+        assert selected.owner.listener is None
+
+    asyncio.run(exercise())
+
+
+def test_native_receiver_revokes_transport_immediately_on_stall_while_preparation_locked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stalled = False
+    in_prepare = threading.Event()
+    release_prepare = threading.Event()
+
+    class StallingGate:
+        def check(self) -> None:
+            if stalled:
+                raise AdmissionStalled("native WTS query stalled")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=StallingGate(),
+        admission_interval=0.01,
+    )
+
+    def locked_prepare(_cfg: Any, _update: Any, *, preparation: Any = None) -> None:
+        in_prepare.set()
+        release_prepare.wait(5)
+
+    monkeypatch.setattr(gateway_sshd, "prepare_update", locked_prepare)
+
+    async def exercise() -> None:
+        nonlocal stalled
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        try:
+            await reached(in_prepare.is_set)
+            stalled = True
+            # Transport must close before locked_prepare is released.
+            await reached(lambda: "listener-close" in selected.events)
+            assert "forward-stop" in selected.events
+            assert not selected.owner.admitted
+            release_prepare.set()
+            with pytest.raises(AdmissionStalled, match="stalled"):
+                await asyncio.wait_for(running, 3)
+        finally:
+            release_prepare.set()
+            stop.set()
+            await asyncio.gather(running, return_exceptions=True)
+
+    asyncio.run(exercise())
+
+
 def test_native_receiver_advertises_admission_gate_capability() -> None:
     assert receiver.ADMISSION_GATE_CAPABILITY == "gateway-native-receiver-admission-gate-v1"
 

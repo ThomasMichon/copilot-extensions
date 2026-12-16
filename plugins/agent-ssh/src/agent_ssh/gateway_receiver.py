@@ -205,12 +205,12 @@ class NativeReceiver:
         """Close the reverse forward and any owned listener immediately."""
         try:
             if self._forward_active:
-                self._forward_active = False
                 await self.forward.stop()
+                self._forward_active = False
         finally:
             if self.listener is not None:
-                listener, self.listener = self.listener, None
-                await _local(listener.close)
+                await _local(self.listener.close)
+                self.listener = None
 
     async def _revoke_for_denial(self, reason: str) -> None:
         self.admitted = False
@@ -310,6 +310,14 @@ class NativeReceiver:
                 if stop.is_set():
                     return
                 await asyncio.sleep(self.admission_interval)
+            except BaseException:
+                self.admitted = False
+                self.started.clear()
+                self.membership_current = False
+                serving.cancel()
+                watchdog.cancel()
+                await _settle_preserving_cancel(asyncio.create_task(self._revoke_transport()))
+                raise
             finally:
                 if (
                     self._reconnect_failure is not None
