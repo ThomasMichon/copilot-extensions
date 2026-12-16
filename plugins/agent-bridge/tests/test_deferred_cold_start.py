@@ -332,7 +332,9 @@ def test_retried_load_keeps_each_sessions_original_restart_status(
     # other's history. The retry must still resume both surviving Hosts.
     db = Database(tmp_path / "two.db")
     for index, sid in enumerate(("s1", "s2")):
-        db.create_session(sid, "test", None, ".", "local", "starting", 100.0 + index,
+        placement = tmp_path / sid
+        placement.mkdir()
+        db.create_session(sid, "test", None, str(placement), "local", "starting", 100.0 + index,
                           acp_session_id=f"acp-{sid}")
     db.flush()
     mgr = SessionManager(db, defer_rehydrate=True, session_host_state_dir=str(tmp_path))

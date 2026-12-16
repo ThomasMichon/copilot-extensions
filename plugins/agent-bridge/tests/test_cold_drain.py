@@ -415,9 +415,9 @@ async def test_cold_drain_uncertain_reconnect_admission_is_never_replayed(
         release = asyncio.Event()
         original = successor._run_prompt
 
-        async def delayed(*args: Any) -> None:
+        async def delayed(*args: Any, **kwargs: Any) -> None:
             await release.wait()
-            await original(*args)
+            await original(*args, **kwargs)
 
         monkeypatch.setattr(successor, "_run_prompt", delayed)
         monkeypatch.setattr(
