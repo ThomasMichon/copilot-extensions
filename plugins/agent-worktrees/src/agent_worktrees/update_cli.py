@@ -703,7 +703,8 @@ def plan_pre_launch() -> dict:
         wm_dir = aw_runtime_root
         wm_manifest = wm_dir / "deploy-manifest.json"
         if not wm_manifest.exists():
-            staleness = "missing"
+            from .reconcile_application_footprint import application_staleness
+            staleness = application_staleness("agent-worktrees", wm_dir, _reconcile.payload_version(aw_plugin_dir))
         else:
             _manifest_data = svc._read_manifest(wm_manifest)
             _source_kind = ((_manifest_data or {}).get("source") or {}).get("kind")

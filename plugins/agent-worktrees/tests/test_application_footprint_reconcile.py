@@ -212,3 +212,174 @@ def test_machines_runtime_accepts_application_mode(
     prefix, _env, python = machines_runtime.selected()
     assert python == fake_py
     assert prefix[0] == str(fake_py)
+
+
+def _write_promoted_app_slot(
+    home: Path,
+    name: str,
+    version: str,
+    *,
+    commit: str = "a" * 40,
+    assembly: str = "b" * 64,
+    profile: str = "c" * 16,
+    complete: bool = True,
+    declared_name: str | None = None,
+) -> tuple[Path, str, dict[str, object]]:
+    import os
+
+    app_root = home / ".copilot-extensions" / "apps" / name
+    source_ver = f"{version}+source.{commit}.{assembly[:16]}"
+    slot_name = f"{source_ver}.profile.{profile}"
+    slot_dir = app_root / "versions" / slot_name
+    interp_dir = slot_dir / ".venv" / ("Scripts" if os.name == "nt" else "bin")
+    interp_dir.mkdir(parents=True, exist_ok=True)
+    (interp_dir / ("python.exe" if os.name == "nt" else "python")).write_bytes(b"fixture")
+    runtime_source: dict[str, object] = {
+        "schema": "copilot-extensions.runtime-source",
+        "version": 1,
+        "plugin": name,
+        "package_version": version,
+        "source_commit": commit,
+        "source_tree": "d" * 40,
+        "assembly_hash": assembly,
+        "runtime_version": source_ver,
+    }
+    application = {
+        "name": declared_name or name,
+        "module": f"{name.replace('-', '_')}.__main__:main",
+        "commands": [name],
+        "root_environment": f"{name.upper().replace('-', '_')}_HOME",
+        "construction": {
+            "identity": {
+                "runtime_version": source_ver,
+                "runtime_source": runtime_source,
+            },
+            "runtime_version": slot_name,
+            "payload_hash": "e" * 64,
+        },
+    }
+    (slot_dir / "application.json").write_text(json.dumps(application), encoding="utf-8")
+    (slot_dir / "runtime-source.json").write_text(json.dumps(runtime_source), encoding="utf-8")
+    if complete:
+        (slot_dir / ".install-complete.json").write_text(
+            json.dumps({"version": slot_name, "completed_at": "fixture", "pid": 0}),
+            encoding="utf-8",
+        )
+    (app_root / "current-version").write_text(slot_name + "\n", encoding="utf-8")
+    return app_root, slot_name, runtime_source
+
+
+def _copy_versioned_runtime_helpers(payload: Path) -> None:
+    import shutil
+
+    src_dir = Path(__file__).resolve().parents[3] / "libs" / "versioned-runtime"
+    scripts = payload / "scripts"
+    scripts.mkdir(parents=True, exist_ok=True)
+    for helper in src_dir.glob("versioned_runtime*.py"):
+        shutil.copyfile(helper, scripts / helper.name)
+
+
+def test_reconcile_build_plan_accepts_current_promoted_app_without_deploy_manifest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2542: up-to-date promoted apps without deploy-manifest.json emit zero diagnostics."""
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    repo = tmp_path / "repo"
+    (repo / ".github" / "copilot").mkdir(parents=True)
+    (repo / ".github" / "copilot" / "settings.json").write_text(
+        json.dumps({"enabledPlugins": {f"agent-codespaces@{reconcile.MARKETPLACE}": True}}),
+        encoding="utf-8",
+    )
+    payload = _fake_plugin(tmp_path, "agent-codespaces", version="0.8.41-dev1")
+    _copy_versioned_runtime_helpers(payload)
+    app_root, _slot, _rs = _write_promoted_app_slot(tmp_path, "agent-codespaces", "0.8.41-dev1")
+    assert not (app_root / "deploy-manifest.json").exists()
+
+    monkeypatch.setattr(
+        reconcile,
+        "core_installed_payload_dir",
+        lambda name: payload if name == "agent-codespaces" else None,
+    )
+
+    assert reconcile.runtime_deployed_version("agent-codespaces", root=app_root) == "0.8.41-dev1"
+
+    plan = reconcile.build_plan(repo, machine="test", cache={}, save=False)
+    assert plan["action"] == "continue"
+    assert "diagnostics" not in plan
+    assert "updates" not in plan
+
+
+def test_check_runtime_freshness_supports_promoted_app_slot_and_fails_closed_on_corruption(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """#2542: freshness checks read canonical app-slot metadata without deploy-manifest.json."""
+    from agent_worktrees.reconcile_application_footprint import application_staleness
+    from agent_worktrees.reconcile_freshness import check_runtime_freshness
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    payload = _fake_plugin(tmp_path, "agent-codespaces", version="0.8.40-dev1")
+    _copy_versioned_runtime_helpers(payload)
+    app_root, _slot, runtime_source = _write_promoted_app_slot(
+        tmp_path, "agent-codespaces", "0.8.41-dev1",
+    )
+    assert application_staleness("agent-codespaces", app_root, "0.8.41-dev1") == "current"
+    assert application_staleness("agent-codespaces", app_root, "0.8.42-dev1") == "stale"
+
+    # Older payload -> runtime-payload-older (NOT runtime-freshness-unavailable).
+    _snap, diag = check_runtime_freshness("agent-codespaces", payload, app_root)
+    assert diag is not None
+    assert diag["reason"] == "runtime-payload-older"
+
+    # Newer marketplace payload without matching runtime-source.json ->
+    # runtime-source-selection-required.
+    (payload / "plugin.json").write_text(
+        json.dumps({
+            "name": "agent-codespaces",
+            "version": "0.8.42-dev1",
+            "runtimeScope": "universal",
+        }),
+        encoding="utf-8",
+    )
+    _snap, diag = check_runtime_freshness("agent-codespaces", payload, app_root)
+    assert diag is not None
+    assert diag["reason"] == "runtime-source-selection-required"
+
+    # Matching source receipt + kind="source" -> freshness passes cleanly;
+    # build_plan routes to application-footprint-managed.
+    (payload / "runtime-source.json").write_text(json.dumps(runtime_source), encoding="utf-8")
+    _snap, diag = check_runtime_freshness("agent-codespaces", payload, app_root)
+    assert diag is None
+
+    # Incomplete slot (no .install-complete.json) -> fails closed.
+    bad_home = tmp_path / "bad-incomplete"
+    bad_root, _, _ = _write_promoted_app_slot(
+        bad_home, "agent-codespaces", "0.8.41-dev1", complete=False,
+    )
+    _snap, diag = check_runtime_freshness("agent-codespaces", payload, bad_root)
+    assert diag is not None
+    assert diag["reason"] == "runtime-freshness-unavailable"
+
+    # Mismatched declared plugin name -> fails closed with runtime-freshness-unavailable.
+    wrong_home = tmp_path / "bad-name"
+    wrong_root, _, _ = _write_promoted_app_slot(
+        wrong_home, "agent-codespaces", "0.8.41-dev1", declared_name="agent-logger",
+    )
+    _snap, diag = check_runtime_freshness("agent-codespaces", payload, wrong_root)
+    assert diag is not None
+    assert diag["reason"] == "runtime-freshness-unavailable"
+
+    # Legacy root without application.json and without deploy-manifest.json -> still fails closed.
+    legacy_root = tmp_path / ".agent-codespaces"
+    (legacy_root / "versions" / "0.8.41-dev1").mkdir(parents=True)
+    (legacy_root / "current-version").write_text("0.8.41-dev1\n", encoding="utf-8")
+    _snap, diag = check_runtime_freshness("agent-codespaces", payload, legacy_root)
+    assert diag is not None
+    assert diag["reason"] == "runtime-freshness-unavailable"
+    assert "no deployment manifest" in diag["message"]
+

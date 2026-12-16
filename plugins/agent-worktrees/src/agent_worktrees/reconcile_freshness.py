@@ -130,6 +130,10 @@ def check_runtime_freshness(
         if expected is not None and not isinstance(expected, dict):
             raise ValueError("The cached runtime freshness snapshot is invalid")
         manifest = _document(root / "deploy-manifest.json")
+        if manifest is None:
+            from .reconcile_application_footprint import application_deployed_slot_manifest
+
+            manifest = application_deployed_slot_manifest(plugin, root)
         selected = _read(root / "current-version")
         source_receipt = _document(payload / "runtime-source.json")
         payload_manifest = _document(payload / "plugin.json")
@@ -249,6 +253,9 @@ def check_runtime_freshness(
                     "The runtime was installed from another local source; "
                     "use an explicit update to change its deployment source.",
                 )
+        elif kind == "source":
+            if "runtime_source" not in manifest:
+                raise ValueError("The deployed runtime source lacks a source receipt")
         elif kind != "marketplace" and "kind" in source:
             raise ValueError("The deployed runtime source kind is unsupported")
         return snapshot, None

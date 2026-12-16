@@ -460,21 +460,19 @@ def runtime_dir(name: str, home: Path | None = None) -> Path:
 
 
 def runtime_deployed_version(
-    name: str,
-    home: Path | None = None,
-    *,
-    root: Path | None = None,
+    name: str, home: Path | None = None, *, root: Path | None = None,
 ) -> str | None:
-    """Version recorded in the plugin's runtime deploy manifest, if present."""
+    """Version recorded in the plugin's runtime deploy manifest or app slot, if present."""
     selected_root = root or runtime_dir(name, home)
     data = _read_json(selected_root / "deploy-manifest.json")
-    if not data:
-        return None
-    src = data.get("source")
-    if isinstance(src, dict) and src.get("version"):
-        return str(src["version"])
-    v = data.get("version")
-    return str(v) if v else None
+    if data:
+        src = data.get("source")
+        if isinstance(src, dict) and src.get("version"):
+            return str(src["version"])
+        v = data.get("version")
+        return str(v) if v else None
+    from .reconcile_application_footprint import application_deployed_version
+    return application_deployed_version(name, selected_root)
 
 
 def _explicit_context_receipt() -> tuple[Path, dict[str, Any]] | None:
