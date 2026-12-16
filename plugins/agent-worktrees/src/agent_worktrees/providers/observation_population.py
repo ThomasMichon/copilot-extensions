@@ -6,6 +6,8 @@ import json
 import re
 import time as time
 from datetime import datetime
+from email.utils import parsedate_to_datetime
+import math
 from typing import Any, cast
 from urllib.parse import quote, urlencode, urlsplit
 
@@ -21,6 +23,10 @@ from .observation_inventory import MAX_PAGES, PAGE_SIZE
 MAX_REQUESTS = 64
 MAX_PULLS = 1000
 MAX_IDENTITIES = 128
+MAX_HEADER_BYTES = 32768
+MAX_RETRY_AFTER_SECONDS = 86400
+DEFAULT_RATE_LIMIT_SECONDS = 60
+RESULT_VERSIONS = (1, 2)
 ACQUISITION: dict[str, Any] = {
     "protocol": ACQUISITION_PROTOCOL, "user_ids": "uuid-lowercase",
     "query_fields": {"from": "creatorId", "assigned": "reviewerId"},
@@ -40,9 +46,22 @@ class _Limit(Exception):
     pass
 
 
+class _RateLimited(Exception):
+    def __init__(self, retry_after: int) -> None:
+        self.retry_after = retry_after
+        super().__init__(f"population rate limited ({retry_after}s)")
+
+
+class _ReadError(ProviderError):
+    def __init__(self, message: str, *, retry_after: int | None = None) -> None:
+        self.retry_after = retry_after
+        super().__init__(message)
+
+
 def contract() -> dict[str, Any]:
     return {
         "protocol": "agent-worktrees.pr-population/v1", "filter_protocol": PROTOCOL,
+        "result_versions": list(RESULT_VERSIONS),
         "providers": {"azure-devops": {
             **CAPABILITIES, "assigned_semantics": "native reviewer user IDs",
             "identity_semantics": "canonical lowercase IdentityRef.id UUID",
@@ -86,31 +105,96 @@ def validate(
     return plan(expression, ACQUISITION)
 
 
-def _read(url: str, credentials: ObservationCredentials, deadline: float) -> object:
+def _parse_retry_after(headers: list[tuple[str, str]], *, now: float) -> int | None:
+    best: int | None = None
+    for name, raw_value in headers:
+        if name.casefold() != "retry-after":
+            continue
+        text = raw_value.strip()
+        if not text:
+            continue
+        seconds: int | None = None
+        if text.isascii() and text.isdigit():
+            parsed = int(text)
+            if parsed > 0:
+                seconds = min(MAX_RETRY_AFTER_SECONDS, parsed)
+        else:
+            try:
+                dt = parsedate_to_datetime(text)
+                if dt.tzinfo is not None:
+                    delta = math.ceil(dt.timestamp() - now)
+                    if delta > 0:
+                        seconds = min(MAX_RETRY_AFTER_SECONDS, delta)
+            except (TypeError, ValueError, OverflowError, OSError):
+                seconds = None
+        if seconds is not None:
+            best = seconds if best is None else max(best, seconds)
+    return best
+
+
+def _parse_http_response(raw: str, *, now: float) -> tuple[int, str, int | None]:
+    if not isinstance(raw, str) or len(raw.encode("utf-8")) > MAX_BYTES + MAX_HEADER_BYTES:
+        raise _ReadError("population response capture exceeded")
+    current = raw
+    while current.startswith("HTTP/"):
+        headers_text, separator, body = current.partition("\r\n\r\n")
+        if not separator:
+            headers_text, separator, body = current.partition("\n\n")
+        if not separator or len(headers_text.encode("utf-8")) > MAX_HEADER_BYTES:
+            raise _ReadError("invalid population response headers")
+        lines = headers_text.splitlines()
+        if not lines:
+            raise _ReadError("invalid population response status")
+        parts = lines[0].split(None, 2)
+        if len(parts) < 2 or not parts[1].isascii() or not parts[1].isdigit():
+            raise _ReadError("invalid population response status")
+        status = int(parts[1])
+        if 100 <= status < 200:
+            current = body
+            continue
+        reason = parts[2].casefold() if len(parts) > 2 else ""
+        if status == 200 and "connection established" in reason and body.startswith("HTTP/"):
+            current = body
+            continue
+        if not 200 <= status <= 599:
+            raise _ReadError("invalid population response status")
+        parsed_headers: list[tuple[str, str]] = []
+        for header_line in lines[1:]:
+            key, colon, value = header_line.partition(":")
+            if colon:
+                parsed_headers.append((key.strip(), value.strip()))
+        retry_after = _parse_retry_after(parsed_headers, now=now)
+        return status, body, retry_after
+    raise _ReadError("invalid population HTTP framing")
+
+
+def _read(url: str, credentials: ObservationCredentials, deadline: float) -> tuple[object, int | None]:
     if time.monotonic() >= deadline:
-        raise ProviderError("population deadline exhausted")
+        raise _ReadError("population deadline exhausted")
     authorization = credentials.authorization()
     remaining = deadline - time.monotonic()
     if remaining <= 0:
-        raise ProviderError("population deadline exhausted")
+        raise _ReadError("population deadline exhausted")
     result = run_cli(
-        ["curl", "-q", "--globoff", "--silent", "--show-error", "--request", "GET",
+        ["curl", "-q", "--globoff", "--silent", "--show-error", "--include",
+         "--suppress-connect-headers", "--request", "GET",
          "--proto", "=https", "--max-redirs", "0", "--max-time", str(remaining),
-         "--url", url, "--header", "@-", "--header", "Accept: application/json",
-         "--write-out", "\n%{http_code}"],
+         "--url", url, "--header", "@-", "--header", "Accept: application/json"],
         input_text="Authorization: " + authorization + "\n", timeout=remaining,
-        max_stdout_bytes=MAX_BYTES + 8, max_stderr_bytes=8192,
+        max_stdout_bytes=MAX_BYTES + MAX_HEADER_BYTES, max_stderr_bytes=8192,
     )
     if result.returncode or time.monotonic() >= deadline:
-        raise ProviderError("population read unavailable")
-    body, separator, status = result.stdout.rpartition("\n")
-    if not separator or status != "200" or len(body.encode("utf-8")) > MAX_BYTES:
-        raise ProviderError("population read unavailable")
+        raise _ReadError("population read unavailable")
+    status, body, retry_after = _parse_http_response(result.stdout, now=time.time())
+    if status in (429, 503):
+        raise _RateLimited(retry_after or DEFAULT_RATE_LIMIT_SECONDS)
+    if status != 200 or len(body.encode("utf-8")) > MAX_BYTES:
+        raise _ReadError("population read unavailable", retry_after=retry_after)
     try:
         value: object = json.loads(body)
-        return value
+        return value, retry_after
     except (ValueError, RecursionError):
-        raise ProviderError("population returned invalid bounded JSON") from None
+        raise _ReadError("population returned invalid bounded JSON", retry_after=retry_after) from None
 
 
 def _instant(value: object) -> float | None:
@@ -199,8 +283,10 @@ def population(
     provider: str, repo: str, *, api_base: str, expression: Expression,
     credential_source: CredentialSource,
     max_pages: int = 4, max_pulls: int = 200, deadline: float | None = None,
-    query_offset: int = 0,
+    query_offset: int = 0, result_version: int = 1,
 ) -> dict[str, Any]:
+    if type(result_version) is not int or result_version not in RESULT_VERSIONS:
+        raise ValueError("unsupported population result version")
     queries = validate(provider, repo, api_base, expression, max_pages, max_pulls)
     if type(query_offset) is not int or not 0 <= query_offset < MAX_REQUESTS:
         raise ValueError("population query offset outside bounded rotation")
@@ -215,8 +301,16 @@ def population(
         credential_source, provider=provider, api_base=endpoint, repository=repo,
         max_requests=MAX_REQUESTS,
     )
+    needs_tags = "tags" in expression.fields
+    retry_after_seconds: int | None = None
+
+    def _note_retry(seconds: int | None) -> None:
+        nonlocal retry_after_seconds
+        if seconds is not None:
+            retry_after_seconds = seconds if retry_after_seconds is None else max(retry_after_seconds, seconds)
+
     result: dict[str, Any] = {
-        "schema": "agent-worktrees.pr-population", "version": 1,
+        "schema": "agent-worktrees.pr-population", "version": result_version,
         "provider": provider, "api_base": endpoint, "repo": repo,
         "filter_revision": expression.revision, "outcome": "partial", "pages": 0,
         "max_pages": max_pages, "max_pulls": max_pulls, "error": "page_limit", "pulls": [],
@@ -224,7 +318,7 @@ def population(
     known: dict[int, dict[str, Any]] = {}
     now = time.time()
     try:
-        for query in queries:
+        for query_index, query in enumerate(queries):
             seen: set[int] = set()
             page = 0
             while True:
@@ -237,11 +331,17 @@ def population(
                 if query is not None:
                     key, identity = query
                     parameters["searchCriteria." + key] = identity
-                rows = _page(_read(base + "?" + urlencode(parameters), credentials, deadline), repo)
+                payload, retry_after = _read(base + "?" + urlencode(parameters), credentials, deadline)
+                _note_retry(retry_after)
+                rows = _page(payload, repo)
                 if seen.intersection(row["pullRequestId"] for row in rows):
                     raise ValueError("population page repeated")
                 result["pages"] += 1
                 if not rows:
+                    if retry_after is not None and (
+                        query_index + 1 < len(queries) or (needs_tags and result["pulls"])
+                    ):
+                        raise _RateLimited(retry_after)
                     break
                 for row in rows:
                     number = row["pullRequestId"]
@@ -262,32 +362,66 @@ def population(
                         for key, value in facts.items():
                             if accepted[key] != value:
                                 accepted[key] = None
+                if retry_after is not None:
+                    raise _RateLimited(retry_after)
                 page += 1
         result.update(outcome="complete", error="")
+    except _RateLimited as limited:
+        _note_retry(limited.retry_after)
+        result.update(
+            outcome="partial" if result["pages"] else "unavailable",
+            error="rate_limited",
+        )
     except _Limit as error:
         result["error"] = str(error)
+    except _ReadError as error:
+        _note_retry(error.retry_after)
+        result.update(outcome="partial" if result["pages"] else "unavailable",
+                      error="read_unavailable")
     except (OSError, ValueError, ProviderError, UnicodeError):
         result.update(outcome="partial" if result["pages"] else "unavailable",
                       error="read_unavailable")
-    # Labels are a separate native collection. Missing or failed evidence stays unknown.
-    for member in result["pulls"] if result["error"] != "read_unavailable" else []:
+    # Labels are a separate native collection fetched only when demanded by the filter.
+    label_members = (
+        result["pulls"]
+        if needs_tags and result["error"] not in ("read_unavailable", "rate_limited")
+        and retry_after_seconds is None
+        else []
+    )
+    for index, member in enumerate(label_members):
         try:
-            labels = _labels(_read(
+            label_payload, retry_after = _read(
                 base + f"/{member['number']}/labels?api-version=7.1", credentials, deadline,
-            ))
+            )
+            _note_retry(retry_after)
+            labels = _labels(label_payload)
             if labels is None:
                 raise ValueError("population labels incomplete")
             member["facts"]["tags"] = labels
+            if retry_after is not None and index + 1 < len(label_members):
+                result.update(outcome="partial", error="rate_limited")
+                break
+        except _RateLimited as limited:
+            _note_retry(limited.retry_after)
+            result.update(outcome="partial", error="rate_limited")
+            break
+        except _ReadError as error:
+            _note_retry(error.retry_after)
+            result.update(outcome="partial", error="metadata_unavailable")
+            break
         except (OSError, ValueError, ProviderError, UnicodeError):
             result.update(outcome="partial", error="metadata_unavailable")
             break
     for member in result["pulls"]:
         member["match"] = expression.evaluate(member["facts"], now=now)
-    # Activity is deliberately unsupported, not an incomplete advertised field.
+    # Activity is deliberately unsupported; tags are omitted when undemanded by the filter.
+    ignored_none = {"activity_at"} if needs_tags else {"activity_at", "tags"}
     if any(any(value is None for key, value in member["facts"].items()
-               if key != "activity_at") or member["match"] == "unknown"
+               if key not in ignored_none) or member["match"] == "unknown"
            for member in result["pulls"]):
         result.update(outcome="partial", error=result["error"] or "metadata_incomplete")
+    if result_version == 2:
+        result["retry_after_seconds"] = retry_after_seconds
     members, result["pulls"] = result["pulls"], []
     size = len(json.dumps(result, allow_nan=False).encode("utf-8")) + 64
     for member in members:

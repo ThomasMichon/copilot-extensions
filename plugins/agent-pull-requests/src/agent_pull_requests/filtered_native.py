@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import json
 import math
 import os
 from pathlib import Path
 import tempfile
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from agent_procutil.owned_budget import OwnedExecutionBudget
 from agent_procutil.owned_process import OwnedCleanupError
@@ -26,6 +27,16 @@ if TYPE_CHECKING:
     from .watch_observer import NativeObservationBinding
 
 PROTOCOL = "agent-worktrees.pr-population/v1"
+_MAX_RETRY_AFTER_SECONDS = 86400
+_V1_RESULT_FIELDS = frozenset({
+    "schema", "version", "provider", "api_base", "repo", "filter_revision",
+    "outcome", "pages", "max_pages", "max_pulls", "error", "pulls",
+})
+_V2_RESULT_FIELDS = _V1_RESULT_FIELDS | {"retry_after_seconds"}
+
+
+class _QualifiedSupport(dict[str, Any]):
+    result_version: int = 1
 
 
 def qualify(
@@ -52,10 +63,16 @@ def qualify(
         selected = Expression.parse({"protocol": FILTER_PROTOCOL, "where": {"repo": [identity.repo]}})
         selected.require(support, {identity.repo})
         plan(selected, support.get("acquisition", {}))
+        versions = value.get("result_versions")
+        qualified = _QualifiedSupport(support)
+        qualified.result_version = (
+            2 if isinstance(versions, list) and any(type(item) is int and item == 2 for item in versions)
+            else 1
+        )
     except (ValueError, KeyError, TypeError, UnicodeError, RecursionError):
         raise RepositoryNativeUnsupported("selected native population contract unsupported") from None
     checkpoint()
-    return support
+    return qualified
 
 
 def _seconds(budget: OwnedExecutionBudget, *, qualified: bool) -> int:
@@ -70,6 +87,8 @@ def population(
     binding: NativeObservationBinding, expression: Expression, *, root: Path,
     checkpoint: Checkpoint, start_checkpoint: Checkpoint | None = None, query_offset: int = 0,
     deadline: float | None = None, on_capture: Checkpoint | None = None,
+    owner_checkpoint: Checkpoint | None = None,
+    on_retry_after: Callable[[int], None] | None = None,
 ) -> Document:
     """Keep immutable input until the actual native reader and cleanup settle."""
     start_checkpoint = checkpoint if start_checkpoint is None else start_checkpoint
@@ -80,6 +99,7 @@ def population(
     start_checkpoint()
     _seconds(budget, qualified=False)
     support = qualify(binding, checkpoint=start_checkpoint, budget=budget)
+    result_version = 2 if getattr(support, "result_version", 1) == 2 else 1
     identity = cast(RepositoryIdentity, binding.repository_identity)
     expression.require(support, {identity.repo})
     plan(expression, support["acquisition"])
@@ -95,14 +115,23 @@ def population(
             "--credential-command", json.dumps(binding.credential_command),
             "--filter-file", filename,
             "--query-offset", str(query_offset),
+            *(("--result-version", "2") if result_version == 2 else ()),
             "--max-pages", "4", "--max-pulls", "200",
         ]
+        admitted = False
         def capture() -> None:
+            nonlocal admitted
+            admitted = True
             argv.extend(["--seconds", str(_seconds(budget, qualified=True)), "--json"])
             if on_capture is not None:
                 on_capture()
+        def invoke_checkpoint() -> None:
+            if not admitted or owner_checkpoint is None:
+                checkpoint()
+            else:
+                owner_checkpoint()
         result = _invoke(
-            argv, timeout=60, checkpoint=checkpoint, qualified=True, budget=budget, on_admitted=capture,
+            argv, timeout=60, checkpoint=invoke_checkpoint, qualified=True, budget=budget, on_admitted=capture,
         )
     except OwnedCleanupError:
         retained = True
@@ -110,13 +139,25 @@ def population(
     finally:
         if not retained:
             Path(filename).unlink()
+    expected_fields = _V2_RESULT_FIELDS if result_version == 2 else _V1_RESULT_FIELDS
     try:
         value = json_object(result.stdout.encode())
-        if result.returncode or set(value) != {
-            "schema", "version", "provider", "api_base", "repo", "filter_revision",
-            "outcome", "pages", "max_pages", "max_pulls", "error", "pulls",
-        } or value["schema"] != "agent-worktrees.pr-population" or (
-            type(value["version"]) is not int or value["version"] != 1
+        # Record validated transport cooldown before subscriber-interest checks or body failures.
+        if result_version == 2 and not result.returncode:
+            retry_raw = value.get("retry_after_seconds")
+            if (
+                on_retry_after is not None
+                and type(retry_raw) is int
+                and 1 <= retry_raw <= _MAX_RETRY_AFTER_SECONDS
+            ):
+                on_retry_after(retry_raw)
+        if result.returncode or set(value) != expected_fields or (
+            value["schema"] != "agent-worktrees.pr-population"
+            or type(value["version"]) is not int or value["version"] != result_version
+        ) or (
+            result_version == 2 and value["retry_after_seconds"] is not None
+            and (type(value["retry_after_seconds"]) is not int
+                 or not 1 <= value["retry_after_seconds"] <= _MAX_RETRY_AFTER_SECONDS)
         ) or (value["provider"], value["api_base"], value["repo"], value["filter_revision"]) != (
             identity.provider, identity.endpoint, identity.repo, expression.revision,
         ) or value["outcome"] not in ("complete", "partial", "unavailable") or (
@@ -142,3 +183,6 @@ def population(
         raise RepositoryNativeUnavailable(qualified=True) from None
     checkpoint()
     return value
+
+
+_POPULATION_IMPL = population

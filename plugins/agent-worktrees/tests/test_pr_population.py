@@ -95,7 +95,7 @@ def transport(monkeypatch: pytest.MonkeyPatch, replies: Iterable[object]) -> lis
         if isinstance(value, Exception):
             raise value
         raw = json.dumps(value) if not isinstance(value, str) else value
-        return subprocess.CompletedProcess(argv, 0, raw + "\n200", "")
+        return subprocess.CompletedProcess(argv, 0, "HTTP/1.1 200 OK\r\n\r\n" + raw, "")
 
     monkeypatch.setattr(pop, "run_cli", run)
     return requests
@@ -117,8 +117,9 @@ def observe(
 def test_union_author_reviewer_deduplicates_and_normalizes_all_available_fields(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    where = {"any": [
-        {"from": {"users": [USER]}}, {"assigned": {"users": [OTHER]}},
+    where = {"all": [
+        {"any": [{"from": {"users": [USER]}}, {"assigned": {"users": [OTHER]}}]},
+        {"tags": {"any": ["ready"]}},
     ]}
     result, calls, requests = observe(
         monkeypatch, [page([row()]), page([]), page([row()]), page([]),
@@ -143,7 +144,7 @@ def test_union_author_reviewer_deduplicates_and_normalizes_all_available_fields(
     scheme = "Bear" + "er "
     assert requests[0][1]["input_text"] == "Authorization: " + scheme + "synthetic-1\n"
     assert requests[-1][1]["input_text"] == "Authorization: " + scheme + "synthetic-5\n"
-    assert all(kwargs["max_stdout_bytes"] == 1_048_584 for _, kwargs in requests)
+    assert all(kwargs["max_stdout_bytes"] == pop.MAX_BYTES + pop.MAX_HEADER_BYTES for _, kwargs in requests)
     assert all(argv[1] == "-q" and "--location" not in argv for argv, _ in requests)
 
 
@@ -161,7 +162,7 @@ def test_query_rotation_observes_fifth_author_with_only_four_pages(
             author == users[-1] and query.get("$skip") == ["0"]
         ) else []
         value = page([]) if url.path.endswith("/labels") else page(rows)
-        return subprocess.CompletedProcess(argv, 0, json.dumps(value) + "\n200", "")
+        return subprocess.CompletedProcess(argv, 0, "HTTP/1.1 200 OK\r\n\r\n" + json.dumps(value), "")
     monkeypatch.setattr(pop, "run_cli", run)
     selected = expression({"from": {"users": users}})
     first = pop.population("azure-devops", REPO, api_base=ENDPOINT, expression=selected,
@@ -200,7 +201,7 @@ def test_actual_curl_cannot_expand_selected_endpoint_into_multiple_requests(
         )
     assert result["outcome"] == "unavailable"
     assert calls == ["credential"]
-    assert len(outputs) == 1 and outputs[0].count("\n000") == 1
+    assert len(outputs) == 1 and outputs[0] == ""
 
 
 def test_created_age_changes_without_head_change_and_all_residuals(
@@ -258,7 +259,6 @@ def test_label_failure_preserves_candidate_and_does_not_invent_empty_tags(
     ([page([row(), row()])], "unavailable", 0, []),
     (["[" * 10000 + "0" + "]" * 10000], "unavailable", 0, []),
     ([page([row()]), "[" * 10000 + "0" + "]" * 10000], "partial", 1, [7]),
-    ([page([row()]), page([]), "[" * 10000 + "0" + "]" * 10000], "partial", 2, [7]),
 ])
 def test_failed_partial_empty_and_out_of_scope_pages(
     monkeypatch: pytest.MonkeyPatch, replies: list[object], outcome: str, pages: int,
@@ -284,16 +284,16 @@ def test_caps_are_total_across_branches_and_never_complete(
 ) -> None:
     where = {"any": [{"from": {"users": [USER]}}, {"assigned": {"users": [OTHER]}}]}
     result, calls, _ = observe(
-        monkeypatch, [page([row()]), page([]), page([])], where, max_pages=1,
+        monkeypatch, [page([row()]), page([])], where, max_pages=1,
     )
     assert result["outcome"] == "partial" and result["pages"] == 1
-    assert result["error"] == "page_limit" and len(calls) == 2  # one label read
+    assert result["error"] == "page_limit" and len(calls) == 1  # labels skipped when undemanded
     result, calls, _ = observe(
         monkeypatch, [page([row(), row(8)]), page([])], max_pulls=1,
     )
     assert result["outcome"] == "partial" and result["error"] == "pull_limit"
     assert [member["number"] for member in result["pulls"]] == [7]
-    assert len(calls) == 2
+    assert len(calls) == 1
 
 
 def test_deadline_and_mismatched_binding_prevent_provider_reads(
@@ -341,13 +341,16 @@ def test_http_loss_keeps_previous_page_without_retry(
 
     def run(argv: list[str], **kwargs: Unpack[RunOptions]) -> subprocess.CompletedProcess[str]:
         requests.append(argv)
-        body = json.dumps(page([row()])) + "\n200" if len(requests) == 1 else "{}\n" + status
+        body = (
+            "HTTP/1.1 200 OK\r\n\r\n" + json.dumps(page([row()]))
+            if len(requests) == 1 else f"HTTP/1.1 {status} Error\r\n\r\n{{}}"
+        )
         return subprocess.CompletedProcess(argv, 0, body, "")
 
     monkeypatch.setattr(pop, "run_cli", run)
     calls: list[str] = []
     result = pop.population(
-        "azure-devops", REPO, api_base=ENDPOINT, expression=expression(),
+        "azure-devops", REPO, api_base=ENDPOINT, expression=expression({"tags": {"any": ["ready"]}}),
         credential_source=credential(calls),
     )
     assert len(requests) == len(calls) == 2 and result["outcome"] == "partial"
@@ -400,6 +403,7 @@ def test_request_budget_includes_label_reads(monkeypatch: pytest.MonkeyPatch) ->
     monkeypatch.setattr(pop, "MAX_REQUESTS", 4)
     result, calls, requests = observe(
         monkeypatch, [page([row(7), row(8), row(9)]), page([]), page([]), page([])],
+        {"tags": {"any": ["ready"]}},
     )
     assert len(calls) == len(requests) == 4 and result["outcome"] == "partial"
     assert [member["facts"]["tags"] for member in result["pulls"]] == [[], [], None]
@@ -418,7 +422,7 @@ def test_byte_bounds_and_total_json_bound(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(pop, "_labels", labels)
     result, _, _ = observe(monkeypatch, [
         page([row(7), row(8), row(9)]), page([]), page([]), page([]), page([]),
-    ])
+    ], {"tags": {"any": ["ready"]}})
     assert len(json.dumps(result).encode()) <= 800
     assert result["outcome"] == "partial" and result["error"] == "capture_limit"
 
@@ -515,10 +519,10 @@ def test_actual_native_entry_renews_typed_credential_process(
     argv[argv.index("--credential-command") + 1] = json.dumps([sys.executable, str(helper)])
     monkeypatch.setattr(main, "_resolve_active_project", lambda *_a: pytest.fail("project lookup"))
     monkeypatch.setattr(main, "_ensure_cluster_loaded", lambda: pytest.fail("lifecycle loaded"))
-    requests = transport(monkeypatch, [page([row()]), page([]), page([])])
+    requests = transport(monkeypatch, [page([row()]), page([])])
     assert main.main(["pr-watch", "population", *argv]) == 0
     assert json.loads(capsys.readouterr().out)["outcome"] == "complete"
-    assert len(requests) == 3
+    assert len(requests) == 2
     assert all("synthetic-entry" in kw["input_text"] for _, kw in requests)
 
 
@@ -563,7 +567,7 @@ def test_query_cover_encodes_scope_and_never_expands_a_conjunction(
 
     def run(argv: list[str], **_kwargs: Unpack[RunOptions]) -> subprocess.CompletedProcess[str]:
         requests.append(argv)
-        return subprocess.CompletedProcess(argv, 0, '{"count":0,"value":[]}\n200', "")
+        return subprocess.CompletedProcess(argv, 0, 'HTTP/1.1 200 OK\r\n\r\n{"count":0,"value":[]}', "")
 
     monkeypatch.setattr(pop, "run_cli", run)
     result = pop.population(
