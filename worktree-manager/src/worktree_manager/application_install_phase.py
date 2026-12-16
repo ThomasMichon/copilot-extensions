@@ -15,6 +15,12 @@ if TYPE_CHECKING:
 
 _MAX_IN_FLIGHT = 4
 _Callback = Callable[[], subprocess.CompletedProcess[str]]
+# Activation-only ordering for apps whose startup queries a sibling's active
+# selection when both are in the same batch, without turning the sibling into a
+# hard install dependency for standalone single-app footprints.
+_ACTIVATION_ORDER: dict[str, tuple[str, ...]] = {
+    "agent-vault": ("agent-worktrees",),
+}
 
 
 def run_phase(
@@ -23,6 +29,18 @@ def run_phase(
 ) -> None:
     """Keep admission and reporting on the request thread; workers own finite children."""
     pending = {app.name: app for app in applications}
+    present = set(pending)
+    dependencies = {
+        app.name: (
+            tuple(dict.fromkeys((
+                *app.dependencies,
+                *(dep for dep in _ACTIVATION_ORDER.get(app.name, ()) if dep in present),
+            )))
+            if phase == "activate"
+            else app.dependencies
+        )
+        for app in applications
+    }
     running: dict[Future[subprocess.CompletedProcess[str]], Application] = {}
     outcomes: dict[str, str] = {}
     failures: dict[str, subprocess.CalledProcessError] = {}
@@ -49,11 +67,12 @@ def run_phase(
     with ThreadPoolExecutor(max_workers=min(_MAX_IN_FLIGHT, len(applications)) or 1) as pool:
         while pending or running:
             for name, app in tuple(pending.items()):
+                app_deps = dependencies[name]
                 if fatal is not None or stopped.is_set():
                     report(app, "not-attempted", reason="request-interrupted")
-                elif not all(dep in outcomes for dep in app.dependencies):
+                elif not all(dep in outcomes for dep in app_deps):
                     continue
-                elif blocked := [dep for dep in app.dependencies if outcomes[dep] != "succeeded"]:
+                elif blocked := [dep for dep in app_deps if outcomes[dep] != "succeeded"]:
                     report(app, "blocked", dependencies=blocked)
                 elif len(running) < _MAX_IN_FLIGHT:
                     try:

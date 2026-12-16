@@ -103,6 +103,7 @@ class HostIndex(_IndexCache):
         self._retiring_refusals: set[tuple[object, ...] | None] = set()
         if load:
             self._load()
+            self._seed_local_baselines()
 
     # -- persistence -------------------------------------------------------
     @classmethod
@@ -377,6 +378,7 @@ class HostIndex(_IndexCache):
                 record.owner_pid = existing.owner_pid
                 record.extra = _launch_posture_kept(existing, record)
             txn.records = {**txn.records, record.session_id: record}
+        self.set_local_baseline(record)
 
     def remove(self, session_id: str) -> bool:
         """Remove ``session_id``'s record; ``False`` when none was removed.
@@ -393,6 +395,8 @@ class HostIndex(_IndexCache):
                 self._refuse_retiring(current, "a removal")
                 return False
             txn.records = {sid: r for sid, r in txn.records.items() if sid != session_id}
+        if current is not None:
+            self._drop_local_baseline(session_id)
         return current is not None
 
     def _refuse_retiring(self, current: HostRecord, operation: str) -> None:
@@ -526,6 +530,12 @@ class HostIndex(_IndexCache):
         if adopter and adopter not in {getattr(expected, "owner_generation", ""), owner}:
             # Adopted by another generation since ``expected`` was read.
             raise HostIndexFenceError("superseded", current)
+        if (
+            expected is not None and is_retiring(expected)
+            and current is not None and not is_retiring(current)
+        ):
+            # Another writer re-adopted this launch with its retiring marker cleared.
+            raise HostIndexFenceError("superseded", current)
         if replacement is not None and is_retiring(current) and not is_retiring(replacement):
             # A committed reap decision is final: a writer that read the launch
             # before it was marked (a recovery rebuilding the same identity)
@@ -563,6 +573,9 @@ class HostIndex(_IndexCache):
                 replacement.resume_on_reattach = stored.resume_on_reattach
                 replacement.extra = stored.extra
                 remaining[session_id] = replacement
+                self.set_local_baseline(replacement)
+        if retire:
+            self._drop_local_baseline(session_id)
 
     def retire_matching(
         self, session_id: str, matches: Callable[[HostRecord], bool], *,
@@ -597,6 +610,7 @@ class HostIndex(_IndexCache):
                 self._refuse_retiring(current, "a removal")
                 return False
             self._commit(txn, {sid: r for sid, r in txn.read.items() if sid != session_id})
+        self._drop_local_baseline(session_id)
         return True
 
     def release_exited_local(
@@ -630,6 +644,7 @@ class HostIndex(_IndexCache):
             self._commit(
                 txn, {sid: r for sid, r in txn.read.items() if sid != expected.session_id},
             )
+        self._drop_local_baseline(expected.session_id)
         return True
 
     def set_resume_flag(self, session_id: str, value: bool) -> bool:
@@ -659,6 +674,8 @@ class HostIndex(_IndexCache):
             ]
             gone = {r.session_id for r in dead}
             txn.records = {sid: r for sid, r in txn.records.items() if sid not in gone}
+        for sid in gone:
+            self._drop_local_baseline(sid)
         return dead
 
     # -- generation-scoped claims (effort agent-bridge-unified-zdd-cutover,
@@ -719,7 +736,21 @@ class HostIndex(_IndexCache):
                 self._commit(txn, {**txn.read, session_id: rec})
         if acquired and on_acquired is not None:
             on_acquired(rec)
+        self.set_local_baseline(rec)
         return rec
+
+    def recover_dead_claim(
+        self, session_id: str, *, generation: str, owner_pid: int, expected: HostRecord,
+    ) -> HostRecord:
+        """Claim an unchanged record from a dead owner (data-only for :class:`IndexJob`)."""
+        from agent_remote_driver.session_host.osutil import pid_alive
+
+        if job_expired(self._LOCK_TIMEOUT_S):
+            raise HostIndexFenceError("lock")
+        return self.claim(
+            session_id, generation=generation, owner_pid=owner_pid,
+            pid_alive=pid_alive, expected=expected,
+        )
 
     def release(self, session_id: str, generation: str, *, expected: HostRecord | None = None) -> bool:
         """Release ``session_id``'s claim, but only if ``generation`` holds it.
