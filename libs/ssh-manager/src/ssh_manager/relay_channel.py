@@ -42,12 +42,15 @@ from .redaction import (
     retrieve_outcome,
 )
 from .relay_preflight import (
+    GATE_REPLACED,
     RelayPreflightDenied as RelayPreflightDenied,
+    cancel_and_settle_tasks,
+    cancel_tasks,
     compute_monitor_delay,
     evaluate_preflight_gate,
     retain_probe_task,
     run_bounded_serving_probe,
-    settle_task,
+    run_interruptible_reconnect_gate,
     sleep_interruptible,
     validate_positive_interval,
 )
@@ -189,6 +192,7 @@ class SupervisedRelayForward:
         self._teardown_failures = 0
         self._generation = 0
         self._stop_epoch = 0
+        self._stop_event: asyncio.Event | None = None
         self._pending_restart_target: tuple[int, asyncio.subprocess.Process | None] | None = None
         self._lifecycle_lock = asyncio.Lock()
         self._lifecycle_owner: asyncio.Task[Any] | None = None
@@ -290,6 +294,9 @@ class SupervisedRelayForward:
     def _now(self) -> float:
         return time.monotonic()
 
+    def _stopping_since(self, epoch: int) -> bool:
+        return self._stopped or self._stop_epoch != epoch
+
     def _preflight_delay(self, exc: RelayPreflightDenied) -> float:
         if exc.retry_after is not None:
             return exc.retry_after
@@ -298,9 +305,14 @@ class SupervisedRelayForward:
         return self._preflight_retry_interval
 
     async def _run_preflight(self) -> float | None:
+        if self._stop_event is None:
+            self._stop_event = asyncio.Event()
+        if not self._stopped:
+            self._stop_event.clear()
         try:
             resolved = await evaluate_preflight_gate(
                 self._preflight_gate, self._now, redact=self._redact,
+                stop_event=self._stop_event, retain=self._retain_probe_task,
             )
         except asyncio.CancelledError:
             raise
@@ -541,6 +553,8 @@ class SupervisedRelayForward:
         """Stop monitoring and tear down the relay process (idempotent)."""
         self._stopped = True
         self._stop_epoch += 1
+        if self._stop_event is not None:
+            self._stop_event.set()
         self._initial_preflight_delay = None
         self._preflight_blocked = False
         self._wake_monitor()
@@ -555,30 +569,20 @@ class SupervisedRelayForward:
         try:
             await self._cancel_process()
         finally:
-            for probe_task in list(self._probe_tasks):
-                if not probe_task.done():
-                    probe_task.cancel()
-                await settle_task(probe_task)
+            await cancel_and_settle_tasks(self._probe_tasks)
 
     def stop_nowait(self) -> None:
-        """Synchronously stop monitoring and kill the relay's process tree.
-
-        For teardown paths that cannot await. Cancels the monitor (so it can
-        never reconnect), kills the ``ssh`` root together with its
-        ProxyCommand descendants (e.g. ``gh codespace ssh``), and -- when an
-        event loop is running -- schedules the full async cleanup as well.
-        Idempotent.
-        """
+        """Synchronously stop monitoring and kill the relay's process tree."""
         self._stopped = True
         self._stop_epoch += 1
+        if self._stop_event is not None:
+            self._stop_event.set()
         self._initial_preflight_delay = None
         self._preflight_blocked = False
         self._auth_deadline = None
         self._teardown_failures = 0
         self._wake_monitor()
-        for probe_task in list(self._probe_tasks):
-            if not probe_task.done():
-                probe_task.cancel()
+        cancel_tasks(self._probe_tasks)
         task = self._monitor_task
         self._monitor_task = None
         if task is not None and not task.done():
@@ -772,8 +776,7 @@ class SupervisedRelayForward:
             return None
         if self._monitor_wake is None:
             self._monitor_wake = asyncio.Event()
-        captured_generation = self._generation
-        captured_proc = self._proc
+        captured_generation, captured_proc = self._generation, self._proc
 
         def _still_current() -> bool:
             return self._generation == captured_generation and self._proc is captured_proc
@@ -784,17 +787,9 @@ class SupervisedRelayForward:
                     await self._cancel_process()
 
         return await run_bounded_serving_probe(
-            probe,
-            deadline=self._auth_deadline,
-            now=self._now,
-            sleep=self._sleep,
-            wake=self._monitor_wake,
-            still_current=_still_current,
-            on_expired=_expire_captured,
-            retain=self._retain_probe_task,
-            redact=self._redact,
-            detail=self._detail,
-            log=log,
+            probe, deadline=self._auth_deadline, now=self._now, sleep=self._sleep,
+            wake=self._monitor_wake, still_current=_still_current, on_expired=_expire_captured,
+            retain=self._retain_probe_task, redact=self._redact, detail=self._detail, log=log,
         )
 
     async def _restart_reason(self) -> str | None:
@@ -829,7 +824,15 @@ class SupervisedRelayForward:
                 checked_generation = self._generation
                 expected_generation = checked_generation
                 expected_proc = self._proc
-            allowed = await self._reconnect_allowed()
+            if self._monitor_wake is None:
+                self._monitor_wake = asyncio.Event()
+            allowed = await run_interruptible_reconnect_gate(
+                self._reconnect_allowed, wake=self._monitor_wake,
+                still_current=lambda: not (self._generation != checked_generation and self.is_alive),
+                retain=self._retain_probe_task,
+            )
+            if allowed is GATE_REPLACED:
+                return True
             if allowed is False:
                 async with self._lifecycle_section():
                     if self._generation != checked_generation and self.is_alive:

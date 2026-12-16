@@ -1322,11 +1322,13 @@ async def test_paused_reconnect_gate_false_does_not_retire_concurrent_successor(
         successor = spawned[1]
         assert relay.auth_deadline == 104.0
 
-        # Stale reconnect_gate False must NOT retire or clear the successor's deadline.
-        release_gate.set()
+        # Even while the old reconnect_gate stays blocked, the monitor must wake
+        # and enforce the successor's 104.0 expiry before release_gate is set.
         await _settle(lambda: successor.returncode == -9 and relay.is_alive)
+        assert not release_gate.is_set()
         assert relay.retired is False
         assert relay.auth_deadline == 300.0
+        release_gate.set()
     finally:
         release_gate.set()
         await relay.stop()
@@ -1413,6 +1415,34 @@ async def test_stop_nowait_during_paused_preflight_aborts_without_spawning_ssh(
         assert relay._monitor_task is None
     finally:
         release_preflight.set()
+        await relay.stop()
+
+
+async def test_stop_during_paused_preflight_completes_without_releasing_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    preflight_entered = asyncio.Event()
+    never_released = asyncio.Event()
+
+    async def paused_preflight() -> float | None:
+        preflight_entered.set()
+        await never_released.wait()
+        return 500.0
+
+    relay, spawned = _supervised(monkeypatch, preflight_gate=paused_preflight)
+    monkeypatch.setattr(relay, "_now", lambda: 100.0)
+
+    start_task = asyncio.create_task(relay.start())
+    try:
+        await asyncio.wait_for(preflight_entered.wait(), 2.0)
+        # stop() must cancel the pending preflight and return without releasing the gate.
+        await asyncio.wait_for(relay.stop(), 2.0)
+        await asyncio.wait_for(start_task, 2.0)
+        assert not spawned
+        assert relay.is_alive is False
+        assert relay._monitor_task is None
+    finally:
+        never_released.set()
         await relay.stop()
 
 

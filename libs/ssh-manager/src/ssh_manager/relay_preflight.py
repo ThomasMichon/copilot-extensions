@@ -44,11 +44,45 @@ async def evaluate_preflight_gate(
     now: Callable[[], float],
     *,
     redact: bool,
+    stop_event: asyncio.Event | None = None,
+    retain: Callable[[asyncio.Task[Any]], None] | None = None,
 ) -> float | None:
     """Run ``gate`` and validate its optional monotonic expiry deadline."""
     if gate is None:
         return None
-    deadline = await gate()
+    if stop_event is not None and stop_event.is_set():
+        return None
+
+    async def _invoke_gate() -> float | None:
+        return await gate()
+
+    if stop_event is None:
+        deadline = await _invoke_gate()
+    else:
+        gate_task: asyncio.Task[float | None] = asyncio.create_task(_invoke_gate())
+        if retain is not None:
+            retain(gate_task)
+        stop_task = asyncio.create_task(stop_event.wait())
+        try:
+            done, _ = await asyncio.wait(
+                {gate_task, stop_task},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+        except asyncio.CancelledError:
+            if not gate_task.done():
+                gate_task.cancel()
+            raise
+        finally:
+            if not stop_task.done():
+                stop_task.cancel()
+            await settle_task(stop_task)
+        if stop_event.is_set() or stop_task in done:
+            if not gate_task.done():
+                gate_task.cancel()
+            if retain is None:
+                await settle_task(gate_task)
+            return None
+        deadline = gate_task.result()
     if deadline is None:
         return None
     if type(deadline) not in (int, float) or not math.isfinite(deadline):
@@ -62,6 +96,66 @@ async def evaluate_preflight_gate(
         )
         raise RelayPreflightDenied(message)
     return resolved
+
+
+class _GateReplaced:
+    """Sentinel indicating a concurrent caller installed a replacement forward."""
+
+
+GATE_REPLACED = _GateReplaced()
+
+
+async def run_interruptible_reconnect_gate(
+    gate: Callable[[], Awaitable[bool | None]],
+    *,
+    wake: asyncio.Event,
+    still_current: Callable[[], bool],
+    retain: Callable[[asyncio.Task[Any]], None],
+) -> bool | _GateReplaced | None:
+    """Await ``gate``, aborting cleanly if ``wake`` signals a live replacement."""
+    if not still_current():
+        return GATE_REPLACED
+
+    async def _invoke() -> bool | None:
+        return await gate()
+
+    gate_task: asyncio.Task[bool | None] = asyncio.create_task(_invoke())
+    retain(gate_task)
+    try:
+        while True:
+            if not still_current():
+                if not gate_task.done():
+                    gate_task.cancel()
+                return GATE_REPLACED
+            if wake.is_set():
+                wake.clear()
+                if not still_current():
+                    if not gate_task.done():
+                        gate_task.cancel()
+                    return GATE_REPLACED
+            wake_task = asyncio.create_task(wake.wait())
+            try:
+                done, _ = await asyncio.wait(
+                    {gate_task, wake_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+            finally:
+                if not wake_task.done():
+                    wake_task.cancel()
+                await settle_task(wake_task)
+            if gate_task in done:
+                if not still_current():
+                    return GATE_REPLACED
+                return gate_task.result()
+            wake.clear()
+            if not still_current():
+                if not gate_task.done():
+                    gate_task.cancel()
+                return GATE_REPLACED
+    except asyncio.CancelledError:
+        if not gate_task.done():
+            gate_task.cancel()
+        raise
 
 
 def compute_monitor_delay(
@@ -95,6 +189,21 @@ async def settle_task(task: asyncio.Task[Any]) -> None:
         task.exception()
     if cancelled:
         raise asyncio.CancelledError
+
+
+def cancel_tasks(tasks: set[asyncio.Task[Any]]) -> None:
+    """Cancel every pending task in ``tasks`` synchronously."""
+    for task in list(tasks):
+        if not task.done():
+            task.cancel()
+
+
+async def cancel_and_settle_tasks(tasks: set[asyncio.Task[Any]]) -> None:
+    """Cancel and settle every retained task in ``tasks``."""
+    for task in list(tasks):
+        if not task.done():
+            task.cancel()
+        await settle_task(task)
 
 
 def retain_probe_task(
