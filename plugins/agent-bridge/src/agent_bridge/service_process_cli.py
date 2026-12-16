@@ -700,7 +700,7 @@ def _service_start(direct: bool = False) -> None:
         print(f"[OK] agent-bridge recovered dynamic route (port {core._service_port()})")
         return
 
-    used_platform_manager = False
+    platform_manager: str | None = None
     if direct:
         from agent_procutil import DaemonSpawnError
 
@@ -718,22 +718,49 @@ def _service_start(direct: bool = False) -> None:
         _record_started_pid(handle)
     elif core._systemd_available():
         sp.run(["systemctl", "--user", "start", core._SYSTEMD_UNIT])
-        used_platform_manager = True
+        platform_manager = "systemd"
     elif sys.platform == "win32" and core._win_task_exists():
         sp.run(["schtasks", "/Run", "/TN", core._WIN_TASK_NAME], capture_output=True, text=True)
-        used_platform_manager = True
+        platform_manager = "win_task"
     else:
         core._spawn_detached_daemon()
 
-    if core._wait_for_service_start():
+    def _wait_start(*, mgr: str | None = None) -> bool:
+        import inspect
+
+        wait_fn = core._wait_for_service_start
+        if mgr is not None:
+            try:
+                if "platform_manager" in inspect.signature(wait_fn).parameters:
+                    return cast(bool, wait_fn(platform_manager=mgr))
+            except (TypeError, ValueError):
+                pass
+        return cast(bool, wait_fn())
+
+    if _wait_start(mgr=platform_manager):
         print(f"[OK] agent-bridge started (port {core._service_port()})")
         return
 
-    if used_platform_manager:
-        core._spawn_detached_daemon()
-        if core._wait_for_service_start():
+    if platform_manager is not None:
+        from .service_process_state import _ensure_lock_is_fresh, _win_task_is_running
+
+        if core._service_is_running() or core._reconcile_live_dynamic_daemon():
             print(f"[OK] agent-bridge started (port {core._service_port()})")
             return
+        in_progress = (
+            core._service_process_is_live()
+            or _ensure_lock_is_fresh()
+            or (platform_manager == "win_task" and _win_task_is_running())
+        )
+        if in_progress:
+            if _wait_start(mgr=platform_manager):
+                print(f"[OK] agent-bridge started (port {core._service_port()})")
+                return
+        else:
+            core._spawn_detached_daemon()
+            if _wait_start():
+                print(f"[OK] agent-bridge started (port {core._service_port()})")
+                return
 
     print(
         "[WARN] agent-bridge start issued but health check did not pass yet "
@@ -766,9 +793,10 @@ def _service_stop() -> None:
     # the forward's bind. Its lock holder is still a victim: the ssh process
     # carrying a forward never holds this lock, and `_pid_from_lock` only
     # returns a live agent-bridge holder.
-    fixed_ports = {0, core._configured_port()}
+    cfg_port = core._configured_port()
+    fixed_ports = {0, cfg_port} if cfg_port and cfg_port > 0 else {0}
     victims = {core._read_pid_file(), *(core._pid_from_lock(p) for p in fixed_ports)}
-    if not core._active_endpoint_is_forward():
+    if not core._active_endpoint_is_forward() and port and port > 0:
         # A forwarded port is held by the ssh session carrying the forward.
         victims |= {core._pid_from_lock(port)}
         port_pid = core._pid_on_port(port)
@@ -846,11 +874,16 @@ def _cmd_service(
         else:
             venue_cli._cmd_deploy(args, conditional=conditional, routing_dir=routing_dir)
     elif action == "status":
-        core._cmd_status(args)
+        status_args = argparse.Namespace(**vars(args), _service_status_probe=True)
+        core._cmd_status(status_args)
         pid = core._service_pid()
         if pid:
             print(f"  PID:  {pid}")
-        print(f"  Port: {core._service_port()}")
+        port = core._service_port()
+        if port and port > 0:
+            print(f"  Port: {port}")
+        else:
+            print("  Port: none (no live dynamic endpoint in active.json)")
         core._print_reconcile_status()
     else:
         print("Usage: agent-bridge service {start|stop|restart|status}", file=sys.stderr)

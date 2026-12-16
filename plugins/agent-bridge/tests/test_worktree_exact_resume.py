@@ -209,14 +209,13 @@ def test_root_cli_selector_reaches_the_existing_resume_owner_without_identity_su
             return response.json()
 
         def get_client(**kwargs: Any) -> BridgeClient:
-            assert kwargs == {"ensure": False, "propagate_errors": True}
+            assert kwargs == {"propagate_errors": True}
             return client
 
         monkeypatch.setattr(cli, "_get_client", get_client)
         monkeypatch.setattr(cli, "_PROJECT_OVERRIDE", None)
         monkeypatch.setattr(cli, "_PROJECT_ROUTED", False)
         monkeypatch.setattr(client, "_request", request)
-        monkeypatch.setattr(cli, "_ensure_daemon", lambda: pytest.fail("must not ensure"))
         monkeypatch.delenv("AGENT_WORKTREES_PROJECT_ROUTED", raising=False)
         argv = ["--json", "--project", "example", "resume", "native-original"]
         argv += ["--cli"] if cli_mode else []

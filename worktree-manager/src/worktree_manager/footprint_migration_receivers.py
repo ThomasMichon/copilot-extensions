@@ -51,8 +51,8 @@ SERVICE_TIMEOUT_S = 300.0
 _NOT_RUNNING = {"agent-vault": 1}
 _TIMED_OUT, _UNLAUNCHABLE = 124, 127
 DEFERRED = (
-    "activation started no dispatch supervisor or Bridge daemon: start the supervisor again "
-    "after the migration; the Bridge daemon starts on its first use"
+    "activation started no dispatch supervisor: start the supervisor again "
+    "after the migration; agent-bridge is restored on completion or resume"
 )
 
 Runner = Callable[[Sequence[str], Mapping[str, str], float, Path], int]
@@ -484,7 +484,7 @@ class ReceiverSteps:
         app whose stop did not run.
         """
         done: list[str] = []
-        order = [service.app for service in services.SERVICES]
+        order = services.service_order()
         for app in sorted(set(apps), key=order.index, reverse=True):
             verb = services.service(app).stop
             if attempted is not None:
@@ -566,7 +566,7 @@ class ReceiverSteps:
         done: list[str] = []
         failures: list[str] = []
         advice: list[str] = []
-        order = [service.app for service in services.SERVICES]
+        order = services.service_order()
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
@@ -700,7 +700,7 @@ class ReceiverSteps:
         folder = self._snapshot_dir(home, context.migration_id)
         # An earlier kept failure may have left services down; its journal names them,
         # and this switch (or a keep after it) owes them a start too.
-        known = {service.app for service in services.SERVICES}
+        known = set(services.service_order())
         self.owed = [
             app for app in states.owed_starts(
                 home, forward=context.direction == FORWARD, current=context.migration_id,
@@ -756,9 +756,9 @@ class ReceiverSteps:
         reg_result, reg_errors = self._registrations(home).align(context.migration_id, incoming)
         if any(reg_result.values()):
             result["registrations"] = reg_result
-        result["started"], failures, advice = self._attempt_start(
-            context, starting, side=self._side(context, outgoing=False),
-        )
+        incoming_side = self._side(context, outgoing=False)
+        starting = [*starting, *services.restore_on_complete(home, self.apps, side=incoming_side, already=starting)]
+        result["started"], failures, advice = self._attempt_start(context, starting, side=incoming_side)
         result["notes"] = [*self._notes(result["started"]), *advice]
         failures = [*reg_errors, *failures]
         if failures:
@@ -927,9 +927,9 @@ class ReceiverSteps:
             failures += reg_errors
         except Exception as error:  # noqa: BLE001 - the services still start on the kept side
             failures.append(f"registration alignment failed: {_failure(error)}")
-        result["started"], started_failures, advice = self._attempt_start(
-            context, [*self.stopped, *self.owed], side=self._side(context, outgoing=False),
-        )
+        incoming_side = self._side(context, outgoing=False)
+        keep_apps = [*self.stopped, *self.owed, *services.restore_on_complete(context.home, self.apps, side=incoming_side, already=(*self.stopped, *self.owed))]
+        result["started"], started_failures, advice = self._attempt_start(context, keep_apps, side=incoming_side)
         if advice:
             result["notes"] = [*self._notes(result["started"]), *advice]
         failures += started_failures
@@ -953,9 +953,9 @@ class ReceiverSteps:
             failures += reg_errors
         except Exception as error:  # noqa: BLE001 - services still restart
             failures.append(f"registration alignment failed: {_failure(error)}")
-        started, start_failures, advice = self._attempt_start(
-            context, self.stopped, side=self._side(context, outgoing=True),
-        )
+        outgoing_side = self._side(context, outgoing=True)
+        resume_apps = [*self.stopped, *services.restore_on_complete(context.home, self.apps, side=outgoing_side, already=self.stopped)]
+        started, start_failures, advice = self._attempt_start(context, resume_apps, side=outgoing_side)
         result["started"] = started
         if advice:
             result["notes"] = advice

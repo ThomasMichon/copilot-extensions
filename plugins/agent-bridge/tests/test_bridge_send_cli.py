@@ -102,7 +102,7 @@ def wire(
         if legacy:
             assert kwargs == {}
         else:
-            assert kwargs in ({"ensure": False}, {"ensure": False, "propagate_errors": True})
+            assert kwargs in ({}, {"propagate_errors": True})
         return client
 
     monkeypatch.setattr(cli, "_get_client", get_client)
@@ -136,13 +136,15 @@ def test_initial_health_failure_uses_real_client_factory_and_json_refusal(
         calls.append((method, path))
         raise error
 
+    ensure_calls: list[bool] = []
     monkeypatch.setattr(BridgeClient, "from_config", classmethod(lambda cls: client))
     monkeypatch.setattr(client, "_request", request)
-    monkeypatch.setattr(cli, "_ensure_daemon", lambda: pytest.fail("must not ensure"))
+    monkeypatch.setattr(cli, "_ensure_daemon", lambda: (ensure_calls.append(True), False)[1])
     with pytest.raises(SystemExit) as exc:
         cli.main(["--json", "send", "workspace-a", "work", "--bridge"])
     result = json.loads(capsys.readouterr().out)
     assert exc.value.code == 69
+    assert ensure_calls == [True]
     assert result["outcome"] == "refused_unavailable"
     assert result["reason"] == "bridge_selection_unavailable"
     assert calls == [("GET", "/health")]
@@ -434,7 +436,7 @@ def test_selection_outage_returns_json_refusal_without_admission(
     def unavailable(*_args: Any, **_kwargs: Any) -> NoReturn:
         raise error
 
-    monkeypatch.setattr(cli._get_client(ensure=False), "resolve_bridge", unavailable)
+    monkeypatch.setattr(cli._get_client(), "resolve_bridge", unavailable)
     with pytest.raises(SystemExit) as exc:
         cli.main(["--json", "send", "workspace-a", "work", "--bridge"])
     result = json.loads(capsys.readouterr().out)

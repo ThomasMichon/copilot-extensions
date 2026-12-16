@@ -128,6 +128,10 @@ SERVICES = (
     # selected footprint's monitor. Its restart, cleanup and reap helpers are not it.
     Service("agent-worktrees", (), ("status-monitor-restart",), _status_monitor),
 )
+# Restored on migration completion/resume without force-stopping hosted sessions during quiesce.
+RESTORE_SERVICES = (
+    Service("agent-bridge", ("service", "stop"), ("service", "start"), _on_text(_bridge_daemon)),
+)
 RETIRE_ADVICE = (
     "retired through its control surface's shutdown (terminated by process identity after "
     "the grace); without a process identity, end it before the drain timeout"
@@ -161,8 +165,7 @@ OPERATOR_STEPS: tuple[tuple[str, Callable[[ProcessInfo], bool], str], ...] = (
         "migrate does not run it: end the bridge sessions and run it before --apply; "
         "agent-bridge commands are refused during the migration's maintenance, which also "
         "keeps the daemon from restarting, and the drain stops before copying if it still "
-        "runs; activation does not start it either, so it starts on its first use after the "
-        "migration",
+        "runs; migration restores agent-bridge on completion or resume",
     ),
 )
 
@@ -324,7 +327,30 @@ def services(holders: Iterable[ProcessInfo]) -> dict[str, list[ProcessInfo]]:
 
 
 def service(app: str) -> Service:
-    return next(entry for entry in SERVICES if entry.app == app)
+    return next(entry for entry in (*SERVICES, *RESTORE_SERVICES) if entry.app == app)
+
+
+def service_order() -> list[str]:
+    return [entry.app for entry in (*SERVICES, *RESTORE_SERVICES)]
+
+
+def restore_on_complete(
+    home: Path,
+    apps: Sequence[Any],
+    *,
+    side: str,
+    already: Sequence[str] = (),
+) -> list[str]:
+    """Services that quiesce leaves to operator stop but migration restores on completion/resume."""
+    migrated = {getattr(app, "name", None) for app in apps}
+    pending: list[str] = []
+    for entry in RESTORE_SERVICES:
+        if entry.app in already:
+            continue
+        has_launcher = side_launcher(home, entry.app, side)[0] is not None
+        if entry.app in migrated or has_launcher:
+            pending.append(entry.app)
+    return pending
 
 
 def scrubbed_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:

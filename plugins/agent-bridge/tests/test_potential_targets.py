@@ -546,7 +546,7 @@ def test_actual_parser_uses_passive_client_with_explicit_scope(
         return api.inventory(placement_state, **scope)
 
     def get_client(**kwargs: Any) -> BridgeClient:
-        assert kwargs == {"ensure": False}
+        assert kwargs == {}
         return client
 
     monkeypatch.setattr(client, "_request", request)

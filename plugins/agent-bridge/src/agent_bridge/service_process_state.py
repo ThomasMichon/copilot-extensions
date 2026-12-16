@@ -67,14 +67,14 @@ def _active_endpoint_is_forward() -> bool:
 
 
 def _service_port() -> int:
-    """Resolved bridge port: live routing table > config > platform default."""
+    """Resolved bridge port: live routing table > config (0 for dynamic) > platform default."""
     live = _active_endpoint_port()
-    return live or _configured_port()
+    return live if live else _configured_port()
 
 
 def _configured_port() -> int:
-    """The port a local daemon is configured to bind: config > platform default
-    (never the live routing table, which may name a forwarded port)."""
+    """The port a local daemon is configured to bind: config (preserving 0 for dynamic)
+    > platform default (never the live routing table, which may name a forwarded port)."""
     from .models import default_port
 
     core = _core()
@@ -83,8 +83,13 @@ def _configured_port() -> int:
         try:
             import yaml
 
-            data = yaml.safe_load(open(cfg_path, encoding="utf-8")) or {}
-            return int(data.get("port") or default_port())
+            with open(cfg_path, encoding="utf-8") as fh:
+                data = yaml.safe_load(fh) or {}
+            raw = data.get("port")
+            if raw is not None and not isinstance(raw, bool):
+                parsed = int(raw)
+                if parsed >= 0:
+                    return parsed
         except Exception:
             pass
     return default_port()
@@ -93,7 +98,10 @@ def _configured_port() -> int:
 def _service_is_running() -> bool:
     """Quiet health probe -- direct GET, no client error spam."""
     core = _core()
-    return core._service_health_on_port(core._service_port()) is not None
+    port = core._service_port()
+    if not port or port <= 0:
+        return False
+    return core._service_health_on_port(port) is not None
 
 
 def _service_health_on_port(
@@ -101,6 +109,8 @@ def _service_health_on_port(
     require_ready: bool = True,
 ) -> dict[str, Any] | None:
     """Return Bridge health; retain unready identity only for explicit cleanup."""
+    if not port or port <= 0:
+        return None
     import http.client
     import urllib.request
 
@@ -318,10 +328,59 @@ def _service_pid() -> int | None:
         return int(endpoint.pid)
     if not core._active_endpoint_is_forward():
         # (A forwarded port's listener is the ssh session, not a bridge.)
-        port_pid = core._pid_on_port(core._service_port())
-        if port_pid:
-            return port_pid
+        port = core._service_port()
+        if port and port > 0:
+            port_pid = core._pid_on_port(port)
+            if port_pid:
+                return port_pid
     return core._read_pid_file()
+
+
+def _ensure_lock_is_fresh() -> bool:
+    """Return True if another daemon-start attempt holds a fresh ensure lock."""
+    import time
+
+    core = _core()
+    lock_path = getattr(core, "_ENSURE_LOCK", "")
+    if not lock_path or not os.path.exists(lock_path):
+        return False
+    try:
+        age = time.time() - os.path.getmtime(lock_path)
+    except OSError:
+        return False
+    backoff = float(getattr(core, "_ENSURE_BACKOFF_S", 30.0))
+    return 0.0 <= age < backoff
+
+
+def _win_task_is_running(*, timeout: float = 3.0) -> bool:
+    """Return True if the registered Windows Agent Bridge scheduled task is Running."""
+    if sys.platform != "win32":
+        return False
+    import subprocess as sp
+
+    core = _core()
+    task_name = getattr(core, "_WIN_TASK_NAME", "Agent Bridge")
+    try:
+        from agent_procutil import no_window_kwargs
+
+        res = sp.run(
+            ["schtasks", "/Query", "/TN", task_name, "/FO", "LIST"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            **no_window_kwargs(),
+        )
+    except Exception:
+        return False
+    if res.returncode != 0:
+        return False
+    for line in (res.stdout or "").splitlines():
+        if ":" not in line:
+            continue
+        key, _, val = line.partition(":")
+        if key.strip().lower() == "status" and val.strip().lower() == "running":
+            return True
+    return False
 
 
 def _service_process_is_live(*, probe_timeout: float = 1.0) -> bool:
@@ -343,11 +402,14 @@ def _wait_for_service_start(
     *,
     timeout: int = 120,
     launch_grace: int = 15,
+    platform_manager: str | None = None,
 ) -> bool:
-    """Wait for liveness while a confirmed daemon process is still starting."""
+    """Wait for liveness while a confirmed daemon process or launcher is still starting."""
     import time
 
     core = _core()
+    if platform_manager == "win_task":
+        launch_grace = max(launch_grace, 45)
     timeout = max(1, timeout)
     launch_grace = max(1, launch_grace)
     deadline = time.monotonic() + timeout
@@ -362,7 +424,11 @@ def _wait_for_service_start(
         live_process = core._service_process_is_live(
             probe_timeout=probe_timeout
         )
-        if live_process:
+        launcher_active = (
+            _ensure_lock_is_fresh()
+            or (platform_manager == "win_task" and _win_task_is_running(timeout=min(3.0, max(0.5, deadline - time.monotonic()))))
+        )
+        if live_process or launcher_active:
             saw_live_process = True
             no_process_deadline = time.monotonic() + launch_grace
         elif saw_live_process:

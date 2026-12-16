@@ -96,8 +96,8 @@ def test_actual_active_fleet_cli_negotiates_and_reads_without_native_execution(
         monkeypatch.setattr(cli, "_sender_repo", lambda: "must-not-limit-the-fleet")
         monkeypatch.setattr(
             cli, "_get_client",
-            lambda **kwargs: bridge if kwargs == {"ensure": False}
-            else pytest.fail("listing ensured a service"),
+            lambda **kwargs: bridge if kwargs.get("ensure", True) is True
+            else pytest.fail("listing skipped default ensure"),
         )
         argv = ["list", "--active", "--fleet", "--json"]
         if empty_exclusion:

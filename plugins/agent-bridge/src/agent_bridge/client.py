@@ -185,16 +185,9 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         self._session_settle_grace = min(
             self._connect_grace, requested_settle_grace
         )
-        # Optional live re-resolver: on a connection rejection, re-read
-        # the routing table (listener-verified) to follow a coordinator that
-        # moved to a new dynamic port during a zero-downtime cutover, instead of
-        # hammering the remembered-but-dead port. ``None`` (e.g. an explicit-URL
-        # or directly-constructed client) disables re-resolution -- behavior is
-        # then exactly the old memoized-endpoint retry.
+        # Optional live re-resolver: follows dynamic-port cutovers via active.json.
         self._reresolve = reresolve
-        # Memoized (protocol_version, min_protocol_version) the daemon advertises
-        # on /health. Cached for this client's (short) lifetime -- a CLI
-        # invocation dials one daemon -- so repeated capability gates cost one GET.
+        # Memoized (protocol_version, min_protocol_version) from /health.
         self._daemon_proto: tuple[int, int] | None = None
 
     def _mark_connected(self) -> None:
@@ -214,22 +207,25 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         loaded_mod = sys.modules.get("agent_bridge.models")
         default_port = getattr(loaded_mod, "default_port", _default_port) if loaded_mod else _default_port
         cfg_path = config_dir() / "config.yaml"
-        port, bind, data = default_port(), "127.0.0.1", {}
+        port, bind, data, dynamic_port = default_port(), "127.0.0.1", {}, False
         if cfg_path.exists():
             try:
                 data = _read_yaml_mapping_fast(cfg_path)
-                port = data.get("port") or port
+                raw_port = data.get("port")
+                dynamic_port = (
+                    raw_port is not None
+                    and not isinstance(raw_port, bool)
+                    and str(raw_port).strip() == "0"
+                )
+                port = 0 if dynamic_port else (raw_port or port)
                 bind = data.get("bind", bind)
             except Exception:
                 data = {}
-
-        # Normalize bind address for client connections
         if bind in ("0.0.0.0", ""):
             bind = "127.0.0.1"
         elif bind == "::":
             bind = "::1"
-
-        base_url = f"http://{bind}:{port}"
+        base_url = "" if dynamic_port else f"http://{bind}:{port}"
         explicit = os.environ.get("AGENT_BRIDGE_BASE_URL")
         reresolve: "Callable[[], str | None] | None" = None
         if explicit:
@@ -375,6 +371,11 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             req = _build_request()
             return True
 
+        if _endpoint is None and not self._base and not _follow_active_endpoint():
+            raise BridgeConnectionError(
+                "No live dynamic agent-bridge endpoint is active in active.json "
+                "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
+            )
         req = _build_request()
 
         import time as _time

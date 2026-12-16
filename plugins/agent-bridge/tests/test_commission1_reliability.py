@@ -1,0 +1,183 @@
+"""Regression tests for Commission 1 agent-bridge reliability fixes."""
+
+from __future__ import annotations
+
+import argparse
+import subprocess
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+from agent_bridge import __main__ as m
+from agent_bridge.client import BridgeClient, BridgeConnectionError
+from agent_bridge import service_process_state
+
+
+def test_dynamic_port_zero_without_active_endpoint_never_dials_9280(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With config.yaml port: 0 and no active.json, BridgeClient reports missing dynamic endpoint without dialing 9280."""
+    (tmp_path / "config.yaml").write_text("port: 0\nbind: 127.0.0.1\n", encoding="utf-8")
+    (tmp_path / "auth.yaml").write_text("token: test-token\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("AGENT_BRIDGE_BASE_URL", raising=False)
+    monkeypatch.delenv("AGENT_BRIDGE_NO_ROUTING_TABLE", raising=False)
+
+    dialed: list[str] = []
+
+    def _forbid_open(req: Any, **_kw: Any) -> Any:
+        dialed.append(getattr(req, "full_url", str(req)))
+        raise AssertionError(f"must not dial fallback URL: {req.full_url}")
+
+    monkeypatch.setattr("agent_bridge.client_read_budget.open_response", _forbid_open)
+
+    client = BridgeClient.from_config()
+    assert client._base == ""
+    with pytest.raises(BridgeConnectionError, match="active\\.json"):
+        client.health()
+    assert dialed == []
+
+
+def test_service_port_and_liveness_preserve_dynamic_port_zero_without_9280_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """With port: 0 and no active.json, _configured_port/_service_port return 0 and never probe 9280."""
+    (tmp_path / "config.yaml").write_text("port: 0\n", encoding="utf-8")
+    monkeypatch.setattr(m, "_INSTALL_DIR", str(tmp_path))
+    probed: list[int] = []
+    monkeypatch.setattr(m, "_service_health_on_port", lambda p, **_k: probed.append(p) or None)
+
+    assert m._configured_port() == 0
+    assert m._service_port() == 0
+    assert m._service_is_running() is False
+    assert probed == []
+
+    monkeypatch.setattr(m, "_cmd_status", lambda _a: None)
+    monkeypatch.setattr(m, "_service_pid", lambda: None)
+    monkeypatch.setattr(m, "_print_reconcile_status", lambda: None)
+    m._cmd_service(SimpleNamespace(service_action="status"))
+    out = capsys.readouterr().out
+    assert "9280" not in out
+    assert "active.json" in out
+
+
+def test_first_use_auto_start_covers_status_list_show_read_and_remote_while_service_status_stays_passive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """status, list, show, read, and remote auto-start by default; service status stays passive."""
+    seen: list[dict[str, Any]] = []
+
+    class _FakeClient:
+        _base = "http://127.0.0.1:54321"
+
+        def health(self) -> dict[str, Any]:
+            return {"service": "agent-bridge", "ready": True}
+
+        def list_bridges(self, **_kw: Any) -> dict[str, Any]:
+            return {"version": 1, "bridges": [], "sources": {}, "complete": True}
+
+        def resolve_bridge(self, target: str, **_kw: Any) -> dict[str, Any]:
+            return {"version": 1, "bridge": {"handle": target, "status": "idle", "control": "managed"}, "complete": True}
+
+        def get_remote_session_status(self, host: str, sid: str, **_kw: Any) -> dict[str, Any]:
+            return {"session_id": sid, "status": "idle", "last_acked_id": 0, "head_id": 0}
+
+    def _record_get_client(**kwargs: Any) -> _FakeClient:
+        seen.append(dict(kwargs))
+        return _FakeClient()
+
+    monkeypatch.setattr(m, "_get_client", _record_get_client)
+    monkeypatch.setattr(m, "_sender_repo", lambda: "demo")
+
+    # 1. Ordinary status auto-starts (ensure=True).
+    m._cmd_status(argparse.Namespace(json=True, session_id=None, full=False, recovery_operation=None, worktree_writer=False))
+    assert seen[-1].get("ensure", True) is True
+
+    # 2. `service status` passes _service_status_probe=True -> ensure=False.
+    monkeypatch.setattr(m, "_service_pid", lambda: None)
+    monkeypatch.setattr(m, "_service_port", lambda: 54321)
+    monkeypatch.setattr(m, "_print_reconcile_status", lambda: None)
+    m._cmd_service(argparse.Namespace(service_action="status", json=True, session_id=None, full=False, recovery_operation=None, worktree_writer=False))
+    assert seen[-1].get("ensure") is False
+
+    # 3. list / show / remote status all auto-start by default.
+    m.main(["list", "--all-projects", "--json"])
+    assert seen[-1].get("ensure", True) is True
+    m.main(["show", "workspace-a", "--all-projects", "--json"])
+    assert seen[-1].get("ensure", True) is True
+    m.main(["remote", "status", "host-a", "sess-1", "--caller-id", "caller-1", "--json"])
+    assert seen[-1].get("ensure", True) is True
+
+
+def test_windows_service_start_waits_for_27s_scheduled_task_without_double_spawn(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """A 27s Windows schtasks boot must be awaited without triggering a fallback duplicate spawn."""
+    import time as _time
+
+    clock = [0.0]
+
+    def _sleep(s: float) -> None:
+        clock[0] += s
+
+    monkeypatch.setattr(_time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(_time, "sleep", _sleep)
+    monkeypatch.setattr(m, "_ENSURE_LOCK", str(tmp_path / ".ensure.lock"))
+    monkeypatch.setattr(m, "_systemd_available", lambda: False)
+    monkeypatch.setattr(m.sys, "platform", "win32")
+    monkeypatch.setattr(m, "_win_task_exists", lambda: True)
+    monkeypatch.setattr(m, "_service_port", lambda: 54321)
+    monkeypatch.setattr(m, "_active_endpoint", lambda: None)
+    monkeypatch.setattr(m, "_read_pid_file", lambda: None)
+    monkeypatch.setattr(m, "_reconcile_live_dynamic_daemon", lambda: False)
+    monkeypatch.setattr(m, "_service_process_is_live", lambda **_kw: False)
+    monkeypatch.setattr(service_process_state, "_win_task_is_running", lambda **_kw: clock[0] < 27.0)
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+    # Daemon comes up at t=27s (well past the old 15s launch_grace).
+    monkeypatch.setattr(m, "_service_is_running", lambda: clock[0] >= 27.0)
+
+    spawned: list[int] = []
+    monkeypatch.setattr(m, "_spawn_detached_daemon", lambda: spawned.append(1))
+
+    m._service_start()
+    assert spawned == []
+    assert clock[0] >= 27.0
+
+
+def test_windows_service_start_skips_fallback_spawn_when_launcher_lock_is_fresh(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """When _wait_for_service_start returns early while a launcher lock or task is still active, wait instead of double-spawning."""
+    lock = tmp_path / ".ensure.lock"
+    lock.write_text("1234", encoding="utf-8")
+    monkeypatch.setattr(m, "_ENSURE_LOCK", str(lock))
+    monkeypatch.setattr(m, "_systemd_available", lambda: False)
+    monkeypatch.setattr(m.sys, "platform", "win32")
+    monkeypatch.setattr(m, "_win_task_exists", lambda: True)
+    monkeypatch.setattr(m, "_service_port", lambda: 54321)
+    monkeypatch.setattr(m, "_reconcile_live_dynamic_daemon", lambda: False)
+    monkeypatch.setattr(m, "_service_process_is_live", lambda **_kw: False)
+    monkeypatch.setattr(m, "_service_is_running", lambda: False)
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *a, **k: SimpleNamespace(returncode=0, stdout="", stderr=""),
+    )
+
+    waits = {"n": 0}
+
+    def _fake_wait(*, platform_manager: str | None = None) -> bool:
+        waits["n"] += 1
+        return waits["n"] >= 2
+
+    monkeypatch.setattr(m, "_wait_for_service_start", _fake_wait)
+    spawned: list[int] = []
+    monkeypatch.setattr(m, "_spawn_detached_daemon", lambda: spawned.append(1))
+
+    m._service_start()
+    assert waits["n"] == 2
+    assert spawned == []
