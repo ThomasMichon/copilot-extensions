@@ -132,3 +132,4 @@ No runtime source, historical fixture, execution bound or acceptance assertion
 was changed. Parent ownership, numeric-policy and adoption gates remain open.
 
 - [2026-12-15 - Bounded fixture/import correction](journal/2026/12.15%20fixture-import-reconciliation.md)
+- [2026-12-15 - Worktree discovery wall-overrun admission and bounded crawl fan-out](journal/2026/12.15%20worktree-discovery-admission-fanout.md)
