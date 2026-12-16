@@ -50,6 +50,8 @@ class Service:
     start: tuple[str, ...]
     matches: Callable[[ProcessInfo], bool]
     note: str | None = None
+    verify: tuple[str, ...] = ()
+    verify_env: tuple[tuple[str, str], ...] = ()
 
 
 def _pattern(expression: str) -> Callable[[str], bool]:
@@ -128,9 +130,12 @@ SERVICES = (
     # selected footprint's monitor. Its restart, cleanup and reap helpers are not it.
     Service("agent-worktrees", (), ("status-monitor-restart",), _status_monitor),
 )
-# Restored on migration completion/resume without force-stopping hosted sessions during quiesce.
+# Restored after maintenance releases without force-stopping hosted sessions during quiesce.
 RESTORE_SERVICES = (
-    Service("agent-bridge", ("service", "stop"), ("service", "start"), _bridge_daemon),
+    Service(
+        "agent-bridge", ("service", "stop"), ("service", "start"), _bridge_daemon,
+        verify=("service", "status"), verify_env=(("AGENT_BRIDGE_NO_ENSURE", "1"),),
+    ),
 )
 RETIRE_ADVICE = (
     "retired through its control surface's shutdown (terminated by process identity after "

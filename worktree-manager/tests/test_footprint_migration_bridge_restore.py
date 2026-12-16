@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+import json
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -40,35 +42,61 @@ def test_footprint_migrate_restores_agent_bridge_on_switch_and_resume(
     assert classified["class"] == "bridge-daemon"
     assert "restores agent-bridge" in classified["advice"]
 
-    # 2. Forward apply with agent-bridge in the footprint restores agent-bridge (`service start`) on switch!
+    # 2. Forward apply restores agent-bridge AFTER maintenance releases and verifies readiness.
     world = World(home)
     world.start("agent-dispatch", "legacy")
     apps = {
         "agent-dispatch": ("0.2.0", ("agent-dispatch",)),
         "agent-bridge": ("0.22.0", ("agent-bridge",)),
     }
+    observed_envs: list[tuple[tuple[str, ...], dict[str, str], str]] = []
     footprints = FakeFootprints(home, apps)
-    applied = run(migration.apply, home, world.steps(footprints), enumerator=world.enumerate)
+    steps = world.steps(footprints)
+    orig_runner = steps.runner
+
+    def _recording_run(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+        if any("agent-bridge" in part for part in argv):
+            notice_path = home / ".copilot-extensions" / "maintenance.json"
+            status = json.loads(notice_path.read_text(encoding="utf-8")).get("status", "") if notice_path.exists() else "absent"
+            observed_envs.append((tuple(argv[-2:]), dict(env), str(status)))
+        return orig_runner(argv, env, timeout, log)
+
+    steps.runner = _recording_run
+    applied = run(migration.apply, home, steps, enumerator=world.enumerate)
 
     assert applied["outcome"] == "applied", applied
-    switched = next(step["result"] for step in applied["steps"] if step["step"] == "switch")
-    assert "agent-bridge" in switched["started"]
+    restored = next(step["result"] for step in applied["steps"] if step["step"] == "restore-deferred")
+    assert restored["started"] == ["agent-bridge"]
+    assert restored["failures"] == []
     bridge_verbs = [(verb, side) for app, verb, side in world.verbs if app == "agent-bridge"]
     assert (("service", "start"), "new") in bridge_verbs
+    assert (("service", "status"), "new") in bridge_verbs
+    # Maintenance notice is already released ('complete') when agent-bridge starts (compatible with older gates).
+    assert observed_envs and all(status == "complete" for _v, _e, status in observed_envs)
+    status_envs = [env for verb, env, _s in observed_envs if verb == ("service", "status")]
+    assert status_envs and status_envs[0].get("AGENT_BRIDGE_NO_ENSURE") == "1"
 
-    # 3. Direct resume() on a clean outgoing home also restores agent-bridge (`service start`)!
-    home2 = tmp_path / "home-resume"
+    # 3. Unready daemon (service start exits 0, passive service status exits 1) is NOT recorded as started.
+    home2 = tmp_path / "home-unready"
     home2.mkdir()
     dispatch_profile(home2)
     install_launcher(home2, "agent-bridge", "legacy agent-bridge\n")
     world2 = World(home2)
+    world2.codes[("agent-bridge", "service")] = 0
+
     steps2 = world2.steps(FakeFootprints(home2, apps))
-    steps2.stopped = ["agent-dispatch"]
+    orig_runner2 = steps2.runner
+
+    def _unready_run(argv: Sequence[str], env: Mapping[str, str], timeout: float, log: Path) -> int:
+        if any("agent-bridge" in part for part in argv) and tuple(argv[-2:]) == ("service", "status"):
+            return 1
+        return orig_runner2(argv, env, timeout, log)
+
+    steps2.runner = _unready_run
     context = cast("migration.Context", SimpleNamespace(
-        home=home2, migration_id="m-resume", direction=migration.FORWARD,
+        home=home2, migration_id="m-unready", direction=migration.FORWARD,
         manager_daemons=[], restart_options={},
     ))
-    resumed = steps2.resume(context)
-    assert "agent-bridge" in resumed["started"]
-    bridge_resume_verbs = [(verb, side) for app, verb, side in world2.verbs if app == "agent-bridge"]
-    assert (("service", "start"), "legacy") in bridge_resume_verbs
+    unready = steps2.restore_deferred(context, outgoing=True)
+    assert unready["started"] == []
+    assert any("readiness check exited 1" in f for f in unready["failures"])

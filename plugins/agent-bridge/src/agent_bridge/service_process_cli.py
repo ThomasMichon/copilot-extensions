@@ -564,17 +564,18 @@ def _release_ensure_lock(fd: int) -> None:
 
 def _wait_for_ensure_owner() -> bool:
     """Follow a concurrent ensure from process appearance through liveness."""
-    import time
+    from .client_read_budget import pause, remaining
 
     core = _core()
     for _ in range(int(core._ENSURE_BACKOFF_S)):
+        remaining()
         if core._service_is_running():
             return True
         if core._service_process_is_live():
             return cast(bool, core._wait_for_service_start())
         if not os.path.exists(core._ENSURE_LOCK):
             return cast(bool, core._wait_for_service_start())
-        time.sleep(1)
+        pause(1.0)
     return cast(bool, core._service_is_running())
 
 
@@ -584,10 +585,11 @@ _FORWARD_RETRY_DELAYS_S = (1.0, 2.0, 4.0)
 
 def _await_forwarded_bridge(core: ModuleType) -> bool:
     """Re-probe a forwarded bridge with backoff; never start a daemon over it."""
-    import time
+    from .client_read_budget import pause, remaining
 
     for delay in _FORWARD_RETRY_DELAYS_S:
-        time.sleep(delay)
+        remaining()
+        pause(delay)
         if core._service_is_running():
             return True
     print(
@@ -602,8 +604,10 @@ def _await_forwarded_bridge(core: ModuleType) -> bool:
 def _ensure_daemon() -> bool:
     """Boot the daemon if it is down, so a daemon-touching command self-heals."""
     import time
+    from .client_read_budget import pause, remaining
 
     core = _core()
+    remaining()
     if os.environ.get("AGENT_BRIDGE_NO_ENSURE") == "1":
         return cast(bool, core._service_is_running())
     if core._service_is_running():
@@ -632,6 +636,7 @@ def _ensure_daemon() -> bool:
         return cast(bool, core._wait_for_ensure_owner())
     lock_held = True
     try:
+        remaining()
         if core._service_is_running():
             return True
         if core._active_endpoint_is_forward():
@@ -653,7 +658,7 @@ def _ensure_daemon() -> bool:
             return _await_forwarded_bridge(core)
         core._spawn_detached_daemon()
         for _ in range(20):
-            time.sleep(1)
+            pause(1.0)
             if core._service_is_running():
                 return True
         return False

@@ -371,7 +371,13 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
             req = _build_request()
             return True
 
-        if _endpoint is None and not self._base and not _follow_active_endpoint():
+        if _endpoint is not None:
+            if not _endpoint:
+                raise BridgeConnectionError(
+                    "No live dynamic agent-bridge endpoint is active in active.json "
+                    "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
+                )
+        elif not self._base and not _follow_active_endpoint():
             raise BridgeConnectionError(
                 "No live dynamic agent-bridge endpoint is active in active.json "
                 "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
@@ -551,12 +557,12 @@ class BridgeClient(StatusClientMixin, PromptClientMixin, AnswerClientMixin, Sess
         request_timeout: float | None = None,
         stream_factory: Callable[[Any], SseStream] = SseStream,
     ) -> SseStream:
-        """Stream SSE through the selected parser (the legacy parser by default).
-
-        Raises ``BridgeConnectionError`` if the service is unreachable so the
-        streaming engine can reconnect (rather than killing the process). A
-        successful connection resets outage state; stream retry remains caller-owned.
-        """
+        """Stream SSE through the selected parser (the legacy parser by default)."""
+        if not self._base and not self.refresh_endpoint():
+            raise BridgeConnectionError(
+                "No live dynamic agent-bridge endpoint is active in active.json "
+                "(config.yaml sets port: 0; start it with `agent-bridge service start`)"
+            )
         url = f"{self._base}{path}"
         if params:
             qs = "&".join(f"{k}={v}" for k, v in params.items() if v is not None)

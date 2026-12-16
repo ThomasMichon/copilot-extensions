@@ -38,7 +38,54 @@ def test_dynamic_port_zero_without_active_endpoint_never_dials_9280(
     assert client._base == ""
     with pytest.raises(BridgeConnectionError, match="active\\.json"):
         client.health()
+    with pytest.raises(BridgeConnectionError, match="active\\.json"):
+        client._request("GET", "/health", _endpoint="")
+    with pytest.raises(BridgeConnectionError, match="active\\.json"):
+        client.stream_events("sess-1")
     assert dialed == []
+
+
+def test_win_task_is_running_uses_locale_independent_numeric_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """_win_task_is_running queries COM numeric State == 4 regardless of Windows display locale."""
+    monkeypatch.setattr(sys, "platform", "win32")
+    captured: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(cmd: list[str], **kw: Any) -> SimpleNamespace:
+        captured.append((list(cmd), dict(kw.get("env") or {})))
+        return SimpleNamespace(returncode=0, stdout="4\r\n", stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    assert service_process_state._win_task_is_running(timeout=1.0) is True
+    assert captured[0][0][0].lower().startswith("powershell")
+    assert captured[0][1].get("AB_TASK_NAME") == "Agent Bridge"
+
+    monkeypatch.setattr(
+        subprocess, "run",
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout="3\r\n", stderr=""),
+    )
+    assert service_process_state._win_task_is_running(timeout=1.0) is False
+
+
+def test_ensure_daemon_respects_command_deadline_on_unready_startup(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    """Inside command_deadline, _ensure_daemon raises ReadDeadlineExpired instead of waiting 120s."""
+    from agent_bridge.client_read_budget import ReadDeadlineExpired, command_deadline
+
+    monkeypatch.delenv("AGENT_BRIDGE_NO_ENSURE", raising=False)
+    monkeypatch.setattr(m, "_ENSURE_LOCK", str(tmp_path / ".ensure.lock"))
+    monkeypatch.setattr(m, "_ENSURE_MARKER", str(tmp_path / ".ensure.marker"))
+    monkeypatch.setattr(m, "_service_is_running", lambda: False)
+    monkeypatch.setattr(m, "_active_endpoint_is_forward", lambda: False)
+    monkeypatch.setattr(m, "_reconcile_live_dynamic_daemon", lambda: False)
+    monkeypatch.setattr(m, "_service_process_is_live", lambda **_kw: True)
+    monkeypatch.setattr(service_process_state, "_ensure_lock_is_fresh", lambda: False)
+
+    with command_deadline(0.15):
+        with pytest.raises(ReadDeadlineExpired):
+            m._ensure_daemon()
 
 
 def test_service_port_and_liveness_preserve_dynamic_port_zero_without_9280_fallback(

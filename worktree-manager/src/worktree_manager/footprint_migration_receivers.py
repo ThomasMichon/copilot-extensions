@@ -1,24 +1,9 @@
-"""The real step receivers ``footprint migrate`` drives.
+"""Step receivers for ``footprint migrate`` (stage, quiesce, switch, rollback, keep, resume, restore_deferred).
 
-Stage prepares the app footprint, either from an explicit prepared footprint or
-by acquiring a source and preparing it, and stages every installed application
-into ``apps/``. Quiesce stops each running service through its global
-launcher's declared stop verb; other holders are named operator steps that the
-drain waits for. Switch snapshots the launchers, activates the staged
-applications (setup rewrites the launchers, and Manager activation retires the
-outgoing Manager daemon) and starts the stopped services through the incoming
-launchers. Activation defers dispatch supervisors and the Bridge daemon, which
-undoing a failed switch could not stop, and stage refuses a footprint whose
-applications would not defer them. A rollback restores the launchers the
-applied migration recorded, ensures the legacy Manager daemon, retires the
-app-footprint one and starts the services, plus any a kept failure of that
-migration left stopped. Undo after a
-failed switch stops what the switch started and puts the outgoing launchers back
-while the incoming side is still selected, so a failure there keeps the incoming
-footprint whole; once the selector is back, the Manager daemon is handed back
-under that selection and resume restarts services. A failed stop reports the
-stops it confirmed. Starting services always tries every one and reports every
-failure together, so one failing service never leaves the others stopped.
+Stage prepares/stages ``apps/``; quiesce stops running services; switch snapshots
+launchers, activates apps, and starts services; undo/rollback restore outgoing
+launchers and services; restore_deferred starts restore-only services after
+maintenance releases.
 """
 
 from __future__ import annotations
@@ -448,6 +433,7 @@ class ReceiverSteps:
 
     def _verb(
         self, context: Context, app: str, verb: tuple[str, ...], *, side: str | None = None,
+        extra_env: Mapping[str, str] | None = None, admit_maintenance: bool = True,
     ) -> int:
         if side is not None:
             path, pin_root = services.side_launcher(context.home, app, side)
@@ -459,10 +445,11 @@ class ReceiverSteps:
             env = services.scrubbed_environment()
         if path is None:
             raise RuntimeError(f"{app}: no launcher for '{' '.join(verb)}'")
+        if extra_env:
+            env = {**env, **extra_env}
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
-        maintenance = getattr(context, "maintenance", None)
+        maintenance = getattr(context, "maintenance", None) if admit_maintenance else None
         token = maintenance.token if maintenance is not None else None
-        # The token goes only into this child's environment: never argv, never the log.
         return self.runner(
             services.launcher_argv(path, verb),
             lifecycle.admitted_environment(env, token),
@@ -561,6 +548,7 @@ class ReceiverSteps:
 
     def _attempt_start(
         self, context: Context, apps: Sequence[str], *, side: str | None = None,
+        admit_maintenance: bool = True,
     ) -> tuple[list[str], list[str], list[str]]:
         """Start every app, continuing past failures: ``(started, failures, advice)``."""
         done: list[str] = []
@@ -570,11 +558,12 @@ class ReceiverSteps:
         log = states.migration_dir(context.home, context.migration_id) / "services.log"
         for app in sorted(set(apps), key=order.index):
             self.started.append(app)
+            entry = services.service(app)
             options = self.service_options.get(app, ())
-            verb = (*options, *services.service(app).start)
+            verb = (*options, *entry.start)
             offset = log.stat().st_size if log.is_file() else 0
             try:
-                code = self._verb(context, app, verb, side=side)
+                code = self._verb(context, app, verb, side=side, admit_maintenance=admit_maintenance)
             except Exception as error:  # noqa: BLE001 - every later service still starts
                 failures.append(f"{app} start failed: {_failure(error)}")
                 continue
@@ -589,6 +578,15 @@ class ReceiverSteps:
                         continue
                 failures.append(f"{app} start exited {code}")
                 continue
+            if entry.verify:
+                vcode = self._verb(
+                    context, app, (*options, *entry.verify), side=side,
+                    extra_env=dict(entry.verify_env), admit_maintenance=admit_maintenance,
+                )
+                if vcode != 0:
+                    self.started.pop()
+                    failures.append(f"{app} readiness check exited {vcode}")
+                    continue
             done.append(app)
         return done, failures, advice
 
@@ -756,9 +754,9 @@ class ReceiverSteps:
         reg_result, reg_errors = self._registrations(home).align(context.migration_id, incoming)
         if any(reg_result.values()):
             result["registrations"] = reg_result
-        incoming_side = self._side(context, outgoing=False)
-        starting = [*starting, *services.restore_on_complete(home, self.apps, side=incoming_side, already=starting)]
-        result["started"], failures, advice = self._attempt_start(context, starting, side=incoming_side)
+        result["started"], failures, advice = self._attempt_start(
+            context, starting, side=self._side(context, outgoing=False),
+        )
         result["notes"] = [*self._notes(result["started"]), *advice]
         failures = [*reg_errors, *failures]
         if failures:
@@ -927,9 +925,9 @@ class ReceiverSteps:
             failures += reg_errors
         except Exception as error:  # noqa: BLE001 - the services still start on the kept side
             failures.append(f"registration alignment failed: {_failure(error)}")
-        incoming_side = self._side(context, outgoing=False)
-        keep_apps = [*self.stopped, *self.owed, *services.restore_on_complete(context.home, self.apps, side=incoming_side, already=(*self.stopped, *self.owed))]
-        result["started"], started_failures, advice = self._attempt_start(context, keep_apps, side=incoming_side)
+        result["started"], started_failures, advice = self._attempt_start(
+            context, [*self.stopped, *self.owed], side=self._side(context, outgoing=False),
+        )
         if advice:
             result["notes"] = [*self._notes(result["started"]), *advice]
         failures += started_failures
@@ -953,9 +951,9 @@ class ReceiverSteps:
             failures += reg_errors
         except Exception as error:  # noqa: BLE001 - services still restart
             failures.append(f"registration alignment failed: {_failure(error)}")
-        outgoing_side = self._side(context, outgoing=True)
-        resume_apps = [*self.stopped, *services.restore_on_complete(context.home, self.apps, side=outgoing_side, already=self.stopped)]
-        started, start_failures, advice = self._attempt_start(context, resume_apps, side=outgoing_side)
+        started, start_failures, advice = self._attempt_start(
+            context, self.stopped, side=self._side(context, outgoing=True),
+        )
         result["started"] = started
         if advice:
             result["notes"] = advice
@@ -963,6 +961,15 @@ class ReceiverSteps:
         if failures:
             raise StepFailed(failures, result)
         return result
+
+    def restore_deferred(self, context: Context, *, outgoing: bool) -> dict[str, Any]:
+        """Start restore-only services (e.g. agent-bridge) after maintenance has been released."""
+        side = self._side(context, outgoing=outgoing)
+        apps = services.restore_on_complete(context.home, self.apps, side=side, already=())
+        started, failures, advice = self._attempt_start(
+            context, apps, side=side, admit_maintenance=False,
+        )
+        return {"started": started, "failures": failures, "notes": advice}
 
     def verify(self, context: Context) -> list[dict[str, Any]]:
         home = context.home

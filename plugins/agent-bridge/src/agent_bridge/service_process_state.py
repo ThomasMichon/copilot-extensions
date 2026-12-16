@@ -354,34 +354,31 @@ def _ensure_lock_is_fresh() -> bool:
 
 
 def _win_task_is_running(*, timeout: float = 3.0) -> bool:
-    """Return True if the registered Windows Agent Bridge scheduled task is Running."""
+    """Return True if the Windows Agent Bridge scheduled task State == 4 (Running)."""
     if sys.platform != "win32":
         return False
     import subprocess as sp
 
     core = _core()
     task_name = getattr(core, "_WIN_TASK_NAME", "Agent Bridge")
+    script = (
+        "$s = New-Object -ComObject Schedule.Service; $s.Connect(); "
+        "[int]$s.GetFolder('\\').GetTask($env:AB_TASK_NAME).State"
+    )
     try:
         from agent_procutil import no_window_kwargs
 
         res = sp.run(
-            ["schtasks", "/Query", "/TN", task_name, "/FO", "LIST"],
+            ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True,
             text=True,
             timeout=timeout,
+            env={**os.environ, "AB_TASK_NAME": str(task_name)},
             **no_window_kwargs(),
         )
     except Exception:
         return False
-    if res.returncode != 0:
-        return False
-    for line in (res.stdout or "").splitlines():
-        if ":" not in line:
-            continue
-        key, _, val = line.partition(":")
-        if key.strip().lower() == "status" and val.strip().lower() == "running":
-            return True
-    return False
+    return res.returncode == 0 and (res.stdout or "").strip() == "4"
 
 
 def _service_process_is_live(*, probe_timeout: float = 1.0) -> bool:
@@ -401,43 +398,51 @@ def _service_process_is_live(*, probe_timeout: float = 1.0) -> bool:
 
 def _wait_for_service_start(
     *,
-    timeout: int = 120,
-    launch_grace: int = 15,
+    timeout: float = 120,
+    launch_grace: float = 15,
     platform_manager: str | None = None,
 ) -> bool:
     """Wait for liveness while a confirmed daemon process or launcher is still starting."""
     import time
+    from .client_read_budget import remaining as budget_remaining
 
     core = _core()
     if platform_manager == "win_task":
         launch_grace = max(launch_grace, 45)
-    timeout = max(1, timeout)
-    launch_grace = max(1, launch_grace)
-    deadline = time.monotonic() + timeout
+    left = budget_remaining()
+    effective_timeout = min(float(timeout), left) if left is not None else float(timeout)
+    if effective_timeout <= 0:
+        return bool(core._service_is_running())
+    launch_grace = max(0.1, min(float(launch_grace), effective_timeout))
+    deadline = time.monotonic() + effective_timeout
     no_process_deadline = time.monotonic() + launch_grace
     saw_live_process = False
     while time.monotonic() < deadline:
+        left = budget_remaining()
+        if left is not None:
+            deadline = min(deadline, time.monotonic() + left)
         if core._service_is_running():
             return True
         probe_timeout = max(
-            0.1, min(1.0, deadline - time.monotonic())
+            0.05, min(1.0, deadline - time.monotonic())
         )
         live_process = core._service_process_is_live(
             probe_timeout=probe_timeout
         )
         launcher_active = (
             _ensure_lock_is_fresh()
-            or (platform_manager == "win_task" and _win_task_is_running(timeout=min(3.0, max(0.5, deadline - time.monotonic()))))
+            or (platform_manager == "win_task" and _win_task_is_running(timeout=min(3.0, max(0.2, deadline - time.monotonic()))))
         )
         if live_process or launcher_active:
             saw_live_process = True
-            no_process_deadline = time.monotonic() + launch_grace
+            no_process_deadline = min(deadline, time.monotonic() + launch_grace)
         elif saw_live_process:
             if time.monotonic() >= no_process_deadline:
                 return False
         elif time.monotonic() >= no_process_deadline:
             return False
-        remaining = deadline - time.monotonic()
-        if remaining > 0:
-            time.sleep(min(1.0, remaining))
+        rem = deadline - time.monotonic()
+        if rem > 0:
+            time.sleep(min(1.0, rem))
+    budget_remaining()
     return bool(core._service_is_running())
