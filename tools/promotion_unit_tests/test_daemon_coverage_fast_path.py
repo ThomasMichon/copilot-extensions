@@ -194,7 +194,38 @@ def test_reused_local_alias_names_across_functions_stay_scoped_and_terminate(
         "        return launch(argv)\n",
         "::outer.runner::Popen: unclassified",
     ),
-], ids=["global-assign", "global-import", "nonlocal-assign", "nonlocal-import-through-class"])
+    (
+        "import subprocess\n"
+        "def outer(argv):\n"
+        "    def launch(cmd):\n"
+        "        return cmd\n"
+        "    def middle():\n"
+        "        def bind():\n"
+        "            nonlocal launch\n"
+        "            launch = subprocess.Popen\n"
+        "        bind()\n"
+        "    middle()\n"
+        "    return launch(argv)\n",
+        "::outer::Popen: unclassified",
+    ),
+    (
+        "import subprocess\n"
+        "def outer(argv, ctx):\n"
+        "    with ctx() as launch:\n"
+        "        def middle():\n"
+        "            def bind():\n"
+        "                nonlocal launch\n"
+        "                launch = subprocess.Popen\n"
+        "            bind()\n"
+        "        middle()\n"
+        "        return launch(argv)\n",
+        "::outer::Popen: unclassified",
+    ),
+], ids=[
+    "global-assign", "global-import", "nonlocal-assign",
+    "nonlocal-import-through-class", "nonlocal-def-intervening-scope",
+    "nonlocal-with-intervening-scope",
+])
 def test_global_and_nonlocal_alias_bindings_propagate_to_declared_scope(
     tmp_path: Path, body: str, expected_site: str,
 ) -> None:
