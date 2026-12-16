@@ -521,3 +521,26 @@ def test_native_receiver_wires_optional_preflight_gate_and_validates_retry_inter
                 tmp_path, monkeypatch, preflight_gate=preflight,
                 preflight_retry_interval=invalid,
             )
+
+
+def test_native_receiver_wires_optional_low_integrity_forward(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    assert (
+        receiver.LOW_INTEGRITY_FORWARD_CAPABILITY
+        == "gateway-native-receiver-low-integrity-forward-v1"
+    )
+
+    selected = fixture(tmp_path, monkeypatch, low_integrity_forward=True)
+    _, _, options = selected.forwards[0]
+    assert options == {
+        "remote_bind_host": "127.0.0.1",
+        "host_port": selected.selected["port"],
+        "low_integrity": True,
+    }
+    assert selected.owner.low_integrity_forward is True
+
+    for invalid in ("yes", 1, None):
+        with pytest.raises(ValueError, match="low_integrity_forward"):
+            fixture(tmp_path, monkeypatch, low_integrity_forward=invalid)
+
