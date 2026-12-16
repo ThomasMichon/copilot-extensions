@@ -358,6 +358,37 @@ def restore_on_complete(
     return pending
 
 
+def finish_deferred_restore(
+    context: Any,
+    steps: Any,
+    result: dict[str, Any],
+    run_step: Callable[[Any, str, Callable[[], Any]], Any],
+) -> None:
+    """Restore deferred services (e.g. agent-bridge) after maintenance releases."""
+    restore = getattr(steps, "restore_deferred", None)
+    if not callable(restore) or not context.quiesced or result.get("outcome") == "refused":
+        return
+    if not isinstance(result.get("maintenance"), dict) or not result["maintenance"].get("released"):
+        return
+    try:
+        restored = run_step(
+            context, "restore-deferred",
+            lambda: restore(context, outgoing=not context.switch_committed),
+        )
+    except Exception as error:  # noqa: BLE001 - reported; footprint selection stays committed
+        detail = f"{type(error).__name__}: {error}"
+        result["restoreError"] = detail
+        result.setdefault("error", f"deferred restore failed: {detail}")
+        result["outcome"] = "failed"
+        return
+    failures = restored.get("failures") if isinstance(restored, dict) else None
+    if isinstance(failures, list) and failures:
+        detail = "; ".join(str(item) for item in failures)
+        result["restoreError"] = detail
+        result.setdefault("error", f"deferred restore failed: {detail}")
+        result["outcome"] = "failed"
+
+
 def scrubbed_environment(environ: Mapping[str, str] | None = None) -> dict[str, str]:
     """The caller's environment without any footprint's pinned roots or interpreter.
 

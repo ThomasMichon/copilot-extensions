@@ -430,8 +430,16 @@ def _wait_for_service_start(
             probe_timeout=probe_timeout
         )
         launcher_active = (
-            _ensure_lock_is_fresh()
-            or (platform_manager == "win_task" and _win_task_is_running(timeout=min(3.0, max(0.2, deadline - time.monotonic()))))
+            not live_process
+            and (
+                _ensure_lock_is_fresh()
+                or (
+                    platform_manager == "win_task"
+                    and _win_task_is_running(
+                        timeout=min(3.0, max(0.2, deadline - time.monotonic()))
+                    )
+                )
+            )
         )
         if live_process or launcher_active:
             saw_live_process = True

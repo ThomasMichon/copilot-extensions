@@ -299,15 +299,12 @@ class ReceiverSteps:
         self.service_timeout = service_timeout
         self.stage_deadline = stage_deadline
         self.apps: list[AppPlan] = []
-        # Every stop quiesce confirmed, plus the one whose outcome a failure left unknown.
         self.stopped: list[str] = []
-        # Global options a service's lifecycle verbs carry (the vault's configuration root).
         self.service_options: dict[str, tuple[str, ...]] = {}
         self.retired: list[dict[str, Any]] = []
-        # Services an earlier kept failure left down; a rollback's switch, and a keep
-        # after it, start them beside the ones quiesce stopped.
         self.owed: list[str] = []
         self.started: list[str] = []
+        self._incoming_start_blocked: bool = False
         self.activated = False
         self.activation_failed = False
         self.incoming_snapshot: Path | None = None
@@ -892,12 +889,14 @@ class ReceiverSteps:
                     context.home, record, self.incoming_snapshot,
                 )
             except Exception as error:  # noqa: BLE001 - nothing may start on mixed launchers
+                self._incoming_start_blocked = True
                 raise StepFailed(
                     [_failure(error), "services not started: the incoming launchers could "
                      "not be restored"], result,
                 ) from error
         problems = self._unqualified(context)
         if problems:
+            self._incoming_start_blocked = True
             result["started"] = []
             result["unqualified"] = problems
             recovery = "--rollback" if context.direction == FORWARD else "--apply"
@@ -963,12 +962,12 @@ class ReceiverSteps:
         return result
 
     def restore_deferred(self, context: Context, *, outgoing: bool) -> dict[str, Any]:
-        """Start restore-only services (e.g. agent-bridge) after maintenance has been released."""
+        """Start restore-only services after maintenance releases."""
+        if not outgoing and getattr(self, "_incoming_start_blocked", False):
+            return {"started": [], "failures": [], "notes": ["deferred services left stopped: incoming footprint did not qualify"]}
         side = self._side(context, outgoing=outgoing)
         apps = services.restore_on_complete(context.home, self.apps, side=side, already=())
-        started, failures, advice = self._attempt_start(
-            context, apps, side=side, admit_maintenance=False,
-        )
+        started, failures, advice = self._attempt_start(context, apps, side=side, admit_maintenance=False)
         return {"started": started, "failures": failures, "notes": advice}
 
     def verify(self, context: Context) -> list[dict[str, Any]]:

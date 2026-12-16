@@ -473,9 +473,7 @@ def _migrate(context: Context, steps: Steps, body: Callable[[Maintenance], dict[
                 result["maintenance"] = {"released": False, "error": str(error)}
                 result["outcome"] = "failed"
             else:
-                restore = getattr(steps, "restore_deferred", None)
-                if callable(restore) and result["maintenance"].get("released"):
-                    _run(context, "restore-deferred", lambda: restore(context, outgoing=not context.switch_committed))
+                services.finish_deferred_restore(context, steps, result, _run)
         if context.progress_error is not None:
             result["progressError"] = context.progress_error
     return {**base, "migrationId": context.migration_id, "ownerSessionId": owner,

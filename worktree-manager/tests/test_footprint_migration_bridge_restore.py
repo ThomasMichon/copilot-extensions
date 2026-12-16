@@ -76,14 +76,13 @@ def test_footprint_migrate_restores_agent_bridge_on_switch_and_resume(
     status_envs = [env for verb, env, _s in observed_envs if verb == ("service", "status")]
     assert status_envs and status_envs[0].get("AGENT_BRIDGE_NO_ENSURE") == "1"
 
-    # 3. Unready daemon (service start exits 0, passive service status exits 1) is NOT recorded as started.
+    # 3. Unready daemon (service start exits 0, passive service status exits 1) fails outcome & summary without undoing switch.
     home2 = tmp_path / "home-unready"
     home2.mkdir()
     dispatch_profile(home2)
     install_launcher(home2, "agent-bridge", "legacy agent-bridge\n")
     world2 = World(home2)
-    world2.codes[("agent-bridge", "service")] = 0
-
+    world2.start("agent-dispatch", "legacy")
     steps2 = world2.steps(FakeFootprints(home2, apps))
     orig_runner2 = steps2.runner
 
@@ -93,10 +92,29 @@ def test_footprint_migrate_restores_agent_bridge_on_switch_and_resume(
         return orig_runner2(argv, env, timeout, log)
 
     steps2.runner = _unready_run
-    context = cast("migration.Context", SimpleNamespace(
-        home=home2, migration_id="m-unready", direction=migration.FORWARD,
+    failed_restore = run(migration.apply, home2, steps2, enumerator=world2.enumerate)
+    assert failed_restore["outcome"] == "failed", failed_restore
+    assert "readiness check exited 1" in failed_restore.get("restoreError", "")
+    assert migration.read_selector(home2) == "new"
+    from worktree_manager import footprint_migration_detach as detach
+
+    summary = detach.summarize(failed_restore, selector="new")
+    assert "agent-bridge" not in summary["started"]
+    assert any("deferred service restoration failed" in line for line in summary["advice"])
+
+    # 4. Refused migration (already on target selector) never runs deferred restoration.
+    refused_world = World(home)
+    refused_steps = refused_world.steps(FakeFootprints(home, apps))
+    refused = run(migration.apply, home, refused_steps, enumerator=refused_world.enumerate)
+    assert refused["outcome"] == "refused", refused
+    assert not any(app == "agent-bridge" for app, _verb, _side in refused_world.verbs)
+
+    # 5. Failed-keep unqualified incoming footprint leaves deferred Bridge stopped.
+    unqual_steps = world2.steps(FakeFootprints(home2, apps))
+    unqual_steps._incoming_start_blocked = True
+    ctx = cast("migration.Context", SimpleNamespace(
+        home=home2, migration_id="m-unqual", direction=migration.FORWARD,
         manager_daemons=[], restart_options={},
     ))
-    unready = steps2.restore_deferred(context, outgoing=True)
-    assert unready["started"] == []
-    assert any("readiness check exited 1" in f for f in unready["failures"])
+    blocked = unqual_steps.restore_deferred(ctx, outgoing=False)
+    assert blocked["started"] == [] and blocked["failures"] == []
