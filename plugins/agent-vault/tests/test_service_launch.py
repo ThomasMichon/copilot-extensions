@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 import venv
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -31,7 +31,7 @@ def _cache_args(argv: Sequence[str], root: Path) -> None:
 def recorded_spawns(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
     calls: list[list[str]] = []
     monkeypatch.setattr(launch, "spawn_service", lambda args: calls.append(list(args)))
-    monkeypatch.setattr(cli, "send_command", lambda *_a, **_k: {"ok": True})
+    monkeypatch.setattr(cli, "send_command", lambda *_a, **_k: {"ok": True} if calls else None)
     monkeypatch.setattr(time, "sleep", lambda _s: None)
     monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
     return calls
@@ -62,7 +62,8 @@ def test_start_service_launches_through_spawn_service(
     assert cli.start_service(0) is True
     # Always in the foreground: spawn_daemon already detached it, and POSIX's
     # self-daemonize would move it to HOME with its output on /dev/null.
-    assert recorded_spawns == [["--tcp-port", "0", "--foreground"]]
+    # Always persistent: managed starts should not exit on 10m inactivity.
+    assert recorded_spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
 
 
 @pytest.mark.parametrize("configured_port,source,explicit", [
@@ -85,7 +86,7 @@ def test_daemon_bind_default_always_uses_dynamic_loopback_port(
         lambda: SimpleNamespace(port=configured_port, sources={"port": source}),
     )
     assert cli.start_service(explicit)
-    assert recorded_spawns == [["--tcp-port", "0", "--foreground"]]
+    assert recorded_spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
 
 
 @pytest.mark.parametrize("static_port", [1, 4242, 19999])
@@ -144,18 +145,388 @@ def test_parse_service_arguments_rejects_static_tcp_port(
 def test_start_service_waits_for_credential_work_admission(
     monkeypatch: pytest.MonkeyPatch, recorded_spawns: list[list[str]],
 ) -> None:
-    replies = iter(({"ok": True, "accepting_work": False}, {"ok": True, "accepting_work": True}))
-    seen = []
+    replies: Iterator[dict[str, bool] | None] = iter(
+        (None, {"ok": True, "accepting_work": False}, {"ok": True, "accepting_work": True}),
+    )
+    seen: list[dict[str, bool] | None] = []
 
-    def ping(*args: object, **kwargs: object) -> dict[str, bool]:
+    def ping(*args: object, **kwargs: object) -> dict[str, bool] | None:
         response = next(replies)
         seen.append(response)
         return response
 
     monkeypatch.setattr(cli, "send_command", ping)
     assert cli.start_service(0)
-    assert len(seen) == 2
-    assert recorded_spawns == [["--tcp-port", "0", "--foreground"]]
+    assert len(seen) == 3
+    assert recorded_spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
+
+
+def test_delayed_start_service_acquirer_rechecks_readiness_without_spawning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    spawns: list[list[str]] = []
+    monkeypatch.setattr(launch, "spawn_service", lambda args: spawns.append(list(args)))
+    # Simulate another starter having completed and released the lock before
+    # this delayed start_service() caller acquires it uncontended.
+    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": True})
+
+    assert cli.start_service(0) is True
+    assert spawns == []
+
+
+def test_slow_start_preserves_pending_ownership_across_caller_timeout(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _SlowChild:
+        pid = os.getpid()
+
+        def poll(self) -> None:
+            return None
+
+    spawns: list[list[str]] = []
+
+    def fake_spawn(args: Sequence[str]) -> _SlowChild:
+        spawns.append(list(args))
+        return _SlowChild()
+
+    monkeypatch.setattr(launch, "spawn_service", fake_spawn)
+
+    # First caller's readiness poll expires while the spawned child is still booting.
+    monkeypatch.setattr(cli, "_startup_ping", lambda: None)
+    assert cli.start_service(0) is False
+    assert spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
+    assert (tmp_path / "startup-pending.json").is_file()
+
+    # Second caller arrives before the slow child publishes its endpoint, must not
+    # spawn a duplicate, and succeeds once the slow child becomes ready during wait.
+    second_polls: Iterator[dict[str, bool] | None] = iter(
+        (None, None, {"ok": True, "accepting_work": True}),
+    )
+    monkeypatch.setattr(
+        cli, "_startup_ping",
+        lambda: next(second_polls, {"ok": True, "accepting_work": True}),
+    )
+    assert cli.ensure_service(0) is True
+    assert len(spawns) == 1
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
+def test_slow_start_retains_pending_record_when_accepting_work_false_times_out(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _SlowChild:
+        pid = os.getpid()
+
+        def poll(self) -> None:
+            return None
+
+    spawns: list[list[str]] = []
+
+    def fake_spawn(args: Sequence[str]) -> _SlowChild:
+        spawns.append(list(args))
+        return _SlowChild()
+
+    monkeypatch.setattr(launch, "spawn_service", fake_spawn)
+
+    # Caller 1 spawns the slow child and times out while no endpoint responds.
+    monkeypatch.setattr(cli, "_startup_ping", lambda: None)
+    assert cli.start_service(0) is False
+    assert len(spawns) == 1
+    assert (tmp_path / "startup-pending.json").is_file()
+
+    # Caller 2 sees ok=True with accepting_work=False until its wait expires;
+    # the pending child record must remain intact because readiness failed.
+    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": False})
+    assert cli.start_service(0) is False
+    assert len(spawns) == 1
+    assert (tmp_path / "startup-pending.json").is_file()
+
+    # Caller 3 sees a transient ping failure, then readiness; it must reuse the
+    # live pending child instead of spawning a duplicate.
+    caller3_polls: Iterator[dict[str, bool] | None] = iter(
+        (None, None, {"ok": True, "accepting_work": True}),
+    )
+    monkeypatch.setattr(
+        cli, "_startup_ping",
+        lambda: next(caller3_polls, {"ok": True, "accepting_work": True}),
+    )
+    assert cli.start_service(0) is True
+    assert len(spawns) == 1
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
+def test_dead_pending_start_record_is_cleared_so_next_caller_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    (tmp_path / "startup-pending.json").write_text(
+        json.dumps({"pid": os.getpid(), "birth": "stale-nonmatching-birth", "generation": "1.0.0"}),
+        encoding="utf-8",
+    )
+    (tmp_path / "current-version").write_text("1.0.0\n", encoding="utf-8")
+
+    spawns: list[list[str]] = []
+    monkeypatch.setattr(launch, "spawn_service", lambda args: spawns.append(list(args)))
+    monkeypatch.setattr(cli, "_startup_ping", lambda: {"ok": True, "accepting_work": True} if spawns else None)
+
+    assert cli.start_service(0) is True
+    assert spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
+def test_pending_start_from_displaced_generation_does_not_suppress_successor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _AliveChild:
+        pid = os.getpid()
+
+        def poll(self) -> None:
+            return None
+
+    spawns: list[list[str]] = []
+
+    def fake_spawn(args: Sequence[str]) -> _AliveChild:
+        spawns.append(list(args))
+        return _AliveChild()
+
+    monkeypatch.setattr(launch, "spawn_service", fake_spawn)
+
+    # Generation A starts, times out, and remains alive without publishing an endpoint.
+    (tmp_path / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    monkeypatch.setattr(launch, "_launched_generation", lambda: "1.0.0")
+    monkeypatch.setattr(cli, "_startup_ping", lambda: None)
+    assert cli.start_service(0) is False
+    assert len(spawns) == 1
+    recorded = json.loads((tmp_path / "startup-pending.json").read_text(encoding="utf-8"))
+    assert recorded["generation"] == "1.0.0"
+
+    # An interrupted update selects generation B; B must not be suppressed by A's
+    # live pending record, and must spawn and become ready cleanly.
+    (tmp_path / "current-version").write_text("2.0.0\n", encoding="utf-8")
+    monkeypatch.setattr(launch, "_launched_generation", lambda: "2.0.0")
+    monkeypatch.setattr(
+        cli, "_startup_ping",
+        lambda: {"ok": True, "accepting_work": True} if len(spawns) >= 2 else None,
+    )
+    assert cli.ensure_service(0) is True
+    assert len(spawns) == 2
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
+def test_stale_caller_records_launched_generation_not_new_selection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+
+    class _AliveChild:
+        pid = os.getpid()
+
+        def poll(self) -> None:
+            return None
+
+    spawns: list[list[str]] = []
+
+    def fake_spawn(args: Sequence[str]) -> _AliveChild:
+        spawns.append(list(args))
+        return _AliveChild()
+
+    monkeypatch.setattr(launch, "spawn_service", fake_spawn)
+
+    # Selection has already moved to B, but a stale A caller starts with no B pending record.
+    (tmp_path / "current-version").write_text("2.0.0\n", encoding="utf-8")
+    monkeypatch.setattr(launch, "_launched_generation", lambda: "1.0.0")
+    monkeypatch.setattr(cli, "_startup_ping", lambda: None)
+    assert cli.start_service(0) is False
+    assert len(spawns) == 1
+    recorded = json.loads((tmp_path / "startup-pending.json").read_text(encoding="utf-8"))
+    assert recorded["generation"] == "1.0.0"
+
+    # A subsequent B caller must NOT treat the stale A child as a pending B launch.
+    monkeypatch.setattr(launch, "_launched_generation", lambda: "2.0.0")
+    monkeypatch.setattr(
+        cli, "_startup_ping",
+        lambda: {"ok": True, "accepting_work": True} if len(spawns) >= 2 else None,
+    )
+    assert cli.ensure_service(0) is True
+    assert len(spawns) == 2
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
+def test_selection_change_while_waiting_on_startup_lock_reads_new_generation(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+    from single_instance_lease.operation import OperationLock
+
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+    (tmp_path / "current-version").write_text("1.0.0\n", encoding="utf-8")
+
+    # Hold startup.lock while a queued caller waits, then switch current-version
+    # to 2.0.0 and record a live pending child for 2.0.0 before releasing.
+    holder = OperationLock(tmp_path / "startup.lock")
+    holder.acquire()
+
+    spawns: list[list[str]] = []
+    monkeypatch.setattr(launch, "spawn_service", lambda args: spawns.append(list(args)))
+    polls: Iterator[dict[str, bool] | None] = iter(
+        (None, {"ok": True, "accepting_work": True}),
+    )
+    monkeypatch.setattr(
+        cli, "_startup_ping",
+        lambda: next(polls, {"ok": True, "accepting_work": True}),
+    )
+
+    results: list[bool] = []
+    errors: list[BaseException] = []
+
+    def waiter() -> None:
+        try:
+            results.append(cli.start_service(0))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=waiter)
+    thread.start()
+    try:
+        time.sleep(0.15)
+        (tmp_path / "current-version").write_text("2.0.0\n", encoding="utf-8")
+        from agent_procutil._daemon_instance_identity import birth_identity
+
+        (tmp_path / "startup-pending.json").write_text(
+            json.dumps({
+                "pid": os.getpid(),
+                "birth": birth_identity(os.getpid()),
+                "generation": "2.0.0",
+            }),
+            encoding="utf-8",
+        )
+    finally:
+        holder.release()
+    thread.join(timeout=10)
+
+    assert not errors
+    assert results == [True]
+    # Waiter re-read generation 2.0.0 after acquiring the lock, matched the live
+    # 2.0.0 pending child, and waited for readiness instead of spawning a duplicate.
+    assert spawns == []
+    assert not (tmp_path / "startup-pending.json").exists()
+
+
+def test_concurrent_ensure_service_serializes_through_startup_lock(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "IS_WSL", False)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+
+    ready = threading.Event()
+    spawns: list[list[str]] = []
+    entered = threading.Barrier(4)
+
+    def fake_ping() -> dict[str, bool] | None:
+        return {"ok": True, "accepting_work": True} if ready.is_set() else None
+
+    def fake_spawn(args: Sequence[str]) -> None:
+        spawns.append(list(args))
+        time.sleep(0.15)
+        ready.set()
+
+    monkeypatch.setattr(cli, "_startup_ping", fake_ping)
+    monkeypatch.setattr(launch, "spawn_service", fake_spawn)
+
+    results: list[bool] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            entered.wait(timeout=5)
+            results.append(cli.ensure_service(0))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert results == [True, True, True, True]
+    assert spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
+
+
+def test_concurrent_start_service_skips_duplicate_spawn_when_waiter_observes_ready(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import threading
+
+    monkeypatch.setenv(config.HOME_ENV, str(tmp_path))
+    monkeypatch.setattr("agent_vault.configuration.runtime_enabled", lambda: True)
+    monkeypatch.setattr(cli, "_start_service_systemd", lambda: False)
+
+    ready = threading.Event()
+    spawns: list[list[str]] = []
+    entered = threading.Barrier(3)
+
+    def fake_ping() -> dict[str, bool] | None:
+        return {"ok": True, "accepting_work": True} if ready.is_set() else None
+
+    def fake_spawn(args: Sequence[str]) -> None:
+        spawns.append(list(args))
+        time.sleep(0.15)
+        ready.set()
+
+    monkeypatch.setattr(cli, "_startup_ping", fake_ping)
+    monkeypatch.setattr(launch, "spawn_service", fake_spawn)
+
+    results: list[bool] = []
+    errors: list[BaseException] = []
+
+    def worker() -> None:
+        try:
+            entered.wait(timeout=5)
+            results.append(cli.start_service(0))
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker) for _ in range(3)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=10)
+
+    assert not errors
+    assert results == [True, True, True]
+    assert spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
 
 
 @pytest.mark.parametrize("eventually_ready", (True, False))
@@ -198,7 +569,7 @@ def test_app_footprint_skips_legacy_systemd_unit_fallback(
     monkeypatch.setattr(subprocess, "run", fake_run)
     assert cli.start_service() is True
     assert systemctl_calls == []
-    assert recorded_spawns == [["--tcp-port", "0", "--foreground"]]
+    assert recorded_spawns == [["--tcp-port", "0", "--foreground", "--persistent"]]
 
 
 def test_app_footprint_honors_explicit_systemd_unit_and_legacy_keeps_default(
