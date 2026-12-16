@@ -159,6 +159,22 @@ not an environment identity, complete recovery descriptor, whole-scope settlemen
 receipt or permission to restore execution. Windows restart/recovery support is
 not enabled by this observation.
 
+### Native preference receipt foundation
+
+`agent_remote_driver.native_preferences.read_native_receipt` provides the
+provider-first, bounded v3 wire reader for the
+[native authority contract](../../efforts/active/native-target-preference-authority/native-contract.md).
+It requires independently supplied expected launch/child authority, compares
+every authority field and rejects duplicate/unknown fields, malformed identities
+and oversize payloads. Parsing is not attestation.
+
+This foundation is deliberately **not connected to HELLO or native startup**.
+Existing receipt readers still reject v3; support discovery advertises no
+native preference launch capability. Windows/Linux process evidence, receiver
+declaration negotiation and launch-bound integration must be implemented and
+qualified before native inheritance can be enabled. Caller-settings and strict
+container v1/v2 meanings are unchanged.
+
 ### Child launch options
 
 The Session Host starts its child with its own environment plus the launch
