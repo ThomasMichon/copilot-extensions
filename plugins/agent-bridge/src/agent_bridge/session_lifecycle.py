@@ -510,27 +510,27 @@ class _SessionLifecycleMixin:
                 if self._sessions.get(session_id) is not session:
                     return
             require_automatic_reap()
-            rec = self._host_index.get(session_id) if self._host_index is not None else None
-            if reap_host and rec is None and (
-                session_id in self._codespace_lock_sessions
-                or session_id in self._container_lock_sessions
-                or session_id in self._remote_recovery_inconclusive
-            ):
-                raise RemoteHostRecoveryPendingError(
-                    "Remote Session Host retirement has no verifiable Host record; "
-                    f"retained session {session_id} and target ownership"
-                )
-            if _pending_retry and not pending_stop.still_due(session, rec):
-                return  # a resume or retirement discharged it meanwhile
-            # No refusal remains: drop unsent prompts before the first cancel.
-            fence.commit()
-            if (
-                cancel_turn and not allow_background_recovery and not exact and not reap_host
-                and rec is not None and not pending_stop.attached(session)
-                and (may_run_turn or pending_stop.is_pending(rec))
-            ):
-                rec = await pending_stop.reach(self, session, rec)
             try:
+                rec = await self._admit_lifecycle_launch(session_id, strict=reap_host)
+                if reap_host and rec is None and (
+                    session_id in self._codespace_lock_sessions
+                    or session_id in self._container_lock_sessions
+                    or session_id in self._remote_recovery_inconclusive
+                ):
+                    raise RemoteHostRecoveryPendingError(
+                        "Remote Session Host retirement has no verifiable Host record; "
+                        f"retained session {session_id} and target ownership"
+                    )
+                if _pending_retry and not pending_stop.still_due(session, rec):
+                    return  # a resume or retirement discharged it meanwhile
+                # No refusal remains: drop unsent prompts before the first cancel.
+                fence.commit()
+                if (
+                    cancel_turn and not allow_background_recovery and not exact and not reap_host
+                    and rec is not None and not pending_stop.attached(session)
+                    and (may_run_turn or pending_stop.is_pending(rec))
+                ):
+                    rec = await pending_stop.reach(self, session, rec)
                 if exact:
                     busy = bool(await before_deadline(self._quiesce_session(
                         session, preserve_workspace=True,
@@ -591,7 +591,7 @@ class _SessionLifecycleMixin:
                     await self._reap_launch(rec, "idle reap (#1826)")
                     commit_stopped(rec)
                 else:
-                    await self._reap_remote_launch(session, rec, contain_errors=True)
+                    rec = await self._reap_remote_launch(session, rec, contain_errors=True)
 
                     def free_connection() -> None:
                         # The conversation and provider claim remain reserved;
@@ -836,9 +836,9 @@ class _SessionLifecycleMixin:
                     f"session {session_id} and remote ownership"
                 )
 
-        # The launch this end retires is captured before its first await; the retirement
-        # commit compares it with durable state, so another bridge's launch is never reaped.
-        rec = self._host_index.get(session_id) if self._host_index is not None else None
+        # Read the launch strictly from the durable index before teardown; re-adopted
+        # or unreadable state raises pending so no handle or far-side Host is stopped.
+        rec = await self._admit_lifecycle_launch(session_id)
         fence.commit()
         cancel_queued_resume(self, session_id)
         await self._quiesce_session(session, preserve_workspace=preserve_workspace)
@@ -903,7 +903,7 @@ class _SessionLifecycleMixin:
             # leave the far-side Host + child alive. The admitted retirement
             # releases the launch's targets and launch-pending marker.
             kind = "Container" if rec.boundary == "container" else "Remote"
-            await self._reap_remote_launch(session, rec, kind=kind)
+            rec = await self._reap_remote_launch(session, rec, kind=kind)
             self._retire_reaped_record(rec, settle_targets)
 
         # The launch lock is held across the provider await below; each outcome still

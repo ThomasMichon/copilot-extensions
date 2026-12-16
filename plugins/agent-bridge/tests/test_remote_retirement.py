@@ -213,8 +213,15 @@ async def test_startup_notes_a_retiring_remote_record_for_the_heartbeat(
 
 @pytest.mark.asyncio
 async def test_a_replaced_launch_is_still_stopped_and_its_replacement_kept(
-    manager: Any, far_side: dict[str, Any],
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import time
+    from agent_bridge.session_status import SessionStatus
+
+    session = _session(manager)
+    session.status = SessionStatus.IDLE
+    manager._db.create_session("s1", "one", None, "/w", "codespace", "idle", time.time())
+    monkeypatch.setattr(manager, "_quiesce_session", AsyncMock(return_value=False))
     old = _retiring(_record())
     replacement = _record(nonce="next-launch", host_pid=950, child_pid=951, created_at=2000.0)
     manager._host_index.register(replacement)
@@ -227,6 +234,14 @@ async def test_a_replaced_launch_is_still_stopped_and_its_replacement_kept(
     assert manager._host_index.get("s1") == replacement
     assert manager.released == []
     assert manager._retirement_book()._entries == {}
+
+    # The old launch's expected fence refusal must not poison the replacement's
+    # local baseline; ending the replacement afterward still succeeds cleanly.
+    await manager.end_session("s1")
+    assert len(far_side["commands"]) == 2
+    assert hashlib.sha256(b"next-launch").hexdigest() in far_side["commands"][1]
+    assert _other_writer(manager).get("s1") is None
+    assert "s1" not in manager._sessions
 
 
 @pytest.mark.asyncio
@@ -1009,3 +1024,354 @@ async def test_a_confirmed_stop_or_end_leaves_the_marked_record_to_its_caller(
 
     assert manager._host_index.get("s1") is None
     assert settled == ["caller"] and manager.released == ["s1"]
+
+
+async def _run_lifecycle_reap(manager: Any, entry: str) -> None:
+    if entry == "idle_reap":
+        await manager.stop_session("s1", reap_host=True)
+    else:
+        await manager.end_session("s1")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["idle_reap", "end_session"])
+@pytest.mark.parametrize("fresh", ["same_launch", "rebuilt", "claimed", "unchanged"])
+async def test_idle_reap_and_end_read_durably_and_never_stop_a_readopted_host(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    entry: str, fresh: str,
+) -> None:
+    """#15688: both lifecycle paths read strictly from disk before tearing down or stopping."""
+    import time
+    from agent_bridge.session_status import SessionStatus
+
+    events: list[str] = []
+    session = _session(manager)
+    session.status = SessionStatus.IDLE
+    session.background_recovery_enabled = True
+    manager._db.create_session("s1", "one", None, "/w", "codespace", "idle", time.time())
+    forward, relay = _install_handles(manager, events, "old")
+    # Also attach a stubbed async relay.stop for end_session's handle stop.
+    relay.stop = AsyncMock(side_effect=lambda: events.append("old-relay-stop"))
+    quiesced: list[str] = []
+
+    async def fake_quiesce(sess: Any, **_kwargs: Any) -> bool:
+        quiesced.append(sess.session_id)
+        return False
+
+    monkeypatch.setattr(manager, "_quiesce_session", fake_quiesce)
+    initial = _retiring(_record()) if fresh == "same_launch" else _record()
+    manager._host_index.register(initial)
+    if fresh == "same_launch":
+        expected_durable = _record()
+        _other_writer(manager).register(expected_durable)
+    elif fresh == "rebuilt":
+        expected_durable = _record(created_at=2000.0)
+        _other_writer(manager).register(expected_durable)
+    elif fresh == "claimed":
+        expected_durable = _other_writer(manager).claim(
+            "s1", generation="gen-other", owner_pid=999999, pid_alive=lambda _p: False,
+        )
+    else:
+        expected_durable = initial
+
+    assert manager._host_index.get("s1") == initial  # cache has not seen the other writer
+
+    if fresh == "unchanged":
+        await _run_lifecycle_reap(manager, entry)
+        assert len(far_side["commands"]) == 1 and _nonce_of(far_side["commands"][0])
+        assert _other_writer(manager).get("s1") is None
+        if entry == "idle_reap":
+            assert session.status is SessionStatus.STOPPED
+        else:
+            assert "s1" not in manager._sessions
+        return
+
+    # Two consecutive attempts must both refuse: HostIndex.admit() refreshes the
+    # cache on the first attempt, so the second attempt must not match the
+    # re-adopted row against itself (including a foreign owner_generation).
+    for _attempt in range(2):
+        with pytest.raises(LaunchFencePendingError):
+            await _run_lifecycle_reap(manager, entry)
+
+        assert far_side["commands"] == []
+        assert quiesced == []
+        assert events == []
+        assert manager._forwards["s1"] is forward and manager._relays["s1"] == [relay]
+        assert manager._sessions.get("s1") is session
+        assert session.status is SessionStatus.IDLE
+        assert session.background_recovery_enabled is True
+        assert _other_writer(manager).get("s1") == expected_durable
+        assert manager.released == []
+
+    # Once this daemon legitimately takes ownership again (reattach/claim),
+    # updating its adopted launch allows teardown of the owned Host.
+    if fresh == "claimed":
+        adopted = manager._host_index.claim(
+            "s1", generation=manager._generation_id, owner_pid=999998,
+            pid_alive=lambda _p: False,
+        )
+    else:
+        adopted = expected_durable
+    manager._note_adopted_launch(adopted)
+    await _run_lifecycle_reap(manager, entry)
+    assert len(far_side["commands"]) == 1 and _nonce_of(far_side["commands"][0])
+    assert _other_writer(manager).get("s1") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["idle_reap", "end_session"])
+@pytest.mark.parametrize("fresh", ["same_launch", "rebuilt", "claimed"])
+async def test_unrelated_session_admission_does_not_hide_readoption_before_first_attempt(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    entry: str, fresh: str,
+) -> None:
+    """An unrelated HostIndex.admit('s2') refreshes the cache without hiding s1's re-adoption."""
+    import time
+    from agent_bridge.session_status import SessionStatus
+
+    session = _session(manager)
+    session.status = SessionStatus.IDLE
+    manager._db.create_session("s1", "one", None, "/w", "codespace", "idle", time.time())
+    quiesced: list[str] = []
+
+    async def fake_quiesce(sess: Any, **_kwargs: Any) -> bool:
+        quiesced.append(sess.session_id)
+        return False
+
+    monkeypatch.setattr(manager, "_quiesce_session", fake_quiesce)
+    initial = _retiring(_record()) if fresh == "same_launch" else _record()
+    manager._host_index.register(initial)
+    manager._host_index.register(_record(session_id="s2", nonce="other-session"))
+    if fresh == "same_launch":
+        expected_durable = _record()
+        _other_writer(manager).register(expected_durable)
+    elif fresh == "rebuilt":
+        expected_durable = _record(created_at=2000.0)
+        _other_writer(manager).register(expected_durable)
+    else:
+        expected_durable = _other_writer(manager).claim(
+            "s1", generation="gen-other", owner_pid=999999, pid_alive=lambda _p: False,
+        )
+
+    # Unrelated session s2 runs a strict admission, refreshing the entire cache
+    # so index.get("s1") now holds expected_durable BEFORE s1's first stop/end.
+    assert await manager._admitted_record_off_loop("s2") is not None
+    assert manager._host_index.get("s1") == expected_durable
+
+    with pytest.raises(LaunchFencePendingError):
+        await _run_lifecycle_reap(manager, entry)
+
+    assert far_side["commands"] == []
+    assert quiesced == []
+    assert manager._sessions.get("s1") is session
+    assert session.status is SessionStatus.IDLE
+    assert _other_writer(manager).get("s1") == expected_durable
+    assert manager.released == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("predecessor", ["dead", "live", "replaced", "replaced_before_claim"])
+async def test_dormant_session_end_after_unclean_restart_recovers_only_dead_owner(
+    tmp_db: Any, tmp_path: Path, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch,
+    predecessor: str,
+) -> None:
+    """After an unclean restart, explicit end recovers a dead predecessor's unchanged claim."""
+    import os
+    import time
+    from agent_bridge.session_manager import SessionManager
+    from agent_bridge.session_status import SessionStatus
+
+    hosts_dir = tmp_path / "restart-hosts"
+    HostIndex.provision_root(hosts_dir)
+    owner_pid = os.getpid() if predecessor == "live" else 999999
+    prior = _record(owner_generation="gen-prior", owner_pid=owner_pid)
+    HostIndex(hosts_dir / "index.json").register(prior)
+
+    # Simulate a fresh daemon constructed after an unclean restart (loads prior
+    # from disk at HostIndex.__init__, skips dormant session during startup).
+    restarted = SessionManager(tmp_db, session_host_state_dir=str(hosts_dir))
+    released: list[str] = []
+    monkeypatch.setattr(restarted, "_release_launch_targets", released.append)
+    monkeypatch.setattr(restarted, "_kill_forward_sync", MagicMock())
+    session = _session(restarted)
+    session.status = SessionStatus.STOPPED
+    session.background_recovery_enabled = False
+    tmp_db.create_session("s1", "one", None, "/w", "codespace", "stopped", time.time())
+    monkeypatch.setattr(restarted, "_quiesce_session", AsyncMock(return_value=False))
+
+    replacement: HostRecord | None = None
+    if predecessor == "replaced":
+        replacement = _record(
+            created_at=2000.0, owner_generation="gen-prior", owner_pid=999999,
+        )
+        _other_writer(restarted).register(replacement)
+    elif predecessor == "replaced_before_claim":
+        replacement = _record(
+            created_at=2000.0, owner_generation="gen-prior", owner_pid=999999,
+        )
+        admit_orig = restarted._admitted_record_off_loop
+        injected: list[bool] = []
+
+        async def admit_then_replace(sid: str) -> Any:
+            row = await admit_orig(sid)
+            if not injected and replacement is not None:
+                injected.append(True)
+                await asyncio.to_thread(_other_writer(restarted).register, replacement)
+            return row
+
+        monkeypatch.setattr(restarted, "_admitted_record_off_loop", admit_then_replace)
+
+    if predecessor == "dead":
+        await restarted.end_session("s1")
+        assert len(far_side["commands"]) == 1 and _nonce_of(far_side["commands"][0])
+        assert _other_writer(restarted).get("s1") is None
+        assert "s1" not in restarted._sessions
+        return
+
+    for _attempt in range(2):
+        with pytest.raises(LaunchFencePendingError):
+            await restarted.end_session("s1")
+        assert far_side["commands"] == []
+        assert restarted._sessions.get("s1") is session
+        assert released == []
+        if replacement is not None:
+            durable = _other_writer(restarted).get("s1")
+            assert durable == replacement
+            assert durable is not None and durable.owner_generation == "gen-prior"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("how", ["cancel", "shutdown"])
+async def test_queued_dead_owner_claim_cancels_before_mutating_on_cancel_or_shutdown(
+    tmp_db: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, how: str,
+) -> None:
+    """Dead-owner claim recovery runs on the index writer and honours cancel/shutdown fences."""
+    import threading
+    from agent_bridge.session_host.index_writer import IndexJob, run_index_job, shutdown_index_writer
+    from agent_bridge.session_manager import SessionManager
+
+    hosts_dir = tmp_path / "writer-hosts"
+    HostIndex.provision_root(hosts_dir)
+    prior = _record(owner_generation="gen-prior", owner_pid=999999)
+    HostIndex(hosts_dir / "index.json").register(prior)
+    restarted = SessionManager(tmp_db, session_host_state_dir=str(hosts_dir))
+
+    entered = threading.Event()
+    release = threading.Event()
+    orig_admit = restarted._host_index.admit
+
+    def blocking_admit(sid: str) -> Any:
+        if sid == "blocker":
+            entered.set()
+            release.wait(timeout=5.0)
+            return None
+        return orig_admit(sid)
+
+    monkeypatch.setattr(restarted._host_index, "admit", blocking_admit)
+    blocker = asyncio.create_task(
+        run_index_job(IndexJob(restarted._host_index, "admit", ("blocker",)), "blocker"),
+    )
+    assert await asyncio.to_thread(entered.wait, 5.0)
+
+    claim_task = asyncio.create_task(restarted._recover_dead_owner_claim("s1", prior))
+    await asyncio.sleep(0)  # let claim_task queue behind the running blocker job
+    assert not claim_task.done()
+
+    loop = asyncio.get_running_loop()
+    try:
+        if how == "cancel":
+            claim_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await claim_task
+            release.set()
+            await blocker
+        else:
+            shutting = loop.run_in_executor(None, shutdown_index_writer, loop)
+            await asyncio.sleep(0.05)
+            release.set()
+            await shutting
+            with pytest.raises(RuntimeError, match="index writer shut down"):
+                await claim_task
+            assert await blocker is None
+    finally:
+        release.set()
+
+    # The queued dead-owner claim never ran after cancellation or shutdown.
+    durable = _other_writer(restarted).get("s1")
+    assert durable == prior
+    assert durable is not None and durable.owner_generation == "gen-prior"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["idle_reap", "end_session"])
+async def test_idle_reap_and_end_refuse_same_launch_readoption_during_quiesce(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    """A same-launch re-adoption (clearing retiring) during quiesce never stops the Host."""
+    import time
+    from agent_bridge.session_status import SessionStatus
+
+    session = _session(manager)
+    session.status = SessionStatus.IDLE
+    manager._db.create_session("s1", "one", None, "/w", "codespace", "idle", time.time())
+    old = _retiring(_record())
+    readopted = _record()
+    manager._host_index.register(old)
+
+    async def quiesce_then_readopt(_sess: Any, **_kwargs: Any) -> bool:
+        _other_writer(manager).register(readopted)
+        return False
+
+    monkeypatch.setattr(manager, "_quiesce_session", quiesce_then_readopt)
+
+    for _attempt in range(2):
+        with pytest.raises(LaunchFencePendingError):
+            await _run_lifecycle_reap(manager, entry)
+
+        assert far_side["commands"] == []
+        assert manager._sessions.get("s1") is session
+        assert session.status is SessionStatus.IDLE
+        assert _other_writer(manager).get("s1") == readopted
+        assert manager.released == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["idle_reap", "end_session"])
+async def test_idle_reap_and_end_retain_state_when_durable_index_is_unreadable(
+    manager: Any, far_side: dict[str, Any], monkeypatch: pytest.MonkeyPatch, entry: str,
+) -> None:
+    """Unreadable durable index stays pending before teardown even with a cached record."""
+    import time
+    from agent_bridge.session_status import SessionStatus
+
+    events: list[str] = []
+    session = _session(manager)
+    session.status = SessionStatus.IDLE
+    session.background_recovery_enabled = True
+    manager._db.create_session("s1", "one", None, "/w", "codespace", "idle", time.time())
+    forward, relay = _install_handles(manager, events, "old")
+    relay.stop = AsyncMock(side_effect=lambda: events.append("old-relay-stop"))
+    quiesced: list[str] = []
+
+    async def fake_quiesce(sess: Any, **_kwargs: Any) -> bool:
+        quiesced.append(sess.session_id)
+        return False
+
+    monkeypatch.setattr(manager, "_quiesce_session", fake_quiesce)
+    rec = _record()
+    manager._host_index.register(rec)
+    manager._host_index._path.write_text("{corrupt", encoding="utf-8")
+    assert manager._host_index.get("s1") == rec  # cache still looks valid
+
+    with pytest.raises(LaunchFencePendingError):
+        await _run_lifecycle_reap(manager, entry)
+
+    assert far_side["commands"] == []
+    assert quiesced == []
+    assert events == []
+    assert manager._forwards["s1"] is forward and manager._relays["s1"] == [relay]
+    assert manager._sessions.get("s1") is session
+    assert session.status is SessionStatus.IDLE
+    assert session.background_recovery_enabled is True
+    assert manager.released == []
+
