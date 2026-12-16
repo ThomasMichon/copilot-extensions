@@ -952,24 +952,23 @@ two capabilities without the destructive take-over:
   currently-live session, so `reply-to` survives a session handoff (an agent is
   a *series of sessions in one worktree*).
 - **Supervised venue workers.** A detached venue launch records its launching
-  worktree as `venue.supervisor_ref`, surfaced in `agent-bridge list --active --all-projects --json`
-  and `agent-bridge show <id> --all-projects --json` so a successor after a
-  handoff finds its workers without legacy `live-sessions` commands.
+  worktree as `venue.supervisor_ref` on its registration record (`GET
+  /api/v1/live-sessions?supervisor=<machine/project/worktree_id>`). The unified
+  `list`/`show` inventory omits `venue.supervisor_ref`, so callers filtering by
+  supervisor read the retained HTTP registration API directly.
 - **Reading conversations uniformly (CLI).**
   `agent-bridge list --active --all-projects --json`,
   `agent-bridge list --active --fleet --json`, and
   `agent-bridge show <session-id|worktree-handle> --all-projects --json`
   are the canonical CLI commands across both CLI and ACP conversations (replacing
-  the retired `agent-bridge live-sessions` listing/resolve commands). Beyond
-  registration/liveness the view carries **turn-state** derived from the
-  represented event tail -- `turn_state` (`running`/`idle`) plus a computed
-  `liveness` label (`active`/`stalled`/`idle`); only the main agent's own events
-  drive it, so a busy background sub-agent never makes an idle session read
-  `stalled` -- and an operator session's **`latest_progress`** beat (see below).
-  This is the same surface **agent-dispatch** joins against to track a
-  CLI-embodied task: a leased task's owner is `<machine>/<worktree>`, so it
-  resolves the worktree to its live session and overlays
-  liveness/turn-state/`driven_by` on `agent-dispatch show`/`list` <!-- marketplace-isolation: allow agent-dispatch-management -->
+  the retired `agent-bridge live-sessions` listing/resolve commands). They
+  project unified inventory fields (`session_id`, `worktree_id`, `project`,
+  `machine`, `hosting`, `control`, `status`, `activity`, `route`, and
+  `driven_by` when present), while omitting representation-only registration
+  diagnostics (`turn_state`, `liveness`, and the full `latest_progress` record).
+  **agent-dispatch** separately joins against the Bridge's HTTP registration
+  surface (`/api/v1/live-sessions/resolve`) to overlay `turn_state`, `liveness`,
+  `driven_by`, and `latest_progress` on `agent-dispatch show`/`list` <!-- marketplace-isolation: allow agent-dispatch-management -->
   (best-effort; degrades to status+lease when the bridge is absent).
 - **Progress beat for an operator session.**
   The internal `live-sessions progress --handle <session-id|worktree-handle>

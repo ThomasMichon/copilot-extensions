@@ -48,7 +48,8 @@ agent-bridge list --active --fleet --json
 # Project-scoped roster (defaults to current directory's project)
 agent-bridge --project <repo> list --json
 agent-bridge list --project <repo> --status <state> --live --archived --json
-agent-bridge list --host <host> --exclude-host <other-host> --json
+agent-bridge list --host <host> --json
+agent-bridge list --fleet --exclude-host <other-host> --json
 
 # Inspect one exact conversation by session ID or worktree handle
 agent-bridge show <target> --all-projects --json
@@ -325,7 +326,7 @@ The session is an ordinary **live session** from then on -- observe and steer it
 with bounded reads instead of streaming its transcript into your context:
 
 ```bash
-agent-bridge show <sid> --all-projects --json                # status, liveness, turn_state, latest_progress
+agent-bridge show <sid> --all-projects --json                # unified inventory: status, hosting, control, activity, route
 agent-bridge list --active --all-projects --json             # active conversations on this host
 agent-bridge list --active --fleet --json                    # active conversations across the fleet
 agent-bridge result <sid> --json --max-items 5 --max-text-chars 2000 [--position <p>]
