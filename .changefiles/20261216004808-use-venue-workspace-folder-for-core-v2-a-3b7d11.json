@@ -1,0 +1,9 @@
+{
+  "comment": "Use venue workspace_folder for core_v2 ACP session cwd on non-local targets",
+  "changes": [
+    {
+      "plugin": "agent-bridge",
+      "type": "patch"
+    }
+  ]
+}

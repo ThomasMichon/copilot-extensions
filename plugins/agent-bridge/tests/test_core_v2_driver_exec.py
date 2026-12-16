@@ -15,6 +15,7 @@ import pytest
 
 from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
 from agent_bridge.core_v2.transport_builder import (
+    acp_session_cwd,
     build_venue_transport,
     supports_core_v2_target,
 )
@@ -414,3 +415,93 @@ def test_subreaper_watch_reaps_native_capture_guardian_before_settlement_deadlin
     assert outcome["stdout"] == "0|settled-ok", outcome
     assert "group-present-at-cleanup-deadline" not in outcome["stderr"], outcome
     assert outcome["elapsed"] < 3.0, outcome
+
+
+def test_acp_session_cwd_prefers_venue_workspace_folder_for_non_local_targets() -> None:
+    host_cwd = "/home/example/.agent-bridge"
+
+    # Container driver-exec target: target.cwd is None, venue carries guest workspace_folder.
+    driver_exec_meta: dict[str, Any] = {
+        "target": {
+            "type": "command",
+            "cwd": None,
+            "explicit_cwd": False,
+            "venue": {
+                "provider": "agent-containers",
+                "transport": "driver-exec",
+                "workspace_folder": "/workspaces/project",
+            },
+        },
+    }
+    assert acp_session_cwd(driver_exec_meta, host_cwd) == "/workspaces/project"
+
+    # Container target carrying workspace_folder only in container block.
+    container_meta: dict[str, Any] = {
+        "target": {
+            "type": "command",
+            "cwd": None,
+            "explicit_cwd": False,
+            "container": {"name": "demo-1", "workspace_folder": "/workspaces/container-repo"},
+        },
+    }
+    assert acp_session_cwd(container_meta, host_cwd) == "/workspaces/container-repo"
+
+    # Explicit caller cwd takes precedence over venue.workspace_folder.
+    explicit_meta: dict[str, Any] = {
+        "target": {
+            "type": "command",
+            "cwd": "/workspaces/project/subpkg",
+            "explicit_cwd": True,
+            "venue": {"workspace_folder": "/workspaces/project"},
+        },
+    }
+    assert acp_session_cwd(explicit_meta, host_cwd) == "/workspaces/project/subpkg"
+
+    # Local target ignores venue.workspace_folder and keeps its host cwd.
+    local_meta: dict[str, Any] = {
+        "target": {
+            "type": "local",
+            "cwd": "/repo/worktree",
+            "explicit_cwd": False,
+            "venue": {"workspace_folder": "/workspaces/ignored"},
+        },
+    }
+    assert acp_session_cwd(local_meta, "/repo/worktree") == "/repo/worktree"
+
+    # Missing workspace_folder falls back to record cwd.
+    assert acp_session_cwd({"target": {"type": "command", "cwd": None}}, host_cwd) == host_cwd
+
+
+def test_facade_acp_driver_config_uses_venue_workspace_folder(tmp_path: Path) -> None:
+    from agent_bridge.core_v2.engine import SessionEngine
+    from agent_bridge.core_v2.facade import CoreV2SessionFacade
+    from agent_bridge.core_v2.session_view import SessionRegistryStore
+
+    reg = SessionRegistryStore(tmp_path / "reg.db")
+    reg.upsert(
+        session_id="v2-container-cwd",
+        venue_id="local",
+        secret_hex="ab" * 32,
+        cwd="/home/example/.agent-bridge",
+        metadata={
+            "target": {
+                "type": "command",
+                "cwd": None,
+                "explicit_cwd": False,
+                "venue": {
+                    "provider": "agent-containers",
+                    "transport": "driver-exec",
+                    "workspace_folder": "/workspaces/project",
+                },
+            },
+        },
+    )
+    facade = CoreV2SessionFacade(
+        legacy_manager=object(),
+        engine=SessionEngine(tmp_path / "ops.db", driver_factory=lambda _connected: object()),  # type: ignore[arg-type,return-value]
+        registry=reg,
+        transport_factory=build_venue_transport,
+        enabled=True,
+    )
+    cfg = facade._acp_driver_config_for("v2-container-cwd")
+    assert cfg.cwd == "/workspaces/project"
