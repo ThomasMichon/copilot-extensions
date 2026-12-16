@@ -119,7 +119,7 @@ def application_deployed_slot_manifest(plugin: str, root: Path) -> dict[str, Any
     if not isinstance(construction, dict):
         raise ValueError("The selected application declaration has no construction metadata")
     payload_hash = construction.get("payload_hash")
-    if payload_hash is not None and (not isinstance(payload_hash, str) or not payload_hash):
+    if not isinstance(payload_hash, str) or not _HEX64.fullmatch(payload_hash):
         raise ValueError("The selected application declaration payload_hash is invalid")
     _validate_completion_marker(marker, slot, payload_hash)
     runtime_version = construction.get("runtime_version")
@@ -136,15 +136,12 @@ def application_deployed_slot_manifest(plugin: str, root: Path) -> dict[str, Any
     identity = construction.get("identity")
     embedded_source = identity.get("runtime_source") if isinstance(identity, dict) else None
     source_bytes = _read_ordinary_file(slot_dir / "runtime-source.json", limit=_META_LIMIT)
-    file_source = (
-        _parse_json_object(source_bytes, "runtime-source.json")
-        if source_bytes is not None else None
-    )
-    if embedded_source is not None and file_source is not None and embedded_source != file_source:
+    if source_bytes is None:
+        raise ValueError("The selected application slot has no runtime-source.json receipt")
+    file_source = _parse_json_object(source_bytes, "runtime-source.json")
+    if embedded_source is not None and embedded_source != file_source:
         raise ValueError("The selected application source receipt differs from its declaration")
-    runtime_source = file_source if file_source is not None else embedded_source
-    if not isinstance(runtime_source, dict):
-        raise ValueError("The selected application slot has no runtime source receipt")
+    runtime_source = file_source
     package_version = runtime_source.get("package_version")
     source_commit = runtime_source.get("source_commit")
     assembly_hash = runtime_source.get("assembly_hash")

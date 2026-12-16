@@ -469,7 +469,7 @@ def test_plan_pre_launch_never_schedules_legacy_installer_for_promoted_agent_wor
     """Pre-launch planning refuses legacy self-update against a promoted app root."""
     from types import SimpleNamespace
 
-    from agent_worktrees import update_cli
+    from agent_worktrees import config as cfg, services as svc, update_cli, worktree_identity
 
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
@@ -490,16 +490,16 @@ def test_plan_pre_launch_never_schedules_legacy_installer_for_promoted_agent_wor
         "core_installed_payload_dir",
         lambda name: payload if name == "agent-worktrees" else None,
     )
-    monkeypatch.setattr(update_cli.worktree_identity, "_find_repo_dir", lambda: repo)
+    monkeypatch.setattr(worktree_identity, "_find_repo_dir", lambda: repo)
     monkeypatch.setattr(
-        update_cli.cfg,
+        cfg,
         "load_config",
         lambda **_kw: SimpleNamespace(
             default_repo=SimpleNamespace(service_paths=[], bootstrap_services=[]),
         ),
     )
     monkeypatch.setattr(update_cli, "_resolve_environment", lambda _cfg: {})
-    monkeypatch.setattr(update_cli.svc, "discover_services", lambda *_a, **_kw: [])
+    monkeypatch.setattr(svc, "discover_services", lambda *_a, **_kw: [])
 
     plan = update_cli.plan_pre_launch()
     assert plan["action"] == "continue"
