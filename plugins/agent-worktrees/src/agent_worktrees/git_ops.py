@@ -73,15 +73,7 @@ def is_cwd_inside(worktree_path: str) -> bool:
     return cwd == wt or cwd.startswith(wt + os.sep)
 
 
-def resolve_to_anchor(repo_path: Path) -> Path:
-    """Resolve a git worktree path back to its anchor (main checkout).
-
-    If *repo_path* is already the anchor (has a ``.git`` directory), it is
-    returned unchanged. If it is a worktree (has a ``.git`` file),
-    ``git rev-parse --git-common-dir`` finds the shared git dir: an ordinary
-    clone nests it under ``<anchor>/.git``; a pure bare anchor's common dir
-    *is* the anchor itself, tried as a fallback (#7088).
-    """
+def _resolve_to_anchor_uncached(repo_path: Path) -> Path:
     def _probe(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
         # Anchor discovery must not depend on the configured wrapper's bootstrap.
         from agent_procutil import no_window_kwargs
@@ -111,6 +103,20 @@ def resolve_to_anchor(repo_path: Path) -> Path:
         except Exception:
             pass
     return repo_path
+
+
+def resolve_to_anchor(repo_path: Path) -> Path:
+    """Resolve a git worktree path back to its anchor (main checkout).
+
+    If *repo_path* is already the anchor (has a ``.git`` directory), it is
+    returned unchanged. If it is a worktree (has a ``.git`` file),
+    ``git rev-parse --git-common-dir`` finds the shared git dir: an ordinary
+    clone nests it under ``<anchor>/.git``; a pure bare anchor's common dir
+    *is* the anchor itself, tried as a fallback (#7088).
+    """
+    from .config_cache import memoize_in_scope
+
+    return memoize_in_scope(_resolve_to_anchor_uncached, repo_path)
 
 
 #: A hooks directory guaranteed to hold no hooks, used to disable a repo's

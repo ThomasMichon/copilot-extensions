@@ -20,12 +20,6 @@ from .related_acquisition import (
 )
 
 
-def _core() -> Any:
-    from . import __main__ as core
-
-    return core
-
-
 def add_parsers(sub: Any) -> None:
     sub.add_parser("related", help="Per-project related repos (run 'related' for usage)")
 
@@ -91,18 +85,25 @@ def _related_anchor(rest: list[str]) -> str | None:
     explicit = _related_opt(rest, "--repo")
     if explicit:
         return explicit
-    try:
-        cp = subprocess.run(
-            ["git", "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-            **no_window_kwargs(),
-        )
-        if cp.returncode == 0 and cp.stdout.strip():
-            return cast(str, cp.stdout.strip())
-    except Exception:
-        pass
+    from . import config_cache, invocation_project
+
+    if config_cache._current_session.get() is not None:
+        top = invocation_project._git_show_toplevel(invocation_project._safe_cwd())
+        if top is not None:
+            return str(top)
+    else:
+        try:
+            cp = subprocess.run(
+                ["git", "rev-parse", "--show-toplevel"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                **no_window_kwargs(),
+            )
+            if cp.returncode == 0 and cp.stdout.strip():
+                return cast(str, cp.stdout.strip())
+        except Exception:
+            pass
     try:
         return cfg.load_config().default_repo.anchor
     except Exception:
@@ -196,9 +197,14 @@ def _requested_source_anchors(rest: list[str], anchor: str) -> list[str]:
     contributor and its disables remove one. Like the unscoped discovery, a
     failed activation read contributes no plugin layer.
     """
-    anchors = _related_config_source_anchors(anchor)
     if not _related_opt(rest, "--repo"):
-        return anchors
+        return _related_config_source_anchors(anchor)
+    # Skip unscoped global plugin discovery when --repo scopes plugins to anchor,
+    # while preserving compatibility with 1-arg monkeypatches in tests.
+    try:
+        anchors = _related_config_source_anchors(anchor, installed_anchors=[])
+    except TypeError:
+        anchors = _related_config_source_anchors(anchor)
     base = [a for a in anchors if not hasattr(a, "plugin_name")]
     try:
         from . import related
@@ -408,7 +414,8 @@ def cmd_related_dispatch(argv: list[str]) -> int:
     from configuration_layers import ConfigurationError
 
     try:
-        return _cmd_related_dispatch(argv)
+        with cfg.cached_load_config_scope():
+            return _cmd_related_dispatch(argv)
     except ConfigurationError as error:
         if "--json" in argv:
             output._json_output({"error": str(error)})
@@ -462,7 +469,9 @@ def _cmd_related_dispatch(argv: list[str]) -> int:
         if explicit:
             status_updater_cli._activate_project_for_path(explicit)
         else:
-            project, _assumed = _core()._resolve_active_project(None)
+            from . import invocation_project
+
+            project, _assumed = invocation_project._resolve_active_project(None)
             if project:
                 cfg.set_active_project(project)
     if "--require-managed" in rest and not cfg.active_project():
