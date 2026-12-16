@@ -806,3 +806,77 @@ def test_provider_is_materialized_only_to_declared_native_consumer(tmp_path: Pat
     )
     assert refused and all(line.startswith("SKIP") for line in refused), refused
     assert (scripts / provider.name).read_text() == "foreign candidate\n"
+
+
+def test_powershell_bootstrap_environment_clears_empty_uv_dirs_and_preserves_nonempty(
+    host: str, tmp_path: Path,
+) -> None:
+    script = tmp_path / "check-uv-env.ps1"
+    script.write_text(
+        r"""
+$ErrorActionPreference = 'Stop'
+. $env:CAPTURE_HELPER
+. $env:PROVIDER
+$envMap = Get-UvBootstrapEnvironment
+$err = ''
+$out = Invoke-Hidden -FilePath $env:HOST_EXE -ArgList @(
+    '-NoProfile', '-NonInteractive', '-Command',
+    '@{install=[Environment]::GetEnvironmentVariable("UV_PYTHON_INSTALL_DIR","Process"); tool=[Environment]::GetEnvironmentVariable("UV_TOOL_DIR","Process"); cache=[Environment]::GetEnvironmentVariable("UV_CACHE_DIR","Process"); pycache=[Environment]::GetEnvironmentVariable("UV_PYTHON_CACHE_DIR","Process")} | ConvertTo-Json -Compress'
+) -Environment $envMap -ErrorOutput ([ref]$err)
+if ($LASTEXITCODE -ne 0) { throw $err }
+$out
+""",
+        encoding="utf-8-sig",
+    )
+    real_cache = str(tmp_path / "real-cache")
+    result = subprocess.run(
+        [host, "-NoProfile", "-NonInteractive", "-File", str(script)],
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+        env={
+            **os.environ,
+            "CAPTURE_HELPER": str(ROOT / "libs/versioned-runtime/versioned_runtime_native.ps1"),
+            "PROVIDER": str(PROVIDER),
+            "HOST_EXE": host,
+            "UV_PYTHON_INSTALL_DIR": "",
+            "UV_TOOL_DIR": "   ",
+            "UV_CACHE_DIR": real_cache,
+            "UV_PYTHON_CACHE_DIR": "",
+        },
+        **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW")} if os.name == "nt" else {}),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    parsed = json.loads(result.stdout)
+    assert parsed == {
+        "install": None,
+        "tool": None,
+        "cache": real_cache,
+        "pycache": None,
+    }
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bootstrap environment selector")
+def test_posix_bootstrap_environment_clears_empty_uv_dirs_and_preserves_nonempty(
+    tmp_path: Path,
+) -> None:
+    bash = shutil.which("bash")
+    assert bash
+    probe = (
+        '. "$1"; invoke_uv_bootstrap_environment sh -c '
+        '\'printf "%s|%s|%s|%s\\n" "${UV_PYTHON_INSTALL_DIR-UNSET}" '
+        '"${UV_TOOL_DIR-UNSET}" "${UV_CACHE_DIR-UNSET}" "${UV_PYTHON_CACHE_DIR-UNSET}"\''
+    )
+    real_cache = str(tmp_path / "real-cache")
+    result = subprocess.run(
+        [bash, "-c", probe, "probe", str(PROVIDER.with_suffix(".sh"))],
+        capture_output=True, text=True, encoding="utf-8", timeout=15,
+        env={
+            **os.environ,
+            "UV_PYTHON_INSTALL_DIR": "",
+            "UV_TOOL_DIR": "   ",
+            "UV_CACHE_DIR": real_cache,
+            "UV_PYTHON_CACHE_DIR": "",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"UNSET|UNSET|{real_cache}|UNSET"
+

@@ -155,7 +155,19 @@ def _request_context(*, controller: bool = False, cwd: Path | None = None) -> tu
                 raise ValueError("Registered Manager root must be absolute")
             if root is not None and registered is not None and root.resolve() != registered.resolve():
                 raise ValueError("Manager root disagrees with its registration")
-            root = root or registered or Path.home() / ".worktree-manager"
+            if root is None and registered is None:
+                from .reconcile_application_footprint import (
+                    application_runtime_dir,
+                    install_footprint,
+                )
+
+                home = cfg._home()
+                if not context.get("COPILOT_EXTENSIONS_CONTEXT") and install_footprint(home) == "new":
+                    root = application_runtime_dir("worktree-manager", home)
+                else:
+                    root = home / ".worktree-manager"
+            else:
+                root = root or registered
         if root is not None:
             if not root.is_absolute():
                 raise ValueError("Manager root requires an absolute invocation directory")

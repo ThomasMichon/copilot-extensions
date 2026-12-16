@@ -64,7 +64,15 @@ def _update_scope(spec: RequestSpec, runner: TrustedRunner) -> tuple[str, ...] |
     home = os.path.normcase(_execution_home(
         context.get("AGENT_HOME", "").strip() or str(Path.home()), runner.cwd,
     ))
-    manager = path(context.get("WORKTREE_MANAGER_ROOT") or str(Path.home() / ".worktree-manager"))
+    default_manager = Path(home) / ".worktree-manager"
+    if not cell:
+        selector = Path(home) / ".copilot-extensions" / "install-footprint"
+        try:
+            if selector.is_file() and not selector.is_symlink() and selector.read_text(encoding="utf-8").strip().lower() == "new":
+                default_manager = Path(home) / ".copilot-extensions" / "apps" / "worktree-manager"
+        except OSError:
+            pass
+    manager = path(context.get("WORKTREE_MANAGER_ROOT") or str(default_manager))
     project = spec.project
     if spec.backend == "manager" and project and Path(project).is_absolute() and path(project) == manager:
         project = ""

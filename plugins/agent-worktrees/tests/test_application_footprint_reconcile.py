@@ -568,4 +568,50 @@ def test_plan_pre_launch_never_schedules_legacy_installer_for_promoted_agent_wor
     assert plan_missing_app_json["diagnostics"][0]["reason"] == "application-footprint-managed"
 
 
+def test_update_driver_request_context_uses_app_footprint_manager_root_on_selector_new(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Queued controller updates default WORKTREE_MANAGER_ROOT to apps/worktree-manager when selector=new."""
+    from update_driver import core as ud_core, pending_updates
+
+    from agent_worktrees import config as cfg, manager_launch_cli, update_cli, update_driver_cli
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setattr(update_cli, "_invocation_update_context", lambda: None)
+    monkeypatch.setattr(
+        manager_launch_cli,
+        "_control_plane_provider_selection",
+        lambda **_kw: (None, ""),
+    )
+
+    _set_selector(tmp_path, "new")
+    ctx_new = dict(update_driver_cli._request_context(controller=True, cwd=tmp_path))
+    expected_app_mgr = (tmp_path / ".copilot-extensions" / "apps" / "worktree-manager").resolve()
+    assert Path(ctx_new["WORKTREE_MANAGER_ROOT"]).resolve() == expected_app_mgr
+
+    spec = ud_core.RequestSpec(
+        backend="engine",
+        project="odsp-web-harness",
+        argv=("update",),
+        cwd=str(tmp_path),
+        context=(("AGENT_HOME", str(tmp_path)),),
+        authority="user",
+    )
+    runner = ud_core.TrustedRunner(
+        argv=("python",),
+        cwd=str(tmp_path),
+    )
+    scope = pending_updates._update_scope(spec, runner)
+    assert scope is not None
+    assert Path(scope[2]).resolve() == expected_app_mgr
+
+    _set_selector(tmp_path, "legacy")
+    ctx_legacy = dict(update_driver_cli._request_context(controller=True, cwd=tmp_path))
+    assert Path(ctx_legacy["WORKTREE_MANAGER_ROOT"]).resolve() == (tmp_path / ".worktree-manager").resolve()
+
+
+
 
