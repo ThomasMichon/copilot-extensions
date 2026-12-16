@@ -89,6 +89,7 @@ def _provider(scripts: Path) -> Path:
 @contextmanager
 def _preparation_python(
     engine: Any, uv: str, environment: dict[str, str], deadline: float,
+    *, cache_dir: Path | None = None,
 ) -> Iterator[Path]:
     # Bootstrap Python has no Manager dependencies. Keep preparation tools out
     # of that interpreter and the runtime that this operation will install.
@@ -102,9 +103,28 @@ def _preparation_python(
             deadline=deadline, procutil=agent_procutil, construction_fd=None,
         )
         python = tools / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+        install_env = {
+            key: value for key, value in environment.items()
+            if key.upper() not in ("UV_NO_CACHE", "UV_LINK_MODE")
+        }
+        install_env["UV_NO_CACHE"] = "0"
+        clamp = getattr(engine, "clamp_same_volume_uv_cache", None)
+        if callable(clamp):
+            uv_wd = next(
+                (val for key, val in install_env.items() if key.upper() == "UV_WORKING_DIR"), "",
+            ).strip()
+            effective_cwd = str(root / uv_wd) if uv_wd else str(root)
+            if cache_dir is not None:
+                install_env = clamp(
+                    install_env, python, fallback_cache=cache_dir, cwd=effective_cwd,
+                )
+            if not any(key.upper() == "UV_CACHE_DIR" for key in install_env):
+                install_env = clamp(
+                    install_env, python, fallback_cache=root / "uv-cache", cwd=effective_cwd,
+                )
         with engine.retain_uv_install(
-            uv, ["--python", str(python), "packaging>=25"],
-            env=environment, cwd=root, deadline=deadline,
+            uv, ["--python", str(python), "--link-mode", "hardlink", "packaging>=25"],
+            env=install_env, cwd=root, deadline=deadline,
         ) as transaction:
             engine.run_owned(
                 list(transaction.argv), cwd=transaction.cwd, env=transaction.environment,
@@ -144,6 +164,7 @@ def prepared(
         environment=environment, deadline=deadline, compact=os.name == "nt",
     ) as resolved, _preparation_python(
         installer.engine, selected_uv, _engine_environment(environment), deadline,
+        cache_dir=base / "uv-cache",
     ) as python:
         command = [
             str(python), "-I", "-B", "-X", "utf8", str(provider),

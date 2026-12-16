@@ -567,9 +567,10 @@ def isolated(monkeypatch: pytest.MonkeyPatch) -> list[tuple[list[str], dict[str,
         elif cmd[:3] == ["uv", "pip", "install"]:
             config = Path(kwargs["env"]["UV_CONFIG_FILE"]).read_text(encoding="utf-8")
             assert 'url = "https://pypi.org/simple"' in config
-            assert cmd[3:5] == ["--only-binary", ":all:"]
-            assert cmd[7:9] == ["--require-hashes", "--requirements"]
-            lines = Path(cmd[9]).read_text().splitlines()
+            assert cmd[cmd.index("--only-binary") + 1] == ":all:"
+            assert cmd[cmd.index("--link-mode") + 1] == "hardlink"
+            assert "--require-hashes" in cmd
+            lines = Path(cmd[cmd.index("--requirements") + 1]).read_text().splitlines()
             assert set(lines) == {
                 f"{name}=={version} --hash=sha256:{'a' * 64}" for name, version in PINS.items()
             }

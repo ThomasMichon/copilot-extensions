@@ -3814,3 +3814,149 @@ def test_qualification_accepts_slot_external_pycache_and_refuses_unprefixed(
         assert "isolated no-bytecode Python" in rejected.stderr
 
 
+@pytest.mark.parametrize("extension", [".cmd", ".ps1", ".sh"])
+def test_stage_hardlinks_venv_packages_under_poisoned_uv_env(
+    application: tuple[Path, Path, Path, dict[str, str]], extension: str,
+) -> None:
+    """New-footprint staging always hard-links .venv packages even when UV_NO_CACHE/UV_LINK_MODE/uv.toml/cross-drive cache are poisoned."""
+    root, slot, caller, environment = application
+    poison_config = caller / "poison-uv.toml"
+    poison_config.write_text('no-cache = true\nlink-mode = "copy"\n', encoding="utf-8")
+    poisoned = dict(environment)
+    poisoned["UV_NO_CACHE"] = "1"
+    poisoned["UV_LINK_MODE"] = "copy"
+    poisoned["UV_CONFIG_FILE"] = str(poison_config)
+    if os.name == "nt":
+        slot_drive = os.path.splitdrive(str(slot.resolve()))[0].upper()
+        other_drive = "Q:" if slot_drive != "Q:" else "Z:"
+        poisoned["UV_CACHE_DIR"] = f"{other_drive}\\.tools\\uv-cache"
+    else:
+        poisoned["UV_CACHE_DIR"] = "   "
+
+    staged = invoke(slot / ("install" + extension), ["--stage"], caller, poisoned)
+    assert staged.returncode == 0, staged.stdout + staged.stderr
+    assert "Failed to hardlink" not in staged.stderr, staged.stderr
+
+    site_packages = (
+        slot / ".venv" / "Lib" / "site-packages"
+        if os.name == "nt"
+        else next((slot / ".venv" / "lib").glob("python*/site-packages"))
+    )
+    installed_py = [
+        path for path in site_packages.rglob("*.py")
+        if path.is_file() and "fixture_app" in str(path)
+    ]
+    assert installed_py, f"expected fixture_app .py files in {site_packages}"
+    assert all(path.stat().st_nlink > 1 for path in installed_py), [
+        (str(path), path.stat().st_nlink) for path in installed_py
+    ]
+
+
+def test_ps1_install_overrides_existing_cache_dir_beneath_cross_drive_junction(
+    tmp_path: Path,
+) -> None:
+    """An existing ordinary cache subdir beneath a cross-drive NTFS junction is overridden."""
+    if os.name != "nt":
+        pytest.skip("Windows NTFS junction guard test")
+    host = shutil.which("pwsh") or shutil.which("powershell")
+    assert host is not None
+
+    slot = tmp_path / "apps" / "fixture-app" / "versions" / "1.0.0"
+    slot.mkdir(parents=True)
+    for filename, text in slot_binstubs("fixture-app", "fixture_app").items():
+        (slot / filename).write_text(text, encoding="utf-8", newline="")
+    (slot / "uv.lock").write_text("# fixture\n", encoding="utf-8")
+
+    fake_bin = tmp_path / "fake-bin"
+    fake_bin.mkdir()
+    (fake_bin / "uv.cmd").write_text(
+        '@echo off\r\n"%s" -c "import json, os; print(json.dumps({\'uv_cache_dir\': os.environ.get(\'UV_CACHE_DIR\', \'\'), \'uv_no_cache\': os.environ.get(\'UV_NO_CACHE\', \'\')}))"\r\n'
+        % sys.executable,
+        encoding="utf-8", newline="",
+    )
+
+    slot_drive = os.path.splitdrive(str(slot.resolve()))[0].upper()
+    # Prefer a second existing drive so an already-existing ordinary subdir
+    # beneath the junction exercises ancestor reparse-point walking.
+    target_dir: Path | None = None
+    existing_sub: str | None = None
+    for letter in ("D", "E", "Q", "F", "C"):
+        drive = f"{letter}:"
+        if drive == slot_drive:
+            continue
+        root_dir = Path(drive + "\\")
+        if root_dir.is_dir():
+            try:
+                child = next(
+                    entry.name for entry in root_dir.iterdir()
+                    if entry.is_dir() and not entry.is_symlink()
+                )
+            except (OSError, StopIteration):
+                continue
+            target_dir = root_dir
+            existing_sub = child
+            break
+
+    junction = tmp_path / "cache-link"
+    junction_target = str(target_dir) if target_dir is not None else ("Q:\\.tools" if slot_drive != "Q:" else "Z:\\.tools")
+    mklink = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(junction), junction_target],
+        capture_output=True, text=True, timeout=15,
+        creationflags=vars(subprocess)["CREATE_NO_WINDOW"],
+    )
+    assert mklink.returncode == 0, mklink.stdout + mklink.stderr
+
+    chained = tmp_path / "chained-link"
+    mklink2 = subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(chained), str(junction)],
+        capture_output=True, text=True, timeout=15,
+        creationflags=vars(subprocess)["CREATE_NO_WINDOW"],
+    )
+    assert mklink2.returncode == 0, mklink2.stdout + mklink2.stderr
+
+    expected_cache = str((slot.parent.parent / "cache" / "uv").resolve())
+    for candidate in (
+        junction / (existing_sub or "uv"),
+        chained / (existing_sub or "uv"),
+    ):
+        if existing_sub is not None:
+            assert candidate.is_dir()
+        env = {
+            **os.environ,
+            "PATH": str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+            "UV_CACHE_DIR": str(candidate),
+            "UV_NO_CACHE": "1",
+        }
+        res = subprocess.run(
+            [host, "-NoProfile", "-File", str(slot / "install.ps1"), "--stage"],
+            cwd=str(tmp_path), env=env, capture_output=True, text=True, timeout=30,
+            creationflags=vars(subprocess)["CREATE_NO_WINDOW"],
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        facts = json.loads(res.stdout.strip().splitlines()[-1])
+        assert os.path.normcase(facts["uv_cache_dir"]) == os.path.normcase(expected_cache)
+        assert facts["uv_no_cache"] == "0"
+
+
+def test_generated_install_sh_passes_posix_shell_syntax_check() -> None:
+    """Generated install.sh and extensionless install parse cleanly under sh -n."""
+    sh = (
+        str(Path(r"C:\Program Files\Git\bin\sh.exe"))
+        if os.name == "nt" and Path(r"C:\Program Files\Git\bin\sh.exe").is_file()
+        else (shutil.which("sh") or shutil.which("bash"))
+    )
+    if sh is None:
+        pytest.skip("POSIX shell unavailable for syntax check")
+    generated = slot_binstubs("fixture-app", "fixture_app")
+    for name in ("install.sh", "install"):
+        res = subprocess.run(
+            [sh, "-n"],
+            input=generated[name],
+            capture_output=True, text=True, timeout=15,
+            creationflags=vars(subprocess)["CREATE_NO_WINDOW"] if os.name == "nt" else 0,
+        )
+        assert res.returncode == 0, f"{name} failed sh -n:\n{res.stderr}"
+
+
+
+
