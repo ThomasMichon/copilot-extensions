@@ -131,10 +131,12 @@ def check_runtime_freshness(
             raise ValueError("The cached runtime freshness snapshot is invalid")
         manifest = _document(root / "deploy-manifest.json")
         selected = _read(root / "current-version")
+        app_slot_manifest = False
         if manifest is None and selected is not None:
             app_manifest_reader = getattr(reconcile, "application_deployed_slot_manifest", None)
             if callable(app_manifest_reader):
                 manifest = app_manifest_reader(plugin, root)
+                app_slot_manifest = manifest is not None
         source_receipt = _document(payload / "runtime-source.json")
         payload_manifest = _document(payload / "plugin.json")
         running = reconcile._runtime_running_record(plugin, root) or {}
@@ -258,6 +260,12 @@ def check_runtime_freshness(
                 raise ValueError("The deployed runtime source lacks a source receipt")
         elif kind != "marketplace" and "kind" in source:
             raise ValueError("The deployed runtime source kind is unsupported")
+        if app_slot_manifest:
+            return denied(
+                "application-footprint-managed",
+                f"{plugin} is managed under the application footprint; "
+                "update it via worktree-manager update instead of legacy shell installers",
+            )
         return snapshot, None
     except (OSError, ValueError, KeyError, TypeError) as error:
         return denied(

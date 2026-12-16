@@ -352,11 +352,12 @@ def test_check_runtime_freshness_supports_promoted_app_slot_and_fails_closed_on_
     assert diag is not None
     assert diag["reason"] == "runtime-source-selection-required"
 
-    # Matching source receipt + kind="source" -> freshness passes cleanly;
-    # build_plan routes to application-footprint-managed.
+    # Matching source receipt + kind="source" -> refuses legacy shell installer
+    # with application-footprint-managed rather than admitting legacy overwrite.
     (payload / "runtime-source.json").write_text(json.dumps(runtime_source), encoding="utf-8")
     _snap, diag = check_runtime_freshness("agent-codespaces", payload, app_root)
-    assert diag is None
+    assert diag is not None
+    assert diag["reason"] == "application-footprint-managed"
 
     # Incomplete slot (no .install-complete.json) -> fails closed.
     bad_home = tmp_path / "bad-incomplete"
@@ -460,5 +461,50 @@ def test_corrupt_deploy_manifest_and_tampered_app_slot_fail_closed(
         _snap, diag = check_runtime_freshness("agent-codespaces", payload, m_root)
         assert diag is not None
         assert diag["reason"] == "runtime-freshness-unavailable"
+
+
+def test_plan_pre_launch_never_schedules_legacy_installer_for_promoted_agent_worktrees(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pre-launch planning refuses legacy self-update against a promoted app root."""
+    from types import SimpleNamespace
+
+    from agent_worktrees import update_cli
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: tmp_path)
+    _set_selector(tmp_path, "new")
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    payload = _fake_plugin(tmp_path, "agent-worktrees", version="1.48.8-dev1")
+    _copy_versioned_runtime_helpers(payload)
+    app_root, _slot, runtime_source = _write_promoted_app_slot(
+        tmp_path, "agent-worktrees", "1.48.8-dev1",
+    )
+    (payload / "runtime-source.json").write_text(json.dumps(runtime_source), encoding="utf-8")
+    assert not (app_root / "deploy-manifest.json").exists()
+
+    monkeypatch.setattr(
+        reconcile,
+        "core_installed_payload_dir",
+        lambda name: payload if name == "agent-worktrees" else None,
+    )
+    monkeypatch.setattr(update_cli.worktree_identity, "_find_repo_dir", lambda: repo)
+    monkeypatch.setattr(
+        update_cli.cfg,
+        "load_config",
+        lambda **_kw: SimpleNamespace(
+            default_repo=SimpleNamespace(service_paths=[], bootstrap_services=[]),
+        ),
+    )
+    monkeypatch.setattr(update_cli, "_resolve_environment", lambda _cfg: {})
+    monkeypatch.setattr(update_cli.svc, "discover_services", lambda *_a, **_kw: [])
+
+    plan = update_cli.plan_pre_launch()
+    assert plan["action"] == "continue"
+    assert "updates" not in plan
+    assert plan["diagnostics"][0]["reason"] == "application-footprint-managed"
+
 
 
