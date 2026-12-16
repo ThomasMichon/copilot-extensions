@@ -510,7 +510,16 @@ def _start_pipe_reader(
     reader.set_transport(cast(asyncio.BaseTransport, transport))
     thread = threading.Thread(target=_pump, name="agent-procutil-low-pipe", daemon=True)
     transport._thread = thread
-    thread.start()
+    try:
+        thread.start()
+    except BaseException:
+        if sys.platform != "win32":
+            for wake_fd in (wake_r, wake_w):
+                try:
+                    os.close(wake_fd)
+                except OSError:
+                    pass
+        raise
     return reader, transport
 
 
@@ -552,25 +561,42 @@ class AsyncLowIntegrityProcess:
         self._loop = loop
         self._exit_future: asyncio.Future[int] = loop.create_future()
         self._reader_transports: list[_PipeReaderTransport] = []
-        self.stdin: _AsyncPipeWriter | None = (
-            _AsyncPipeWriter(stdin_fd, loop) if stdin_fd is not None else None
-        )
-        if stdout_fd is not None:
-            self.stdout: asyncio.StreamReader | None
-            self.stdout, out_transport = _start_pipe_reader(stdout_fd, loop, limit=limit)
-            self._reader_transports.append(out_transport)
-        else:
-            self.stdout = None
-        if stderr_fd is not None:
-            self.stderr: asyncio.StreamReader | None
-            self.stderr, err_transport = _start_pipe_reader(stderr_fd, loop, limit=limit)
-            self._reader_transports.append(err_transport)
-        else:
-            self.stderr = None
-        self._transport = _ProcessCloseShim(self)
-        threading.Thread(
-            target=self._wait_native, name="agent-procutil-low-wait", daemon=True,
-        ).start()
+        self.stdin: _AsyncPipeWriter | None = None
+        self.stdout: asyncio.StreamReader | None = None
+        self.stderr: asyncio.StreamReader | None = None
+        unowned_fds: list[int] = [
+            fd for fd in (stdin_fd, stdout_fd, stderr_fd) if fd is not None
+        ]
+        try:
+            if stdin_fd is not None:
+                self.stdin = _AsyncPipeWriter(stdin_fd, loop)
+                unowned_fds.remove(stdin_fd)
+            if stdout_fd is not None:
+                self.stdout, out_transport = _start_pipe_reader(stdout_fd, loop, limit=limit)
+                self._reader_transports.append(out_transport)
+                unowned_fds.remove(stdout_fd)
+            if stderr_fd is not None:
+                self.stderr, err_transport = _start_pipe_reader(stderr_fd, loop, limit=limit)
+                self._reader_transports.append(err_transport)
+                unowned_fds.remove(stderr_fd)
+            self._transport = _ProcessCloseShim(self)
+            threading.Thread(
+                target=self._wait_native, name="agent-procutil-low-wait", daemon=True,
+            ).start()
+        except BaseException:
+            if self.stdin is not None:
+                self.stdin._abort()
+                self.stdin._thread.join(timeout=2.0)
+            for transport in self._reader_transports:
+                transport.close()
+                if transport._thread is not None:
+                    transport._thread.join(timeout=2.0)
+            for fd in unowned_fds:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            raise
 
     def _wait_native(self) -> None:
         kernel, _ = self._win32()

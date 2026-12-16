@@ -14,6 +14,7 @@ import ctypes
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from ctypes import wintypes
@@ -646,33 +647,56 @@ async def spawn_async(
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise ValueError("limit must be a positive integer")
     loop = asyncio.get_running_loop()
-    spawn_task = asyncio.create_task(asyncio.to_thread(
-        _spawn_low_integrity_sync,
-        args,
-        stdin=stdin,
-        stdout=stdout,
-        stderr=stderr,
-        cwd=cwd,
-        env=env,
-        executable=executable,
-        creationflags=creationflags,
-        require_interactive_non_elevated=require_interactive_non_elevated,
-    ))
+    owner_lock = threading.Lock()
+    abandoned = False
+    spawned_result: list[
+        tuple[int, int, tuple[int | None, int | None, int | None], JobHandle]
+    ] = []
+
+    def _run_owned_spawn() -> tuple[
+        int, int, tuple[int | None, int | None, int | None], JobHandle,
+    ]:
+        nonlocal abandoned
+        result = _spawn_low_integrity_sync(
+            args,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            cwd=cwd,
+            env=env,
+            executable=executable,
+            creationflags=creationflags,
+            require_interactive_non_elevated=require_interactive_non_elevated,
+        )
+        with owner_lock:
+            if abandoned:
+                should_cleanup = True
+            else:
+                spawned_result.append(result)
+                should_cleanup = False
+        if should_cleanup:
+            _cleanup_spawned_handles(result[0], result[2], result[3])
+        return result
+
+    spawn_future = loop.run_in_executor(None, _run_owned_spawn)
     try:
-        process_handle, pid, fds, job = await asyncio.shield(spawn_task)
-    except asyncio.CancelledError:
-        while not spawn_task.done():
-            try:
-                await asyncio.shield(spawn_task)
-            except asyncio.CancelledError:
-                continue
-        if not spawn_task.cancelled() and spawn_task.exception() is None:
-            process_handle, _pid, fds, job = spawn_task.result()
-            cleanup = asyncio.create_task(
-                asyncio.to_thread(_cleanup_spawned_handles, process_handle, fds, job),
-            )
-            await _await_shielded(cleanup)
+        await asyncio.shield(spawn_future)
+    except BaseException:
+        with owner_lock:
+            abandoned = True
+            owned = spawned_result.pop() if spawned_result else None
+        if owned is not None:
+            if loop.is_closed():
+                _cleanup_spawned_handles(owned[0], owned[2], owned[3])
+            else:
+                cleanup = asyncio.create_task(
+                    asyncio.to_thread(_cleanup_spawned_handles, owned[0], owned[2], owned[3]),
+                )
+                await _await_shielded(cleanup)
         raise
+
+    with owner_lock:
+        process_handle, pid, fds, job = spawned_result.pop()
     stdin_fd, stdout_fd, stderr_fd = fds
     try:
         proc = AsyncLowIntegrityProcess(
@@ -687,8 +711,10 @@ async def spawn_async(
             limit=limit,
         )
     except BaseException:
+        # AsyncLowIntegrityProcess.__init__ transactionally stops any started
+        # pipe workers and closes any unowned fds; only process/Job remain here.
         cleanup = asyncio.create_task(
-            asyncio.to_thread(_cleanup_spawned_handles, process_handle, fds, job),
+            asyncio.to_thread(_cleanup_spawned_handles, process_handle, (None, None, None), job),
         )
         await _await_shielded(cleanup)
         raise

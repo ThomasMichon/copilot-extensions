@@ -744,3 +744,121 @@ def test_windows_communicate_timeout_on_full_stdin_pipe_does_not_hang() -> None:
     asyncio.run(exercise())
 
 
+def test_spawn_async_asyncio_run_shutdown_cleans_up_in_flight_launch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    started = threading.Event()
+    release = threading.Event()
+    cleaned_done = threading.Event()
+    cleaned: list[tuple[int, tuple[int | None, int | None, int | None], pu.JobHandle]] = []
+    fake_job = pu.JobHandle(None, name="shutdown-job")
+
+    def slow_spawn(
+        *_args: Any, **_kwargs: Any,
+    ) -> tuple[int, int, tuple[None, None, None], pu.JobHandle]:
+        started.set()
+        release.wait(timeout=3.0)
+        return (701, 702, (None, None, None), fake_job)
+
+    def record_cleanup(
+        handle: int, fds: tuple[int | None, int | None, int | None], job: pu.JobHandle,
+    ) -> None:
+        cleaned.append((handle, fds, job))
+        cleaned_done.set()
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(wli, "_spawn_low_integrity_sync", slow_spawn)
+    monkeypatch.setattr(wli, "_cleanup_spawned_handles", record_cleanup)
+
+    async def main() -> None:
+        in_flight = asyncio.create_task(wli.spawn_async("fixture.exe"))
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        assert not in_flight.done()
+        # Returning from main() triggers asyncio.run() shutdown, cancelling all
+        # remaining tasks directly while the worker thread is still in flight.
+
+    # Release the worker slightly after asyncio.run() begins cancelling tasks.
+    def releaser() -> None:
+        started.wait(timeout=2.0)
+        import time
+
+        time.sleep(0.05)
+        release.set()
+
+    releaser_thread = threading.Thread(target=releaser, daemon=True)
+    releaser_thread.start()
+    try:
+        asyncio.run(main())
+        assert cleaned_done.wait(timeout=3.0)
+        assert cleaned == [(701, (None, None, None), fake_job)]
+    finally:
+        release.set()
+        releaser_thread.join(timeout=2.0)
+
+
+def test_adapter_init_failure_stops_started_workers_without_double_closing_fds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+
+    stdin_r, stdin_w = os.pipe()
+    stdout_r, stdout_w = os.pipe()
+    stderr_r, stderr_w = os.pipe()
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    started_threads: list[threading.Thread] = []
+
+    class FailingWaitThread(threading.Thread):
+        def start(self) -> None:
+            if self.name == "agent-procutil-low-wait":
+                raise RuntimeError("can't start wait thread")
+            if self.name in ("agent-procutil-low-stdin", "agent-procutil-low-pipe"):
+                started_threads.append(self)
+            super().start()
+
+    cleaned: list[tuple[int, tuple[int | None, int | None, int | None], pu.JobHandle]] = []
+    fake_job = pu.JobHandle(None, name="init-fail-job")
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(threading, "Thread", FailingWaitThread)
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(
+        wli, "_spawn_low_integrity_sync",
+        lambda *_a, **_kw: (801, 802, (stdin_w, stdout_r, stderr_r), fake_job),
+    )
+    monkeypatch.setattr(
+        wli, "_cleanup_spawned_handles",
+        lambda handle, fds, job: cleaned.append((handle, fds, job)),
+    )
+
+    try:
+        with pytest.raises(RuntimeError, match="can't start wait thread"):
+            asyncio.run(wli.spawn_async(
+                "fixture.exe",
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            ))
+        assert len(started_threads) == 3
+        assert all(not t.is_alive() for t in started_threads)
+        # Each parent pipe fd must be closed exactly once (no double-close).
+        for fd in (stdin_w, stdout_r, stderr_r):
+            assert closed_fds.count(fd) == 1
+        # spawn_async cleans up only process_handle + job, never re-closing fds.
+        assert cleaned == [(801, (None, None, None), fake_job)]
+    finally:
+        for peer_fd in (stdin_r, stdout_w, stderr_w):
+            try:
+                real_close(peer_fd)
+            except OSError:
+                pass
+
+
