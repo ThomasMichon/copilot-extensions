@@ -7,6 +7,7 @@ from typing import TypedDict, cast
 
 from .configuration_entry import select_configuration_read
 from .identity_read_entry import select_identity_read
+from .inventory_read_entry import select_inventory_read as select_inventory_read
 from .list_arguments import ARGUMENTS, INVENTORY_FLAGS
 
 
@@ -223,7 +224,9 @@ def run_module_if_selected() -> None:
         select_job_or_space(sys.argv[1:])
         or select_identity_read(sys.argv[1:])
         or select_configuration_read(sys.argv[1:])
-        or select_current_feed(sys.argv[1:]) or select_read(sys.argv[1:])
+        or select_current_feed(sys.argv[1:])
+        or select_inventory_read(sys.argv[1:])
+        or select_read(sys.argv[1:])
     )
     if selected is not None:
         from ._shutdown_exit import run_and_exit
@@ -257,7 +260,9 @@ def console_entry() -> None:
         select_job_or_space(sys.argv[1:])
         or select_identity_read(sys.argv[1:])
         or select_configuration_read(sys.argv[1:])
-        or select_current_feed(sys.argv[1:]) or select_read(sys.argv[1:])
+        or select_current_feed(sys.argv[1:])
+        or select_inventory_read(sys.argv[1:])
+        or select_read(sys.argv[1:])
     )
     if selected is None:
         from .__main__ import console_entry as legacy_entry
