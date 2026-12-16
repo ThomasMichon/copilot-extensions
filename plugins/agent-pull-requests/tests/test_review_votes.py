@@ -186,3 +186,51 @@ def test_tracked_publication_surface_accepts_waiting_for_author_and_rejects_non_
             native_scope=scope,
             request={"number": scope["number"], "intent": selected},
         )
+
+
+def test_retained_active_review_inspection_round_trips_expanded_verdict(tmp_path: Path) -> None:
+    from agent_pull_requests import workspace_retained_review
+    from agent_pull_requests.review_intent import new_operation
+    from agent_pull_requests.watch_replay_store import ReplayStoreInvalid
+
+    generation, scope = _sample_generation()
+    store = ReplayStore(tmp_path.resolve(), "existing-owner")
+    store.provision()
+    expires = int(time.time()) + 600
+    store.adopt_review_operations(lifecycle_checkpoint=lambda: None, expires_at=expires)
+    adopt_expanded_verdicts(store, lifecycle_checkpoint=lambda: None, expires_at=expires)
+
+    selected = {
+        "schema": "agent-pull-requests.review-intent",
+        "version": 1,
+        "operation_id": "op-retained-wait",
+        "scope": scope,
+        "generation_id": generation["id"],
+        "source_id": _digest({"synthetic": "source"}),
+        "revision": {k: generation["revision"][k] for k in ("head_sha", "common_sha", "iteration")},
+        "actions": [{"id": "verdict", "kind": "verdict", "verdict": "WAITING_FOR_AUTHOR"}],
+    }
+    store.admit_review(selected, expires_at=expires)
+    inspected = store.inspect_review(selected["operation_id"], scope, expires_at=expires)
+    retained_result = {**inspected, "recovery_only": True}
+    assert retained_result["intent"]["actions"][0]["verdict"] == "WAITING_FOR_AUTHOR"
+    assert workspace_retained_review.valid_result(
+        {"scope": scope, "result": retained_result},
+        {"operation_id": selected["operation_id"]},
+    ) is True
+
+    # Ensure un-adopted stores still refuse expanded verdicts at admission.
+    fresh_store = ReplayStore((tmp_path / "unadopted").resolve(), "existing-owner")
+    fresh_store.provision()
+    fresh_store.adopt_review_operations(lifecycle_checkpoint=lambda: None, expires_at=expires)
+    with pytest.raises(ReplayStoreInvalid, match="expanded review verdicts require explicit"):
+        fresh_store.admit_review(selected, expires_at=expires)
+    # Direct new_operation check for all expanded verdicts through valid_result.
+    for verdict in ("APPROVED_WITH_SUGGESTIONS", "NO_VOTE", "WAITING_FOR_AUTHOR", "REJECTED"):
+        item = {**selected, "actions": [{"id": "verdict", "kind": "verdict", "verdict": verdict}]}
+        op = new_operation(item, created_at=int(time.time()), receipt_bytes=4096)
+        op["recovery_only"] = True
+        assert workspace_retained_review.valid_result(
+            {"scope": scope, "result": op},
+            {"operation_id": selected["operation_id"]},
+        ) is True
