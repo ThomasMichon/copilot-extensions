@@ -593,6 +593,37 @@ def _spawn_low_integrity_sync(
         kernel.CloseHandle(token)
 
 
+def _cleanup_spawned_handles(
+    process_handle: int,
+    fds: tuple[int | None, int | None, int | None],
+    job: JobHandle,
+) -> None:
+    """Terminate an unreturned low-integrity child and release all native handles."""
+    kernel, _ = _win32()
+    try:
+        if process_handle:
+            kernel.TerminateProcess(process_handle, 1)
+            kernel.WaitForSingleObject(process_handle, 5000)
+            kernel.CloseHandle(process_handle)
+    finally:
+        for fd in fds:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        job.close()
+
+
+async def _await_shielded(task: asyncio.Task[Any]) -> Any:
+    while not task.done():
+        try:
+            await asyncio.shield(task)
+        except asyncio.CancelledError:
+            continue
+    return task.result()
+
+
 async def spawn_async(
     *args: str,
     stdin: Any = None,
@@ -615,7 +646,8 @@ async def spawn_async(
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         raise ValueError("limit must be a positive integer")
     loop = asyncio.get_running_loop()
-    process_handle, pid, (stdin_fd, stdout_fd, stderr_fd), job = _spawn_low_integrity_sync(
+    spawn_task = asyncio.create_task(asyncio.to_thread(
+        _spawn_low_integrity_sync,
         args,
         stdin=stdin,
         stdout=stdout,
@@ -625,7 +657,23 @@ async def spawn_async(
         executable=executable,
         creationflags=creationflags,
         require_interactive_non_elevated=require_interactive_non_elevated,
-    )
+    ))
+    try:
+        process_handle, pid, fds, job = await asyncio.shield(spawn_task)
+    except asyncio.CancelledError:
+        while not spawn_task.done():
+            try:
+                await asyncio.shield(spawn_task)
+            except asyncio.CancelledError:
+                continue
+        if not spawn_task.cancelled() and spawn_task.exception() is None:
+            process_handle, _pid, fds, job = spawn_task.result()
+            cleanup = asyncio.create_task(
+                asyncio.to_thread(_cleanup_spawned_handles, process_handle, fds, job),
+            )
+            await _await_shielded(cleanup)
+        raise
+    stdin_fd, stdout_fd, stderr_fd = fds
     try:
         proc = AsyncLowIntegrityProcess(
             process_handle,
@@ -639,16 +687,9 @@ async def spawn_async(
             limit=limit,
         )
     except BaseException:
-        kernel, _ = _win32()
-        kernel.TerminateProcess(process_handle, 1)
-        kernel.WaitForSingleObject(process_handle, 5000)
-        kernel.CloseHandle(process_handle)
-        for fd in (stdin_fd, stdout_fd, stderr_fd):
-            if fd is not None:
-                try:
-                    os.close(fd)
-                except OSError:
-                    pass
-        job.close()
+        cleanup = asyncio.create_task(
+            asyncio.to_thread(_cleanup_spawned_handles, process_handle, fds, job),
+        )
+        await _await_shielded(cleanup)
         raise
     return cast(asyncio.subprocess.Process, proc), job

@@ -105,6 +105,7 @@ def _split_windows_command(command: str) -> list[str]:
 async def _resolve_shell(
     executable: str, *, cwd: str | None = None,
     environment: Mapping[str, str] | None = None,
+    low_integrity: bool = False,
 ) -> str | None:
     from .profile_probe import capture
 
@@ -114,7 +115,15 @@ async def _resolve_shell(
         return _CLIENT_SHELLS[key]
     async with _client_shell_probe(key):
         if key not in _CLIENT_SHELLS:
-            result = await capture([str(path), "-V"], timeout=5, cwd=cwd, environment=environment)
+            if low_integrity:
+                result = await capture(
+                    [str(path), "-V"], timeout=5, cwd=cwd, environment=environment,
+                    low_integrity=True,
+                )
+            else:
+                result = await capture(
+                    [str(path), "-V"], timeout=5, cwd=cwd, environment=environment,
+                )
             if result.returncode != 0:
                 raise RuntimeError(f"Could not identify SSH client: {result.stderr.strip()}")
             shell = path.with_name("sh.exe")
@@ -638,14 +647,24 @@ async def _launch_ssh(
         raise NotImplementedError("low_integrity spawn is only supported on Windows")
     route: JumpRoute | None = None
     if _is_windows():
-        args, config = await prepare_windows_launch(
-            args, config, kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
-            environment=_redirected_environment(config, kwargs.get("env")),
-        )
-        route = await resolve_jump_route(
-            config, kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
-            environment=_redirected_environment(config, kwargs.get("env")),
-        )
+        executable = kwargs.get("executable") or args[0]
+        probe_env = _redirected_environment(config, kwargs.get("env"))
+        if low_integrity:
+            args, config = await prepare_windows_launch(
+                args, config, executable, cwd=kwargs.get("cwd"),
+                environment=probe_env, low_integrity=True,
+            )
+            route = await resolve_jump_route(
+                config, executable, cwd=kwargs.get("cwd"),
+                environment=probe_env, low_integrity=True,
+            )
+        else:
+            args, config = await prepare_windows_launch(
+                args, config, executable, cwd=kwargs.get("cwd"), environment=probe_env,
+            )
+            route = await resolve_jump_route(
+                config, executable, cwd=kwargs.get("cwd"), environment=probe_env,
+            )
     return await _create_prepared_ssh(
         args, config, route, kwargs, redact=redact,
         **_job_policy(require_job), **_low_integrity_policy(low_integrity),
@@ -676,10 +695,16 @@ async def _create_prepared_ssh(
         )
         _track_redacted_job(process, job_handle, redact)
         return process
-    shell = await _resolve_shell(
-        kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
-        environment=kwargs.get("env"),
-    )
+    if low_integrity:
+        shell = await _resolve_shell(
+            kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
+            environment=kwargs.get("env"), low_integrity=True,
+        )
+    else:
+        shell = await _resolve_shell(
+            kwargs.get("executable") or args[0], cwd=kwargs.get("cwd"),
+            environment=kwargs.get("env"),
+        )
     if route is not None:
         command = list(route.argv)
     else:

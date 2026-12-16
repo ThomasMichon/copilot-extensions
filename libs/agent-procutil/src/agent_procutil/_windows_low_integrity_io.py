@@ -5,16 +5,32 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import os
+import select
 import signal
+import sys
 import threading
 from collections import deque
 from collections.abc import Callable, Iterable
 from ctypes import wintypes
+from functools import lru_cache
 from typing import Any, cast
 
 _CTYPES: Any = ctypes
 _STILL_ACTIVE = 259
 _INFINITE = 0xFFFFFFFF
+
+
+@lru_cache(maxsize=1)
+def _pipe_kernel32() -> Any:
+    kernel = _CTYPES.WinDLL("kernel32", use_last_error=True)
+    kernel.ReadFile.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    kernel.ReadFile.restype = wintypes.BOOL
+    kernel.CancelIoEx.argtypes = [wintypes.HANDLE, wintypes.LPVOID]
+    kernel.CancelIoEx.restype = wintypes.BOOL
+    return kernel
 
 
 class _AsyncPipeTransport:
@@ -215,16 +231,22 @@ class _PipeReaderTransport:
     exceed ``2 * limit`` and :meth:`resume_reading` once reads drain below
     ``limit``. Combined with single-in-flight callback synchronization in
     :func:`_start_pipe_reader`, both queued callbacks and unread bytes stay
-    bounded even when the consumer stalls.
+    bounded even when the consumer stalls. :meth:`close` interrupts any blocked
+    native read immediately (``CancelIoEx`` on Windows; wakeup pipe on POSIX)
+    so the worker thread and descriptor settle even if the peer stays open.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, cancel_io: Callable[[], None]) -> None:
         self._reading_allowed = threading.Event()
         self._reading_allowed.set()
         self._in_flight_done = threading.Event()
         self._in_flight_done.set()
+        self._close_lock = threading.Lock()
+        self._cancel_io = cancel_io
+        self._fd_closed = False
         self._paused = False
         self._closed = False
+        self._thread: threading.Thread | None = None
 
     def pause_reading(self) -> None:
         self._paused = True
@@ -242,59 +264,139 @@ class _PipeReaderTransport:
         return self._closed
 
     def close(self) -> None:
-        self._closed = True
-        self._reading_allowed.set()
-        self._in_flight_done.set()
+        with self._close_lock:
+            self._closed = True
+            self._reading_allowed.set()
+            self._in_flight_done.set()
+            if not self._fd_closed:
+                self._cancel_io()
 
 
 def _start_pipe_reader(
     fd: int, loop: asyncio.AbstractEventLoop, *, limit: int,
 ) -> tuple[asyncio.StreamReader, _PipeReaderTransport]:
     reader = asyncio.StreamReader(limit=limit, loop=loop)
-    transport = _PipeReaderTransport()
-    reader.set_transport(cast(asyncio.BaseTransport, transport))
     chunk_size = min(65536, max(1, limit))
 
-    def _pump() -> None:
-        try:
-            while True:
-                transport._reading_allowed.wait()
-                if transport._closed:
-                    break
-                try:
-                    chunk = os.read(fd, chunk_size)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                transport._in_flight_done.clear()
+    if sys.platform == "win32":
+        import msvcrt
 
-                def _deliver(data: bytes = chunk) -> None:
-                    try:
-                        if not transport._closed:
-                            reader.feed_data(data)
-                    finally:
-                        transport._in_flight_done.set()
+        msvcrt_mod: Any = msvcrt
+        kernel = _pipe_kernel32()
+        osfhandle = int(msvcrt_mod.get_osfhandle(fd))
 
-                try:
-                    loop.call_soon_threadsafe(_deliver)
-                except RuntimeError:
-                    transport._in_flight_done.set()
-                    break
-                transport._in_flight_done.wait()
-                if transport._closed:
-                    break
-        finally:
+        def _cancel_win32() -> None:
+            kernel.CancelIoEx(osfhandle, None)
+
+        transport = _PipeReaderTransport(_cancel_win32)
+
+        def _read_chunk(buf: ctypes.Array[ctypes.c_char]) -> bytes:
+            nread = wintypes.DWORD()
+            if not kernel.ReadFile(osfhandle, buf, chunk_size, ctypes.byref(nread), None):
+                return b""
+            return buf.raw[: nread.value]
+
+        def _pump() -> None:
+            buf = ctypes.create_string_buffer(chunk_size)
             try:
-                os.close(fd)
+                while True:
+                    transport._reading_allowed.wait()
+                    if transport._closed:
+                        break
+                    chunk = _read_chunk(buf)
+                    if not chunk or transport._closed:
+                        break
+                    transport._in_flight_done.clear()
+
+                    def _deliver(data: bytes = chunk) -> None:
+                        try:
+                            if not transport._closed:
+                                reader.feed_data(data)
+                        finally:
+                            transport._in_flight_done.set()
+
+                    try:
+                        loop.call_soon_threadsafe(_deliver)
+                    except RuntimeError:
+                        transport._in_flight_done.set()
+                        break
+                    transport._in_flight_done.wait()
+                    if transport._closed:
+                        break
+            finally:
+                with transport._close_lock:
+                    transport._fd_closed = True
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    loop.call_soon_threadsafe(reader.feed_eof)
+                except RuntimeError:
+                    pass
+    else:
+        wake_r, wake_w = os.pipe()
+
+        def _cancel_posix() -> None:
+            try:
+                os.write(wake_w, b"x")
             except OSError:
                 pass
-            try:
-                loop.call_soon_threadsafe(reader.feed_eof)
-            except RuntimeError:
-                pass
 
-    threading.Thread(target=_pump, name="agent-procutil-low-pipe", daemon=True).start()
+        transport = _PipeReaderTransport(_cancel_posix)
+
+        def _pump() -> None:
+            try:
+                while True:
+                    transport._reading_allowed.wait()
+                    if transport._closed:
+                        break
+                    try:
+                        readable, _, _ = select.select([fd, wake_r], [], [])
+                    except OSError:
+                        break
+                    if transport._closed or wake_r in readable:
+                        break
+                    try:
+                        chunk = os.read(fd, chunk_size)
+                    except OSError:
+                        break
+                    if not chunk or transport._closed:
+                        break
+                    transport._in_flight_done.clear()
+
+                    def _deliver(data: bytes = chunk) -> None:
+                        try:
+                            if not transport._closed:
+                                reader.feed_data(data)
+                        finally:
+                            transport._in_flight_done.set()
+
+                    try:
+                        loop.call_soon_threadsafe(_deliver)
+                    except RuntimeError:
+                        transport._in_flight_done.set()
+                        break
+                    transport._in_flight_done.wait()
+                    if transport._closed:
+                        break
+            finally:
+                with transport._close_lock:
+                    transport._fd_closed = True
+                    for close_fd in (fd, wake_r, wake_w):
+                        try:
+                            os.close(close_fd)
+                        except OSError:
+                            pass
+                try:
+                    loop.call_soon_threadsafe(reader.feed_eof)
+                except RuntimeError:
+                    pass
+
+    reader.set_transport(cast(asyncio.BaseTransport, transport))
+    thread = threading.Thread(target=_pump, name="agent-procutil-low-pipe", daemon=True)
+    transport._thread = thread
+    thread.start()
     return reader, transport
 
 

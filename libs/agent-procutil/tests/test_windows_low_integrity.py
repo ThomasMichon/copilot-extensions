@@ -420,3 +420,253 @@ def test_windows_low_integrity_early_exit_stops_idle_stdin_worker_and_closes_fd(
 
     asyncio.run(exercise())
 
+
+@pytest.mark.parametrize(
+    ("after_identity", "after_rid"),
+    [
+        (wli.TokenIdentity("S-1-5-21-9-9-9-999", 1, (0, 10), False), wli.LOW_INTEGRITY_RID),
+        (wli.TokenIdentity("S-1-5-21-1-2-3-1001", 2, (0, 10), False), wli.LOW_INTEGRITY_RID),
+        (wli.TokenIdentity("S-1-5-21-1-2-3-1001", 1, (0, 99), False), wli.LOW_INTEGRITY_RID),
+        (wli.TokenIdentity("S-1-5-21-1-2-3-1001", 1, (0, 10), True), wli.LOW_INTEGRITY_RID),
+        (wli.TokenIdentity("S-1-5-21-1-2-3-1001", 1, (0, 10), False), 0x2000),
+    ],
+)
+def test_create_low_integrity_token_fault_injection_closes_all_resources(
+    monkeypatch: pytest.MonkeyPatch,
+    after_identity: wli.TokenIdentity,
+    after_rid: int,
+) -> None:
+    before = wli.TokenIdentity("S-1-5-21-1-2-3-1001", 1, (0, 10), False)
+    closed: list[int] = []
+    freed: list[int] = []
+    sid_bytes = ctypes.create_string_buffer(
+        b"\x01\x01\x00\x00\x00\x00\x00\x10\x00\x10\x00\x00", 12,
+    )
+    sid_addr = ctypes.addressof(sid_bytes)
+
+    class FakeKernel:
+        def GetCurrentProcess(self) -> int:
+            return 11
+
+        def CloseHandle(self, handle: Any) -> int:
+            closed.append(int(handle.value if hasattr(handle, "value") else handle))
+            return 1
+
+        def LocalFree(self, ptr: Any) -> None:
+            freed.append(int(ptr.value if hasattr(ptr, "value") else ptr))
+
+    class FakeAdvapi:
+        def OpenProcessToken(self, _proc: Any, _access: Any, out: Any) -> int:
+            out._obj.value = 101
+            return 1
+
+        def CreateRestrictedToken(
+            self, _tok: Any, _flags: Any, _dc: Any, _ds: Any, _dp: Any, _dp2: Any,
+            _rc: Any, _rs: Any, out: Any,
+        ) -> int:
+            out._obj.value = 202
+            return 1
+
+        def ConvertStringSidToSidW(self, _text: Any, out: Any) -> int:
+            out._obj.value = sid_addr
+            return 1
+
+        def GetLengthSid(self, _sid: Any) -> int:
+            return 12
+
+        def SetTokenInformation(self, _tok: Any, _cls: Any, _buf: Any, _size: Any) -> int:
+            return 1
+
+    identities = iter([before, after_identity])
+    monkeypatch.setattr(wli, "_win32", lambda: (FakeKernel(), FakeAdvapi()))
+    monkeypatch.setattr(wli, "read_token_identity", lambda _tok: next(identities))
+    monkeypatch.setattr(wli, "read_token_integrity_rid", lambda _tok: after_rid)
+
+    with pytest.raises(PermissionError, match="failed identity or low-integrity"):
+        wli.create_low_integrity_token()
+
+    assert freed == [sid_addr]
+    assert set(closed) == {101, 202}
+
+
+@pytest.mark.parametrize(
+    ("in_job_value", "child_identity", "child_rid"),
+    [
+        (0, wli.TokenIdentity("S-1-5-21-1-2-3-1001", 1, (0, 10), False), wli.LOW_INTEGRITY_RID),
+        (1, wli.TokenIdentity("S-1-5-21-9-9-9-999", 1, (0, 10), False), wli.LOW_INTEGRITY_RID),
+        (1, wli.TokenIdentity("S-1-5-21-1-2-3-1001", 2, (0, 10), False), wli.LOW_INTEGRITY_RID),
+        (1, wli.TokenIdentity("S-1-5-21-1-2-3-1001", 1, (0, 99), False), wli.LOW_INTEGRITY_RID),
+        (1, wli.TokenIdentity("S-1-5-21-1-2-3-1001", 1, (0, 10), True), wli.LOW_INTEGRITY_RID),
+        (1, wli.TokenIdentity("S-1-5-21-1-2-3-1001", 1, (0, 10), False), 0x2000),
+    ],
+)
+def test_spawn_low_integrity_fault_injection_never_resumes_and_cleans_up(
+    monkeypatch: pytest.MonkeyPatch,
+    in_job_value: int,
+    child_identity: wli.TokenIdentity,
+    child_rid: int,
+) -> None:
+    parent_identity = wli.TokenIdentity("S-1-5-21-1-2-3-1001", 1, (0, 10), False)
+    events: list[tuple[str, int]] = []
+    closed_handles: list[int] = []
+    resumed: list[int] = []
+
+    class FakeKernel:
+        def CreateJobObjectW(self, _sa: Any, _name: Any) -> int:
+            return 301
+
+        def SetInformationJobObject(self, _job: Any, _cls: Any, _info: Any, _size: Any) -> int:
+            return 1
+
+        def InitializeProcThreadAttributeList(
+            self, buf: Any, _count: Any, _flags: Any, size_ptr: Any,
+        ) -> int:
+            if buf is None:
+                size_ptr._obj.value = 64
+                return 0
+            return 1
+
+        def UpdateProcThreadAttribute(self, *_args: Any) -> int:
+            return 1
+
+        def DeleteProcThreadAttributeList(self, _buf: Any) -> None:
+            events.append(("delete-attr", 1))
+
+        def IsProcessInJob(self, _proc: Any, _job: Any, out: Any) -> int:
+            out._obj.value = in_job_value
+            return 1
+
+        def ResumeThread(self, handle: Any) -> int:
+            resumed.append(int(handle))
+            return 1
+
+        def TerminateProcess(self, handle: Any, _code: Any) -> int:
+            events.append(("terminate", int(handle)))
+            return 1
+
+        def WaitForSingleObject(self, handle: Any, _ms: Any) -> int:
+            events.append(("wait", int(handle)))
+            return 0
+
+        def CloseHandle(self, handle: Any) -> int:
+            closed_handles.append(int(handle.value if hasattr(handle, "value") else handle))
+            return 1
+
+    class FakeAdvapi:
+        def CreateProcessAsUserW(self, *_args: Any) -> int:
+            info = _args[-1]._obj
+            info.hProcess = 401
+            info.hThread = 402
+            info.dwProcessId = 403
+            return 1
+
+        def OpenProcessToken(self, _proc: Any, _access: Any, out: Any) -> int:
+            out._obj.value = 501
+            return 1
+
+    fake_kernel = FakeKernel()
+    monkeypatch.setattr(wli, "_win32", lambda: (fake_kernel, FakeAdvapi()))
+    monkeypatch.setattr(pu, "_kernel32", lambda: fake_kernel)
+    monkeypatch.setattr(
+        wli, "create_low_integrity_token", lambda **_kw: (wintypes.HANDLE(201), parent_identity),
+    )
+    monkeypatch.setattr(wli, "read_token_identity", lambda _tok: child_identity)
+    monkeypatch.setattr(wli, "read_token_integrity_rid", lambda _tok: child_rid)
+    monkeypatch.setattr(
+        wli, "_CTYPES", SimpleNamespace(get_last_error=lambda: 0, WinError=OSError),
+    )
+    monkeypatch.setattr(wli, "_OS", SimpleNamespace(set_handle_inheritable=lambda *_a: None))
+    monkeypatch.setitem(
+        sys.modules, "msvcrt", SimpleNamespace(get_osfhandle=lambda fd: fd + 1000),
+    )
+
+    with pytest.raises(PermissionError):
+        wli._spawn_low_integrity_sync(
+            ["fixture.exe"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        )
+
+    assert not resumed
+    assert ("terminate", 401) in events
+    assert ("wait", 401) in events
+    expected_closed = {201, 301, 401, 402}
+    if in_job_value:
+        expected_closed.add(501)
+    assert expected_closed.issubset(set(closed_handles))
+
+
+def test_spawn_async_runs_off_event_loop_and_cleans_up_on_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import threading
+    import time
+
+    started = threading.Event()
+    release = threading.Event()
+    cleaned: list[tuple[int, tuple[int | None, int | None, int | None], pu.JobHandle]] = []
+    fake_job = pu.JobHandle(None, name="fixture-job")
+
+    def slow_spawn(
+        *_args: Any, **_kwargs: Any,
+    ) -> tuple[int, int, tuple[None, None, None], pu.JobHandle]:
+        started.set()
+        release.wait(timeout=2.0)
+        return (901, 902, (None, None, None), fake_job)
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(wli, "_spawn_low_integrity_sync", slow_spawn)
+    monkeypatch.setattr(
+        wli, "_cleanup_spawned_handles",
+        lambda handle, fds, job: cleaned.append((handle, fds, job)),
+    )
+
+    async def exercise() -> int:
+        ticks = 0
+        task = asyncio.create_task(wli.spawn_async("fixture.exe"))
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        # Verify the event loop remains responsive while native spawn is blocked.
+        deadline = time.monotonic() + 0.08
+        while time.monotonic() < deadline:
+            ticks += 1
+            await asyncio.sleep(0.005)
+        task.cancel()
+        await asyncio.sleep(0.01)
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        return ticks
+
+    ticks = asyncio.run(exercise())
+    assert ticks >= 5
+    assert cleaned == [(901, (None, None, None), fake_job)]
+
+
+def test_pipe_reader_close_interrupts_blocked_read_while_peer_remains_open() -> None:
+    async def exercise() -> None:
+        loop = asyncio.get_running_loop()
+        read_fd, write_fd = os.pipe()
+        reader, transport = wli_io._start_pipe_reader(read_fd, loop, limit=4096)
+        try:
+            pending_read = asyncio.create_task(reader.read(16))
+            # Let the reader thread enter its blocking native read while peer is idle.
+            await asyncio.sleep(0.05)
+            assert not pending_read.done()
+            transport.close()
+            assert await asyncio.wait_for(pending_read, timeout=2.0) == b""
+            assert transport._thread is not None
+            transport._thread.join(timeout=2.0)
+            assert not transport._thread.is_alive()
+            with pytest.raises(OSError):
+                os.fstat(read_fd)
+        finally:
+            try:
+                os.close(write_fd)
+            except OSError:
+                pass
+
+    asyncio.run(exercise())
+
+

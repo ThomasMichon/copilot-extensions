@@ -249,6 +249,7 @@ class SSHProfileSource:
         resolve_cwd: str | None = None,
         process_env: Mapping[str, str] | None = None,
         resolve_args: Sequence[str] | None = None,
+        low_integrity: bool = False,
     ) -> None:
         self._host_alias = host_alias
         self._user = user
@@ -259,6 +260,7 @@ class SSHProfileSource:
         self._resolve_cwd = resolve_cwd
         self._process_env = process_env
         self._resolve_args = tuple(resolve_args) if resolve_args is not None else None
+        self._low_integrity = bool(low_integrity)
         self._cached_config: SSHConfig | None = None
         self._cache_lock = threading.Lock()
 
@@ -288,10 +290,17 @@ class SSHProfileSource:
             raise SSHProfileResolutionError(
                 "The SSH client command line to resolve already requests -G"
             )
-        result = await capture(
-            [argv[0], "-G", *argv[1:]], timeout=self._resolve_timeout,
-            cwd=self._resolve_cwd, environment=self._process_env,
-        )
+        if self._low_integrity:
+            result = await capture(
+                [argv[0], "-G", *argv[1:]], timeout=self._resolve_timeout,
+                cwd=self._resolve_cwd, environment=self._process_env,
+                low_integrity=True,
+            )
+        else:
+            result = await capture(
+                [argv[0], "-G", *argv[1:]], timeout=self._resolve_timeout,
+                cwd=self._resolve_cwd, environment=self._process_env,
+            )
         return SSHConfig(
             host_alias=self._host_alias, user=self._user, port=self._port,
             config_file=self._config_file, process_env=self._process_env,

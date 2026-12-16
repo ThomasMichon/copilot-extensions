@@ -2,13 +2,20 @@
 
 from __future__ import annotations
 
+import ctypes
+import subprocess
+import sys
+from ctypes import wintypes
+from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from ssh_manager import SSHConfig, proxy
+from ssh_manager import SSHConfig, profile_probe, proxy, proxy_jump
 from ssh_manager.relay_channel import SupervisedRelayForward
+
+_CTYPES: Any = ctypes
 
 
 @pytest.mark.asyncio
@@ -151,3 +158,115 @@ async def test_relay_channel_forwards_low_integrity_only_when_enabled(
     await low_relay.establish()
     await low_relay.stop()
     assert calls[-1]["low_integrity"] is True
+
+
+@pytest.mark.asyncio
+async def test_low_integrity_propagates_to_preparation_probes(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    capture_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    async def fake_capture(
+        arguments: list[str], **kwargs: Any,
+    ) -> subprocess.CompletedProcess[str]:
+        capture_calls.append((list(arguments), dict(kwargs)))
+        if "-V" in arguments:
+            return subprocess.CompletedProcess(arguments, 0, "", "OpenSSH_for_Windows_9.5p1")
+        if "hop1" in arguments:
+            return subprocess.CompletedProcess(
+                arguments, 0,
+                "hostname hop1.example\nport 22\nproxyjump hop2\n", "",
+            )
+        if "hop2" in arguments:
+            return subprocess.CompletedProcess(
+                arguments, 0, "hostname hop2.example\nport 22\n", "",
+            )
+        return subprocess.CompletedProcess(
+            arguments, 0,
+            "hostname target.example\nport 22\nproxyjump hop1\n", "",
+        )
+
+    fake_ssh = tmp_path / "ssh.exe"
+    fake_ssh.write_text("", encoding="utf-8")
+    monkeypatch.setattr(profile_probe, "capture", fake_capture)
+    monkeypatch.setattr(proxy, "_CLIENT_SHELLS", {})
+
+    prepared_args, prepared_cfg = await proxy_jump.prepare_windows_launch(
+        [str(fake_ssh), "target"], SSHConfig("target"), str(fake_ssh), low_integrity=True,
+    )
+    assert prepared_args == (str(fake_ssh), "target")
+    route = await proxy_jump.resolve_jump_route(
+        prepared_cfg, str(fake_ssh), low_integrity=True,
+    )
+    assert route is not None and route.upstream is not None
+    assert await proxy._resolve_shell(str(fake_ssh), low_integrity=True) is None
+    assert len(capture_calls) == 4
+    assert all(call_kwargs.get("low_integrity") is True for _, call_kwargs in capture_calls)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows low-integrity probe enforcement")
+@pytest.mark.asyncio
+async def test_windows_profile_probe_capture_low_integrity_denies_medium_write(
+    tmp_path: Path,
+) -> None:
+    protected = tmp_path / "medium_cache"
+    protected.mkdir()
+    advapi = _CTYPES.WinDLL("advapi32", use_last_error=True)
+    kernel = _CTYPES.WinDLL("kernel32", use_last_error=True)
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(wintypes.LPVOID),
+        ctypes.POINTER(wintypes.ULONG),
+    ]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi.GetSecurityDescriptorSacl.argtypes = [
+        wintypes.LPVOID, ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(wintypes.LPVOID), ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi.GetSecurityDescriptorSacl.restype = wintypes.BOOL
+    advapi.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD,
+        wintypes.LPVOID, wintypes.LPVOID, wintypes.LPVOID, wintypes.LPVOID,
+    ]
+    advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+    kernel.LocalFree.argtypes = [wintypes.LPVOID]
+    kernel.LocalFree.restype = wintypes.LPVOID
+
+    sd = wintypes.LPVOID()
+    assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        "S:(ML;OICI;NW;;;ME)", 1, ctypes.byref(sd), None,
+    )
+    try:
+        present, sacl, defaulted = wintypes.BOOL(), wintypes.LPVOID(), wintypes.BOOL()
+        assert advapi.GetSecurityDescriptorSacl(
+            sd, ctypes.byref(present), ctypes.byref(sacl), ctypes.byref(defaulted),
+        ) and present.value
+        assert advapi.SetNamedSecurityInfoW(str(protected), 1, 0x10, None, None, None, sacl) == 0
+    finally:
+        kernel.LocalFree(sd)
+
+    write_script = (
+        "from pathlib import Path; import sys\n"
+        "try:\n"
+        "    Path(sys.argv[1]).write_text('mutated', encoding='utf-8')\n"
+        "    print('WROTE')\n"
+        "except PermissionError:\n"
+        "    print('DENIED')\n"
+    )
+    denied_target = protected / "match-exec-cache.json"
+    low_result = await profile_probe.capture(
+        [sys.executable, "-c", write_script, str(denied_target)],
+        timeout=15, low_integrity=True,
+    )
+    assert low_result.returncode == 0
+    assert low_result.stdout.strip() == "DENIED"
+    assert not denied_target.exists()
+
+    normal_target = protected / "normal-write.json"
+    normal_result = await profile_probe.capture(
+        [sys.executable, "-c", write_script, str(normal_target)],
+        timeout=15, low_integrity=False,
+    )
+    assert normal_result.returncode == 0
+    assert normal_result.stdout.strip() == "WROTE"
+    assert normal_target.read_text(encoding="utf-8") == "mutated"
+
