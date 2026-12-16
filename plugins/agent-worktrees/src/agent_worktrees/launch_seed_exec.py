@@ -722,8 +722,6 @@ def _prepare(
                 cast(str, execution.subject["attempt_id"]),
                 cast(str, execution.subject["resolution_id"]),
             )
-            if effective_planned is None:
-                effective_planned = execution.planned_status
         if (
             record.resolved_head_session != native_resume_session
             or record.pending_handoffs

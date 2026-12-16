@@ -148,3 +148,38 @@ def test_prepare_refuses_managed_terminal_or_non_resumable_status_under_native_r
             record, ["copilot", "--acp", "--stdio"], seed_id=None,
             admission_only=True, native_resume_session="native-original",
         )
+
+
+@pytest.mark.parametrize("corruption", ["missing", "invalid_json", "wrong_schema"])
+def test_correlated_native_prepare_refuses_missing_or_malformed_resolution_snapshot(
+    record: Path, monkeypatch: pytest.MonkeyPatch, corruption: str,
+) -> None:
+    from uuid import uuid4
+    from agent_worktrees import launch_execution
+
+    monkeypatch.setattr(sessions, "has_mux_session", lambda *_: False)
+    monkeypatch.setattr(session_liveness, "session_liveness", lambda *_: "dead")
+    current = tracking.load_record(record)
+    current.kind = "session"
+    current.status = "finalized"
+    current.head_session = "native-original"
+    current.sessions = [tracking.SessionEntry("native-original", current.started_at)]
+    tracking.save_record(current, record)
+    correlation = launch_execution.Correlation(uuid4().hex, uuid4().hex)
+    snapshot = (
+        record.parent / "launch-attempts" / correlation.attempt_id
+        / f"{correlation.resolution_id}.planned-status.json"
+    )
+    if corruption != "missing":
+        snapshot.parent.mkdir(parents=True, exist_ok=True)
+        snapshot.write_text(
+            "{not-json" if corruption == "invalid_json"
+            else '{"version": 2, "status": "finalized"}\n',
+            encoding="utf-8",
+        )
+    with pytest.raises(ValueError, match="refused"):
+        native.prepare(
+            record, ["copilot", "--acp", "--stdio"], seed_id=None,
+            correlation=correlation, admission_only=True,
+            native_resume_session="native-original",
+        )

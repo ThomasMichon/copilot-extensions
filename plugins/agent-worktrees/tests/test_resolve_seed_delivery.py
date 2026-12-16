@@ -1543,6 +1543,53 @@ def test_native_resume_fallback_command_refuses_post_resolve_terminal_transition
     assert "acp-backend-started" not in refused.stdout
 
 
+@pytest.mark.parametrize("corruption", ["missing", "invalid_json", "wrong_schema"])
+def test_native_resume_fallback_command_refuses_missing_or_malformed_resolution_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+    corruption: str,
+) -> None:
+    native_id = "11111111-1111-4111-8111-111111111111"
+    directory = cfg.project_dir("demo-repo") / "worktrees"
+    monkeypatch.setattr(cfg, "tracking_dir", lambda: directory)
+    config = _create_config(tmp_path, auto_fast_forward=False)
+    record = create_new_record(
+        "wt-a", "worktree/wt-a", str(tmp_path / "wt-a"), "demo-repo", "test",
+        config.platform, directory, codename="already-set",
+    )
+    record.status = "finalized"
+    record.head_session = native_id
+    record.sessions = [tracking.SessionEntry(native_id, record.started_at)]
+    tracking.save_record(record, record.yaml_path)
+    _stub_launch_plumbing(monkeypatch, config)
+    consumer = [sys.executable, "-c", "print('acp-backend-started')"]
+    monkeypatch.setattr(m, "_build_launch_cmd", lambda *a, **kw: consumer)
+    assert resolve_cli.cmd_resolve(_args(
+        no_resume=True, native_resume_session=native_id, no_mux=True,
+    )) == 0
+    plan = json.loads(capfd.readouterr().out)["launch"]
+    cmd = plan["cmd"]
+    attempt_id = cmd[cmd.index("--launch-attempt-id") + 1]
+    resolution_id = cmd[cmd.index("--launch-resolution-id") + 1]
+    snapshot = directory / "launch-attempts" / attempt_id / f"{resolution_id}.planned-status.json"
+    assert snapshot.is_file()
+    if corruption == "missing":
+        snapshot.unlink()
+    elif corruption == "invalid_json":
+        snapshot.write_text("{not-json", encoding="utf-8")
+    else:
+        snapshot.write_text('{"version": 2, "status": "finalized"}\n', encoding="utf-8")
+    copilot_home = tmp_path / "copilot-home"
+    (copilot_home / "session-state" / native_id).mkdir(parents=True)
+    environment = {
+        **os.environ,
+        "COPILOT_HOME": str(copilot_home),
+        "PYTHONPATH": str(Path(resolve_cli.__file__).resolve().parents[1]),
+    }
+    refused = push_timeout.run_bounded(cmd, cwd=None, timeout=15, env=environment)
+    assert refused.returncode == 3
+    assert "acp-backend-started" not in refused.stdout
+
+
 @pytest.mark.parametrize("surface", ["json", "interactive"])
 def test_native_resume_with_staged_seed_still_refuses_live_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],

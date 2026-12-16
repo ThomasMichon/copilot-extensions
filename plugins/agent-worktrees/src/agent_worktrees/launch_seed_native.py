@@ -87,12 +87,23 @@ def prepare(
         preserve_seed_id=preserve_seed_id, native_resume_session=native_resume_session,
     ):
         raise ValueError("Backend launch policy refused preparation")
+    standalone_native = native_resume_session is not None and correlation is None
     execution = launch_execution.Execution(
         record_path, correlation or launch_execution.Correlation(uuid4().hex, uuid4().hex),
     )
     execution.append("execution-requested")
+    planned_status = (
+        execution.planned_status
+        if native_resume_session is None or standalone_native
+        else launch_seed_exec.read_resolution_planned_status(
+            record_path,
+            cast(str, execution.subject["attempt_id"]),
+            cast(str, execution.subject["resolution_id"]),
+        )
+    )
     try:
-        _retain_planned_status(record_path, execution)
+        if planned_status is not None:
+            _retain_planned_status(record_path, execution, status=planned_status)
     except (*_ERRORS, KeyboardInterrupt):
         execution.observed("unknown")
         raise
@@ -104,6 +115,7 @@ def prepare(
                 record_path, command, invoke=invoke, seed_id=seed_id,
                 admission_only=admission_only, preserve_seed_id=preserve_seed_id,
                 native_resume_session=native_resume_session, execution=execution,
+                planned_status=planned_status,
             )
         if execution.failed:
             raise ValueError("Backend handoff observation is unconfirmed")
@@ -249,20 +261,15 @@ def _planned_status_path(record_path: Path, attempt_id: str, operation_id: str) 
     return receipt.with_name(receipt.name.removesuffix(".execution.json") + ".planned-status.json")
 
 
-def _retain_planned_status(record_path: Path, execution: launch_execution.Execution) -> None:
+def _retain_planned_status(
+    record_path: Path, execution: launch_execution.Execution, *, status: str | None = None,
+) -> None:
     """Persist the preparation-time status for separate native admission callbacks."""
-    from .launch_seed_exec import read_resolution_planned_status
-
-    status = read_resolution_planned_status(
-        record_path,
-        cast(str, execution.subject["attempt_id"]),
-        cast(str, execution.subject["resolution_id"]),
-    ) or execution.planned_status
     path = _planned_status_path(
         record_path, cast(str, execution.subject["attempt_id"]), cast(str, execution.subject["operation_id"]),
     )
     launch_attempt._mkdir(path.parent)
-    launch_attempt._write(path, {"version": 1, "status": status})
+    launch_attempt._write(path, {"version": 1, "status": execution.planned_status if status is None else status})
 
 
 def _read_planned_status(record_path: Path, attempt_id: str, operation_id: str) -> str | None:
