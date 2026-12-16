@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -47,7 +48,11 @@ def test_service_port_and_liveness_preserve_dynamic_port_zero_without_9280_fallb
     (tmp_path / "config.yaml").write_text("port: 0\n", encoding="utf-8")
     monkeypatch.setattr(m, "_INSTALL_DIR", str(tmp_path))
     probed: list[int] = []
-    monkeypatch.setattr(m, "_service_health_on_port", lambda p, **_k: probed.append(p) or None)
+
+    def _record_probe(p: int, **_k: Any) -> None:
+        probed.append(p)
+
+    monkeypatch.setattr(m, "_service_health_on_port", _record_probe)
 
     assert m._configured_port() == 0
     assert m._service_port() == 0
@@ -126,7 +131,7 @@ def test_windows_service_start_waits_for_27s_scheduled_task_without_double_spawn
     monkeypatch.setattr(_time, "sleep", _sleep)
     monkeypatch.setattr(m, "_ENSURE_LOCK", str(tmp_path / ".ensure.lock"))
     monkeypatch.setattr(m, "_systemd_available", lambda: False)
-    monkeypatch.setattr(m.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(m, "_win_task_exists", lambda: True)
     monkeypatch.setattr(m, "_service_port", lambda: 54321)
     monkeypatch.setattr(m, "_active_endpoint", lambda: None)
@@ -157,7 +162,7 @@ def test_windows_service_start_skips_fallback_spawn_when_launcher_lock_is_fresh(
     lock.write_text("1234", encoding="utf-8")
     monkeypatch.setattr(m, "_ENSURE_LOCK", str(lock))
     monkeypatch.setattr(m, "_systemd_available", lambda: False)
-    monkeypatch.setattr(m.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(m, "_win_task_exists", lambda: True)
     monkeypatch.setattr(m, "_service_port", lambda: 54321)
     monkeypatch.setattr(m, "_reconcile_live_dynamic_daemon", lambda: False)

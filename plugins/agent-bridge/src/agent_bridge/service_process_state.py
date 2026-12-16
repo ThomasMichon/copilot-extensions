@@ -8,13 +8,13 @@ import sys
 from typing import Any
 
 
-def _core():
+def _core() -> Any:
     from . import __main__ as core
 
     return core
 
 
-def _active_endpoint():
+def _active_endpoint() -> Any:
     """The daemon endpoint recorded in ``active.json``, or ``None``."""
     core = _core()
     try:
@@ -25,7 +25,7 @@ def _active_endpoint():
         return None
 
 
-def _active_route() -> dict | None:
+def _active_route() -> dict[str, Any] | None:
     """The raw ``active`` entry of ``active.json``, or ``None``."""
     core = _core()
     from .routing_state import active_route
@@ -44,7 +44,7 @@ def _active_endpoint_port() -> int | None:
     from .routing_state import active_route_is_forward
 
     route = _active_route()
-    if active_route_is_forward(route):
+    if route is not None and active_route_is_forward(route):
         try:
             return int(route["port"])
         except (KeyError, TypeError, ValueError):
@@ -235,7 +235,7 @@ def _matching_routed_version(pid: int, port: int) -> str | None:
     return None
 
 
-def _same_endpoint(left, right) -> bool:
+def _same_endpoint(left: Any, right: Any) -> bool:
     if left is None or right is None:
         return left is right
     return (
@@ -332,8 +332,9 @@ def _service_pid() -> int | None:
         if port and port > 0:
             port_pid = core._pid_on_port(port)
             if port_pid:
-                return port_pid
-    return core._read_pid_file()
+                return int(port_pid)
+    raw_pid = core._read_pid_file()
+    return int(raw_pid) if raw_pid is not None else None
 
 
 def _ensure_lock_is_fresh() -> bool:
@@ -439,4 +440,4 @@ def _wait_for_service_start(
         remaining = deadline - time.monotonic()
         if remaining > 0:
             time.sleep(min(1.0, remaining))
-    return core._service_is_running()
+    return bool(core._service_is_running())

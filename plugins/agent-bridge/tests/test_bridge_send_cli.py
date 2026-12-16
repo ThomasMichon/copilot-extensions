@@ -137,9 +137,14 @@ def test_initial_health_failure_uses_real_client_factory_and_json_refusal(
         raise error
 
     ensure_calls: list[bool] = []
+
+    def _ensure_false() -> bool:
+        ensure_calls.append(True)
+        return False
+
     monkeypatch.setattr(BridgeClient, "from_config", classmethod(lambda cls: client))
     monkeypatch.setattr(client, "_request", request)
-    monkeypatch.setattr(cli, "_ensure_daemon", lambda: (ensure_calls.append(True), False)[1])
+    monkeypatch.setattr(cli, "_ensure_daemon", _ensure_false)
     with pytest.raises(SystemExit) as exc:
         cli.main(["--json", "send", "workspace-a", "work", "--bridge"])
     result = json.loads(capsys.readouterr().out)

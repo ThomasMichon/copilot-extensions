@@ -130,7 +130,7 @@ SERVICES = (
 )
 # Restored on migration completion/resume without force-stopping hosted sessions during quiesce.
 RESTORE_SERVICES = (
-    Service("agent-bridge", ("service", "stop"), ("service", "start"), _on_text(_bridge_daemon)),
+    Service("agent-bridge", ("service", "stop"), ("service", "start"), _bridge_daemon),
 )
 RETIRE_ADVICE = (
     "retired through its control surface's shutdown (terminated by process identity after "

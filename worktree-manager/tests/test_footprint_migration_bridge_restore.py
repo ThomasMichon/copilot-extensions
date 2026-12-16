@@ -10,13 +10,13 @@ from worktree_manager import footprint_migration as migration
 from worktree_manager import footprint_migration_services as services
 from worktree_manager.footprint_migration_processes import ProcessInfo
 
+from _footprint_migration_fixtures import run
 from test_footprint_migration_receivers import (
     FakeFootprints,
     World,
     dispatch_profile,
     home as home,
     install_launcher,
-    run,
 )
 
 

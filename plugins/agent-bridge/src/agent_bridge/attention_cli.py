@@ -26,7 +26,7 @@ SCHEMA = 1
 _ERROR_MAX = 200
 
 
-def _core():
+def _core() -> Any:
     from . import __main__ as core
 
     return core
@@ -84,7 +84,7 @@ def _cmd_attention(args: argparse.Namespace) -> None:
         print(f"  {entry['ref']} [{entry.get('registry')} {entry.get('session_id')}]: {reason}{late}{detail}")
 
 
-def register_attention_commands(sub: argparse._SubParsersAction) -> None:
+def register_attention_commands(sub: argparse._SubParsersAction[Any]) -> None:
     p = sub.add_parser(
         "attention",
         help="Each session's current attention reason (input/permission/policy required, failed, ...), "
