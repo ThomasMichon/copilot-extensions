@@ -572,14 +572,20 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Queued controller updates default WORKTREE_MANAGER_ROOT to apps/worktree-manager when selector=new."""
-    from update_driver import core as ud_core, pending_updates
+    from update_driver import automatic_updates, core as ud_core, pending_updates
 
     from agent_worktrees import config as cfg, manager_launch_cli, update_cli, update_driver_cli
 
+    profile_home = tmp_path / "profile"
+    agent_home = tmp_path / "agent-state"
+    profile_home.mkdir()
+    agent_home.mkdir()
+
     monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
     monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
-    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
-    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+    monkeypatch.setenv("AGENT_HOME", str(agent_home))
+    monkeypatch.setattr(cfg, "_home", lambda: agent_home)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: profile_home))
     monkeypatch.setattr(update_cli, "_invocation_update_context", lambda: None)
     monkeypatch.setattr(
         manager_launch_cli,
@@ -587,17 +593,18 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
         lambda **_kw: (None, ""),
     )
 
-    _set_selector(tmp_path, "new")
+    # Selector lives under Path.home(), not AGENT_HOME.
+    _set_selector(profile_home, "new")
     ctx_new = dict(update_driver_cli._request_context(controller=True, cwd=tmp_path))
-    expected_app_mgr = (tmp_path / ".copilot-extensions" / "apps" / "worktree-manager").resolve()
+    expected_app_mgr = (profile_home / ".copilot-extensions" / "apps" / "worktree-manager").resolve()
     assert Path(ctx_new["WORKTREE_MANAGER_ROOT"]).resolve() == expected_app_mgr
 
     spec = ud_core.RequestSpec(
         backend="engine",
-        project="odsp-web-harness",
+        project="sample-project",
         argv=("update",),
         cwd=str(tmp_path),
-        context=(("AGENT_HOME", str(tmp_path)),),
+        context=(("AGENT_HOME", str(agent_home)),),
         authority="user",
     )
     runner = ud_core.TrustedRunner(
@@ -608,9 +615,49 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     assert scope is not None
     assert Path(scope[2]).resolve() == expected_app_mgr
 
-    _set_selector(tmp_path, "legacy")
+    # Worker automatic-maintenance policy consults the same app Manager root on selector=new.
+    expected_app_mgr.mkdir(parents=True, exist_ok=True)
+    (expected_app_mgr / "config.toml").write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
+    auto_spec = ud_core.RequestSpec(
+        backend="engine",
+        project="sample-project",
+        argv=("update", "--auto"),
+        cwd=str(tmp_path),
+        context=(("AGENT_HOME", str(agent_home)),),
+        authority="standalone",
+    )
+    refusal = automatic_updates.automatic_update_refusal(auto_spec)
+    assert refusal is not None and "maintenance.automatic is false" in refusal
+
+    # Explicit WORKTREE_MANAGER_ROOT skips selector discovery even if install-footprint is corrupt.
+    (profile_home / ".copilot-extensions" / "install-footprint").write_bytes(b"\xff\xfe\x00invalid")
+    pinned_root = tmp_path / "pinned-manager"
+    pinned_spec = ud_core.RequestSpec(
+        backend="engine",
+        project="sample-project",
+        argv=("update",),
+        cwd=str(tmp_path),
+        context=(
+            ("AGENT_HOME", str(agent_home)),
+            ("WORKTREE_MANAGER_ROOT", str(pinned_root)),
+        ),
+        authority="user",
+    )
+    pinned_scope = pending_updates._update_scope(pinned_spec, runner)
+    assert pinned_scope is not None
+    assert Path(pinned_scope[2]).resolve() == pinned_root.resolve()
+
+    # Unpinned row with invalid selector falls back safely without aborting queue scoping,
+    # while direct submitter rejects the invalid selector fail-closed.
+    fallback_scope = pending_updates._update_scope(spec, runner)
+    assert fallback_scope is not None
+    assert Path(fallback_scope[2]).resolve() == (profile_home / ".worktree-manager").resolve()
+    with pytest.raises(ValueError, match="Unrecognized install-footprint selector"):
+        update_driver_cli._request_context(controller=True, cwd=tmp_path)
+
+    _set_selector(profile_home, "legacy")
     ctx_legacy = dict(update_driver_cli._request_context(controller=True, cwd=tmp_path))
-    assert Path(ctx_legacy["WORKTREE_MANAGER_ROOT"]).resolve() == (tmp_path / ".worktree-manager").resolve()
+    assert Path(ctx_legacy["WORKTREE_MANAGER_ROOT"]).resolve() == (profile_home / ".worktree-manager").resolve()
 
 
 

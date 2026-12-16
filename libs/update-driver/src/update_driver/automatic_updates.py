@@ -126,8 +126,13 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
     cell = bool(context.get("COPILOT_EXTENSIONS_CONTEXT", "").strip())
     manager_root = context.get("WORKTREE_MANAGER_ROOT")
     if not cell or manager_root or spec.backend == "manager":
+        from .pending_updates import default_manager_root
+
         try:
-            root = Path(manager_root).expanduser() if manager_root else Path.home() / ".worktree-manager"
+            if manager_root:
+                root = Path(manager_root).expanduser()
+            else:
+                root = default_manager_root(cell="cell" if cell else "")
             if not root.is_absolute():
                 if not spec.cwd or not Path(spec.cwd).is_absolute():
                     return "Manager automatic-maintenance policy requires an absolute request cwd; nothing ran"
@@ -145,7 +150,7 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
             content = path.read_text(encoding="utf-8")
         except FileNotFoundError:
             content = None
-        except (OSError, UnicodeError, RuntimeError) as error:
+        except (OSError, UnicodeError, RuntimeError, ValueError) as error:
             return f"Manager automatic-maintenance policy unavailable: {error}; nothing ran"
         if content is not None:
             try:

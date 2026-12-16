@@ -222,7 +222,13 @@ function Resolve-UvBootstrapPython {
         }
         $uv = $commands[0].Source
     }
-    if ($uv -match '[\r\n\x00]' -or -not [IO.Path]::IsPathRooted($uv) -or
+    $uvInvalidChars = [bool]($uv -match '[\r\n\x00]')
+    $uvRoot = if ($uv -and -not $uvInvalidChars) { [IO.Path]::GetPathRoot($uv) } else { '' }
+    $uvFullyQualified = [bool]$uv -and -not $uvInvalidChars -and [IO.Path]::IsPathRooted($uv) -and [bool]$uvRoot -and -not (
+        [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and
+        ($uvRoot -in @('\', '/') -or $uvRoot -match '^[A-Za-z]:$')
+    )
+    if ($uvInvalidChars -or -not $uvFullyQualified -or
         -not [IO.File]::Exists($uv) -or
         $uv -match '[\\/]WindowsApps[\\/]') {
         if ($explicitUv) { throw 'Bound UV must identify an existing absolute application, not an execution alias.' }

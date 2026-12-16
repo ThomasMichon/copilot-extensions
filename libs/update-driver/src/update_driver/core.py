@@ -22,7 +22,11 @@ from single_instance_lease.operation import OperationLock, OperationLockedError
 from . import _invocation, authority, boot, foundation_state
 from ._self_wait import refuse_self_wait as _refuse_self_wait
 from ._directory import create_queue_directory
-from .pending_updates import capture_home as _capture_home, supersede_waiting as _supersede_waiting
+from .pending_updates import (
+    capture_home as _capture_home,
+    prepare_scope_cache as _prepare_scope_cache,
+    supersede_waiting as _supersede_waiting,
+)
 from ._explicit import run_explicit as run_explicit
 from .automatic_updates import automatic_update_refusal as automatic_update_refusal
 
@@ -453,6 +457,7 @@ def enqueue(
         else:
             _exclusive_custody.assert_owned()
         _assert_foundation_clear(root, include_running=_exclusive_custody is not None)
+        scope_cache = _prepare_scope_cache(spec, runner)
         for attempt in (0, 1):
             try:
                 with _database(root, create=True) as db:
@@ -474,7 +479,7 @@ def enqueue(
                         ).fetchone()
                     if row is None:
                         identifier = uuid.uuid4().hex
-                        _supersede_waiting(db, root, spec, runner, identifier)
+                        _supersede_waiting(db, root, spec, runner, identifier, scope_cache)
                         created = time.time()
                         admitted_boot = None
                         started = None
@@ -496,7 +501,7 @@ def enqueue(
                         row = db.execute("SELECT * FROM requests WHERE id=?", (identifier,)).fetchone()
                     elif row["state"] == "pending":
                         # Coalescing an existing selection also collapses legacy backlog.
-                        _supersede_waiting(db, root, spec, runner, row["id"])
+                        _supersede_waiting(db, root, spec, runner, row["id"], scope_cache)
                     request = _request(row, root)
                     db.commit()
                     return request

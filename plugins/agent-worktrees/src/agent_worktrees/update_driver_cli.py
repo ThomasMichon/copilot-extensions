@@ -161,11 +161,11 @@ def _request_context(*, controller: bool = False, cwd: Path | None = None) -> tu
                     install_footprint,
                 )
 
-                home = cfg._home()
-                if not context.get("COPILOT_EXTENSIONS_CONTEXT") and install_footprint(home) == "new":
-                    root = application_runtime_dir("worktree-manager", home)
+                profile_home = Path.home()
+                if not context.get("COPILOT_EXTENSIONS_CONTEXT") and install_footprint(profile_home) == "new":
+                    root = application_runtime_dir("worktree-manager", profile_home)
                 else:
-                    root = home / ".worktree-manager"
+                    root = profile_home / ".worktree-manager"
             else:
                 root = root or registered
         if root is not None:

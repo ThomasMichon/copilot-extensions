@@ -362,6 +362,11 @@ try {
                 "-ExpectedPython $env:EXPECTED_PYTHON -InvokeCaptured",
                 "-ExpectedPython $env:EXPECTED_PYTHON -UvPath $env:BOUND_UV -InvokeCaptured",
             )
+    elif uv_path is not None:
+        source = source.replace(
+            "-RequestFile $env:REQUEST_FILE `",
+            "-RequestFile $env:REQUEST_FILE -UvPath $env:BOUND_UV `",
+        )
     if not callback_environment:
         source = source.replace("param($FilePath, $ArgList, $Environment)", "param($FilePath, $ArgList)")
     if not isolate:
@@ -879,4 +884,15 @@ def test_posix_bootstrap_environment_clears_empty_uv_dirs_and_preserves_nonempty
     )
     assert result.returncode == 0, result.stderr
     assert result.stdout.strip() == f"UNSET|UNSET|{real_cache}|UNSET"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative and current-drive-rooted paths")
+@pytest.mark.parametrize("bad_uv_path", ["C:uv.exe", r"\uv.exe", "/uv.exe"])
+def test_powershell_bootstrap_rejects_non_fully_qualified_uv_path(
+    host: str, tmp_path: Path, bad_uv_path: str,
+) -> None:
+    result = _run(host, tmp_path, [], uv_path=bad_uv_path)
+    assert "Bound UV must identify an existing absolute application" in result.get("Error", "")
+    assert result["Calls"] == []
+
 

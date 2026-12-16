@@ -4,13 +4,65 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import stat
 import time
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .core import RequestSpec, TrustedRunner
+
+
+def _selector_path(home: Path | None = None) -> Path:
+    return (Path.home() if home is None else home) / ".copilot-extensions" / "install-footprint"
+
+
+def _require_ordinary(path: Path, expected: Callable[[int], bool]) -> None:
+    info = path.lstat()
+    if not expected(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+        raise ValueError(f"invalid install footprint selector: {path} must be an ordinary path")
+
+
+def install_footprint(home: Path | None = None) -> str:
+    """Return ``'new'`` or ``'legacy'`` from the profile's bounded install-footprint selector."""
+    path = _selector_path(home)
+    try:
+        _require_ordinary(path.parent, stat.S_ISDIR)
+        _require_ordinary(path, stat.S_ISREG)
+        with path.open("rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError(f"install footprint selector must be a regular file: {path}")
+            value = stream.read(9)
+    except FileNotFoundError:
+        return "legacy"
+    if value in (b"new", b"new\n", b"new\r\n"):
+        return "new"
+    if value in (b"legacy", b"legacy\n", b"legacy\r\n"):
+        return "legacy"
+    raise ValueError(
+        f"invalid install footprint selector {path}: expected 'new' or 'legacy', found {value!r}"
+    )
+
+
+def default_manager_root(*, home: Path | None = None, cell: str = "") -> Path:
+    """Return the canonical default Manager root for ``home`` (always profile home, not AGENT_HOME)."""
+    profile_home = Path.home() if home is None else home
+    if not cell and install_footprint(profile_home) == "new":
+        candidate = profile_home / ".copilot-extensions" / "apps" / "worktree-manager"
+    else:
+        candidate = profile_home / ".worktree-manager"
+    return candidate.resolve()
+
+
+def default_manager_root_best_effort(*, home: Path | None = None, cell: str = "") -> Path:
+    """Like :func:`default_manager_root`, falling back to legacy on an invalid selector."""
+    profile_home = Path.home() if home is None else home
+    try:
+        return default_manager_root(home=profile_home, cell=cell)
+    except (OSError, ValueError):
+        return (profile_home / ".worktree-manager").resolve()
 
 
 def _execution_home(value: str, cwd: str) -> str:
@@ -33,7 +85,41 @@ def capture_home(spec: RequestSpec, runner: TrustedRunner) -> RequestSpec:
     return replace(spec, context=tuple(context.items()))
 
 
-def _update_scope(spec: RequestSpec, runner: TrustedRunner) -> tuple[str, ...] | None:
+def _default_manager_scope_path(
+    *,
+    cell: str,
+    default_roots: dict[bool, str] | None = None,
+) -> str:
+    """Resolve and cache the profile's canonical default Manager root for queue scoping."""
+    has_cell = bool(cell)
+    if default_roots is not None and has_cell in default_roots:
+        return default_roots[has_cell]
+    resolved = default_manager_root_best_effort(cell=cell)
+    key = os.path.normcase(os.path.normpath(str(resolved)))
+    if default_roots is not None:
+        default_roots[has_cell] = key
+    return key
+
+
+def prepare_scope_cache(spec: RequestSpec, runner: TrustedRunner) -> dict[bool, str]:
+    """Pre-resolve the incoming request's default Manager root before taking the queue write lock."""
+    cache: dict[bool, str] = {}
+    if spec.backend not in {"manager", "engine", "engine-launch-update"}:
+        return cache
+    context = dict(spec.context)
+    if context.get("WORKTREE_MANAGER_ROOT"):
+        return cache
+    cell = context.get("COPILOT_EXTENSIONS_CONTEXT", "")
+    _default_manager_scope_path(cell=cell, default_roots=cache)
+    return cache
+
+
+def _update_scope(
+    spec: RequestSpec,
+    runner: TrustedRunner,
+    *,
+    default_roots: dict[bool, str] | None = None,
+) -> tuple[str, ...] | None:
     from .core import InvalidRequestError
 
     if spec.backend not in {"manager", "engine", "engine-launch-update"}:
@@ -64,15 +150,11 @@ def _update_scope(spec: RequestSpec, runner: TrustedRunner) -> tuple[str, ...] |
     home = os.path.normcase(_execution_home(
         context.get("AGENT_HOME", "").strip() or str(Path.home()), runner.cwd,
     ))
-    default_manager = Path(home) / ".worktree-manager"
-    if not cell:
-        selector = Path(home) / ".copilot-extensions" / "install-footprint"
-        try:
-            if selector.is_file() and not selector.is_symlink() and selector.read_text(encoding="utf-8").strip().lower() == "new":
-                default_manager = Path(home) / ".copilot-extensions" / "apps" / "worktree-manager"
-        except OSError:
-            pass
-    manager = path(context.get("WORKTREE_MANAGER_ROOT") or str(default_manager))
+    configured_manager = context.get("WORKTREE_MANAGER_ROOT")
+    if configured_manager:
+        manager = path(configured_manager)
+    else:
+        manager = _default_manager_scope_path(cell=cell, default_roots=default_roots)
     project = spec.project
     if spec.backend == "manager" and project and Path(project).is_absolute() and path(project) == manager:
         project = ""
@@ -85,11 +167,17 @@ def _update_scope(spec: RequestSpec, runner: TrustedRunner) -> tuple[str, ...] |
 
 
 def supersede_waiting(
-    db: sqlite3.Connection, root: Path, spec: RequestSpec, runner: TrustedRunner, successor: str,
+    db: sqlite3.Connection,
+    root: Path,
+    spec: RequestSpec,
+    runner: TrustedRunner,
+    successor: str,
+    default_roots: dict[bool, str] | None = None,
 ) -> None:
     from .core import StateError, _request
 
-    scope = _update_scope(spec, runner)
+    cache = {} if default_roots is None else default_roots
+    scope = _update_scope(spec, runner, default_roots=cache)
     if scope is None:
         return
     waiting = [
@@ -100,7 +188,7 @@ def supersede_waiting(
     ]
     peers = [
         request for request in waiting
-        if _update_scope(request.spec, request.runner) == scope
+        if _update_scope(request.spec, request.runner, default_roots=cache) == scope
     ]
     if "--auto" in spec.argv and any("--auto" not in request.spec.argv for request in peers):
         raise StateError("explicit update already waiting; automatic request not admitted")
