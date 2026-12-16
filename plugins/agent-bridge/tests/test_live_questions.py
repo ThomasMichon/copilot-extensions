@@ -271,7 +271,7 @@ def test_accepted_answer_survives_registration_cleanup_and_database_reopen(
     elif cleanup == "wedged":
         assert after_cleanup is not None and after_cleanup["status"] == "expired"
     else:
-        assert after_cleanup is None or after_cleanup["status"] == "expired"
+        assert after_cleanup is None
     assert dict(api.db.execute_read("SELECT * FROM live_messages")[0]) == original
     reopened = Database(api.db.db_path)
     api.state.db = reopened
