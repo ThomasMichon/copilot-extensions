@@ -13,6 +13,12 @@ VALID_SPARSE_MODES: tuple[SparseMode, ...] = ("cone", "no-cone")
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_NO_CONE_META_RE = re.compile(r"([\\*?\[\]])")
+
+
+def _escape_no_cone_literal(path: str) -> str:
+    """Escape gitignore/sparse-checkout metacharacters in a literal relative path."""
+    return _NO_CONE_META_RE.sub(r"\\\1", path)
 
 
 @dataclass(frozen=True)
@@ -21,12 +27,18 @@ class SparseCheckoutSpec:
 
     mode: SparseMode
     paths: tuple[str, ...]
+    raw_patterns: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, object]:
-        return {"mode": self.mode, "paths": list(self.paths)}
+        return {"mode": self.mode, "paths": list(self.persisted_paths())}
+
+    def persisted_paths(self) -> tuple[str, ...]:
+        return self.raw_patterns if self.raw_patterns else self.paths
 
     def non_cone_patterns(self) -> list[str]:
-        return [f"/{path}/" for path in self.paths]
+        if self.raw_patterns:
+            return list(self.raw_patterns)
+        return [f"/{_escape_no_cone_literal(path)}/" for path in self.paths]
 
 
 def normalize_sparse_mode(raw: str | None) -> SparseMode | None:
@@ -44,16 +56,16 @@ def normalize_sparse_path(raw: str) -> str:
     """Validate and normalize a repository-relative sparse path."""
     if not isinstance(raw, str):
         raise ValueError("sparse path must be a string")
+    if _CONTROL_RE.search(raw):
+        raise ValueError(f"sparse path contains control characters: {raw!r}")
     value = raw.strip()
     if not value:
         raise ValueError("sparse path cannot be empty")
-    if _CONTROL_RE.search(value):
-        raise ValueError(f"sparse path contains control characters: {raw!r}")
     if _WINDOWS_DRIVE_RE.match(value):
         raise ValueError(f"sparse path must be repository-relative, not drive-qualified: {raw!r}")
-    if value.startswith("\\\\") or value.startswith("//"):
-        raise ValueError(f"sparse path must be repository-relative, not UNC/network-prefixed: {raw!r}")
-    normalized = value.replace("\\", "/").strip("/")
+    if value.startswith("/") or value.startswith("\\"):
+        raise ValueError(f"sparse path must be repository-relative, not rooted: {raw!r}")
+    normalized = value.replace("\\", "/").rstrip("/")
     if not normalized:
         raise ValueError(f"sparse path must name a subdirectory, not the repository root: {raw!r}")
     segments = [segment for segment in normalized.split("/") if segment]
@@ -114,20 +126,22 @@ def inspect_anchor_sparse(anchor: str | Path) -> SparseCheckoutSpec | None:
     if listed.returncode != 0:
         return None
     raw_lines = [line.strip() for line in listed.stdout.splitlines() if line.strip()]
+    if mode == "no-cone":
+        return SparseCheckoutSpec(mode="no-cone", paths=(), raw_patterns=tuple(raw_lines))
     paths: list[str] = []
     for line in raw_lines:
         if line in ("/*", "!/", "!/*/"):
             continue
-        candidate = line[1:] if line.startswith("!") else line
+        candidate = line.strip("/")
+        if not candidate:
+            continue
         try:
             normalized = normalize_sparse_path(candidate)
         except ValueError:
             continue
         if normalized not in paths:
             paths.append(normalized)
-    if not paths:
-        return None
-    return SparseCheckoutSpec(mode=mode, paths=tuple(paths))
+    return SparseCheckoutSpec(mode="cone", paths=tuple(paths))
 
 
 def resolve_sparse_spec(
@@ -147,6 +161,12 @@ def resolve_sparse_spec(
         if anchor_spec is None:
             raise ValueError(
                 "--sparse-mode requires at least one --sparse-path on a non-sparse repository"
+            )
+        if explicit_mode == anchor_spec.mode:
+            return anchor_spec
+        if explicit_mode == "cone" and anchor_spec.raw_patterns:
+            raise ValueError(
+                "cannot switch inherited no-cone patterns to --sparse-mode cone without explicit --sparse-path"
             )
         return SparseCheckoutSpec(mode=explicit_mode, paths=anchor_spec.paths)
     return anchor_spec
@@ -188,7 +208,7 @@ def record_fields_from_mapping(data: dict[str, Any]) -> tuple[str | None, list[s
 def record_kwargs(spec: SparseCheckoutSpec | None) -> dict[str, Any]:
     if spec is None:
         return {}
-    return {"sparse_mode": spec.mode, "sparse_paths": list(spec.paths)}
+    return {"sparse_mode": spec.mode, "sparse_paths": list(spec.persisted_paths())}
 
 
 def serialize_record_fields(record: Any, yaml_scalar: Any) -> str:
@@ -232,10 +252,10 @@ def apply_sparse_checkout(worktree_path: str | Path, spec: SparseCheckoutSpec) -
     target = Path(worktree_path)
     long_args = git_longpaths.invocation_args()
     if spec.mode == "cone":
-        git_ops.git(
-            *long_args, "sparse-checkout", "set", "--cone", "--", *spec.paths,
-            cwd=target,
-        )
+        if spec.paths:
+            git_ops.git(*long_args, "sparse-checkout", "set", "--cone", "--", *spec.paths, cwd=target)
+        else:
+            git_ops.git(*long_args, "sparse-checkout", "set", "--cone", cwd=target)
     else:
         patterns = ("\n".join(spec.non_cone_patterns()) + "\n").encode("utf-8")
         git_ops.git(
