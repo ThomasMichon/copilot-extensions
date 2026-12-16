@@ -20,6 +20,7 @@ if TYPE_CHECKING:
 
 class _ActivitySelection(TypedDict, total=False):
     repository_activity: bool
+    repository_stale_reminders: bool
     github_snapshot_batches: bool
     stale_pending_cooldown_seconds: int
 
@@ -146,6 +147,8 @@ class LocalHostConfig:
                 repository_filtered=True,
             )
         selected: _ActivitySelection = {"repository_activity": True} if self.reviewer_actions else {}
+        if self.repositories.stale_reminders:
+            selected["repository_stale_reminders"] = True
         if self.github_snapshot_batches:
             selected["github_snapshot_batches"] = True
         if self.stale_pending_cooldown_seconds is not None:

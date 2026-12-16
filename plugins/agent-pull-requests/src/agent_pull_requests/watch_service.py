@@ -341,6 +341,11 @@ class WatchService:
                         lifecycle_checkpoint=self._check,
                         expires_at=self._authority(), checkpoint=self._check,
                     )
+                if self.store.repository_stale_reminders:
+                    self.store.adopt_repository_stale_reminders(
+                        lifecycle_checkpoint=self._check,
+                        expires_at=self._authority(), checkpoint=self._check,
+                    )
                 self.store.observation_targets(
                     expires_at=self._authority(), checkpoint=self._check,
                 )

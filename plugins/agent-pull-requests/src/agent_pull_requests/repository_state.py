@@ -119,7 +119,14 @@ def facts(value: object, *, activity: bool = False) -> None:
         raise ValueError("normalized facts exceed byte bound")
 
 
-def validate(value: object, namespace: str, *, version: int = 1, activity: bool = False) -> None:
+def validate(
+    value: object,
+    namespace: str,
+    *,
+    version: int = 1,
+    activity: bool = False,
+    stale_reminders: bool = False,
+) -> None:
     """Refuse foreign/newer state rather than silently rebuilding a projection."""
     value = _fields(value, "repositories registrations events next_sequence")
     _integer(value["next_sequence"], 1)
@@ -216,11 +223,13 @@ def validate(value: object, namespace: str, *, version: int = 1, activity: bool 
         if row["sequence"] <= previous or row["sequence"] >= value["next_sequence"]:
             raise ValueError("invalid durable event ordering")
         previous = row["sequence"]
+        allowed_kinds = (
+            "baseline", "entry", "change", "departure", "terminal", "coverage",
+            *(("stale_reminder_due",) if stale_reminders else ()),
+        )
         if (
-            row["target"] not in targets or row["kind"] not in (
-                "baseline", "entry", "change", "departure", "terminal", "coverage",
-                "stale_reminder_due",
-            ) or not isinstance(row["event_id"], str) or len(row["event_id"]) != 32
+            row["target"] not in targets or row["kind"] not in allowed_kinds
+            or not isinstance(row["event_id"], str) or len(row["event_id"]) != 32
             or row["facts"] is not None and not isinstance(row["facts"], dict)
         ):
             raise ValueError("invalid durable repository event")

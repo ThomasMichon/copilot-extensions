@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import datetime, timezone
 from email.message import Message
@@ -9,13 +10,17 @@ import io
 import json
 from pathlib import Path
 import sys
+import threading
+import time
 from typing import Any
 from urllib.error import HTTPError
 import urllib.request
 
 import pytest
+from single_instance_lease import AlreadyRunningError, SingleInstance
 
-from agent_pull_requests.repository_contract import RepositoryIdentity
+from agent_pull_requests import repository_native, watch_service
+from agent_pull_requests.repository_contract import RepositoryBackpressure, RepositoryIdentity
 from agent_pull_requests.repository_projection import RepositoryProjection
 from agent_pull_requests.repository_stale_comments import (
     CommentWriteConfig,
@@ -42,17 +47,21 @@ from agent_pull_requests.repository_stale_reminders import (
 )
 from agent_pull_requests.repository_subscriptions import RepositorySubscriptions, contract
 from agent_pull_requests.watch_contract import PRSnapshot
+from agent_pull_requests.watch_gateway import WatchScopeBinding
+from agent_pull_requests.watch_observer import NativeObservationBinding
 from agent_pull_requests.watch_provider import decode_snapshot
-from agent_pull_requests.watch_replay_store import ReplayStore
+from agent_pull_requests.watch_replay import ConsumerScope
+from agent_pull_requests.watch_replay_store import ReplayCallerExpired, ReplayStore, ReplayStoreInvalid
+from agent_pull_requests.watch_service import WatchService
 
 
 class _FakeHTTPResponse:
     def __init__(self, status: int, payload: Any) -> None:
         self.status = status
-        self._raw = json.dumps(payload).encode("utf-8")
+        self._stream = io.BytesIO(json.dumps(payload).encode("utf-8"))
 
     def read(self, limit: int = -1) -> bytes:
-        return self._raw if limit < 0 else self._raw[:limit]
+        return self._stream.read(limit)
 
     def __enter__(self) -> _FakeHTTPResponse:
         return self
@@ -96,6 +105,7 @@ def _provision(tmp_path: Path, now_box: list[float]) -> tuple[
         repository_cache=True,
         repository_continuing=True,
         repository_activity=True,
+        repository_stale_reminders=True,
     )
     store.provision()
     identity = RepositoryIdentity("test", "github", "https://github.com", "reader", "owner/repo")
@@ -728,3 +738,280 @@ def test_review_hardening_not_before_truncation_authority_ado_and_bot_shadowing(
     second_conflict_id = {row["pr"]: row for row in res2["due"]}[41]["waiting_review_id"]
     assert second_conflict_id != first_conflict_id
     assert second_conflict_id == f"conflict:{head1[:12]}:{'f' * 12}"
+
+
+def test_storage_compatibility_adoption_rollback_trickle_deadline_and_expiry_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Explicit storage-compatibility boundary & rollback with real preceding/current readers.
+    base = 1_765_000_000
+    now_box = [float(base + 2 * 86_400)]
+    legacy_store = ReplayStore(
+        tmp_path,
+        "test",
+        clock=lambda: now_box[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+        repository_stale_reminders=False,
+    )
+    legacy_store.provision()
+    identity = RepositoryIdentity("test", "github", "https://github.com", "reader", "owner/repo")
+    head = "a" * 40
+    _observe_prs(
+        RepositoryProjection(legacy_store, (identity,)),
+        identity,
+        [{
+            "pr": 50,
+            "author": "alice",
+            "head_sha": head,
+            "reviews": [{
+                "id": 950,
+                "state": "CHANGES_REQUESTED",
+                "user": "rev",
+                "commit_id": head,
+                "dismissed": False,
+                "submitted_at": _iso(base),
+            }],
+        }],
+        now=int(now_box[0]),
+    )
+
+    # New reader explicitly adopts repository_stale_reminders_version:1; legacy reader then refuses.
+    new_store = ReplayStore(
+        tmp_path,
+        "test",
+        clock=lambda: now_box[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+        repository_stale_reminders=True,
+    )
+    assert new_store.adopt_repository_stale_reminders(
+        lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
+    )["status"] == "adopted"
+    with pytest.raises(ReplayStoreInvalid, match="stale-reminders"):
+        RepositoryProjection(legacy_store, (identity,)).query(identity.key, expires_at=int(now_box[0]) + 1000)
+
+    # Emit one stale_reminder_due event while an active subscriber has not acknowledged it yet.
+    proj = RepositoryProjection(new_store, (identity,))
+    subs = RepositorySubscriptions(proj)
+    sub = subs.execute(
+        identity.key, "c", "subscribe", {"request_id": "r-rb", "ttl": 3600},
+        expires_at=int(now_box[0]) + 1000,
+    )["subscription"]
+    cfg = StaleReminderTargetConfig(policy=StaleReminderPolicy(thresholds=(("1d", 86_400),)))
+    runner = StaleReminderRunner(proj, {identity.key: cfg})
+    assert runner.process_cycle(expires_at=int(now_box[0]) + 1000)["emitted"] == 1
+
+    # Rollback refuses while the active subscriber protects the unacknowledged reminder event.
+    with pytest.raises(RepositoryBackpressure, match="unacknowledged stale_reminder_due"):
+        new_store.retire_repository_stale_reminders(
+            lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
+        )
+
+    # After subscriber delivers & acknowledges, rollback succeeds and legacy reader reads cleanly!
+    evs = subs.execute(
+        identity.key, "c", "events", {"registration_id": sub["registration_id"]},
+        expires_at=int(now_box[0]) + 1000,
+    )["events"]
+    subs.execute(
+        identity.key, "c", "acknowledge",
+        {"registration_id": sub["registration_id"], "event_id": evs[-1]["event_id"]},
+        expires_at=int(now_box[0]) + 1000,
+    )
+    retired = new_store.retire_repository_stale_reminders(
+        lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
+    )
+    assert retired == {"status": "retired", "removed_events": 1}
+    assert RepositoryProjection(legacy_store, (identity,)).query(
+        identity.key, expires_at=int(now_box[0]) + 1000,
+    )["pulls"][0]["number"] == 50
+
+    # 2. Slow-trickling forge response hits absolute monotonic deadline in _read_bounded.
+    mono = [100.0]
+
+    class _TrickleResponse:
+        status = 200
+
+        def read(self, _n: int = -1) -> bytes:
+            mono[0] += 0.6
+            return b"x"
+
+        def __enter__(self) -> _TrickleResponse:
+            return self
+
+        def __exit__(self, *_exc: object) -> None:
+            return None
+
+    class _TrickleOpener(urllib.request.OpenerDirector):
+        def open(self, fullurl: Any, data: Any = None, timeout: Any = None) -> Any:
+            return _TrickleResponse()
+
+    monkeypatch.setattr(time, "monotonic", lambda: mono[0])
+    trickle_client = ForgeCommentClient(
+        CommentWriteConfig(
+            enabled=True,
+            timeout_seconds=1.0,
+            credential_command=(sys.executable, "-c", "print('t')"),
+        ),
+        token_provider=lambda _a, _t: "write_tok",
+        opener=_TrickleOpener(),
+    )
+    with pytest.raises(ForgeCommentError, match="deadline expired"):
+        trickle_client.list_comments(identity, 50)
+
+    # 3. Completed comment delivery is persisted to ledger even if emit_stale_reminder expires.
+    assert new_store.adopt_repository_stale_reminders(
+        lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
+    )["status"] == "adopted"
+    (tmp_path / "stale-reminders.json").unlink(missing_ok=True)
+    live_cfg = StaleReminderTargetConfig(
+        policy=StaleReminderPolicy(thresholds=(("1d", 86_400),), not_before=base - 60),
+        comments=CommentWriteConfig(
+            enabled=True,
+            dry_run=False,
+            credential_command=(sys.executable, "-c", "print('t')"),
+        ),
+    )
+    expires = int(now_box[0]) + 10
+
+    def post_then_expire(method: str, _u: str, _h: dict[str, str], body: Any) -> tuple[int, Any]:
+        if method == "GET":
+            return 200, []
+        # Advance clock past expires_at right as POST completes!
+        now_box[0] = float(expires + 1)
+        return 201, {"id": 777, "body": body["body"], "html_url": "https://github.com/owner/repo/pull/50#issuecomment-777"}
+
+    exp_runner = StaleReminderRunner(
+        proj,
+        {identity.key: live_cfg},
+        comment_client_factory=lambda c: ForgeCommentClient(
+            c, token_provider=lambda _a, _t: "write_tok", opener=_FakeOpener(post_then_expire),
+        ),
+    )
+    with pytest.raises(ReplayCallerExpired):
+        exp_runner.process_cycle(expires_at=expires)
+    saved = json.loads((tmp_path / "stale-reminders.json").read_text(encoding="utf-8"))["entries"]
+    assert any(
+        row["pr"] == 50 and row["comment_status"] == "posted" and row["comment_id"] == 777
+        for row in saved.values()
+    )
+
+
+def test_watch_service_reminder_worker_isolation_non_overlap_and_timed_out_drain(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeConnector:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.connected = asyncio.Event()
+
+        async def run(self, stop: asyncio.Event) -> None:
+            self.connected.set()
+            try:
+                await stop.wait()
+            finally:
+                self.connected.clear()
+
+    monkeypatch.setattr(watch_service, "ServiceConnector", _FakeConnector)
+    monkeypatch.setattr(repository_native, "qualify", lambda *_a, **_kw: None)
+
+    store = ReplayStore(
+        tmp_path.resolve(),
+        "test",
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+        repository_stale_reminders=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity("test", "github", "https://github.com", "reader", "owner/repo")
+    scope = ConsumerScope("consumer-a", identity.key, identity.repo)
+    native_cfg = tmp_path / "native.yaml"
+    native_cfg.write_text("repos: {}\n", encoding="utf-8")
+
+    entered = threading.Event()
+    release = threading.Event()
+    counter_lock = threading.Lock()
+    active_workers = [0]
+    max_concurrent = [0]
+    obs_cycles = [0]
+
+    async def access() -> str:
+        return "synthetic"
+
+    service = WatchService(
+        store,
+        fleet="fleet-a",
+        gateway="gateway-a",
+        slot="service-a",
+        bindings=(WatchScopeBinding("caller-a", "project", scope),),
+        observations=(
+            NativeObservationBinding(
+                identity.key,
+                identity.repo,
+                sys.executable,
+                (sys.executable,),
+                (sys.executable, "-c", "print('t')"),
+                identity,
+                str(native_cfg.resolve()),
+            ),
+        ),
+        gateway_origin="https://gateway.invalid",
+        access_token_callback=access,
+        proof_key=object(),
+        authority=lambda: int(time.time()) + 60,
+        checkpoint=lambda: None,
+        interval=0.01,
+        stale_reminders={
+            identity.key: StaleReminderTargetConfig(
+                policy=StaleReminderPolicy(thresholds=(("1d", 86_400),)),
+            ),
+        },
+    )
+
+    def fake_obs_cycle(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        with counter_lock:
+            obs_cycles[0] += 1
+        return {"status": "observed", "observed": 0, "unavailable": 0, "unbound": 0}
+
+    def blocked_reminders(*_args: Any, **_kwargs: Any) -> dict[str, Any]:
+        with counter_lock:
+            active_workers[0] += 1
+            if active_workers[0] > max_concurrent[0]:
+                max_concurrent[0] = active_workers[0]
+        entered.set()
+        try:
+            assert release.wait(5)
+            return {"status": "processed", "processed": 0}
+        finally:
+            with counter_lock:
+                active_workers[0] -= 1
+
+    monkeypatch.setattr(service.observer, "cycle", fake_obs_cycle)
+    monkeypatch.setattr(service._stale_reminders, "process_cycle", blocked_reminders)
+
+    async def scenario() -> None:
+        await service.start()
+        try:
+            assert await asyncio.to_thread(entered.wait, 3)
+            # Observation cycles continue while the reminder worker is blocked.
+            deadline = time.monotonic() + 3.0
+            while obs_cycles[0] < 4 and time.monotonic() < deadline:
+                await asyncio.sleep(0.01)
+            assert obs_cycles[0] >= 4
+            assert max_concurrent[0] == 1
+            # Timed-out close must retain the singleton lease until the worker settles.
+            with pytest.raises(TimeoutError):
+                await service.close(timeout=0.02)
+            assert service.status()["writer_held"]
+            with pytest.raises(AlreadyRunningError):
+                SingleInstance(store.root, service="agent-pull-requests-watch").acquire()
+        finally:
+            release.set()
+            await service.close(timeout=3)
+        assert service.status()["closed"] and not service.status()["writer_held"]
+        with SingleInstance(store.root, service="agent-pull-requests-watch"):
+            pass
+
+    asyncio.run(scenario())

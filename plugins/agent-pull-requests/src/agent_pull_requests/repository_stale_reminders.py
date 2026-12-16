@@ -740,4 +740,92 @@ def capability() -> dict[str, Any]:
         "effects": "none",
         "forge_reads": False,
         "storage": "repository_activity_version:1",
+        "event_storage": "repository_stale_reminders_version:1",
     }
+
+
+def adopt(
+    store: Any,
+    *,
+    lifecycle_checkpoint: Any,
+    expires_at: int,
+    checkpoint: Any = None,
+) -> dict[str, str]:
+    """Upgrade a valid activity-enabled envelope to admit ``stale_reminder_due`` events."""
+    import copy
+
+    if not store.repository_stale_reminders or not callable(lifecycle_checkpoint):
+        raise ValueError("selected stale-reminders owner and reader lifecycle required")
+    store.check_current(expires_at, checkpoint)
+    with store._lock() as lock:
+        store.check_current(expires_at, checkpoint)
+        lifecycle_checkpoint()
+        document = store._read_document()
+        if "repository_stale_reminders_version" in document:
+            store._validate_owner(document)
+            return {"status": "already_adopted"}
+        prior = copy.copy(store)
+        prior.repository_stale_reminders = False
+        prior._validate_owner(document)
+        selected = copy.deepcopy(document)
+        selected["repository_stale_reminders_version"] = 1
+        store._validate_owner(selected)
+        lock.assert_owned()
+        lifecycle_checkpoint()
+        store.check_current(expires_at, checkpoint)
+        from .watch_storage import _atomic_write_json
+        _atomic_write_json(store.path, selected)
+        store.check_current(expires_at, checkpoint)
+        return {"status": "adopted"}
+
+
+def retire(
+    store: Any,
+    *,
+    lifecycle_checkpoint: Any,
+    expires_at: int,
+    checkpoint: Any = None,
+) -> dict[str, Any]:
+    """Explicit rollback to ``repository_activity_version:1`` once reminder events are settled."""
+    import copy
+    from .repository_contract import RepositoryBackpressure
+    from .repository_projection import _active, _registration_protects
+
+    if not store.repository_stale_reminders or not callable(lifecycle_checkpoint):
+        raise ValueError("selected stale-reminders owner and reader lifecycle required")
+    store.check_current(expires_at, checkpoint)
+    with store._lock() as lock:
+        store.check_current(expires_at, checkpoint)
+        lifecycle_checkpoint()
+        document = store._read_document()
+        if "repository_stale_reminders_version" not in document:
+            prior = copy.copy(store)
+            prior.repository_stale_reminders = False
+            prior._validate_owner(document)
+            return {"status": "already_retired", "removed_events": 0}
+        store._validate_owner(document)
+        selected = copy.deepcopy(document)
+        state = selected["repository_cache"]
+        now = int(store.clock())
+        active = _active(state, now)
+        for ev in state["events"]:
+            if ev["kind"] == "stale_reminder_due" and any(
+                _registration_protects(reg, ev, now) for reg in active
+            ):
+                raise RepositoryBackpressure(
+                    "unacknowledged stale_reminder_due event blocks storage rollback"
+                )
+        before_count = len(state["events"])
+        state["events"] = [ev for ev in state["events"] if ev["kind"] != "stale_reminder_due"]
+        removed = before_count - len(state["events"])
+        selected.pop("repository_stale_reminders_version")
+        prior = copy.copy(store)
+        prior.repository_stale_reminders = False
+        prior._validate_owner(selected)
+        lock.assert_owned()
+        lifecycle_checkpoint()
+        store.check_current(expires_at, checkpoint)
+        from .watch_storage import _atomic_write_json
+        _atomic_write_json(store.path, selected)
+        store.check_current(expires_at, checkpoint)
+        return {"status": "retired", "removed_events": removed}

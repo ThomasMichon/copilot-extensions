@@ -419,6 +419,8 @@ class RepositoryProjection:
         self, key: str, number: int, event_facts: dict[str, Any], **authority: Any,
     ) -> dict[str, Any]:
         """Atomically append one durable ``stale_reminder_due`` event, deduplicated by review+milestone."""
+        if not self.store.repository_stale_reminders:
+            raise ValueError("stale_reminder_due events require selected stale-reminders storage")
         if key not in self.identities or type(number) is not int or number < 1:
             raise ValueError("invalid stale-reminder event target")
         from .repository_stale_reminders import validate_event_facts

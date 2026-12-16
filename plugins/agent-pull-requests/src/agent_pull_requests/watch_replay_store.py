@@ -118,6 +118,7 @@ class ReplayStore:
         repository_continuing: bool = False,
         repository_filtered: bool = False,
         repository_activity: bool = False,
+        repository_stale_reminders: bool = False,
         github_snapshot_batches: bool = False,
         stale_pending_cooldown_seconds: int | None = None,
         workspace_generation_associations: bool = False,
@@ -147,7 +148,7 @@ class ReplayStore:
             terminal_recovery and not recorded_terminal_cache,
             terminal_cache_retirement and not recorded_terminal_cache,
             terminal_comment_mapping, repository_cache, repository_continuing,
-            repository_filtered, repository_activity,
+            repository_filtered, repository_activity, repository_stale_reminders,
         )):
             raise ValueError("generation associations require an unextended baseline owner")
         self.workspace_generation_associations = workspace_generation_associations
@@ -165,6 +166,11 @@ class ReplayStore:
         ):
             raise ValueError("repository activity requires its unfiltered continuing cache owner")
         self.repository_activity = repository_activity
+        if type(repository_stale_reminders) is not bool or repository_stale_reminders and (
+            not repository_activity or repository_filtered
+        ):
+            raise ValueError("repository stale reminders require unfiltered activity cache owner")
+        self.repository_stale_reminders = repository_stale_reminders
         if type(github_snapshot_batches) is not bool or github_snapshot_batches and (
             not repository_continuing or repository_filtered
         ):
@@ -299,6 +305,15 @@ class ReplayStore:
                 raise ReplayStoreInvalid("repository activity reader unavailable for adopted owner")
             if activity:
                 names.add("repository_activity_version")
+            stale_reminders = "repository_stale_reminders_version" in document
+            if stale_reminders != self.repository_stale_reminders or stale_reminders and (
+                not activity
+                or type(document["repository_stale_reminders_version"]) is not int
+                or document["repository_stale_reminders_version"] != 1
+            ):
+                raise ReplayStoreInvalid("repository stale-reminders reader unavailable for adopted owner")
+            if stale_reminders:
+                names.add("repository_stale_reminders_version")
             if self.repository_filtered:
                 from .filtered_state import validate as validate_filtered
                 validate_filtered(
@@ -309,7 +324,9 @@ class ReplayStore:
                 from .repository_state import validate as validate_cache
                 validate_cache(
                     document.get("repository_cache"), self.namespace,
-                    version=document["repository_cache_version"], activity=activity,
+                    version=document["repository_cache_version"],
+                    activity=activity,
+                    stale_reminders=stale_reminders,
                 )
         elif self.repository_cache:
             raise ReplayStoreInvalid("repository cache requires explicit fresh provisioning")
@@ -812,6 +829,8 @@ class ReplayStore:
                     )
                     if self.repository_activity:
                         document["repository_activity_version"] = 1
+                    if self.repository_stale_reminders:
+                        document["repository_stale_reminders_version"] = 1
                     if self.github_snapshot_batches:
                         from .snapshot_batch_state import VERSION_FIELD, STATE_FIELD
                         document.update({VERSION_FIELD: 1, STATE_FIELD: {"scopes": []}})
@@ -825,6 +844,28 @@ class ReplayStore:
         """Adopt activity metadata without changing replay, registration or effect custody."""
         from .repository_activity import adopt
         return adopt(
+            self, lifecycle_checkpoint=lifecycle_checkpoint,
+            expires_at=expires_at, checkpoint=checkpoint,
+        )
+
+    def adopt_repository_stale_reminders(
+        self, *, lifecycle_checkpoint: Callable[[], None], expires_at: int,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> Document:
+        """Explicitly adopt durable stale-reminder event storage under the existing owner."""
+        from .repository_stale_reminders import adopt
+        return adopt(
+            self, lifecycle_checkpoint=lifecycle_checkpoint,
+            expires_at=expires_at, checkpoint=checkpoint,
+        )
+
+    def retire_repository_stale_reminders(
+        self, *, lifecycle_checkpoint: Callable[[], None], expires_at: int,
+        checkpoint: Callable[[], None] | None = None,
+    ) -> Document:
+        """Explicit rollback removing stale-reminder event storage once settled by subscribers."""
+        from .repository_stale_reminders import retire
+        return retire(
             self, lifecycle_checkpoint=lifecycle_checkpoint,
             expires_at=expires_at, checkpoint=checkpoint,
         )
