@@ -75,26 +75,22 @@ def is_cwd_inside(worktree_path: str) -> bool:
 
 def _resolve_to_anchor_uncached(repo_path: Path) -> Path:
     def _probe(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
-        # Anchor discovery must not depend on the configured wrapper's bootstrap.
         from agent_procutil import no_window_kwargs
-
         env = repository_identity_env()
         return subprocess.run(
             [resolve_git(env=env), "-C", str(cwd), *args], capture_output=True, text=True, timeout=5,
             env=env, **no_window_kwargs(),
         )
-
     git_path = repo_path / ".git"
     if git_path.is_dir():
-        return repo_path  # already the anchor
+        return repo_path
     if git_path.is_file():
         try:
             r = _probe(repo_path, "rev-parse", "--git-common-dir")
             if r.returncode == 0:
                 common = Path(r.stdout.strip())
-                if not common.is_absolute():
-                    common = (repo_path / common).resolve()
-                anchor = common.parent  # common is the shared .git dir
+                common = common if common.is_absolute() else (repo_path / common).resolve()
+                anchor = common.parent
                 if (anchor / ".git").is_dir():
                     return anchor
                 bare = _probe(common, "--git-dir", str(common), "rev-parse", "--is-bare-repository")
@@ -106,16 +102,8 @@ def _resolve_to_anchor_uncached(repo_path: Path) -> Path:
 
 
 def resolve_to_anchor(repo_path: Path) -> Path:
-    """Resolve a git worktree path back to its anchor (main checkout).
-
-    If *repo_path* is already the anchor (has a ``.git`` directory), it is
-    returned unchanged. If it is a worktree (has a ``.git`` file),
-    ``git rev-parse --git-common-dir`` finds the shared git dir: an ordinary
-    clone nests it under ``<anchor>/.git``; a pure bare anchor's common dir
-    *is* the anchor itself, tried as a fallback (#7088).
-    """
+    """Resolve a git worktree path back to its anchor (#7088); memoized inside config-cache scopes."""
     from .config_cache import memoize_in_scope
-
     return memoize_in_scope(_resolve_to_anchor_uncached, repo_path)
 
 
