@@ -165,6 +165,7 @@ class _OpenFence:
     fenced: Callable[..., None]
     apply: Apply | None
     reserved: bool
+    expected: Any = None
 
 
 class LaunchFencePendingError(RemoteHostRecoveryPendingError):
@@ -435,17 +436,16 @@ class _SessionHostLaunchFenceMixin:
         if not retire and is_retiring(marking):
             had = self._holds_venue_lock(session_id)
             reserved = bool(reserve_retiring_target(self, marking)) and not had
-        return _OpenFence(index=index, fenced=fenced, apply=apply, reserved=reserved)
+        return _OpenFence(index=index, fenced=fenced, apply=apply, reserved=reserved, expected=expected)
 
-    def _fence_refused(
-        self, session_id: str, fence: _OpenFence, exc: Any,
-    ) -> LaunchFencePendingError:
+    def _fence_refused(self, session_id: str, fence: _OpenFence, exc: Any) -> LaunchFencePendingError:
         """Settle a refused commit's venue reservation; the error to raise."""
         self = cast("SessionManager", self)
         standing = getattr(exc, "current", None)
+        if exc.reason == "superseded" and standing is not None:
+            self._note_superseded_launch(session_id, fence.expected)
         if is_retiring(standing):
-            # The refusing row's stop is unconfirmed: it keeps the venue.
-            reserve_retiring_target(self, standing)
+            reserve_retiring_target(self, standing)  # unconfirmed stop keeps the venue
         elif fence.reserved and exc.reason == "superseded":
             self._release_venue_lock(session_id)  # a different launch stands
         return LaunchFencePendingError(session_id, exc.reason, standing=standing)

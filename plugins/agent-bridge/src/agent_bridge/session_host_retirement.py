@@ -62,6 +62,7 @@ if TYPE_CHECKING:
 # Six attempts, 30 s apart at first and doubling: about 15 minutes in all.
 _RETRY_BASE_S = 30.0
 _RETRY_ATTEMPTS = 6
+_ABSENT = object()
 
 
 @dataclass
@@ -322,6 +323,24 @@ class _RemoteRetirementMixin:
         self._stop_retiring_handles(rec, current)
         return True
 
+    def _superseded_launch_map(self) -> dict[str, Any]:
+        table = vars(self).get("_superseded_launches")
+        if not isinstance(table, dict):
+            table = vars(self).setdefault("_superseded_launches", {})
+        return cast("dict[str, Any]", table)
+
+    def _note_superseded_launch(self, session_id: str, baseline: Any) -> None:
+        """Retain the pre-supersession baseline independently of ``HostIndex``'s cache."""
+        self._superseded_launch_map().setdefault(
+            session_id, _ABSENT if baseline is None else baseline,
+        )
+
+    def _clear_superseded_launch(self, session_id: str) -> None:
+        """Clear superseded lifecycle state once this daemon legitimately owns ``session_id``."""
+        table = vars(self).get("_superseded_launches")
+        if isinstance(table, dict):
+            table.pop(session_id, None)
+
     async def _admit_lifecycle_launch(self, session_id: str, *, strict: bool = True) -> Any:
         """Strictly read ``session_id``'s launch before an idle reap or explicit end.
 
@@ -330,10 +349,12 @@ class _RemoteRetirementMixin:
         daemon's in-memory cache (:meth:`HostIndex.get`). An unreadable or
         locked index raises :class:`LaunchFencePendingError` so the session,
         handles and target locks stay retained and no far-side stop is sent. If
-        this daemon's cache held a launch that another writer has since replaced,
-        re-adopted (including clearing ``retiring`` on the same launch identity)
-        or claimed for another generation, raises :class:`LaunchFencePendingError`
-        (``superseded``) before teardown.
+        another writer has replaced, re-adopted (including clearing ``retiring``
+        on the same launch identity), or claimed the launch for another
+        generation, records the superseded baseline independently of the
+        refreshable cache so consecutive retries keep refusing until this daemon
+        legitimately reattaches or registers a new launch (or the durable row
+        is retired).
         """
         self = cast("SessionManager", self)
         from .session_host_launch_fence import LaunchFencePendingError
@@ -344,21 +365,23 @@ class _RemoteRetirementMixin:
         cached = index.get(session_id)
         if not strict:
             return cached
+        superseded = self._superseded_launch_map()
+        baseline = superseded[session_id] if session_id in superseded else cached
         current = await self._admitted_record_off_loop(session_id)
         if current is None:
+            superseded.pop(session_id, None)
             return None
         owner = getattr(self, "_generation_id", "") or ""
-        if cached is not None:
-            if (
-                launch_identity(current) != launch_identity(cached)
-                or (is_retiring(cached) and not is_retiring(current))
-                or (
-                    current.owner_generation
-                    and current.owner_generation not in {cached.owner_generation, owner}
-                )
-            ):
-                raise LaunchFencePendingError(session_id, "superseded", standing=current)
-        elif current.owner_generation and current.owner_generation != owner:
+        if current.owner_generation and current.owner_generation != owner:
+            superseded.setdefault(session_id, _ABSENT if baseline is None else baseline)
+            raise LaunchFencePendingError(session_id, "superseded", standing=current)
+        if baseline is _ABSENT:
+            raise LaunchFencePendingError(session_id, "superseded", standing=current)
+        if baseline is not None and (
+            launch_identity(current) != launch_identity(baseline)
+            or (is_retiring(baseline) and not is_retiring(current))
+        ):
+            superseded[session_id] = baseline
             raise LaunchFencePendingError(session_id, "superseded", standing=current)
         return current
 

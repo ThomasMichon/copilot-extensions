@@ -26,10 +26,12 @@ class _SessionHostLaunchCustodyMixin:
         """
         self = cast("SessionManager", self)
         if getattr(spawned, "v2", None) is not None:
+            self._clear_superseded_launch(session_id)
             return spawned.v2  # Journalled ``live`` by its launch; never re-registered.
         record = self._host_record(spawned, session_id, extra)
         if record is not None:
             cast(Any, self._host_index).register(record)
+            self._clear_superseded_launch(session_id)
         return record
 
     def _host_record(
@@ -111,6 +113,8 @@ class _SessionHostLaunchCustodyMixin:
         record, job = self._registration_job(spawned, session_id, extra)
         if job is not None:
             await run_index_job(job, f"Session Host registration for {session_id}")
+        if record is not None:
+            cast("SessionManager", self)._clear_superseded_launch(session_id)
         return record
 
     async def _rollback_failed_host_launch(

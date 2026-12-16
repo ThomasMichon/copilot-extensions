@@ -1071,18 +1071,34 @@ async def test_idle_reap_and_end_read_durably_and_never_stop_a_readopted_host(
             assert "s1" not in manager._sessions
         return
 
-    with pytest.raises(LaunchFencePendingError):
-        await _run_lifecycle_reap(manager, entry)
+    # Two consecutive attempts must both refuse: HostIndex.admit() refreshes the
+    # cache on the first attempt, so the second attempt must not match the
+    # re-adopted row against itself (including a foreign owner_generation).
+    for _attempt in range(2):
+        with pytest.raises(LaunchFencePendingError):
+            await _run_lifecycle_reap(manager, entry)
 
-    assert far_side["commands"] == []
-    assert quiesced == []
-    assert events == []
-    assert manager._forwards["s1"] is forward and manager._relays["s1"] == [relay]
-    assert manager._sessions.get("s1") is session
-    assert session.status is SessionStatus.IDLE
-    assert session.background_recovery_enabled is True
-    assert _other_writer(manager).get("s1") == expected_durable
-    assert manager.released == []
+        assert far_side["commands"] == []
+        assert quiesced == []
+        assert events == []
+        assert manager._forwards["s1"] is forward and manager._relays["s1"] == [relay]
+        assert manager._sessions.get("s1") is session
+        assert session.status is SessionStatus.IDLE
+        assert session.background_recovery_enabled is True
+        assert _other_writer(manager).get("s1") == expected_durable
+        assert manager.released == []
+
+    # Once this daemon legitimately takes ownership again (reattach/claim),
+    # clearing the superseded state allows teardown of the owned Host.
+    if fresh == "claimed":
+        manager._host_index.claim(
+            "s1", generation=manager._generation_id, owner_pid=999998,
+            pid_alive=lambda _p: False,
+        )
+    manager._clear_superseded_launch("s1")
+    await _run_lifecycle_reap(manager, entry)
+    assert len(far_side["commands"]) == 1 and _nonce_of(far_side["commands"][0])
+    assert _other_writer(manager).get("s1") is None
 
 
 @pytest.mark.asyncio
@@ -1107,14 +1123,15 @@ async def test_idle_reap_and_end_refuse_same_launch_readoption_during_quiesce(
 
     monkeypatch.setattr(manager, "_quiesce_session", quiesce_then_readopt)
 
-    with pytest.raises(LaunchFencePendingError):
-        await _run_lifecycle_reap(manager, entry)
+    for _attempt in range(2):
+        with pytest.raises(LaunchFencePendingError):
+            await _run_lifecycle_reap(manager, entry)
 
-    assert far_side["commands"] == []
-    assert manager._sessions.get("s1") is session
-    assert session.status is SessionStatus.IDLE
-    assert _other_writer(manager).get("s1") == readopted
-    assert manager.released == []
+        assert far_side["commands"] == []
+        assert manager._sessions.get("s1") is session
+        assert session.status is SessionStatus.IDLE
+        assert _other_writer(manager).get("s1") == readopted
+        assert manager.released == []
 
 
 @pytest.mark.asyncio
