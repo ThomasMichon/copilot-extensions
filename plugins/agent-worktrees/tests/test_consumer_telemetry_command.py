@@ -299,6 +299,10 @@ def test_receiver_failure_never_changes_the_product_result(
     assert _run(monkeypatch, ["push-changes"], lambda: 0) == 0
 
 
+@pytest.mark.skipif(
+    not (sys.platform.startswith("linux") or sys.platform == "win32"),
+    reason="CommandPipe real-receiver custody is only supported on Linux and Windows",
+)
 def test_internal_pr_peer_suppresses_worktrees_pr_telemetry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
