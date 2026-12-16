@@ -2698,7 +2698,13 @@ function Get-ServiceMode {
         try {
             $m = ((Get-Content $marker -Raw -ErrorAction Stop)).Trim().ToLowerInvariant()
             if ($m -eq 'interactive') { return 'interactive' }
+            if ($m -eq 'boot') { return 'boot' }
         } catch { }
+    }
+    if (Get-Command Get-DispatchWindowsTaskLogonType -ErrorAction SilentlyContinue) {
+        $taskLogon = Get-DispatchWindowsTaskLogonType
+        if ($taskLogon -ceq 'Interactive') { return 'interactive' }
+        if ($taskLogon -ceq 'S4U') { return 'boot' }
     }
     return 'boot'
 }
@@ -3579,13 +3585,24 @@ function Install-InteractiveScheduledTask {
     $action = New-ScheduledTaskAction -Execute 'conhost.exe' `
         -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$Launcher`"" `
         -WorkingDirectory $WorkingDirectory
-    $trigger = New-ScheduledTaskTrigger -AtLogOn
     $settings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
     $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    $taskLogon = if (Get-Command Get-DispatchWindowsTaskLogonType -ErrorAction SilentlyContinue) {
+        Get-DispatchWindowsTaskLogonType
+    } else { $null }
+    if ($taskLogon -ceq 'S4U') {
+        $trigger = @(
+            (New-ScheduledTaskTrigger -AtStartup),
+            (New-ScheduledTaskTrigger -AtLogOn)
+        )
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType S4U -RunLevel Limited
+    } else {
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    }
 
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
@@ -3950,14 +3967,25 @@ function Install-SupervisorTaskInstance {
         return
     }
 
-    $trigger = New-ScheduledTaskTrigger -AtLogOn
     $settings = New-ScheduledTaskSettingsSet `
         -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1) `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -StartWhenAvailable
     $settings.Enabled = ($mode -eq 'serve' -or (Test-SupervisorLabelsConfigured -EnvFile $EnvFile))
     $currentUser = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
-    $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    $taskLogon = if (Get-Command Get-DispatchWindowsTaskLogonType -ErrorAction SilentlyContinue) {
+        Get-DispatchWindowsTaskLogonType
+    } else { $null }
+    if ($taskLogon -ceq 'S4U') {
+        $trigger = @(
+            (New-ScheduledTaskTrigger -AtStartup),
+            (New-ScheduledTaskTrigger -AtLogOn)
+        )
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType S4U -RunLevel Limited
+    } else {
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $principal = New-ScheduledTaskPrincipal -UserId $currentUser -LogonType Interactive -RunLevel Limited
+    }
 
     $prevEAP = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'

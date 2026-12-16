@@ -3558,19 +3558,14 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
     # -- retired reactive wait compatibility seam -----------------------------
 
     def wait_for_turn_end(
-        self,
-        timeout: float,
-        *,
-        sleep: Callable[[float], None] | None = None,
+        self, timeout: float, *, sleep: Callable[[float], None] | None = None,
     ) -> bool:
         """Wait for one coalesced push wake or the ordinary interval."""
-        sleep = sleep or time.sleep
         if timeout < 0:
             raise ValueError("supervisor interval must be non-negative")
-        if self.event_wake is not None:
-            return self.event_wake.wait(timeout)
-        sleep(timeout)
-        return False
+        from .config import run_dir as _run_dir
+        from .supervisor_retire_signal import wait_with_retire_check
+        return wait_with_retire_check(_run_dir(), timeout, event_wake=self.event_wake, sleep=sleep or time.sleep)
 
     def _sync_event_subscriptions(self) -> None:
         if self.event_wake is None:
@@ -3778,14 +3773,15 @@ class Supervisor(RestrictedStartupMixin, TerminalStartupMixin):
         fixed-interval reconciliation as the correctness floor. ``on_cycle_failure``
         publishes a cycle that ended before completion.
         """
+        from .config import run_dir as _run_dir
         from .diagnostic_logs import maintain_file_logging
-
-        with admit_daemon_instance(
-            "agent-dispatch-lane", source=__file__, purpose="production",
-        ):
+        from .supervisor_retire_signal import consume_retire_request
+        with admit_daemon_instance("agent-dispatch-lane", source=__file__, purpose="production"):
             event_wake = self.event_wake
             try:
                 while True:
+                    if consume_retire_request(_run_dir()):
+                        return
                     maintain_file_logging()
                     boundary = self._recheck_governance("iteration-boundary")
                     if boundary is not None and boundary.get("status") != "ready":
