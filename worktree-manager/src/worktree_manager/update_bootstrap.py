@@ -606,6 +606,77 @@ def _promoted_legacy_engine_payload(
     )
 
 
+def _copy_ordinary_tree(source: Path, destination: Path) -> None:
+    """Copy a directory tree strictly as ordinary files and directories (rejecting symlinks)."""
+    from . import promoted_footprint
+
+    promoted_footprint._ordinary(source)
+    destination.mkdir(parents=True, exist_ok=False)
+    for root_str, dirnames, filenames in os.walk(source, followlinks=False):
+        rel = Path(root_str).relative_to(source)
+        target_dir = destination / rel
+        for dirname in dirnames:
+            src_dir = Path(root_str) / dirname
+            if src_dir.is_symlink():
+                raise promoted_footprint.PromotedFootprintError(
+                    f"Promoted agent-worktrees payload contains symlinked directory: {src_dir}"
+                )
+            (target_dir / dirname).mkdir(parents=True, exist_ok=True)
+        for filename in filenames:
+            src_file = Path(root_str) / filename
+            if src_file.is_symlink() or not src_file.is_file():
+                raise promoted_footprint.PromotedFootprintError(
+                    f"Promoted agent-worktrees payload contains non-ordinary file: {src_file}"
+                )
+            shutil.copy2(src_file, target_dir / filename)
+
+
+def _prepare_local_promoted_engine(
+    promoted_payload: Path,
+    metadata: dict[str, Any],
+    *,
+    staging_dir: Path,
+) -> tuple[Path, str]:
+    """Stage a source-qualified copy of the promoted engine payload with transaction pin."""
+    import json
+    from .runtime_source_repair import qualify_engine
+    from .self_install import _runtime_installer
+
+    manifest = metadata.get("manifest")
+    commit = manifest.get("source_commit") if isinstance(manifest, dict) else None
+    tree = manifest.get("source_tree") if isinstance(manifest, dict) else None
+    if not isinstance(commit, str) or not commit or not isinstance(tree, str) or not tree:
+        raise ValueError("Local promoted-footprint manifest is missing source_commit or source_tree")
+    staged = staging_dir / "agent-worktrees"
+    _copy_ordinary_tree(promoted_payload, staged)
+    runtime_source = _runtime_installer().runtime_source
+    source_file = staged / runtime_source.SOURCE_FILE
+    if source_file.exists() or source_file.is_symlink():
+        source_file.unlink()
+    package_version = runtime_source.payload_package_version(staged, "agent-worktrees")
+    digest = runtime_source.assembly_hash(staged)
+    rt_ver = runtime_source.runtime_version(package_version, commit, digest)
+    identity = runtime_source.SourceIdentity(
+        "agent-worktrees", package_version, commit, tree, digest, rt_ver,
+    )
+    source_file.write_text(
+        json.dumps(identity.document(), indent=2, sort_keys=True) + "\n",
+        encoding="utf-8",
+        newline="\n",
+    )
+    observed = runtime_source.read_source_identity(
+        staged, package_version, plugin="agent-worktrees",
+    )
+    if observed is None or observed.document() != identity.document():
+        raise ValueError("Staged local promoted engine payload failed source-identity validation")
+    qualify_engine(staged)
+    pin = json.dumps(
+        {"runtime_source": observed.document(), "runtime_version": observed.runtime_version},
+        sort_keys=True,
+    )
+    return staged, pin
+
+
 def _repair_installation(
     source: Path, *, runtime_source: ResolvedSource | None = None,
     prepared_source: Any = None,
@@ -613,33 +684,29 @@ def _repair_installation(
     """Restore only the attributable installation, using its owning source."""
     environment = dict(os.environ)
     try:
+        import tempfile
         import time
         from . import application_footprints, promoted_footprint
         from .runtime_source_config import RuntimeSource, configured_source, require_marketplace
         from .runtime_source_update import effective_selection
 
         with ExitStack() as lease_stack:
-            legacy_promoted: tuple[Path, dict[str, Any], Path, float] | None = None
             if prepared_source is not None and runtime_source is not None:
                 raise ValueError("Engine repair accepts only one explicit source selection")
             if prepared_source is not None:
                 if environment.get("COPILOT_EXTENSIONS_CONTEXT"):
                     raise ValueError("Prepared-source repair requires an authorized legacy installation")
             elif runtime_source is None:
-                is_new_footprint = application_footprints.install_footprint() == "new"
-                if not is_new_footprint:
-                    require_marketplace()
                 if (
                     not environment.get("COPILOT_EXTENSIONS_CONTEXT")
-                    and not _promoted_override_suppressed(environment, home=Path.home())
-                    and promoted_footprint.resolve_promoted_footprint_override_path(env=environment) is not None
+                    and application_footprints.install_footprint() == "new"
                 ):
                     from .runtime_source_prepare import preparer, resolve_leased_promoted_override
 
                     tool_path: Path | None
                     try:
                         tool_path = preparer()
-                    except (ValueError, ImportError):
+                    except ValueError:
                         tool_path = None
                     deadline = time.monotonic() + 1800.0
                     leased_override = lease_stack.enter_context(
@@ -649,17 +716,14 @@ def _repair_installation(
                     )
                     if leased_override is not None and leased_override[1].get("kind") == "local-promotion":
                         folder, metadata, leased_target = leased_override
-                        if is_new_footprint:
-                            pinned_env = {**environment, promoted_footprint.OVERRIDE_ENV: str(folder)}
-                            return _repair_local_application_engine(
-                                leased_target,
-                                metadata["manifest"]["source_commit"],
-                                pinned_env,
-                                deadline=deadline,
-                            )
-                        legacy_promoted = (folder, metadata, leased_target, deadline)
-                if is_new_footprint:
-                    require_marketplace()
+                        pinned_env = {**environment, promoted_footprint.OVERRIDE_ENV: str(folder)}
+                        return _repair_local_application_engine(
+                            leased_target,
+                            metadata["manifest"]["source_commit"],
+                            pinned_env,
+                            deadline=deadline,
+                        )
+                require_marketplace()
             elif effective_selection(configured_source()) != runtime_source.selection:
                 override = promoted_footprint.resolve_promoted_footprint_override(env=environment)
                 if (
@@ -682,29 +746,56 @@ def _repair_installation(
             expected = refreshed.identity
             if refreshed.context is not None:
                 environment["COPILOT_EXTENSIONS_CONTEXT"] = refreshed.context
-                legacy_promoted = None
-            legacy_promoted_artifact: Path | None = None
-            if legacy_promoted is not None:
-                folder, metadata, leased_target, deadline = legacy_promoted
-                legacy_promoted_artifact = _promoted_legacy_engine_payload(
-                    leased_target, metadata, deadline=deadline,
-                )
-                environment = {**environment, promoted_footprint.OVERRIDE_ENV: str(folder)}
             selected = _incumbent(source, environment, refreshed.payload)
             if _identity(selected) != expected:
                 raise RuntimeError("Engine installation/source identity changed during acquisition")
             artifact = pin = None
+            verify_source_pin = False
             if runtime_source is not None:
                 from .runtime_source_repair import prepare_engine
 
                 artifact, pin = prepare_engine(runtime_source)
+                verify_source_pin = True
+            elif (
+                prepared_source is None
+                and refreshed.context is None
+                and not environment.get("COPILOT_EXTENSIONS_CONTEXT")
+                and not _promoted_override_suppressed(environment, home=Path.home())
+                and promoted_footprint.resolve_promoted_footprint_override_path(env=environment) is not None
+            ):
+                from .runtime_source_prepare import preparer, resolve_leased_promoted_override
+                from .self_install import default_root
+
+                deadline = time.monotonic() + 1800.0
+                leased_override = lease_stack.enter_context(
+                    resolve_leased_promoted_override(
+                        preparer(), env=environment, deadline=deadline, require_lease=True,
+                    )
+                )
+                if leased_override is not None and leased_override[1].get("kind") == "local-promotion":
+                    folder, metadata, leased_target = leased_override
+                    promoted_aw = _promoted_legacy_engine_payload(
+                        leased_target, metadata, deadline=deadline,
+                    )
+                    staging_parent = default_root().absolute() / "runtime-sources" / "prepared"
+                    staging_parent.mkdir(parents=True, exist_ok=True)
+                    staging_dir = Path(
+                        lease_stack.enter_context(
+                            tempfile.TemporaryDirectory(
+                                prefix="promoted-engine-repair-", dir=staging_parent,
+                            )
+                        )
+                    )
+                    artifact, pin = _prepare_local_promoted_engine(
+                        promoted_aw, metadata, staging_dir=staging_dir,
+                    )
+                    environment = {**environment, promoted_footprint.OVERRIDE_ENV: str(folder)}
+                    verify_source_pin = True
             current = _incumbent(source, environment, refreshed.payload)
             if _identity(current) != expected:
                 raise RuntimeError("Engine installation/source identity changed during repair")
-            if runtime_source is not None:
+            if artifact is not None:
                 current = replace(current, artifact=artifact, source_pin=pin)
-            elif legacy_promoted_artifact is not None:
-                current = replace(current, artifact=legacy_promoted_artifact)
             if prepared_source is not None:
                 prepared_source.validate("agent-worktrees", current.sdk, environment)
                 current = replace(
@@ -716,7 +807,7 @@ def _repair_installation(
                 return RepairResult(rc)
             if not (current.root / "bin").is_dir():
                 raise RuntimeError("Engine update returned success without its runtime bin")
-            if runtime_source is not None:
+            if verify_source_pin:
                 from .runtime_source_repair import verify_engine
 
                 verify_engine(current.root, current.source_pin)

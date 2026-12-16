@@ -315,11 +315,20 @@ def resolve_leased_promoted_override(
     root: Path | None = None,
     env: Mapping[str, str] | None = None,
     deadline: float,
+    require_lease: bool = False,
 ) -> Iterator[tuple[Path, dict[str, Any], Path] | None]:
     """Acquire the shared footprint lease BEFORE validating the selected promoted override."""
     from contextlib import ExitStack
 
     module = _load_local_promoted_fs(tool) if tool is not None else None
+    if require_lease and (
+        module is None
+        or not hasattr(module, "hold_footprint_lease")
+        or not hasattr(module, "hold_generation_lease")
+    ):
+        raise promoted_footprint.PromotedFootprintError(
+            "Local promoted-footprint lease helper is unavailable; refusing unleased consumption"
+        )
     with ExitStack() as stack:
         folder: Path | None = None
         for _attempt in range(3):
