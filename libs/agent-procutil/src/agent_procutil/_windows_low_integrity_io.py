@@ -517,7 +517,6 @@ def _start_pipe_reader(
                     pass
 
     reader.set_transport(cast(asyncio.BaseTransport, transport))
-    weakref.finalize(reader, transport.close)
     thread = threading.Thread(target=_pump, name="agent-procutil-low-pipe", daemon=True)
     transport._thread = thread
     try:
@@ -530,6 +529,7 @@ def _start_pipe_reader(
                 except OSError:
                     pass
         raise
+    weakref.finalize(reader, transport.close)
     return reader, transport
 
 
