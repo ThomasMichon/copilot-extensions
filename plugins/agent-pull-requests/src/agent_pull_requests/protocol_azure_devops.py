@@ -6,12 +6,25 @@ or AAD Bearer auth without delegating PR operations to ``agent-worktrees``.
 
 from __future__ import annotations
 
-import hashlib
-import json
 from typing import Any
 from urllib.parse import quote
 
 from .github_contract import parse_repo_slug
+from .protocol_azure_devops_helpers import (
+    ado_error_detail as _error_detail,
+)
+from .protocol_azure_devops_helpers import (
+    derive_ado_checks_state as _derive_ado_checks_state,
+)
+from .protocol_azure_devops_helpers import (
+    derive_ado_review_decision as _derive_ado_review_decision,
+)
+from .protocol_azure_devops_helpers import (
+    normalize_branch_ref as _normalize_branch_ref,
+)
+from .protocol_azure_devops_helpers import (
+    votes_observation as _votes_observation,
+)
 from .protocol_base import (
     ProtocolError,
     ResolvedToken,
@@ -37,84 +50,6 @@ _ADO_VOTE_MAP = {
     "CHANGES_REQUESTED": -5,
     "COMMENTED": 0,
 }
-
-
-def _error_detail(payload: Any) -> str:
-    if isinstance(payload, dict):
-        msg = payload.get("message")
-        if isinstance(msg, str) and msg.strip():
-            return msg.strip()
-    return str(payload)[:300]
-
-
-def _derive_ado_review_decision(reviewers: list[Any]) -> str:
-    votes: list[int] = []
-    for item in reviewers:
-        if isinstance(item, dict):
-            vote = item.get("vote")
-            if isinstance(vote, int) and vote != 0:
-                votes.append(vote)
-    if any(v < 0 for v in votes):
-        return "CHANGES_REQUESTED"
-    if any(v > 0 for v in votes):
-        return "APPROVED"
-    return ""
-
-
-def _votes_observation(reviewers: list[Any]) -> dict[str, Any]:
-    entries = sorted(
-        (
-            str(r.get("id") or r.get("uniqueName") or r.get("displayName") or ""),
-            int(r.get("vote") or 0),
-        )
-        for r in reviewers
-        if isinstance(r, dict)
-    )
-    digest = hashlib.sha256(
-        json.dumps(entries, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return {"fingerprints": {"votes": digest}}
-
-
-def _derive_ado_checks_state(statuses: list[Any]) -> tuple[str, list[dict[str, Any]]]:
-    checks: list[dict[str, Any]] = []
-    states: set[str] = set()
-    for item in statuses:
-        if not isinstance(item, dict):
-            continue
-        raw_state = str(item.get("state") or "").lower()
-        ctx = item.get("context") or {}
-        name = (
-            f"{ctx.get('genre', '')}/{ctx.get('name', '')}".strip("/")
-            if isinstance(ctx, dict)
-            else ""
-        )
-        checks.append({
-            "name": name,
-            "status": raw_state,
-            "conclusion": raw_state,
-            "url": str(item.get("targetUrl") or ""),
-            "description": str(item.get("description") or ""),
-            "kind": "ado_status",
-        })
-        if raw_state:
-            states.add(raw_state)
-    if not states:
-        return "", checks
-    if states & {"failed", "error"}:
-        return "failure", checks
-    if states & {"pending", "notset"}:
-        return "pending", checks
-    if states <= {"succeeded", "notapplicable"}:
-        return "success", checks
-    return "pending", checks
-
-
-def _normalize_branch_ref(branch: str) -> str:
-    cleaned = branch.strip()
-    if cleaned.startswith("refs/heads/"):
-        return cleaned
-    return f"refs/heads/{cleaned}"
 
 
 class AzureDevOpsProtocolDriver:
@@ -206,6 +141,26 @@ class AzureDevOpsProtocolDriver:
         self._verify_repo_target(data, repo)
         return data
 
+    def _latest_iteration_id(
+        self, repo: str, number: int, *, config: ResolvedRepoConfig, token: ResolvedToken,
+    ) -> int | None:
+        url = f"{self._pr_base(config, repo)}/{number}/iterations?{_API_VERSION}"
+        status, data = self._request("GET", url, token=token)
+        if status == 404:
+            return None
+        if status != 200 or not isinstance(data, dict):
+            raise ProtocolError(
+                f"Azure DevOps PR #{number} iterations failed (HTTP {status}): {_error_detail(data)}",
+                transient=is_transient_status(status),
+                http_status=status,
+            )
+        ids = [
+            item["id"]
+            for item in (data.get("value") or [])
+            if isinstance(item, dict) and type(item.get("id")) is int and item["id"] > 0
+        ]
+        return max(ids) if ids else None
+
     def _fetch_statuses(
         self, repo: str, number: int, *, config: ResolvedRepoConfig, token: ResolvedToken,
     ) -> list[Any]:
@@ -262,7 +217,16 @@ class AzureDevOpsProtocolDriver:
         raw_reviewers = pr.get("reviewers")
         reviewers: list[Any] = raw_reviewers if isinstance(raw_reviewers, list) else []
         statuses = self._fetch_statuses(repo, number, config=config, token=tok)
-        checks_state, _ = _derive_ado_checks_state(statuses)
+        has_iter_scoped = any(
+            isinstance(s, dict) and isinstance(s.get("iterationId"), int) and s["iterationId"] > 0
+            for s in statuses
+        )
+        latest_iter = (
+            self._latest_iteration_id(repo, number, config=config, token=tok)
+            if has_iter_scoped
+            else None
+        )
+        checks_state, _ = _derive_ado_checks_state(statuses, latest_iteration_id=latest_iter)
         return PRSnapshot(
             pr_state=pr_state,
             merged=merged,
@@ -402,7 +366,16 @@ class AzureDevOpsProtocolDriver:
         head_commit = pr.get("lastMergeSourceCommit") or {}
         head_sha = str(head_commit.get("commitId") or "") if isinstance(head_commit, dict) else ""
         statuses = self._fetch_statuses(repo, number, config=config, token=tok)
-        state, checks = _derive_ado_checks_state(statuses)
+        has_iter_scoped = any(
+            isinstance(s, dict) and isinstance(s.get("iterationId"), int) and s["iterationId"] > 0
+            for s in statuses
+        )
+        latest_iter = (
+            self._latest_iteration_id(repo, number, config=config, token=tok)
+            if has_iter_scoped
+            else None
+        )
+        state, checks = _derive_ado_checks_state(statuses, latest_iteration_id=latest_iter)
         return {
             "repo": repo,
             "number": number,

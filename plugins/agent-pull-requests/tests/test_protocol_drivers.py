@@ -943,6 +943,11 @@ def test_review_round2_fixes_ado_head_guard_guid_pagination_gh_fail_closed_multi
     (wt_home / "repos.yaml").write_text(
         "account_map:\n  'acme.ghe.com:org': ghe-cloud-user\n", encoding="utf-8",
     )
+    verified_identities: list[tuple[str, str, str]] = []
+    monkeypatch.setattr(
+        "agent_pull_requests.protocol_base.verify_github_token_identity",
+        lambda t, *, expected_login, api_base="": verified_identities.append((t, expected_login, api_base)),
+    )
     tok_ghe = resolve_driver_token(
         ResolvedRepoConfig(
             repo="org/app", protocol="github", perspective="author",
@@ -952,6 +957,7 @@ def test_review_round2_fixes_ado_head_guard_guid_pagination_gh_fail_closed_multi
     )
     assert tok_ghe.account == "ghe-cloud-user"
     assert gh_calls == [("acme.ghe.com", "ghe-cloud-user")]
+    assert verified_identities == [("tok-stub", "ghe-cloud-user", "https://api.acme.ghe.com")]
 
     # 3. ADO: stale expected_head_sha refuses auto-complete with ZERO PATCHes,
     #    GUID targets verify cleanly, and iteration changes paginate nextSkip/nextTop.
@@ -1061,7 +1067,18 @@ def test_review_round2_fixes_ado_head_guard_guid_pagination_gh_fail_closed_multi
             encoding="utf-8",
         )
         s1 = standalone_bound_fetch("org/shared", 1, "gitea", gt1.base_url, home=mhome, worktrees_home=mwt)
-        s2 = standalone_bound_fetch("org/shared", 1, "gitea", gt2.base_url, home=mhome, worktrees_home=mwt)
+        # Running from gt1's own checkout must NOT strip gt2's registered credentials!
+        gt1_checkout = tmp_path / "gt1-checkout"
+        (gt1_checkout / ".git").mkdir(parents=True)
+        (gt1_checkout / ".git" / "config").write_text(
+            f'[remote "origin"]\n\turl = {gt1.base_url}/org/shared.git\n',
+            encoding="utf-8",
+        )
+        clear_binding_caches()
+        s2 = standalone_bound_fetch(
+            "org/shared", 1, "gitea", gt2.base_url,
+            cwd=gt1_checkout, home=mhome, worktrees_home=mwt,
+        )
         assert s1.head_sha == "sha-one" and s2.head_sha == "sha-two"
         assert seen_one and all(a == gitea_token_auth_header("secret-one") for a in seen_one)
         assert seen_two and all(a == gitea_token_auth_header("secret-two") for a in seen_two)
@@ -1180,3 +1197,69 @@ def test_review_round2_fixes_ado_head_guard_guid_pagination_gh_fail_closed_multi
     )
     assert isolated_gh.token_env == "" and isolated_gh.token_command == ""
     clear_binding_caches()
+
+
+def test_review_round3_ado_iteration_statuses_and_github_identity_verification() -> None:
+    from agent_pull_requests.protocol_base import verify_github_token_identity
+
+    # 1. GitHub /user identity check accepts matching login and refuses mismatched login.
+    user_login = {"login": "expected-user"}
+
+    def _gh_user_handler(
+        method: str, path: str, _headers: dict[str, str], _raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        if method == "GET" and path == "/api/v3/user":
+            return _json_resp(200, {"login": user_login["login"]})
+        return _json_resp(404, {})
+
+    gh_srv = _LoopbackServer(_gh_user_handler)
+    try:
+        verify_github_token_identity("tok-ok", expected_login="expected-user", api_base=gh_srv.base_url)
+        user_login["login"] = "wrong-user"
+        with pytest.raises(ProtocolError, match="identity mismatch"):
+            verify_github_token_identity("tok-bad", expected_login="expected-user", api_base=gh_srv.base_url)
+    finally:
+        gh_srv.close()
+
+    # 2. ADO statuses filter to latest iteration and retain only the latest update per (genre, name).
+    iter_mode = {"latest": 2}
+
+    def _ado_iter_handler(
+        method: str, path: str, _headers: dict[str, str], _raw: bytes,
+    ) -> tuple[int, dict[str, str], bytes]:
+        if method == "GET" and path.endswith("/pullRequests/30?api-version=7.1"):
+            return _json_resp(200, {
+                "pullRequestId": 30, "status": "active", "mergeStatus": "succeeded",
+                "lastMergeSourceCommit": {"commitId": "sha30"},
+                "repository": {"name": "Repo", "project": {"name": "Proj"}},
+            })
+        if method == "GET" and path.endswith("/pullRequests/30/iterations?api-version=7.1"):
+            return _json_resp(200, {"value": [{"id": 1}, {"id": iter_mode["latest"]}]})
+        if method == "GET" and path.endswith("/pullRequests/30/statuses?api-version=7.1"):
+            return _json_resp(200, {"value": [
+                # Iteration 1 failure & success should both be ignored once iteration 2 is current.
+                {"id": 1, "iterationId": 1, "state": "failed", "creationDate": "2026-12-16T09:00:00Z", "context": {"genre": "ci", "name": "old-only"}},
+                # Iteration 2: initial failure superseded by later success for the same context.
+                {"id": 2, "iterationId": 2, "state": "failed", "creationDate": "2026-12-16T10:00:00Z", "context": {"genre": "ci", "name": "build"}},
+                {"id": 3, "iterationId": 2, "state": "succeeded", "creationDate": "2026-12-16T10:05:00Z", "context": {"genre": "ci", "name": "build"}},
+            ]})
+        return _json_resp(404, {})
+
+    ado_srv = _LoopbackServer(_ado_iter_handler)
+    try:
+        cfg = ResolvedRepoConfig(repo="Proj/Repo", protocol="azure-devops", perspective="author", api_base=ado_srv.base_url)
+        tok = ResolvedToken(value="ado-pat", auth_kind="basic-pat")
+        drv = AzureDevOpsProtocolDriver()
+
+        snap = drv.get_snapshot("Proj/Repo", 30, config=cfg, token=tok)
+        assert snap.checks_state == "success"
+        checks = drv.get_checks("Proj/Repo", 30, config=cfg, token=tok)
+        assert checks["state"] == "success"
+        assert [c["name"] for c in checks["checks"]] == ["ci/build"]
+
+        # Head advances to iteration 3 with no iteration-3 statuses yet -> NOT falsely marked success!
+        iter_mode["latest"] = 3
+        snap_new = drv.get_snapshot("Proj/Repo", 30, config=cfg, token=tok)
+        assert snap_new.checks_state == ""
+    finally:
+        ado_srv.close()

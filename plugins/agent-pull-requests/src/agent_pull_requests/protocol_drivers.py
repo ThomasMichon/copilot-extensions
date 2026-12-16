@@ -152,10 +152,12 @@ def _resolve_matching_registered_binding(
         if not slug or slug.casefold() != repo.casefold():
             continue
         try:
+            # Resolve independently of any ambient checkout (cwd) so a daemon started
+            # inside forge A's worktree cannot filter out forge B's registered project.
             resolved = resolve_repo_config(
                 repo=repo,
                 project=proj_name,
-                cwd=cwd,
+                cwd=worktrees_root,
                 home=home,
                 worktrees_home=worktrees_home,
             )

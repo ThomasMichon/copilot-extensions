@@ -494,6 +494,54 @@ def github_hostname_from_api_base(api_base: str) -> str:
     return host
 
 
+def _github_rest_base_for_verify(api_base: str) -> str:
+    cleaned = _validate_api_base(api_base) if api_base else ""
+    if not cleaned:
+        return "https://api.github.com"
+    parsed = urlsplit(cleaned if "://" in cleaned else f"https://{cleaned}")
+    scheme = parsed.scheme or "https"
+    host = (parsed.hostname or "").lower()
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    path = parsed.path.rstrip("/")
+    if host in {"github.com", "api.github.com"} and not path:
+        return "https://api.github.com"
+    if path.endswith("/api/v3") or path:
+        return f"{scheme}://{netloc}{path}"
+    if host.endswith(".ghe.com"):
+        return f"{scheme}://{netloc}" if host.startswith("api.") else f"{scheme}://api.{netloc}"
+    return f"{scheme}://{netloc}/api/v3"
+
+
+def verify_github_token_identity(token: str, *, expected_login: str, api_base: str = "") -> None:
+    """Verify via ``GET /user`` that a CLI-store GitHub token authenticates as ``expected_login``."""
+    rest_base = _github_rest_base_for_verify(api_base)
+    status, payload, _ = http_json_request(
+        "GET",
+        f"{rest_base}/user",
+        headers={
+            "Authorization": bearer_auth_header(token),
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        timeout=15.0,
+    )
+    if status != 200 or not isinstance(payload, dict):
+        raise ProtocolError(
+            f"GitHub token identity verification failed for {expected_login!r} (HTTP {status}); "
+            "refusing unverified credential",
+            transient=is_transient_status(status),
+            http_status=status,
+        )
+    actual_login = str(payload.get("login") or "").strip()
+    if not actual_login or actual_login.casefold() != expected_login.casefold():
+        raise ProtocolError(
+            f"GitHub token identity mismatch: expected account {expected_login!r}, "
+            f"but token authenticated as {actual_login or '<unknown>'!r}; refusing misbound credential"
+        )
+
+
 def _gh_auth_token(hostname: str, *, user: str | None = None) -> str | None:
     gh_bin = shutil.which("gh")
     if not gh_bin:
@@ -610,6 +658,7 @@ def resolve_driver_token(
             )
         tok = _gh_auth_token(hostname, user=login)
         if tok:
+            verify_github_token_identity(tok, expected_login=login, api_base=config.api_base)
             return ResolvedToken(value=tok, auth_kind="bearer", account=login)
         raise ProtocolError(
             f"GitHub credential unavailable for configured account {login!r} on "
