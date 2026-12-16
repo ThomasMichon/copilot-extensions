@@ -119,6 +119,31 @@ def snapshot_lineage(payload: Path, owner: dict[str, Any], runtime: Path) -> boo
     )
 
 
+def _promoted_override_lineage(previous: Mapping[str, Any], owner: Mapping[str, Any]) -> bool:
+    """Admit a legacy marketplace->promoted-override transition on a leased override."""
+    if (
+        owner.get("marketplace_id")
+        or owner.get("install_receipt")
+        or owner.get("marketplace") != "local"
+        or previous.get("marketplace") in ("", "local")
+    ):
+        return False
+    payload_raw = owner.get("payload_root")
+    plugin = owner.get("plugin")
+    if (
+        not isinstance(payload_raw, str)
+        or not payload_raw
+        or not isinstance(plugin, str)
+        or not plugin
+    ):
+        return False
+    try:
+        from ._promoted_payload import _matching_leased_override
+    except ImportError:
+        return False
+    return _matching_leased_override(plugin, Path(payload_raw)) is not None
+
+
 def same_lineage(receipt: dict[str, Any], owner: dict[str, Any]) -> bool:
     """Preserve physical equality; admit only proven forward relocations."""
     from . import installer as inst
@@ -137,6 +162,8 @@ def same_lineage(receipt: dict[str, Any], owner: dict[str, Any]) -> bool:
         return False
     if owner.get("marketplace_id") and owner.get("install_receipt"):
         return bool(previous.get("marketplace") == owner.get("marketplace"))
+    if _promoted_override_lineage(previous, owner):
+        return True
     old = Path(previous.get("payload_root", ""))
     if previous.get("marketplace") != "local":
         return False

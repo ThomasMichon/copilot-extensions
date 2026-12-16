@@ -2317,3 +2317,77 @@ def test_source_manifest_publication_uses_current_payload_binding_helper(
     assert expected_helper in text
     assert expected_source in text
 
+
+def test_same_lineage_admits_leased_promoted_override_when_incumbent_dir_is_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Once Copilot CLI removes installed-plugins/agent-worktrees after switching
+    to live promoted-footprint loading, same_lineage admits the forward transition
+    only for an actively leased promoted override on the same repo/plugin."""
+    from agent_worktrees import installer, project_command_migration as pcm
+
+    home = tmp_path / "home"
+    copilot_home = home / ".copilot"
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv(OVERRIDE_DISABLE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.setattr(reconcile, "_home", lambda: home)
+    monkeypatch.setattr(cfg, "copilot_home", lambda fallback_home=None: copilot_home)
+    monkeypatch.setattr(installer, "install_dir", lambda: home / ".agent-worktrees")
+
+    repo_url = "https://github.com/ThomasMichon/copilot-extensions"
+    footprint = _make_promoted_footprint(
+        tmp_path / "promoted",
+        plugins={
+            "agent-worktrees": {
+                "version": "1.48.2-dev1",
+                "repository": repo_url,
+                "runtimeScope": "universal",
+            }
+        },
+    )
+    promoted_aw = (footprint / "marketplace" / "plugins" / "agent-worktrees").resolve()
+    _write_override_file(home, footprint)
+
+    removed_incumbent = copilot_home / "installed-plugins" / "copilot-extensions" / "agent-worktrees"
+    assert not removed_incumbent.exists()
+
+    receipt = {
+        "owner": {
+            "marketplace_id": "",
+            "install_receipt": "",
+            "marketplace": "copilot-extensions",
+            "plugin": "agent-worktrees",
+            "payload_root": removed_incumbent.as_posix(),
+            "repository": repo_url,
+            "plugin_version": "1.48.1-dev1",
+        },
+        "runtime": {"root": str(home / ".agent-worktrees")},
+    }
+    promoted_owner = {
+        "marketplace_id": "",
+        "install_receipt": "",
+        "marketplace": "local",
+        "plugin": "agent-worktrees",
+        "payload_root": promoted_aw.as_posix(),
+        "repository": repo_url,
+        "plugin_version": "1.48.2-dev1",
+    }
+
+    # Fails closed outside an active leased promoted-marketplace scope.
+    assert pcm.same_lineage(receipt, promoted_owner) is False
+
+    with promoted_marketplace_scope(home=home, copilot_home=copilot_home):
+        # Admitted inside the active leased promoted-marketplace scope.
+        assert pcm.same_lineage(receipt, promoted_owner) is True
+        # Arbitrary local checkout outside the leased override still refused.
+        other_local = {**promoted_owner, "payload_root": (tmp_path / "other").as_posix()}
+        assert pcm.same_lineage(receipt, other_local) is False
+        # Downgrade still refused.
+        downgrade = {**promoted_owner, "plugin_version": "1.48.0-dev1"}
+        assert pcm.same_lineage(receipt, downgrade) is False
+        # Different repository still refused.
+        other_repo = {**promoted_owner, "repository": "https://github.com/other/repo"}
+        assert pcm.same_lineage(receipt, other_repo) is False
+
+
