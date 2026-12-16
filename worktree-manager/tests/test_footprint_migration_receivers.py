@@ -1554,6 +1554,213 @@ def test_an_index_daemon_on_a_shared_interpreter_holds_state_its_root_records(
     assert [holder.pid for holder in found.holders] == [4242]
 
 
+def test_a_status_monitor_on_a_shared_interpreter_holds_state_its_routing_table_records(
+    tmp_path: Path,
+) -> None:
+    wt = tmp_path / ".agent-worktrees"
+    write(wt / "status-monitor-routing" / "active.json", json.dumps({
+        "active": {"bind": "127.0.0.1", "port": 52989, "pid": 35036, "process_start_time": "1001"},
+        "previous": {"bind": "127.0.0.1", "port": 52988, "pid": 35035, "process_start_time": "1000"},
+    }))
+    other = tmp_path / ".agent-dispatch"
+    base = r"C:\Users\x\AppData\Roaming\uv\python\cpython-3.11\python.exe"
+    monitor = f'"{base}" -m agent_worktrees status-monitor --passive --control-port 52989'
+
+    writes = services.state_writers([wt, other])
+    assert writes(ProcessInfo(35036, None, base, monitor, started=1001))
+    assert writes(ProcessInfo(35035, None, base, monitor, started=1000))
+    # Stale routing PID (reused by a newer monitor incarnation) is rejected when start time is known.
+    assert not writes(ProcessInfo(35036, None, base, monitor, started=9999))
+    # macOS census leaves ProcessInfo.started unset: retain as an unknown-identity drain blocker
+    # (footprint_migration_monitor refuses to terminate a process whose started is None).
+    assert writes(ProcessInfo(35036, None, base, monitor, started=None))
+    assert not writes(ProcessInfo(35099, None, base, monitor, started=1001))
+    assert not services.state_writers([other])(ProcessInfo(35036, None, base, monitor, started=1001))
+
+    # Missing process_start_time in status-monitor routing rejects known-identity matches on Win/Linux,
+    # while still holding macOS (started=None) writers in the drain.
+    wt_no_start = tmp_path / "no-start" / ".agent-worktrees"
+    write(wt_no_start / "status-monitor-routing" / "active.json", json.dumps({
+        "active": {"bind": "127.0.0.1", "port": 52989, "pid": 35040},
+    }))
+    no_start_writes = services.state_writers([wt_no_start])
+    assert not no_start_writes(ProcessInfo(35040, None, base, monitor, started=1001))
+    assert no_start_writes(ProcessInfo(35040, None, base, monitor, started=None))
+
+
+def test_an_unmarked_dispatch_supervisor_holds_state_via_process_env_attribution(
+    tmp_path: Path,
+) -> None:
+    home = tmp_path / "home"
+    legacy = home / ".agent-dispatch"
+    app = home / ".copilot-extensions" / "apps" / "agent-dispatch"
+    write(legacy / "active.json", json.dumps({
+        "active": {"bind": "127.0.0.1", "port": 9847, "pid": 47695, "process_start_time": "5555"},
+    }))
+    base = r"C:\Users\x\AppData\Roaming\uv\python\cpython-3.11\python.exe"
+    supervisor = (
+        f'"{base}" -m agent_dispatch supervise --supervisor-id '
+        "declared:agent-worker-pools@example-harness-local:general-task-worker"
+    )
+    coordinator = f'"{base}" -m agent_dispatch serve --host 127.0.0.1 --port 9847'
+    envs: dict[int, Mapping[str, str]] = {
+        47688: {"USERPROFILE": str(home), "HOME": str(home)},
+        47689: {"AGENT_DISPATCH_INSTALL_DIR": str(legacy)},
+        32512: {"AGENT_DISPATCH_INSTALL_DIR": str(app)},
+        47690: {"COPILOT_EXTENSIONS_CONTEXT": str(home / "cell" / "install.json")},
+        # App install root + legacy run dir writes into BOTH roots.
+        47691: {"AGENT_DISPATCH_INSTALL_DIR": str(app), "AGENT_DISPATCH_RUN_DIR": str(legacy / "run")},
+        # External run dir + unset install dir still writes to default legacy install root.
+        47692: {
+            "USERPROFILE": str(home),
+            "HOME": str(home),
+            "AGENT_DISPATCH_RUN_DIR": str(tmp_path / "external-run"),
+        },
+        # Tilde-prefixed override expands against the observed process's home.
+        47693: {
+            "USERPROFILE": str(home),
+            "HOME": str(home),
+            "AGENT_DISPATCH_INSTALL_DIR": "~/.agent-dispatch",
+        },
+        # Stale inherited VIRTUAL_ENV does not select sys.prefix; shared-base supervisor still writes legacy.
+        47694: {
+            "USERPROFILE": str(home),
+            "HOME": str(home),
+            "VIRTUAL_ENV": str(app / "versions" / "0.28.18-dev1" / ".venv"),
+        },
+        # Windows shared-base spawn_instance() carries the slot via __PYVENV_LAUNCHER__ with VIRTUAL_ENV unset.
+        47696: {
+            "USERPROFILE": str(home),
+            "HOME": str(home),
+            "__PYVENV_LAUNCHER__": str(app / "versions" / "0.28.18-dev1" / ".venv" / "Scripts" / "python.exe"),
+        },
+        # Marked -X agent_dispatch_install_dir=... with neither env var set also attributes to app, not legacy.
+        47697: {"USERPROFILE": str(home), "HOME": str(home)},
+        # Dot-segment install and run directory overrides canonicalize before matching.
+        47698: {"AGENT_DISPATCH_INSTALL_DIR": str(home / "parent" / ".." / ".agent-dispatch")},
+        47699: {
+            "AGENT_DISPATCH_INSTALL_DIR": str(app),
+            "AGENT_DISPATCH_RUN_DIR": str(home / "parent" / ".." / ".agent-dispatch" / "run"),
+        },
+    }
+    marked_app_supervisor = (
+        f'"{base}" -X "agent_dispatch_install_dir={app}" -m agent_dispatch supervise '
+        "--supervisor-id declared:agent-worker-pools@example-harness-local:general-task-worker"
+    )
+    reader: services.EnvReader = lambda proc: envs.get(proc.pid)
+
+    legacy_writes = services.state_writers([legacy], env_reader=reader)
+    assert legacy_writes(process(supervisor, exe=base, pid=47688))
+    assert legacy_writes(process(supervisor, exe=base, pid=47689))
+    assert legacy_writes(process(supervisor, exe=base, pid=47691))
+    assert legacy_writes(process(supervisor, exe=base, pid=47692))
+    assert legacy_writes(process(supervisor, exe=base, pid=47693))
+    assert legacy_writes(process(supervisor, exe=base, pid=47694))
+    assert legacy_writes(process(supervisor, exe=base, pid=47698))
+    assert legacy_writes(process(supervisor, exe=base, pid=47699))
+    assert not legacy_writes(process(supervisor, exe=base, pid=32512))
+    assert not legacy_writes(process(supervisor, exe=base, pid=47690))
+    assert not legacy_writes(process(supervisor, exe=base, pid=47696))
+    assert not legacy_writes(process(marked_app_supervisor, exe=base, pid=47697))
+    assert not legacy_writes(process(supervisor, exe=base, pid=99999))
+    # Routing-record matching for Dispatch verifies process_start_time when recorded.
+    assert legacy_writes(ProcessInfo(47695, None, base, coordinator, started=5555))
+    assert not legacy_writes(ProcessInfo(47695, None, base, coordinator, started=9999))
+
+    app_writes = services.state_writers([app], env_reader=reader)
+    assert app_writes(process(supervisor, exe=base, pid=32512))
+    assert app_writes(process(supervisor, exe=base, pid=47691))
+    assert app_writes(process(supervisor, exe=base, pid=47696))
+    assert app_writes(process(marked_app_supervisor, exe=base, pid=47697))
+    assert app_writes(process(supervisor, exe=base, pid=47699))
+    assert not app_writes(process(supervisor, exe=base, pid=47688))
+    assert not app_writes(process(supervisor, exe=base, pid=47689))
+    assert not app_writes(process(supervisor, exe=base, pid=47692))
+    assert not app_writes(process(supervisor, exe=base, pid=47693))
+    assert not app_writes(process(supervisor, exe=base, pid=47694))
+    assert not app_writes(process(supervisor, exe=base, pid=47698))
+
+    # Relative overrides resolve against the writer's own working directory, not the migration's.
+    elsewhere = tmp_path / "migration-cwd"
+    elsewhere.mkdir()
+    contexts: dict[int, tuple[Mapping[str, str], int, Path | None]] = {
+        47700: ({"AGENT_DISPATCH_INSTALL_DIR": ".agent-dispatch"}, 1, home),
+        47701: (
+            {"AGENT_DISPATCH_INSTALL_DIR": str(app), "AGENT_DISPATCH_RUN_DIR": ".agent-dispatch/run"},
+            1,
+            home,
+        ),
+        47702: ({"AGENT_DISPATCH_INSTALL_DIR": ".agent-dispatch"}, 1, elsewhere),
+    }
+    ctx_reader: services.ContextReader = lambda proc: contexts.get(proc.pid)
+    ctx_legacy_writes = services.state_writers([legacy], context_reader=ctx_reader)
+    assert ctx_legacy_writes(process(supervisor, exe=base, pid=47700))
+    assert ctx_legacy_writes(process(supervisor, exe=base, pid=47701))
+    assert not ctx_legacy_writes(process(supervisor, exe=base, pid=47702))
+
+    # Symlink aliases resolve through Path.resolve() before normpath (and POSIX resolves symlinks before '..').
+    legacy.mkdir(parents=True, exist_ok=True)
+    nested = home / "real-sub"
+    nested.mkdir(parents=True, exist_ok=True)
+    alias_parent = tmp_path / "other-tree"
+    alias_parent.mkdir(parents=True, exist_ok=True)
+    legacy_link = alias_parent / "link-to-legacy"
+    sub_link = alias_parent / "link-to-sub"
+    try:
+        legacy_link.symlink_to(legacy, target_is_directory=True)
+        sub_link.symlink_to(nested, target_is_directory=True)
+    except OSError:
+        symlink_ready = False
+    else:
+        symlink_ready = True
+    if symlink_ready:
+        symlink_envs: dict[int, Mapping[str, str]] = {
+            47703: {"AGENT_DISPATCH_INSTALL_DIR": str(legacy_link)},
+            47704: {"AGENT_DISPATCH_INSTALL_DIR": str(sub_link / ".." / ".agent-dispatch")},
+        }
+        symlink_writes = services.state_writers(
+            [legacy], env_reader=lambda proc: symlink_envs.get(proc.pid),
+        )
+        assert symlink_writes(process(supervisor, exe=base, pid=47703))
+        if os.name != "nt":
+            assert symlink_writes(process(supervisor, exe=base, pid=47704))
+
+    # macOS has no native read_process_context(): unmarked Dispatch supervisors fail closed
+    # as operator-stopped drain blockers, while marked app-slot supervisors still attribute cleanly.
+    from worktree_manager import footprint_migration_writers as writers_mod
+
+    no_context: services.ContextReader = lambda _proc: None
+    assert writers_mod.dispatch_env_matches(
+        process(supervisor, exe=base, pid=47705),
+        [legacy],
+        context_reader=no_context,
+        is_supervisor=True,
+        platform="darwin",
+    )
+    assert not writers_mod.dispatch_env_matches(
+        process(marked_app_supervisor, exe=base, pid=47706),
+        [legacy],
+        context_reader=no_context,
+        is_supervisor=True,
+        platform="darwin",
+    )
+    assert writers_mod.dispatch_env_matches(
+        process(marked_app_supervisor, exe=base, pid=47706),
+        [app],
+        context_reader=no_context,
+        is_supervisor=True,
+        platform="darwin",
+    )
+    # On non-darwin platforms, unavailable context for a non-existent/foreign PID does not match.
+    assert not writers_mod.dispatch_env_matches(
+        process(supervisor, exe=base, pid=47705),
+        [legacy],
+        context_reader=no_context,
+        is_supervisor=True,
+        platform="linux",
+    )
+
+
 def test_lifecycle_verbs_drop_every_footprint_pinned_runtime_location() -> None:
     legacy = r"C:\h\.agent-dispatch"
     scrubbed = services.scrubbed_environment({

@@ -62,13 +62,66 @@ def legacy_install_dir() -> Path:
 def install_dir() -> Path:
     """The active agent-dispatch install root for this process."""
     override = os.environ.get(INSTALL_DIR_ENV)
-    return Path(override).expanduser() if override else legacy_install_dir()
+    if override:
+        return Path(override).expanduser()
+
+    from agent_procutil._daemon_instance_identity import runtime_slot_paths
+
+    prefix = Path(sys.prefix).resolve()
+    layout = runtime_slot_paths(prefix)
+    if (
+        prefix.name == ".venv"
+        and layout is not None
+        and uses_application_install_dir(Path(layout[2]))
+        and Path(__file__).resolve().is_relative_to(prefix)
+    ):
+        return Path(layout[2])
+    return legacy_install_dir()
 
 
 def uses_legacy_install_dir(path: Path | None = None) -> bool:
     """Whether ``path`` resolves to the historic machine-global install root."""
     candidate = install_dir() if path is None else path
     return normalized_path(candidate) == normalized_path(legacy_install_dir())
+
+
+def uses_application_install_dir(path: Path | None = None) -> bool:
+    """Whether ``path`` resolves to a standalone application-footprint root."""
+    candidate = (install_dir() if path is None else path).expanduser()
+    return (
+        candidate.is_absolute()
+        and candidate.name == "agent-dispatch"
+        and candidate.parent.name == "apps"
+        and candidate.parent.parent != candidate.parent
+    )
+
+
+def sibling_install_dir(plugin_id: str, own_root: Path | None = None) -> Path:
+    """Sibling runtime root beside this standalone Dispatch installation."""
+    candidate = (install_dir() if own_root is None else own_root).expanduser()
+    if uses_application_install_dir(candidate):
+        return candidate.parent / plugin_id
+    return Path.home() / f".{plugin_id}"  # marketplace-isolation: allow legacy-compatibility
+
+
+def native_sibling_install_dir(
+    plugin_id: str, own_root: Path | None = None,
+) -> Path | None:
+    """Sibling runtime root for context-free legacy or application-footprint Dispatch."""
+    candidate = (install_dir() if own_root is None else own_root).expanduser()
+    if uses_legacy_install_dir(candidate):
+        return Path.home() / f".{plugin_id}"  # marketplace-isolation: allow legacy-compatibility
+    if uses_application_install_dir(candidate):
+        return candidate.parent / plugin_id
+    return None
+
+
+def worktrees_registry_dir(path: Path | None = None) -> Path:
+    """The Worktrees registry directory paired with this installation."""
+    candidate = (install_dir() if path is None else path).expanduser()
+    if uses_application_install_dir(candidate):
+        return candidate.parent.parent / "registry"
+    return Path.home() / ".agent-worktrees"  # marketplace-isolation: allow registry
 
 
 def installation_suffix(path: Path | None = None) -> str:

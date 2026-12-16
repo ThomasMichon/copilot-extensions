@@ -62,9 +62,9 @@ def test_registered_base_supervisor_recovery_uses_existing_tree_and_retirement_o
 def test_registered_supervisor_expands_addressed_short_path_before_receipt_comparison(
     registered_base_supervisor: RegisteredSupervisor, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from agent_procutil import _daemon_instance_store as store
+    from agent_procutil import _daemon_instance_io as instance_io
 
-    root, master, _, _, _ = registered_base_supervisor
+    root, master, _, record, records = registered_base_supervisor
     alias = Path(r"C:\PROGRA~1\Dispatch")
     expanded: list[Path] = []
 
@@ -72,9 +72,25 @@ def test_registered_supervisor_expands_addressed_short_path_before_receipt_compa
         expanded.append(path)
         return root if path == alias else path
 
-    monkeypatch.setattr(store, "_expanded_path", expand)
+    monkeypatch.setattr(instance_io, "expanded_path", expand)
     assert supervisor_processes._registered_supervisor_roots([master], alias) == {master.pid}
     assert expanded == [alias]
+
+    # Registration children under an expanded root are also matched when addressed by 8.3 alias.
+    worker = replace(
+        master,
+        pid=71009,
+        command_line='"python.exe" -m agent_dispatch supervise --supervisor-id pool-a',
+    )
+    records.append({
+        **record,
+        "pid": str(worker.pid),
+        "service": "agent-dispatch-registration",
+        "runtime_root": str(root / "versions" / "1.0" / ".venv" / "Lib" / "agent_dispatch"),
+    })
+    assert supervisor_processes._registered_supervisor_roots([master, worker], alias) == {
+        master.pid, worker.pid,
+    }
 
 
 @pytest.mark.parametrize("change", [
