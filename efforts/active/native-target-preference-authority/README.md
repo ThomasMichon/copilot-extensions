@@ -78,7 +78,7 @@ No live rollout or credential operation is included.
 - [x] Trace the existing native/SSH Host acquisition, execution-space selection,
   process creation and preference application seams against current source;
   see the [source ownership table](native-contract.md#current-source-ownership-and-insertion-points).
-- [ ] Independently review the [native declaration, authority, negotiation and refusal contract](native-contract.md) before source changes.
+- [x] Independently review the [native declaration, authority, negotiation and refusal contract](native-contract.md) before source changes (#16459).
 - [ ] Confirm module boundaries with current receiving/lifecycle owners; consume authoritative identity, not another standing selector.
 
 ### Phase 2 - Shared validation and native adapters
@@ -117,6 +117,14 @@ Reuse Core's existing Host/creation/attachment; add no process owner, identity
 database, credential broker or general attestation service.
 
 ## Journal
+
+### 2026-12-15 - Provider-first native receipt reader
+- #16459 merged as `4466fbd26a` after current-head approval and required CI.
+  Core's next packet adds a strict launch-bound v3 reader and focused tests.
+- No adapter, declaration, capability advertisement or HELLO acceptance is
+  enabled; existing readers reject v3. Caller/container behavior is unchanged.
+- Receiving/lifecycle coordination and native proof remain integration gates.
+- New packet: 37 passed; wider packet: 147 passed, 6 skipped, 3 closure/materialization failures tracked in #5708, not waived.
 
 ### 2026-12-15 - Current Host trace and concrete native contract
 
