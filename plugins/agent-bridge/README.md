@@ -35,11 +35,11 @@ runtime. This does not claim capture of every receiving-runtime report,
 legacy/service entry, hard kill or failed kernel replacement.
 
 `list` provides a project-scoped conversation inventory, including dormant
-session-backed worktrees. Use repeatable `--host` selectors for fleet discovery;
-`live-sessions list --all-sources --host HOST --json` includes managed and
-standalone conversations without changing the legacy registration-only JSON.
-Both preserve source failures and host-qualified routes and never ensure the
-service. See [conversation inventory](docs/target-inventory.md#conversation-inventory).
+session-backed worktrees. Use `list --active --all-projects --json` (local
+host), `list --active --fleet --json` (fleet-wide), or repeatable `--host`
+selectors for fleet discovery; the legacy `live-sessions` CLI listing is
+retired in favor of `list` and `show`. Both preserve source failures and
+host-qualified routes. See [conversation inventory](docs/target-inventory.md#conversation-inventory).
 
 `show ID --json` selects one conversation from that same inventory by its exact
 workspace, native-session, registration or managed-session identity. Project,
