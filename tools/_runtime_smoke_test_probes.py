@@ -910,7 +910,9 @@ def check_bridge_and_live_sessions(
             {"status": status_doc},
         )
 
-    list_budget = remaining_budget(deadline, cap=15.0)
+    # Freshly cut-over agent-bridge daemons hydrate hundreds of worktrees on
+    # first inventory call; allow 45s while still respecting the overall deadline.
+    list_budget = remaining_budget(deadline, cap=45.0)
     if list_budget is None:
         return CheckResult("bridge_and_live_sessions", "fail", time.monotonic() - t0, "budget exceeded")
     rc_l, out_l, err_l, err_msg_l = run_cmd(
