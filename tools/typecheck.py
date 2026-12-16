@@ -41,7 +41,7 @@ from tools.typecheck_new_code import select_new_code  # noqa: E402
 from tools.typecheck_programs import (  # noqa: E402
     Program, ProgramError, _import_suffix as _import_suffix, _run as _run,
     InstallerOverlay, check_independent_project, check_ordinary_program,
-    git_environment as git_environment,
+    emit_output, git_environment as git_environment, run_selected_projects,
 )
 from installer_dependency_policy import DependencyPolicyError, run_uv_install  # noqa: E402
 from single_instance_lease import AlreadyRunningError  # noqa: E402
@@ -841,14 +841,14 @@ def _check_program(
                     finally:
                         if input_verifier is not None:
                             input_verifier()
-            print(f"[{project.level}] {project.name} (Python {version}, {platform}, {physical_count} physical files, {len(files)} targets)")
+            emit_output(f"[{project.level}] {project.name} (Python {version}, {platform}, {physical_count} physical files, {len(files)} targets)")
             if supplemental:
-                print(f"Supplemental portable emitted programs: {supplemental}; no native execution qualification")
+                emit_output(f"Supplemental portable emitted programs: {supplemental}; no native execution qualification")
             if project.name == "lib-payload-invocation" and version == "3.10":
-                print("Bootstrap: Python 3.10 checks its exit guard only; full body requires Python 3.11.")
+                emit_output("Bootstrap: Python 3.10 checks its exit guard only; full body requires Python 3.11.")
             render: Callable[[str], str] = payload.diagnostics if payload else lambda text: text
-            print(views.diagnostics(render(result.stdout)), end="")
-            print(views.diagnostics(render(result.stderr)), end="", file=sys.stderr)
+            emit_output(views.diagnostics(render(result.stdout)), end="")
+            emit_output(views.diagnostics(render(result.stderr)), err=True, end="")
             if result.returncode:
                 if not project.additional_python_versions and not project.program_roots:
                     return result.returncode
@@ -960,27 +960,23 @@ def main(argv: list[str] | None = None) -> int:
                 print("No added/modified physical Python or known composed-program inputs.")
                 return 0
             raise TypecheckError("No projects selected")
-        failed = False
-        for project in selected:
-            files = (
-                new_files[project.name] if new_files is not None
-                else tuple(path for path, owner in owners.items() if owner.name == project.name)
-            )
-            if args.all and project.level == "pending" and not files:
-                print(f"{project.name}: pending, no physical Python files in this checkout; not checked.")
-                continue
-            if not files and new_files is None and release_excluded(ROOT, project):
-                print(f"{project.name}: outside the promoted release scope; checked on Dev only.")
-                continue
-            if args.prepare:
-                prepare(ROOT, project)
-                path, _digest = environment_path(ROOT, project)
-                print(f"Prepared {project.name}: {environment_python(path)}")
-            else:
-                failed = check_project(
-                    ROOT, project, files, all_paths=tuple(owners),
-                    strict=args.strict or args.new_code,
-                ) != 0 or failed
+        all_paths = tuple(owners)
+        strict_mode = args.strict or args.new_code
+
+        def prepare_item(project: Project) -> Path:
+            prepare(ROOT, project)
+            return environment_python(environment_path(ROOT, project)[0])
+
+        failed = run_selected_projects(
+            selected, owners, new_files,
+            include_all=args.all, prepare_only=args.prepare,
+            release_excluded=lambda project: release_excluded(ROOT, project),
+            prepare_item=prepare_item,
+            group_key=lambda project: environment_path(ROOT, project)[0],
+            run_item=lambda project, files: check_project(
+                ROOT, project, files, all_paths=all_paths, strict=strict_mode,
+            ),
+        )
         if not args.prepare and new_files is None and any(project.level == "pending" for project in selected):
             print("Pending project probes do not certify admission.", file=sys.stderr)
             failed = True

@@ -1,17 +1,160 @@
 """Explicit checker execution and physical input custody for independent programs."""
 from __future__ import annotations
 
-from contextlib import AbstractContextManager
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
 import re
 import subprocess
-from typing import TYPE_CHECKING, Callable, Protocol
+import sys
+import threading
+from typing import TYPE_CHECKING, Callable, Iterator, Protocol
 
 if TYPE_CHECKING:
     from tools.typecheck import Project
     from tools.typecheck_source_views import InstallerProgramView
+
+_OUTPUT_LOCAL = threading.local()
+
+
+def emit_output(text: str, *, err: bool = False, end: str = "\n") -> None:
+    """Route checker diagnostics to the active thread buffer or standard streams."""
+    buffers: tuple[list[str], list[str]] | None = getattr(_OUTPUT_LOCAL, "buffers", None)
+    rendered = text + end
+    if buffers is not None:
+        buffers[1 if err else 0].append(rendered)
+        return
+    stream = sys.stderr if err else sys.stdout
+    stream.write(rendered)
+
+
+@contextmanager
+def capture_output() -> Iterator[tuple[list[str], list[str]]]:
+    """Capture emit_output calls for one worker thread without interleaving streams."""
+    previous = getattr(_OUTPUT_LOCAL, "buffers", None)
+    current: tuple[list[str], list[str]] = ([], [])
+    _OUTPUT_LOCAL.buffers = current
+    try:
+        yield current
+    finally:
+        _OUTPUT_LOCAL.buffers = previous
+
+
+def run_disjoint_groups(
+    items: list[tuple[int, Project, tuple[str, ...]]],
+    skipped: dict[int, str],
+    *,
+    group_key: Callable[[Project], Path],
+    run_item: Callable[[Project, tuple[str, ...]], int],
+    max_workers: int = 4,
+) -> bool:
+    """Run projects with disjoint environment paths concurrently in deterministic output order.
+
+    Projects sharing a resolved environment path stay strictly sequential so
+    shared mypy caches and per-environment leases never contend.
+    """
+    if len(items) <= 1 or len({project.requirements for _, project, _ in items}) <= 1:
+        failed = False
+        by_index = {index: (project, files) for index, project, files in items}
+        for index in sorted((*by_index, *skipped)):
+            if index in skipped:
+                emit_output(skipped[index])
+                continue
+            project, files = by_index[index]
+            failed = run_item(project, files) != 0 or failed
+        return failed
+
+    groups: dict[Path, list[tuple[int, Project, tuple[str, ...]]]] = {}
+    for entry in items:
+        groups.setdefault(group_key(entry[1]), []).append(entry)
+
+    if len(groups) <= 1:
+        failed = False
+        by_index = {index: (project, files) for index, project, files in items}
+        for index in sorted((*by_index, *skipped)):
+            if index in skipped:
+                emit_output(skipped[index])
+                continue
+            project, files = by_index[index]
+            failed = run_item(project, files) != 0 or failed
+        return failed
+
+    def run_group(
+        group: list[tuple[int, Project, tuple[str, ...]]],
+    ) -> list[tuple[int, int, str, str, Exception | None]]:
+        group_outcomes: list[tuple[int, int, str, str, Exception | None]] = []
+        for index, project, files in group:
+            with capture_output() as (out_chunks, err_chunks):
+                try:
+                    rc = run_item(project, files)
+                except Exception as exc:
+                    group_outcomes.append((index, 1, "".join(out_chunks), "".join(err_chunks), exc))
+                    return group_outcomes
+                group_outcomes.append((index, rc, "".join(out_chunks), "".join(err_chunks), None))
+        return group_outcomes
+
+    outcomes: dict[int, tuple[int, str, str, Exception | None]] = {}
+    workers = min(len(groups), max(1, min(max_workers, os.cpu_count() or 1)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(run_group, group) for group in groups.values()]
+        for future in futures:
+            for index, rc, out_text, err_text, exc in future.result():
+                outcomes[index] = (rc, out_text, err_text, exc)
+
+    failed = False
+    for index in sorted((*outcomes, *skipped)):
+        if index in skipped:
+            emit_output(skipped[index])
+            continue
+        rc, out_text, err_text, exc = outcomes[index]
+        if out_text:
+            sys.stdout.write(out_text)
+        if err_text:
+            sys.stderr.write(err_text)
+        if exc is not None:
+            raise exc
+        failed = rc != 0 or failed
+    return failed
+
+
+def run_selected_projects(
+    selected: list[Project],
+    owners: dict[str, Project],
+    new_files: dict[str, tuple[str, ...]] | None,
+    *,
+    include_all: bool,
+    prepare_only: bool,
+    release_excluded: Callable[[Project], bool],
+    prepare_item: Callable[[Project], Path],
+    group_key: Callable[[Project], Path],
+    run_item: Callable[[Project, tuple[str, ...]], int],
+) -> bool:
+    """Partition selected projects, keeping --prepare sequential and disjoint checks parallel."""
+    runnable: list[tuple[int, Project, tuple[str, ...]]] = []
+    skipped: dict[int, str] = {}
+    for index, project in enumerate(selected):
+        files = (
+            new_files[project.name] if new_files is not None
+            else tuple(path for path, owner in owners.items() if owner.name == project.name)
+        )
+        if include_all and project.level == "pending" and not files:
+            skipped[index] = f"{project.name}: pending, no physical Python files in this checkout; not checked."
+        elif not files and new_files is None and release_excluded(project):
+            skipped[index] = f"{project.name}: outside the promoted release scope; checked on Dev only."
+        else:
+            runnable.append((index, project, files))
+    if prepare_only:
+        by_index = {index: project for index, project, _ in runnable}
+        for index in sorted((*by_index, *skipped)):
+            if index in skipped:
+                emit_output(skipped[index])
+                continue
+            project = by_index[index]
+            emit_output(f"Prepared {project.name}: {prepare_item(project)}")
+        return False
+    return run_disjoint_groups(runnable, skipped, group_key=group_key, run_item=run_item)
 
 
 class ProgramError(ValueError):
@@ -177,7 +320,7 @@ def check_ordinary_program(
             ) as candidate:
                 if candidate is None:
                     raise ProgramError("Declared installer consumer lacks its materialized source view")
-                print(f"Checking materialized ordinary installer consumer: {consumer}")
+                emit_output(f"Checking materialized ordinary installer consumer: {consumer}")
                 result = check(
                     root, project, selected, all_paths=all_paths, strict=strict,
                     input_verifier=candidate.verify,
@@ -231,7 +374,7 @@ def check_independent_project(
             or any(path.startswith(directory + "/") for directory in shared_roots)
         ) if declaration else all_paths
         captured.verify()
-        print(f"Independent program {index}/{len(programs)}: {project.name}")
+        emit_output(f"Independent program {index}/{len(programs)}: {project.name}")
         try:
             if declaration:
                 with candidate_factory(
@@ -247,7 +390,7 @@ def check_independent_project(
                             program_root=declaration.root,
                         )
                     else:
-                        print("Checking materialized installer program; developer mirrors are not packaged proof.")
+                        emit_output("Checking materialized installer program; developer mirrors are not packaged proof.")
                         result = check(
                             candidate.root, member_project, program,
                             all_paths=candidate.paths, strict=strict, program_root=declaration.root,

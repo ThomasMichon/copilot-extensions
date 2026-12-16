@@ -506,3 +506,88 @@ def test_checker_skips_only_projects_wholly_outside_release_scope(tmp_path: Path
     mixed = checker.Project("mixed", ("efforts", "tools"), (), "strict", "3.11", ("linux",), "r.txt")
     assert not checker.release_excluded(tmp_path, mixed)
     assert not checker.release_excluded(tmp_path / "absent", project)
+
+
+def test_disjoint_environments_overlap_while_shared_environment_stays_sequential(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import threading
+    from tools import typecheck_programs
+
+    first = checker.Project("alpha", ("a.py",), (), "strict", "3.10", ("linux",), "req-a.txt")
+    second = checker.Project("beta", ("b.py",), (), "strict", "3.10", ("linux",), "req-b.txt")
+    third = checker.Project("gamma", ("c.py",), (), "strict", "3.10", ("linux",), "req-a-copy.txt")
+    env_a = tmp_path / "env-a"
+    env_b = tmp_path / "env-b"
+    env_map = {"alpha": env_a, "beta": env_b, "gamma": env_a}
+    barrier = threading.Barrier(2, timeout=5)
+    same_env_active = False
+    same_env_order: list[str] = []
+
+    def run_item(project: checker.Project, _files: tuple[str, ...]) -> int:
+        nonlocal same_env_active
+        if project.name in {"alpha", "gamma"}:
+            assert not same_env_active, "same environment path must never run concurrently"
+            same_env_active = True
+            try:
+                if project.name == "alpha":
+                    barrier.wait()
+                same_env_order.append(project.name)
+                typecheck_programs.emit_output(f"out:{project.name}")
+                typecheck_programs.emit_output(f"err:{project.name}", err=True)
+            finally:
+                same_env_active = False
+            return 0
+        barrier.wait()
+        typecheck_programs.emit_output(f"out:{project.name}")
+        return 1
+
+    failed = typecheck_programs.run_disjoint_groups(
+        [(0, first, ("a.py",)), (2, second, ("b.py",)), (3, third, ("c.py",))],
+        {1: "skipped:1"},
+        group_key=lambda project: env_map[project.name],
+        run_item=run_item,
+        max_workers=2,
+    )
+    assert failed is True
+    assert same_env_order == ["alpha", "gamma"]
+    captured = capsys.readouterr()
+    assert captured.out.splitlines() == ["out:alpha", "skipped:1", "out:beta", "out:gamma"]
+    assert captured.err.splitlines() == ["err:alpha", "err:gamma"]
+
+
+def test_disjoint_groups_propagate_earliest_exception_after_settling_all_workers(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import threading
+    from tools import typecheck_programs
+
+    first = checker.Project("first", ("a.py",), (), "strict", "3.10", ("linux",), "req-1.txt")
+    second = checker.Project("second", ("b.py",), (), "strict", "3.10", ("linux",), "req-2.txt")
+    third = checker.Project("third", ("c.py",), (), "strict", "3.10", ("linux",), "req-1.txt")
+    env_map = {"first": tmp_path / "env-1", "second": tmp_path / "env-2", "third": tmp_path / "env-1"}
+    started = threading.Barrier(2, timeout=5)
+    settled: list[str] = []
+
+    def run_item(project: checker.Project, _files: tuple[str, ...]) -> int:
+        if project.name == "first":
+            started.wait()
+            typecheck_programs.emit_output("before-first-error")
+            raise checker.TypecheckError("first failure")
+        if project.name == "second":
+            started.wait()
+            settled.append("second-finished")
+            raise RuntimeError("later failure")
+        settled.append("third-should-not-run")
+        return 0
+
+    with pytest.raises(checker.TypecheckError, match="first failure"):
+        typecheck_programs.run_disjoint_groups(
+            [(0, first, ("a.py",)), (1, second, ("b.py",)), (2, third, ("c.py",))],
+            {},
+            group_key=lambda project: env_map[project.name],
+            run_item=run_item,
+            max_workers=2,
+        )
+    assert settled == ["second-finished"]
+    assert capsys.readouterr().out.splitlines() == ["before-first-error"]
