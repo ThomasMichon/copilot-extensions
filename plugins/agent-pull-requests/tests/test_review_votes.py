@@ -260,3 +260,37 @@ def test_expanded_verdicts_state_treats_prepared_preview_as_not_admitted() -> No
     assert expanded_verdicts_state(
         _StubStore({**base_row, "selection": {"stage": "prepared"}}), "op-prepared-only", scope, expires_at=100,
     ) == (True, False)
+
+
+def test_adopt_expanded_verdicts_rechecks_lifecycle_custody_before_persisting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store = ReplayStore(tmp_path.resolve(), "existing-owner")
+    store.provision()
+    expires = int(time.time()) + 600
+    store.adopt_review_operations(lifecycle_checkpoint=lambda: None, expires_at=expires)
+
+    custody_lost = False
+    orig_validate = store._validate_owner
+    validate_calls = 0
+
+    def withdraw_during_post_callback_validate(document: dict[str, Any]) -> None:
+        nonlocal custody_lost, validate_calls
+        orig_validate(document)
+        validate_calls += 1
+        # Second validation is the transaction's post-callback validation right before disk write.
+        if validate_calls >= 2:
+            custody_lost = True
+
+    def lifecycle() -> None:
+        if custody_lost:
+            raise RuntimeError("lifecycle custody withdrawn")
+
+    monkeypatch.setattr(store, "_validate_owner", withdraw_during_post_callback_validate)
+    with pytest.raises(RuntimeError, match="lifecycle custody withdrawn"):
+        adopt_expanded_verdicts(store, lifecycle_checkpoint=lifecycle, expires_at=expires)
+
+    reopened = ReplayStore(tmp_path.resolve(), "existing-owner")
+    assert reopened._review_transaction(
+        lambda doc: "review_verdict_version" not in doc, expires_at=expires, persist=False,
+    ) is True

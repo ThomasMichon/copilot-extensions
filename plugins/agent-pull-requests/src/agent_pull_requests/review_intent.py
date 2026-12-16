@@ -55,6 +55,11 @@ def adopt_expanded_verdicts(
     if not callable(lifecycle_checkpoint):
         raise ValueError("actual reader lifecycle checkpoint required")
 
+    def combined_checkpoint() -> None:
+        if checkpoint is not None:
+            checkpoint()
+        lifecycle_checkpoint()
+
     def adopt(document: Document) -> Document:
         lifecycle_checkpoint()
         status = "already_adopted" if "review_verdict_version" in document else "adopted"
@@ -63,7 +68,9 @@ def adopt_expanded_verdicts(
         lifecycle_checkpoint()
         return {"status": status, "verdicts": list(SUPPORTED_VERDICTS)}
 
-    result: Document = store._review_transaction(adopt, expires_at=expires_at, checkpoint=checkpoint)
+    result: Document = store._review_transaction(
+        adopt, expires_at=expires_at, checkpoint=combined_checkpoint,
+    )
     return result
 
 
