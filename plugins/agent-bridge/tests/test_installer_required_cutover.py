@@ -350,6 +350,76 @@ def test_classic_and_cold_update_require_confirmed_serving_activation(
         assert "cleared" in output, output
 
 
+@pytest.mark.parametrize("shell", ["sh", "ps1"])
+@pytest.mark.parametrize("becomes_ready", [True, False])
+def test_cold_start_confirmation_waits_boundedly_for_unready_to_ready(
+    tmp_path: Path, shell: str, becomes_ready: bool,
+) -> None:
+    _shell_executable(shell)
+    counter = tmp_path / "attempts"
+    if shell == "sh":
+        (tmp_path / "bin").mkdir(exist_ok=True)
+        python = tmp_path / "bin" / "python"
+        if os.name == "nt":
+            python.write_text(
+                f"#!/bin/sh\nexec {shlex.quote(Path(sys.executable).as_posix())} \"$@\"\n",
+                encoding="utf-8", newline="\n",
+            )
+        else:
+            python.symlink_to(sys.executable)
+        script = "\n".join([
+            "set -euo pipefail",
+            f"VENV_DIR={shlex.quote(tmp_path.as_posix())}",
+            "export AGENT_BRIDGE_READINESS_WAIT_TIMEOUT=5",
+            "export AGENT_BRIDGE_READINESS_POLL_SECONDS=0.05",
+            '_ok() { echo "$1"; }; _fail() { echo "$1"; }',
+            f"COUNT_FILE={shlex.quote(counter.as_posix())}",
+            "_bridge_cli() {",
+            'n=$(cat "$COUNT_FILE" 2>/dev/null || echo 0)',
+            'n=$((n + 1)); printf "%s" "$n" > "$COUNT_FILE"',
+            (
+                'if (( n >= 3 )); then printf \'{"ok":true,"serving_reconcile":"current","skipped":false}\'; return 0; fi'
+                if becomes_ready else
+                'true'
+            ),
+            'printf \'{"ok":false,"error":"routed daemon health, version or ownership is unverified"}\'; return 1',
+            "}",
+            _function(shell, "_confirm_serving_activation"),
+            "if _confirm_serving_activation 180; then echo accepted; else echo rejected; fi",
+        ])
+    else:
+        script = "\n".join([
+            "Set-StrictMode -Version 2.0",
+            "$ErrorActionPreference = 'Stop'; $LinkPython = 'FakePython'",
+            "$env:AGENT_BRIDGE_READINESS_WAIT_TIMEOUT = '1'",
+            "$env:AGENT_BRIDGE_READINESS_POLL_MS = '50'",
+            "$script:attempts = 0",
+            f"$script:countFile = '{counter}'",
+            "function Write-Ok { param($m) Write-Host $m }; function Write-Warn { param($m) Write-Host $m }",
+            "function FakePython {",
+            "$script:attempts++",
+            "Set-Content -LiteralPath $script:countFile -Value $script:attempts -NoNewline",
+            (
+                "if ($script:attempts -ge 3) { $global:LASTEXITCODE = 0; '{\"ok\":true,\"serving_reconcile\":\"current\",\"skipped\":false}'; return }"
+                if becomes_ready else ""
+            ),
+            "$global:LASTEXITCODE = 1",
+            "'{\"ok\":false,\"error\":\"routed daemon health, version or ownership is unverified\"}'",
+            "}",
+            _function(shell, "Confirm-ServingActivation"),
+            "try { Confirm-ServingActivation -WaitSeconds 180; 'accepted' } catch { Write-Host $_; 'rejected' }",
+        ])
+    result = _run(tmp_path, shell, script)
+    assert result.returncode == 0, result.stdout + result.stderr
+    attempts = int(counter.read_text(encoding="utf-8").strip())
+    if becomes_ready:
+        assert "accepted" in result.stdout.splitlines(), result.stdout + result.stderr
+        assert attempts == 3
+    else:
+        assert "rejected" in result.stdout.splitlines(), result.stdout + result.stderr
+        assert attempts >= 2
+
+
 @pytest.mark.parametrize("strict", [False, True])
 def test_windows_completion_failure_preserves_update_rollback(tmp_path: Path, strict: bool) -> None:
     result = _run(tmp_path, "ps1", _update_script(tmp_path, "ps1", strict, "completion-failed"))

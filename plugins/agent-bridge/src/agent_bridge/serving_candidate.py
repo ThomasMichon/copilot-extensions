@@ -91,10 +91,10 @@ class ServingCandidate:
             or (ready and (
                 body.get("status") != "ok" or body.get("ready") is not True
                 or body.get("draining") is True
+                or parse_protocol_version(body) != self.expected_protocol
             ))
             or not isinstance(version, str)
             or compare_serving_version(version, self.version) != "current"
-            or parse_protocol_version(body) != self.expected_protocol
             or not isinstance(slot, dict) or type(slot.get("pid")) is not int
             or slot["pid"] != pid
             or slot.get("active") != active

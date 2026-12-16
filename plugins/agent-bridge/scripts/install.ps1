@@ -4057,25 +4057,50 @@ function Invoke-ServingRuntimeReconcile {
 }
 
 function Confirm-ServingActivation {
-    $output = & $LinkPython -m agent_bridge deploy --reconcile-serving --probe-serving --json --health-timeout 180 | Out-String
-    $rc = $LASTEXITCODE
-    $confirmed = $false
-    if ($rc -eq 0) {
+    param([int]$WaitSeconds = 0)
+    $timeout = $WaitSeconds
+    if ($WaitSeconds -gt 0 -and (Test-Path Env:AGENT_BRIDGE_READINESS_WAIT_TIMEOUT)) {
+        $timeout = [int]$env:AGENT_BRIDGE_READINESS_WAIT_TIMEOUT
+    }
+    $pollMs = 1000
+    if (Test-Path Env:AGENT_BRIDGE_READINESS_POLL_MS) {
+        $pollMs = [int]$env:AGENT_BRIDGE_READINESS_POLL_MS
+    }
+    $timer = [System.Diagnostics.Stopwatch]::StartNew()
+    $output = ''
+    while ($true) {
+        $output = & $LinkPython -m agent_bridge deploy --reconcile-serving --probe-serving --json --health-timeout 180 | Out-String
+        $rc = $LASTEXITCODE
+        $confirmed = $false
+        $retryable = $false
         try {
             $result = ConvertFrom-Json -InputObject $output -ErrorAction Stop
-            $confirmed = $output.TrimStart().StartsWith('{') -and
-                ($result -is [PSCustomObject]) -and
-                ($result.PSObject.Properties.Name -contains 'ok') -and
-                ($result.ok -is [bool]) -and $result.ok -and
-                (-not ($result.PSObject.Properties.Name -contains 'skipped') -or $result.skipped -ne $true)
+            $isObj = $output.TrimStart().StartsWith('{') -and ($result -is [PSCustomObject])
+            $hasOk = $isObj -and ($result.PSObject.Properties.Name -contains 'ok') -and ($result.ok -is [bool])
+            if ($rc -eq 0 -and $hasOk) {
+                $confirmed = $result.ok -and
+                    (-not ($result.PSObject.Properties.Name -contains 'skipped') -or $result.skipped -ne $true)
+            } elseif ($rc -eq 1 -and $hasOk -and (-not $result.ok)) {
+                $errMsg = if ($result.PSObject.Properties.Name -contains 'error') { [string]$result.error } else { '' }
+                $retryable = -not (
+                    $errMsg.StartsWith('serving protocol version') -or
+                    $errMsg.StartsWith('serving daemon is newer') -or
+                    $errMsg.StartsWith('existing Bridge credential')
+                )
+            }
         } catch {
             Write-Warn "Serving activation probe returned invalid JSON: $_"
         }
+        if ($confirmed) {
+            Write-Ok 'Serving activation confirmed'
+            return
+        }
+        if (-not $retryable -or $timeout -le 0 -or $timer.Elapsed.TotalSeconds -ge $timeout) {
+            break
+        }
+        Start-Sleep -Milliseconds $pollMs
     }
-    if (-not $confirmed) {
-        throw "Update activation was not confirmed: $output`nRuntime selection may already have changed; no fallback restart or garbage collection attempted."
-    }
-    Write-Ok 'Serving activation confirmed'
+    throw "Update activation was not confirmed: $output`nRuntime selection may already have changed; no fallback restart or garbage collection attempted."
 }
 
 function Invoke-RequiredGracefulCutover {
@@ -4378,7 +4403,7 @@ function Invoke-Update {
         else { Invoke-RequiredGracefulCutover -Ordinary }
     } else {
         if (Invoke-UpdateStart -Signature $predecessorSignature) {
-            Confirm-ServingActivation
+            Confirm-ServingActivation -WaitSeconds 180
         }
     }
 

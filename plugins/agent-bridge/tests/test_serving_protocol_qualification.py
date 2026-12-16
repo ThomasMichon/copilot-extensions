@@ -152,5 +152,9 @@ def test_serving_candidate_rejects_mismatched_protocol(
         body["protocol_version"] = protocol
     with pytest.raises(serving_reconcile.ServingReconcileError):
         candidate.verify_health(body)
+    # Identity-verified protocol-rejected workers must still shut down cleanly on rollback.
+    health.return_value = body
+    candidate.terminate()
+    client.shutdown.assert_called_once()
     body["protocol_version"] = HTTP_PROTOCOL_VERSION
     candidate.verify_health(body)

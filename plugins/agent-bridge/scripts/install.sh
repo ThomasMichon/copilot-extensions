@@ -2767,13 +2767,44 @@ _reconcile_serving_runtime() {
 }
 
 _confirm_serving_activation() {
-    local output
-    if output="$(_bridge_cli deploy --reconcile-serving --probe-serving --json \
-            --health-timeout 180 --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}")" &&
-        printf '%s' "$output" | "$VENV_DIR/bin/python" -c 'import json, sys; result = json.load(sys.stdin); sys.exit(0 if isinstance(result, dict) and result.get("ok") is True and result.get("skipped") is not True else 1)'; then
-        _ok "Serving activation confirmed"
-        return 0
+    local wait_seconds="${1:-0}"
+    if (( wait_seconds > 0 )) && [[ -n "${AGENT_BRIDGE_READINESS_WAIT_TIMEOUT:-}" ]]; then
+        wait_seconds="$AGENT_BRIDGE_READINESS_WAIT_TIMEOUT"
     fi
+    local poll="${AGENT_BRIDGE_READINESS_POLL_SECONDS:-1}"
+    local deadline=$(( SECONDS + wait_seconds ))
+    local output="" rc=0 decision=1
+    while true; do
+        rc=0
+        output="$(_bridge_cli deploy --reconcile-serving --probe-serving --json \
+            --health-timeout 180 --drain-timeout "${AGENT_BRIDGE_DRAIN_TIMEOUT:-300}")" || rc=$?
+        decision=0
+        printf '%s' "$output" | "$VENV_DIR/bin/python" -c '
+import json, sys
+rc = int(sys.argv[1])
+try:
+    result = json.load(sys.stdin)
+except Exception:
+    sys.exit(1)
+if not isinstance(result, dict) or type(result.get("ok")) is not bool:
+    sys.exit(1)
+if rc == 0 and result["ok"] is True and result.get("skipped") is not True:
+    sys.exit(0)
+if rc == 1 and result["ok"] is False:
+    err = str(result.get("error") or "")
+    if not err.startswith(("serving protocol version", "serving daemon is newer", "existing Bridge credential")):
+        sys.exit(2)
+sys.exit(1)
+' "$rc" || decision=$?
+        if (( decision == 0 )); then
+            _ok "Serving activation confirmed"
+            return 0
+        fi
+        if (( decision != 2 || wait_seconds <= 0 || SECONDS >= deadline )); then
+            break
+        fi
+        sleep "$poll"
+    done
     _fail "Update activation was not confirmed: $output"
     _fail "Runtime selection may already have changed; no fallback restart or garbage collection attempted."
     return 1
@@ -3025,7 +3056,7 @@ do_update() {
         fi
     else
         if _update_lifecycle_start "$predecessor_signature" "Starting service..."; then
-            _confirm_serving_activation || return 1
+            _confirm_serving_activation 180 || return 1
         elif [[ "${_UPDATE_START_SKIPPED:-0}" -ne 1 ]]; then
             return 1
         fi
