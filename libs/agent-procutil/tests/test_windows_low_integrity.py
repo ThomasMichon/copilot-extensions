@@ -11,13 +11,14 @@ import sys
 from ctypes import wintypes
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
 
 import agent_procutil as pu
 from agent_procutil import _windows_low_integrity as wli
+from agent_procutil import _windows_low_integrity_io as wli_io
 
 _CTYPES: Any = ctypes
 
@@ -185,7 +186,7 @@ def test_windows_low_integrity_child_enforces_token_no_write_up_and_job_custody(
                 proc.communicate(b"hello-low-integrity"), timeout=20,
             )
             assert proc.returncode == 0, err.decode(errors="replace")
-            return json.loads(out.decode("utf-8"))
+            return cast(dict[str, object], json.loads(out.decode("utf-8")))
         finally:
             job.close()
 
@@ -262,3 +263,160 @@ def test_windows_low_integrity_rejects_breakaway_flag() -> None:
             low_integrity=True,
             creationflags=0x01000000,
         ))
+
+
+@pytest.mark.parametrize("bad_limit", [0, -1, -64, False])
+def test_low_integrity_validates_limit_before_spawning(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, bad_limit: Any,
+) -> None:
+    spawned: list[object] = []
+    marker = tmp_path / "must-not-exist"
+    monkeypatch.setattr(pu, "_is_windows", lambda: True)
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(
+        wli, "_spawn_low_integrity_sync", lambda *a, **kw: spawned.append((a, kw)),
+    )
+    with pytest.raises(ValueError, match="positive integer"):
+        asyncio.run(pu.spawn_in_kill_on_close_job(
+            sys.executable, "-c",
+            "from pathlib import Path; import sys; Path(sys.argv[1]).touch()",
+            str(marker),
+            stdout=asyncio.subprocess.PIPE,
+            limit=bad_limit,
+            low_integrity=True,
+        ))
+    assert not spawned
+    assert not marker.exists()
+
+
+def test_pipe_reader_pauses_when_consumer_stalls_and_resumes_cleanly() -> None:
+    limit = 4096
+    payload = (b"0123456789abcdef" * 256) * 64  # 256 KiB >> 2 * limit
+
+    async def exercise() -> bytes:
+        loop = asyncio.get_running_loop()
+        read_fd, write_fd = os.pipe()
+        reader, transport = wli_io._start_pipe_reader(read_fd, loop, limit=limit)
+
+        def _producer() -> None:
+            try:
+                view = memoryview(payload)
+                offset = 0
+                while offset < len(view):
+                    written = os.write(write_fd, view[offset : offset + 4096])
+                    offset += written
+            finally:
+                os.close(write_fd)
+
+        import threading
+
+        writer_thread = threading.Thread(target=_producer, daemon=True)
+        writer_thread.start()
+        try:
+            # Wait until flow control pauses the reader before consuming anything.
+            for _ in range(200):
+                if not transport.is_reading():
+                    break
+                await asyncio.sleep(0.01)
+            assert not transport.is_reading()
+            # Give the producer a moment to verify paused reader stays bounded.
+            await asyncio.sleep(0.05)
+            assert not transport.is_reading()
+            # Drain all bytes and confirm resumption delivers the exact payload.
+            received = bytearray()
+            while True:
+                chunk = await asyncio.wait_for(reader.read(limit), timeout=10)
+                if not chunk:
+                    break
+                received.extend(chunk)
+            return bytes(received)
+        finally:
+            transport.close()
+            writer_thread.join(timeout=5)
+
+    assert asyncio.run(exercise()) == payload
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows low-integrity stream inheritance")
+def test_windows_low_integrity_none_inherits_redirected_streams_while_devnull_discards() -> None:
+    source_root = str(Path(pu.__file__).resolve().parent.parent)
+    parent_script = (
+        "import asyncio, sys\n"
+        "sys.path.insert(0, sys.argv[1])\n"
+        "import agent_procutil as pu\n"
+        "mode = sys.argv[2]\n"
+        "child_code = (\n"
+        "    'import sys; data = sys.stdin.read(); '\n"
+        "    'sys.stdout.write(\"OUT:\" + data); sys.stdout.flush(); '\n"
+        "    'sys.stderr.write(\"ERR:\" + data); sys.stderr.flush()'\n"
+        ")\n"
+        "async def main():\n"
+        "    if mode == 'inherit':\n"
+        "        proc, job = await pu.spawn_in_kill_on_close_job(\n"
+        "            sys.executable, '-c', child_code,\n"
+        "            low_integrity=True, **pu.no_window_kwargs(),\n"
+        "        )\n"
+        "    else:\n"
+        "        proc, job = await pu.spawn_in_kill_on_close_job(\n"
+        "            sys.executable, '-c', child_code,\n"
+        "            stdin=asyncio.subprocess.DEVNULL,\n"
+        "            stdout=asyncio.subprocess.DEVNULL,\n"
+        "            stderr=asyncio.subprocess.DEVNULL,\n"
+        "            low_integrity=True, **pu.no_window_kwargs(),\n"
+        "        )\n"
+        "    try:\n"
+        "        return await asyncio.wait_for(proc.wait(), timeout=15)\n"
+        "    finally:\n"
+        "        if job is not None:\n"
+        "            job.close()\n"
+        "raise SystemExit(asyncio.run(main()))\n"
+    )
+    inherited = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", parent_script, source_root, "inherit"],
+        input="inherited-payload",
+        capture_output=True, text=True, timeout=20, check=True,
+        **pu.no_window_kwargs(),
+    )
+    assert inherited.stdout == "OUT:inherited-payload"
+    assert inherited.stderr == "ERR:inherited-payload"
+
+    discarded = subprocess.run(  # noqa: S603
+        [sys.executable, "-c", parent_script, source_root, "devnull"],
+        input="discarded-payload",
+        capture_output=True, text=True, timeout=20, check=True,
+        **pu.no_window_kwargs(),
+    )
+    assert discarded.stdout == ""
+    assert discarded.stderr == ""
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows low-integrity stdin shutdown")
+def test_windows_low_integrity_early_exit_stops_idle_stdin_worker_and_closes_fd() -> None:
+    async def exercise() -> None:
+        proc, job = await pu.spawn_in_kill_on_close_job(
+            sys.executable, "-c", "pass",
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            low_integrity=True,
+            **pu.no_window_kwargs(),
+        )
+        assert job is not None
+        assert proc.stdin is not None
+        writer = cast(wli_io._AsyncPipeWriter, proc.stdin)
+        try:
+            code = await asyncio.wait_for(proc.wait(), timeout=15)
+            assert code == 0
+            writer._thread.join(timeout=3.0)
+            assert not writer._thread.is_alive()
+            assert writer._fd is None
+            assert writer.is_closing()
+            writer.write(b"after-exit")
+            with pytest.raises(BrokenPipeError):
+                await asyncio.wait_for(writer.drain(), timeout=2.0)
+            await asyncio.wait_for(writer.wait_closed(), timeout=2.0)
+        finally:
+            job.close()
+
+    asyncio.run(exercise())
+

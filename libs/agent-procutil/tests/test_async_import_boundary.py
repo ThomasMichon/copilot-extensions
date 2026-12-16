@@ -18,7 +18,7 @@ import pytest
 import agent_procutil as pu
 
 
-def test_fresh_synchronous_import_does_not_load_asyncio():
+def test_fresh_synchronous_import_does_not_load_asyncio() -> None:
     source = Path(pu.__file__).resolve().parent.parent
     code = """
 import json
@@ -38,6 +38,7 @@ assert 'asyncio' in dir(pu)
 assert not any(n == 'asyncio' or n.startswith('asyncio.') for n in sys.modules)
 assert 'agent_procutil._async' not in sys.modules
 assert 'agent_procutil._windows_low_integrity' not in sys.modules
+assert 'agent_procutil._windows_low_integrity_io' not in sys.modules
 print(json.dumps({'asyncio_loaded': False, 'exports_discoverable': True}))
 """
     result = subprocess.run(
@@ -50,7 +51,7 @@ print(json.dumps({'asyncio_loaded': False, 'exports_discoverable': True}))
     }
 
 
-def test_async_export_reflection_and_identity():
+def test_async_export_reflection_and_identity() -> None:
     helper = pu.spawn_in_kill_on_close_job
     assert helper is pu.spawn_in_kill_on_close_job
     assert inspect.iscoroutinefunction(helper)
@@ -68,7 +69,7 @@ def test_async_export_reflection_and_identity():
     assert get_type_hints(helper, vars(pu)) == expected
     assert pickle.loads(pickle.dumps(helper)) is helper
     assert pu.asyncio is asyncio
-    namespace = {}
+    namespace: dict[str, Any] = {}
     exec("from agent_procutil import *", namespace)
     assert namespace["spawn_in_kill_on_close_job"] is helper
     assert namespace["JobHandle"] is pu.JobHandle
@@ -76,7 +77,9 @@ def test_async_export_reflection_and_identity():
         getattr(pu, "not_an_export")
 
 
-def test_async_export_retains_module_replacement_seam(monkeypatch):
+def test_async_export_retains_module_replacement_seam(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     process = Mock(pid=123)
     spawn = AsyncMock(return_value=process)
     monkeypatch.setattr(pu, "asyncio", SimpleNamespace(create_subprocess_exec=spawn))
@@ -86,20 +89,26 @@ def test_async_export_retains_module_replacement_seam(monkeypatch):
     spawn.assert_awaited_once_with("fixture", stdin=17)
 
 
-def test_async_export_retains_job_class_and_parent_patch_seams(monkeypatch):
-    calls = []
+def test_async_export_retains_job_class_and_parent_patch_seams(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[tuple[str, int]] = []
     process = Mock(pid=123)
     spawn = AsyncMock(return_value=process)
     job = pu.JobHandle(42)
     monkeypatch.setattr(pu, "asyncio", SimpleNamespace(create_subprocess_exec=spawn))
     monkeypatch.setattr(pu, "_is_windows", lambda: True)
-    monkeypatch.setattr(
-        pu, "_assign_suspended_to_kill_on_close_job",
-        lambda pid, **kw: calls.append(("assign", pid)) or job,
-    )
-    monkeypatch.setattr(
-        pu, "_resume_suspended_process", lambda pid: calls.append(("resume", pid)) or True,
-    )
+
+    def _assign(pid: int, **_kw: Any) -> pu.JobHandle:
+        calls.append(("assign", pid))
+        return job
+
+    def _resume(pid: int) -> bool:
+        calls.append(("resume", pid))
+        return True
+
+    monkeypatch.setattr(pu, "_assign_suspended_to_kill_on_close_job", _assign)
+    monkeypatch.setattr(pu, "_resume_suspended_process", _resume)
     result, actual_job = asyncio.run(pu.spawn_in_kill_on_close_job("fixture", creationflags=7))
     assert result is process and actual_job is job
     assert type(actual_job) is pu.JobHandle

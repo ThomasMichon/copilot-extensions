@@ -12,12 +12,9 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import os
-import signal
 import subprocess
 import sys
-import threading
-from collections import deque
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import ExitStack
 from ctypes import wintypes
 from dataclasses import dataclass
@@ -26,6 +23,7 @@ from typing import Any, cast
 
 from . import JobHandle, _build_job_extended_limit_info, _configure_job_api, _job_scopes
 from ._windows_caller_owned import _environment_block, _ProcessInfo, _StartupInfoEx
+from ._windows_low_integrity_io import AsyncLowIntegrityProcess
 
 _CTYPES: Any = ctypes
 _OS: Any = os
@@ -33,6 +31,10 @@ _OS: Any = os
 LOW_INTEGRITY_SID = "S-1-16-4096"
 LOW_INTEGRITY_RID = 0x1000
 _SYSTEM_SID = "S-1-5-18"
+_STD_HANDLES = (0xFFFFFFF6, 0xFFFFFFF5, 0xFFFFFFF4)
+_INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+_DUPLICATE_SAME_ACCESS = 0x00000002
+_ERROR_INVALID_HANDLE = 6
 
 _TOKEN_ASSIGN_PRIMARY = 0x0001
 _TOKEN_DUPLICATE = 0x0002
@@ -127,6 +129,14 @@ def _win32() -> tuple[Any, Any]:
     _configure_job_api(kernel)
     kernel_sigs: dict[str, tuple[list[Any], Any]] = {
         "GetCurrentProcess": ([], wintypes.HANDLE),
+        "GetStdHandle": ([wintypes.DWORD], wintypes.HANDLE),
+        "DuplicateHandle": (
+            [
+                wintypes.HANDLE, wintypes.HANDLE, wintypes.HANDLE,
+                ctypes.POINTER(wintypes.HANDLE), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD,
+            ],
+            wintypes.BOOL,
+        ),
         "CloseHandle": ([wintypes.HANDLE], wintypes.BOOL),
         "LocalFree": ([wintypes.LPVOID], wintypes.LPVOID),
         "InitializeProcThreadAttributeList": (
@@ -365,334 +375,37 @@ def create_low_integrity_token(
         kernel.CloseHandle(caller)
 
 
-class _AsyncPipeTransport:
-    """Minimal transport shim matching ``StreamWriter.transport`` teardown hooks."""
-
-    def __init__(self, writer: _AsyncPipeWriter) -> None:
-        self._writer = writer
-
-    def close(self) -> None:
-        self._writer.close()
-
-    def abort(self) -> None:
-        self._writer._abort()
-
-    def is_closing(self) -> bool:
-        return self._writer.is_closing()
+def _open_devnull_handle(
+    index: int, child_resources: ExitStack, msvcrt_mod: Any,
+) -> int:
+    mode = (os.O_RDONLY if index == 0 else os.O_WRONLY) | getattr(os, "O_BINARY", 0)
+    child_fd = os.open(os.devnull, mode)
+    child_resources.callback(os.close, child_fd)
+    handle = int(msvcrt_mod.get_osfhandle(child_fd))
+    _OS.set_handle_inheritable(handle, True)
+    return handle
 
 
-class _AsyncPipeWriter:
-    """Thread-backed async writer for a native OS pipe file descriptor."""
-
-    def __init__(self, fd: int, loop: asyncio.AbstractEventLoop) -> None:
-        self._fd: int | None = fd
-        self._loop = loop
-        self._lock = threading.Lock()
-        self._condition = threading.Condition(self._lock)
-        self._queue: deque[bytes | None] = deque()
-        self._closing = False
-        self._closed = False
-        self._aborted = False
-        self._error: OSError | None = None
-        self._drain_waiters: list[asyncio.Future[None]] = []
-        self._closed_waiters: list[asyncio.Future[None]] = []
-        self.transport = _AsyncPipeTransport(self)
-        self._thread = threading.Thread(
-            target=self._run, name="agent-procutil-low-stdin", daemon=True,
-        )
-        self._thread.start()
-
-    def _notify_waiters(
-        self, waiters: list[asyncio.Future[None]], error: OSError | None,
-    ) -> None:
-        for future in waiters:
-            def _resolve(fut: asyncio.Future[None] = future, err: OSError | None = error) -> None:
-                if not fut.done():
-                    if err is not None:
-                        fut.set_exception(err)
-                    else:
-                        fut.set_result(None)
-
-            try:
-                self._loop.call_soon_threadsafe(_resolve)
-            except RuntimeError:
-                pass
-
-    def _close_fd(self) -> None:
-        with self._lock:
-            fd, self._fd = self._fd, None
-        if fd is not None:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-
-    def _run(self) -> None:
-        try:
-            while True:
-                with self._condition:
-                    while not self._queue and not self._aborted:
-                        self._condition.wait()
-                    if self._aborted:
-                        break
-                    chunk = self._queue.popleft()
-                if chunk is None:
-                    break
-                fd = self._fd
-                if fd is None:
-                    break
-                view = memoryview(chunk)
-                try:
-                    while view:
-                        written = os.write(fd, view)
-                        if written <= 0:
-                            raise BrokenPipeError("pipe closed during write")
-                        view = view[written:]
-                except OSError as exc:
-                    with self._lock:
-                        self._error = exc
-                        self._closing = True
-                        waiters = list(self._drain_waiters)
-                        self._drain_waiters.clear()
-                    self._notify_waiters(waiters, exc)
-                    break
-                with self._lock:
-                    if not self._queue:
-                        waiters = list(self._drain_waiters)
-                        self._drain_waiters.clear()
-                    else:
-                        waiters = []
-                if waiters:
-                    self._notify_waiters(waiters, None)
-        finally:
-            self._close_fd()
-            with self._lock:
-                self._closing = True
-                self._closed = True
-                drain_waiters = list(self._drain_waiters)
-                self._drain_waiters.clear()
-                closed_waiters = list(self._closed_waiters)
-                self._closed_waiters.clear()
-                error = self._error
-            self._notify_waiters(drain_waiters, error)
-            self._notify_waiters(closed_waiters, None)
-
-    def write(self, data: bytes | bytearray | memoryview) -> None:
-        raw = bytes(data)
-        if not raw:
-            return
-        with self._condition:
-            if self._closing or self._closed:
-                return
-            self._queue.append(raw)
-            self._condition.notify()
-
-    def writelines(self, lines: Iterable[bytes | bytearray | memoryview]) -> None:
-        for line in lines:
-            self.write(line)
-
-    def can_write_eof(self) -> bool:
-        return True
-
-    def write_eof(self) -> None:
-        self.close()
-
-    def is_closing(self) -> bool:
-        with self._lock:
-            return self._closing or self._closed
-
-    def close(self) -> None:
-        with self._condition:
-            if self._closing:
-                return
-            self._closing = True
-            self._queue.append(None)
-            self._condition.notify()
-
-    def _abort(self) -> None:
-        with self._condition:
-            self._closing = True
-            self._aborted = True
-            self._queue.clear()
-            self._condition.notify()
-        self._close_fd()
-
-    async def drain(self) -> None:
-        with self._lock:
-            if self._error is not None:
-                raise self._error
-            if not self._queue or self._closed:
-                return
-            future: asyncio.Future[None] = self._loop.create_future()
-            self._drain_waiters.append(future)
-        await future
-
-    async def wait_closed(self) -> None:
-        with self._lock:
-            if self._closed:
-                return
-            future: asyncio.Future[None] = self._loop.create_future()
-            self._closed_waiters.append(future)
-        await future
-
-
-def _start_pipe_reader(
-    fd: int, loop: asyncio.AbstractEventLoop, *, limit: int,
-) -> asyncio.StreamReader:
-    reader = asyncio.StreamReader(limit=limit, loop=loop)
-
-    def _pump() -> None:
-        try:
-            while True:
-                try:
-                    chunk = os.read(fd, 65536)
-                except OSError:
-                    break
-                if not chunk:
-                    break
-                try:
-                    loop.call_soon_threadsafe(reader.feed_data, chunk)
-                except RuntimeError:
-                    break
-        finally:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
-            try:
-                loop.call_soon_threadsafe(reader.feed_eof)
-            except RuntimeError:
-                pass
-
-    threading.Thread(target=_pump, name="agent-procutil-low-pipe", daemon=True).start()
-    return reader
-
-
-class _ProcessCloseShim:
-    def __init__(self, process: AsyncLowIntegrityProcess) -> None:
-        self._process = process
-
-    def close(self) -> None:
-        if self._process.stdin is not None:
-            self._process.stdin._abort()
-
-
-class AsyncLowIntegrityProcess:
-    """``asyncio.subprocess.Process``-compatible handle for a low-integrity child."""
-
-    def __init__(
-        self,
-        process_handle: int,
-        pid: int,
-        loop: asyncio.AbstractEventLoop,
-        *,
-        stdin_fd: int | None,
-        stdout_fd: int | None,
-        stderr_fd: int | None,
-        limit: int = 65536,
-    ) -> None:
-        self._handle_lock = threading.Lock()
-        self._process_handle: int | None = process_handle
-        self.pid = pid
-        self.returncode: int | None = None
-        self._loop = loop
-        self._exit_future: asyncio.Future[int] = loop.create_future()
-        self.stdin: _AsyncPipeWriter | None = (
-            _AsyncPipeWriter(stdin_fd, loop) if stdin_fd is not None else None
-        )
-        self.stdout: asyncio.StreamReader | None = (
-            _start_pipe_reader(stdout_fd, loop, limit=limit) if stdout_fd is not None else None
-        )
-        self.stderr: asyncio.StreamReader | None = (
-            _start_pipe_reader(stderr_fd, loop, limit=limit) if stderr_fd is not None else None
-        )
-        self._transport = _ProcessCloseShim(self)
-        threading.Thread(
-            target=self._wait_native, name="agent-procutil-low-wait", daemon=True,
-        ).start()
-
-    def _wait_native(self) -> None:
-        kernel, _ = _win32()
-        handle = self._process_handle
-        code = wintypes.DWORD(1)
-        try:
-            if handle:
-                kernel.WaitForSingleObject(handle, _INFINITE)
-                kernel.GetExitCodeProcess(handle, ctypes.byref(code))
-        finally:
-            with self._handle_lock:
-                closing, self._process_handle = self._process_handle, None
-                self.returncode = int(code.value)
-            if closing:
-                kernel.CloseHandle(closing)
-
-            def _complete(exit_code: int = int(code.value)) -> None:
-                if not self._exit_future.done():
-                    self._exit_future.set_result(exit_code)
-
-            try:
-                self._loop.call_soon_threadsafe(_complete)
-            except RuntimeError:
-                pass
-
-    async def wait(self) -> int:
-        if self.returncode is not None:
-            return self.returncode
-        return await asyncio.shield(self._exit_future)
-
-    def _terminate_native(self) -> None:
-        kernel, _ = _win32()
-        with self._handle_lock:
-            if self.returncode is not None or self._process_handle is None:
-                raise ProcessLookupError("process has already exited")
-            if kernel.TerminateProcess(self._process_handle, 1):
-                return
-            error = _CTYPES.get_last_error()
-            code = wintypes.DWORD()
-            if (
-                kernel.GetExitCodeProcess(self._process_handle, ctypes.byref(code))
-                and code.value != _STILL_ACTIVE
-            ):
-                raise ProcessLookupError("process has already exited")
-            raise _win_error(error)
-
-    def terminate(self) -> None:
-        self._terminate_native()
-
-    def kill(self) -> None:
-        self._terminate_native()
-
-    def send_signal(self, sig: int) -> None:
-        if sig == signal.SIGTERM:
-            self.terminate()
-            return
-        raise ValueError(f"unsupported signal on Windows low-integrity process: {sig}")
-
-    async def communicate(
-        self, input: bytes | bytearray | memoryview | None = None,  # noqa: A002
-    ) -> tuple[bytes, bytes]:
-        async def _feed_stdin() -> None:
-            if self.stdin is None:
-                return
-            try:
-                if input is not None:
-                    self.stdin.write(input)
-                    await self.stdin.drain()
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            finally:
-                self.stdin.close()
-                await self.stdin.wait_closed()
-
-        async def _read(stream: asyncio.StreamReader | None) -> bytes | None:
-            if stream is None:
-                return None
-            return await stream.read()
-
-        _, out, err, _ = await asyncio.gather(
-            _feed_stdin(), _read(self.stdout), _read(self.stderr), self.wait(),
-        )
-        return cast(tuple[bytes, bytes], (out, err))
+def _inherit_std_handle(
+    index: int, kernel: Any, child_resources: ExitStack, msvcrt_mod: Any,
+) -> int:
+    std_handle = kernel.GetStdHandle(_STD_HANDLES[index])
+    if not std_handle or std_handle == _INVALID_HANDLE_VALUE:
+        return _open_devnull_handle(index, child_resources, msvcrt_mod)
+    current = kernel.GetCurrentProcess()
+    dup = wintypes.HANDLE()
+    if not kernel.DuplicateHandle(
+        current, std_handle, current, ctypes.byref(dup), 0, True, _DUPLICATE_SAME_ACCESS,
+    ):
+        error = _CTYPES.get_last_error()
+        if error == _ERROR_INVALID_HANDLE:
+            return _open_devnull_handle(index, child_resources, msvcrt_mod)
+        raise _win_error(error)
+    if dup.value is None:
+        raise _win_error()
+    dup_value = int(dup.value)
+    child_resources.callback(kernel.CloseHandle, dup_value)
+    return dup_value
 
 
 def _spawn_low_integrity_sync(
@@ -749,7 +462,7 @@ def _spawn_low_integrity_sync(
             raise ValueError("native child working directory must be NUL-free text")
 
         with ExitStack() as child_resources:
-            child_fds: list[int] = []
+            stdio: list[int] = []
             specs = (stdin, stdout, stderr)
             for index, spec in enumerate(specs):
                 if spec == subprocess.PIPE:
@@ -759,21 +472,22 @@ def _spawn_low_integrity_sync(
                     )
                     child_resources.callback(os.close, child_fd)
                     parent_fds[index] = parent_fd
+                    handle = int(msvcrt_mod.get_osfhandle(child_fd))
+                    _OS.set_handle_inheritable(handle, True)
                 elif index == 2 and spec == subprocess.STDOUT:
-                    child_fd = child_fds[1]
-                elif spec not in (subprocess.DEVNULL, None):
+                    handle = stdio[1]
+                elif spec == subprocess.DEVNULL:
+                    handle = _open_devnull_handle(index, child_resources, msvcrt_mod)
+                elif spec is None:
+                    handle = _inherit_std_handle(index, kernel, child_resources, msvcrt_mod)
+                else:
                     raw = spec if isinstance(spec, int) else spec.fileno()
                     child_fd = os.dup(raw)
                     child_resources.callback(os.close, child_fd)
-                else:
-                    mode = (os.O_RDONLY if index == 0 else os.O_WRONLY) | getattr(
-                        os, "O_BINARY", 0,
-                    )
-                    child_fd = os.open(os.devnull, mode)
-                    child_resources.callback(os.close, child_fd)
-                child_fds.append(child_fd)
+                    handle = int(msvcrt_mod.get_osfhandle(child_fd))
+                    _OS.set_handle_inheritable(handle, True)
+                stdio.append(handle)
 
-            stdio = [msvcrt_mod.get_osfhandle(fd) for fd in child_fds]
             inherited = list(dict.fromkeys(stdio))
             handles_arr = (wintypes.HANDLE * len(inherited))(*inherited)
             jobs_arr = (wintypes.HANDLE * 1)(job_handle_raw)
@@ -813,9 +527,6 @@ def _spawn_low_integrity_sync(
                 first = argv_list[0]
                 is_abs_exe = os.path.isabs(first) and bool(os.path.splitext(first)[1])
                 application = first if is_abs_exe else None
-
-            for fd in child_fds:
-                _OS.set_handle_inheritable(msvcrt_mod.get_osfhandle(fd), True)
 
             base_flags = int(creationflags)
             has_window_mode = bool(base_flags & (_DETACHED_PROCESS | _CREATE_NO_WINDOW))
@@ -901,6 +612,8 @@ async def spawn_async(
     if extra:
         unsupported = ", ".join(sorted(extra))
         raise TypeError(f"unsupported kwargs for low_integrity spawn: {unsupported}")
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("limit must be a positive integer")
     loop = asyncio.get_running_loop()
     process_handle, pid, (stdin_fd, stdout_fd, stderr_fd), job = _spawn_low_integrity_sync(
         args,
@@ -913,13 +626,29 @@ async def spawn_async(
         creationflags=creationflags,
         require_interactive_non_elevated=require_interactive_non_elevated,
     )
-    proc = AsyncLowIntegrityProcess(
-        process_handle,
-        pid,
-        loop,
-        stdin_fd=stdin_fd,
-        stdout_fd=stdout_fd,
-        stderr_fd=stderr_fd,
-        limit=limit,
-    )
+    try:
+        proc = AsyncLowIntegrityProcess(
+            process_handle,
+            pid,
+            loop,
+            stdin_fd=stdin_fd,
+            stdout_fd=stdout_fd,
+            stderr_fd=stderr_fd,
+            win32_provider=_win32,
+            win_error=_win_error,
+            limit=limit,
+        )
+    except BaseException:
+        kernel, _ = _win32()
+        kernel.TerminateProcess(process_handle, 1)
+        kernel.WaitForSingleObject(process_handle, 5000)
+        kernel.CloseHandle(process_handle)
+        for fd in (stdin_fd, stdout_fd, stderr_fd):
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+        job.close()
+        raise
     return cast(asyncio.subprocess.Process, proc), job
