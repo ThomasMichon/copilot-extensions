@@ -35,6 +35,7 @@ from agent_pull_requests.repository_stale_reminders import (
     MARKER_PROTOCOL,
     PROTOCOL as STALE_PROTOCOL,
     StaleReminderPolicy,
+    adopt as adopt_stale_reminders,
     existing_milestones_for_review,
     filter_non_echo_comments,
     find_comment_for_milestone,
@@ -43,6 +44,7 @@ from agent_pull_requests.repository_stale_reminders import (
     parse_markers,
     parse_thresholds,
     render_stale_reminder_comment,
+    retire as retire_stale_reminders,
     sanitize_mentions,
 )
 from agent_pull_requests.repository_subscriptions import RepositorySubscriptions, contract
@@ -713,15 +715,30 @@ def test_review_hardening_not_before_truncation_authority_ado_and_bot_shadowing(
     assert 40 in due_by_pr and due_by_pr[40]["waiting_review_id"] == "700"
     assert due_by_pr[40]["action"] == "re_request_review"
     first_conflict_id = due_by_pr[41]["waiting_review_id"]
-    assert first_conflict_id.startswith("conflict:")
+    first_conflict_since = due_by_pr[41]["waiting_since"]
+    assert first_conflict_id.startswith(f"conflict:{head1[:12]}:")
 
-    # New base commit introduces a recurring conflict on same head1 -> deterministic new token!
+    # Base-only update while conflict remains unresolved preserves waiting_since and identity!
+    now_box[0] += 3600
+    _observe_prs(
+        projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "base_sha": "d" * 40, "mergeable": False}],
+        now=int(now_box[0]),
+    )
+    res_base_only = subs.execute(
+        identity.key, "c", "stale-reminders", {"thresholds": ["1d"]},
+        expires_at=int(now_box[0]) + 1000,
+    )
+    row_base_only = {row["pr"]: row for row in res_base_only["due"]}[41]
+    assert row_base_only["waiting_since"] == first_conflict_since
+    assert row_base_only["waiting_review_id"] == first_conflict_id
+
+    # Resolving conflict (mergeable=True) and re-introducing it on a later day starts a new period!
     now_box[0] += 10
     _observe_prs(
         projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "base_sha": "e" * 40, "mergeable": True}],
         now=int(now_box[0]),
     )
-    now_box[0] += 10
+    now_box[0] += 86_400
     _observe_prs(
         projection, identity, [{"pr": 41, "author": "bob", "head_sha": head1, "base_sha": "f" * 40, "mergeable": False}],
         now=int(now_box[0]),
@@ -735,9 +752,9 @@ def test_review_hardening_not_before_truncation_authority_ado_and_bot_shadowing(
         identity.key, "c", "stale-reminders", {"thresholds": ["1d"]},
         expires_at=int(now_box[0]) + 1000,
     )
-    second_conflict_id = {row["pr"]: row for row in res2["due"]}[41]["waiting_review_id"]
-    assert second_conflict_id != first_conflict_id
-    assert second_conflict_id == f"conflict:{head1[:12]}:{'f' * 12}"
+    second_conflict = {row["pr"]: row for row in res2["due"]}[41]
+    assert second_conflict["waiting_review_id"] != first_conflict_id
+    assert second_conflict["waiting_since"] > first_conflict_since
 
 
 def test_storage_compatibility_adoption_rollback_trickle_deadline_and_expiry_ledger(
@@ -787,8 +804,8 @@ def test_storage_compatibility_adoption_rollback_trickle_deadline_and_expiry_led
         repository_activity=True,
         repository_stale_reminders=True,
     )
-    assert new_store.adopt_repository_stale_reminders(
-        lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
+    assert adopt_stale_reminders(
+        new_store, lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
     )["status"] == "adopted"
     with pytest.raises(ReplayStoreInvalid, match="stale-reminders"):
         RepositoryProjection(legacy_store, (identity,)).query(identity.key, expires_at=int(now_box[0]) + 1000)
@@ -806,8 +823,8 @@ def test_storage_compatibility_adoption_rollback_trickle_deadline_and_expiry_led
 
     # Rollback refuses while the active subscriber protects the unacknowledged reminder event.
     with pytest.raises(RepositoryBackpressure, match="unacknowledged stale_reminder_due"):
-        new_store.retire_repository_stale_reminders(
-            lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
+        retire_stale_reminders(
+            new_store, lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
         )
 
     # After subscriber delivers & acknowledges, rollback succeeds and legacy reader reads cleanly!
@@ -820,8 +837,8 @@ def test_storage_compatibility_adoption_rollback_trickle_deadline_and_expiry_led
         {"registration_id": sub["registration_id"], "event_id": evs[-1]["event_id"]},
         expires_at=int(now_box[0]) + 1000,
     )
-    retired = new_store.retire_repository_stale_reminders(
-        lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
+    retired = retire_stale_reminders(
+        new_store, lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
     )
     assert retired == {"status": "retired", "removed_events": 1}
     assert RepositoryProjection(legacy_store, (identity,)).query(
@@ -862,8 +879,8 @@ def test_storage_compatibility_adoption_rollback_trickle_deadline_and_expiry_led
         trickle_client.list_comments(identity, 50)
 
     # 3. Completed comment delivery is persisted to ledger even if emit_stale_reminder expires.
-    assert new_store.adopt_repository_stale_reminders(
-        lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
+    assert adopt_stale_reminders(
+        new_store, lifecycle_checkpoint=lambda: None, expires_at=int(now_box[0]) + 1000,
     )["status"] == "adopted"
     (tmp_path / "stale-reminders.json").unlink(missing_ok=True)
     live_cfg = StaleReminderTargetConfig(
@@ -916,6 +933,16 @@ def test_watch_service_reminder_worker_isolation_non_overlap_and_timed_out_drain
     monkeypatch.setattr(watch_service, "ServiceConnector", _FakeConnector)
     monkeypatch.setattr(repository_native, "qualify", lambda *_a, **_kw: None)
 
+    # Start WatchService directly on an existing activity-only state root (no stale_reminders_version).
+    activity_only_store = ReplayStore(
+        tmp_path.resolve(),
+        "test",
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+        repository_stale_reminders=False,
+    )
+    activity_only_store.provision()
     store = ReplayStore(
         tmp_path.resolve(),
         "test",
@@ -924,7 +951,6 @@ def test_watch_service_reminder_worker_isolation_non_overlap_and_timed_out_drain
         repository_activity=True,
         repository_stale_reminders=True,
     )
-    store.provision()
     identity = RepositoryIdentity("test", "github", "https://github.com", "reader", "owner/repo")
     scope = ConsumerScope("consumer-a", identity.key, identity.repo)
     native_cfg = tmp_path / "native.yaml"
@@ -1015,3 +1041,64 @@ def test_watch_service_reminder_worker_isolation_non_overlap_and_timed_out_drain
             pass
 
     asyncio.run(scenario())
+
+
+def test_recheck_skips_closed_pr_during_comment_fetch_and_backoff_holds_on_unemitted(
+    tmp_path: Path,
+) -> None:
+    base = 1_765_000_000
+    now_box = [float(base + 2 * 86_400)]
+    _store, identity, projection, _subs = _provision(tmp_path, now_box)
+    head = "a" * 40
+    _observe_prs(
+        projection,
+        identity,
+        [{
+            "pr": 60,
+            "author": "alice",
+            "head_sha": head,
+            "reviews": [{
+                "id": 960,
+                "state": "CHANGES_REQUESTED",
+                "user": "rev",
+                "commit_id": head,
+                "dismissed": False,
+                "submitted_at": _iso(base),
+            }],
+        }],
+        now=int(now_box[0]),
+    )
+
+    posts = [0]
+
+    def close_during_list(method: str, _u: str, _h: dict[str, str], _b: Any) -> tuple[int, Any]:
+        if method == "GET":
+            # PR closes while comment history is being fetched!
+            _observe_prs(
+                projection,
+                identity,
+                [{"pr": 60, "author": "alice", "head_sha": head, "pr_state": "closed"}],
+                now=int(now_box[0]),
+            )
+            return 200, []
+        posts[0] += 1
+        return 201, {"id": 1, "body": "should not post"}
+
+    cfg = StaleReminderTargetConfig(
+        policy=StaleReminderPolicy(thresholds=(("1d", 86_400),), not_before=base - 60),
+        comments=CommentWriteConfig(
+            enabled=True,
+            dry_run=False,
+            credential_command=(sys.executable, "-c", "print('t')"),
+        ),
+    )
+    runner = StaleReminderRunner(
+        projection,
+        {identity.key: cfg},
+        comment_client_factory=lambda c: ForgeCommentClient(
+            c, token_provider=lambda _a, _t: "write_tok", opener=_FakeOpener(close_during_list),
+        ),
+    )
+    res = runner.process_cycle(expires_at=int(now_box[0]) + 1000)
+    assert posts[0] == 0
+    assert res["posted"] == 0 and res["emitted"] == 0

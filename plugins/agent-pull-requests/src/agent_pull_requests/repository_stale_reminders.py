@@ -490,7 +490,6 @@ def evaluate_pull(
         waiting_since, waiting_review_id, waiting_reviewer = standing
     elif action_name == "rebase":
         cause = activity.get("conflict")
-        base_sha = str(facts.get("base_sha") or "")
         if (
             not isinstance(cause, dict)
             or type(cause.get("since")) is not int
@@ -498,12 +497,9 @@ def evaluate_pull(
         ):
             return {"pr": number, "author": author, "eligible": False, "reason": "conflict-activity-unavailable"}
         waiting_since = cause["since"]
-        # Deterministic forge-derived key survives cache rebuilds while distinguishing base changes.
-        waiting_review_id = (
-            f"conflict:{head_sha[:12]}:{base_sha[:12]}"
-            if base_sha
-            else f"conflict:{head_sha[:12]}"
-        )
+        # Key by head SHA + conflict onset UTC date: stable across base-only updates and cache
+        # rebuilds while distinguishing resolved-then-recurring conflicts on a later day.
+        waiting_review_id = f"conflict:{head_sha[:12]}:{_format_due_date(waiting_since)}"
     else:
         return {"pr": number, "author": author, "eligible": False, "reason": "unsupported-action"}
 
@@ -742,6 +738,25 @@ def capability() -> dict[str, Any]:
         "storage": "repository_activity_version:1",
         "event_storage": "repository_stale_reminders_version:1",
     }
+
+
+def validate_extension(
+    document: dict[str, Any], *, selected: bool, activity: bool,
+) -> tuple[str, ...]:
+    """Validate optional ``repository_stale_reminders_version`` envelope ownership."""
+    from .watch_replay_store import ReplayStoreInvalid
+
+    present = "repository_stale_reminders_version" in document
+    if present != selected or (
+        present
+        and (
+            not activity
+            or type(document["repository_stale_reminders_version"]) is not int
+            or document["repository_stale_reminders_version"] != 1
+        )
+    ):
+        raise ReplayStoreInvalid("repository stale-reminders reader unavailable for adopted owner")
+    return ("repository_stale_reminders_version",) if present else ()
 
 
 def adopt(

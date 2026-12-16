@@ -305,15 +305,9 @@ class ReplayStore:
                 raise ReplayStoreInvalid("repository activity reader unavailable for adopted owner")
             if activity:
                 names.add("repository_activity_version")
-            stale_reminders = "repository_stale_reminders_version" in document
-            if stale_reminders != self.repository_stale_reminders or stale_reminders and (
-                not activity
-                or type(document["repository_stale_reminders_version"]) is not int
-                or document["repository_stale_reminders_version"] != 1
-            ):
-                raise ReplayStoreInvalid("repository stale-reminders reader unavailable for adopted owner")
-            if stale_reminders:
-                names.add("repository_stale_reminders_version")
+            from .repository_stale_reminders import validate_extension as validate_stale_extension
+            stale_fields = validate_stale_extension(document, selected=self.repository_stale_reminders, activity=activity)
+            names.update(stale_fields)
             if self.repository_filtered:
                 from .filtered_state import validate as validate_filtered
                 validate_filtered(
@@ -324,9 +318,7 @@ class ReplayStore:
                 from .repository_state import validate as validate_cache
                 validate_cache(
                     document.get("repository_cache"), self.namespace,
-                    version=document["repository_cache_version"],
-                    activity=activity,
-                    stale_reminders=stale_reminders,
+                    version=document["repository_cache_version"], activity=activity, stale_reminders=bool(stale_fields),
                 )
         elif self.repository_cache:
             raise ReplayStoreInvalid("repository cache requires explicit fresh provisioning")
@@ -844,28 +836,6 @@ class ReplayStore:
         """Adopt activity metadata without changing replay, registration or effect custody."""
         from .repository_activity import adopt
         return adopt(
-            self, lifecycle_checkpoint=lifecycle_checkpoint,
-            expires_at=expires_at, checkpoint=checkpoint,
-        )
-
-    def adopt_repository_stale_reminders(
-        self, *, lifecycle_checkpoint: Callable[[], None], expires_at: int,
-        checkpoint: Callable[[], None] | None = None,
-    ) -> Document:
-        """Explicitly adopt durable stale-reminder event storage under the existing owner."""
-        from .repository_stale_reminders import adopt
-        return adopt(
-            self, lifecycle_checkpoint=lifecycle_checkpoint,
-            expires_at=expires_at, checkpoint=checkpoint,
-        )
-
-    def retire_repository_stale_reminders(
-        self, *, lifecycle_checkpoint: Callable[[], None], expires_at: int,
-        checkpoint: Callable[[], None] | None = None,
-    ) -> Document:
-        """Explicit rollback removing stale-reminder event storage once settled by subscribers."""
-        from .repository_stale_reminders import retire
-        return retire(
             self, lifecycle_checkpoint=lifecycle_checkpoint,
             expires_at=expires_at, checkpoint=checkpoint,
         )

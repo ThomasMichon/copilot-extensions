@@ -337,15 +337,33 @@ class WatchService:
             self._check()
             def validate_storage() -> None:
                 if self.store.repository_activity:
-                    self.store.adopt_repository_activity(
-                        lifecycle_checkpoint=self._check,
-                        expires_at=self._authority(), checkpoint=self._check,
-                    )
-                if self.store.repository_stale_reminders:
-                    self.store.adopt_repository_stale_reminders(
-                        lifecycle_checkpoint=self._check,
-                        expires_at=self._authority(), checkpoint=self._check,
-                    )
+                    if self.store.repository_stale_reminders:
+                        import copy
+                        from .repository_stale_reminders import adopt as adopt_stale_reminders
+                        from .watch_replay_store import ReplayStoreInvalid
+                        try:
+                            adopt_stale_reminders(
+                                self.store,
+                                lifecycle_checkpoint=self._check,
+                                expires_at=self._authority(), checkpoint=self._check,
+                            )
+                        except ReplayStoreInvalid:
+                            activity_owner = copy.copy(self.store)
+                            activity_owner.repository_stale_reminders = False
+                            activity_owner.adopt_repository_activity(
+                                lifecycle_checkpoint=self._check,
+                                expires_at=self._authority(), checkpoint=self._check,
+                            )
+                            adopt_stale_reminders(
+                                self.store,
+                                lifecycle_checkpoint=self._check,
+                                expires_at=self._authority(), checkpoint=self._check,
+                            )
+                    else:
+                        self.store.adopt_repository_activity(
+                            lifecycle_checkpoint=self._check,
+                            expires_at=self._authority(), checkpoint=self._check,
+                        )
                 self.store.observation_targets(
                     expires_at=self._authority(), checkpoint=self._check,
                 )
