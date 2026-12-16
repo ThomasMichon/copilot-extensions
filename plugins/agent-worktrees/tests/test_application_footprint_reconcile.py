@@ -629,6 +629,32 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     refusal = automatic_updates.automatic_update_refusal(auto_spec)
     assert refusal is not None and "maintenance.automatic is false" in refusal
 
+    # If bootstrap wrote selector=new before staging finished (no current-version in app Manager),
+    # an unpinned automatic request still honors legacy Manager's maintenance.automatic = false.
+    (expected_app_mgr / "config.toml").unlink()
+    legacy_mgr = profile_home / ".worktree-manager"
+    legacy_mgr.mkdir(parents=True, exist_ok=True)
+    (legacy_mgr / "config.toml").write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
+    mid_migration_refusal = automatic_updates.automatic_update_refusal(auto_spec)
+    assert mid_migration_refusal is not None and "maintenance.automatic is false" in mid_migration_refusal
+
+    # Once app Manager is staged (current-version present), standalone/launch-update requests
+    # (controller=False) pin WORKTREE_MANAGER_ROOT to app Manager so a retained worker follows
+    # app Manager's policy even when legacy Manager has a conflicting opt-out.
+    (expected_app_mgr / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    (expected_app_mgr / "config.toml").write_text("[maintenance]\nautomatic = true\n", encoding="utf-8")
+    ctx_standalone = dict(update_driver_cli._request_context(controller=False, cwd=tmp_path))
+    assert Path(ctx_standalone["WORKTREE_MANAGER_ROOT"]).resolve() == expected_app_mgr
+    pinned_auto_spec = ud_core.RequestSpec(
+        backend="engine",
+        project="sample-project",
+        argv=("update", "--auto"),
+        cwd=str(tmp_path),
+        context=tuple(ctx_standalone.items()),
+        authority="standalone",
+    )
+    assert automatic_updates.automatic_update_refusal(pinned_auto_spec) is None
+
     # Explicit WORKTREE_MANAGER_ROOT skips selector discovery even if install-footprint is corrupt.
     (profile_home / ".copilot-extensions" / "install-footprint").write_bytes(b"\xff\xfe\x00invalid")
     pinned_root = tmp_path / "pinned-manager"
@@ -647,11 +673,9 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     assert pinned_scope is not None
     assert Path(pinned_scope[2]).resolve() == pinned_root.resolve()
 
-    # Unpinned row with invalid selector falls back safely without aborting queue scoping,
-    # while direct submitter rejects the invalid selector fail-closed.
-    fallback_scope = pending_updates._update_scope(spec, runner)
-    assert fallback_scope is not None
-    assert Path(fallback_scope[2]).resolve() == (profile_home / ".worktree-manager").resolve()
+    # Unpinned row with invalid selector yields unknown scope (None) so it never collides with
+    # or supersedes a pinned legacy Manager update, while direct submitter rejects fail-closed.
+    assert pending_updates._update_scope(spec, runner) is None
     with pytest.raises(ValueError, match="Unrecognized install-footprint selector"):
         update_driver_cli._request_context(controller=True, cwd=tmp_path)
 

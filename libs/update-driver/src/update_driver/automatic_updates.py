@@ -128,31 +128,18 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
     if not cell or manager_root or spec.backend == "manager":
         from .pending_updates import default_manager_root
 
-        try:
-            if manager_root:
-                root = Path(manager_root).expanduser()
-            else:
-                root = default_manager_root(cell="cell" if cell else "")
-            if not root.is_absolute():
-                if not spec.cwd or not Path(spec.cwd).is_absolute():
-                    return "Manager automatic-maintenance policy requires an absolute request cwd; nothing ran"
-                root = Path(spec.cwd) / root
-                if not root.is_absolute():
-                    return "Manager automatic-maintenance policy root cannot resolve against request cwd; nothing ran"
-            root = root.resolve()
+        def _check_manager_policy(target_root: Path) -> str | None:
             if spec.backend in {"engine", "engine-launch-update"} and not (
                 spec.backend == "engine-launch-update" and "--no-update" in spec.argv
             ):
-                refusal = engine_refusal(root)
+                refusal = engine_refusal(target_root)
                 if refusal is not None:
                     return refusal
-            path = root / "config.toml"
-            content = path.read_text(encoding="utf-8")
-        except FileNotFoundError:
-            content = None
-        except (OSError, UnicodeError, RuntimeError, ValueError) as error:
-            return f"Manager automatic-maintenance policy unavailable: {error}; nothing ran"
-        if content is not None:
+            policy_path = target_root / "config.toml"
+            try:
+                content = policy_path.read_text(encoding="utf-8")
+            except FileNotFoundError:
+                return None
             try:
                 parser = importlib.import_module("tomllib" if sys.version_info >= (3, 11) else "tomli")
                 policy = parser.loads(content).get("maintenance", {})
@@ -165,6 +152,34 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                     return "Manager maintenance.automatic is false; automatic update not run"
             except (ModuleNotFoundError, ValueError) as error:
                 return f"Manager automatic-maintenance policy invalid or unsupported: {error}; nothing ran"
+            return None
+
+        try:
+            if manager_root:
+                root = Path(manager_root).expanduser()
+            else:
+                root = default_manager_root(cell="cell" if cell else "")
+            if not root.is_absolute():
+                if not spec.cwd or not Path(spec.cwd).is_absolute():
+                    return "Manager automatic-maintenance policy requires an absolute request cwd; nothing ran"
+                root = Path(spec.cwd) / root
+                if not root.is_absolute():
+                    return "Manager automatic-maintenance policy root cannot resolve against request cwd; nothing ran"
+            root = root.resolve()
+            refusal = _check_manager_policy(root)
+            if refusal is not None:
+                return refusal
+            if not manager_root and not cell:
+                # Bootstrap writes install-footprint=new before staging succeeds. If an unpinned
+                # automatic request runs while the application Manager is not yet staged, also
+                # honor the legacy Manager's policy so opt-outs are never bypassed mid-migration.
+                legacy_root = (Path.home() / ".worktree-manager").resolve()
+                if root != legacy_root and not (root / "current-version").is_file():
+                    legacy_refusal = _check_manager_policy(legacy_root)
+                    if legacy_refusal is not None:
+                        return legacy_refusal
+        except (OSError, UnicodeError, RuntimeError, ValueError) as error:
+            return f"Manager automatic-maintenance policy unavailable: {error}; nothing ran"
     if cell or (spec.backend == "engine-launch-update" and "--no-update" in spec.argv):
         return None
     override = spec.killswitch_path

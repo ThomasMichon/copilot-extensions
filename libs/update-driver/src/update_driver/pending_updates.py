@@ -56,13 +56,13 @@ def default_manager_root(*, home: Path | None = None, cell: str = "") -> Path:
     return candidate.resolve()
 
 
-def default_manager_root_best_effort(*, home: Path | None = None, cell: str = "") -> Path:
-    """Like :func:`default_manager_root`, falling back to legacy on an invalid selector."""
+def default_manager_root_or_none(*, home: Path | None = None, cell: str = "") -> Path | None:
+    """Like :func:`default_manager_root`, returning ``None`` when the selector is invalid."""
     profile_home = Path.home() if home is None else home
     try:
         return default_manager_root(home=profile_home, cell=cell)
     except (OSError, ValueError):
-        return (profile_home / ".worktree-manager").resolve()
+        return None
 
 
 def _execution_home(value: str, cwd: str) -> str:
@@ -88,22 +88,22 @@ def capture_home(spec: RequestSpec, runner: TrustedRunner) -> RequestSpec:
 def _default_manager_scope_path(
     *,
     cell: str,
-    default_roots: dict[bool, str] | None = None,
-) -> str:
+    default_roots: dict[bool, str | None] | None = None,
+) -> str | None:
     """Resolve and cache the profile's canonical default Manager root for queue scoping."""
     has_cell = bool(cell)
     if default_roots is not None and has_cell in default_roots:
         return default_roots[has_cell]
-    resolved = default_manager_root_best_effort(cell=cell)
-    key = os.path.normcase(os.path.normpath(str(resolved)))
+    resolved = default_manager_root_or_none(cell=cell)
+    key = None if resolved is None else os.path.normcase(os.path.normpath(str(resolved)))
     if default_roots is not None:
         default_roots[has_cell] = key
     return key
 
 
-def prepare_scope_cache(spec: RequestSpec, runner: TrustedRunner) -> dict[bool, str]:
+def prepare_scope_cache(spec: RequestSpec, runner: TrustedRunner) -> dict[bool, str | None]:
     """Pre-resolve the incoming request's default Manager root before taking the queue write lock."""
-    cache: dict[bool, str] = {}
+    cache: dict[bool, str | None] = {}
     if spec.backend not in {"manager", "engine", "engine-launch-update"}:
         return cache
     context = dict(spec.context)
@@ -118,7 +118,7 @@ def _update_scope(
     spec: RequestSpec,
     runner: TrustedRunner,
     *,
-    default_roots: dict[bool, str] | None = None,
+    default_roots: dict[bool, str | None] | None = None,
 ) -> tuple[str, ...] | None:
     from .core import InvalidRequestError
 
@@ -154,7 +154,10 @@ def _update_scope(
     if configured_manager:
         manager = path(configured_manager)
     else:
-        manager = _default_manager_scope_path(cell=cell, default_roots=default_roots)
+        resolved_manager = _default_manager_scope_path(cell=cell, default_roots=default_roots)
+        if resolved_manager is None:
+            return None
+        manager = resolved_manager
     project = spec.project
     if spec.backend == "manager" and project and Path(project).is_absolute() and path(project) == manager:
         project = ""
@@ -172,7 +175,7 @@ def supersede_waiting(
     spec: RequestSpec,
     runner: TrustedRunner,
     successor: str,
-    default_roots: dict[bool, str] | None = None,
+    default_roots: dict[bool, str | None] | None = None,
 ) -> None:
     from .core import StateError, _request
 

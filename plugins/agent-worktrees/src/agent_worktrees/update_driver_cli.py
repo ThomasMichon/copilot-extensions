@@ -172,6 +172,20 @@ def _request_context(*, controller: bool = False, cwd: Path | None = None) -> tu
             if not root.is_absolute():
                 raise ValueError("Manager root requires an absolute invocation directory")
             context["WORKTREE_MANAGER_ROOT"] = str(root.resolve())
+    elif not context.get("COPILOT_EXTENSIONS_CONTEXT"):
+        # Pin the active application-footprint Manager root on standalone/launch-update
+        # requests too so a retained worker from a previous release enforces the app
+        # Manager's policy instead of falling back to ~/.worktree-manager.
+        from .reconcile_application_footprint import (
+            application_runtime_dir,
+            install_footprint,
+        )
+
+        profile_home = Path.home()
+        if install_footprint(profile_home) == "new":
+            app_root = application_runtime_dir("worktree-manager", profile_home)
+            if (app_root / "current-version").is_file():
+                context["WORKTREE_MANAGER_ROOT"] = str(app_root.resolve())
     return tuple(context.items())
 
 
