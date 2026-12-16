@@ -304,10 +304,126 @@ def _sibling_command(stub: Path, forwarded: list[str]) -> list[str]:
     return [str(stub), *forwarded]
 
 
+def _path_stat_token(path: Path) -> str:
+    try:
+        st = path.stat()
+        return f"{st.st_mtime_ns}:{st.st_size}"
+    except OSError:
+        return "missing"
+
+
+def _sibling_capability_cache_path() -> Path:
+    return inst.install_dir() / "cache" / "sibling-capabilities.json"
+
+
+def _pull_requests_runtime_fingerprint(stub: Path, env: dict[str, str]) -> str:
+    """Stable identity for the selected ``agent-pull-requests`` runtime generation.
+
+    Changes whenever the selected binstub is modified/replaced or the selected
+    ``agent-pull-requests`` runtime updates or rolls back.
+    """
+    import hashlib as _hashlib
+
+    resolved_stub = stub.resolve() if stub.exists() else stub
+    raw_home = (env.get("AGENT_PULL_REQUESTS_HOME") or "").strip()
+    apr_home = Path(raw_home).expanduser() if raw_home else (cfg._home() / ".agent-pull-requests")
+    current_file = apr_home / "current-version"
+    current_ver = ""
+    try:
+        if current_file.is_file():
+            current_ver = current_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        current_ver = ""
+    stub_digest = "missing"
+    try:
+        with resolved_stub.open("rb") as fh:
+            stub_digest = _hashlib.sha256(fh.read(65536)).hexdigest()
+    except OSError:
+        pass
+    manifest_token = "none"
+    if current_ver:
+        manifest_token = _path_stat_token(
+            apr_home / "versions" / current_ver / "deploy-manifest.json"
+        )
+    parts = (
+        f"stub={resolved_stub}",
+        f"stub_stat={_path_stat_token(resolved_stub)}",
+        f"stub_sha={stub_digest}",
+        f"home={apr_home}",
+        f"current_stat={_path_stat_token(current_file)}",
+        f"current_ver={current_ver}",
+        f"manifest_stat={manifest_token}",
+    )
+    return _hashlib.sha256("\n".join(parts).encode("utf-8")).hexdigest()
+
+
+def _read_cached_pull_requests_project_support(stub_key: str, fingerprint: str) -> bool | None:
+    import json as _json
+
+    cache_path = _sibling_capability_cache_path()
+    try:
+        payload = _json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict) or payload.get("version") != 1:
+        return None
+    entries = payload.get("entries")
+    if not isinstance(entries, dict):
+        return None
+    entry = entries.get(stub_key)
+    if not isinstance(entry, dict) or entry.get("fingerprint") != fingerprint:
+        return None
+    value = entry.get("supports_project")
+    return value if isinstance(value, bool) else None
+
+
+def _write_cached_pull_requests_project_support(
+    stub_key: str, fingerprint: str, supports_project: bool,
+) -> None:
+    import json as _json
+
+    cache_path = _sibling_capability_cache_path()
+    entries: dict[str, dict[str, object]] = {}
+    try:
+        existing = _json.loads(cache_path.read_text(encoding="utf-8"))
+        if isinstance(existing, dict) and isinstance(existing.get("entries"), dict):
+            for k, v in existing["entries"].items():
+                if isinstance(k, str) and isinstance(v, dict):
+                    entries[k] = v
+    except (OSError, ValueError):
+        pass
+    entries[stub_key] = {
+        "fingerprint": fingerprint,
+        "supports_project": supports_project,
+    }
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_suffix(f".tmp-{os.getpid()}")
+        tmp.write_text(
+            _json.dumps({"version": 1, "entries": entries}, sort_keys=True),
+            encoding="utf-8",
+        )
+        os.replace(tmp, cache_path)
+    except OSError:
+        pass
+
+
 def _pull_requests_supports_project(stub: Path, env: dict[str, str]) -> bool:
     """Return True iff the selected ``agent-pull-requests`` runtime advertises
-    top-level ``--project`` support in its ``--help`` output."""
+    top-level ``--project`` support in its ``--help`` output.
+
+    Reuses persisted capability evidence keyed to the selected runtime
+    generation so repeated CLI invocations do not pay a per-call preflight
+    subprocess while updates and rollbacks automatically invalidate the cache.
+    """
     import re as _re
+
+    resolved_stub = stub.resolve() if stub.exists() else stub
+    stub_key = str(resolved_stub)
+    fingerprint = _pull_requests_runtime_fingerprint(resolved_stub, env)
+    cached = _read_cached_pull_requests_project_support(stub_key, fingerprint)
+    if cached is not None:
+        return cached
 
     probe_env = dict(env)
     probe_env.pop("AGENT_WORKTREES_PROJECT_ROUTED", None)
@@ -323,9 +439,12 @@ def _pull_requests_supports_project(stub: Path, env: dict[str, str]) -> bool:
         )
     except (OSError, subprocess.SubprocessError):
         return False
-    if done.returncode != 0:
-        return False
-    return bool(_re.search(r"(?:^|[\s,\[\(])--project(?:$|[\s=\],\)])", done.stdout or ""))
+    supports = done.returncode == 0 and bool(
+        _re.search(r"(?:^|[\s,\[\(])--project(?:$|[\s=\],\)])", done.stdout or "")
+    )
+    if done.returncode == 0:
+        _write_cached_pull_requests_project_support(stub_key, fingerprint, supports)
+    return supports
 
 
 def _route_to_sibling_plugin(slug: str, project: str | None, rest: list[str]) -> int:

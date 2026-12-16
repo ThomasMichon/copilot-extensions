@@ -1119,14 +1119,25 @@ def test_route_to_sibling_pull_requests_forwards_project_and_preserves_cwd(
 
 
 def _write_fake_pull_requests_stub(
-    tmp_path: Path, *, supports_project: bool, receipt_path: Path,
+    tmp_path: Path,
+    *,
+    supports_project: bool,
+    receipt_path: Path,
+    probe_log: Path | None = None,
 ) -> Path:
     script = tmp_path / "fake_apr.py"
     project_line = (
         'parser.add_argument("-p", "--project", default=None)\n' if supports_project else ""
     )
+    probe_line = (
+        f"if '--help' in sys.argv[1:] or '-h' in sys.argv[1:]:\n"
+        f"    with open({str(probe_log)!r}, 'a', encoding='utf-8') as pf: pf.write('probe\\n')\n"
+        if probe_log is not None
+        else ""
+    )
     script.write_text(
         "import argparse, json, os, sys\n"
+        f"{probe_line}"
         "parser = argparse.ArgumentParser(prog='agent-pull-requests')\n"
         "parser.add_argument('--version', action='version', version='agent-pull-requests 0.1.0')\n"
         f"{project_line}"
@@ -1168,6 +1179,7 @@ def test_pull_requests_router_refuses_legacy_runtime_without_dropping_project(
     """A pre-#16500 agent-pull-requests runtime lacks top-level --project.
     Project-pinned routing refuses with an upgrade message instead of dropping
     project scope, while bare cwd-addressed invocations still work."""
+    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
     receipt = tmp_path / "receipt.json"
     stub = _write_fake_pull_requests_stub(tmp_path, supports_project=False, receipt_path=receipt)
     monkeypatch.setattr(m, "_sibling_binstub", lambda slug: stub)
@@ -1197,6 +1209,7 @@ def test_pull_requests_router_refuses_legacy_runtime_without_dropping_project(
 def test_pull_requests_router_forwards_project_to_capable_runtime(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
 ) -> None:
+    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
     caller = tmp_path / "caller-worktree"
     caller.mkdir()
     receipt = tmp_path / "receipt.json"
@@ -1215,6 +1228,50 @@ def test_pull_requests_router_forwards_project_to_capable_runtime(
     assert payload["repo"] == "owner/repo"
     assert payload["number"] == 7
     assert payload["routed"] == "1"
+
+
+def test_pull_requests_capability_cache_reuses_probe_and_invalidates_on_generation_change(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Repeated project-routed calls against the same runtime generation probe
+    at most once; updating or rolling back the selected generation invalidates
+    the cached verdict immediately."""
+    monkeypatch.setattr(cfg, "_home", lambda: tmp_path)
+    apr_home = tmp_path / "apr-home"
+    apr_home.mkdir()
+    (apr_home / "current-version").write_text("0.1.0-dev6\n", encoding="utf-8")
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_HOME", str(apr_home))
+
+    receipt = tmp_path / "receipt.json"
+    probe_log = tmp_path / "probes.log"
+    stub = _write_fake_pull_requests_stub(
+        tmp_path, supports_project=True, receipt_path=receipt, probe_log=probe_log,
+    )
+    monkeypatch.setattr(m, "_sibling_binstub", lambda slug: stub)
+
+    argv = [
+        "--project", "demo", "pull-requests", "status",
+        "--repo", "owner/repo", "--number", "7", "--json",
+    ]
+    assert m.main(argv) == 0
+    assert m.main(argv) == 0
+    assert m.main(argv) == 0
+    assert probe_log.read_text(encoding="utf-8").splitlines() == ["probe"]
+
+    # Simulate rollback to a pre-#16500 runtime generation.
+    receipt.unlink()
+    (apr_home / "current-version").write_text("0.1.0-dev5\n", encoding="utf-8")
+    _write_fake_pull_requests_stub(
+        tmp_path, supports_project=False, receipt_path=receipt, probe_log=probe_log,
+    )
+    assert m.main(argv) == 2
+    assert not receipt.exists()
+    assert "Update agent-pull-requests" in capsys.readouterr().err
+    assert len(probe_log.read_text(encoding="utf-8").splitlines()) == 2
+
+    # Subsequent calls against the same rolled-back generation reuse the cached refusal.
+    assert m.main(argv) == 2
+    assert len(probe_log.read_text(encoding="utf-8").splitlines()) == 2
 
 
 def test_picker_status_reports_manager_availability(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
