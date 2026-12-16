@@ -20,6 +20,9 @@ from ssh_manager.config_sources import SSHConfig
 from ssh_manager.relay_channel import SupervisedRelayForward
 
 from . import gateway_native, gateway_sshd
+from .session_admission import AdmissionDenied, AdmissionGate
+
+ADMISSION_GATE_CAPABILITY = "gateway-native-receiver-admission-gate-v1"
 
 T = TypeVar("T")
 
@@ -71,10 +74,12 @@ class NativeReceiver:
         refresh_interval: float = 30,
         observation_timeout: float = 30,
         listener_timeout: float = 10,
+        admission_gate: AdmissionGate | None = None,
+        admission_interval: float = 1.0,
     ) -> None:
         if type(config.get("version")) is not int or config["version"] != 2:
             raise ValueError("Native receiver requires the selected native ingress contract")
-        for value in (refresh_interval, observation_timeout, listener_timeout):
+        for value in (refresh_interval, observation_timeout, listener_timeout, admission_interval):
             if type(value) not in (int, float) or not math.isfinite(value) or not 0 < value <= 300:
                 raise ValueError("Native receiver requires finite positive cadence and deadlines")
         self.config = deepcopy(config)
@@ -85,6 +90,10 @@ class NativeReceiver:
         self.refresh_interval = refresh_interval
         self.observation_timeout = observation_timeout
         self.listener_timeout = listener_timeout
+        self.admission_gate = admission_gate
+        self.admission_interval = admission_interval
+        self.admitted = admission_gate is None
+        self.last_denial_reason: str | None = None
         self.listener: gateway_sshd.ForegroundIngress | None = None
         self.forward = SupervisedRelayForward(
             transport, self.descriptor["relay_port"], remote_bind_host="127.0.0.1",
@@ -96,6 +105,7 @@ class NativeReceiver:
         self.running = False
         self._serving = False
         self._closing = False
+        self._forward_active = False
         self._preparation = gateway_sshd.Preparation()
 
     async def _observation(self) -> gateway_native.Observation:
@@ -125,18 +135,44 @@ class NativeReceiver:
                 pass
             raise
 
-    async def _serve(self) -> None:
+    async def _check_admission(self) -> None:
+        if self.admission_gate is None:
+            self.admitted = True
+            return
+        await _local(self.admission_gate.check)
+        self.admitted = True
+        self.last_denial_reason = None
+
+    async def _revoke_for_denial(self, reason: str) -> None:
+        self.admitted = False
+        self.last_denial_reason = reason
+        self.started.clear()
+        self.membership_current = False
+        if (
+            self.listener is not None
+            or self._forward_active
+            or self._preparation.process is not None
+            or self._preparation.job is not None
+        ):
+            await _settle(asyncio.create_task(self._close()))
+
+    async def _serve_once(self) -> None:
+        await self._check_admission()
         initial = await self._observation()
+        await self._check_admission()
         await self._start_listener(initial)
         assert self.listener is not None
         self._accepted()
         deadline = asyncio.get_running_loop().time() + self.listener_timeout
         while not await _local(self.listener.ready):
+            await self._check_admission()
             if self.listener.process.poll() is not None:
                 raise RuntimeError("Native receiver listener exited")
             if asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError("Native receiver listener attribution was not confirmed")
             await asyncio.sleep(0.1)
+        await self._check_admission()
+        self._forward_active = True
         start = asyncio.create_task(self.forward.start())
         try:
             await asyncio.shield(start)
@@ -149,7 +185,9 @@ class NativeReceiver:
             raise
         self.started.set()
         next_refresh = asyncio.get_running_loop().time() + self.refresh_interval
+        tick = min(1.0, self.refresh_interval, self.admission_interval)
         while True:
+            await self._check_admission()
             if not await _local(self.listener.ready):
                 raise RuntimeError("Native receiver lost its attributed listener")
             if asyncio.get_running_loop().time() >= next_refresh:
@@ -165,13 +203,25 @@ class NativeReceiver:
                 else:
                     self._accepted()
                 next_refresh = asyncio.get_running_loop().time() + self.refresh_interval
-            await asyncio.sleep(min(1, self.refresh_interval))
+            await asyncio.sleep(tick)
+
+    async def _serve(self) -> None:
+        if self.admission_gate is None:
+            await self._serve_once()
+            return
+        while True:
+            try:
+                await self._serve_once()
+            except AdmissionDenied as exc:
+                await self._revoke_for_denial(str(exc))
+                await asyncio.sleep(self.admission_interval)
 
     async def _close(self) -> None:
         try:
             await _local(self._preparation.close)
         finally:
             try:
+                self._forward_active = False
                 await self.forward.stop()
             finally:
                 if self.listener is not None:

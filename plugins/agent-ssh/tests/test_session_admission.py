@@ -1,0 +1,240 @@
+from __future__ import annotations
+
+import asyncio
+import sys
+import threading
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from test_gateway_receiver import fixture, reached
+
+from agent_ssh import gateway_receiver as receiver
+from agent_ssh import session_admission as admission
+from agent_ssh.session_admission import (
+    AdmissionDenied,
+    AdmissionStalled,
+    BoundedAdmissionReader,
+    InteractiveSession,
+    SessionIdentity,
+    WTSInteractiveSessionGate,
+    qualifies,
+)
+
+
+def _identity(**overrides: Any) -> SessionIdentity:
+    base: dict[str, Any] = {
+        "user": r"DOMAIN\person",
+        "sid": "S-1-5-21-100-200-300-1001",
+        "session": 2,
+        "authentication_id": "0:12345",
+        "elevated": False,
+        "interactive": True,
+    }
+    base.update(overrides)
+    return SessionIdentity(**base)
+
+
+def test_qualifies_accepts_unique_active_enrolled_interactive_session() -> None:
+    enrolled = _identity()
+    active = [InteractiveSession(2, enrolled.sid, "active")]
+    assert qualifies(enrolled, enrolled, active)
+    # Disconnected non-enrolled sessions do not disqualify a unique active enrolled session.
+    disconnected = InteractiveSession(3, "S-1-5-21-9", "disconnected")
+    assert qualifies(enrolled, enrolled, [*active, disconnected])
+
+
+@pytest.mark.parametrize("current_patch,sessions", [
+    ({"elevated": True}, [InteractiveSession(2, "S-1-5-21-100-200-300-1001", "active")]),
+    ({"interactive": False}, [InteractiveSession(2, "S-1-5-21-100-200-300-1001", "active")]),
+    ({"session": 0}, [InteractiveSession(0, "S-1-5-21-100-200-300-1001", "active")]),
+    ({"sid": "S-1-5-18"}, [InteractiveSession(2, "S-1-5-18", "active")]),
+    (
+        {"authentication_id": "0:99999"},
+        [InteractiveSession(2, "S-1-5-21-100-200-300-1001", "active")],
+    ),
+    ({}, []),
+    ({}, [InteractiveSession(2, "S-1-5-21-100-200-300-1001", "disconnected")]),
+    ({}, [
+        InteractiveSession(2, "S-1-5-21-100-200-300-1001", "active"),
+        InteractiveSession(3, "S-1-5-21-999", "active"),
+    ]),
+])
+def test_qualifies_rejects_non_qualifying_or_ambiguous_sessions(
+    current_patch: dict[str, Any],
+    sessions: list[InteractiveSession],
+) -> None:
+    enrolled = _identity()
+    current = _identity(**current_patch)
+    assert not qualifies(enrolled, current, sessions)
+
+
+def test_bounded_admission_reader_prevents_thread_growth_and_escalates_on_stall() -> None:
+    release = threading.Event()
+    calls = 0
+
+    def stuck_query() -> tuple[SessionIdentity, list[InteractiveSession]]:
+        nonlocal calls
+        calls += 1
+        release.wait(5)
+        enrolled = _identity()
+        return enrolled, [InteractiveSession(2, enrolled.sid, "active")]
+
+    reader = BoundedAdmissionReader(stuck_query, query_timeout=0.03, stall_timeout=0.30)
+    try:
+        with pytest.raises(AdmissionDenied, match="deadline"):
+            reader.read()
+        with pytest.raises(AdmissionDenied, match="unresolved"):
+            reader.read()
+        assert calls == 1
+        assert reader.pending_age() > 0
+        time.sleep(0.32)
+        with pytest.raises(AdmissionStalled, match="stalled"):
+            reader.read()
+        assert calls == 1
+    finally:
+        release.set()
+
+
+def test_wts_gate_captures_enrolled_identity_and_denies_disconnect_and_errors() -> None:
+    enrolled = _identity()
+    state: dict[str, Any] = {
+        "current": enrolled,
+        "sessions": [InteractiveSession(2, enrolled.sid, "active")],
+        "fail": False,
+    }
+
+    def fake_query() -> tuple[SessionIdentity, list[InteractiveSession]]:
+        if state["fail"]:
+            raise OSError("wts unavailable")
+        return state["current"], list(state["sessions"])
+
+    gate = WTSInteractiveSessionGate(query=fake_query)
+    gate.check()
+    assert gate.enrolled == enrolled
+
+    # Disconnect revokes access.
+    state["sessions"] = []
+    with pytest.raises(AdmissionDenied, match="WTSActive"):
+        gate.check()
+
+    # Query error fails closed.
+    state["fail"] = True
+    with pytest.raises(AdmissionDenied, match="wts unavailable"):
+        gate.check()
+
+    # Reconnect of the same enrolled interactive session restores access.
+    state["fail"] = False
+    state["sessions"] = [InteractiveSession(2, enrolled.sid, "active")]
+    gate.check()
+
+
+def test_native_receiver_revokes_on_denial_and_readmits_on_reconnect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    admitted_flag = False
+    checks = 0
+
+    class ToggleGate:
+        def check(self) -> None:
+            nonlocal checks
+            checks += 1
+            if not admitted_flag:
+                raise AdmissionDenied("session disconnected")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=ToggleGate(),
+        admission_interval=0.01,
+    )
+
+    async def exercise() -> None:
+        nonlocal admitted_flag
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        try:
+            # 1. Initially denied: neither listener nor forward starts.
+            await reached(lambda: checks >= 3)
+            assert not selected.owner.admitted
+            assert selected.owner.last_denial_reason == "session disconnected"
+            assert not selected.owner.started.is_set()
+            assert selected.events == []
+
+            # 2. User becomes active: listener and reverse forward start.
+            admitted_flag = True
+            await reached(lambda: selected.owner.started.is_set())
+            assert selected.owner.admitted
+            assert selected.owner.last_denial_reason is None
+            assert selected.events[:2] == ["listener-start", "forward-start"]
+
+            # 3. Disconnect: forward stops BEFORE listener Job closes.
+            admitted_flag = False
+            await reached(lambda: "listener-close" in selected.events)
+            assert not selected.owner.admitted
+            assert not selected.owner.started.is_set()
+            close_idx = selected.events.index("listener-close")
+            stop_idx = selected.events.index("forward-stop")
+            assert stop_idx < close_idx
+
+            # 4. Re-login: receiver cleanly restarts listener and forward.
+            admitted_flag = True
+            await reached(lambda: selected.events.count("forward-start") >= 2)
+            assert selected.owner.started.is_set()
+            assert selected.owner.admitted
+        finally:
+            stop.set()
+            await running
+
+    asyncio.run(exercise())
+
+
+def test_native_receiver_propagates_admission_stalled_after_revoking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stalled = False
+
+    class StallingGate:
+        def check(self) -> None:
+            if stalled:
+                raise AdmissionStalled("native WTS query stalled")
+
+    selected = fixture(
+        tmp_path, monkeypatch,
+        admission_gate=StallingGate(),
+        admission_interval=0.01,
+    )
+
+    async def exercise() -> None:
+        nonlocal stalled
+        stop = asyncio.Event()
+        running = asyncio.create_task(selected.owner.run(stop))
+        await reached(lambda: selected.owner.started.is_set())
+        stalled = True
+        with pytest.raises(AdmissionStalled, match="stalled"):
+            await running
+        assert "forward-stop" in selected.events
+        assert "listener-close" in selected.events
+        assert not selected.owner.running
+
+    asyncio.run(exercise())
+
+
+def test_native_receiver_advertises_admission_gate_capability() -> None:
+    assert receiver.ADMISSION_GATE_CAPABILITY == "gateway-native-receiver-admission-gate-v1"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Live Windows ctypes token/WTS query")
+def test_windows_ctypes_identity_and_sessions_smoke() -> None:
+    ident = admission.windows_identity()
+    assert "\\" in ident.user
+    assert ident.sid.startswith("S-1-")
+    assert isinstance(ident.session, int)
+    assert isinstance(ident.elevated, bool)
+    assert isinstance(ident.interactive, bool)
+
+    sessions = admission.windows_active_sessions()
+    assert all(
+        item.state == "active" and item.session > 0 and item.sid.startswith("S-1-")
+        for item in sessions
+    )

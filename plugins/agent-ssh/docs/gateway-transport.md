@@ -207,6 +207,19 @@ foreign or rejected membership never replaces the last valid key set.
 `membership_current` distinguishes failed catch-up from the last accepted
 observation time; neither field is independent inbound SSH proof.
 
+An embedding may optionally pass an `admission_gate` (protocol
+`agent_ssh.session_admission.AdmissionGate`, declared via
+`ADMISSION_GATE_CAPABILITY = "gateway-native-receiver-admission-gate-v1"`) and
+`admission_interval` to `NativeReceiver`. When omitted (`None`), existing
+always-on receiver behavior is unchanged. When supplied — for example,
+`agent_ssh.session_admission.WTSInteractiveSessionGate` on Windows — the
+receiver evaluates the gate off the event loop before starting, before opening
+the reverse forward, and on every supervisor tick. On `AdmissionDenied`, it
+stops the reverse forward and closes the listener's non-breakaway Job (revoking
+accepted descendants) and waits for re-admission without exiting; on
+`AdmissionStalled`, it revokes access and raises so the outer lifecycle owner
+can recover.
+
 The embedding must serialize versions, supply the already-selected public-read
 transport with bounded output/cancellation cleanup, retain the same local
 identity, and await `run(stop_event)` through native retirement. This core does
