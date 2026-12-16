@@ -367,6 +367,19 @@ refresh rather than claiming the wall goal was met. Legacy direct enumeration
 still uses its existing `--fresh` bypass. No new resident refresh API or
 termination authority is introduced.
 
+Multi-source discovery crawls bound in-flight source reads per crawl
+(`MAX_CRAWL_CONCURRENCY = 4`) and apply per-source wall-overrun circuit
+admission (`ReaderAdmission`, separate from the cutover snapshot wire schema).
+Only actual native execution timeouts (`worktree_owner_timeout`) count as wall
+overruns; generic errors and cancellation do not. Two consecutive native
+overruns open a 60-second admission cooldown during which the source fails fast
+with `source-circuit-open` before consuming a fan-out slot, preserves its last
+good rows, and does not trigger 10-second `needs_refresh()` retry churn on
+healthy peers. After 60 seconds, one bounded recovery probe is admitted; only a
+non-degraded native read closes the circuit, while a failed or passive-fallback
+probe reopens the full 60-second cooldown. Exact-ID worktree probes and native
+execution timeouts remain unchanged.
+
 ### Session Management
 
 ```

@@ -220,11 +220,18 @@ def _ci_condition(
     condition: str, *, event: str, cancelled: bool = False,
     failed: bool = False, standalone: str = "true", base: str = "dev",
     promotion_run: str = "123", action: str = "", state: str = "open",
+    attempt: int = 1, same_repo: bool = True, changes: dict[str, object] | None = None,
 ) -> bool:
     condition = condition.removeprefix("${{").removesuffix("}}").strip()
     for source, target in [
+        ("github.event.pull_request.head.repo.full_name == github.repository", "same_repo"),
         ("github.event.pull_request.base.ref", "base"),
         ("github.event.pull_request.state", "state"),
+        ("github.event.changes.base == null", "base_absent"),
+        ("github.event.changes.title != null", "title_changed"),
+        ("github.event.changes.body != null", "body_changed"),
+        ("github.event.changes != null", "changes_present"),
+        ("github.run_attempt == 1", "first_attempt"),
         ("needs.discover.outputs.standalone_service", "standalone"),
         ("github.event_name", "event"),
         ("github.event.action", "action"),
@@ -234,6 +241,7 @@ def _ci_condition(
         ("always()", "True"),
         ("success()", "success"),
         ("failure()", "failed"),
+        ("!(", "not ("),
         ("&&", "and"),
         ("||", "or"),
     ]:
@@ -242,39 +250,84 @@ def _ci_condition(
         "event": event, "cancelled": cancelled, "failed": failed,
         "success": not failed, "standalone": standalone, "base": base,
         "promotion_run": promotion_run, "action": action, "state": state,
+        "first_attempt": attempt == 1, "same_repo": same_repo,
+        "changes_present": changes is not None,
+        "base_absent": changes is None or changes.get("base") is None,
+        "title_changed": changes is not None and changes.get("title") is not None,
+        "body_changed": changes is not None and changes.get("body") is not None,
     })
 
 
-@pytest.mark.parametrize("event,action,expected", [
-    ("pull_request", "synchronize", True),
-    ("pull_request", "edited", False),
-    ("pull_request", "opened", False),
-    ("pull_request", "reopened", False),
-    ("push", "", False),
-    ("workflow_dispatch", "", False),
+@pytest.mark.parametrize("event,action,attempt,same_repo,changes,expected", [
+    ("pull_request", "synchronize", 1, True, None, True),
+    ("pull_request", "opened", 1, True, None, True),
+    ("pull_request", "reopened", 1, True, None, True),
+    ("pull_request", "edited", 1, True, {"base": {"ref": {"from": "main"}}}, True),
+    ("pull_request", "edited", 1, True, {"base": {"ref": {"from": "main"}}, "body": {"from": "old"}}, True),
+    ("pull_request", "edited", 1, True, None, True),
+    ("pull_request", "edited", 1, True, {}, True),
+    ("pull_request", "edited", 1, False, {"body": {"from": "old"}}, True),
+    ("pull_request", "edited", 1, True, {"title": {"from": "old"}}, True),
+    ("pull_request", "edited", 1, True, {"body": {"from": ""}}, True),
+    ("pull_request", "edited", 1, True, {"title": {"from": "old"}, "body": {"from": "old"}}, True),
+    ("pull_request", "synchronize", 2, True, None, False),
+    ("pull_request", "edited", 2, True, {"body": {"from": "old"}}, False),
+    ("pull_request", "edited", 2, True, {"base": {"ref": {"from": "main"}}}, False),
+    ("push", "", 1, True, None, False),
+    ("workflow_dispatch", "", 1, True, None, False),
 ])
 def test_only_superseded_pr_ci_is_cancelled(
-    event: str, action: str, expected: bool,
+    event: str, action: str, attempt: int, same_repo: bool,
+    changes: dict[str, object] | None, expected: bool,
 ) -> None:
     ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
     concurrency = ci["concurrency"]
     condition = concurrency["cancel-in-progress"]
     assert isinstance(condition, str)
-    assert _ci_condition(condition, event=event, action=action) is expected
+    assert _ci_condition(
+        condition, event=event, action=action, attempt=attempt,
+        same_repo=same_repo, changes=changes,
+    ) is expected
 
 
-def _ci_group(template: str, event: str, ref: str, run: int, attempt: int) -> str:
+def _ci_group(
+    template: str, event: str, ref: str, run: int, attempt: int,
+    *, action: str = "", same_repo: bool = True, changes: dict[str, object] | None = None,
+) -> str:
     # Evaluate only the operands used by this workflow; unknown expressions fail.
+    metadata_clause = (
+        "(github.event_name == 'pull_request' && github.run_attempt == 1 && "
+        "github.event.action == 'edited' && "
+        "github.event.pull_request.head.repo.full_name == github.repository && "
+        "github.event.changes != null && github.event.changes.base == null && "
+        "(github.event.changes.title != null || github.event.changes.body != null))"
+    )
+    metadata_only = (
+        event == "pull_request"
+        and attempt == 1
+        and action == "edited"
+        and same_repo
+        and changes is not None
+        and changes.get("base") is None
+        and (changes.get("title") is not None or changes.get("body") is not None)
+    )
     operands: dict[str, str | bool] = {
         "github.workflow": "CI", "github.ref": ref, "github.run_id": str(run),
         "github.event_name == 'pull_request'": event == "pull_request",
         "github.run_attempt > 1": attempt > 1,
+        "format('metadata-{0}', github.ref)": f"metadata-{ref}",
+        metadata_clause: metadata_only,
     }
 
     def render(match: re.Match[str]) -> str:
-        for alternative in match[1].split("||"):
+        text = match[1].strip()
+        if text in operands:
+            return str(operands[text])
+        text = text.replace(metadata_clause, "__METADATA__")
+        local_operands = {**operands, "__METADATA__": metadata_only}
+        for alternative in text.split("||"):
             for term in alternative.split("&&"):
-                value = operands[term.strip()]
+                value = local_operands[term.strip()]
                 if not value:
                     break
             else:
@@ -292,15 +345,36 @@ def test_retry_leaves_newer_pr_run_pending() -> None:
     assert "dev" not in events["branches-ignore"]
     template = ci["concurrency"]["group"]
     ref = "refs/pull/42/merge"
-    first = _ci_group(template, "pull_request", ref, 100, 1)
-    edited = _ci_group(template, "pull_request", ref, 101, 1)
-    retry = _ci_group(template, "pull_request", ref, 100, 2)
-    assert first == edited
-    # Actions keeps one pending request per group. Enqueue A's retry after B.
-    pending = {edited: "B"}
+    first = _ci_group(template, "pull_request", ref, 100, 1, action="synchronize")
+    retargeted = _ci_group(
+        template, "pull_request", ref, 101, 1,
+        action="edited", changes={"base": {"ref": {"from": "main"}}},
+    )
+    body_edit_1 = _ci_group(
+        template, "pull_request", ref, 102, 1,
+        action="edited", changes={"body": {"from": "old"}},
+    )
+    body_edit_2 = _ci_group(
+        template, "pull_request", ref, 103, 1,
+        action="edited", changes={"title": {"from": "old"}},
+    )
+    body_retry = _ci_group(
+        template, "pull_request", ref, 102, 2,
+        action="edited", changes={"body": {"from": "old"}},
+    )
+    retry = _ci_group(template, "pull_request", ref, 100, 2, action="synchronize")
+    assert first == retargeted == f"ci-CI-{ref}"
+    assert body_edit_1 == body_edit_2 == f"ci-CI-metadata-{ref}"
+    assert body_edit_1 != first
+    assert body_retry == "ci-CI-102"
+    # Actions keeps one pending request per group. Enqueue A's retry and metadata edits after B.
+    pending = {retargeted: "B"}
     pending[retry] = "retry A"
-    assert pending[edited] == "B"
-    assert _ci_group(template, "pull_request", ref, 101, 2) != retry
+    pending[body_edit_1] = "body edit 1"
+    pending[body_edit_2] = "body edit 2"
+    assert pending[retargeted] == "B"
+    assert pending[body_edit_1] == "body edit 2"
+    assert _ci_group(template, "pull_request", ref, 101, 2, action="edited") != retry
 
 
 @pytest.mark.parametrize("event", ["push", "workflow_dispatch"])
@@ -317,22 +391,27 @@ def test_source_ci_does_not_allocate_retired_standalone_integration_jobs() -> No
     assert set(ci["jobs"]["pr-gate"]["needs"]) == {"checks", "unit-tests"}
 
 
-@pytest.mark.parametrize("event,cancelled,failed,base,expected", [
-    ("pull_request", False, False, "dev", True),
-    ("pull_request", False, True, "dev", True),
-    ("pull_request", True, False, "dev", False),
-    ("pull_request", True, True, "dev", False),
-    ("pull_request", False, False, "main", False),
-    ("push", False, False, "dev", False),
-    ("workflow_dispatch", False, False, "dev", False),
+@pytest.mark.parametrize("event,cancelled,failed,base,action,changes,expected", [
+    ("pull_request", False, False, "dev", "synchronize", None, True),
+    ("pull_request", False, True, "dev", "synchronize", None, True),
+    ("pull_request", False, False, "dev", "edited", {"base": {"ref": {"from": "main"}}}, True),
+    ("pull_request", False, False, "dev", "edited", {"body": {"from": "old"}}, True),
+    ("pull_request", False, False, "dev", "edited", {"title": {"from": "old"}}, True),
+    ("pull_request", False, False, "dev", "edited", None, True),
+    ("pull_request", True, False, "dev", "synchronize", None, False),
+    ("pull_request", True, True, "dev", "synchronize", None, False),
+    ("pull_request", False, False, "main", "synchronize", None, False),
+    ("push", False, False, "dev", "", None, False),
+    ("workflow_dispatch", False, False, "dev", "", None, False),
 ])
 def test_pr_aggregate_reports_failures_but_never_waits_after_cancellation(
-    event: str, cancelled: bool, failed: bool, base: str, expected: bool,
+    event: str, cancelled: bool, failed: bool, base: str,
+    action: str, changes: dict[str, object] | None, expected: bool,
 ) -> None:
     ci = yaml.safe_load((WORKFLOW.parent / "ci.yml").read_text(encoding="utf-8"))
     assert _ci_condition(
         ci["jobs"]["pr-gate"]["if"], event=event,
-        cancelled=cancelled, failed=failed, base=base,
+        cancelled=cancelled, failed=failed, base=base, action=action, changes=changes,
     ) is expected
 
 

@@ -465,17 +465,32 @@ def test_ci_unit_envelope_cannot_truncate_or_expand_reviewed_bound(
     )
 
 
-@pytest.mark.parametrize("event,state,base,cancelled,expected", [
-    ("pull_request", "open", "dev", False, (True, True, True)),
-    ("pull_request", "closed", "dev", False, (False, False, False)),
-    ("pull_request", "", "dev", False, (True, True, True)),
-    ("pull_request", "open", "dev", True, (True, True, False)),
-    ("pull_request", "open", "main", False, (True, True, False)),
-    ("push", "", "", False, (True, False, False)),
-    ("workflow_dispatch", "", "", False, (True, True, False)),
+@pytest.mark.parametrize("event,state,base,cancelled,action,attempt,head_repo,changes,expected", [
+    ("pull_request", "open", "dev", False, "synchronize", 1, "o/r", None, (True, True, True)),
+    ("pull_request", "closed", "dev", False, "edited", 1, "o/r", None, (False, False, False)),
+    ("pull_request", "open", "dev", False, "edited", 1, "o/r", {"title": {"from": "old"}}, (False, False, True)),
+    ("pull_request", "open", "dev", False, "edited", 1, "o/r", {"body": {"from": ""}}, (False, False, True)),
+    ("pull_request", "open", "dev", False, "edited", 2, "o/r", {"body": {"from": ""}}, (True, True, True)),
+    ("pull_request", "open", "dev", False, "edited", 1, "fork/r", {"body": {"from": ""}}, (True, True, True)),
+    ("pull_request", "open", "dev", False, "edited", 1, "o/r", {"base": {"ref": {"from": "main"}}}, (True, True, True)),
+    ("pull_request", "open", "dev", False, "edited", 1, "o/r", None, (True, True, True)),
+    ("pull_request", "open", "dev", False, "edited", 1, "o/r", {}, (True, True, True)),
+    ("pull_request", "", "dev", False, "opened", 1, "o/r", None, (True, True, True)),
+    ("pull_request", "open", "dev", True, "synchronize", 1, "o/r", None, (True, True, False)),
+    ("pull_request", "open", "main", False, "synchronize", 1, "o/r", None, (True, True, False)),
+    ("push", "", "", False, "", 1, "o/r", None, (True, False, False)),
+    ("workflow_dispatch", "", "", False, "", 1, "o/r", None, (True, True, False)),
 ])
 def test_actual_job_admission_excludes_closed_pr_edits_only(
-    event: str, state: str, base: str, cancelled: bool, expected: tuple[bool, bool, bool],
+    event: str,
+    state: str,
+    base: str,
+    cancelled: bool,
+    action: str,
+    attempt: int,
+    head_repo: str,
+    changes: dict[str, object] | None,
+    expected: tuple[bool, bool, bool],
 ) -> None:
     root = Path(__file__).resolve().parents[1]
     workflow, errors = MODULE._load(root / ".github/workflows/ci.yml")
@@ -485,8 +500,15 @@ def test_actual_job_admission_excludes_closed_pr_edits_only(
     ]
     replacements = {
         "github.event_name": repr(event),
+        "github.run_attempt == 1": repr(attempt == 1),
+        "github.event.action": repr(action),
         "github.event.pull_request.state": repr(state),
         "github.event.pull_request.base.ref": repr(base),
+        "github.event.pull_request.head.repo.full_name == github.repository": repr(head_repo == "o/r"),
+        "github.event.changes.base == null": repr(changes is None or changes.get("base") is None),
+        "github.event.changes.title != null": repr(changes is not None and changes.get("title") is not None),
+        "github.event.changes.body != null": repr(changes is not None and changes.get("body") is not None),
+        "github.event.changes != null": repr(changes is not None),
         "always()": "True", "!cancelled()": repr(not cancelled),
     }
     actual = []
@@ -494,9 +516,8 @@ def test_actual_job_admission_excludes_closed_pr_edits_only(
         condition = workflow["jobs"][name].get("if", "True")
         for expression, value in replacements.items():
             condition = condition.replace(expression, value)
-        actual.append(eval(condition.replace("&&", " and ").replace("||", " or "), {
-            "__builtins__": {},
-        }))
+        translated = condition.replace("&&", " and ").replace("||", " or ").replace("!(", "not (")
+        actual.append(eval(translated, {"__builtins__": {}}))
     assert tuple(actual) == expected
 
 
