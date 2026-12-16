@@ -1251,3 +1251,88 @@ def test_real_cold_driver_and_native_reentry_use_the_same_owner(
     assert rows[0].exit_code == 0 and rows[0].error is None
     log = rows[0].log_path.read_text(encoding="utf-8")
     assert log.count("fixed-native-out") == log.count("fixed-native-error") == 1
+
+
+needs_git = pytest.mark.skipif(shutil.which("git") is None, reason="git is required")
+
+
+def _git(cwd: Path, *arguments: str) -> str:
+    return subprocess.run(
+        ["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", *arguments],
+        cwd=cwd, check=True, capture_output=True, text=True,
+    ).stdout.strip()
+
+
+def _clear_git_repo_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in (
+        "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+
+def _provenance(adapter: ModuleType, payload: Path) -> tuple[dict[str, str], dict[str, Any]]:
+    provenance = adapter.source_provenance(
+        payload, "1.2.3", runtime_source=SimpleNamespace(manifest_fields=lambda _identity: {}), refusal=RuntimeError,
+    )
+    return provenance, json.loads(provenance["deployment_source"])
+
+
+@needs_git
+@pytest.mark.parametrize("layout", ["inside-git-dir", "bare-all", "bare-explicit", "plain"])
+def test_source_provenance_outside_a_work_tree_is_unknown(
+    adapter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, layout: str,
+) -> None:
+    _clear_git_repo_env(monkeypatch)
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path))
+    host = tmp_path / "host"
+    host.mkdir()
+    payload = host / "copilot-venue-plugins" / "agent-worktrees"
+    if layout == "inside-git-dir":
+        _git(host, "init", "-q", "--initial-branch=host-branch")
+        (host / "file.txt").write_text("host", encoding="utf-8")
+        _git(host, "add", "file.txt")
+        _git(host, "commit", "-q", "-m", "host")
+        payload = host / ".git" / "copilot-venue-plugins" / "agent-worktrees"
+    elif layout in ("bare-all", "bare-explicit"):
+        # "all" lets git discover the bare repository (not a work tree); "explicit" refuses it outright.
+        monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+        monkeypatch.setenv("GIT_CONFIG_KEY_0", "safe.bareRepository")
+        monkeypatch.setenv("GIT_CONFIG_VALUE_0", layout.removeprefix("bare-"))
+        _git(host, "init", "-q", "--bare")
+    payload.mkdir(parents=True)
+    (payload / "plugin.json").write_text("{}", encoding="utf-8")
+    provenance, source = _provenance(adapter, payload)
+    assert (provenance["commit"], provenance["branch"]) == ("unknown", "unknown")
+    assert (source["kind"], source["commit"], source["branch"], source["dirty"]) == ("local", "unknown", "unknown", None)
+
+
+@needs_git
+@pytest.mark.parametrize("dirty", [False, True])
+def test_source_provenance_reports_a_work_tree_checkout(
+    adapter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dirty: bool,
+) -> None:
+    _clear_git_repo_env(monkeypatch)
+    repo = tmp_path / "repo"
+    payload = repo / "plugins" / "agent-worktrees"
+    payload.mkdir(parents=True)
+    (payload / "plugin.json").write_text("{}", encoding="utf-8")
+    _git(repo, "init", "-q", "--initial-branch=feature")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "initial")
+    if dirty:
+        (payload / "plugin.json").write_text('{"changed": true}', encoding="utf-8")
+    commit = _git(repo, "rev-parse", "HEAD")
+    provenance, source = _provenance(adapter, payload)
+    assert (provenance["commit"], provenance["branch"]) == (commit, "feature")
+    assert (source["commit"], source["branch"], source["dirty"]) == (commit, "feature", dirty)
+
+
+def test_source_provenance_refuses_unexpected_git_failures(adapter: ModuleType, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(adapter.shutil, "which", lambda _name: "git")
+    monkeypatch.setattr(
+        adapter.subprocess, "run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess([], 128, "", "fatal: detected dubious ownership"),
+    )
+    with pytest.raises(RuntimeError, match="dubious ownership"):
+        _provenance(adapter, tmp_path)
