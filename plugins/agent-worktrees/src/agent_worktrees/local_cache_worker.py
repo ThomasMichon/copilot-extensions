@@ -217,6 +217,9 @@ def run(root: Path, directory: Path, request_id: str | None = None) -> int:
     copy_deadline = None
     restart_required = False
     while True:
+        from . import promoted_footprint_overlay
+
+        promoted_footprint_overlay.sync_checkout_overlay_best_effort(root, ensure_trust=False)
         guard_diagnostic = guarded_anchors.prepare(root)
         if copy_deadline is None:
             copy_deadline = time.monotonic() + DEFAULT_TIMEOUT_S

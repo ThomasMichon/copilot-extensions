@@ -31,6 +31,7 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from pathlib import Path
@@ -47,13 +48,19 @@ from . import config as cfg
 from . import git_ops, installer, permissions, repos, tracking
 from . import knowledge_overlay as overlay
 from . import knowledge_plugins as kp
+from ._promoted_overlay_discovery import (
+    collect_managed_checkouts as _collect_managed_checkouts_impl,
+    is_healable_footprint_marketplace_entry as _is_healable_footprint_marketplace_entry,
+    is_local_admitted_record as _is_local_admitted_record,
+    list_live_git_worktrees as _list_live_git_worktrees_impl,
+    resolve_local_pair_worktree as _resolve_local_pair_worktree,
+)
 
 LEDGER_FILE_NAME = "promoted-footprint-overlays.json"
 LEDGER_SCHEMA = "copilot-extensions.promoted-footprint-overlays"
 LEDGER_VERSION = 1
 _SETTINGS_REL = Path(".github") / "copilot" / "settings.local.json"
 _GIT_EXCLUDE_RULE = "/.github/copilot/settings.local.json"
-_TERMINAL_STATUSES = frozenset({"finalizing", "complete", "completed", "finalized", "archived"})
 _UNSET = object()
 
 
@@ -308,77 +315,6 @@ def _ensure_git_ignored(checkout: Path) -> None:
         )
 
 
-def _is_healable_footprint_marketplace_entry(
-    current: Any, override: PromotedMarketplaceOverride, *, had_prior_ledger: bool = False,
-) -> bool:
-    """True when ``current`` is a local-promotion path under ``override.footprint_root`` to reconcile."""
-    if not isinstance(current, dict) or set(current) != {"source"}:
-        return False
-    source = current.get("source")
-    if not isinstance(source, dict) or source.get("source") != "directory":
-        return False
-    raw_path = source.get("path")
-    if not isinstance(raw_path, str) or not raw_path.strip():
-        return False
-    try:
-        current_path = Path(raw_path.strip()).expanduser().resolve(strict=False)
-        footprint_root = override.footprint_root.resolve(strict=False)
-        desired_market = override.marketplace_dir.resolve(strict=False)
-    except OSError:
-        return False
-    if not current_path.is_relative_to(footprint_root):
-        return False
-    if had_prior_ledger or not current_path.is_dir():
-        return True
-    return not desired_market.is_relative_to(footprint_root / "generations")
-
-
-def _list_live_git_worktrees(anchor: Path) -> list[Path]:
-    """Return every live, non-bare, non-prunable checkout reported by ``git worktree list``."""
-    is_git_root = os.path.lexists(anchor / ".git") or (
-        (anchor / "HEAD").is_file() and (anchor / "objects").is_dir()
-    )
-    if not is_git_root:
-        return []
-    try:
-        result = git_ops.git(
-            "worktree", "list", "--porcelain", "-z",
-            cwd=anchor, isolated_repository=True, input_data=b"",
-            timeout=10, kill_tree=True, check=False,
-        )
-    except (git_ops.GitError, subprocess.TimeoutExpired, OSError):
-        return []
-    if result.returncode != 0:
-        return []
-    tokens = os.fsdecode(result.stdout).split("\0")
-    discovered: list[Path] = []
-    wt_path: str | None = None
-    is_bare = False
-    is_prunable = False
-
-    def _flush() -> None:
-        nonlocal wt_path, is_bare, is_prunable
-        if wt_path and not is_bare and not is_prunable:
-            candidate = Path(wt_path)
-            if candidate.is_dir():
-                discovered.append(candidate)
-        wt_path = None
-        is_bare = False
-        is_prunable = False
-
-    for token in tokens:
-        if token == "":
-            _flush()
-        elif token.startswith("worktree "):
-            wt_path = token[len("worktree "):]
-        elif token == "bare":
-            is_bare = True
-        elif token == "prunable" or token.startswith("prunable "):
-            is_prunable = True
-    _flush()
-    return discovered
-
-
 def _read_ledger_entry(ledger_file: Path, entry_key: str) -> dict[str, Any] | None:
     try:
         ledger_file.lstat()
@@ -421,14 +357,15 @@ def sync_checkout_overlay(
     checkout = Path(checkout_path).resolve()
     if not checkout.is_dir():
         raise PromotedFootprintOverlayError(f"Checkout directory does not exist: {checkout}")
+    effective_suite_root = default_suite_root() if suite_root is None else Path(suite_root)
     resolved_override: PromotedMarketplaceOverride | None
     if override is _UNSET:
-        resolved_override = resolve_promoted_marketplace_override(root=suite_root, env=env)
+        resolved_override = resolve_promoted_marketplace_override(root=effective_suite_root, env=env)
     else:
         resolved_override = override  # type: ignore[assignment]
 
     settings_path = checkout / _SETTINGS_REL
-    ledger_file = ledger_path(suite_root)
+    ledger_file = ledger_path(effective_suite_root)
     entry_key = _normalize_key(settings_path)
 
     # Fast no-op when both override and ledger are absent (including under symlinked profiles).
@@ -533,7 +470,10 @@ def sync_checkout_overlay(
                 ):
                     transfer_from_knowledge = True
                 elif not _is_healable_footprint_marketplace_entry(
-                    current, resolved_override, had_prior_ledger=prior is not None,
+                    current,
+                    resolved_override,
+                    had_prior_ledger=prior is not None,
+                    suite_root=default_suite_root() if suite_root is None else Path(suite_root),
                 ):
                     # Never claim an unowned operator-authored entry (even if its value
                     # happens to match desired) -- equality does not establish ownership.
@@ -594,37 +534,68 @@ def sync_checkout_overlay(
     }
 
 
-def _is_local_admitted_record(record: tracking.WorktreeRecord, config: cfg.Config) -> bool:
-    """Validate native execution-space ownership before acting on a tracking record."""
-    if record.status in _TERMINAL_STATUSES:
-        return False
-    if not record.worktree_path:
-        return False
-    from . import execution_spaces, retained_checkout
-
+def sync_checkout_overlay_best_effort(
+    checkout_path: str | Path,
+    *,
+    suite_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    ensure_trust: bool = False,
+) -> dict[str, Any]:
+    """Dynamically repair one checkout's ``settings.local.json`` overlay without blocking launch."""
     try:
-        execution_spaces.require_record_mutation(record, config)
-    except execution_spaces.ExecutionSpaceError:
-        return False
-    if retained_checkout.is_local(record, config):
-        return True
-    actual = cfg.detect_platform()
-    if record.platform != actual or config.platform != actual:
-        return False
-    try:
-        local = execution_spaces.require_owner_identity(record.execution_machine, config)
-    except execution_spaces.ExecutionSpaceError:
-        if record.machine_identity is not None and record._reporting_context is None:
-            return False
-        local = False
-    if local:
-        return True
-    from .legacy_wsl_record_locality import resolve_legacy_wsl_owner_ref
+        return sync_checkout_overlay(
+            checkout_path, suite_root=suite_root, env=env, ensure_trust=ensure_trust,
+        )
+    except (
+        PromotedFootprintOverlayError,
+        PromotedOverrideError,
+        overlay.KnowledgePluginError,
+        permissions.FolderTrustError,
+        OSError,
+    ) as exc:
+        print(
+            f"[promoted-overlay] skipped repair for {checkout_path}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return {
+            "action": "error",
+            "checkout": str(checkout_path),
+            "changed": False,
+            "trusted": False,
+            "error": str(exc),
+        }
 
-    ref = tracking.parse_claim_ref(
-        tracking.format_claim_ref(record.execution_machine, record.repo, record.worktree_id),
-    )
-    return ref is not None and resolve_legacy_wsl_owner_ref(ref, config) is not None
+
+def sync_record_and_pair_overlays(
+    record: tracking.WorktreeRecord,
+    *,
+    config: cfg.Config | None = None,
+    suite_root: Path | None = None,
+    env: Mapping[str, str] | None = None,
+    ensure_trust: bool = False,
+) -> list[dict[str, Any]]:
+    """Dynamically repair ``settings.local.json`` on an admitted worktree and its paired sibling."""
+    del config  # Reserved for future project-scoped options.
+    if not record.worktree_path or not Path(record.worktree_path).is_dir():
+        return []
+    results = [
+        sync_checkout_overlay_best_effort(
+            record.worktree_path, suite_root=suite_root, env=env, ensure_trust=ensure_trust,
+        )
+    ]
+    pair_path = _resolve_local_pair_worktree(record)
+    if pair_path is not None:
+        results.append(
+            sync_checkout_overlay_best_effort(
+                pair_path, suite_root=suite_root, env=env, ensure_trust=ensure_trust,
+            )
+        )
+    return results
+
+
+def _list_live_git_worktrees(anchor: Path) -> list[Path]:
+    return _list_live_git_worktrees_impl(anchor)
 
 
 def _collect_managed_checkouts(
@@ -634,130 +605,15 @@ def _collect_managed_checkouts(
     retiring: bool,
     suite_root: Path | None,
 ) -> tuple[list[Path], list[str]]:
-    """Collect deduplicated admitted anchor/worktree paths plus stale ledger keys to prune.
-
-    Anchors come exclusively from registered projects (never inventory-only
-    ``repos.list_repos()`` reference checkouts). Worktree records are filtered by
-    native execution-space locality (mirroring ``worktree_trust.ensure_record_trusted``).
-    Ledger-derived checkouts are included only for full retirement (``retiring=True``
-    with both ``anchors`` and ``worktrees`` enabled), never bypassing explicit filters
-    or re-admitting terminal worktrees.
-    """
-    candidates: dict[str, Path] = {}
-
-    def _add(raw: str | Path | None) -> None:
-        if not raw:
-            return
-        try:
-            resolved = Path(raw).expanduser().resolve()
-        except OSError:
-            return
-        candidates.setdefault(_normalize_key(resolved), resolved)
-
-    try:
-        projects = installer.read_projects_registry(strict=False).get("projects", {})
-        project_entries = projects if isinstance(projects, dict) else {}
-    except Exception:
-        project_entries = {}
-
-    project_anchors: dict[str, Path] = {}
-
-    def _record_anchor(raw: str | Path | None) -> None:
-        if not raw:
-            return
-        try:
-            resolved = Path(raw).expanduser().resolve()
-        except OSError:
-            return
-        project_anchors.setdefault(_normalize_key(resolved), resolved)
-
-    for project_name, meta in project_entries.items():
-        anchor = meta.get("anchor") if isinstance(meta, dict) else None
-        if isinstance(anchor, str) and anchor:
-            _record_anchor(anchor)
-        else:
-            try:
-                _entry, root = repos.resolve_registered_repo(project_name)
-                _record_anchor(root)
-            except Exception:
-                pass
-        # Also include any paired companion knowledge repo anchor configured for this project.
-        try:
-            project_config = cfg.load_config(
-                cfg.project_dir(project_name) / "config.yaml", project=project_name,
-            )
-            knowledge_name = getattr(project_config, "knowledge_repo", None)
-            if isinstance(knowledge_name, str) and knowledge_name:
-                _k_entry, k_root = repos.resolve_registered_repo(knowledge_name)
-                _record_anchor(k_root)
-        except Exception:
-            pass
-
-    if anchors:
-        for anchor_path in project_anchors.values():
-            _add(anchor_path)
-
-    if worktrees:
-        # Discover every live checkout reported by `git worktree list` (including unindexed,
-        # detached, or manually created worktrees) for each registered project/companion anchor.
-        for anchor_key, anchor_path in project_anchors.items():
-            if not anchor_path.is_dir():
-                continue
-            for wt_path in _list_live_git_worktrees(anchor_path):
-                if not anchors and _normalize_key(wt_path) == anchor_key:
-                    continue
-                _add(wt_path)
-
-        for project_name in project_entries:
-            try:
-                project_config = cfg.load_config(
-                    cfg.project_dir(project_name) / "config.yaml", project=project_name,
-                )
-                records = tracking.list_records(cfg.tracking_dir(project_name), copy_records=False)
-            except Exception:
-                continue
-            for record in records:
-                if not _is_local_admitted_record(record, project_config):
-                    continue
-                _add(record.worktree_path)
-                # Follow paired companion worktree refs (e.g. knowledge repos not in projects.yaml).
-                if record.pair_kind == "worktree" and record.pair_ref:
-                    claim = tracking.parse_claim_ref(record.pair_ref)
-                    if claim is None or not claim.project:
-                        continue
-                    pair_repo, pair_wt_id = claim.project, claim.worktree_id
-                    try:
-                        pair_record_path = cfg.tracking_dir(pair_repo) / f"{pair_wt_id}.yaml"
-                        if not pair_record_path.is_file():
-                            continue
-                        pair_record = tracking.load_record(pair_record_path)
-                        pair_config = cfg.load_config(
-                            cfg.project_dir(pair_repo) / "config.yaml", project=pair_repo,
-                        )
-                        if _is_local_admitted_record(pair_record, pair_config):
-                            _add(pair_record.worktree_path)
-                    except Exception:
-                        continue
-
-    stale_keys: list[str] = []
-    ledger_file = ledger_path(suite_root)
-    if ledger_file.is_file():
-        try:
-            with tracking._RecordLock(ledger_file, timeout=10.0, require_sidecar=True):
-                entries = _load_ledger_unlocked(ledger_file)
-            for key, entry_record in entries.items():
-                raw_checkout = entry_record.get("checkout") if isinstance(entry_record, dict) else None
-                if isinstance(raw_checkout, str) and raw_checkout:
-                    path = Path(raw_checkout)
-                    if not path.is_dir():
-                        stale_keys.append(key)
-                    elif retiring and anchors and worktrees:
-                        _add(path)
-        except Exception:
-            pass
-
-    existing = [path for path in candidates.values() if path.is_dir()]
-    return existing, stale_keys
+    return _collect_managed_checkouts_impl(
+        anchors=anchors,
+        worktrees=worktrees,
+        retiring=retiring,
+        ledger_file=ledger_path(suite_root),
+        load_ledger=_load_ledger_unlocked,
+        normalize_key=_normalize_key,
+        list_worktrees=_list_live_git_worktrees,
+    )
 
 
 def refresh_managed_overlays(
@@ -770,11 +626,12 @@ def refresh_managed_overlays(
     ensure_trust: bool = True,
 ) -> dict[str, Any]:
     """Refresh (or retire) promoted-footprint overlays across managed anchors and worktrees."""
-    resolved_override = resolve_promoted_marketplace_override(root=suite_root, env=env)
+    effective_suite_root = default_suite_root() if suite_root is None else Path(suite_root)
+    resolved_override = resolve_promoted_marketplace_override(root=effective_suite_root, env=env)
     # Fast-path exit: when neither override nor ledger exists, skip all project/worktree discovery.
     if resolved_override is None and checkouts is None:
         try:
-            ledger_path(suite_root).lstat()
+            ledger_path(effective_suite_root).lstat()
         except FileNotFoundError:
             return {
                 "override_active": False,

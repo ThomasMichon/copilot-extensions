@@ -97,8 +97,11 @@ def prepare_for_launch(
                 result = RefreshResult("failed", blocking=1, detail=f"plugin composition failed: {exc}")
                 print(result.diagnostic, file=sys.stderr, flush=True)
                 return _report(result)
-        from . import guarded_anchors
+        from . import guarded_anchors, promoted_footprint_overlay
 
+        promoted_footprint_overlay.sync_checkout_overlay_best_effort(
+            repo_root, ensure_trust=False,
+        )
         diagnostic = guarded_anchors.prepare(repo_root)
         if diagnostic:
             print(diagnostic, file=sys.stderr, end="", flush=True)

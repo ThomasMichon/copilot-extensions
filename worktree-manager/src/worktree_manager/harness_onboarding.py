@@ -19,8 +19,8 @@ from machine_transport import (local_execution_platform, machine_name, merge_mac
 
 from . import bootstrap_harness as boot
 from . import (
-    application_footprints, bootstrap_pairing, harness_state, promoted_footprint, registered_suite,
-    runtime_identity, runtime_source_repository,
+    application_footprints, bootstrap_pairing, harness_state, main_marketplace,
+    promoted_footprint, registered_suite, runtime_identity, runtime_source_repository,
 )
 from .config_write_lock import config_write_lock, retained_sidecar_lock
 from .onboarding_failure import phase
@@ -154,6 +154,40 @@ def target_machines(anchor: Path, project_config: Path) -> tuple[str, ...]:
     entry = entries.get(context.customization_key) if context.customization_key else None
     selected = machine_name(entry) if entry and not configured and context.environment != "wsl" else context.execution_machine
     return tuple(dict.fromkeys((selected, context.execution_machine, context.machine)))
+
+
+def _refresh_onboarded_overlays(
+    root: Path, *, local_promoted_folder: Path | None, anchors: dict[str, Path],
+) -> None:
+    """Best-effort pure-schema settings.local.json overlay refresh on onboarded anchors."""
+    from . import footprint_migration_services as migration_services
+
+    home = root.parent if root.name == ".copilot-extensions" else Path.home()
+    launcher, pin_root = migration_services.side_launcher(home, "agent-worktrees", "new")
+    if launcher is None or not launcher.is_file():
+        return
+    env = migration_services.side_environment(
+        migration_services.scrubbed_environment(), home, "agent-worktrees", "new",
+        pin_root=pin_root,
+    )
+    if local_promoted_folder is not None and not env.get(promoted_footprint.OVERRIDE_ENV):
+        env[promoted_footprint.OVERRIDE_ENV] = str(local_promoted_folder)
+    args = ["refresh-promoted-overlays", "--json"]
+    for anchor_path in anchors.values():
+        args.extend(["--checkout", str(anchor_path)])
+    try:
+        subprocess.run(
+            migration_services.launcher_argv(launcher, args),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=120,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        pass
 
 
 def install_prepared(command: list[str]) -> int:
@@ -373,6 +407,21 @@ def main(argv: list[str] | None = None) -> int:
                 code = install_prepared(command)
                 if code:
                     raise subprocess.CalledProcessError(code, "application installation")
+                if published_applications and not args.stage:
+                    if (
+                        active_local_folder is None
+                        and not args.frozen_seeds
+                        and checkout is not None
+                        and os.environ.get(promoted_footprint.OVERRIDE_DISABLE_ENV) != "1"
+                        and promoted_footprint.resolve_promoted_footprint_override_path(root=root) is None
+                    ):
+                        main_marketplace.sync_main_marketplace_from_checkout(
+                            checkout, commit, suite_root=root, deadline=deadline,
+                        )
+                    if any(app.name == "agent-worktrees" for app in plan):
+                        _refresh_onboarded_overlays(
+                            root, local_promoted_folder=local_promoted_folder, anchors=anchors,
+                        )
         except subprocess.CalledProcessError as error:
             return error.returncode
         return 0

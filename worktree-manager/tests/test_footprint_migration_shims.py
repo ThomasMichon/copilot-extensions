@@ -1441,5 +1441,54 @@ def test_target_is_current_requires_owner_execute_bit_for_mixed_modes(
         ) is True
 
 
+def test_shims_migrate_runtime_root_pointers_and_all_app_resolvers_with_rollback(
+    tmp_path: Path,
+) -> None:
+    """Migrated apps update existing runtime-root pointers and bin/resolve-runtime.* shims reversibly."""
+    home = tmp_path
+    suite = home / ".copilot-extensions"
+    (suite / "install-footprint").parent.mkdir(parents=True, exist_ok=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    # Seed migrated apps + protected SSH carrier.
+    for app, ver in (("agent-worktrees", "1.5.0"), ("agent-codespaces", "0.9.0"), ("agent-dispatch", "0.28.0"), ("agent-ssh", "0.5.0")):
+        _seed_new_app(home, app, ver)
+        pointer = suite / app / "runtime-root"
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        pointer.write_text(f"{home / ('.' + app)}\n", encoding="utf-8")
+
+    # Seed legacy bin/resolve-runtime.{ps1,sh,cmd} for non-worktrees migrated apps.
+    cs_bin = home / ".agent-codespaces" / "bin"
+    cs_bin.mkdir(parents=True, exist_ok=True)
+    orig_cs_ps1 = "# original codespaces resolver\n$AgentRtPy = 'legacy'\n"
+    orig_cs_sh = "#!/bin/sh\nAGENT_RT_PY='legacy'\n"
+    (cs_bin / "resolve-runtime.ps1").write_text(orig_cs_ps1, encoding="utf-8")
+    (cs_bin / "resolve-runtime.sh").write_text(orig_cs_sh, encoding="utf-8")
+
+    installed = shims.install(home)
+    assert installed["status"] == "installed"
+
+    # Non-carrier runtime-root pointers now point to ~/.copilot-extensions/apps/<app>.
+    for app in ("agent-worktrees", "agent-codespaces", "agent-dispatch"):
+        assert (suite / app / "runtime-root").read_text(encoding="utf-8").strip() == str(suite / "apps" / app)
+    # Protected SSH carrier pointer is never touched.
+    assert (suite / "agent-ssh" / "runtime-root").read_text(encoding="utf-8").strip() == str(home / ".agent-ssh")
+
+    # Non-worktrees app resolve-runtime.{ps1,sh} are shimmed with default_app=agent-codespaces.
+    shimmed_ps1 = (cs_bin / "resolve-runtime.ps1").read_text(encoding="utf-8")
+    shimmed_sh = (cs_bin / "resolve-runtime.sh").read_text(encoding="utf-8")
+    assert shims.SHIM_MARKER in shimmed_ps1 and ".agent-codespaces" in shimmed_ps1
+    assert shims.SHIM_MARKER in shimmed_sh and ".agent-codespaces" in shimmed_sh
+
+    # Rollback restores both runtime-root pointers and legacy resolve-runtime.* byte-for-byte.
+    removed = shims.remove(home)
+    assert removed["status"] == "removed"
+    for app in ("agent-worktrees", "agent-codespaces", "agent-dispatch"):
+        assert (suite / app / "runtime-root").read_text(encoding="utf-8") == f"{home / ('.' + app)}\n"
+    assert (cs_bin / "resolve-runtime.ps1").read_text(encoding="utf-8") == orig_cs_ps1
+    assert (cs_bin / "resolve-runtime.sh").read_text(encoding="utf-8") == orig_cs_sh
+
+
+
 
 

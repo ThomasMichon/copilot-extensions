@@ -338,7 +338,7 @@ def _cmd_launcher_shim(app: str, cmd: str, root_env: str | None = None) -> str:
     )
 
 
-def _resolve_runtime_ps1_shim() -> str:
+def _resolve_runtime_ps1_shim(default_app: str = "agent-worktrees") -> str:
     return (
         f"# {SHIM_MARKER}\n"
         "param([ValidateSet('normal', 'read-only', 'ready')][string]$TraceMode = 'normal')\n"
@@ -346,7 +346,7 @@ def _resolve_runtime_ps1_shim() -> str:
         "$AwPy = $null\n"
         "$profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }\n"
         "$profileRoot = $profileRoot.TrimEnd('\\', '/')\n"
-        "$_rtRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { Join-Path $profileRoot '.agent-worktrees' }\n"
+        f"$_rtRoot = if ($env:AGENT_RT_ROOT) {{ $env:AGENT_RT_ROOT }} else {{ Join-Path $profileRoot '.{default_app}' }}\n"
         "$_rtRoot = $_rtRoot.TrimEnd('\\', '/')\n"
         "$_rtParent = (Split-Path -Parent $_rtRoot).TrimEnd('\\', '/')\n"
         "$_rtLeaf = Split-Path -Leaf $_rtRoot\n"
@@ -371,7 +371,7 @@ def _resolve_runtime_ps1_shim() -> str:
     )
 
 
-def _resolve_runtime_sh_shim() -> str:
+def _resolve_runtime_sh_shim(default_app: str = "agent-worktrees") -> str:
     return (
         "# shellcheck shell=sh\n"
         f"# {SHIM_MARKER}\n"
@@ -379,7 +379,7 @@ def _resolve_runtime_sh_shim() -> str:
         'AW_PY=""\n'
         '_rt_profile="${HOME:-${USERPROFILE:-}}"\n'
         '_rt_profile="${_rt_profile%/}"\n'
-        '_rt_root="${AGENT_RT_ROOT:-$_rt_profile/.agent-worktrees}"\n'
+        f'_rt_root="${{AGENT_RT_ROOT:-$_rt_profile/.{default_app}}}"\n'
         '_rt_root="${_rt_root%/}"\n'
         '_rt_app="$_rt_root"\n'
         'case "$_rt_root" in\n'
@@ -409,7 +409,7 @@ def _resolve_runtime_sh_shim() -> str:
     )
 
 
-def _resolve_runtime_cmd_shim() -> str:
+def _resolve_runtime_cmd_shim(default_app: str = "agent-worktrees") -> str:
     return (
         "@echo off\r\n"
         f"REM {SHIM_MARKER}\r\n"
@@ -417,7 +417,7 @@ def _resolve_runtime_cmd_shim() -> str:
         'set "AW_PY="\r\n'
         'set "_CE_PROF=%USERPROFILE%"\r\n'
         'if "%_CE_PROF:~-1%"=="\\" set "_CE_PROF=%_CE_PROF:~0,-1%"\r\n'
-        'if defined AGENT_RT_ROOT (set "_CE_ROOT=%AGENT_RT_ROOT%") else (set "_CE_ROOT=%_CE_PROF%\\.agent-worktrees")\r\n'
+        f'if defined AGENT_RT_ROOT (set "_CE_ROOT=%AGENT_RT_ROOT%") else (set "_CE_ROOT=%_CE_PROF%\\.{default_app}")\r\n'
         'set "_CE_ROOT=%_CE_ROOT:/=\\%"\r\n'
         'if "%_CE_ROOT:~-1%"=="\\" set "_CE_ROOT=%_CE_ROOT:~0,-1%"\r\n'
         'for %%I in ("%_CE_ROOT%") do (\r\n'
@@ -559,6 +559,19 @@ def _collect_targets(home: Path) -> list[tuple[Path, bytes, bool]]:
                 (legacy_root / "bin" / f"{app}.sh", sh, True),
                 (legacy_root / "bin" / app, sh, True),
             ])
+            if app != "agent-worktrees":
+                for name, content, executable in (
+                    ("resolve-runtime.ps1", _resolve_runtime_ps1_shim(app).encode("utf-8"), False),
+                    ("resolve-runtime.sh", _resolve_runtime_sh_shim(app).encode("utf-8"), True),
+                    ("resolve-runtime.cmd", _resolve_runtime_cmd_shim(app).encode("utf-8"), False),
+                ):
+                    dest = legacy_root / "bin" / name
+                    if dest.is_file() and not dest.is_symlink():
+                        targets.append((dest, content, executable))
+        runtime_root_pointer = states.suite_root(home) / app / "runtime-root"
+        if runtime_root_pointer.is_file() and not runtime_root_pointer.is_symlink():
+            new_app_root = states.suite_root(home) / "apps" / app
+            targets.append((runtime_root_pointer, f"{new_app_root}\n".encode("utf-8"), False))
         for suffix, content, executable in (
             (".ps1", ps1, False),
             (".cmd", cmd, False),
