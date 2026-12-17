@@ -1638,6 +1638,27 @@ class TestPluginInjectionContract:
         assert "related_plugins" not in resolved_restricted.venue
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "target",
+        [
+            {"security_profile": "restricted"},
+            {"security_profile": "trusted", "effective_security_profile": "restricted"},
+            {"security_profile": "trusted", "configured_security_profile": "restricted"},
+            {"security_profile": "trusted", "observed_security_profile": "restricted"},
+        ],
+    )
+    async def test_venue_plugin_plan_refuses_restricted_security_profiles(
+        self, target: dict[str, Any],
+    ) -> None:
+        from unittest.mock import AsyncMock
+        from agent_bridge.venue_plugins import prepare_venue_plugins
+
+        transport = AsyncMock()
+        with pytest.raises(RuntimeError, match="Restricted"):
+            await prepare_venue_plugins(target, transport, "/workspaces/project")
+        transport.run.assert_not_awaited()
+
+    @pytest.mark.asyncio
     async def test_legacy_resolver_without_kwarg_still_works(self) -> None:
         # _MockResolver.resolve has no extra_plugins kwarg; with empty sourcing
         # (the default) it must resolve fine.

@@ -260,18 +260,10 @@ async def test_prepare_uses_selected_transport_and_returns_each_directory(monkey
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "target",
-    [
-        {"security_profile": "restricted"},
-        {"security_profile": "trusted", "effective_security_profile": "restricted"},
-        {"security_profile": "trusted", "observed_security_profile": "restricted"},
-    ],
-)
-async def test_restricted_venue_refuses_before_any_transport(target):
+async def test_restricted_venue_refuses_before_any_transport():
     transport = AsyncMock()
     with pytest.raises(RuntimeError, match="Restricted"):
-        await prepare_venue_plugins(target, transport, "/workspaces/project")
+        await prepare_venue_plugins({"security_profile": "restricted"}, transport, "/workspaces/project")
     transport.run.assert_not_awaited()
 
 
