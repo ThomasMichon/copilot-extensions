@@ -36,7 +36,7 @@ def _ado_pr(number: int, *, author: str, reviewers: list[dict[str, Any]]) -> dic
         "creationDate": "2026-12-16T00:00:00Z",
         "createdBy": {"id": author},
         "reviewers": reviewers,
-        "repository": {"name": "odsp-web", "project": {"name": "ODSP-Web"}},
+        "repository": {"name": "repository", "project": {"name": "Project"}},
     }
 
 
@@ -53,7 +53,7 @@ def test_observation_population_v3_native_groups_7_branches_and_retry_after(
         "where": {"assigned": {"users": [U1], "groups": GROUPS}},
     })
     assert len(obs_pop.validate(
-        "azure-devops", "ODSP-Web/odsp-web", "https://onedrive.visualstudio.com",
+        "azure-devops", "Project/repository", "https://dev.azure.com/example",
         expr, max_pages=20, max_pulls=200, result_version=3,
     )) == 7
 
@@ -74,8 +74,8 @@ def test_observation_population_v3_native_groups_7_branches_and_retry_after(
 
     monkeypatch.setattr(obs_pop, "_read", fake_read)
     res = obs_pop.population(
-        "azure-devops", "ODSP-Web/odsp-web",
-        api_base="https://onedrive.visualstudio.com",
+        "azure-devops", "Project/repository",
+        api_base="https://dev.azure.com/example",
         expression=expr,
         credential_source=_DummyCredSource(),  # type: ignore[arg-type]
         max_pages=20, max_pulls=200, result_version=3,
@@ -99,8 +99,8 @@ def test_observation_population_v3_native_groups_7_branches_and_retry_after(
 
     monkeypatch.setattr(obs_pop, "_read", fake_read_429)
     res_429 = obs_pop.population(
-        "azure-devops", "ODSP-Web/odsp-web",
-        api_base="https://onedrive.visualstudio.com",
+        "azure-devops", "Project/repository",
+        api_base="https://dev.azure.com/example",
         expression=expr,
         credential_source=_DummyCredSource(),  # type: ignore[arg-type]
         max_pages=20, max_pulls=200, result_version=3,
@@ -113,7 +113,7 @@ def test_observation_population_v3_native_groups_7_branches_and_retry_after(
     # Legacy v1/v2 still rejects assigned.groups and leaves existing descriptor untouched.
     with pytest.raises(FilterError):
         obs_pop.validate(
-            "azure-devops", "ODSP-Web/odsp-web", "https://onedrive.visualstudio.com",
+            "azure-devops", "Project/repository", "https://dev.azure.com/example",
             expr, max_pages=4, max_pulls=200, result_version=2,
         )
     doc = obs_pop.contract()
@@ -133,7 +133,7 @@ def test_gen4_group_only_retained_pr_enters_survives_partial_and_departs_on_comp
     )
     store.provision()
     identity = RepositoryIdentity(
-        "ns-g4", "azure-devops", "https://onedrive.visualstudio.com", "ado", "ODSP-Web/odsp-web",
+        "ns-g4", "azure-devops", "https://dev.azure.com/example", "ado", "Project/repository",
     )
     caps = {identity.key: obs_pop.contract()["providers_v3"]["azure-devops"]}
     projection = FilteredProjection(store, (identity,), capabilities=caps)
@@ -245,14 +245,14 @@ else:
     raw = Path(args[args.index("--filter-file") + 1]).read_bytes()
     rev = hashlib.sha256(raw).hexdigest()
     facts = {
-        "repo": "ODSP-Web/odsp-web", "from": ["22222222-2222-2222-2222-222222222222"],
+        "repo": "Project/repository", "from": ["22222222-2222-2222-2222-222222222222"],
         "assigned": [], "created_at": 100, "activity_at": None, "tags": None, "publication": "published",
     }
     if rv == 3:
         facts["assigned_groups"] = ["aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"]
     res = {
         "schema": "agent-worktrees.pr-population", "version": rv, "provider": "azure-devops",
-        "api_base": "https://onedrive.visualstudio.com", "repo": "ODSP-Web/odsp-web",
+        "api_base": "https://dev.azure.com/example", "repo": "Project/repository",
         "filter_revision": rev, "outcome": "complete", "pages": 1, "max_pages": mp,
         "max_pulls": 200, "error": "", "pulls": [{"number": 9, "facts": facts, "match": "match"}],
     }
@@ -263,7 +263,7 @@ else:
         encoding="utf-8",
     )
     identity = RepositoryIdentity(
-        "ns-compat", "azure-devops", "https://onedrive.visualstudio.com", "ado", "ODSP-Web/odsp-web",
+        "ns-compat", "azure-devops", "https://dev.azure.com/example", "ado", "Project/repository",
     )
     cfg = tmp_path / "inv.yaml"
     cfg.write_text("{}", encoding="utf-8")
@@ -322,8 +322,8 @@ def test_overlapping_page_conflict_nulls_assigned_groups_and_rejects_malformed_u
 
     monkeypatch.setattr(obs_pop, "_read", fake_read)
     res = obs_pop.population(
-        "azure-devops", "ODSP-Web/odsp-web",
-        api_base="https://onedrive.visualstudio.com",
+        "azure-devops", "Project/repository",
+        api_base="https://dev.azure.com/example",
         expression=expr,
         credential_source=_DummyCredSource(),  # type: ignore[arg-type]
         max_pages=20, max_pulls=200, result_version=3,
@@ -335,7 +335,7 @@ def test_overlapping_page_conflict_nulls_assigned_groups_and_rejects_malformed_u
     # Malformed non-UUID assigned_groups is rejected by filtered_state validation.
     from agent_pull_requests.filtered_state import facts as validate_facts
     identity = RepositoryIdentity(
-        "ns-uuid", "azure-devops", "https://onedrive.visualstudio.com", "ado", "ODSP-Web/odsp-web",
+        "ns-uuid", "azure-devops", "https://dev.azure.com/example", "ado", "Project/repository",
     )
     with pytest.raises(ValueError):
         validate_facts(
@@ -347,3 +347,88 @@ def test_overlapping_page_conflict_nulls_assigned_groups_and_rejects_malformed_u
             identity,
             native_groups=True,
         )
+
+
+def test_gen4_gateway_storage_discriminator_and_client_binding(tmp_path: Path) -> None:
+    import asyncio
+    from fleet_manager.gateway_service_handler import BoundedServiceResponse, ServiceResponse
+    from fleet_manager.local_service_handler import LocalCallerContext, LocalServiceRequest
+    from agent_pull_requests.filtered_subscriptions import PROTOCOL as POP_PROTOCOL
+    from agent_pull_requests.watch_gateway import WatchGateway, WatchScopeBinding
+    from agent_pull_requests.watch_replay import ConsumerScope
+    from agent_pull_requests_service.filtered_client import PopulationClient
+
+    async def scenario() -> None:
+        now = 1_700_000_000
+        store4 = ReplayStore(
+            tmp_path / "g4", "ns-gw", clock=lambda: now,
+            repository_cache=True, repository_continuing=True,
+            repository_filtered=True, repository_filtered_groups=True,
+        )
+        store4.provision()
+        identity = RepositoryIdentity(
+            "ns-gw", "azure-devops", "https://dev.azure.com/example", "ado", "Project/repository",
+        )
+        caps = {identity.key: obs_pop.contract()["providers_v3"]["azure-devops"]}
+        proj4 = FilteredProjection(store4, (identity,), capabilities=caps)
+        scope = ConsumerScope("consumer-1", identity.key, identity.repo)
+        gw4 = WatchGateway(
+            store4, fleet=None, gateway=None, slot=None,
+            bindings=(WatchScopeBinding("local-1000", "proj", scope),),
+            local=True, repositories=proj4,
+        )
+
+        # Capabilities advertises storage v4 + assigned_groups semantics.
+        cap_req = LocalServiceRequest(
+            LocalCallerContext("ns-gw", "local-1000", now + 60),
+            "GET", "/v1/populations/proj/capabilities", (), b"",
+        )
+        cap_resp = await gw4.handle_local(cap_req)
+        assert isinstance(cap_resp, (ServiceResponse, BoundedServiceResponse))
+        cap_doc = json.loads(cap_resp.body)
+        assert cap_doc["storage"] == "repository_cache_version:4"
+        assert cap_doc["assigned_groups"] == "native-container-ids/v1"
+
+        # PopulationClient(storage_version=4) binds the storage discriminator.
+        client4 = PopulationClient(tmp_path / "sock", "ns-gw", "proj", storage_version=4)
+        client4._accept_selection(cap_doc)
+        assert client4.binding is not None and client4.binding["storage"] == "repository_cache_version:4"
+
+        sub_req_body = {
+            "request_id": "req-g4",
+            "ttl": 3600,
+            "filter": {"protocol": PROTOCOL, "where": {"assigned": {"groups": [G1]}}},
+        }
+        # Missing or wrong storage discriminator on gen-4 POST -> 409 before mutation!
+        for bad_env in (
+            {
+                "protocol": POP_PROTOCOL, "namespace": "ns-gw",
+                "repository_key": identity.key, "request": sub_req_body,
+            },
+            {
+                "protocol": POP_PROTOCOL, "namespace": "ns-gw",
+                "repository_key": identity.key, "storage": "repository_cache_version:3",
+                "request": sub_req_body,
+            },
+        ):
+            resp = await gw4.handle_local(LocalServiceRequest(
+                LocalCallerContext("ns-gw", "local-1000", now + 60),
+                "POST", "/v1/populations/proj/subscribe",
+                (("content-type", "application/json"),),
+                json.dumps(bad_env).encode("utf-8"),
+            ))
+            assert isinstance(resp, (ServiceResponse, BoundedServiceResponse))
+            assert resp.status == 409
+            assert json.loads(resp.body)["error"] == "repository_binding_mismatch"
+
+        # Valid storage v4 discriminator succeeds!
+        ok_resp = await gw4.handle_local(LocalServiceRequest(
+            LocalCallerContext("ns-gw", "local-1000", now + 60),
+            "POST", "/v1/populations/proj/subscribe",
+            (("content-type", "application/json"),),
+            json.dumps({**client4.binding, "request": sub_req_body}).encode("utf-8"),
+        ))
+        assert isinstance(ok_resp, (ServiceResponse, BoundedServiceResponse))
+        assert ok_resp.status == 200
+
+    asyncio.run(scenario())
