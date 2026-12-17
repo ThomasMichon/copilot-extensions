@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
@@ -54,6 +55,7 @@ class TestFederationConfig:
 
         ws_cfg = FederationSpokeConfig(endpoint="wss://hub.example.com/prefix/api/v1/federation/ws")
         assert ws_cfg.ws_url() == "wss://hub.example.com/prefix/api/v1/federation/ws"
+        assert ws_cfg.http_base_url() == "https://hub.example.com/prefix"
 
     def test_invalid_endpoint_and_backoff_fail_validation(self) -> None:
         with pytest.raises(ValidationError):
@@ -66,9 +68,14 @@ class TestFederationConfig:
                 reconnect_min_s=10.0,
                 reconnect_max_s=5.0,
             )
+        with pytest.raises(ValidationError):
+            ServiceConfig(
+                federated_endpoint="ftp://bad.example.com",
+                federation=FederationSpokeConfig(token_env="HUB_TOKEN"),
+            )
 
     def test_load_config_fails_closed_on_invalid_federation(
-        self, tmp_path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr("agent_bridge.config.config_dir", lambda: tmp_path)
         (tmp_path / "config.yaml").write_text(
@@ -383,3 +390,197 @@ class TestFederationHubStore:
         assert res_evict == {"staled": 0, "evicted": 1}
         assert store.list_spokes() == []
         assert store.list_agents() == []
+
+    def test_stale_epoch_frames_rejected_and_timestamps_preserved(self) -> None:
+        store = FederationHubStore(hub_id="hub-test")
+        # Unregistered spoke frames are rejected
+        assert (
+            store.apply_snapshot(
+                SnapshotFrame(spoke_id="spoke-a", epoch="ep-1", agents=[{"name": "a"}]),
+                now=100.0,
+            )
+            is False
+        )
+        store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-1"), now=100.0)
+        assert (
+            store.apply_snapshot(
+                SnapshotFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    sessions=[{"session_id": "s1", "status": "idle"}],
+                    live_sessions=[{"session_id": "l1", "worktree_id": "w1", "status": "live"}],
+                ),
+                now=101.0,
+            )
+            is True
+        )
+
+        # Spoke restarts with ep-2
+        store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-2"), now=110.0)
+        assert (
+            store.apply_snapshot(
+                SnapshotFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-2",
+                    sessions=[{"session_id": "s2", "status": "idle"}],
+                ),
+                now=111.0,
+            )
+            is True
+        )
+
+        # Delayed ep-1 frames must be rejected without mutating state, cursors, or logs
+        assert (
+            store.apply_snapshot(
+                SnapshotFrame(spoke_id="spoke-a", epoch="ep-1", sessions=[]),
+                now=112.0,
+            )
+            is False
+        )
+        assert (
+            store.apply_delta(
+                StateDeltaFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    kind="session",
+                    action="remove",
+                    key="s2",
+                ),
+                now=112.0,
+            )
+            is False
+        )
+        assert (
+            store.ingest_session_event(
+                SessionEventFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    session_id="s2",
+                    seq=99,
+                    event="agent_message",
+                    data={"content": "stale"},
+                    timestamp=50.0,
+                ),
+                now=112.0,
+            )
+            is None
+        )
+        assert (
+            store.ingest_live_event(
+                LiveSessionEventFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    session_id="l1",
+                    seq=99,
+                    event="user_message",
+                    data={"content": "stale"},
+                    timestamp=50.0,
+                ),
+                now=112.0,
+            )
+            is None
+        )
+        assert len(store.list_sessions()) == 1
+        assert store.list_sessions()[0]["session_id"] == "s2"
+
+        # Active epoch preserves source timestamp on both session and live events
+        sess_ev = store.ingest_session_event(
+            SessionEventFrame(
+                spoke_id="spoke-a",
+                epoch="ep-2",
+                session_id="s2",
+                seq=1,
+                event="agent_message",
+                data={"content": "fresh"},
+                timestamp=1234.5,
+            ),
+            now=2000.0,
+        )
+        assert sess_ev is not None
+        assert sess_ev.timestamp == 1234.5
+
+        live_ev = store.ingest_live_event(
+            LiveSessionEventFrame(
+                spoke_id="spoke-a",
+                epoch="ep-2",
+                session_id="l2",
+                worktree_id="w2",
+                seq=1,
+                event="user_message",
+                data={"content": "fresh"},
+                timestamp=1235.25,
+            ),
+            now=2000.0,
+        )
+        assert live_ev is not None
+        assert live_ev.timestamp == 1235.25
+
+    def test_retired_event_logs_bounded_and_spoke_eviction_releases_logs(self) -> None:
+        store = FederationHubStore(
+            heartbeat_timeout_s=30.0, disconnect_evict_s=60.0, max_retired_logs=2
+        )
+        store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-1"), now=100.0)
+        for i in range(1, 5):
+            sid = f"s-{i}"
+            lid = f"l-{i}"
+            store.apply_delta(
+                StateDeltaFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    kind="session",
+                    action="upsert",
+                    key=sid,
+                    item={"session_id": sid, "status": "idle"},
+                ),
+                now=100.0 + i,
+            )
+            store.ingest_session_event(
+                SessionEventFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    session_id=sid,
+                    seq=1,
+                    event="agent_message",
+                    data={"content": sid},
+                ),
+                now=100.0 + i,
+            )
+            store.apply_delta(
+                StateDeltaFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    kind="session",
+                    action="remove",
+                    key=sid,
+                ),
+                now=110.0 + i,
+            )
+            store.ingest_live_event(
+                LiveSessionEventFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    session_id=lid,
+                    seq=1,
+                    event="session_ended",
+                    data={"reason": "exit"},
+                ),
+                now=110.0 + i,
+            )
+
+        # Only the 2 most-recently retired logs remain for each kind
+        assert store.get_session_event_log("s-1") is None
+        assert store.get_session_event_log("s-2") is None
+        assert store.get_session_event_log("s-3") is not None
+        assert store.get_session_event_log("s-4") is not None
+        assert store.get_live_event_log("l-1") is None
+        assert store.get_live_event_log("l-2") is None
+        assert store.get_live_event_log("l-3") is not None
+        assert store.get_live_event_log("l-4") is not None
+
+        # Spoke disconnect + eviction drops all remaining logs for that spoke
+        store.mark_disconnected("spoke-a", epoch="ep-1", now=200.0)
+        store.reap_liveness(now=300.0)
+        assert store.get_session_event_log("s-3") is None
+        assert store.get_session_event_log("s-4") is None
+        assert store.get_live_event_log("l-3") is None
+        assert store.get_live_event_log("l-4") is None

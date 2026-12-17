@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import secrets
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from threading import Lock
 from typing import Any, Literal
@@ -97,6 +98,7 @@ class FederationHubStore:
         disconnect_evict_s: float = 300.0,
         max_events_per_session: int = 2000,
         max_fleet_events: int = 2000,
+        max_retired_logs: int = 256,
         heartbeat_interval_s: float = 15.0,
     ) -> None:
         self.hub_id = hub_id
@@ -104,12 +106,17 @@ class FederationHubStore:
         self.heartbeat_timeout_s = heartbeat_timeout_s
         self.disconnect_evict_s = disconnect_evict_s
         self.max_events_per_session = max_events_per_session
+        self.max_retired_logs = max(0, max_retired_logs)
         self.heartbeat_interval_s = heartbeat_interval_s
 
         self._lock = Lock()
         self._spokes: dict[str, SpokeRecord] = {}
         self._session_logs: dict[str, EventLog] = {}
         self._live_logs: dict[str, EventLog] = {}
+        self._session_log_owner: dict[str, str] = {}
+        self._live_log_owner: dict[str, str] = {}
+        self._retired_session_logs: OrderedDict[str, None] = OrderedDict()
+        self._retired_live_logs: OrderedDict[str, None] = OrderedDict()
         self._seen_session_seqs: dict[tuple[str, str, str], int] = {}
         self._seen_live_seqs: dict[tuple[str, str, str], int] = {}
         self._session_owner: dict[str, str] = {}
@@ -198,24 +205,43 @@ class FederationHubStore:
             live_cursors=live_cursors,
         )
 
-    def apply_snapshot(self, frame: SnapshotFrame, *, now: float | None = None) -> None:
-        """Atomically replace a spoke's cached fleet state from a snapshot frame."""
+    def _retire_session_log_locked(self, session_id: str) -> None:
+        if session_id not in self._session_logs:
+            return
+        self._retired_session_logs.pop(session_id, None)
+        self._retired_session_logs[session_id] = None
+        while len(self._retired_session_logs) > self.max_retired_logs:
+            evicted_sid, _ = self._retired_session_logs.popitem(last=False)
+            self._session_logs.pop(evicted_sid, None)
+            self._session_log_owner.pop(evicted_sid, None)
+            for key in [k for k in self._seen_session_seqs if k[2] == evicted_sid]:
+                self._seen_session_seqs.pop(key, None)
+
+    def _retire_live_log_locked(self, session_id: str) -> None:
+        if session_id not in self._live_logs:
+            return
+        self._retired_live_logs.pop(session_id, None)
+        self._retired_live_logs[session_id] = None
+        while len(self._retired_live_logs) > self.max_retired_logs:
+            evicted_sid, _ = self._retired_live_logs.popitem(last=False)
+            self._live_logs.pop(evicted_sid, None)
+            self._live_log_owner.pop(evicted_sid, None)
+            for key in [k for k in self._seen_live_seqs if k[2] == evicted_sid]:
+                self._seen_live_seqs.pop(key, None)
+
+    def apply_snapshot(self, frame: SnapshotFrame, *, now: float | None = None) -> bool:
+        """Atomically replace a spoke's cached fleet state for its active epoch."""
         ts = time.time() if now is None else now
         with self._lock:
             spoke = self._spokes.get(frame.spoke_id)
-            if spoke is None:
-                spoke = SpokeRecord(
-                    spoke_id=frame.spoke_id,
-                    epoch=frame.epoch,
-                    status="connected",
-                    connected_at=ts,
-                    last_heartbeat_at=ts,
-                )
-                self._spokes[frame.spoke_id] = spoke
-            spoke.epoch = frame.epoch
+            if spoke is None or spoke.epoch != frame.epoch:
+                return False
             spoke.status = "connected"
             spoke.last_heartbeat_at = ts
             spoke.disconnected_at = None
+
+            old_sessions = set(spoke.sessions)
+            old_live_sessions = set(spoke.live_sessions)
 
             spoke.agents = {
                 key: dict(row)
@@ -237,6 +263,14 @@ class FederationHubStore:
                 for row in frame.live_sessions
                 if (key := _item_key(row, ("session_id", "id"))) is not None
             }
+            for sid in old_sessions - set(spoke.sessions):
+                self._retire_session_log_locked(sid)
+            for sid in spoke.sessions:
+                self._retired_session_logs.pop(sid, None)
+            for sid in old_live_sessions - set(spoke.live_sessions):
+                self._retire_live_log_locked(sid)
+            for sid in spoke.live_sessions:
+                self._retired_live_logs.pop(sid, None)
             spoke.pending_questions = {
                 sid: [dict(q) for q in items]
                 for sid, items in frame.pending_questions.items()
@@ -253,14 +287,15 @@ class FederationHubStore:
             summary = spoke.to_summary()
 
         self._emit_fleet("spoke_snapshot", {"spoke_id": frame.spoke_id, "counts": summary["counts"]})
+        return True
 
-    def apply_delta(self, frame: StateDeltaFrame, *, now: float | None = None) -> None:
-        """Apply an incremental upsert or remove delta for a spoke."""
+    def apply_delta(self, frame: StateDeltaFrame, *, now: float | None = None) -> bool:
+        """Apply an incremental upsert or remove delta for a spoke's active epoch."""
         ts = time.time() if now is None else now
         with self._lock:
             spoke = self._spokes.get(frame.spoke_id)
-            if spoke is None:
-                return
+            if spoke is None or spoke.epoch != frame.epoch:
+                return False
             spoke.last_heartbeat_at = ts
             if spoke.status == "stale":
                 spoke.status = "connected"
@@ -276,6 +311,10 @@ class FederationHubStore:
             bucket = mapping_by_kind[frame.kind]
             if frame.action == "remove":
                 bucket.pop(frame.key, None)
+                if frame.kind == "session":
+                    self._retire_session_log_locked(frame.key)
+                elif frame.kind == "live_session":
+                    self._retire_live_log_locked(frame.key)
             else:
                 if frame.kind in ("pending_questions", "pending_prompts"):
                     bucket[frame.key] = (
@@ -283,6 +322,10 @@ class FederationHubStore:
                     )
                 elif isinstance(frame.item, dict):
                     bucket[frame.key] = dict(frame.item)
+                    if frame.kind == "session":
+                        self._retired_session_logs.pop(frame.key, None)
+                    elif frame.kind == "live_session":
+                        self._retired_live_logs.pop(frame.key, None)
             self._rebuild_indexes_locked()
 
         self._emit_fleet(
@@ -295,27 +338,28 @@ class FederationHubStore:
                 "item": frame.item if frame.action == "upsert" else None,
             },
         )
+        return True
 
     def ingest_session_event(
         self, frame: SessionEventFrame, *, now: float | None = None
     ) -> SseEvent | None:
-        """Ingest one managed-session event, deduplicating by (spoke_id, epoch, session_id, seq)."""
+        """Ingest one managed-session event for the spoke's active epoch."""
         ts = time.time() if now is None else now
         dedup_key = (frame.spoke_id, frame.epoch, frame.session_id)
         with self._lock:
             spoke = self._spokes.get(frame.spoke_id)
-            if spoke is not None:
-                spoke.last_heartbeat_at = ts
-                if spoke.status == "stale":
-                    spoke.status = "connected"
+            if spoke is None or spoke.epoch != frame.epoch:
+                return None
+            spoke.last_heartbeat_at = ts
+            if spoke.status == "stale":
+                spoke.status = "connected"
             last_seq = self._seen_session_seqs.get(dedup_key, 0)
             if frame.seq <= last_seq:
                 return None
             self._seen_session_seqs[dedup_key] = frame.seq
-            if spoke is not None:
-                spoke.session_cursors[frame.session_id] = max(
-                    spoke.session_cursors.get(frame.session_id, 0), frame.seq
-                )
+            spoke.session_cursors[frame.session_id] = max(
+                spoke.session_cursors.get(frame.session_id, 0), frame.seq
+            )
             event_log = self._session_logs.get(frame.session_id)
             if event_log is None:
                 event_log = EventLog(
@@ -325,10 +369,12 @@ class FederationHubStore:
                     max_events=self.max_events_per_session,
                 )
                 self._session_logs[frame.session_id] = event_log
+            self._session_log_owner[frame.session_id] = frame.spoke_id
+            self._retired_session_logs.pop(frame.session_id, None)
             self._session_owner.setdefault(frame.session_id, frame.spoke_id)
 
         payload = {**frame.data, "spoke_id": frame.spoke_id, "spoke_seq": frame.seq}
-        sse_event = event_log.append(frame.event, payload)
+        sse_event = event_log.append(frame.event, payload, timestamp=frame.timestamp)
         self._emit_fleet(
             "session_event",
             {
@@ -350,21 +396,18 @@ class FederationHubStore:
         dedup_key = (frame.spoke_id, frame.epoch, frame.session_id)
         with self._lock:
             spoke = self._spokes.get(frame.spoke_id)
-            if spoke is not None:
-                spoke.last_heartbeat_at = ts
-                if spoke.status == "stale":
-                    spoke.status = "connected"
+            if spoke is None or spoke.epoch != frame.epoch:
+                return None
+            spoke.last_heartbeat_at = ts
+            if spoke.status == "stale":
+                spoke.status = "connected"
             last_seq = self._seen_live_seqs.get(dedup_key, 0)
             if frame.seq <= last_seq:
                 return None
             self._seen_live_seqs[dedup_key] = frame.seq
-            if spoke is not None:
-                spoke.live_cursors[frame.session_id] = max(
-                    spoke.live_cursors.get(frame.session_id, 0), frame.seq
-                )
-                if frame.event == "session_ended":
-                    spoke.live_sessions.pop(frame.session_id, None)
-                    self._rebuild_indexes_locked()
+            spoke.live_cursors[frame.session_id] = max(
+                spoke.live_cursors.get(frame.session_id, 0), frame.seq
+            )
             event_log = self._live_logs.get(frame.session_id)
             if event_log is None:
                 event_log = EventLog(
@@ -375,7 +418,13 @@ class FederationHubStore:
                     max_events=self.max_events_per_session,
                 )
                 self._live_logs[frame.session_id] = event_log
-            self._live_owner.setdefault(frame.session_id, frame.spoke_id)
+            self._live_log_owner[frame.session_id] = frame.spoke_id
+            if frame.event == "session_ended":
+                spoke.live_sessions.pop(frame.session_id, None)
+                self._rebuild_indexes_locked()
+            else:
+                self._retired_live_logs.pop(frame.session_id, None)
+                self._live_owner.setdefault(frame.session_id, frame.spoke_id)
 
         payload = {
             **safe_data,
@@ -383,7 +432,10 @@ class FederationHubStore:
             "spoke_seq": frame.seq,
             **({"worktree_id": frame.worktree_id} if frame.worktree_id else {}),
         }
-        sse_event = event_log.append(frame.event, payload)
+        sse_event = event_log.append(frame.event, payload, timestamp=frame.timestamp)
+        if frame.event == "session_ended":
+            with self._lock:
+                self._retire_live_log_locked(frame.session_id)
         self._emit_fleet(
             "live_session_event",
             {
@@ -457,6 +509,18 @@ class FederationHubStore:
                         self._seen_session_seqs.pop(key, None)
                     for key in [k for k in self._seen_live_seqs if k[0] == spoke_id]:
                         self._seen_live_seqs.pop(key, None)
+                    for sid in [
+                        s for s, owner in self._session_log_owner.items() if owner == spoke_id
+                    ]:
+                        self._session_logs.pop(sid, None)
+                        self._session_log_owner.pop(sid, None)
+                        self._retired_session_logs.pop(sid, None)
+                    for sid in [
+                        s for s, owner in self._live_log_owner.items() if owner == spoke_id
+                    ]:
+                        self._live_logs.pop(sid, None)
+                        self._live_log_owner.pop(sid, None)
+                        self._retired_live_logs.pop(sid, None)
             if staled or evicted:
                 self._rebuild_indexes_locked()
         for spoke_id in staled:

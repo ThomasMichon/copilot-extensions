@@ -948,7 +948,7 @@ class ServiceConfig(ExecutionSpaceConfigFields):
         if self.federated_endpoint and self.federation is None:
             self.federation = FederationSpokeConfig(endpoint=self.federated_endpoint)
         elif self.federated_endpoint and self.federation is not None and not self.federation.endpoint:
-            self.federation = self.federation.model_copy(
-                update={"endpoint": self.federated_endpoint}
+            self.federation = FederationSpokeConfig.model_validate(
+                {**self.federation.model_dump(), "endpoint": self.federated_endpoint}
             )
         return self

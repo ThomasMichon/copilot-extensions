@@ -107,7 +107,7 @@ class FederationSpokeConfig(BaseModel):
         """True when federation is enabled and an endpoint URL is configured."""
         return bool(self.enabled and self.endpoint)
 
-    def http_base_url(self) -> str:
+    def http_base_url(self, ws_suffix: str = "/api/v1/federation/ws") -> str:
         """Return the normalized http(s) base URL for the hub."""
         if not self.endpoint:
             raise ValueError("federation endpoint is not configured")
@@ -115,6 +115,9 @@ class FederationSpokeConfig(BaseModel):
         scheme_map = {"ws": "http", "wss": "https", "http": "http", "https": "https"}
         scheme = scheme_map[parsed.scheme.lower()]
         path = parsed.path.rstrip("/")
+        norm_suffix = ws_suffix if ws_suffix.startswith("/") else f"/{ws_suffix}"
+        if path.endswith(norm_suffix):
+            path = path[: -len(norm_suffix)].rstrip("/")
         return urlunparse(parsed._replace(scheme=scheme, path=path, query="", fragment=""))
 
     def ws_url(self, suffix: str = "/api/v1/federation/ws") -> str:
@@ -152,9 +155,9 @@ class FederationSpokeConfig(BaseModel):
                 **no_window_kwargs(),
             )
             if proc.returncode != 0:
-                detail = (proc.stderr or "").strip() or f"exit status {proc.returncode}"
+                detail = str(proc.stderr or "").strip() or f"exit status {proc.returncode}"
                 raise RuntimeError(f"federation token_command failed: {detail}")
-            resolved = proc.stdout.strip()
+            resolved = str(proc.stdout or "").strip()
             if resolved:
                 return resolved
         if self.token_env:
