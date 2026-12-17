@@ -1339,3 +1339,111 @@ def test_dynamic_repair_runs_at_launch_and_background_refresh_and_fails_open(
     assert err_res["changed"] is False
     assert "[promoted-overlay] skipped repair" in capsys.readouterr().err
 
+
+def test_tool_profile_owned_github_entry_preserved_and_subdirectory_normalizes_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import knowledge_overlay as k_overlay, local_cache_refresh
+
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    const_market = _make_constant_promoted_footprint(footprint, commit="c" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    # 1. Tool-profile-owned upstream GitHub entry must NOT be healed (avoids tool plugin conflicts
+    #    on consecutive preparations).
+    tool_wt = _init_git_repo(tmp_path / "tool-owned-wt")
+    tool_settings = tool_wt / ".github" / "copilot" / "settings.local.json"
+    tool_settings.parent.mkdir(parents=True)
+    gh_entry = {"source": {"source": "github", "repo": "ThomasMichon/copilot-extensions"}}
+    tool_doc = {
+        "extraKnownMarketplaces": {"copilot-extensions": gh_entry},
+        k_overlay.KEY: {
+            "version": 1,
+            "extraKnownMarketplaces": {"copilot-extensions": gh_entry},
+        },
+    }
+    tool_settings.write_text(json.dumps(tool_doc), encoding="utf-8")
+    for _ in range(2):
+        res = pfo.sync_checkout_overlay(tool_wt, suite_root=suite_root, env={}, ensure_trust=False)
+        assert res["action"] == "preserved_operator_edit"
+        assert res["changed"] is False
+        assert json.loads(tool_settings.read_text(encoding="utf-8")) == tool_doc
+
+    # 2. Subdirectory path passed to local_cache_refresh.prepare_for_launch repairs checkout root,
+    #    never writing src/.github/copilot/settings.local.json.
+    sub_wt = _init_git_repo(tmp_path / "subdir-wt")
+    src_dir = sub_wt / "src" / "nested"
+    src_dir.mkdir(parents=True)
+    monkeypatch.setattr(local_cache_refresh, "prepare_tool_roster", lambda *_a, **_k: None)
+    local_cache_refresh.prepare_for_launch(src_dir)
+    assert not (src_dir / ".github" / "copilot" / "settings.local.json").exists()
+    root_settings = sub_wt / ".github" / "copilot" / "settings.local.json"
+    assert root_settings.is_file()
+    assert json.loads(root_settings.read_text(encoding="utf-8"))["extraKnownMarketplaces"][
+        "copilot-extensions"
+    ]["source"]["path"] == const_market.as_posix()
+
+
+def test_unchanged_sync_fast_path_skips_git_and_ledger_writes_and_worker_marks_restart(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import local_cache_worker
+
+    suite_root = tmp_path / "suite-state"
+    monkeypatch.setattr(pfo, "default_suite_root", lambda: suite_root)
+    footprint = tmp_path / "local-promoted"
+    const_market = _make_constant_promoted_footprint(footprint, commit="b" * 40)
+    _write_override_config(suite_root, footprint)
+    monkeypatch.delenv(OVERRIDE_ENV, raising=False)
+    monkeypatch.delenv("COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT_DISABLE", raising=False)
+
+    # 1. Fast path on already-stamped checkout performs 0 git calls and 0 ledger writes.
+    wt = _init_git_repo(tmp_path / "fast-path-wt")
+    first = pfo.sync_checkout_overlay(wt, suite_root=suite_root, env={}, ensure_trust=False)
+    assert first["action"] == "stamped" and first["changed"] is True
+
+    git_calls = 0
+    ledger_writes = 0
+    real_git = git_ops.git
+    real_commit = pfo._commit_ledger_entry
+
+    def count_git(*args: Any, **kwargs: Any) -> Any:
+        nonlocal git_calls
+        git_calls += 1
+        return real_git(*args, **kwargs)
+
+    def count_commit(*args: Any, **kwargs: Any) -> Any:
+        nonlocal ledger_writes
+        ledger_writes += 1
+        return real_commit(*args, **kwargs)
+
+    monkeypatch.setattr(git_ops, "git", count_git)
+    monkeypatch.setattr(pfo, "_commit_ledger_entry", count_commit)
+    second = pfo.sync_checkout_overlay(wt, suite_root=suite_root, env={}, ensure_trust=False)
+    assert second["action"] == "unchanged" and second["changed"] is False
+    assert git_calls == 0
+    assert ledger_writes == 0
+
+    # 2. Background SessionStart worker marks restart_required=True when overlay changes.
+    from agent_worktrees import guarded_anchors
+
+    monkeypatch.setattr(git_ops, "git", real_git)
+    monkeypatch.setattr(pfo, "_commit_ledger_entry", real_commit)
+    monkeypatch.setattr(guarded_anchors, "prepare", lambda _root: "")
+    worker_wt = _init_git_repo(tmp_path / "worker-wt")
+    meta_dir = local_cache_worker.metadata_directory(worker_wt)
+    assert meta_dir is not None
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    rc = local_cache_worker.run(worker_wt, meta_dir)
+    assert rc == 0
+    state = json.loads((meta_dir / "request.json").read_text(encoding="utf-8"))
+    assert state["phase"] == "done"
+    assert state["result"]["restart_required"] is True
+    doc = json.loads((worker_wt / ".github" / "copilot" / "settings.local.json").read_text(encoding="utf-8"))
+    assert doc["extraKnownMarketplaces"]["copilot-extensions"]["source"]["path"] == const_market.as_posix()
+
+

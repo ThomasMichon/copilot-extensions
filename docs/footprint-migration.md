@@ -198,12 +198,20 @@ still relies on `selector=legacy`):
      `.github/copilot/settings.local.json` dynamically before Copilot starts
      (`prepare_for_launch`, `compose-plugins`, `worktree_sync`, `bind-session`,
      and background `SessionStart`).
-3. **Uninstall global `copilot-extensions` registrations on each host:**
-   - Remove globally installed `copilot-extensions` plugins and the global
-     `copilot-extensions` marketplace registration via Copilot's plugin CLI
+3. **Audit user-global activation and uninstall global `copilot-extensions` registrations on each host:**
+   - Repository `.github/copilot/settings.local.json` overlays redirect
+     marketplace sources (`extraKnownMarketplaces`), not user-global
+     `enabledPlugins` or user-level session-extension activation (which Copilot's
+     loader still requires at user level). Before removing global installations,
+     audit `~/.copilot/settings.json` / `~/.copilot/installed-plugins/` to confirm
+     every required plugin and session extension has a supported local-source
+     replacement or re-installation from the local promotion footprint directory.
+   - Once verified, remove obsolete global remote `copilot-extensions` plugin
+     installations and the remote `copilot-extensions` marketplace registration
+     via Copilot's plugin CLI
      (`copilot plugin uninstall <plugin>@copilot-extensions` /
      `copilot plugin marketplace remove copilot-extensions`) so no session
-     silently falls back to a stale global payload under
+     silently falls back to a stale global remote payload under
      `~/.copilot/installed-plugins/copilot-extensions/`.
 4. **Coordinated restart of live agents:**
    - Restart active Copilot sessions (via clean context handoff / resume or

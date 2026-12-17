@@ -45,13 +45,12 @@ from plugin_resolve import (
 )
 
 from . import config as cfg
-from . import git_ops, installer, permissions, repos, tracking
+from . import git_ops, permissions, tracking
 from . import knowledge_overlay as overlay
 from . import knowledge_plugins as kp
 from ._promoted_overlay_discovery import (
     collect_managed_checkouts as _collect_managed_checkouts_impl,
     is_healable_footprint_marketplace_entry as _is_healable_footprint_marketplace_entry,
-    is_local_admitted_record as _is_local_admitted_record,
     list_live_git_worktrees as _list_live_git_worktrees_impl,
     resolve_local_pair_worktree as _resolve_local_pair_worktree,
 )
@@ -315,19 +314,21 @@ def _ensure_git_ignored(checkout: Path) -> None:
         )
 
 
-def _read_ledger_entry(ledger_file: Path, entry_key: str) -> dict[str, Any] | None:
+def _read_ledger_entry(
+    ledger_file: Path, entry_key: str, *, lock_timeout: float = 30.0,
+) -> dict[str, Any] | None:
     try:
         ledger_file.lstat()
     except FileNotFoundError:
         return None
-    with tracking._RecordLock(ledger_file, timeout=30.0, require_sidecar=True):
+    with tracking._RecordLock(ledger_file, timeout=lock_timeout, require_sidecar=True):
         entries = _load_ledger_unlocked(ledger_file)
         record = entries.get(entry_key)
         return dict(record) if isinstance(record, dict) else None
 
 
 def _commit_ledger_entry(
-    ledger_file: Path, entry_key: str, record: dict[str, Any] | None,
+    ledger_file: Path, entry_key: str, record: dict[str, Any] | None, *, lock_timeout: float = 30.0,
 ) -> None:
     if record is None:
         try:
@@ -336,13 +337,56 @@ def _commit_ledger_entry(
             return
     else:
         ledger_file.parent.mkdir(parents=True, exist_ok=True)
-    with tracking._RecordLock(ledger_file, timeout=30.0, require_sidecar=True):
+    with tracking._RecordLock(ledger_file, timeout=lock_timeout, require_sidecar=True):
         entries = _load_ledger_unlocked(ledger_file)
         if record is None:
             entries.pop(entry_key, None)
         else:
             entries[entry_key] = record
         _write_ledger_unlocked(ledger_file, entries)
+
+
+def _git_exclude_already_present(checkout: Path) -> bool:
+    """Fast pure-Python check whether ``/.github/copilot/settings.local.json`` is in git common exclude."""
+    marker = checkout / ".git"
+    if not os.path.lexists(marker):
+        return True
+    try:
+        if marker.is_dir():
+            common_dir = marker
+        elif marker.is_file():
+            text = marker.read_text(encoding="utf-8")
+            if not text.startswith("gitdir:"):
+                return False
+            target = Path(text[len("gitdir:"):].strip())
+            git_dir = target if target.is_absolute() else (checkout / target)
+            commondir_file = git_dir / "commondir"
+            if commondir_file.is_file():
+                rel_common = commondir_file.read_text(encoding="utf-8").strip()
+                common_dir = Path(rel_common) if Path(rel_common).is_absolute() else (git_dir / rel_common)
+            else:
+                common_dir = git_dir
+        else:
+            return False
+        exclude_path = common_dir.resolve() / "info" / "exclude"
+        if not exclude_path.is_file() or exclude_path.is_symlink():
+            return False
+        return _GIT_EXCLUDE_RULE in [line.strip() for line in exclude_path.read_text(encoding="utf-8").splitlines()]
+    except OSError:
+        return False
+
+
+def _is_tool_profile_owned_marketplace(existing: Mapping[str, Any], current: Any) -> bool:
+    """True when ``_agentWorktreesToolPluginOverlay`` currently owns ``copilot-extensions``."""
+    tool_marker = existing.get(overlay.KEY)
+    if not isinstance(tool_marker, dict):
+        return False
+    tool_mps = tool_marker.get("extraKnownMarketplaces")
+    if not isinstance(tool_mps, dict):
+        tool_mps = tool_marker.get("marketplaces")
+    if not isinstance(tool_mps, dict) or PROMOTED_MARKETPLACE_NAME not in tool_mps:
+        return False
+    return overlay.same_json_value(tool_mps[PROMOTED_MARKETPLACE_NAME], current)
 
 
 def sync_checkout_overlay(
@@ -352,6 +396,7 @@ def sync_checkout_overlay(
     suite_root: Path | None = None,
     env: Mapping[str, str] | None = None,
     ensure_trust: bool = True,
+    lock_timeout: float = 30.0,
 ) -> dict[str, Any]:
     """Apply, update, or retire the promoted-footprint marketplace overlay for one checkout."""
     checkout = Path(checkout_path).resolve()
@@ -383,7 +428,7 @@ def sync_checkout_overlay(
 
     with kp._overlay_transaction(settings_path):
         _check_ordinary_checkout_settings(checkout, settings_path)
-        prior = _read_ledger_entry(ledger_file, entry_key)
+        prior = _read_ledger_entry(ledger_file, entry_key, lock_timeout=lock_timeout)
         prior_value = prior.get("value") if isinstance(prior, dict) else None
 
         if resolved_override is None:
@@ -396,7 +441,7 @@ def sync_checkout_overlay(
                     "trusted": False,
                 }
             if not settings_path.is_file():
-                _commit_ledger_entry(ledger_file, entry_key, None)
+                _commit_ledger_entry(ledger_file, entry_key, None, lock_timeout=lock_timeout)
                 return {
                     "action": "retired",
                     "checkout": str(checkout),
@@ -408,7 +453,7 @@ def sync_checkout_overlay(
             marketplaces = overlay._dict_setting(existing, "extraKnownMarketplaces", settings_path)
             current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
             if current is not None and not overlay.same_json_value(current, prior_value):
-                _commit_ledger_entry(ledger_file, entry_key, None)
+                _commit_ledger_entry(ledger_file, entry_key, None, lock_timeout=lock_timeout)
                 return {
                     "action": "preserved_operator_edit",
                     "checkout": str(checkout),
@@ -425,7 +470,7 @@ def sync_checkout_overlay(
             else:
                 result.pop("extraKnownMarketplaces", None)
             changed = overlay._write_overlay(settings_path, result)
-            _commit_ledger_entry(ledger_file, entry_key, None)
+            _commit_ledger_entry(ledger_file, entry_key, None, lock_timeout=lock_timeout)
             return {
                 "action": "retired",
                 "checkout": str(checkout),
@@ -454,6 +499,7 @@ def sync_checkout_overlay(
         current = marketplaces.get(PROMOTED_MARKETPLACE_NAME)
 
         transfer_from_knowledge = False
+        owned_by_ledger = False
         if current is not None:
             owned_by_ledger = prior_value is not None and overlay.same_json_value(current, prior_value)
             if not owned_by_ledger:
@@ -469,16 +515,15 @@ def sync_checkout_overlay(
                     and overlay.same_json_value(knowledge_mps[PROMOTED_MARKETPLACE_NAME], current)
                 ):
                     transfer_from_knowledge = True
-                elif not _is_healable_footprint_marketplace_entry(
+                elif _is_tool_profile_owned_marketplace(existing, current) or not _is_healable_footprint_marketplace_entry(
                     current,
                     resolved_override,
                     had_prior_ledger=prior is not None,
-                    suite_root=default_suite_root() if suite_root is None else Path(suite_root),
+                    suite_root=effective_suite_root,
                 ):
-                    # Never claim an unowned operator-authored entry (even if its value
-                    # happens to match desired) -- equality does not establish ownership.
+                    # Never claim a tool-profile-owned or unowned operator-authored entry.
                     if prior is not None:
-                        _commit_ledger_entry(ledger_file, entry_key, None)
+                        _commit_ledger_entry(ledger_file, entry_key, None, lock_timeout=lock_timeout)
                     return {
                         "action": "preserved_operator_edit",
                         "checkout": str(checkout),
@@ -487,32 +532,38 @@ def sync_checkout_overlay(
                         "trusted": False,
                     }
 
-        # Run Git probes/exclude updates under checkout-local lock only (never holding ledger lock).
-        _ensure_git_ignored(checkout)
-        result = dict(existing)
-        if transfer_from_knowledge:
-            marker_copy = dict(result[overlay._OVERLAY_KEY])
-            marker_mps = dict(marker_copy["marketplaces"])
-            marker_mps.pop(PROMOTED_MARKETPLACE_NAME, None)
-            marker_copy["marketplaces"] = marker_mps
-            result[overlay._OVERLAY_KEY] = marker_copy
-            overlay.preserve_guard(result)
-        marketplaces[PROMOTED_MARKETPLACE_NAME] = desired
-        result["extraKnownMarketplaces"] = marketplaces
-        changed = overlay._write_overlay(settings_path, result)
-        _commit_ledger_entry(
-            ledger_file,
-            entry_key,
-            {
-                "checkout": str(checkout),
-                "settings_local": str(settings_path),
-                "marketplace": PROMOTED_MARKETPLACE_NAME,
-                "value": desired,
-                "footprint_root": str(resolved_override.footprint_root),
-                "generation_dir": resolved_override.generation_dir,
-                "source_commit": resolved_override.source_commit,
-            },
-        )
+        ledger_record = {
+            "checkout": str(checkout),
+            "settings_local": str(settings_path),
+            "marketplace": PROMOTED_MARKETPLACE_NAME,
+            "value": desired,
+            "footprint_root": str(resolved_override.footprint_root),
+            "generation_dir": resolved_override.generation_dir,
+            "source_commit": resolved_override.source_commit,
+        }
+        if (
+            owned_by_ledger
+            and not transfer_from_knowledge
+            and overlay.same_json_value(current, desired)
+            and prior == ledger_record
+            and _git_exclude_already_present(checkout)
+        ):
+            changed = False
+        else:
+            # Run Git probes/exclude updates under checkout-local lock only (never holding ledger lock).
+            _ensure_git_ignored(checkout)
+            result = dict(existing)
+            if transfer_from_knowledge:
+                marker_copy = dict(result[overlay._OVERLAY_KEY])
+                marker_mps = dict(marker_copy["marketplaces"])
+                marker_mps.pop(PROMOTED_MARKETPLACE_NAME, None)
+                marker_copy["marketplaces"] = marker_mps
+                result[overlay._OVERLAY_KEY] = marker_copy
+                overlay.preserve_guard(result)
+            marketplaces[PROMOTED_MARKETPLACE_NAME] = desired
+            result["extraKnownMarketplaces"] = marketplaces
+            changed = overlay._write_overlay(settings_path, result)
+            _commit_ledger_entry(ledger_file, entry_key, ledger_record, lock_timeout=lock_timeout)
 
     trusted = False
     if ensure_trust:
@@ -537,20 +588,28 @@ def sync_checkout_overlay(
 def sync_checkout_overlay_best_effort(
     checkout_path: str | Path,
     *,
+    override: PromotedMarketplaceOverride | None | object = _UNSET,
     suite_root: Path | None = None,
     env: Mapping[str, str] | None = None,
     ensure_trust: bool = False,
+    lock_timeout: float = 2.0,
 ) -> dict[str, Any]:
     """Dynamically repair one checkout's ``settings.local.json`` overlay without blocking launch."""
     try:
         return sync_checkout_overlay(
-            checkout_path, suite_root=suite_root, env=env, ensure_trust=ensure_trust,
+            checkout_path,
+            override=override,
+            suite_root=suite_root,
+            env=env,
+            ensure_trust=ensure_trust,
+            lock_timeout=lock_timeout,
         )
     except (
         PromotedFootprintOverlayError,
         PromotedOverrideError,
         overlay.KnowledgePluginError,
         permissions.FolderTrustError,
+        TimeoutError,
         OSError,
     ) as exc:
         print(
@@ -574,21 +633,48 @@ def sync_record_and_pair_overlays(
     suite_root: Path | None = None,
     env: Mapping[str, str] | None = None,
     ensure_trust: bool = False,
+    lock_timeout: float = 2.0,
 ) -> list[dict[str, Any]]:
     """Dynamically repair ``settings.local.json`` on an admitted worktree and its paired sibling."""
     del config  # Reserved for future project-scoped options.
     if not record.worktree_path or not Path(record.worktree_path).is_dir():
         return []
+    effective_suite_root = default_suite_root() if suite_root is None else Path(suite_root)
+    try:
+        resolved_override = resolve_promoted_marketplace_override(root=effective_suite_root, env=env)
+    except (PromotedOverrideError, OSError) as exc:
+        print(
+            f"[promoted-overlay] skipped repair for {record.worktree_path}: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+        return [{
+            "action": "error",
+            "checkout": str(record.worktree_path),
+            "changed": False,
+            "trusted": False,
+            "error": str(exc),
+        }]
     results = [
         sync_checkout_overlay_best_effort(
-            record.worktree_path, suite_root=suite_root, env=env, ensure_trust=ensure_trust,
+            record.worktree_path,
+            override=resolved_override,
+            suite_root=effective_suite_root,
+            env=env,
+            ensure_trust=ensure_trust,
+            lock_timeout=lock_timeout,
         )
     ]
     pair_path = _resolve_local_pair_worktree(record)
     if pair_path is not None:
         results.append(
             sync_checkout_overlay_best_effort(
-                pair_path, suite_root=suite_root, env=env, ensure_trust=ensure_trust,
+                pair_path,
+                override=resolved_override,
+                suite_root=effective_suite_root,
+                env=env,
+                ensure_trust=ensure_trust,
+                lock_timeout=lock_timeout,
             )
         )
     return results

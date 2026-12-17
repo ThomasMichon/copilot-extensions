@@ -100,7 +100,7 @@ def prepare_for_launch(
         from . import guarded_anchors, promoted_footprint_overlay
 
         promoted_footprint_overlay.sync_checkout_overlay_best_effort(
-            repo_root, ensure_trust=False,
+            _checkout_root(repo_root), ensure_trust=False,
         )
         diagnostic = guarded_anchors.prepare(repo_root)
         if diagnostic:
