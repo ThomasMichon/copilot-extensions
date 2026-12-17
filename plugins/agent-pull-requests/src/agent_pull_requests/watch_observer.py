@@ -511,6 +511,7 @@ class ReplayObserver:
                         deadline=deadline, on_capture=captured,
                         owner_checkpoint=check,
                         on_retry_after=note_cooldown,
+                        native_groups=self.store.repository_filtered_groups,
                     )
                 else:
                     scan = population(

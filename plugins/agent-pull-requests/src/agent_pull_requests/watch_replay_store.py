@@ -119,6 +119,7 @@ class ReplayStore:
         repository_cache: bool = False,
         repository_continuing: bool = False,
         repository_filtered: bool = False,
+        repository_filtered_groups: bool = False,
         repository_activity: bool = False,
         repository_stale_reminders: bool = False,
         github_snapshot_batches: bool = False,
@@ -150,7 +151,7 @@ class ReplayStore:
             terminal_recovery and not recorded_terminal_cache,
             terminal_cache_retirement and not recorded_terminal_cache,
             terminal_comment_mapping, repository_cache, repository_continuing,
-            repository_filtered, repository_activity, repository_stale_reminders,
+            repository_filtered, repository_filtered_groups, repository_activity, repository_stale_reminders,
         )):
             raise ValueError("generation associations require an unextended baseline owner")
         self.workspace_generation_associations = workspace_generation_associations
@@ -163,6 +164,9 @@ class ReplayStore:
         if type(repository_filtered) is not bool or repository_filtered and not repository_continuing:
             raise ValueError("filtered repository selection requires its continuing owner")
         self.repository_filtered = repository_filtered
+        if type(repository_filtered_groups) is not bool or repository_filtered_groups and not repository_filtered:
+            raise ValueError("filtered native groups selection requires its filtered owner")
+        self.repository_filtered_groups = repository_filtered_groups
         if type(repository_activity) is not bool or repository_activity and (
             not repository_continuing or repository_filtered
         ):
@@ -292,10 +296,14 @@ class ReplayStore:
         names.update(validate_extension(document, selected=self.github_snapshot_batches))
         cache = "repository_cache_version" in document
         if cache:
+            expected_cache_version = (
+                4 if self.repository_filtered_groups
+                else 3 if self.repository_filtered
+                else 2 if self.repository_continuing
+                else 1
+            )
             if not self.repository_cache or type(document["repository_cache_version"]) is not int or (
-                document["repository_cache_version"] != (
-                    3 if self.repository_filtered else 2 if self.repository_continuing else 1
-                )
+                document["repository_cache_version"] != expected_cache_version
             ):
                 raise ReplayStoreInvalid("repository cache reader unavailable for adopted owner")
             names.update(("repository_cache_version", "repository_cache"))
@@ -817,7 +825,10 @@ class ReplayStore:
                     from .repository_state import empty
                     document.update(
                         repository_cache_version=(
-                            3 if self.repository_filtered else 2 if self.repository_continuing else 1
+                            4 if self.repository_filtered_groups
+                            else 3 if self.repository_filtered
+                            else 2 if self.repository_continuing
+                            else 1
                         ),
                         repository_cache=empty(),
                     )

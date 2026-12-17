@@ -64,7 +64,7 @@ def profile(owner: RepositoryGatewayOwner) -> tuple[
         from . import filtered_subscriptions
         return "populations", filtered_subscriptions.OPERATIONS, (
             cast(_SubscriptionFactory, filtered_subscriptions.FilteredSubscriptions)
-        ), filtered_subscriptions.contract
+        ), (lambda: filtered_subscriptions.contract(native_groups=owner.store.repository_filtered_groups))
     return "repositories", OPERATIONS, cast(_SubscriptionFactory, RepositorySubscriptions), (
         lambda: contract(reviewer_actions=owner.store.repository_activity)
     )
@@ -137,13 +137,19 @@ async def handle(owner: RepositoryGatewayOwner, request: LocalServiceRequest) ->
     try:
         value = json_object(request.body)
         required = {"protocol", "namespace", "repository_key", "request"}
-        optional = {"expected_consumer"} if route == "repositories" else set()
+        optional = {"expected_consumer"} if route == "repositories" else {"storage"}
         if not required <= value.keys() or value.keys() - required - optional or (
             not isinstance(value["request"], dict)
         ):
             raise ValueError
         if any(value[name] != binding[name] for name in ("protocol", "namespace", "repository_key")):
             return response(409, {"error": "repository_binding_mismatch"})
+        if route == "populations":
+            if owner.store.repository_filtered_groups:
+                if value.get("storage") != "repository_cache_version:4":
+                    return response(409, {"error": "repository_binding_mismatch"})
+            elif "storage" in value:
+                return response(409, {"error": "repository_binding_mismatch"})
         if "expected_consumer" in value and value["expected_consumer"] != scope.consumer:
             return response(409, {"error": "repository_consumer_mismatch"})
     except (ValueError, UnicodeError, RecursionError):
