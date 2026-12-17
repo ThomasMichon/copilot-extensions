@@ -63,7 +63,9 @@ def _history_proves_pruned_child_safe(ref: str) -> bool | None:
     note = str(latest.get("note") or "").strip().lower()
     if any(token in note for token in _UNSAFE_HISTORY_NOTE_TOKENS):
         return None
-    if event in ("finalized", "released"):
+    if event == "finalized":
+        return True
+    if event == "released" and "finalized" in note:
         return True
     return None
 

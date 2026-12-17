@@ -804,6 +804,7 @@ def resolve_claim_status(
     plugins_root: str | os.PathLike[str] | None = None,
     timeout: float = _CALLBACK_TIMEOUT_SECONDS,
     native_restart_policy: bool = False,
+    providers: dict[str, ClaimProviderManifest] | None = None,
 ) -> dict[str, Any]:
     """Best-effort claim status via the registered claim provider for ``ref``'s
     namespace. Never raises -- degrades to ``{"available": False, "reason":
@@ -827,8 +828,8 @@ def resolve_claim_status(
             return {"available": False, "reason": "user output does not implement native restart policy"}
         from .artifact_output import callback_status
         return callback_status(ref)
-    providers, _findings = discover_claim_providers(plugins_root)
-    provider = providers.get(namespace)
+    discovered = providers if providers is not None else discover_claim_providers(plugins_root)[0]
+    provider = discovered.get(namespace)
     if provider is None:
         return {
             "available": False,

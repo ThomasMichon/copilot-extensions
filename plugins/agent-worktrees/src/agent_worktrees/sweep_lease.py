@@ -200,11 +200,14 @@ class LeaseSweepSession:
         self._unavailable_namespaces: set[str] = set()
         self._task_terminal_cache: dict[str, bool | None] = {}
 
-    def _lease_budget_remaining(self) -> float:
+    def _lease_deadline(self) -> float:
         now = time.monotonic()
         if self._lease_started_at is None:
             self._lease_started_at = now
-        return self._lease_budget - (now - self._lease_started_at)
+        return self._lease_started_at + self._lease_budget
+
+    def _lease_budget_remaining(self) -> float:
+        return self._lease_deadline() - time.monotonic()
 
     def _task_budget_remaining(self) -> float:
         now = time.monotonic()
@@ -304,7 +307,10 @@ class LeaseSweepSession:
             if self._lease_budget_remaining() <= 0:
                 self._disposition_cache[cache_key] = None
                 return None
-            snapshot = store.inspect(kind, ref)
+            if type(store) is _REAL_GIT_LEASE_STORE:
+                snapshot = store.inspect(kind, ref, deadline=self._lease_deadline())
+            else:
+                snapshot = store.inspect(kind, ref)
         except (
             lease_store.GitError,
             OSError,
@@ -339,7 +345,8 @@ class LeaseSweepSession:
     ) -> dict[str, Any] | None:
         if namespace in self._unavailable_namespaces:
             return None
-        if namespace not in self._discover_providers():
+        providers_map = self._discover_providers()
+        if namespace not in providers_map:
             self._unavailable_namespaces.add(namespace)
             return None
         remaining = self._task_budget_remaining()
@@ -349,6 +356,7 @@ class LeaseSweepSession:
             response = claim_providers.resolve_claim_status(
                 f"{namespace}:{task_id}",
                 timeout=min(self._task_callback_timeout, max(0.5, remaining)),
+                providers=providers_map,
             )
         except Exception as exc:
             log.debug("task claim status for %s:%s degraded: %s", namespace, task_id, exc)
@@ -406,20 +414,23 @@ class LeaseSweepSession:
                 verdict = None
             else:
                 # When default dispatch-task is unavailable or requires explicit
-                # authority, query explicit local/central providers and accept
-                # terminal confirmation only when unambiguous (never conflicting
-                # with any non-terminal state).
-                classes: list[str] = []
-                for ns in _EXPLICIT_TASK_NAMESPACES:
-                    if ns not in self._discover_providers():
-                        continue
-                    classes.append(
+                # authority, require EVERY explicit authority (local AND central)
+                # to be registered and to confirm either terminal state or
+                # confirmed absence (never unavailable/unknown/non-terminal).
+                providers_map = self._discover_providers()
+                if all(ns in providers_map for ns in _EXPLICIT_TASK_NAMESPACES):
+                    classes = [
                         self._classify_provider_status(
                             self._probe_task_namespace(ns, cleaned),
                         )
-                    )
-                if "terminal" in classes and "non-terminal" not in classes:
-                    verdict = True
+                        for ns in _EXPLICIT_TASK_NAMESPACES
+                    ]
+                    if (
+                        len(classes) == len(_EXPLICIT_TASK_NAMESPACES)
+                        and "terminal" in classes
+                        and all(cls in ("terminal", "absent") for cls in classes)
+                    ):
+                        verdict = True
 
         self._task_terminal_cache[cleaned] = verdict
         return verdict

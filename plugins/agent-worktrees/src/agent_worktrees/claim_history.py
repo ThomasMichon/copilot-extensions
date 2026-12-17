@@ -111,6 +111,7 @@ import logging
 import os
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg
 from . import handoff_trace
@@ -144,6 +145,50 @@ def history_path() -> Path:
     durable ownership record; this ledger is never pruned.
     """
     return cfg.install_dir() / "logs" / "claim-history.jsonl"
+
+
+def _append_entry(
+    *,
+    kind: str,
+    ref: str,
+    worktree_id: str,
+    machine: str,
+    event: str,
+    session_id: str | None = None,
+    note: str = "",
+    project: str | None = None,
+) -> None:
+    if session_id is None:
+        session_id = current_session_id()
+    try:
+        path = history_path()
+        lock_path = path.with_suffix(path.suffix + ".lock")
+        entry: dict[str, object] = {
+            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "kind": kind,
+            "ref": ref,
+            "worktree_id": worktree_id,
+            "machine": machine,
+            "session_id": session_id,
+            "event": event,
+        }
+        if note:
+            entry["note"] = note
+        resolved_project = project or current_project_name()
+        if resolved_project:
+            entry["project"] = resolved_project
+        line = json.dumps(entry, ensure_ascii=True)
+        with handoff_trace._append_lock(lock_path):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            if not path.exists():
+                _rotate_ledger_id_sidecar()
+            with open(path, "a", encoding="utf-8") as handle:
+                handle.write(line + "\n")
+    except Exception as exc:
+        global _write_failures
+        _write_failures += 1
+        log.debug("claim_history.record_event(%r, ref=%r) failed to write: %s",
+                  event, ref, exc)
 
 
 def record_event(
@@ -182,56 +227,76 @@ def record_event(
     """
     if kind not in SUPPORTED_KINDS:
         return
-    if session_id is None:
-        session_id = current_session_id()
+    _append_entry(
+        kind=kind,
+        ref=ref,
+        worktree_id=worktree_id,
+        machine=machine,
+        event=event,
+        session_id=session_id,
+        note=note,
+        project=project,
+    )
+
+
+def record_worktree_finalized(
+    ref: str,
+    *,
+    worktree_id: str,
+    machine: str,
+    project: str | None = None,
+    session_id: str | None = None,
+) -> None:
+    """Persist durable local proof that a child worktree completed finalization."""
+    if not ref:
+        return
+    _append_entry(
+        kind="worktree",
+        ref=ref,
+        worktree_id=worktree_id,
+        machine=machine,
+        event="finalized",
+        session_id=session_id,
+        note="finalized",
+        project=project,
+    )
+
+
+def invalidate_worktree_finalized(
+    ref: str,
+    *,
+    worktree_id: str,
+    machine: str,
+    project: str | None = None,
+    session_id: str | None = None,
+) -> None:
+    """Invalidate prior child-finalization proof if the same worktree ref is reactivated."""
+    if not ref:
+        return
     try:
-        path = history_path()
-        lock_path = path.with_suffix(path.suffix + ".lock")
-        entry: dict[str, object] = {
-            "ts": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            "kind": kind,
-            "ref": ref,
-            "worktree_id": worktree_id,
-            "machine": machine,
-            "session_id": session_id,
-            "event": event,
-        }
-        if note:
-            entry["note"] = note
-        # Durable project attribution (worktree-claims-transitive-finalization
-        # Phase 3b's remote-mirroring item): a worktree's own tracking
-        # record is NOT a durable proxy for "which project this event
-        # belongs to" -- it can be retired/deleted (reaped) long after the
-        # event itself was recorded, at which point a consumer that only
-        # ever derives ownership from CURRENTLY-LIVE tracking records would
-        # misattribute or permanently drop it. Stamping the project here,
-        # once, at write time, survives that independent of tracking
-        # records' own lifecycle. Best-effort: an unresolvable project
-        # (e.g. no config loaded yet, and no explicit ``project`` passed)
-        # leaves the field absent rather than blocking the write.
-        resolved_project = project or current_project_name()
-        if resolved_project:
-            entry["project"] = resolved_project
-        line = json.dumps(entry, ensure_ascii=True)
-        with handoff_trace._append_lock(lock_path):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            if not path.exists():
-                # A freshly created (or recreated-after-deletion) ledger
-                # can never safely reuse a prior incarnation's mirror
-                # identity sidecar: its own seq numbering restarts at 0,
-                # which would collide with whatever that stale identity
-                # already mirrored (and silently suppress the real new
-                # event, or hide it as a false duplicate on display).
-                # Rotated under this SAME lock so it can never race a
-                # concurrent sync sweep's own identity read/mint.
-                _rotate_ledger_id_sidecar()
-            with open(path, "a", encoding="utf-8") as handle:
-                handle.write(line + "\n")
-    except Exception as exc:
-        global _write_failures
-        _write_failures += 1
-        log.debug("claim_history.record_event(%r, ref=%r) failed to write: %s",
-                  event, ref, exc)
+        if not history_path().exists():
+            return
+    except OSError:
+        return
+    prior = [
+        entry for entry in history_for_ref(ref)
+        if isinstance(entry, dict) and entry.get("kind") == "worktree"
+    ]
+    if not prior:
+        return
+    latest_event = str(prior[-1].get("event") or "").strip().lower()
+    if latest_event != "finalized":
+        return
+    _append_entry(
+        kind="worktree",
+        ref=ref,
+        worktree_id=worktree_id,
+        machine=machine,
+        event="reactivated",
+        session_id=session_id,
+        note="reactivated",
+        project=project,
+    )
 
 
 def _ledger_id_sidecar_path() -> Path:
@@ -281,7 +346,7 @@ def current_project_name() -> str | None:
 
 
 def record_claim_released(
-    claim, *, worktree_id: str, machine: str, note: str = "", project: str | None = None,
+    claim: Any, *, worktree_id: str, machine: str, note: str = "", project: str | None = None,
 ) -> None:
     """Convenience: record_event("released") for a duck-typed claim object
     (``.kind``/``.ref``) -- shrinks a batch-release call site (e.g.
@@ -330,14 +395,14 @@ def current_session_id() -> str | None:
     return os.environ.get("COPILOT_AGENT_SESSION_ID") or None
 
 
-def history_for_ref(ref: str) -> list[dict]:
+def history_for_ref(ref: str) -> list[dict[str, Any]]:
     """Return every recorded event for ``ref``, oldest first.
 
     Never raises -- a missing file, an unreadable file, or an unparseable
     line is simply skipped/absent rather than surfaced as an error.
     """
     path = history_path()
-    out: list[dict] = []
+    out: list[dict[str, Any]] = []
     if not path.exists():
         return out
     try:

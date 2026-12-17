@@ -427,6 +427,150 @@ def test_task_provider_terminal_spares_conflicting_explicit_authorities(
     assert session.task_provider_terminal(uuid_conflict) is None
 
 
+def test_task_provider_terminal_requires_both_explicit_authorities_without_unavailable_missing_or_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    uuid_1 = "550e8400-e29b-41d4-a716-446655440101"
+    uuid_2 = "550e8400-e29b-41d4-a716-446655440102"
+    uuid_3 = "550e8400-e29b-41d4-a716-446655440103"
+    uuid_4 = "550e8400-e29b-41d4-a716-446655440104"
+
+    all_providers = {
+        "dispatch-task": object(),
+        "dispatch-local-task": object(),
+        "dispatch-central-task": object(),
+    }
+
+    # Case A: local=completed, central=absent (404) -> unambiguously terminal.
+    responses_ok: dict[str, dict[str, Any]] = {
+        f"dispatch-task:{uuid_1}": {"available": False, "reason": "explicit authority required"},
+        f"dispatch-local-task:{uuid_1}": {"available": True, "exists": True, "state": "completed"},
+        f"dispatch-central-task:{uuid_1}": {"available": True, "exists": False},
+    }
+    monkeypatch.setattr(claim_providers, "discover_claim_providers", lambda *_a, **_k: (all_providers, []))
+    monkeypatch.setattr(claim_providers, "resolve_claim_status", lambda ref, **_k: responses_ok[ref])
+    assert sweep_lease.LeaseSweepSession(None).task_provider_terminal(uuid_1) is True
+
+    # Case B: local=completed, central=unavailable -> MUST stay unresolved (None).
+    responses_unavail: dict[str, dict[str, Any]] = {
+        f"dispatch-task:{uuid_2}": {"available": False, "reason": "explicit authority required"},
+        f"dispatch-local-task:{uuid_2}": {"available": True, "exists": True, "state": "completed"},
+        f"dispatch-central-task:{uuid_2}": {"available": False, "reason": "coordinator unreachable"},
+    }
+    monkeypatch.setattr(claim_providers, "resolve_claim_status", lambda ref, **_k: responses_unavail[ref])
+    assert sweep_lease.LeaseSweepSession(None).task_provider_terminal(uuid_2) is None
+
+    # Case C: missing central provider registration -> MUST stay unresolved (None).
+    monkeypatch.setattr(
+        claim_providers, "discover_claim_providers",
+        lambda *_a, **_k: ({"dispatch-task": object(), "dispatch-local-task": object()}, []),
+    )
+    assert sweep_lease.LeaseSweepSession(None).task_provider_terminal(uuid_3) is None
+
+    # Case D: task budget exhausted -> MUST stay unresolved (None).
+    monkeypatch.setattr(claim_providers, "discover_claim_providers", lambda *_a, **_k: (all_providers, []))
+    monkeypatch.setattr(
+        claim_providers, "resolve_claim_status",
+        lambda ref, **_k: {"available": True, "exists": True, "state": "completed"},
+    )
+    exhausted = sweep_lease.LeaseSweepSession(None, task_budget_seconds=0.0)
+    assert exhausted.task_provider_terminal(uuid_4) is None
+
+
+def test_task_provider_discovery_runs_once_and_passes_cached_providers_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    discover_calls = 0
+    fake_manifest = claim_providers.ClaimProviderManifest(
+        namespace="dispatch-local-task",
+        plugin="agent-dispatch@test",
+        plugin_root="/tmp/fake-plugin",
+        status_command=("agent-dispatch", "--local"),
+        reclaim_command=None,
+    )
+
+    def _discover(*_a: Any, **_k: Any) -> tuple[dict[str, claim_providers.ClaimProviderManifest], list[Any]]:
+        nonlocal discover_calls
+        discover_calls += 1
+        return ({"dispatch-local-task": fake_manifest}, [])
+
+    monkeypatch.setattr(claim_providers, "discover_claim_providers", _discover)
+    monkeypatch.setattr(
+        claim_providers, "_run_callback",
+        lambda *_a, **_k: {"exists": True, "state": "completed"},
+    )
+    session = sweep_lease.LeaseSweepSession(None)
+    assert session.task_provider_terminal("dispatch-local-task:t-1") is True
+    assert session.task_provider_terminal("dispatch-local-task:t-2") is True
+    assert session.task_provider_terminal("dispatch-local-task:t-3") is True
+    assert discover_calls == 1
+
+
+def test_lease_store_inspect_enforces_shared_deadline_inside_git_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time
+
+    fake_settings = lease_config.LeaseSettings(origin="https://store.example.test/leases.git")
+    store = lease_store.GitLeaseStore(fake_settings)
+    recorded_timeouts: list[float] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        recorded_timeouts.append(float(kwargs["timeout"]))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+    # Tight 2s deadline must bound subprocess timeout well below the 45s default.
+    assert store.inspect("task", "task-1", deadline=time.monotonic() + 2.0) is None
+    assert len(recorded_timeouts) == 1
+    assert recorded_timeouts[0] <= 2.5
+
+    # Already-expired deadline fails immediately without spawning git.
+    recorded_timeouts.clear()
+    with pytest.raises(lease_store.GitError, match="timed out"):
+        store.inspect("task", "task-1", deadline=time.monotonic() - 1.0)
+    assert recorded_timeouts == []
+
+
+def test_real_writer_to_reader_child_finalization_and_reactivation_invalidation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
+    )
+    child_ref = "worker-a/demo/wt-real-child"
+    claim = tracking.ResourceClaim(kind="worktree", ref=child_ref, state="active")
+
+    # Ordinary claim_history.record_event(kind="worktree", ...) stays a no-op
+    # (preserving SUPPORTED_KINDS == {"pr"}).
+    claim_history.record_event(
+        kind="worktree", ref=child_ref, worktree_id="wt-parent",
+        machine="worker-a", event="released", project="demo",
+    )
+    assert not history_file.exists()
+    assert sweep.safe_of(claim, conf) is None
+
+    # Real finalization writer persists durable child-finalization proof.
+    claim_history.record_worktree_finalized(
+        child_ref, worktree_id="wt-real-child", machine="worker-a", project="demo",
+    )
+    assert history_file.exists()
+    assert sweep.safe_of(claim, conf) is True
+
+    # Reactivating / re-creating the same worktree ID invalidates old finalization proof.
+    tracking.create_new_record(
+        "wt-real-child", "worktree/wt-real-child", str(tdir.parent / "wt-real-child"),
+        "demo", "worker-a", cfg.detect_platform(), tdir,
+    )
+    # Remove the YAML to simulate an unfinalized disappearance after reactivation.
+    (tdir / "wt-real-child.yaml").unlink()
+    assert sweep.safe_of(claim, conf) is None
+
+
 # ── 3. safe_of() for finalized-then-pruned child worktrees ───────────────────
 
 def test_safe_of_proves_pruned_child_via_durable_claim_history(

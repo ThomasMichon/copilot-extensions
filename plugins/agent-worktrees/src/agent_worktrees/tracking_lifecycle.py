@@ -672,6 +672,11 @@ def create_new_record(
             tracking.save_record(record, path)
     else:
         tracking.save_record(record, path)
+    from . import claim_history as _reactivated_history
+    _reactivated_history.invalidate_worktree_finalized(
+        tracking.format_claim_ref(record.execution_machine, repo, worktree_id),
+        worktree_id=worktree_id, machine=record.execution_machine, project=repo,
+    )
     return cast("WorktreeRecord", record)
 
 
