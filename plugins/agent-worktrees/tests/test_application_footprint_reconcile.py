@@ -568,4 +568,307 @@ def test_plan_pre_launch_never_schedules_legacy_installer_for_promoted_agent_wor
     assert plan_missing_app_json["diagnostics"][0]["reason"] == "application-footprint-managed"
 
 
+def test_update_driver_request_context_uses_app_footprint_manager_root_on_selector_new(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Queued controller updates default WORKTREE_MANAGER_ROOT to apps/worktree-manager when selector=new."""
+    from update_driver import automatic_updates, core as ud_core, pending_updates
+
+    from agent_worktrees import config as cfg, manager_launch_cli, update_cli, update_driver_cli
+
+    profile_home = tmp_path / "profile"
+    agent_home = tmp_path / "agent-state"
+    profile_home.mkdir()
+    agent_home.mkdir()
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    monkeypatch.delenv("WORKTREE_MANAGER_ROOT", raising=False)
+    monkeypatch.setenv("AGENT_HOME", str(agent_home))
+    monkeypatch.setattr(cfg, "_home", lambda: agent_home)
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: profile_home))
+    monkeypatch.setattr(update_cli, "_invocation_update_context", lambda: None)
+    monkeypatch.setattr(
+        manager_launch_cli,
+        "_control_plane_provider_selection",
+        lambda **_kw: (None, ""),
+    )
+
+    # Selector lives under Path.home(), not AGENT_HOME.
+    _set_selector(profile_home, "new")
+    ctx_new = dict(update_driver_cli._request_context(controller=True, cwd=tmp_path))
+    expected_app_mgr = (profile_home / ".copilot-extensions" / "apps" / "worktree-manager").resolve()
+    assert Path(ctx_new["WORKTREE_MANAGER_ROOT"]).resolve() == expected_app_mgr
+
+    spec = ud_core.RequestSpec(
+        backend="engine",
+        project="sample-project",
+        argv=("update",),
+        cwd=str(tmp_path),
+        context=(("AGENT_HOME", str(agent_home)),),
+        authority="user",
+    )
+    runner = ud_core.TrustedRunner(
+        argv=("python",),
+        cwd=str(tmp_path),
+    )
+    scope = pending_updates._update_scope(spec, runner)
+    assert scope is not None
+    assert Path(scope[2]).resolve() == expected_app_mgr
+
+    # Worker automatic-maintenance policy consults the same app Manager root on selector=new.
+    expected_app_mgr.mkdir(parents=True, exist_ok=True)
+    (expected_app_mgr / "config.toml").write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
+    auto_spec = ud_core.RequestSpec(
+        backend="engine",
+        project="sample-project",
+        argv=("update", "--auto"),
+        cwd=str(tmp_path),
+        context=(("AGENT_HOME", str(agent_home)),),
+        authority="standalone",
+    )
+    refusal = automatic_updates.automatic_update_refusal(auto_spec)
+    assert refusal is not None and "maintenance.automatic is false" in refusal
+
+    # If bootstrap wrote selector=new before staging finished (empty current-version or missing slot),
+    # both unpinned automatic work and controller automatic work still honor legacy Manager's opt-out.
+    (expected_app_mgr / "config.toml").unlink()
+    (expected_app_mgr / "current-version").write_text("1.0.0\n", encoding="utf-8")
+    legacy_mgr = profile_home / ".worktree-manager"
+    legacy_mgr.mkdir(parents=True, exist_ok=True)
+    (legacy_mgr / "config.toml").write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
+    assert "WORKTREE_MANAGER_ROOT" not in dict(
+        update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+    )
+    mid_migration_refusal = automatic_updates.automatic_update_refusal(auto_spec)
+    assert mid_migration_refusal is not None and "maintenance.automatic is false" in mid_migration_refusal
+
+    # A malformed completion marker (matching version but missing completed_at/pid) must NOT
+    # be treated as ready and must keep legacy Manager's automatic-update opt-out in force.
+    slot_dir = expected_app_mgr / "versions" / "1.0.0"
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    (slot_dir / ".install-complete.json").write_text(json.dumps({"version": "1.0.0"}), encoding="utf-8")
+    assert "WORKTREE_MANAGER_ROOT" not in dict(
+        update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+    )
+    malformed_marker_refusal = automatic_updates.automatic_update_refusal(auto_spec)
+    assert malformed_marker_refusal is not None and "maintenance.automatic is false" in malformed_marker_refusal
+
+    # A valid completion marker WITHOUT a slot Python interpreter must NOT be treated as ready.
+    (slot_dir / ".install-complete.json").write_text(
+        json.dumps({"version": "1.0.0", "completed_at": "2026-12-16T00:00:00Z", "pid": 1}),
+        encoding="utf-8",
+    )
+    assert "WORKTREE_MANAGER_ROOT" not in dict(
+        update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+    )
+    no_python_refusal = automatic_updates.automatic_update_refusal(auto_spec)
+    assert no_python_refusal is not None and "maintenance.automatic is false" in no_python_refusal
+
+    # Add uv.lock, .venv/pyvenv.cfg, and a .venv Python interpreter (matching runtime_application_binstubs),
+    # then verify a hard-linked .install-complete.json is still rejected.
+    import os as _os
+
+    (slot_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    py_rel = Path(".venv") / ("Scripts/python.exe" if _os.name == "nt" else "bin/python")
+    py_path = slot_dir / py_rel
+    py_path.parent.mkdir(parents=True, exist_ok=True)
+    (slot_dir / ".venv" / "pyvenv.cfg").write_text("home = /tmp\n", encoding="utf-8")
+    py_path.write_bytes(b"fixture")
+    if _os.name != "nt":
+        py_path.chmod(0o755)
+
+    # Without platform slot launchers, the slot is still NOT ready and keeps legacy opt-out in force.
+    assert "WORKTREE_MANAGER_ROOT" not in dict(
+        update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+    )
+    missing_launcher_refusal = automatic_updates.automatic_update_refusal(auto_spec)
+    assert missing_launcher_refusal is not None and "maintenance.automatic is false" in missing_launcher_refusal
+
+    launcher_names = ("worktree-manager.ps1", "worktree-manager.cmd") if _os.name == "nt" else ("worktree-manager.sh",)
+    for launcher_name in launcher_names:
+        launcher_path = slot_dir / launcher_name
+        launcher_path.write_text("#!/bin/sh\n", encoding="utf-8")
+        if _os.name != "nt":
+            launcher_path.chmod(0o755)
+
+    hardlink = tmp_path / "hardlinked-complete.json"
+    _os.link(slot_dir / ".install-complete.json", hardlink)
+    try:
+        assert "WORKTREE_MANAGER_ROOT" not in dict(
+            update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+        )
+        hardlink_refusal = automatic_updates.automatic_update_refusal(auto_spec)
+        assert hardlink_refusal is not None and "maintenance.automatic is false" in hardlink_refusal
+    finally:
+        hardlink.unlink()
+
+    # Once app Manager has a valid single-link completed staged slot with an interpreter and
+    # platform launchers, profile-following automatic requests stay unpinned (so they always
+    # follow live selector switches, rollbacks, and slot-readiness changes) and honor app
+    # Manager's policy over a conflicting legacy opt-out; manual/explicit targets still pin.
+    (expected_app_mgr / "config.toml").write_text("[maintenance]\nautomatic = true\n", encoding="utf-8")
+    ctx_standalone = dict(
+        update_driver_cli._request_context(controller=False, cwd=tmp_path, infer_manager_root=True, automatic=True)
+    )
+    assert "WORKTREE_MANAGER_ROOT" not in ctx_standalone
+    ctx_controller_auto = dict(
+        update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+    )
+    assert "WORKTREE_MANAGER_ROOT" not in ctx_controller_auto
+    ctx_standalone_manual = dict(
+        update_driver_cli._request_context(controller=False, cwd=tmp_path, infer_manager_root=True, automatic=False)
+    )
+    assert Path(ctx_standalone_manual["WORKTREE_MANAGER_ROOT"]).resolve() == expected_app_mgr
+    profile_auto_spec = ud_core.RequestSpec(
+        backend="engine",
+        project="sample-project",
+        argv=("update", "--auto"),
+        cwd=str(tmp_path),
+        context=tuple(ctx_standalone.items()),
+        authority="standalone",
+    )
+    assert automatic_updates.automatic_update_refusal(profile_auto_spec) is None
+
+    # If the profile rolls back from selector=new to legacy while that profile-following
+    # automatic request is pending, automatic_update_refusal honors the live legacy opt-out.
+    _set_selector(profile_home, "legacy")
+    rollback_refusal = automatic_updates.automatic_update_refusal(profile_auto_spec)
+    assert rollback_refusal is not None and "maintenance.automatic is false" in rollback_refusal
+
+    # By contrast, an explicitly targeted app Manager request is NOT blocked by a legacy opt-out
+    # or a malformed selector.
+    _set_selector(profile_home, "corrupt-selector")
+    explicit_auto_spec = ud_core.RequestSpec(
+        backend="engine",
+        project="sample-project",
+        argv=("update", "--auto"),
+        cwd=str(tmp_path),
+        context=(("AGENT_HOME", str(agent_home)), ("WORKTREE_MANAGER_ROOT", str(expected_app_mgr))),
+        authority="standalone",
+    )
+    assert automatic_updates.automatic_update_refusal(explicit_auto_spec) is None
+    _set_selector(profile_home, "new")
+
+    # Inside an installation cell (COPILOT_EXTENSIONS_CONTEXT set), controller update --auto
+    # preserves its legacy Manager binding so legacy maintenance.automatic = false still refuses.
+    cell_receipt = tmp_path / "cell" / "plugins" / "agent-worktrees" / "install.json"
+    cell_receipt.parent.mkdir(parents=True, exist_ok=True)
+    cell_receipt.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(cell_receipt))
+    try:
+        ctx_cell_auto = dict(
+            update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+        )
+        assert Path(ctx_cell_auto["WORKTREE_MANAGER_ROOT"]).resolve() == legacy_mgr.resolve()
+        cell_auto_spec = ud_core.RequestSpec(
+            backend="engine",
+            project="sample-project",
+            argv=("update", "--auto"),
+            cwd=str(tmp_path),
+            context=tuple(ctx_cell_auto.items()),
+            authority="standalone",
+        )
+        cell_refusal = automatic_updates.automatic_update_refusal(cell_auto_spec)
+        assert cell_refusal is not None and "maintenance.automatic is false" in cell_refusal
+    finally:
+        monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
+    # Executor-side refusal for unpinned launch-update --auto --no-update --with-reconcile
+    # when selector=new and unready app Manager disables automatic updates while legacy allows them.
+    import argparse as _argparse
+    from contextlib import nullcontext as _nullcontext
+    from types import SimpleNamespace as _SimpleNamespace
+    from agent_worktrees import update_driver_json_cli
+
+    py_path.unlink()
+    (legacy_mgr / "config.toml").write_text("[maintenance]\nautomatic = true\n", encoding="utf-8")
+    (expected_app_mgr / "config.toml").write_text("[maintenance]\nautomatic = false\n", encoding="utf-8")
+    install_dir = tmp_path / "engine-install"
+    install_dir.mkdir()
+    log_path = tmp_path / "launch-auto.log"
+    launch_flags = ["automatic", "--auto", "--no-update", "--with-reconcile"]
+    launch_spec = ud_core.RequestSpec(
+        backend="engine-launch-update",
+        project="sample-project",
+        argv=tuple(launch_flags),
+        cwd=str(tmp_path),
+        source=str(install_dir.resolve()),
+        context=(("AGENT_HOME", str(agent_home)),),
+        authority="standalone",
+    )
+    fake_request = _SimpleNamespace(id="req-launch-auto", state="running", spec=launch_spec, log_path=log_path)
+
+    class _FakeCustody:
+        request_id = "req-launch-auto"
+        root = tmp_path
+
+        def __enter__(self) -> _FakeCustody:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            pass
+
+        def assert_owned(self) -> None:
+            pass
+
+        def execution_scope(self) -> object:
+            return _nullcontext()
+
+    import update_driver as _driver
+
+    monkeypatch.setattr(_driver, "borrowed_custody", lambda: _FakeCustody())
+    monkeypatch.setattr(_driver, "status", lambda *_a, **_kw: fake_request)
+    monkeypatch.setattr(cfg, "install_dir", lambda: install_dir)
+    called: list[bool] = []
+
+    def _exec(_a: _argparse.Namespace) -> int:
+        called.append(True)
+        return 0
+
+    rc = update_driver_json_cli._run_request(
+        "launch-update",
+        launch_flags,
+        _argparse.Namespace(),
+        _exec,
+    )
+    assert rc == 3
+    assert not called
+    published = json.loads(log_path.with_suffix(".result.json").read_text(encoding="utf-8"))
+    assert published["ok"] is False
+    assert published["reason"] == "automatic-update-refused"
+    assert "maintenance.automatic is false" in published["message"]
+
+    # Explicit WORKTREE_MANAGER_ROOT skips selector discovery even if install-footprint is corrupt,
+    # and non-policy JSON requests (infer_manager_root=False, e.g. stage-update) never read the selector.
+    (profile_home / ".copilot-extensions" / "install-footprint").write_bytes(b"\xff\xfe\x00invalid")
+    ctx_stage = dict(update_driver_cli._request_context(controller=False, cwd=tmp_path, infer_manager_root=False))
+    assert "WORKTREE_MANAGER_ROOT" not in ctx_stage
+    pinned_root = tmp_path / "pinned-manager"
+    pinned_spec = ud_core.RequestSpec(
+        backend="engine",
+        project="sample-project",
+        argv=("update",),
+        cwd=str(tmp_path),
+        context=(
+            ("AGENT_HOME", str(agent_home)),
+            ("WORKTREE_MANAGER_ROOT", str(pinned_root)),
+        ),
+        authority="user",
+    )
+    pinned_scope = pending_updates._update_scope(pinned_spec, runner)
+    assert pinned_scope is not None
+    assert Path(pinned_scope[2]).resolve() == pinned_root.resolve()
+
+    # Unpinned row with invalid selector yields unknown scope (None) so it never collides with
+    # or supersedes a pinned legacy Manager update, while direct submitter rejects fail-closed.
+    assert pending_updates._update_scope(spec, runner) is None
+    with pytest.raises(ValueError, match="Unrecognized install-footprint selector"):
+        update_driver_cli._request_context(controller=True, cwd=tmp_path)
+
+    _set_selector(profile_home, "legacy")
+    ctx_legacy = dict(update_driver_cli._request_context(controller=True, cwd=tmp_path))
+    assert Path(ctx_legacy["WORKTREE_MANAGER_ROOT"]).resolve() == (profile_home / ".worktree-manager").resolve()
+
+
+
 

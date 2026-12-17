@@ -5,6 +5,15 @@ invoke_uv_bootstrap_environment() (
     unset VIRTUAL_ENV CONDA_PREFIX PYTHONHOME PYTHONPATH UV_WORKING_DIR UV_WORKING_DIRECTORY
     unset UV_ISOLATED UV_ENV_FILE
     unset UV_PROJECT UV_FROZEN UV_LOCKED UV_NO_SYNC
+    local _uv_var _uv_val
+    for _uv_var in UV_PYTHON_INSTALL_DIR UV_TOOL_DIR UV_CACHE_DIR UV_PYTHON_CACHE_DIR; do
+        if [[ -n "${!_uv_var+x}" ]]; then
+            _uv_val="${!_uv_var}"
+            if [[ -z "${_uv_val//[[:space:]]/}" ]]; then
+                unset "$_uv_var"
+            fi
+        fi
+    done
     exec "$@"
 )
 
@@ -82,10 +91,14 @@ resolve_uv_bootstrap_python() (
     requirement="${requirement%$'\r'}"
     unset UV_CONFIG_FILE
     export UV_NO_CONFIG=1
-    uv_path="$(command -v uv)" || {
-        printf 'uv is unavailable; prepare the command prerequisites before setup.\n' >&2
-        return 1
-    }
+    if [[ "$#" -gt 2 ]]; then
+        uv_path="$3"
+    else
+        uv_path="$(command -v uv)" || {
+            printf 'uv is unavailable; prepare the command prerequisites before setup.\n' >&2
+            return 1
+        }
+    fi
     [[ "$uv_path" == /* && -x "$uv_path" ]] || return 1
     version="$(invoke_uv_bootstrap_environment "$uv_path" --version)" || return 1
     [[ "$version" =~ ^uv[[:space:]]+([0-9]+)\.([0-9]+)\.([0-9]+)($|[[:space:]\(+]) ]] || return 1

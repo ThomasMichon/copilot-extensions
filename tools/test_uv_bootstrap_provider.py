@@ -282,7 +282,7 @@ def _run(
     request: bytes = b"cpython@3.11.11\n", operation: str = "Inspect",
     uv: bool = True, isolate: bool = True, callback_environment: bool = True,
     runtime: bool = False, expected: str | None = None,
-    uv_path: str | None = None,
+    uv_path: str | None = None, cwd: Path | None = None,
 ) -> dict[str, Any]:
     request_file = tmp_path / "bootstrap-python-version.txt"
     request_file.write_bytes(request)
@@ -362,6 +362,11 @@ try {
                 "-ExpectedPython $env:EXPECTED_PYTHON -InvokeCaptured",
                 "-ExpectedPython $env:EXPECTED_PYTHON -UvPath $env:BOUND_UV -InvokeCaptured",
             )
+    elif uv_path is not None:
+        source = source.replace(
+            "-RequestFile $env:REQUEST_FILE `",
+            "-RequestFile $env:REQUEST_FILE -UvPath $env:BOUND_UV `",
+        )
     if not callback_environment:
         source = source.replace("param($FilePath, $ArgList, $Environment)", "param($FilePath, $ArgList)")
     if not isolate:
@@ -369,6 +374,7 @@ try {
     script.write_text(source, encoding="utf-8-sig")
     result = subprocess.run(
         [host, "-NoProfile", "-NonInteractive", "-File", str(script)],
+        cwd=None if cwd is None else str(cwd),
         capture_output=True, text=True, encoding="utf-8", timeout=30,
         env={
             **os.environ, "PROVIDER": str(PROVIDER), "REQUEST_FILE": str(request_file),
@@ -806,3 +812,98 @@ def test_provider_is_materialized_only_to_declared_native_consumer(tmp_path: Pat
     )
     assert refused and all(line.startswith("SKIP") for line in refused), refused
     assert (scripts / provider.name).read_text() == "foreign candidate\n"
+
+
+def test_powershell_bootstrap_environment_clears_empty_uv_dirs_and_preserves_nonempty(
+    host: str, tmp_path: Path,
+) -> None:
+    script = tmp_path / "check-uv-env.ps1"
+    script.write_text(
+        r"""
+$ErrorActionPreference = 'Stop'
+. $env:CAPTURE_HELPER
+. $env:PROVIDER
+$envMap = Get-UvBootstrapEnvironment
+$err = ''
+$out = Invoke-Hidden -FilePath $env:HOST_EXE -ArgList @(
+    '-NoProfile', '-NonInteractive', '-Command',
+    '@{install=[Environment]::GetEnvironmentVariable("UV_PYTHON_INSTALL_DIR","Process"); tool=[Environment]::GetEnvironmentVariable("UV_TOOL_DIR","Process"); cache=[Environment]::GetEnvironmentVariable("UV_CACHE_DIR","Process"); pycache=[Environment]::GetEnvironmentVariable("UV_PYTHON_CACHE_DIR","Process")} | ConvertTo-Json -Compress'
+) -Environment $envMap -ErrorOutput ([ref]$err)
+if ($LASTEXITCODE -ne 0) { throw $err }
+$out
+""",
+        encoding="utf-8-sig",
+    )
+    real_cache = str(tmp_path / "real-cache")
+    result = subprocess.run(
+        [host, "-NoProfile", "-NonInteractive", "-File", str(script)],
+        capture_output=True, text=True, encoding="utf-8", timeout=30,
+        env={
+            **os.environ,
+            "CAPTURE_HELPER": str(ROOT / "libs/versioned-runtime/versioned_runtime_native.ps1"),
+            "PROVIDER": str(PROVIDER),
+            "HOST_EXE": host,
+            "UV_PYTHON_INSTALL_DIR": "",
+            "UV_TOOL_DIR": "   ",
+            "UV_CACHE_DIR": real_cache,
+            "UV_PYTHON_CACHE_DIR": "",
+        },
+        **({"creationflags": getattr(subprocess, "CREATE_NO_WINDOW")} if os.name == "nt" else {}),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    parsed = json.loads(result.stdout)
+    assert parsed == {
+        "install": None,
+        "tool": None,
+        "cache": real_cache,
+        "pycache": None,
+    }
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX bootstrap environment selector")
+def test_posix_bootstrap_environment_clears_empty_uv_dirs_and_preserves_nonempty(
+    tmp_path: Path,
+) -> None:
+    bash = shutil.which("bash")
+    assert bash
+    probe = (
+        '. "$1"; invoke_uv_bootstrap_environment sh -c '
+        '\'printf "%s|%s|%s|%s\\n" "${UV_PYTHON_INSTALL_DIR-UNSET}" '
+        '"${UV_TOOL_DIR-UNSET}" "${UV_CACHE_DIR-UNSET}" "${UV_PYTHON_CACHE_DIR-UNSET}"\''
+    )
+    real_cache = str(tmp_path / "real-cache")
+    result = subprocess.run(
+        [bash, "-c", probe, "probe", str(PROVIDER.with_suffix(".sh"))],
+        capture_output=True, text=True, encoding="utf-8", timeout=15,
+        env={
+            **os.environ,
+            "UV_PYTHON_INSTALL_DIR": "",
+            "UV_TOOL_DIR": "   ",
+            "UV_CACHE_DIR": real_cache,
+            "UV_PYTHON_CACHE_DIR": "",
+        },
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == f"UNSET|UNSET|{real_cache}|UNSET"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows drive-relative and current-drive-rooted paths")
+@pytest.mark.parametrize("kind", ["drive-relative", "backslash-rooted", "slash-rooted"])
+def test_powershell_bootstrap_rejects_non_fully_qualified_uv_path(
+    host: str, tmp_path: Path, kind: str,
+) -> None:
+    fixture = tmp_path / "uv.exe"
+    fixture.write_bytes(b"fixture")
+    drive = fixture.drive  # e.g. "Q:" or "C:"
+    rel_from_root = str(fixture).removeprefix(drive)  # e.g. "\\...\\uv.exe"
+    if kind == "drive-relative":
+        bad_uv_path = f"{drive}{fixture.name}"
+    elif kind == "backslash-rooted":
+        bad_uv_path = rel_from_root
+    else:
+        bad_uv_path = rel_from_root.replace("\\", "/")
+    result = _run(host, tmp_path, [], uv_path=bad_uv_path, cwd=tmp_path)
+    assert "Bound UV must identify an existing absolute application" in result.get("Error", "")
+    assert result["Calls"] == []
+
+
