@@ -160,6 +160,18 @@ update failed. Verify the selected environment before advancing the cohort.
 A partial failure pauses cohort advancement, not permitted diagnosis or repair.
 Retain the failed lane's obligations; do not claim fleet-wide success.
 
+**Twice-daily `FINAL` worktree bulk cleanup (`final_worktree_bulk_cleanup`, 12h
+cadence):** When the charter grants routine finalized-worktree cleanup, run
+`agent-worktrees --project <repo> cleanup --clean --paired` and
+`agent-worktrees --project <repo> cleanup --clean` across every worktree-managed
+repository on the host — never `--force`, preserving active-session, open-PR,
+held-claim, and uncommitted-content holds. If any `FINAL` worktree cannot be
+cleaned (for example due to stale ignored files, `.venv` directories, or
+removal errors), record a `fail` run with a deduplicated `action_items` row
+naming the exact repository, worktree ID, path, and blocker reason, and report
+it to the charter's blocker destination so cleanup defects are fixed rather
+than silently accumulated.
+
 ## 4. Route unavailable targets and declare host-ready
 
 An unreachable target remains unfinished coverage. Use

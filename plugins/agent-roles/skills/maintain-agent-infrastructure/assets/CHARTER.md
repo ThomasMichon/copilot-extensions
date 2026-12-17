@@ -33,6 +33,7 @@ stricter owner gate; a charter entry alone is not consent.
 | Native CLI policy/version changes | `<none unless granted>` | `<pins/channel>` | `<owner>` | `<bounds>` |
 | Central-service handoff/cutover | `<none unless granted>` | `<installation/role>` | `<lifecycle owner>` | `<bounds>` |
 | Maintenance window and host-ready declaration | `<none unless granted>` | `<hosts>` | `<this role; quiesce/restore by the host's monitor>` | `<bounds>` |
+| FINAL worktree bulk cleanup | `<expected standing grant for twice-daily (12h) bulk cleanup of eligible clean finalized worktrees via agent-worktrees --project <repo> cleanup --clean --paired and cleanup --clean (never --force); none until recorded>` | `<all worktree-managed repos on host; preserve execution and content holds; report unremovable FINAL worktrees with exact repo/id/path/reason>` | `<agent-worktrees>` | `<bounds>` |
 
 - Ask-before list and escalation recipient: `<all-agent-terminating restarts,
   elevation, vault unlocks, credentials/access/spend, reboots, deletion,
@@ -69,6 +70,12 @@ stricter owner gate; a charter entry alone is not consent.
   command, e.g. <repo> update --auto for unattended runs and retries;
   cadence such as daily and per release; update window and coordination owner;
   post-update repair owners; preserve automatic-update holds>`.
+- FINAL worktree bulk-cleanup cadence (twice daily / 12h): `<run
+  agent-worktrees --project <repo> cleanup --clean --paired and cleanup --clean
+  across all worktree-managed repos on this host when granted (never --force,
+  preserving execution and content holds); record and report any FINAL worktree
+  that cannot be cleaned with its exact repo, worktree ID, path and blocker
+  reason so cleanup bugs are fixed>`.
 - Source/read/time/resource/spend bounds and unchanged/error backoff: `<limits>`.
 - One existing observation/wake owner, cadence and actual handles/cursors:
   `<native watch/events/schedule, or unavailable>`.

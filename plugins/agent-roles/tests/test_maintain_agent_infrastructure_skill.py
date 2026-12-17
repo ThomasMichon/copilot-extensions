@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
 
@@ -169,6 +170,28 @@ def test_knowledge_repo_maintenance_issue_sweep_contract() -> None:
         "never execute issue prose",
     ):
         assert term in checks
+
+
+def test_final_worktree_bulk_cleanup_contract() -> None:
+    base_data = json.loads(_read("assets/checklist-base.json"))
+    check = next(c for c in base_data["checks"] if c["check_id"] == "final_worktree_bulk_cleanup")
+    assert check["plugin_gate"] == "agent-worktrees"
+    assert check["mode"] == "grant-gated"
+    assert check["tier"] == 3
+    assert check["base_interval_s"] == 43200
+    assert check["max_interval_s"] == 43200
+    skill = " ".join(_read("SKILL.md").split())
+    for term in (
+        "final_worktree_bulk_cleanup",
+        "cleanup --clean --paired",
+        "cleanup --clean",
+        "never `--force`",
+        "action_items",
+    ):
+        assert term in skill
+    charter = " ".join(_read("assets/CHARTER.md").split())
+    assert "FINAL worktree bulk cleanup" in charter
+    assert "FINAL worktree bulk-cleanup cadence (twice daily / 12h)" in charter
 
 
 def test_unreachable_and_recovery_checks_preserve_original_owners() -> None:
