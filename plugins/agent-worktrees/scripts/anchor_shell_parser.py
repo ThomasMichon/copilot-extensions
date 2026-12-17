@@ -113,9 +113,10 @@ def scan_posix_heredoc_expansions(
     body: str, *, scan_budget: list[int] | None = None,
 ) -> list[str]:
     """Extract executable command substitutions from an unquoted POSIX heredoc body."""
-    return _scan_posix_heredoc_expansions(
+    result: list[str] = _scan_posix_heredoc_expansions(
         body, expr_end=_shell_expression_end, scan_budget=scan_budget,
     )
+    return result
 
 
 def _scan_expandable_ps_herestring(
