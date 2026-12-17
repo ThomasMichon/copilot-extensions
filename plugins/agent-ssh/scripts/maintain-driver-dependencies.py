@@ -17,10 +17,32 @@ def main() -> int:
     adapter = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(adapter)
     command, environment = adapter.runtime_command(payload, "agent-ssh", dict(os.environ))
+    flags = getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0
+    if environment.get("AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC", "").strip():
+        probe = subprocess.run(
+            [
+                *command[:-2],
+                "-c",
+                "import agent_ssh.driver_dependencies as m; raise SystemExit(0 if hasattr(m, 'BUDGET_ENV') else 78)",
+            ],
+            env=environment, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, timeout=10, check=False, creationflags=flags,
+        )
+        if probe.returncode != 0:
+            import json
+
+            print(json.dumps({
+                "schema": "agent-ssh.driver-result", "version": 1, "state": "failed",
+                "detail": (
+                    "selected agent-ssh runtime does not support AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC; "
+                    "update agent-ssh or unset the budget override"
+                ),
+            }))
+            return 1
     return subprocess.call(
         [*command, "driver-dependencies", "--apply", "--json", *sys.argv[1:]],
         env=environment, stdin=subprocess.DEVNULL,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW") if os.name == "nt" else 0,
+        creationflags=flags,
     )
 
 

@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from agent_ssh import _worktrees, driver, driver_dependencies
+from agent_ssh import _worktrees, driver, driver_dependencies, mesh
 
 
 @pytest.mark.parametrize("raw", ["0", "-5", "nan", "inf", "7201", "not-a-number"])
@@ -145,6 +145,87 @@ def test_selection_expiry_does_not_report_ready_for_empty_selection(
     result = driver_dependencies.maintain(tmp_path, apply=False, budget_seconds=1.0)
     assert result["state"] == "failed"
     assert "budget-exhausted before selection" in result["detail"]
+
+
+def test_selected_dependencies_bounds_state_root_lookup_by_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    observed_timeouts: list[float | None] = []
+    # deadline = 100.25, remaining at lookup = 0.25s (< 5.0s default).
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
+    monkeypatch.setattr(_worktrees, "validate_context", lambda: None)
+    monkeypatch.setattr(mesh, "find_machines_file", lambda _cwd: None)
+
+    def _timeout_state_root(
+        cwd: Path, own: Any, *, timeout: float | None = None,
+    ) -> tuple[Path | None, str]:
+        observed_timeouts.append(timeout)
+        raise subprocess.TimeoutExpired(["agent-worktrees", "state-root"], timeout or 5.0)
+
+    monkeypatch.setattr(_worktrees, "state_root", _timeout_state_root)
+
+    with pytest.raises(driver.DriverError, match="budget-exhausted during selection"):
+        driver_dependencies.selected_dependencies(tmp_path, deadline=100.25)
+    assert observed_timeouts == [0.25]
+
+
+def test_snapshot_runtime_preserves_budget_env_through_receipt_dispatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import importlib.util
+
+    script = Path(__file__).resolve().parents[1] / "scripts" / "snapshot_runtime.py"
+    spec = importlib.util.spec_from_file_location("_test_snapshot_runtime_budget", script)
+    assert spec is not None and spec.loader is not None
+    adapter = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(adapter)
+
+    root = tmp_path / "durable" / "cells" / "c1" / "plugins" / "agent-ssh"
+    slot = root / "versions" / "1.0.0"
+    python_dir = slot / ".venv" / "bin"
+    python_dir.mkdir(parents=True)
+    python_exe = python_dir / "python"
+    python_exe.write_text("", encoding="utf-8")
+    receipt = root / "install.json"
+    receipt.write_text("{}", encoding="utf-8")
+    own = {
+        "installReceipt": str(receipt),
+        "versionsRoot": str(root / "versions"),
+        "invocationGovernance": "gov-1",
+    }
+
+    fake_primitive = SimpleNamespace(
+        _runtime_slot_paths=lambda _own, _name, require_existing=True: (None, slot, None),
+        paths_equal=lambda left, right: Path(left).resolve() == Path(right).resolve(),
+    )
+    fake_peer = SimpleNamespace(
+        validate_owner=lambda _plugin, _root, _raw: own,
+        # Simulate strict receipt-backed peer_environment stripping the budget env var.
+        peer_environment=lambda _own, _env: {"AGENT_RT_ROOT": str(root)},
+        _active_context=lambda *_args: own,
+        _governance=lambda *_args: "gov-1",
+    )
+    fake_runtime = SimpleNamespace(
+        resolve_python=lambda _root: python_exe,
+        versions_root=lambda _root: root / "versions",
+    )
+
+    def _fake_load(path: Path, name: str) -> Any:
+        if name == "_snapshot_peer_launch":
+            monkeypatch.setitem(__import__("sys").modules, "_owner_installation_context", fake_primitive)
+            return fake_peer
+        return fake_runtime
+
+    monkeypatch.setattr(adapter, "load", _fake_load)
+    _cmd, selected_env = adapter.runtime_command(
+        tmp_path / "payload",
+        "agent-ssh",
+        {
+            "COPILOT_EXTENSIONS_CONTEXT": str(receipt),
+            "AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC": "1200",
+        },
+    )
+    assert selected_env["AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC"] == "1200"
 
 
 def test_command_reuses_capability_check_and_stops_when_budget_exhausted(

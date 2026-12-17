@@ -18,7 +18,9 @@ from agent_procutil.owned_process import OwnedCleanupError
 
 from . import _worktrees, driver, host_restore, mesh
 
-def selected_dependencies(cwd: Path, machines: Path | None = None) -> tuple[str, ...]:
+def selected_dependencies(
+    cwd: Path, machines: Path | None = None, *, deadline: float | None = None,
+) -> tuple[str, ...]:
     """Resolve only drivers selected by the fleet, through normal activation."""
     if machines is not None:
         topology = driver.resolve_machines_file(cwd, machines)
@@ -27,9 +29,22 @@ def selected_dependencies(cwd: Path, machines: Path | None = None) -> tuple[str,
             own = _worktrees.validate_context()
             selected_path = mesh.find_machines_file(cwd)
             if selected_path is None:
-                external, status = _worktrees.state_root(cwd, own)
+                if deadline is not None:
+                    lookup_timeout = min(5.0, _remaining_budget(deadline, "selection"))
+                    try:
+                        external, status = _worktrees.state_root(cwd, own, timeout=lookup_timeout)
+                    except subprocess.TimeoutExpired as error:
+                        raise _BudgetExhausted(
+                            "selection",
+                            f"budget-exhausted during selection after {lookup_timeout:g}s: "
+                            "installed SSH runtime selection is preserved; "
+                            "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+                        ) from error
+                else:
+                    external, status = _worktrees.state_root(cwd, own)
                 if external is None:
                     if status == "not-required":
+                        _remaining_budget(deadline, "selection")
                         return ()
                     raise driver.DriverError(
                         f"external topology lookup is {status}; no empty fleet was assumed. "
@@ -39,12 +54,15 @@ def selected_dependencies(cwd: Path, machines: Path | None = None) -> tuple[str,
             if selected_path is None:
                 raise driver.DriverError("no machines.yaml in the selected topology source")
             topology = selected_path.resolve()
+        except _BudgetExhausted:
+            raise
         except (OSError, ValueError) as error:
             raise driver.DriverError(f"cannot resolve selected topology: {error}") from error
     requested: set[str] = set()
     modules: dict[driver.Driver, dict[str, Any]] = {}
 
     def include(selected: driver.Driver, key: str, entry: Any, stack: set[driver.Driver]) -> None:
+        _remaining_budget(deadline, "selection")
         if selected in stack:
             raise driver.DriverError("selected driver composition contains a cycle")
         if selected not in modules:
@@ -52,6 +70,7 @@ def selected_dependencies(cwd: Path, machines: Path | None = None) -> tuple[str,
                 raise driver.DriverError("selected driver composition exceeds its bound")
             path = driver.find_module(selected, cwd)
             modules[selected] = driver.load_module(path, selected)
+            _remaining_budget(deadline, "selection")
         module = modules[selected]
         declaration = module.get("runtimeDependencies", [])
         if (
@@ -81,7 +100,11 @@ def selected_dependencies(cwd: Path, machines: Path | None = None) -> tuple[str,
             include(selected, key, entry, set())
     if len(requested) > 256:
         raise driver.DriverError("selected driver runtime dependencies exceed their bound")
+    _remaining_budget(deadline, "selection")
     return tuple(sorted(requested))
+
+
+_selected_dependencies = selected_dependencies
 
 
 def repair_command() -> tuple[list[str], dict[str, str]]:
@@ -340,7 +363,10 @@ def _default_maintain(
     attempted = False
     try:
         _remaining_budget(deadline, "selection")
-        requested = selected_dependencies(cwd, machines)
+        if selected_dependencies is _selected_dependencies:
+            requested = _selected_dependencies(cwd, machines, deadline=deadline)
+        else:
+            requested = selected_dependencies(cwd, machines)
         _remaining_budget(deadline, "selection")
         if not requested:
             return driver.make_result("ready", "no selected driver runtime dependencies"), attempted

@@ -625,12 +625,15 @@ def _execute_runtime_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
     environment = {**step.environment, "COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT": str(contexts[0]), "COPILOT_PROJECT_DIR": str(contexts[0])}
     maintenance_timeout = 3600.0
     raw_budget = environment.get("AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC", "").strip()
-    try:
-        parsed_budget = float(raw_budget) if raw_budget else None
-    except ValueError:
-        parsed_budget = None
-    if parsed_budget is not None and 0 < parsed_budget <= 7200:
-        maintenance_timeout = parsed_budget + 30.0
+    if raw_budget:
+        if "AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC" not in script.read_text(encoding="utf-8", errors="ignore"):
+            return "SSH driver dependency maintenance failed: selected agent-ssh runtime does not support AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC; update agent-ssh or unset the budget override"
+        try:
+            parsed_budget = float(raw_budget)
+        except ValueError:
+            parsed_budget = None
+        if parsed_budget is not None and 0 < parsed_budget <= 7200:
+            maintenance_timeout = parsed_budget + 30.0
     try:
         result = run_caller_owned(
             argv, cwd=contexts[0], env=environment, timeout=maintenance_timeout,
