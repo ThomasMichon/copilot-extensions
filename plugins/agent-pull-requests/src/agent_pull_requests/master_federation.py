@@ -35,6 +35,7 @@ from .dynamic_subscriptions_federation import (
     supports_advertisement,
     validate_ensure_request,
     validate_list_request,
+    validate_observe_request,
     validate_retire_request,
 )
 from .repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
@@ -837,6 +838,10 @@ class MasterClient:
     def list_subscriptions(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
         """List dynamic subscriptions registered on the upstream master."""
         return self._subscription_operation("list", validate_list_request(payload))
+
+    def observe_subscription(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Record an observed PR snapshot upstream to refresh activity or retire terminal PRs."""
+        return self._subscription_operation("observe", validate_observe_request(payload))
 
     def fetch_pr(
         self, repo: str, number: int, *, expected_provider: str | None = None,

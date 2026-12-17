@@ -84,6 +84,8 @@ def _try_master_subscription(
             return True, client.ensure_subscription(payload), ""
         if operation == "retire":
             return True, client.retire_subscription(payload), ""
+        if operation == "observe":
+            return True, client.observe_subscription(payload), ""
     except (MasterUnavailableError, ValueError, OSError) as exc:
         return False, None, str(exc)
     return False, None, ""
@@ -140,7 +142,17 @@ def ensure_subscription_for_verb(
         "idle_ttl_seconds": DEFAULT_TEMP_IDLE_TTL_SECONDS,
         "max_staleness_seconds": DEFAULT_PR_MAX_STALENESS_SECONDS,
     }
-    daemon_resp = _try_daemon(watch_request, "ensure_subscription", payload)
+    federated, master_res, fed_err = _try_master_subscription(
+        "ensure", payload, state_root=root, master_config=master_config, master_client=master_client,
+    )
+    master_sub = master_res.get("subscription") if (federated and isinstance(master_res, dict)) else None
+    master_sub_id = (
+        str(master_sub["subscription_id"])
+        if isinstance(master_sub, dict) and isinstance(master_sub.get("subscription_id"), str) and master_sub["subscription_id"]
+        else None
+    )
+    local_payload = {**payload, **({"subscription_id": master_sub_id} if master_sub_id else {})}
+    daemon_resp = _try_daemon(watch_request, "ensure_subscription", local_payload)
     if daemon_resp is not None:
         local_resp = dict(daemon_resp)
     else:
@@ -155,14 +167,16 @@ def ensure_subscription_for_verb(
             subscriber_id=subscriber_id,
             idle_ttl_seconds=DEFAULT_TEMP_IDLE_TTL_SECONDS,
             max_staleness_seconds=DEFAULT_PR_MAX_STALENESS_SECONDS,
+            subscription_id=master_sub_id,
         )
         local_resp = {"ok": True, **result}
-    federated, master_res, fed_err = _try_master_subscription(
-        "ensure", payload, state_root=root, master_config=master_config, master_client=master_client,
-    )
     if federated and master_res is not None:
         local_resp["federated"] = True
-        local_resp["master_subscription"] = master_res.get("subscription")
+        local_resp["master_subscription"] = master_sub
+        if isinstance(master_sub, dict):
+            # Expose the authoritative upstream subscription descriptor/ID to callers
+            # (create/ready/nudge) so subsequent federated cancellations use the master ID.
+            local_resp["subscription"] = dict(master_sub)
     elif fed_err:
         local_resp["federated"] = False
         local_resp["federation_error"] = fed_err
@@ -313,18 +327,39 @@ def observe_snapshot(
     retired = store.observe_snapshot(
         repo, number, snapshot, protocol=config.protocol, api_base=norm_api,
     )
+    # Always forward authoritative PR observations upstream so open-PR activity refreshes
+    # last_activity_at (preventing premature staleness) and terminal snapshots retire cleanly.
+    observe_payload: dict[str, Any] = {
+        "repo": repo,
+        "number": number,
+        "protocol": config.protocol,
+        "api_base": norm_api,
+        "snapshot": {
+            "pr_state": snapshot.pr_state,
+            "merged": bool(snapshot.merged),
+            "head_sha": snapshot.head_sha,
+            "mergeable": snapshot.mergeable,
+            "review_decision": snapshot.review_decision,
+            "checks_state": snapshot.checks_state,
+            "updated_at": snapshot.updated_at,
+            "provider": snapshot.provider or config.protocol,
+        },
+    }
+    _try_master_subscription(
+        "observe", observe_payload, state_root=root, master_config=master_config, master_client=master_client,
+    )
     if snapshot.merged or snapshot.pr_state == "closed":
-        retire_payload: dict[str, Any] = {
-            "repo": repo,
-            "number": number,
-            "protocol": config.protocol,
-            "api_base": norm_api,
-        }
-        _try_master_subscription(
-            "retire", retire_payload, state_root=root, master_config=master_config, master_client=master_client,
-        )
         if watch_request is not None:
-            _try_daemon(watch_request, "retire_subscription", retire_payload)
+            _try_daemon(
+                watch_request,
+                "retire_subscription",
+                {
+                    "repo": repo,
+                    "number": number,
+                    "protocol": config.protocol,
+                    "api_base": norm_api,
+                },
+            )
     return retired
 
 

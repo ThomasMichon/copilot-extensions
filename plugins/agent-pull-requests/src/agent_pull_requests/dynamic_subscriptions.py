@@ -585,6 +585,7 @@ class DynamicSubscriptionStore:
         max_staleness_seconds: int = DEFAULT_PR_MAX_STALENESS_SECONDS,
         ttl_seconds: int = DEFAULT_REPO_TTL_SECONDS,
         now: float | None = None,
+        subscription_id: str | None = None,
     ) -> dict[str, Any]:
         """Idempotently enroll or refresh a dynamic subscription."""
         validated_scope = _validate_scope(scope)
@@ -661,8 +662,16 @@ class DynamicSubscriptionStore:
                 raise RuntimeError(
                     f"active dynamic subscription limit reached ({MAX_ACTIVE_SUBSCRIPTIONS})"
                 )
+            if subscription_id is not None:
+                chosen_id = subscription_id.strip()
+                if not chosen_id or len(chosen_id) > 128 or not chosen_id.isascii() or not chosen_id.isprintable():
+                    raise ValueError(f"invalid subscription_id: {subscription_id!r}")
+                if chosen_id in self._subscriptions and self._subscriptions[chosen_id].state == "active":
+                    chosen_id = uuid.uuid4().hex
+            else:
+                chosen_id = uuid.uuid4().hex
             sub = DynamicSubscription(
-                subscription_id=uuid.uuid4().hex,
+                subscription_id=chosen_id,
                 scope=validated_scope,
                 repo=validated_repo,
                 number=number,

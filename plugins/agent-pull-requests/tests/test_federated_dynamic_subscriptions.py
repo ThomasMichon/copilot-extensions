@@ -24,6 +24,7 @@ from agent_pull_requests.dynamic_subscriptions_federation import (
     capability_advertisement,
     validate_ensure_request,
     validate_list_request,
+    validate_observe_request,
     validate_retire_request,
 )
 from agent_pull_requests.master_federation import SCHEMA as MASTER_SCHEMA
@@ -110,6 +111,19 @@ class _FakeFederatedMaster:
                             protocol=v.get("protocol"), api_base=v.get("api_base"), perspective=v.get("perspective"),
                         )
                     self._send(200, {"protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL, "namespace": owner.namespace, "result": {"retired": retired, "retired_count": len(retired)}})
+                    return
+                if self.path == "/v1/subscriptions/observe":
+                    v = validate_observe_request(req)
+                    sd = v["snapshot"]
+                    snap = PRSnapshot(
+                        pr_state=sd["pr_state"], merged=sd["merged"], head_sha=sd["head_sha"],
+                        mergeable=sd["mergeable"], review_decision=sd["review_decision"],
+                        checks_state=sd["checks_state"], updated_at=sd["updated_at"], provider=sd["provider"],
+                    )
+                    retired = owner.store.observe_snapshot(
+                        v["repo"], v["number"], snap, protocol=v["protocol"], api_base=v["api_base"],
+                    )
+                    self._send(200, {"protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL, "namespace": owner.namespace, "result": {"observed": True, "retired": retired, "retired_count": len(retired)}})
                     return
                 if self.path == "/v1/subscriptions/list":
                     v = validate_list_request(req)
@@ -279,6 +293,7 @@ def test_federated_round1_fixes_daemon_mirror_identity_cancel_explicit_master_an
                 perspective=payload["perspective"], number=payload.get("number"),
                 api_base=payload.get("api_base", ""), subscriber_id=payload.get("subscriber_id", ""),
                 filter_intent=payload.get("filter_intent"),
+                subscription_id=payload.get("subscription_id"),
             )}
         if kind == "retire_subscription" and payload.get("subscription_id"):
             cancelled = local_store.cancel(str(payload["subscription_id"]))
@@ -318,7 +333,7 @@ def test_federated_round1_fixes_daemon_mirror_identity_cancel_explicit_master_an
         assert any(kind == "ensure_subscription" and p["repo"] == "org/daemon-mirror" for kind, p in daemon_calls)
         local_matches = local_store.list_subscriptions(repo="org/daemon-mirror", include_retired=False)
         assert len(local_matches) == 1
-        assert local_matches[0]["subscription_id"] != master_id
+        assert local_matches[0]["subscription_id"] == master_id
 
         assert cli.main(["subscriptions", "cancel", master_id, "--json"]) == 0
         cancel_out = json.loads(capsys.readouterr().out)
@@ -461,3 +476,21 @@ def test_federated_round1_fixes_daemon_mirror_identity_cancel_explicit_master_an
     assert paged.offsets == [0, 1]
     assert [s["subscription_id"] for s in combined["subscriptions"]] == ["s1", "s2"]
     assert len(combined["active_pr_targets"]) == 2
+
+    # Round 6: cancelling an offline-created local UUID translates to & cancels the active upstream subscription:
+    with _FakeFederatedMaster(tmp_path / "translate-master", advertise_subscriptions=True) as trans_master:
+        trans_cfg = _write_master_json(tmp_path / "translate-cfg", trans_master.url)
+        offline = local_store.ensure(
+            scope="pr", repo="org/offline", protocol="github", perspective="author", number=33, subscriber_id="off",
+        )
+        offline_local_id = offline["subscription"]["subscription_id"]
+        # Sync upstream (gets a distinct master UUID):
+        up = trans_master.store.ensure(
+            scope="pr", repo="org/offline", protocol="github", perspective="author", number=33, subscriber_id="off",
+        )
+        assert up["subscription"]["subscription_id"] != offline_local_id
+        # Cancelling using the offline local UUID cancels BOTH upstream and local:
+        assert cli.main(["subscriptions", "cancel", offline_local_id, "--master-config", str(trans_cfg), "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+        assert len(trans_master.store.list_subscriptions(repo="org/offline", include_retired=False)) == 0
+        assert len(local_store.list_subscriptions(repo="org/offline", include_retired=False)) == 0

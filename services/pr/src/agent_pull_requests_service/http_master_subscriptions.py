@@ -27,8 +27,10 @@ from agent_pull_requests.dynamic_subscriptions_federation import (
     capability_advertisement,
     validate_ensure_request,
     validate_list_request,
+    validate_observe_request,
     validate_retire_request,
 )
+from agent_pull_requests.watch_contract import PRSnapshot
 
 _LOG = logging.getLogger(__name__)
 SubscriptionChangeCallback = Callable[[str, dict[str, Any]], None]
@@ -253,6 +255,42 @@ class MasterSubscriptionsHandler:
             except OSError:
                 return 503, {"error": "subscription_store_unavailable"}
             self._notify_async("ensure", result)
+            return 200, self._envelope(result)
+
+        if operation == "observe":
+            try:
+                validated = validate_observe_request(req)
+            except ValueError:
+                return 400, {"error": "invalid_subscription_request"}
+            snap_doc = validated["snapshot"]
+            snap = PRSnapshot(
+                pr_state=snap_doc["pr_state"],
+                merged=snap_doc["merged"],
+                head_sha=snap_doc["head_sha"],
+                mergeable=snap_doc["mergeable"],
+                review_decision=snap_doc["review_decision"],
+                checks_state=snap_doc["checks_state"],
+                updated_at=snap_doc["updated_at"],
+                provider=snap_doc["provider"],
+            )
+            try:
+                with self._bounded_lock(deadline):
+                    retired = self.store.observe_snapshot(
+                        validated["repo"],
+                        validated["number"],
+                        snap,
+                        protocol=validated["protocol"],
+                        api_base=validated["api_base"],
+                    )
+            except ValueError:
+                return 400, {"error": "invalid_subscription_request"}
+            except TimeoutError:
+                return 503, {"error": "subscription_store_timeout"}
+            except (OSError, RuntimeError):
+                return 503, {"error": "subscription_store_unavailable"}
+            result = {"observed": True, "retired": retired, "retired_count": len(retired)}
+            if retired:
+                self._notify_async("retire", result)
             return 200, self._envelope(result)
 
         # operation == "retire"

@@ -32,7 +32,7 @@ from .dynamic_subscriptions import SCHEMA as _SCHEMA
 from .repo_config import normalize_perspective, normalize_protocol
 
 DYNAMIC_SUBSCRIPTIONS_PROTOCOL: str = _SCHEMA
-DYNAMIC_SUBSCRIPTIONS_OPERATIONS = frozenset({"ensure", "retire", "list"})
+DYNAMIC_SUBSCRIPTIONS_OPERATIONS = frozenset({"ensure", "retire", "list", "observe"})
 MAX_SUBSCRIBER_ID_LEN = 128
 MAX_SUBSCRIPTION_ID_LEN = 128
 DEFAULT_LIST_LIMIT = 100
@@ -295,3 +295,67 @@ def validate_list_request(payload: Mapping[str, Any] | None) -> dict[str, Any]:
         raise ValueError("offset must be a non-negative integer")
     out["offset"] = offset
     return out
+
+
+_OBSERVE_REQUIRED = frozenset({"repo", "number", "protocol", "snapshot"})
+_OBSERVE_OPTIONAL = frozenset({"api_base"})
+_SNAPSHOT_ALLOWED = frozenset({
+    "pr_state",
+    "merged",
+    "head_sha",
+    "mergeable",
+    "review_decision",
+    "checks_state",
+    "updated_at",
+    "provider",
+})
+
+
+def validate_observe_request(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate and normalize a ``POST /v1/subscriptions/observe`` request body."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("observe request must be a JSON object")
+    keys = set(payload.keys())
+    missing = _OBSERVE_REQUIRED - keys
+    if missing:
+        raise ValueError(f"missing required observe fields: {sorted(missing)}")
+    extra = keys - _OBSERVE_REQUIRED - _OBSERVE_OPTIONAL
+    if extra:
+        raise ValueError(f"unknown observe fields: {sorted(extra)}")
+    repo = _validate_repo(payload["repo"])
+    number = payload["number"]
+    if type(number) is not int or number <= 0:
+        raise ValueError("number must be a positive integer")
+    protocol = normalize_protocol(payload["protocol"])
+    if protocol is None:
+        raise ValueError(f"unsupported protocol: {payload['protocol']!r}")
+    api_base = _validate_api_base_field(payload.get("api_base", ""))
+    raw_snap = payload["snapshot"]
+    if not isinstance(raw_snap, Mapping):
+        raise ValueError("snapshot must be a JSON object")
+    snap_extra = set(raw_snap.keys()) - _SNAPSHOT_ALLOWED
+    if snap_extra:
+        raise ValueError(f"unknown snapshot fields: {sorted(snap_extra)}")
+    pr_state = str(raw_snap.get("pr_state") or "open")
+    if pr_state not in {"open", "closed"}:
+        raise ValueError(f"invalid pr_state: {pr_state!r}")
+    merged = raw_snap.get("merged", False)
+    if type(merged) is not bool:
+        raise ValueError("snapshot.merged must be a boolean")
+    clean_snap: dict[str, Any] = {
+        "pr_state": pr_state,
+        "merged": merged,
+        "head_sha": str(raw_snap.get("head_sha") or ""),
+        "mergeable": str(raw_snap.get("mergeable") or ""),
+        "review_decision": str(raw_snap.get("review_decision") or ""),
+        "checks_state": str(raw_snap.get("checks_state") or ""),
+        "updated_at": str(raw_snap.get("updated_at") or ""),
+        "provider": str(raw_snap.get("provider") or protocol),
+    }
+    return {
+        "repo": repo,
+        "number": number,
+        "protocol": protocol,
+        "api_base": api_base,
+        "snapshot": clean_snap,
+    }

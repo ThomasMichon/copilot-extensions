@@ -481,6 +481,45 @@ def test_http_master_dynamic_subscriptions_paginates_large_ledger_within_respons
         assert len(exact["subscriptions"]) == 1
         assert exact["subscriptions"][0]["subscription_id"] == sample_id
         assert exact["active_repo_targets"] == []
+
+        # Round 6: open-PR observation via /v1/subscriptions/observe refreshes last_activity_at
+        # across the max_staleness_seconds boundary, keeping the same subscription_id active:
+        pr_res = client.ensure_subscription({
+            "scope": "pr",
+            "repo": "owner/project",
+            "protocol": "gitea",
+            "api_base": "https://forge.example",
+            "perspective": "author",
+            "number": 99,
+            "max_staleness_seconds": 300,
+        })
+        pr_id = pr_res["subscription"]["subscription_id"]
+        # Age last_activity_at to near staleness, then push an open-PR activity observation:
+        with store._lock:
+            store._subscriptions[pr_id].last_activity_at = time.time() - 250.0
+            store._save_locked()
+        obs = client.observe_subscription({
+            "repo": "owner/project",
+            "number": 99,
+            "protocol": "gitea",
+            "api_base": "https://forge.example",
+            "snapshot": {
+                "pr_state": "open",
+                "merged": False,
+                "head_sha": "b" * 40,
+                "mergeable": "MERGEABLE",
+                "review_decision": "",
+                "checks_state": "pending",
+                "updated_at": "2026-12-17T07:35:00Z",
+                "provider": "gitea",
+            },
+        })
+        assert obs["observed"] is True and obs["retired_count"] == 0
+        # Sweep past the original staleness boundary (+100s) -> subscription MUST remain active with same ID:
+        store.sweep_expired(now=time.time() + 100.0)
+        still_active = client.list_subscriptions({"subscription_id": pr_id, "include_retired": False})
+        assert len(still_active["subscriptions"]) == 1
+        assert still_active["subscriptions"][0]["subscription_id"] == pr_id
     finally:
         server.close()
         thread.join(timeout=5)
