@@ -527,8 +527,11 @@ async def session_events(
             request, owner, "GET", f"/api/v1/sessions/{session_id}/events", query=query
         )
     if (
-        store.get_session(session_id, spoke_id=spoke_id) is None
-        and store.get_session_event_log(session_id, spoke_id=spoke_id) is None
+        owner is None
+        or (
+            store.get_session(session_id, spoke_id=owner) is None
+            and store.get_session_event_log(session_id, spoke_id=owner) is None
+        )
     ):
         raise HTTPException(status_code=404, detail="Session not found")
     start = _parse_after(request, after)
@@ -539,7 +542,7 @@ async def session_events(
     return StreamingResponse(
         _sse_from_log(
             request.app,
-            lambda: store.get_session_event_log(session_id, spoke_id=spoke_id),
+            lambda: store.get_session_event_log(session_id, spoke_id=owner),
             start,
             is_disconnected=request.is_disconnected,
             use_spoke_seq=True,
@@ -597,8 +600,11 @@ async def live_session_events(
     store = _hub_store(request.app)
     owner = spoke_id or store.resolve_spoke_for_live_session(session_id)
     if (
-        store.get_live_session(session_id, spoke_id=spoke_id) is None
-        and store.get_live_event_log(session_id, spoke_id=spoke_id) is None
+        owner is None
+        or (
+            store.get_live_session(session_id, spoke_id=owner) is None
+            and store.get_live_event_log(session_id, spoke_id=owner) is None
+        )
     ):
         raise HTTPException(status_code=404, detail="Live session not found")
     start = _parse_after(request, after)
@@ -609,7 +615,7 @@ async def live_session_events(
     return StreamingResponse(
         _sse_from_log(
             request.app,
-            lambda: store.get_live_event_log(session_id, spoke_id=spoke_id),
+            lambda: store.get_live_event_log(session_id, spoke_id=owner),
             start,
             is_disconnected=request.is_disconnected,
             stop_on_event="session_ended",
