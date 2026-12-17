@@ -11,10 +11,104 @@ AGENT_CONTAINERS_EXEC_SUBDIR_ENV = "AGENT_CONTAINERS_EXEC_SUBDIR"
 
 _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
-_SHELL_WORD = r"""(?:[^'"\\\s;&|<>()]|'[^']*'|"[^"\\]*(?:\\.[^"\\]*)*"|\\.)+"""
-_EMBEDDED_CD_RE = re.compile(
-    rf"(^|[;\n]\s*|&&\s*)cd\s+(?:--\s+)?{_SHELL_WORD}(\s*(?:&&|;)\s*)",
-)
+
+
+def _skip_shell_word(text: str, pos: int) -> int:
+    """Advance *pos* past one POSIX shell word, honoring quotes and escapes."""
+    n = len(text)
+    in_single = False
+    in_double = False
+    while pos < n:
+        ch = text[pos]
+        if in_single:
+            if ch == "'":
+                in_single = False
+            pos += 1
+        elif in_double:
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+            elif ch == '"':
+                in_double = False
+                pos += 1
+            else:
+                pos += 1
+        else:
+            if ch == "'":
+                in_single = True
+                pos += 1
+            elif ch == '"':
+                in_double = True
+                pos += 1
+            elif ch == "\\" and pos + 1 < n:
+                pos += 2
+            elif ch in " \t\r\n;|&<>()":
+                break
+            else:
+                pos += 1
+    return pos
+
+
+def _find_last_top_level_cd(command: str) -> tuple[int, int] | None:
+    """Return ``(start, end)`` of the last top-level unquoted ``cd [--] <dir> (&&|;)``."""
+    n = len(command)
+    pos = 0
+    at_cmd_start = True
+    last_span: tuple[int, int] | None = None
+    while pos < n:
+        while pos < n and command[pos] in " \t":
+            pos += 1
+        if pos >= n:
+            break
+        if command[pos] in ";\n":
+            pos += 1
+            at_cmd_start = True
+            continue
+        if command[pos : pos + 2] == "&&":
+            pos += 2
+            at_cmd_start = True
+            continue
+        if command[pos : pos + 2] == "||" or command[pos] == "|":
+            pos += 2 if command[pos : pos + 2] == "||" else 1
+            at_cmd_start = True
+            continue
+        cmd_start = pos
+        word_end = _skip_shell_word(command, pos)
+        word = command[pos:word_end]
+        pos = word_end
+        if at_cmd_start and word == "cd":
+            scan = pos
+            while scan < n and command[scan] in " \t":
+                scan += 1
+            arg_end = _skip_shell_word(command, scan)
+            if command[scan:arg_end] == "--":
+                scan = arg_end
+                while scan < n and command[scan] in " \t":
+                    scan += 1
+                arg_end = _skip_shell_word(command, scan)
+            if arg_end > scan:
+                sep = arg_end
+                while sep < n and command[sep] in " \t":
+                    sep += 1
+                if command[sep : sep + 2] == "&&":
+                    sep += 2
+                    while sep < n and command[sep] in " \t":
+                        sep += 1
+                    last_span = (cmd_start, sep)
+                    pos = sep
+                    at_cmd_start = True
+                    continue
+                if sep < n and command[sep] == ";":
+                    sep += 1
+                    while sep < n and command[sep] in " \t":
+                        sep += 1
+                    last_span = (cmd_start, sep)
+                    pos = sep
+                    at_cmd_start = True
+                    continue
+        at_cmd_start = False
+        if word_end == cmd_start:
+            pos += 1
+    return last_span
 
 
 def normalize_exec_subdir(raw: str | None) -> str | None:
@@ -76,8 +170,8 @@ def retarget_exec_subdir(acp_command: str, workspace_folder: str, subdir: str | 
         '|| { echo "subdir resolution failed" >&2; exit 1; } && '
         f"cd -- {sub_q} && "
     )
-    matches = list(_EMBEDDED_CD_RE.finditer(acp_command))
-    if matches:
-        last = matches[-1]
-        return acp_command[:last.start()] + last.group(1) + guard + acp_command[last.end():]
+    span = _find_last_top_level_cd(acp_command)
+    if span is not None:
+        start, end = span
+        return acp_command[:start] + guard + acp_command[end:]
     return f"{guard}{acp_command}"

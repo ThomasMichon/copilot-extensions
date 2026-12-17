@@ -70,3 +70,19 @@ def test_retarget_exec_subdir_prepends_when_command_has_no_cd() -> None:
 def test_retarget_exec_subdir_rejects_relative_workspace() -> None:
     with pytest.raises(ValueError, match="absolute POSIX workspace_folder"):
         exec_subdir.retarget_exec_subdir("copilot --acp", "relative/ws", "packages/app-a")
+
+
+def test_retarget_exec_subdir_ignores_cd_inside_quoted_arguments() -> None:
+    plugin_arg = "'/cache/plugin; cd /tmp && addon'"
+    base_cmd = f"cd /workspaces/repo && copilot --acp --plugin-dir {plugin_arg}"
+    out = exec_subdir.retarget_exec_subdir(base_cmd, "/workspaces/repo", "packages/app-a")
+    assert out.endswith(
+        f"cd -- /workspaces/repo/packages/app-a && copilot --acp --plugin-dir {plugin_arg}"
+    )
+    assert "cd /workspaces/repo &&" not in out
+    assert f"--plugin-dir {plugin_arg}" in out
+
+    # Also verify double-quoted argument with no top-level cd prepends without mutating args.
+    dq_cmd = 'copilot --acp --plugin-dir "/cache/plugin; cd /tmp && addon"'
+    dq_out = exec_subdir.retarget_exec_subdir(dq_cmd, "/workspaces/repo", "packages/app-a")
+    assert dq_out.endswith(f"cd -- /workspaces/repo/packages/app-a && {dq_cmd}")
