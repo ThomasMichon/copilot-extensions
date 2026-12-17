@@ -43,6 +43,8 @@ _EVIDENCE_NAMES = frozenset({"reports", "evidence", "captures", "artifacts", "lo
 _MAX_GROUP_DEPTH = 3
 _GIT_TIMEOUT_SECS = 30.0
 _LS_FILES_BATCH_CHARS = 8192
+_WIN_RETRY_ERRNOS = frozenset({5, 32, 145})  # ACCESS_DENIED, SHARING_VIOLATION, DIR_NOT_EMPTY
+_WIN_RETRY_WINDOW_SECS = 1.5
 MAX_INSPECTED_ENTRIES = 500_000
 MAX_INSPECTION_SECS = 30.0
 
@@ -275,11 +277,13 @@ def _safe_relative_ignored_path(base: Path, rel: str) -> tuple[str, Path] | None
 def expendable_ignored_paths(checkout: str | Path) -> list[Path] | None:
     """Return untracked Git-ignored paths safe to pre-remove before checkout disposal.
 
-    Uses Git's own ``status --ignored=matching`` resolution (stopping at
-    ignored directory roots rather than walking millions of files inside them),
-    disables FSMonitor during the probe, skips explicitly preserved homes such
-    as ``.effort-agenda``, and verifies with batched ``git ls-files`` calls
-    that no returned path contains a tracked file. Returns ``None`` on Git or
+    Uses ``git ls-files --others --ignored --exclude-standard --directory -z``
+    (stopping at untracked ignored directory roots without statting the tracked
+    tree, while descending past any ignored directory that contains a force-added
+    tracked file so ignored siblings are still reclaimed), disables FSMonitor,
+    enables Windows long paths, skips explicitly preserved homes such as
+    ``.effort-agenda``, and verifies with batched ``git ls-files`` calls that
+    no returned path contains a tracked file. Returns ``None`` on Git or
     filesystem inspection failure so callers fail closed.
     """
     base = Path(checkout)
@@ -289,27 +293,22 @@ def expendable_ignored_paths(checkout: str | Path) -> list[Path] | None:
     except OSError:
         return None
     try:
-        status = git_ops.git(
-            "--no-optional-locks", "-c", "core.fsmonitor=false", "--literal-pathspecs",
-            "status", "--porcelain=v1", "-z", "--ignored=matching", "--untracked-files=normal",
+        listed = git_ops.git(
+            "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.longpaths=true",
+            "--literal-pathspecs",
+            "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z",
             cwd=base, check=False, timeout=_GIT_TIMEOUT_SECS, isolated_repository=True,
         )
     except Exception:
         return None
-    if status.returncode != 0:
+    if listed.returncode != 0:
         return None
     candidates: list[tuple[str, Path]] = []
-    tokens = iter(status.stdout.split("\0"))
     try:
-        for entry in tokens:
+        for entry in listed.stdout.split("\0"):
             if not entry:
                 continue
-            if len(entry) >= 2 and (entry[0] in {"R", "C"} or entry[1] in {"R", "C"}):
-                next(tokens, None)
-                continue
-            if not entry.startswith("!! "):
-                continue
-            validated = _safe_relative_ignored_path(base, entry[3:])
+            validated = _safe_relative_ignored_path(base, entry)
             if validated is not None:
                 candidates.append(validated)
     except OSError:
@@ -321,7 +320,8 @@ def expendable_ignored_paths(checkout: str | Path) -> list[Path] | None:
     for batch in _batched_pathspecs(rel_specs):
         try:
             tracked = git_ops.git(
-                "--no-optional-locks", "-c", "core.fsmonitor=false", "--literal-pathspecs",
+                "--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.longpaths=true",
+                "--literal-pathspecs",
                 "ls-files", "-z", "--", *batch,
                 cwd=base, check=False, timeout=_GIT_TIMEOUT_SECS, isolated_repository=True,
             )
@@ -330,11 +330,31 @@ def expendable_ignored_paths(checkout: str | Path) -> list[Path] | None:
         if tracked.returncode != 0:
             return None
         tracked_paths.extend(item for item in tracked.stdout.split("\0") if item)
+    tracked_set: set[str] = set()
+    tracked_ancestors: set[str] = set()
+    for tp in tracked_paths:
+        tracked_set.add(tp)
+        parent = tp.rpartition("/")[0]
+        while parent and parent not in tracked_ancestors:
+            tracked_ancestors.add(parent)
+            parent = parent.rpartition("/")[0]
+
     safe: list[Path] = []
-    for rel, target in candidates:
-        prefix = rel + "/"
-        if any(tp == rel or tp.startswith(prefix) for tp in tracked_paths):
+    safe_rels: set[str] = set()
+    for rel, target in sorted(candidates, key=lambda item: (len(PurePosixPath(item[0]).parts), item[0])):
+        if rel in tracked_set or rel in tracked_ancestors:
             continue
+        covered = rel in safe_rels
+        if not covered:
+            parent = rel.rpartition("/")[0]
+            while parent:
+                if parent in safe_rels:
+                    covered = True
+                    break
+                parent = parent.rpartition("/")[0]
+        if covered:
+            continue
+        safe_rels.add(rel)
         safe.append(target)
     return safe
 
@@ -353,33 +373,67 @@ def untracked_and_ignored(checkout: str | Path, name: str) -> bool:
     return ignored.returncode == 0
 
 
+def _is_windows_retry_error(exc: OSError) -> bool:
+    return os.name == "nt" and getattr(exc, "winerror", None) in _WIN_RETRY_ERRNOS
+
+
+def _retry_windows_transient(op: Callable[[], object], path: str) -> None:
+    """Run a filesystem unlink/rmdir, clearing read-only bits and retrying Windows transient locks."""
+    deadline = time.monotonic() + _WIN_RETRY_WINDOW_SECS
+    delay = 0.02
+    chmod_tried = False
+    while True:
+        try:
+            op()
+            return
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            if isinstance(exc, PermissionError) and not chmod_tried:
+                chmod_tried = True
+                try:
+                    os.chmod(path, stat.S_IWRITE)
+                except OSError:
+                    pass
+                try:
+                    op()
+                    return
+                except FileNotFoundError:
+                    return
+                except OSError as retry_exc:
+                    exc = retry_exc
+            if not _is_windows_retry_error(exc) or time.monotonic() >= deadline:
+                raise
+            time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
+            delay = min(delay * 2.0, 0.15)
+
+
 def _remove_file(path: str) -> None:
-    try:
-        os.unlink(path)
-    except PermissionError:
-        os.chmod(path, stat.S_IWRITE)
-        os.unlink(path)
+    _retry_windows_transient(lambda: os.unlink(path), path)
 
 
 def _remove_link(path: str) -> None:
     try:
         os.unlink(path)
+    except FileNotFoundError:
+        return
     except OSError:
-        os.rmdir(path)
+        _retry_windows_transient(lambda: os.rmdir(path), path)
 
 
 def _remove_dir(path: str) -> None:
-    try:
-        os.rmdir(path)
-    except PermissionError:
-        os.chmod(path, stat.S_IWRITE)
-        os.rmdir(path)
+    _retry_windows_transient(lambda: os.rmdir(path), path)
 
 
 def _purge(path: str, keep: str | None) -> None:
     """Empty *path* bottom-up without following links."""
-    with os.scandir(path) as entries:
-        listed = list(entries)
+    try:
+        with os.scandir(path) as entries:
+            listed = list(entries)
+    except PermissionError:
+        os.chmod(path, stat.S_IWRITE | stat.S_IREAD | stat.S_IEXEC)
+        with os.scandir(path) as entries:
+            listed = list(entries)
     for entry in listed:
         info = entry.stat(follow_symlinks=False)
         if _is_link(info):
@@ -398,7 +452,10 @@ def remove_tree(path: str | Path) -> None:
     stays recognizable on the next attempt. Raises ``OSError`` on failure.
     """
     native = native_path(path)
-    info = os.lstat(native)
+    try:
+        info = os.lstat(native)
+    except FileNotFoundError:
+        return
     if _is_link(info):
         _remove_link(native)
         return
@@ -442,10 +499,9 @@ def predelete_blocker(checkout: str | Path) -> str | None:
 
 
 def clear_readonly_and_retry(func: Callable[[str], object], path: str, _exc: object) -> None:
-    """``shutil.rmtree`` error handler: clear the read-only bit and retry once."""
+    """``shutil.rmtree`` error handler: clear read-only bits and retry Windows transient locks."""
     try:
-        os.chmod(path, stat.S_IWRITE)
-        func(path)
+        _retry_windows_transient(lambda: func(path) and None, path)
     except OSError:
         pass
 

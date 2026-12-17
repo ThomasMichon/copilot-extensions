@@ -764,6 +764,17 @@ else
     exit 1
 fi
 
+if [[ -f "$INSTALL_DIR/watch-daemon.lock" || -f "$INSTALL_DIR/agent-pull-requests-watch.lock" || -d "$INSTALL_DIR/watch-state" ]]; then
+    if restart_out="$(AGENT_PULL_REQUESTS_HOME="$INSTALL_DIR" "$LINK_PYTHON" -m agent_pull_requests restart --if-running --json)"; then
+        if [[ "$restart_out" == *'"restarted": true'* ]]; then
+            _ok 'Watch daemon restarted onto updated runtime'
+        fi
+    else
+        _fail 'Watch daemon restart failed after runtime activation'
+        exit 1
+    fi
+fi
+
 case ":$PATH:" in
     *":$LOCAL_BIN:"*) _ok "PATH: $LOCAL_BIN is on PATH" ;;
     *) _step "Add $LOCAL_BIN to your PATH (e.g. in ~/.bashrc): export PATH=\"\$HOME/.local/bin:\$PATH\"" ;;
