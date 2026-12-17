@@ -2,21 +2,29 @@
 
 from __future__ import annotations
 
+from agent_procutil.daemon_instances import daemon_entrypoint
+
 import argparse
 import asyncio
 import contextlib
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any, Callable, Protocol, TypeVar, cast
 
-from fastapi import FastAPI
+_CallableT = TypeVar("_CallableT", bound=Callable[..., Any])
 
-from . import __version__
-from .federation_config import FederationHubConfig
-from .federation_hub_routes import router as hub_router
-from .federation_hub_rpc import FederationRpcRouter
-from .federation_store import FederationHubStore
+
+class _DaemonDecorator(Protocol):
+    def __call__(self, function: _CallableT, /) -> _CallableT: ...
+
+
+if TYPE_CHECKING:
+    from fastapi import FastAPI
+
+    from .federation_config import FederationHubConfig
+
+    daemon_entrypoint = cast(Callable[..., _DaemonDecorator], daemon_entrypoint)
 
 log = logging.getLogger("agent-bridge.hub")
 
@@ -28,6 +36,14 @@ def create_hub_app(config: FederationHubConfig | None = None) -> FastAPI:
     children, no SQLite session database, and no SSH carriers. All state is
     sourced from authenticated spoke links and cached in memory.
     """
+    from fastapi import FastAPI
+
+    from . import __version__
+    from .federation_config import FederationHubConfig
+    from .federation_hub_routes import router as hub_router
+    from .federation_hub_rpc import FederationRpcRouter
+    from .federation_store import FederationHubStore
+
     cfg = config if config is not None else FederationHubConfig.from_env()
     cfg.validate_auth_ready()
 
@@ -77,6 +93,7 @@ def create_hub_app(config: FederationHubConfig | None = None) -> FastAPI:
     return app
 
 
+@daemon_entrypoint("agent-bridge-hub", source=__file__, purpose="production")
 def run_hub_server(config: FederationHubConfig, *, log_level: str = "info") -> None:
     """Run the federated hub server under uvicorn (pure Python h11 + wsproto)."""
     import uvicorn
@@ -92,6 +109,8 @@ def run_hub_server(config: FederationHubConfig, *, log_level: str = "info") -> N
 
 
 def _cmd_hub(args: argparse.Namespace) -> None:
+    from .federation_config import FederationHubConfig
+
     overrides: dict[str, Any] = {
         "host": args.host,
         "port": args.port,
