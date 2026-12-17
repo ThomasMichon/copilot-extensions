@@ -578,14 +578,12 @@ class MasterClient:
         return bytes(chunks)
 
     def _exchange(
-        self,
-        method: str,
-        path: str,
-        body: dict[str, Any] | None = None,
-        *,
-        accepted_statuses: tuple[int, ...] = (200,),
+        self, method: str, path: str, body: dict[str, Any] | None = None,
+        *, accepted_statuses: tuple[int, ...] = (200,), deadline_override: float | None = None,
     ) -> dict[str, Any]:
         deadline = self._monotonic() + self.config.timeout_seconds
+        if deadline_override is not None:
+            deadline = min(deadline, deadline_override)
         raw = b""
         for attempt in range(2):
             remaining = deadline - self._monotonic()
@@ -721,6 +719,7 @@ class MasterClient:
 
     def _repository_operation(
         self, target: str, operation: str, payload: dict[str, Any],
+        *, deadline_override: float | None = None,
     ) -> dict[str, Any]:
         binding = self._binding(target)
         if "exclude_authors" in payload and not binding.author_exclusions_supported:
@@ -729,13 +728,12 @@ class MasterClient:
                 f"target {binding.target!r} does not advertise author-exclusions support",
             )
         envelope = {
-            "protocol": binding.protocol,
-            "namespace": binding.namespace,
-            "repository_key": binding.repository_key,
-            "request": payload,
+            "protocol": binding.protocol, "namespace": binding.namespace,
+            "repository_key": binding.repository_key, "request": payload,
         }
         response = self._exchange(
             "POST", f"/v1/repositories/{binding.target}/{operation}", envelope,
+            deadline_override=deadline_override,
         )
         if (
             response.get("protocol") != binding.protocol
@@ -885,7 +883,9 @@ class MasterClient:
         """Record an observed PR snapshot upstream to refresh activity or retire terminal PRs."""
         return self._subscription_operation("observe", validate_observe_request(payload))
 
-    def refresh_hint(self, target: str, number: int) -> dict[str, Any]:
+    def refresh_hint(
+        self, target: str, number: int, *, deadline_override: float | None = None,
+    ) -> dict[str, Any]:
         """Request a bounded prioritized refresh of one PR on a refresh-hint-capable master."""
         pr_number = validate_refresh_hint_number(number)
         binding = self._binding(target)
@@ -900,7 +900,7 @@ class MasterClient:
         }
         response = self._exchange(
             "POST", f"/v1/repositories/{binding.target}/refresh-hint",
-            envelope, accepted_statuses=(200, 202),
+            envelope, accepted_statuses=(200, 202), deadline_override=deadline_override,
         )
         if (
             response.get("protocol") != binding.protocol
@@ -916,9 +916,11 @@ class MasterClient:
 
     def _query_and_build_pr(
         self, binding: _TargetBinding, repo: str, number: int,
-        *, expected_provider: str | None = None,
+        *, expected_provider: str | None = None, deadline_override: float | None = None,
     ) -> tuple[PRSnapshot, dict[str, Any]]:
-        response = self.query(binding.target, {"number": number})
+        response = self._repository_operation(
+            binding.target, "query", {"number": number}, deadline_override=deadline_override,
+        )
         resp_identity = response.get("identity") if isinstance(response, dict) else None
         resp_provider = resp_identity.get("provider") if isinstance(resp_identity, dict) else None
         resp_endpoint = resp_identity.get("endpoint") if isinstance(resp_identity, dict) else None
@@ -962,19 +964,14 @@ class MasterClient:
                 f"expected provider {expected_provider!r}, target bound to {binding.provider!r}",
             )
         return fetch_with_cold_recovery(
-            fetch_once=lambda: self._query_and_build_pr(
-                binding, repo, number, expected_provider=expected_provider,
+            fetch_once=lambda dl: self._query_and_build_pr(
+                binding, repo, number, expected_provider=expected_provider, deadline_override=dl,
             ),
-            send_hint=lambda: self.refresh_hint(binding.target, number),
+            send_hint=lambda dl: self.refresh_hint(binding.target, number, deadline_override=dl),
             refresh_hint_supported=binding.refresh_hint_supported,
-            retry_delays=self._cold_retry_delays,
-            timeout_seconds=self.config.timeout_seconds,
-            monotonic=self._monotonic,
-            sleep=self._sleep,
-            error_type=MasterUnavailableError,
-            make_error=lambda code, detail, retryable, sent: MasterUnavailableError(
-                code, detail, retryable=retryable, refresh_hint_sent=sent,
-            ),
+            retry_delays=self._cold_retry_delays, timeout_seconds=self.config.timeout_seconds,
+            monotonic=self._monotonic, sleep=self._sleep, error_type=MasterUnavailableError,
+            make_error=lambda c, d, r, s: MasterUnavailableError(c, d, retryable=r, refresh_hint_sent=s),
         )
 
 

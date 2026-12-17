@@ -125,8 +125,9 @@ class _ColdMasterServer:
 
     @property
     def url(self) -> str:
-        host, port = self._server.server_address[:2]
-        return f"http://{host}:{port}"
+        raw_host, raw_port = self._server.server_address[:2]
+        host = raw_host.decode("ascii") if isinstance(raw_host, bytes) else str(raw_host)
+        return f"http://{host}:{int(raw_port)}"
 
     def query_payload(
         self,
@@ -273,3 +274,62 @@ def test_legacy_master_without_refresh_hint_fails_closed_without_hint_post() -> 
         assert server.hints_received == []
     finally:
         server.close()
+
+
+def test_recovery_budget_starts_before_hint_and_stops_after_sleep_exhaustion() -> None:
+    from agent_pull_requests.master_cold_recovery import fetch_with_cold_recovery
+
+    fake_now = [100.0]
+    hint_deadlines: list[float | None] = []
+    fetch_deadlines: list[float | None] = []
+
+    def _fetch(dl: float | None) -> str:
+        fetch_deadlines.append(dl)
+        raise MasterUnavailableError("master_pr_not_found", "owner/sample#99", retryable=True)
+
+    def _hint(dl: float | None) -> None:
+        hint_deadlines.append(dl)
+        fake_now[0] += 3.5  # Slow hint consumes 3.5s of the 4.0s budget.
+
+    def _sleep(sec: float) -> None:
+        fake_now[0] += sec  # Sleeping 0.5s reaches the exact 104.0s budget deadline.
+
+    with pytest.raises(MasterUnavailableError) as exc_info:
+        fetch_with_cold_recovery(
+            fetch_once=_fetch,
+            send_hint=_hint,
+            refresh_hint_supported=True,
+            retry_delays=(0.5, 1.0),
+            timeout_seconds=15.0,
+            monotonic=lambda: fake_now[0],
+            sleep=_sleep,
+            error_type=MasterUnavailableError,
+            make_error=lambda code, detail, retryable, sent: MasterUnavailableError(
+                code, detail, retryable=retryable, refresh_hint_sent=sent,
+            ),
+        )
+    assert exc_info.value.retryable is True
+    assert exc_info.value.refresh_hint_sent is True
+    assert hint_deadlines == [104.0]
+    # Initial query only — no retry starts once sleep exhausts the 4.0s budget.
+    assert fetch_deadlines == [None]
+
+
+def test_emit_error_surfaces_retryable_and_refresh_hint_sent_in_cli_json(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_pull_requests.standalone_cli import emit_error
+
+    try:
+        raise MasterUnavailableError(
+            "master_inventory_incomplete", "unavailable", retryable=True, refresh_hint_sent=True,
+        )
+    except MasterUnavailableError as exc:
+        emit_error(str(exc), json_mode=True, repo="owner/sample", number=99)
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["error"] == "master_inventory_incomplete: unavailable"
+    assert payload["retryable"] is True
+    assert payload["refresh_hint_sent"] is True
+    assert payload["repo"] == "owner/sample"
+    assert payload["number"] == 99

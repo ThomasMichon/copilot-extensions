@@ -37,8 +37,8 @@ def has_fresh_single_pr_facts(
 
 def fetch_with_cold_recovery(
     *,
-    fetch_once: Callable[[], T],
-    send_hint: Callable[[], Any],
+    fetch_once: Callable[[float | None], T],
+    send_hint: Callable[[float | None], Any],
     refresh_hint_supported: bool,
     retry_delays: Sequence[float],
     timeout_seconds: float,
@@ -48,9 +48,9 @@ def fetch_with_cold_recovery(
     make_error: Callable[[str, str, bool, bool], Exception],
 ) -> T:
     """Run ``fetch_once``; on cold retryable misses against hint-capable masters, trigger one
-    bounded ``refresh-hint`` and re-query within a short time budget before failing closed."""
+    bounded ``refresh-hint`` and re-query within a single shared recovery budget."""
     try:
-        return fetch_once()
+        return fetch_once(None)
     except error_type as first_err:
         code = str(getattr(first_err, "code", ""))
         retryable = bool(getattr(first_err, "retryable", False))
@@ -61,15 +61,15 @@ def fetch_with_cold_recovery(
             or not retry_delays
         ):
             raise
+        budget_deadline = monotonic() + min(4.0, timeout_seconds * 0.4)
         hint_sent = False
         try:
-            send_hint()
+            send_hint(budget_deadline)
             hint_sent = True
         except error_type:
             pass
         if not hint_sent:
             raise
-        budget_deadline = monotonic() + min(4.0, timeout_seconds * 0.4)
         last_err = first_err
         for delay in retry_delays:
             remaining = budget_deadline - monotonic()
@@ -78,8 +78,10 @@ def fetch_with_cold_recovery(
             wait_s = min(delay, remaining)
             if wait_s > 0:
                 sleep(wait_s)
+            if monotonic() >= budget_deadline:
+                break
             try:
-                return fetch_once()
+                return fetch_once(budget_deadline)
             except error_type as retry_err:
                 last_err = retry_err
                 r_code = str(getattr(retry_err, "code", ""))

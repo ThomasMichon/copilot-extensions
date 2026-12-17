@@ -86,6 +86,13 @@ def emit_error(
             payload["repo"] = repo
         if number is not None:
             payload["number"] = number
+        active_exc = sys.exc_info()[1]
+        if active_exc is not None and hasattr(active_exc, "retryable"):
+            payload["retryable"] = bool(getattr(active_exc, "retryable", False))
+            if hasattr(active_exc, "refresh_hint_sent"):
+                payload["refresh_hint_sent"] = bool(
+                    getattr(active_exc, "refresh_hint_sent", False),
+                )
         print(json.dumps(payload))
     else:
         print(f"agent-pull-requests: {message}", file=sys.stderr)
