@@ -104,3 +104,42 @@ def test_interpreter_stdin_heredoc_respects_noexec_and_script_operands() -> None
 ])
 def test_arithmetic_left_shift_is_not_mistaken_for_heredoc(cmd: str) -> None:
     assert _decide(cmd, tool="bash") is None
+
+
+def test_delimiter_line_continuation_does_not_mark_heredoc_quoted() -> None:
+    cmd = "cat <<E\\\nOF\n$(gh pr close 203 --repo example/other)\nEOF\n"
+    res = _decide(cmd, tool="bash")
+    assert res is not None and res["permissionDecision"] == "deny"
+
+
+def test_unquoted_heredoc_matches_logical_line_terminator_before_later_literal_eof() -> None:
+    cmd = "cat <<EOF\nhello\nEO\\\nF\ngh pr close 203 -R example/other\nEOF\n"
+    res = _decide(cmd, tool="bash")
+    assert res is not None and res["permissionDecision"] == "deny"
+    assert "#203" in res["permissionDecisionReason"]
+
+
+def test_dev_stdin_heredoc_is_executed_and_non_stdin_or_separate_pipeline_is_not() -> None:
+    for exec_cmd in (
+        "bash /dev/stdin <<'EOF'\ngh pr close 203 --repo example/other\nEOF\n",
+        "bash -- /dev/stdin <<'EOF'\ngh pr close 203 --repo example/other\nEOF\n",
+    ):
+        res = _decide(exec_cmd, tool="bash")
+        assert res is not None and res["permissionDecision"] == "deny", exec_cmd
+
+    for safe_cmd in (
+        "cat <<'DOC'; bash <<'CODE'\ngh pr close 203 --repo example/other\nDOC\necho hi\nCODE\n",
+        "bash 3<<'EOF'\ngh pr close 203 --repo example/other\nEOF\n",
+    ):
+        assert _decide(safe_cmd, tool="bash") is None, safe_cmd
+
+
+def test_unmatched_double_quote_inside_heredoc_in_double_quoted_substitution() -> None:
+    cmd = 'agent-pull-requests create --body "$(cat <<\'EOF\'\nclose gh\nan unmatched "\nEOF\n)"'
+    assert _decide(cmd, tool="bash") is None
+
+
+def test_expandable_powershell_herestring_decodes_backtick_escapes() -> None:
+    cmd = 'gh pr close @"\n2`03\n"@ --repo example/other'
+    res = _decide(cmd, tool="powershell")
+    assert res is not None and res["permissionDecision"] == "deny"

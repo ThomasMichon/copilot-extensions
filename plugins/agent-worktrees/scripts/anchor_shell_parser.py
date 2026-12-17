@@ -101,9 +101,12 @@ def _powershell_herestring_bounds(
 
 def posix_strip_heredocs(
     command: str, *, scan_budget: list[int] | None = None,
-) -> tuple[str, list[tuple[str, str, bool]], bool]:
+) -> tuple[str, list[tuple[str, str, bool, int, int]], bool]:
     """Mask POSIX heredoc body payloads out of ``command`` and return extracted blocks."""
-    return _strip_posix_heredocs(command, expr_end=_shell_expression_end, scan_budget=scan_budget)
+    result: tuple[str, list[tuple[str, str, bool, int, int]], bool] = _strip_posix_heredocs(
+        command, expr_end=_shell_expression_end, scan_budget=scan_budget,
+    )
+    return result
 
 
 def scan_posix_heredoc_expansions(
@@ -415,8 +418,11 @@ def git_tokens(
         elif powershell_escapes and char == "@":
             bounds = _powershell_herestring_bounds(seg, index)
             if bounds is not None:
-                body_start, body_end, end_pos, _ = bounds
-                current.append(seg[body_start:body_end])
+                body_start, body_end, end_pos, hs_quote = bounds
+                body_text = seg[body_start:body_end]
+                if hs_quote == '"':
+                    body_text = re.sub(r"`(.)", r"\1", body_text)
+                current.append(body_text)
                 token_started = True
                 index = end_pos
                 continue
@@ -654,6 +660,15 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
                 index += 1
             continue
         if quote:
+            if (
+                posix_escapes
+                and quote == '"'
+                and cmd.startswith("$(", index)
+                and (end := _shell_expression_end(cmd, index, "$(", tool)) is not None
+            ):
+                current.append(cmd[index:end])
+                index = end
+                continue
             current.append(char)
             if (
                 powershell_escapes

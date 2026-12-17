@@ -60,10 +60,13 @@ def parse_posix_heredoc_delim(text: str, index: int) -> tuple[str, bool, bool, i
             cursor += 1
             continue
         if ch == "\\" and cursor + 1 < len(text):
-            quoted = True
             if text[cursor + 1] == "\n":
                 cursor += 2
                 continue
+            if text[cursor + 1:cursor + 3] == "\r\n":
+                cursor += 3
+                continue
+            quoted = True
             delim_chars.append(text[cursor + 1])
             cursor += 2
             continue
@@ -72,6 +75,15 @@ def parse_posix_heredoc_delim(text: str, index: int) -> tuple[str, bool, bool, i
     if quote is not None or not delim_chars:
         return None
     return "".join(delim_chars), strip_tabs, quoted, cursor
+
+
+def _has_odd_trailing_backslashes(line: str) -> bool:
+    count = 0
+    idx = len(line) - 1
+    while idx >= 0 and line[idx] == "\\":
+        count += 1
+        idx -= 1
+    return count % 2 == 1
 
 
 def consume_posix_heredoc_bodies(
@@ -89,6 +101,34 @@ def consume_posix_heredoc_bodies(
         lines: list[str] = []
         matched = False
         while cursor < len(text):
+            if not quoted:
+                # For unquoted heredocs, Bash folds backslash-newline continuations
+                # into logical lines before matching the terminator.
+                logical_parts: list[str] = []
+                raw_chunk: list[str] = []
+                while cursor < len(text):
+                    nl = text.find("\n", cursor)
+                    line_end = len(text) if nl < 0 else nl
+                    raw_line = text[cursor:line_end]
+                    _charge_budget(
+                        scan_budget, max(1, (line_end - cursor) + (1 if nl >= 0 else 0)),
+                    )
+                    cursor = len(text) if nl < 0 else nl + 1
+                    raw_chunk.append(raw_line + ("\n" if nl >= 0 else ""))
+                    stripped_cr = raw_line.rstrip("\r")
+                    if nl >= 0 and _has_odd_trailing_backslashes(stripped_cr):
+                        logical_parts.append(stripped_cr[:-1])
+                        continue
+                    logical_parts.append(stripped_cr)
+                    break
+                candidate = "".join(logical_parts)
+                if strip_tabs:
+                    candidate = candidate.lstrip("\t")
+                if candidate == delim:
+                    matched = True
+                    break
+                lines.extend(raw_chunk)
+                continue
             nl = text.find("\n", cursor)
             line_end = len(text) if nl < 0 else nl
             raw_line = text[cursor:line_end]
@@ -107,16 +147,33 @@ def consume_posix_heredoc_bodies(
     return cursor, blocks, unterminated
 
 
+def _heredoc_fd(command: str, lt_index: int) -> int:
+    """Return the explicit numeric fd preceding ``<<`` (default 0 for stdin)."""
+    end = lt_index
+    start = end
+    while start > 0 and command[start - 1].isdigit():
+        start -= 1
+    if start == end:
+        return 0
+    if start > 0 and not (command[start - 1].isspace() or command[start - 1] in ";|&({}"):
+        return 0
+    return int(command[start:end])
+
+
 def posix_strip_heredocs(
     command: str,
     *,
     expr_end: Callable[..., int | None],
     scan_budget: list[int] | None = None,
-) -> tuple[str, list[tuple[str, str, bool]], bool]:
-    """Mask POSIX heredoc body payloads out of ``command`` and return extracted blocks."""
+) -> tuple[str, list[tuple[str, str, bool, int, int]], bool]:
+    """Mask POSIX heredoc body payloads out of ``command`` and return extracted blocks.
+
+    Each block tuple is ``(header_line, body, is_quoted, fd, header_offset)``.
+    """
     out: list[str] = []
-    blocks: list[tuple[str, str, bool]] = []
+    blocks: list[tuple[str, str, bool, int, int]] = []
     pending: list[tuple[str, bool, bool]] = []
+    pending_meta: list[tuple[int, int]] = []
     quote: str | None = None
     arith_depth = 0
     line_buf: list[str] = []
@@ -228,7 +285,10 @@ def posix_strip_heredocs(
             parsed = parse_posix_heredoc_delim(command, cursor)
             if parsed is not None:
                 delim, strip_tabs, quoted, end_idx = parsed
+                fd = _heredoc_fd(command, cursor)
+                header_offset = sum(len(part) for part in line_buf)
                 pending.append((delim, strip_tabs, quoted))
+                pending_meta.append((fd, header_offset))
                 chunk = command[cursor:end_idx]
                 out.append(chunk)
                 line_buf.append(chunk)
@@ -247,9 +307,10 @@ def posix_strip_heredocs(
                     # Do not mask an unterminated heredoc body; leave trailing text visible.
                     out.append(command[cursor + 1:new_cursor])
                 else:
-                    for body, is_quoted in consumed:
-                        blocks.append((header, body, is_quoted))
+                    for (body, is_quoted), (fd, h_off) in zip(consumed, pending_meta, strict=True):
+                        blocks.append((header, body, is_quoted, fd, h_off))
                 pending = []
+                pending_meta = []
                 cursor = new_cursor
                 continue
             cursor += 1
@@ -339,6 +400,9 @@ def scan_posix_heredoc_expansions(
     return out
 
 
+_STDIN_OPERANDS = frozenset({"/dev/stdin", "/dev/fd/0", "/proc/self/fd/0", "-"})
+
+
 def posix_shell_reads_stdin(tokens: list[str]) -> str | None:
     """Return ``'bash'``/``'sh'`` iff ``tokens`` runs a POSIX shell reading commands from stdin."""
     if not tokens:
@@ -363,7 +427,9 @@ def posix_shell_reads_stdin(tokens: list[str]) -> str | None:
         if tok in {"-n", "--noexec", "--help", "--version", "-c", "--command"}:
             return None
         if tok == "--":
-            return exe if force_stdin or i + 1 >= len(tokens) else None
+            if force_stdin or i + 1 >= len(tokens):
+                return exe
+            return exe if tokens[i + 1] in _STDIN_OPERANDS else None
         if tok in {"-o", "+o"}:
             if i + 1 < len(tokens) and tok == "-o" and tokens[i + 1].lower() == "noexec":
                 return None
@@ -383,22 +449,20 @@ def posix_shell_reads_stdin(tokens: list[str]) -> str | None:
                 force_stdin = True
             i += 1
             continue
-        return exe if force_stdin else None
+        return exe if (force_stdin or tok in _STDIN_OPERANDS) else None
     return exe
 
 
-def split_top_level_pipelines(line: str) -> list[str]:
-    """Split a POSIX header line on top-level ``;``, ``&&``, ``||``, ``&`` (preserving ``|``)."""
-    pipelines: list[str] = []
-    buf: list[str] = []
+def split_top_level_pipelines_with_spans(line: str) -> list[tuple[int, int, str]]:
+    """Split a POSIX header line on top-level ``;``, ``&&``, ``||``, ``&`` with offsets."""
+    pipelines: list[tuple[int, int, str]] = []
+    start = 0
     quote: str | None = None
     i = 0
     while i < len(line):
         ch = line[i]
         if quote:
-            buf.append(ch)
             if ch == "\\" and quote == '"' and i + 1 < len(line):
-                buf.append(line[i + 1])
                 i += 2
                 continue
             if ch == quote:
@@ -406,28 +470,25 @@ def split_top_level_pipelines(line: str) -> list[str]:
             i += 1
             continue
         if ch == "\\" and i + 1 < len(line):
-            buf.append(line[i:i + 2])
             i += 2
             continue
         if ch in {"'", '"'}:
             quote = ch
-            buf.append(ch)
             i += 1
             continue
         if line[i:i + 2] in {"&&", "||"}:
-            pipelines.append("".join(buf))
-            buf = []
+            pipelines.append((start, i, line[start:i]))
             i += 2
+            start = i
             continue
         if ch in {";", "&"} and not (i > 0 and line[i - 1] in {"<", ">"}):
-            pipelines.append("".join(buf))
-            buf = []
+            pipelines.append((start, i, line[start:i]))
             i += 1
+            start = i
             continue
-        buf.append(ch)
         i += 1
-    if buf:
-        pipelines.append("".join(buf))
+    if start <= len(line):
+        pipelines.append((start, len(line), line[start:]))
     return pipelines
 
 
@@ -450,15 +511,32 @@ def process_posix_heredocs(
     )
     if unterminated:
         substitutions[0] = True
-    for header_line, body, is_quoted in heredocs:
+    # Track the latest stdin (fd 0) heredoc per (header_line, pipeline_span) so an earlier
+    # stdin heredoc superseded by a later stdin redirection is not executed.
+    last_stdin_idx: dict[tuple[str, int], int] = {}
+    owner_pipeline: list[tuple[int, str] | None] = []
+    for idx, (header_line, _body, _is_quoted, fd, h_off) in enumerate(heredocs):
+        found: tuple[int, str] | None = None
+        for p_start, p_end, p_text in split_top_level_pipelines_with_spans(header_line):
+            if p_start <= h_off < p_end:
+                found = (p_start, p_text)
+                break
+        owner_pipeline.append(found)
+        if fd == 0 and found is not None:
+            last_stdin_idx[(header_line, found[0])] = idx
+
+    for idx, (header_line, body, is_quoted, fd, _h_off) in enumerate(heredocs):
         if not is_quoted:
             expansions = scan_posix_heredoc_expansions(
                 body, expr_end=expr_end, scan_budget=scan_budget,
             )
             substitutions[0] |= bool(expansions)
             pending.extend((expr, shell, dict(inherited)) for expr in expansions)
+        owned = owner_pipeline[idx]
+        if fd != 0 or owned is None or last_stdin_idx.get((header_line, owned[0])) != idx:
+            continue
         target_shell = _heredoc_stdin_shell(
-            header_line, shell, scan_budget, inherited,
+            owned[1], shell, scan_budget, inherited,
             shell_segments=shell_segments,
             command_groups=command_groups,
             literal_invocation=literal_invocation,
@@ -470,7 +548,7 @@ def process_posix_heredocs(
 
 
 def _heredoc_stdin_shell(
-    header_line: str,
+    pipeline: str,
     shell: str,
     scan_budget: list[int],
     inherited: dict[str, str],
@@ -479,20 +557,17 @@ def _heredoc_stdin_shell(
     command_groups: Callable[[str, str], list[str]],
     literal_invocation: Callable[[str, str, list[int], dict[str, str]], list[str]],
 ) -> str | None:
-    for pipeline in split_top_level_pipelines(header_line):
-        if "<<" not in pipeline:
+    seen_heredoc = False
+    for seg in shell_segments(pipeline, shell):
+        if "<<" in seg:
+            seen_heredoc = True
+        if not seen_heredoc:
             continue
-        seen_heredoc = False
-        for seg in shell_segments(pipeline, shell):
-            if "<<" in seg:
-                seen_heredoc = True
-            if not seen_heredoc:
-                continue
-            for group in command_groups(seg, shell):
-                tokens = literal_invocation(group, shell, scan_budget, dict(inherited))
-                target = posix_shell_reads_stdin(tokens)
-                if target is not None:
-                    return target
+        for group in command_groups(seg, shell):
+            tokens = literal_invocation(group, shell, scan_budget, dict(inherited))
+            target = posix_shell_reads_stdin(tokens)
+            if target is not None:
+                return target
     return None
 
 
