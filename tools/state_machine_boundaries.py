@@ -163,50 +163,90 @@ def _check_bridge_state_owner(repo_root: Path) -> list[str]:
     return violations
 
 
-def _dynamic_update_tasks_lines(tree: ast.AST) -> list[int]:
-    """Return line numbers of ``UPDATE tasks SET`` expressions with dynamic ``SET`` clauses."""
-    lines: list[int] = []
+def _flatten_str_parts(node: ast.AST) -> list[str | None] | None:
+    """Flatten string literals, f-strings, and ``+`` chains into literal chunks and ``None`` (dynamic)."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return [node.value]
+    if isinstance(node, ast.JoinedStr):
+        parts: list[str | None] = []
+        for item in node.values:
+            if isinstance(item, ast.Constant) and isinstance(item.value, str):
+                parts.append(item.value)
+            else:
+                parts.append(None)
+        return parts
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left = _flatten_str_parts(node.left)
+        right = _flatten_str_parts(node.right)
+        if left is None and right is None:
+            return None
+        return (left if left is not None else [None]) + (right if right is not None else [None])
+    return None
+
+
+def _sql_status_violation_in_parts(parts: list[str | None]) -> str | None:
+    """Return violation reason if flattened SQL parts statically or dynamically set ``tasks.status``."""
+    static_joined = "".join(p for p in parts if p is not None)
+    if not _SQL_UPDATE_TASKS_SET_RE.search(static_joined):
+        return None
+    if _SQL_STATUS_UPDATE_RE.search(static_joined):
+        return "SQL UPDATE tasks SET status is allowed only in TaskStoreV2 store modules"
+    seen_update_set = False
+    seen_where = False
+    prefix = ""
+    for part in parts:
+        if part is not None:
+            prefix += part
+            if not seen_update_set and _SQL_UPDATE_TASKS_SET_RE.search(prefix):
+                seen_update_set = True
+            if seen_update_set and re.search(
+                r"\bUPDATE\s+tasks\s+SET\b.*\bWHERE\b", prefix, re.IGNORECASE | re.DOTALL,
+            ):
+                seen_where = True
+        elif seen_update_set and not seen_where:
+            return "dynamically assembled SQL UPDATE tasks SET is allowed only in TaskStoreV2 store modules"
+    return None
+
+
+def _sql_update_violations(tree: ast.AST) -> list[tuple[int, str]]:
+    """Return ``(lineno, reason)`` for non-owner ``UPDATE tasks SET`` status/dynamic mutations."""
+    found: list[tuple[int, str]] = []
+    seen_lines: set[int] = set()
+    parent_add: set[int] = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.JoinedStr):
-            seen_update_set = False
-            seen_where = False
-            dynamic_in_set = False
-            prefix_parts: list[str] = []
-            for part in node.values:
-                if isinstance(part, ast.Constant) and isinstance(part.value, str):
-                    prefix_parts.append(part.value)
-                    joined = "".join(prefix_parts)
-                    if not seen_update_set and _SQL_UPDATE_TASKS_SET_RE.search(joined):
-                        seen_update_set = True
-                    if seen_update_set and re.search(
-                        r"\bUPDATE\s+tasks\s+SET\b.*\bWHERE\b", joined, re.IGNORECASE | re.DOTALL,
-                    ):
-                        seen_where = True
-                elif isinstance(part, ast.FormattedValue):
-                    if seen_update_set and not seen_where:
-                        dynamic_in_set = True
-            if dynamic_in_set:
-                lines.append(getattr(node, "lineno", 0))
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-            if any(
-                isinstance(sub, ast.Constant)
-                and isinstance(sub.value, str)
-                and _SQL_UPDATE_TASKS_SET_RE.search(sub.value)
-                and not re.search(r"\bUPDATE\s+tasks\s+SET\b.*\bWHERE\b", sub.value, re.IGNORECASE | re.DOTALL)
-                for sub in (node.left, node.right)
-            ):
-                lines.append(getattr(node, "lineno", 0))
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
-            if (
-                isinstance(node.left, ast.Constant)
-                and isinstance(node.left.value, str)
-                and re.search(
-                    r"\bUPDATE\s+tasks\s+SET\b(?:(?!\bWHERE\b).)*%",
-                    node.left.value,
-                    re.IGNORECASE | re.DOTALL,
-                )
-            ):
-                lines.append(getattr(node, "lineno", 0))
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            parent_add.add(id(node.left))
+            parent_add.add(id(node.right))
+
+    for node in ast.walk(tree):
+        lineno = getattr(node, "lineno", 0)
+        if lineno in seen_lines:
+            continue
+        if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)):
+            if id(node) in parent_add:
+                continue
+            if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+                if (
+                    isinstance(node.left, ast.Constant)
+                    and isinstance(node.left.value, str)
+                    and re.search(
+                        r"\bUPDATE\s+tasks\s+SET\b(?:(?!\bWHERE\b).)*%",
+                        node.left.value,
+                        re.IGNORECASE | re.DOTALL,
+                    )
+                ):
+                    seen_lines.add(lineno)
+                    found.append((
+                        lineno,
+                        "dynamically assembled SQL UPDATE tasks SET is allowed only in TaskStoreV2 store modules",
+                    ))
+                continue
+            parts = _flatten_str_parts(node)
+            if parts is not None:
+                reason = _sql_status_violation_in_parts(parts)
+                if reason is not None:
+                    seen_lines.add(lineno)
+                    found.append((lineno, reason))
         elif (
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Attribute)
@@ -220,8 +260,12 @@ def _dynamic_update_tasks_lines(tree: ast.AST) -> list[int]:
                 re.IGNORECASE | re.DOTALL,
             )
         ):
-            lines.append(getattr(node, "lineno", 0))
-    return lines
+            seen_lines.add(lineno)
+            found.append((
+                lineno,
+                "dynamically assembled SQL UPDATE tasks SET is allowed only in TaskStoreV2 store modules",
+            ))
+    return found
 
 
 def _check_dispatch_boundaries(repo_root: Path) -> list[str]:
@@ -238,20 +282,8 @@ def _check_dispatch_boundaries(repo_root: Path) -> list[str]:
         rel = path.relative_to(repo_root).as_posix()
         rel_in_core = path.relative_to(base).as_posix()
         if rel_in_core not in DISPATCH_STATUS_OWNERS:
-            seen_lines: set[int] = set()
-            for lineno, text in _extract_string_fragments(tree):
-                if _SQL_STATUS_UPDATE_RE.search(text):
-                    seen_lines.add(lineno)
-                    violations.append(
-                        f"[dispatch-status-owner] {rel}:{lineno}: SQL UPDATE tasks SET status "
-                        "is allowed only in TaskStoreV2 store modules"
-                    )
-            for lineno in _dynamic_update_tasks_lines(tree):
-                if lineno not in seen_lines:
-                    violations.append(
-                        f"[dispatch-status-owner] {rel}:{lineno}: dynamically assembled "
-                        "SQL UPDATE tasks SET is allowed only in TaskStoreV2 store modules"
-                    )
+            for lineno, reason in _sql_update_violations(tree):
+                violations.append(f"[dispatch-status-owner] {rel}:{lineno}: {reason}")
         violations.extend(_check_imports_for_module(tree, rel, forbidden_plugin="agent_bridge"))
     violations.extend(_check_quiescent_park_contract(repo_root))
     return violations

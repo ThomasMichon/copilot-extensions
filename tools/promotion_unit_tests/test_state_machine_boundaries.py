@@ -120,6 +120,17 @@ def test_dispatch_raw_sql_status_update_outside_store_modules_fails(tmp_path: Pa
 
 def test_dispatch_dynamic_sql_update_tasks_outside_store_modules_fails(tmp_path: Path) -> None:
     _seed_valid_repo(tmp_path)
+    # Valid constant concatenation touching only updated_at (not status) MUST pass.
+    _write(
+        tmp_path / DISPATCH_CORE_V2 / "schema.py",
+        'SQL = "UPDATE tasks SET updated_at = ?" + " WHERE id = ?"\n',
+    )
+    assert check(tmp_path) == []
+    # Split constant concatenation setting status MUST fail.
+    _write(
+        tmp_path / DISPATCH_CORE_V2 / "closeout_recovery.py",
+        'SQL = "UPDATE tasks " + "SET status = ? WHERE id = ?"\n',
+    )
     _write(
         tmp_path / DISPATCH_CORE_V2 / "lane_runner.py",
         "def sneak(conn, updates, tid):\n    conn.execute(f\"UPDATE tasks SET {', '.join(updates)} WHERE id = ?\", [tid])\n",
@@ -133,6 +144,7 @@ def test_dispatch_dynamic_sql_update_tasks_outside_store_modules_fails(tmp_path:
         'SQL = "UPDATE tasks SET status = \'started\' WHERE id = ?"\n',
     )
     violations = check(tmp_path)
+    assert any("[dispatch-status-owner]" in v and "closeout_recovery.py" in v for v in violations)
     assert any("[dispatch-status-owner]" in v and "lane_runner.py" in v for v in violations)
     assert any("[dispatch-status-owner]" in v and "admission.py" in v for v in violations)
     assert any("[dispatch-status-owner]" in v and "subpkg/store.py" in v for v in violations)
