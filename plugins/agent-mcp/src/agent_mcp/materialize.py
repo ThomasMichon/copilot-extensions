@@ -396,6 +396,8 @@ def write_farm(
     version: str,
     windows: bool = False,
     source_digest: str | None = None,
+    owner_repo: str | None = None,
+    owner_repo_root: str | None = None,
 ) -> None:
     """Build ``<server_dir>`` (bin/ + doc/ + index.md + manifest.json) atomically.
 
@@ -412,7 +414,9 @@ def write_farm(
     try:
         _build_and_swap(tmp, server_dir, parent, plan, server=server,
                         bridge_ref=bridge_ref, version=version, windows=windows,
-                        source_digest=source_digest)
+                        source_digest=source_digest,
+                        owner_repo=owner_repo,
+                        owner_repo_root=owner_repo_root)
     finally:
         # On success ``tmp`` was renamed into place (gone); on any failure this
         # removes the half-built tree so temp dirs never accumulate.
@@ -423,7 +427,9 @@ def write_farm(
 def _build_and_swap(tmp: Path, server_dir: Path, parent: Path,
                     plan: list[MaterializedTool], *, server: str, bridge_ref: str,
                     version: str, windows: bool,
-                    source_digest: str | None) -> None:
+                    source_digest: str | None,
+                    owner_repo: str | None = None,
+                    owner_repo_root: str | None = None) -> None:
     bin_dir = tmp / "bin"
     doc_dir = tmp / "doc"
     bin_dir.mkdir(parents=True)
@@ -437,6 +443,8 @@ def _build_and_swap(tmp: Path, server_dir: Path, parent: Path,
                 bridge_ref=bridge_ref,
                 version=version,
                 source_digest=source_digest,
+                owner_repo=owner_repo,
+                owner_repo_root=owner_repo_root,
             ),
             indent=2,
         )

@@ -245,3 +245,63 @@ def test_serve_dispatch_re_sanitizes_caller_path_and_isolates_per_repo_pool_keys
     assert seen_calls[1][1].owner_repo == "repo-b"
     assert seen_calls[0][1].inherited_path == str(trusted_bin)
     assert seen_calls[1][1].inherited_path == str(trusted_bin)
+
+
+def test_review_hardening_nested_git_root_fallback_path_cache_isolation_and_write_farm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # 1. Nested launch inside <repo>/sub/dir excludes sibling <repo>/bin via .git root discovery.
+    repo = tmp_path / "enclosing-repo"
+    (repo / ".git").mkdir(parents=True)
+    repo_bin = repo / "bin"
+    nested_cwd = repo / "src" / "pkg"
+    trusted = tmp_path / "trusted-bin"
+    for directory in (repo_bin, nested_cwd, trusted):
+        directory.mkdir(parents=True)
+    monkeypatch.setattr(path_env, "_broadly_writable_roots", lambda: [])
+    sanitized = path_env.sanitize_inherited_path(
+        os.pathsep.join([str(repo_bin), str(trusted)]),
+        workspace_roots=(nested_cwd,),
+    )
+    assert sanitized == str(trusted)
+
+    # 2. When every PATH entry is rejected, build_child_env replaces PATH with trusted fallback.
+    env = path_env.build_child_env({"PATH": os.pathsep.join([".", "./bin"])})
+    assert env["PATH"] == path_env._trusted_fallback_path()
+    assert "." not in env["PATH"].split(os.pathsep)
+
+    # 3. Shared command-token cache keys are isolated per owner_repo/root.
+    spec = config.AuthSpec(
+        kind="command",
+        command=["agent-vault", "get", "Shared/Token"],
+        parse="raw",
+        cache=config.CacheSpec(scope="shared"),
+    )
+    inj_a = CommandInjector(spec, owner_repo="repo-a", owner_repo_root=tmp_path / "a")
+    inj_b = CommandInjector(spec, owner_repo="repo-b", owner_repo_root=tmp_path / "b")
+    assert inj_a._cache_key() != inj_b._cache_key()
+
+    # 4. Missing owner_repo_root fails closed; hoisted bridge creates default_home if absent.
+    with pytest.raises(RuntimeError, match="unavailable"):
+        path_env.resolve_execution_cwd("repo-a", tmp_path / "nonexistent", tmp_path / "home")
+    hoisted_home = tmp_path / "fresh-hoisted-home"
+    assert not hoisted_home.exists()
+    resolved_hoisted = path_env.resolve_execution_cwd(None, None, hoisted_home)
+    assert Path(resolved_hoisted) == hoisted_home
+    assert hoisted_home.is_dir()
+
+    # 5. write_farm records owner_repo and owner_repo_root in manifest.json.
+    dest = tmp_path / "mat" / "repo-a--gitea"
+    plan = [materialize.MaterializedTool(stub="ping", tool_name="ping", definition={"name": "ping"})]
+    materialize.write_farm(
+        dest,
+        plan,
+        server="repo-a--gitea",
+        bridge_ref="/repo-a/.copilot-extensions/agent-mcp/agents/gitea.mcp.yaml",
+        version="1.0.0",
+        owner_repo="repo-a",
+        owner_repo_root=str(repo),
+    )
+    manifest = json.loads((dest / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["owner_repo"] == "repo-a"
+    assert manifest["owner_repo_root"] == str(repo)

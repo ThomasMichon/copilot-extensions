@@ -50,6 +50,15 @@ def no_window_creationflags() -> int:
 
 
 
+def _which(name: str, path: str | None = None) -> str | None:
+    if path is None:
+        return shutil.which(name)
+    try:
+        return shutil.which(name, path=path)
+    except TypeError:
+        return shutil.which(name)
+
+
 def resolve_argv(argv: Sequence[str], *, path: str | None = None) -> list[str]:
     """Return ``argv`` with ``argv[0]`` resolved to a full executable path.
 
@@ -60,7 +69,7 @@ def resolve_argv(argv: Sequence[str], *, path: str | None = None) -> list[str]:
     out = list(argv)
     if not out:
         return out
-    resolved = shutil.which(out[0], path=path) if path is not None else shutil.which(out[0])
+    resolved = _which(out[0], path=path)
     if resolved:
         out[0] = resolved
     return out
@@ -114,16 +123,16 @@ def resolve_spawn(
     if is_windows is None:
         is_windows = os.name == "nt"
     if not is_windows:
-        return resolve_argv(out)
+        return resolve_argv(out, path=path)
 
     ps1 = _find_ps1_on_path(out[0], path=path)
     if ps1:
-        host = pwsh or shutil.which("pwsh") or shutil.which("powershell")
+        host = pwsh or _which("pwsh", path=path) or _which("powershell", path=path)
         if host:
             return [host, "-NoProfile", "-ExecutionPolicy", "Bypass",
                     "-File", ps1, *out[1:]]
     # Last resort: a .cmd/.exe via PATHEXT (may mangle args -- see module docs).
-    return resolve_argv(out)
+    return resolve_argv(out, path=path)
 
 
 def expand_python_token(argv: list[str]) -> list[str]:

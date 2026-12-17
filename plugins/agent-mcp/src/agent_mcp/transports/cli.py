@@ -216,12 +216,21 @@ class CliTransport(Transport):
         except CliToolError as exc:
             return _result(msg, _error_content(f"invalid arguments: {exc}"))
 
+        child_cwd: str | None = None
+        if self.cfg.owner_repo is not None or self.cfg.source_path is not None:
+            from ..home import default_home_dir
+            from ..path_env import resolve_execution_cwd
+
+            child_cwd = resolve_execution_cwd(
+                self.cfg.owner_repo, self.cfg.owner_repo_root, default_home_dir(),
+            )
         try:
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=child_env,
+                cwd=child_cwd,
                 creationflags=no_window_creationflags(),  # Windows: no console window
             )
             out_b, err_b = await proc.communicate()

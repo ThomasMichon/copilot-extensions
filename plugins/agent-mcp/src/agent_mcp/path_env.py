@@ -21,10 +21,67 @@ def _norm_case(path: str) -> str:
     return os.path.normcase(os.path.abspath(path))
 
 
-def _is_under(candidate: str, root: str) -> bool:
-    norm_cand = _norm_case(candidate).rstrip("\\/")
-    norm_root = _norm_case(root).rstrip("\\/")
+def _canonical(path: str) -> str:
+    return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+
+
+def _is_under_one(candidate: str, root: str) -> bool:
+    norm_cand = candidate.rstrip("\\/")
+    norm_root = root.rstrip("\\/")
     return norm_cand == norm_root or norm_cand.startswith(norm_root + os.sep)
+
+
+def _is_under(candidate: str, root: str) -> bool:
+    """True when either lexical or canonical (symlink-resolved) target is inside ``root``."""
+    cand_lex, root_lex = _norm_case(candidate), _norm_case(root)
+    if _is_under_one(cand_lex, root_lex):
+        return True
+    cand_real, root_real = _canonical(candidate), _canonical(root)
+    return (
+        _is_under_one(cand_real, root_real)
+        or _is_under_one(cand_real, root_lex)
+        or _is_under_one(cand_lex, root_real)
+    )
+
+
+def _enclosing_workspace_root(path: Path) -> Path:
+    """Expand a nested checkout directory to its enclosing ``.git`` repo root when present."""
+    current = path if path.is_dir() else path.parent
+    for candidate in (current, *current.parents):
+        if os.path.lexists(candidate / ".git"):
+            return candidate
+    return path
+
+
+def _trusted_fallback_path() -> str:
+    """Minimal OS system PATH used when every inherited entry was rejected."""
+    if sys.platform == "win32":
+        windir = os.environ.get("SystemRoot") or os.environ.get("WINDIR") or r"C:\Windows"
+        return os.path.join(windir, "System32")
+    return "/usr/bin:/bin"
+
+
+def resolve_execution_cwd(
+    owner_repo: str | None,
+    owner_repo_root: Path | None,
+    default_home: Path,
+) -> str:
+    """Return an explicit, isolated working directory for a bridge child process.
+
+    - Repo-originated bridges (``owner_repo is not None``) require an existing
+      ``owner_repo_root``; missing roots fail closed instead of inheriting a
+      potentially conflicting caller checkout.
+    - Machine-hoisted bridges (``owner_repo is None``) always run in
+      ``default_home`` (created if absent) so they never inherit a checkout CWD.
+    """
+    if owner_repo is not None:
+        if owner_repo_root is None or not owner_repo_root.is_dir():
+            raise RuntimeError(
+                f"owner repository {owner_repo!r} root is unavailable for bridge execution"
+            )
+        return str(owner_repo_root)
+    default_home.mkdir(parents=True, exist_ok=True)
+    return str(default_home)
 
 
 def _broadly_writable_roots() -> list[str]:
@@ -73,9 +130,17 @@ def sanitize_inherited_path(
     """
     if not raw_path:
         return ""
-    excluded_workspaces = [
-        str(Path(root)) for root in workspace_roots if root and Path(root).is_absolute()
-    ]
+    excluded_workspaces: list[str] = []
+    for root in workspace_roots:
+        if not root:
+            continue
+        p = Path(root)
+        if not p.is_absolute():
+            continue
+        excluded_workspaces.append(str(p))
+        enclosing = _enclosing_workspace_root(p)
+        if str(enclosing) != str(p):
+            excluded_workspaces.append(str(enclosing))
     writable_roots = _broadly_writable_roots()
     seen: set[str] = set()
     kept: list[str] = []
@@ -90,7 +155,7 @@ def sanitize_inherited_path(
             continue
         if _is_broadly_writable(candidate, writable_roots):
             continue
-        key = _norm_case(item)
+        key = _canonical(item)
         if key in seen:
             continue
         seen.add(key)
@@ -137,8 +202,8 @@ def build_child_env(
     if owner_repo_root is not None:
         roots.append(owner_repo_root)
     merged = merge_sanitized_path(env.get("PATH"), caller_path, workspace_roots=roots)
-    if merged:
-        env["PATH"] = merged
+    # Never leave an unsanitized PATH in env when every entry was rejected.
+    env["PATH"] = merged if merged else _trusted_fallback_path()
     if owner_repo is None:
         env[REPO_INDEPENDENT_VAULT_ENV] = "1"
     else:

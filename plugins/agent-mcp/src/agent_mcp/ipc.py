@@ -123,6 +123,7 @@ async def _connect(
                 raise
             await asyncio.sleep(delay)
             delay *= 2
+    raise OSError(f"could not connect to serve endpoint for {socket_path}")
 
 
 async def request_via_socket(

@@ -26,7 +26,7 @@ from agent_procutil import windowless_daemon_kwargs
 from .._exec import no_window_creationflags, resolve_argv
 from ..config import AuthSpec, BridgeConfig
 from ..home import default_home_dir
-from ..path_env import build_child_env
+from ..path_env import build_child_env, resolve_execution_cwd
 from ..routing_errors import RoutingError
 from . import base as _base
 from .base import AuthInjector, CompositeInjector, NoneInjector, TokenInjector
@@ -443,13 +443,23 @@ class CommandInjector(TokenInjector):
             workspace_roots=workspaces,
         )
 
-    def _child_cwd(self) -> str | None:
-        if self._owner_repo is not None:
-            if self._owner_repo_root is not None and self._owner_repo_root.is_dir():
-                return str(self._owner_repo_root)
-            return None
-        home = default_home_dir()
-        return str(home) if home.is_dir() else None
+    def _cache_key(self) -> str:
+        from . import token_cache
+
+        base = super()._cache_key()
+        if self._owner_repo is None and self._owner_repo_root is None:
+            return base
+        return token_cache.default_key(
+            kind=f"command:{base}",
+            command=[self._owner_repo or "__hoisted__", str(self._owner_repo_root or "")],
+            resource=None,
+            scope=None,
+            tenant=None,
+            header=self.spec.header,
+        )
+
+    def _child_cwd(self) -> str:
+        return resolve_execution_cwd(self._owner_repo, self._owner_repo_root, default_home_dir())
 
     def _stdin(self) -> bytes:
         """git-credential request body: ``key=value`` lines + blank terminator."""
