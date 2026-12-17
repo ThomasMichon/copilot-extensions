@@ -67,7 +67,7 @@ def verify_rootless_podman_socket(socket_path: object) -> str:
     """Verify a rootless user Podman socket path and refuse Docker or rootful sockets."""
     if type(socket_path) is not str or not socket_path.startswith("/") or ".." in socket_path.split("/"):
         raise PlanError("Podman socket path must be a canonical absolute POSIX path")
-    if any(ord(ch) < 32 or ch in "$:\r\n" for ch in socket_path):
+    if any(ord(ch) < 32 or ch in "$%:\r\n" for ch in socket_path):
         raise PlanError("Podman socket path contains unsupported characters")
     if socket_path in _FORBIDDEN_SOCKETS or socket_path.startswith("/run/user/0/"):
         raise PlanError("Podman rootless custody refuses Docker or rootful sockets")
@@ -207,11 +207,10 @@ def verify_podman_volume_identity(
     }
 
 
-def _mount_has_selinux_label(mount: Mapping[str, Any], expected_mode: str) -> bool:
+def mount_matches_selinux_mode(mount: Mapping[str, Any], expected_mode: str) -> bool:
+    """Verify a mount's inspected Mode/Options carry the exact requested SELinux label."""
     if expected_mode not in _ALLOWED_SELINUX_MODES:
         raise PlanError("Unsupported SELinux label mode")
-    if expected_mode == "none":
-        return True
     mode_raw = mount.get("Mode")
     tokens: set[str] = set()
     if isinstance(mode_raw, str) and mode_raw:
@@ -221,7 +220,11 @@ def _mount_has_selinux_label(mount: Mapping[str, Any], expected_mode: str) -> bo
         for opt in options:
             if isinstance(opt, str):
                 tokens.update(part.strip() for part in opt.split(",") if part.strip())
-    return expected_mode in tokens
+    if expected_mode == "Z":
+        return "Z" in tokens and "z" not in tokens
+    if expected_mode == "z":
+        return "z" in tokens and "Z" not in tokens
+    return "Z" not in tokens and "z" not in tokens
 
 
 def _parse_env(items: object) -> dict[str, str]:
@@ -469,7 +472,7 @@ def verify_podman_periphery_readback(
             cfg_source, cfg_selinux = config_mount_map[destination]
             if mount_type != "bind" or mount.get("RW") is not False or source != cfg_source:
                 raise PlanError("Podman current workload config mount differs from selection")
-            if not _mount_has_selinux_label(mount, cfg_selinux):
+            if not mount_matches_selinux_mode(mount, cfg_selinux):
                 raise PlanError("Podman current workload config mount lacks required SELinux label")
             found_configs[destination] = cfg_source
         else:
@@ -489,6 +492,7 @@ def verify_podman_periphery_readback(
 
 
 __all__ = [
+    "mount_matches_selinux_mode",
     "normalize_image_digest",
     "verify_podman_container_limits",
     "verify_podman_image_digest",

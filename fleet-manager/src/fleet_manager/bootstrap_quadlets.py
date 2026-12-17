@@ -52,7 +52,7 @@ REQUIRED_KOMODO_SECRETS = (
 def _validate_abs_posix(path: object, label: str) -> str:
     if type(path) is not str or not path.startswith("/"):
         raise PlanError(f"{label} must be an absolute POSIX path")
-    if len(path) > 512 or any(ord(ch) < 32 or ch in "$:\r\n\0" for ch in path):
+    if len(path) > 512 or any(ord(ch) < 32 or ch in "$%:\r\n\0" for ch in path):
         raise PlanError(f"{label} contains unsupported characters")
     parts = path.split("/")
     if ".." in parts or "." in parts or "//" in path:

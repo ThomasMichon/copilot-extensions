@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
 from .planning import PlanError, canonical, decode, digest, integer
-from .podman_verifier import normalize_image_digest
+from .podman_verifier import mount_matches_selinux_mode, normalize_image_digest
 
 MAX_EXTRA_VOLUMES = 16
 MAX_CONFIG_MOUNTS = 32
@@ -40,6 +41,7 @@ _FORBIDDEN_TARGET_PREFIXES = (
 
 _FORBIDDEN_SOURCE_PREFIXES = (
     *_FORBIDDEN_TARGET_PREFIXES,
+    "/run",
     "/var/lib/docker",
     "/var/lib/containers",
 )
@@ -346,6 +348,24 @@ def validate_service_mounts(
         targets.append(cm.target_path)
 
 
+def validate_shared_config_mounts(
+    service_config_mounts: Mapping[str, tuple[ConfigMountSpec, ...]],
+) -> None:
+    """Reject private SELinux ':Z' when multiple services share or overlap a config source."""
+    items = list(service_config_mounts.items())
+    for idx, (_svc_a, mounts_a) in enumerate(items):
+        for _svc_b, mounts_b in items[idx + 1:]:
+            for cm_a in mounts_a:
+                for cm_b in mounts_b:
+                    if _paths_overlap(cm_a.source_path, cm_b.source_path) and (
+                        cm_a.selinux_mode == "Z" or cm_b.selinux_mode == "Z"
+                    ):
+                        raise PlanError(
+                            "Shared or overlapping config mount sources across services "
+                            "require shared selinux_mode 'z' or 'none'"
+                        )
+
+
 def validate_companion_dag(
     primary_service: str,
     companions: tuple[CompanionServiceSpec, ...],
@@ -520,10 +540,12 @@ def verify_docker_service_container(
                 raise PlanError("Komodo current workload storage differs from original volumes")
             found_volumes[destination] = (vol_name, vol_source, vol_ro)
         elif destination in expected_config_mounts:
-            cfg_source, _cfg_selinux = expected_config_mounts[destination]
+            cfg_source, cfg_selinux = expected_config_mounts[destination]
             if (destination in found_configs or mount.get("Type") != "bind"
                     or mount.get("RW") is not False or mount.get("Source") != cfg_source):
                 raise PlanError("Komodo current workload config mount differs from selection")
+            if not mount_matches_selinux_mode(mount, cfg_selinux):
+                raise PlanError("Komodo current workload config mount lacks required SELinux label")
             found_configs[destination] = cfg_source
         else:
             raise PlanError("Komodo current workload storage differs from original volumes")
@@ -545,5 +567,6 @@ __all__ = [
     "validate_companion_dag",
     "validate_non_secret_env",
     "validate_service_mounts",
+    "validate_shared_config_mounts",
     "verify_docker_service_container",
 ]

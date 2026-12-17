@@ -17,6 +17,7 @@ from fleet_manager.komodo_workload import (
     VolumeMountSpec,
     server_identity,
 )
+from fleet_manager.komodo_workload_specs import verify_docker_service_container
 from fleet_manager.planning import PlanError, canonical, digest
 from fleet_manager.podman_verifier import (
     normalize_image_digest,
@@ -670,6 +671,20 @@ def test_spec_validation_refuses_interpolation_unsafe_mounts_secrets_and_missing
             target_path="/app/app.toml",
             approved_root=APPROVED_CONFIG_ROOT,
         )
+    # /run, /run/user, and /var/run forbidden as approved_root or source_path
+    for run_root, run_src in (
+        ("/run/user/1000/podman", "/run/user/1000/podman/config.toml"),
+        ("/run/user/1000/app", "/run/user/1000/app/config.toml"),
+        ("/run/app", "/run/app/config.toml"),
+        ("/var/run/app", "/var/run/app/config.toml"),
+    ):
+        with pytest.raises(PlanError, match="forbidden host root"):
+            ConfigMountSpec(
+                source_path=run_src,
+                target_path="/app/config.toml",
+                approved_root=run_root,
+            )
+
     for bad_source in (
         "/srv/configs/example-stack/.env",
         "/srv/configs/example-stack/.env.prod",
@@ -971,3 +986,170 @@ def test_companion_dag_cycle_overlapping_mounts_and_socket_refusals(
         # Invalid runtime_engine refused
         with pytest.raises(PlanError, match="runtime_engine"):
             replace(rig.selected, runtime_engine="containerd")
+
+        # trusted_systemd=True reserves /run and /run/lock against extra volumes and config mounts
+        for reserved_target in ("/run", "/run/lock", "/run/app", "/run/lock/state"):
+            with pytest.raises(PlanError, match="non-overlapping"):
+                replace(
+                    rig.selected,
+                    trusted_systemd=True,
+                    extra_volumes=(
+                        VolumeMountSpec(name="extra-a", mount_path=reserved_target, volume_record=extra_rec),
+                    ),
+                )
+            with pytest.raises(PlanError, match="non-overlapping"):
+                replace(
+                    rig.selected,
+                    trusted_systemd=True,
+                    config_mounts=(
+                        ConfigMountSpec(
+                            source_path="/srv/configs/example-stack/app.toml",
+                            target_path=reserved_target,
+                            approved_root=APPROVED_CONFIG_ROOT,
+                        ),
+                    ),
+                )
+        # Without trusted_systemd, non-system /run/app target remains allowed
+        allowed_non_systemd = replace(
+            rig.selected,
+            trusted_systemd=False,
+            config_mounts=(
+                ConfigMountSpec(
+                    source_path="/srv/configs/example-stack/app.toml",
+                    target_path="/run/app/app.toml",
+                    approved_root=APPROVED_CONFIG_ROOT,
+                ),
+            ),
+        )
+        assert allowed_non_systemd.config_mounts[0].target_path == "/run/app/app.toml"
+
+        # Shared or overlapping config sources across services refuse private ':Z', allow ':z'/'none'
+        primary_private_cfg = ConfigMountSpec(
+            source_path="/srv/configs/example-stack/shared",
+            target_path="/app/shared",
+            approved_root=APPROVED_CONFIG_ROOT,
+            selinux_mode="Z",
+        )
+        companion_overlap_cfg = ConfigMountSpec(
+            source_path="/srv/configs/example-stack/shared/app.toml",
+            target_path="/sidecar/app.toml",
+            approved_root=APPROVED_CONFIG_ROOT,
+            selinux_mode="z",
+        )
+        comp_sharing = CompanionServiceSpec(
+            name="sidecar-cfg",
+            image=COMP_IMAGE_A,
+            image_id=COMP_IMAGE_A_ID,
+            cpu_millis=250,
+            memory_bytes=134217728,
+            config_mounts=(companion_overlap_cfg,),
+        )
+        with pytest.raises(PlanError, match="shared selinux_mode"):
+            replace(
+                rig.selected,
+                config_mounts=(primary_private_cfg,),
+                companion_services=(comp_sharing,),
+            )
+        # Switching primary to shared ':z' succeeds
+        primary_shared_cfg = replace(primary_private_cfg, selinux_mode="z")
+        valid_shared = replace(
+            rig.selected,
+            config_mounts=(primary_shared_cfg,),
+            companion_services=(comp_sharing,),
+        )
+        assert len(valid_shared.companion_services) == 1
+
+
+def test_docker_config_mount_verifier_enforces_exact_selinux_mode() -> None:
+    image: dict[str, Any] = {
+        "Id": IMAGE_ID,
+        "Config": {"Env": ["PATH=/usr/bin"], "User": "", "Cmd": ["run"], "Entrypoint": []},
+    }
+    base_container: dict[str, Any] = {
+        "Id": "d" * 64,
+        "Image": IMAGE_ID,
+        "State": {
+            "Running": True,
+            "Status": "running",
+            "Paused": False,
+            "Restarting": False,
+            "Dead": False,
+            "Pid": 11,
+            "StartedAt": "2026-06-01T00:00:00Z",
+        },
+        "Config": {
+            "Image": IMAGE,
+            "User": "",
+            "Env": ["PATH=/usr/bin"],
+            "Cmd": ["run"],
+            "Entrypoint": [],
+            "Tty": False,
+            "Labels": {
+                "fleet-manager.owner": "owner-ref",
+                "com.docker.compose.project": "example-stack",
+                "com.docker.compose.service": "worker",
+            },
+        },
+        "HostConfig": {
+            "Privileged": False,
+            "RestartPolicy": {"Name": "unless-stopped", "MaximumRetryCount": 0},
+            "Memory": 536870912,
+            "MemorySwap": 536870912,
+            "NanoCpus": 1000_000_000,
+            "CapAdd": None,
+            "PidMode": "",
+            "PortBindings": {},
+            "Tmpfs": {},
+            "NetworkMode": "example-stack_default",
+        },
+        "Mounts": [
+            {
+                "Type": "bind",
+                "Destination": "/app/config/app.toml",
+                "RW": False,
+                "Source": "/srv/configs/example-stack/app.toml",
+                "Mode": "ro,Z",
+            },
+        ],
+    }
+
+    # Exact matching labels pass
+    for requested, inspected_mode in (("Z", "ro,Z"), ("z", "ro,z"), ("none", "ro")):
+        ctr = deepcopy(base_container)
+        cast(list[dict[str, Any]], ctr["Mounts"])[0]["Mode"] = inspected_mode
+        verify_docker_service_container(
+            ctr,
+            image=image,
+            expected_image=IMAGE,
+            expected_image_id=IMAGE_ID,
+            expected_cpu_millis=1000,
+            expected_memory_bytes=536870912,
+            expected_owner="owner-ref",
+            expected_project="example-stack",
+            expected_service="worker",
+            expected_volumes={},
+            expected_config_mounts={
+                "/app/config/app.toml": ("/srv/configs/example-stack/app.toml", requested),
+            },
+        )
+
+    # Missing or opposite labels fail closed
+    for requested, bad_mode in (("Z", "ro"), ("Z", "ro,z"), ("z", "ro"), ("z", "ro,Z"), ("none", "ro,Z")):
+        ctr = deepcopy(base_container)
+        cast(list[dict[str, Any]], ctr["Mounts"])[0]["Mode"] = bad_mode
+        with pytest.raises(PlanError, match="SELinux"):
+            verify_docker_service_container(
+                ctr,
+                image=image,
+                expected_image=IMAGE,
+                expected_image_id=IMAGE_ID,
+                expected_cpu_millis=1000,
+                expected_memory_bytes=536870912,
+                expected_owner="owner-ref",
+                expected_project="example-stack",
+                expected_service="worker",
+                expected_volumes={},
+                expected_config_mounts={
+                    "/app/config/app.toml": ("/srv/configs/example-stack/app.toml", requested),
+                },
+            )

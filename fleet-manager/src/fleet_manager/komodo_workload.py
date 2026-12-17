@@ -23,6 +23,7 @@ from .komodo_workload_specs import (
     expected_volume_map,
     validate_companion_dag,
     validate_service_mounts,
+    validate_shared_config_mounts,
     verify_docker_service_container,
 )
 from .node_journal import NodeJournal
@@ -170,7 +171,10 @@ class KomodoWorkloadSelection:
         if (volumes[0]["Name"] == volumes[1]["Name"]
                 or any(not _NAME.fullmatch(item["Name"]) for item in volumes)):
             raise PlanError("Komodo workload persistent volumes must be distinct exact names")
-        validate_service_mounts(("/home/vscode", "/workspaces"), self.extra_volumes, self.config_mounts)
+        reserved_targets: tuple[str, ...] = ("/home/vscode", "/workspaces")
+        if self.trusted_systemd:
+            reserved_targets = (*reserved_targets, "/run", "/run/lock")
+        validate_service_mounts(reserved_targets, self.extra_volumes, self.config_mounts)
         base_volume_names = {volumes[0]["Name"], volumes[1]["Name"]}
         seen_records: dict[str, bytes] = {
             volumes[0]["Name"]: self.home_volume,
@@ -182,6 +186,10 @@ class KomodoWorkloadSelection:
             vol_check(self._record(vol.volume_record))
             seen_records[vol.name] = vol.volume_record
         validate_companion_dag(self.binding.role, self.companion_services)
+        validate_shared_config_mounts({
+            self.binding.role: self.config_mounts,
+            **{comp.name: comp.config_mounts for comp in self.companion_services},
+        })
         for comp in self.companion_services:
             for vol in comp.volumes:
                 vol_check(self._record(vol.volume_record))

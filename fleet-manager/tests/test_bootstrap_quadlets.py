@@ -166,6 +166,20 @@ def test_verify_bootstrap_ring_spec_enforces_preconditions() -> None:
             )
         )
 
+    # Systemd '%' specifiers refused in all configured Quadlet paths
+    for field_name, bad_path in (
+        ("state_root", "/var/lib/%h/fleet-bootstrap"),
+        ("gateway_env_file", "/var/lib/fleet-bootstrap/%t/gateway.env"),
+        ("gateway_config_dir", "/var/lib/fleet-bootstrap/%h/config"),
+        ("gateway_state_dir", "/var/lib/fleet-bootstrap/%U/state"),
+        ("gateway_tls_dir", "/var/lib/fleet-bootstrap/%t/tls"),
+        ("core_env_file", "/var/lib/fleet-bootstrap/%h/core.env"),
+        ("periphery_env_file", "/var/lib/fleet-bootstrap/%h/periphery.env"),
+        ("podman_socket", "/run/user/%U/podman/podman.sock"),
+    ):
+        with pytest.raises(PlanError):
+            verify_bootstrap_ring_spec(_spec(**{field_name: bad_path}))
+
 
 def test_plaintext_secret_env_guard_blocks_leaks_and_allows_file_refs() -> None:
     safe_unit = (
