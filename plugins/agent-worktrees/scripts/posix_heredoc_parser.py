@@ -1,0 +1,515 @@
+"""POSIX heredoc parsing and unquoted-heredoc expansion extraction for shell guards."""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Callable
+
+_HEREDOC_LINE_CONT = re.compile(r"(\\+)\r?\n")
+
+
+def _charge_budget(scan_budget: list[int] | None, amount: int = 1) -> None:
+    if scan_budget is not None:
+        scan_budget[0] -= amount
+        if scan_budget[0] < 0:
+            raise ValueError("shell substitution scan budget exhausted")
+
+
+def parse_posix_heredoc_delim(text: str, index: int) -> tuple[str, bool, bool, int] | None:
+    """Parse ``<<[-][ \\t]*<word>`` at ``index``; return ``(delim, strip_tabs, quoted, end)``."""
+    if not text.startswith("<<", index):
+        return None
+    if index + 2 < len(text) and text[index + 2] in {"<", "="}:
+        return None
+    cursor = index + 2
+    strip_tabs = False
+    if cursor < len(text) and text[cursor] == "-":
+        strip_tabs = True
+        cursor += 1
+    while cursor < len(text) and text[cursor] in {" ", "\t"}:
+        cursor += 1
+    if cursor >= len(text) or text[cursor] in {"\n", "\r", ";", "|", "&", "(", ")", "<", ">"}:
+        return None
+    delim_chars: list[str] = []
+    quoted = False
+    quote: str | None = None
+    while cursor < len(text):
+        ch = text[cursor]
+        if quote is not None:
+            if ch == quote:
+                quote = None
+            elif (
+                quote == '"'
+                and ch == "\\"
+                and cursor + 1 < len(text)
+                and text[cursor + 1] in {'"', "\\", "$", "`", "\n"}
+            ):
+                if text[cursor + 1] != "\n":
+                    delim_chars.append(text[cursor + 1])
+                cursor += 1
+            else:
+                delim_chars.append(ch)
+            cursor += 1
+            continue
+        if ch in {" ", "\t", "\n", "\r", ";", "|", "&", "(", ")", "<", ">"}:
+            break
+        if ch in {"'", '"'}:
+            quoted = True
+            quote = ch
+            cursor += 1
+            continue
+        if ch == "\\" and cursor + 1 < len(text):
+            quoted = True
+            if text[cursor + 1] == "\n":
+                cursor += 2
+                continue
+            delim_chars.append(text[cursor + 1])
+            cursor += 2
+            continue
+        delim_chars.append(ch)
+        cursor += 1
+    if quote is not None or not delim_chars:
+        return None
+    return "".join(delim_chars), strip_tabs, quoted, cursor
+
+
+def consume_posix_heredoc_bodies(
+    text: str,
+    nl_index: int,
+    pending: list[tuple[str, bool, bool]],
+    *,
+    scan_budget: list[int] | None = None,
+) -> tuple[int, list[tuple[str, bool]], bool]:
+    """Consume queued POSIX heredoc bodies starting after ``nl_index``."""
+    cursor = nl_index + 1
+    blocks: list[tuple[str, bool]] = []
+    unterminated = False
+    for delim, strip_tabs, quoted in pending:
+        lines: list[str] = []
+        matched = False
+        while cursor < len(text):
+            nl = text.find("\n", cursor)
+            line_end = len(text) if nl < 0 else nl
+            raw_line = text[cursor:line_end]
+            _charge_budget(scan_budget, max(1, (line_end - cursor) + (1 if nl >= 0 else 0)))
+            candidate = raw_line.rstrip("\r")
+            if strip_tabs:
+                candidate = candidate.lstrip("\t")
+            cursor = len(text) if nl < 0 else nl + 1
+            if candidate == delim:
+                matched = True
+                break
+            lines.append(raw_line + ("\n" if nl >= 0 else ""))
+        if not matched:
+            unterminated = True
+        blocks.append(("".join(lines), quoted))
+    return cursor, blocks, unterminated
+
+
+def posix_strip_heredocs(
+    command: str,
+    *,
+    expr_end: Callable[..., int | None],
+    scan_budget: list[int] | None = None,
+) -> tuple[str, list[tuple[str, str, bool]], bool]:
+    """Mask POSIX heredoc body payloads out of ``command`` and return extracted blocks."""
+    out: list[str] = []
+    blocks: list[tuple[str, str, bool]] = []
+    pending: list[tuple[str, bool, bool]] = []
+    quote: str | None = None
+    arith_depth = 0
+    line_buf: list[str] = []
+    cursor = 0
+    unterminated = False
+    while cursor < len(command):
+        _charge_budget(scan_budget)
+        ch = command[cursor]
+        if quote in {"'", "ansi"}:
+            if quote == "ansi" and ch == "\\" and cursor + 1 < len(command):
+                chunk = command[cursor:cursor + 2]
+                out.append(chunk)
+                line_buf.append(chunk)
+                cursor += 2
+                continue
+            out.append(ch)
+            line_buf.append(ch)
+            if ch == "'":
+                quote = None
+            cursor += 1
+            continue
+        if ch == "\\" and cursor + 1 < len(command):
+            pair = command[cursor:cursor + 2]
+            out.append(pair)
+            line_buf.append(pair)
+            cursor += 2
+            continue
+        if quote == '"':
+            if command.startswith("$((", cursor):
+                end = expr_end(command, cursor, "$((", "bash", scan_budget=scan_budget)
+                if end is not None:
+                    chunk = command[cursor:end]
+                    out.append(chunk)
+                    line_buf.append(chunk)
+                    cursor = end
+                    continue
+            if command.startswith(("$(", "${"), cursor) or ch == "`":
+                pref = "`" if ch == "`" else command[cursor:cursor + 2]
+                end = expr_end(command, cursor, pref, "bash", scan_budget=scan_budget)
+                if end is not None:
+                    chunk = command[cursor:end]
+                    out.append(chunk)
+                    line_buf.append(chunk)
+                    cursor = end
+                    continue
+            out.append(ch)
+            line_buf.append(ch)
+            if ch == '"':
+                quote = None
+            cursor += 1
+            continue
+        if ch == "#" and (
+            cursor == 0 or command[cursor - 1].isspace() or command[cursor - 1] in ";|&({}`"
+        ):
+            nl = command.find("\n", cursor)
+            end = len(command) if nl < 0 else nl
+            chunk = command[cursor:end]
+            out.append(chunk)
+            line_buf.append(chunk)
+            cursor = end
+            continue
+        if command.startswith("$'", cursor):
+            quote = "ansi"
+            out.append("$'")
+            line_buf.append("$'")
+            cursor += 2
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            out.append(ch)
+            line_buf.append(ch)
+            cursor += 1
+            continue
+        if command.startswith("$((", cursor) or command.startswith("((", cursor):
+            pref = "$((" if command.startswith("$((", cursor) else "(("
+            end = expr_end(command, cursor, pref, "bash", scan_budget=scan_budget)
+            if end is not None:
+                chunk = command[cursor:end]
+                out.append(chunk)
+                line_buf.append(chunk)
+                cursor = end
+                continue
+            arith_depth += 1
+            out.append(pref)
+            line_buf.append(pref)
+            cursor += len(pref)
+            continue
+        if arith_depth and command.startswith("))", cursor):
+            arith_depth -= 1
+            out.append("))")
+            line_buf.append("))")
+            cursor += 2
+            continue
+        if command.startswith(("$(", "${", "<(", ">("), cursor) or ch == "`":
+            pref = "`" if ch == "`" else command[cursor:cursor + 2]
+            end = expr_end(command, cursor, pref, "bash", scan_budget=scan_budget)
+            if end is not None:
+                chunk = command[cursor:end]
+                out.append(chunk)
+                line_buf.append(chunk)
+                cursor = end
+                continue
+        if not arith_depth and command.startswith("<<<", cursor):
+            out.append("<<<")
+            line_buf.append("<<<")
+            cursor += 3
+            continue
+        if not arith_depth and command.startswith("<<", cursor):
+            parsed = parse_posix_heredoc_delim(command, cursor)
+            if parsed is not None:
+                delim, strip_tabs, quoted, end_idx = parsed
+                pending.append((delim, strip_tabs, quoted))
+                chunk = command[cursor:end_idx]
+                out.append(chunk)
+                line_buf.append(chunk)
+                cursor = end_idx
+                continue
+        if ch == "\n":
+            out.append("\n")
+            header = "".join(line_buf)
+            line_buf = []
+            if pending:
+                new_cursor, consumed, body_unterm = consume_posix_heredoc_bodies(
+                    command, cursor, pending, scan_budget=scan_budget,
+                )
+                unterminated = unterminated or body_unterm
+                if body_unterm:
+                    # Do not mask an unterminated heredoc body; leave trailing text visible.
+                    out.append(command[cursor + 1:new_cursor])
+                else:
+                    for body, is_quoted in consumed:
+                        blocks.append((header, body, is_quoted))
+                pending = []
+                cursor = new_cursor
+                continue
+            cursor += 1
+            continue
+        out.append(ch)
+        line_buf.append(ch)
+        cursor += 1
+    if pending:
+        unterminated = True
+    return "".join(out), blocks, unterminated
+
+
+def _scan_heredoc_region(
+    text: str,
+    start: int,
+    *,
+    stop_at_brace: bool,
+    expr_end: Callable[..., int | None],
+    scan_budget: list[int] | None,
+    out: list[str],
+) -> int:
+    """Scan an unquoted POSIX heredoc body (or nested ``${...}``) under heredoc quoting rules."""
+    cursor = start
+    while cursor < len(text):
+        _charge_budget(scan_budget)
+        ch = text[cursor]
+        if ch == "\\" and cursor + 1 < len(text):
+            nxt = text[cursor + 1]
+            if nxt in {"$", "`", "\\"} or (stop_at_brace and nxt == "}"):
+                cursor += 2
+                continue
+        if stop_at_brace and ch == "}":
+            return cursor + 1
+        if text.startswith("$((", cursor):
+            end = expr_end(text, cursor, "$((", "bash", scan_budget=scan_budget)
+            if end is None:
+                raise ValueError("unterminated shell arithmetic expansion")
+            _scan_heredoc_region(
+                text[cursor + 3:end - 2], 0,
+                stop_at_brace=False, expr_end=expr_end, scan_budget=scan_budget, out=out,
+            )
+            cursor = end
+            continue
+        if text.startswith("$(", cursor):
+            end = expr_end(text, cursor, "$(", "bash", scan_budget=scan_budget)
+            if end is None:
+                raise ValueError("unterminated shell substitution")
+            out.append(text[cursor + 2:end - 1])
+            cursor = end
+            continue
+        if text.startswith("${", cursor):
+            cursor = _scan_heredoc_region(
+                text, cursor + 2, stop_at_brace=True,
+                expr_end=expr_end, scan_budget=scan_budget, out=out,
+            )
+            continue
+        if ch == "`":
+            end = expr_end(text, cursor, "`", "bash", scan_budget=scan_budget)
+            if end is None:
+                raise ValueError("unterminated backtick substitution")
+            inner = text[cursor + 1:end - 1]
+            out.append(re.sub(r'\\([$"`\\])', r"\1", inner))
+            cursor = end
+            continue
+        cursor += 1
+    if stop_at_brace:
+        raise ValueError("unterminated parameter expansion in heredoc")
+    return cursor
+
+
+def scan_posix_heredoc_expansions(
+    body: str,
+    *,
+    expr_end: Callable[..., int | None],
+    scan_budget: list[int] | None = None,
+) -> list[str]:
+    """Extract executable command substitutions from an unquoted POSIX heredoc body."""
+    # Fold line continuations ONLY for odd runs of trailing backslashes.
+    folded = _HEREDOC_LINE_CONT.sub(
+        lambda m: m.group(1)[:-1] if len(m.group(1)) % 2 == 1 else m.group(0),
+        body,
+    )
+    out: list[str] = []
+    _scan_heredoc_region(
+        folded, 0, stop_at_brace=False, expr_end=expr_end, scan_budget=scan_budget, out=out,
+    )
+    return out
+
+
+def posix_shell_reads_stdin(tokens: list[str]) -> str | None:
+    """Return ``'bash'``/``'sh'`` iff ``tokens`` runs a POSIX shell reading commands from stdin."""
+    if not tokens:
+        return None
+    idx = 0
+    while idx < len(tokens) and os.path.basename(tokens[idx]).lower() in {"env", "command"}:
+        idx += 1
+        while idx < len(tokens) and (tokens[idx].startswith("-") or "=" in tokens[idx]):
+            if tokens[idx] == "--":
+                idx += 1
+                break
+            idx += 1
+    if idx >= len(tokens):
+        return None
+    exe = os.path.basename(tokens[idx]).lower()
+    if exe not in {"bash", "sh"}:
+        return None
+    force_stdin = False
+    i = idx + 1
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok in {"-n", "--noexec", "--help", "--version", "-c", "--command"}:
+            return None
+        if tok == "--":
+            return exe if force_stdin or i + 1 >= len(tokens) else None
+        if tok in {"-o", "+o"}:
+            if i + 1 < len(tokens) and tok == "-o" and tokens[i + 1].lower() == "noexec":
+                return None
+            i += 2
+            continue
+        if tok in {"--rcfile", "--init-file"}:
+            i += 2
+            continue
+        if tok.startswith("--"):
+            i += 1
+            continue
+        if len(tok) > 1 and tok[0] in {"-", "+"}:
+            flags = tok[1:]
+            if tok[0] == "-" and ("n" in flags or "c" in flags):
+                return None
+            if tok[0] == "-" and "s" in flags:
+                force_stdin = True
+            i += 1
+            continue
+        return exe if force_stdin else None
+    return exe
+
+
+def split_top_level_pipelines(line: str) -> list[str]:
+    """Split a POSIX header line on top-level ``;``, ``&&``, ``||``, ``&`` (preserving ``|``)."""
+    pipelines: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if quote:
+            buf.append(ch)
+            if ch == "\\" and quote == '"' and i + 1 < len(line):
+                buf.append(line[i + 1])
+                i += 2
+                continue
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < len(line):
+            buf.append(line[i:i + 2])
+            i += 2
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        if line[i:i + 2] in {"&&", "||"}:
+            pipelines.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        if ch in {";", "&"} and not (i > 0 and line[i - 1] in {"<", ">"}):
+            pipelines.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    if buf:
+        pipelines.append("".join(buf))
+    return pipelines
+
+
+def process_posix_heredocs(
+    command: str,
+    shell: str,
+    inherited: dict[str, str],
+    *,
+    expr_end: Callable[..., int | None],
+    shell_segments: Callable[[str, str], list[str]],
+    command_groups: Callable[[str, str], list[str]],
+    literal_invocation: Callable[[str, str, list[int], dict[str, str]], list[str]],
+    scan_budget: list[int],
+    pending: list[tuple[str, str, dict[str, str]]],
+    substitutions: list[bool],
+) -> str:
+    """Strip POSIX heredoc payloads from ``command`` and queue executable expansions/stdin."""
+    stripped, heredocs, unterminated = posix_strip_heredocs(
+        command, expr_end=expr_end, scan_budget=scan_budget,
+    )
+    if unterminated:
+        substitutions[0] = True
+    for header_line, body, is_quoted in heredocs:
+        if not is_quoted:
+            expansions = scan_posix_heredoc_expansions(
+                body, expr_end=expr_end, scan_budget=scan_budget,
+            )
+            substitutions[0] |= bool(expansions)
+            pending.extend((expr, shell, dict(inherited)) for expr in expansions)
+        target_shell = _heredoc_stdin_shell(
+            header_line, shell, scan_budget, inherited,
+            shell_segments=shell_segments,
+            command_groups=command_groups,
+            literal_invocation=literal_invocation,
+        )
+        if target_shell is not None:
+            substitutions[0] = True
+            pending.append((body, target_shell, dict(inherited)))
+    return stripped
+
+
+def _heredoc_stdin_shell(
+    header_line: str,
+    shell: str,
+    scan_budget: list[int],
+    inherited: dict[str, str],
+    *,
+    shell_segments: Callable[[str, str], list[str]],
+    command_groups: Callable[[str, str], list[str]],
+    literal_invocation: Callable[[str, str, list[int], dict[str, str]], list[str]],
+) -> str | None:
+    for pipeline in split_top_level_pipelines(header_line):
+        if "<<" not in pipeline:
+            continue
+        seen_heredoc = False
+        for seg in shell_segments(pipeline, shell):
+            if "<<" in seg:
+                seen_heredoc = True
+            if not seen_heredoc:
+                continue
+            for group in command_groups(seg, shell):
+                tokens = literal_invocation(group, shell, scan_budget, dict(inherited))
+                target = posix_shell_reads_stdin(tokens)
+                if target is not None:
+                    return target
+    return None
+
+
+def requote_shell_tokens(tokens: list[str], shell: str) -> str | None:
+    """Rebuild decoded arguments for ``shell``; ``None`` when ``cmd`` cannot quote one."""
+    import shlex
+
+    parts = []
+    for token in tokens:
+        if token and re.fullmatch(r"[\w./:@%+=,-]+", token):
+            parts.append(token)
+        elif shell == "cmd":
+            if '"' in token:
+                return None
+            parts.append(f'"{token}"')
+        elif shell in {"bash", "sh"}:
+            parts.append(shlex.quote(token))
+        else:
+            parts.append("'" + token.replace("'", "''") + "'")
+    return " ".join(parts)

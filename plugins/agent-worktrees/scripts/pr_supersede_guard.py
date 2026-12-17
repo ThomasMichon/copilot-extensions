@@ -93,10 +93,12 @@ _GH_API_PULL = re.compile(
 
 
 _GH_MENTION = re.compile(r"g['\"`\\^]*h", re.IGNORECASE)
+_LINE_CONTINUATION = re.compile(r"[\\`^]\r?\n")
 
 
 def _may_be_close(cmd: str) -> bool:
-    return "close" in cmd.lower() and bool(_GH_MENTION.search(cmd))
+    normalized = _LINE_CONTINUATION.sub("", cmd)
+    return "close" in normalized.lower() and bool(_GH_MENTION.search(normalized))
 
 
 def _truthy_off(v: str | None) -> bool:
@@ -463,10 +465,18 @@ def _scan_close_attempts(
     pending: list[tuple[str, str, dict[str, str]]], attempts: list[CloseAttempt],
     scan_budget: list[int], substitutions: list[bool], overrides: set[str],
 ) -> None:
-    from anchor_shell_parser import safe_shell_command_substitutions, shell_segments
+    from anchor_shell_parser import _shell_expression_end, shell_command_substitutions, shell_segments
+    from posix_heredoc_parser import process_posix_heredocs, requote_shell_tokens as _requote
 
     while pending:
         command, shell, inherited = pending.pop()
+        if shell.lower() in {"bash", "sh"} and "<<" in command:
+            command = process_posix_heredocs(
+                command, shell, inherited, expr_end=_shell_expression_end,
+                shell_segments=shell_segments, command_groups=_command_groups,
+                literal_invocation=_literal_invocation, scan_budget=scan_budget,
+                pending=pending, substitutions=substitutions,
+            )
         # A GH_REPO/GH_HOST set elsewhere in the command can redirect later calls.
         overrides |= (local := _env_overrides(command, shell))
         # A selector inherited from an outer wrapper is unknown once the script changes it.
@@ -478,7 +488,7 @@ def _scan_close_attempts(
             # A substituted --input body is masked below; keep its closing-state evidence.
             body_hint = bool(_CLOSED_BODY.search(segment))
             spans: list[tuple[int, int]] = []
-            children = safe_shell_command_substitutions(segment, shell, scan_budget=scan_budget, spans=spans)
+            children = shell_command_substitutions(segment, shell, scan_budget=scan_budget, spans=spans)
             substitutions[0] |= bool(children)
             pending.extend((child, shell, dict(inherited)) for child in children)
             for start, end in reversed(spans):
@@ -527,24 +537,6 @@ def _scan_close_attempts(
                 api = _api_close_attempt(tokens, env_repo, env_host, body_hint)
                 if api:
                     attempts.append(api)
-
-
-def _requote(tokens: list[str], shell: str) -> str | None:
-    """Rebuild decoded arguments for ``shell``; ``None`` when ``cmd`` cannot quote one."""
-    parts = []
-    for token in tokens:
-        if token and re.fullmatch(r"[\w./:@%+=,-]+", token):
-            parts.append(token)
-        elif shell == "cmd":
-            if '"' in token:
-                return None
-            parts.append(f'"{token}"')
-        elif shell in {"bash", "sh"}:
-            import shlex
-            parts.append(shlex.quote(token))
-        else:
-            parts.append("'" + token.replace("'", "''") + "'")
-    return " ".join(parts)
 
 
 def _windows_shell(shell: str) -> bool:

@@ -5,6 +5,19 @@ from __future__ import annotations
 import re
 from collections.abc import Callable
 
+from posix_heredoc_parser import (
+    consume_posix_heredoc_bodies as _consume_posix_heredoc_bodies,
+)
+from posix_heredoc_parser import (
+    parse_posix_heredoc_delim as _parse_posix_heredoc_delim,
+)
+from posix_heredoc_parser import (
+    posix_strip_heredocs as _strip_posix_heredocs,
+)
+from posix_heredoc_parser import (
+    scan_posix_heredoc_expansions as _scan_posix_heredoc_expansions,
+)
+
 GIT_INTRINSIC_NONWRITE_COMMANDS = frozenset({
     "blame", "cat-file", "describe", "diff", "diff-files", "diff-index",
     "diff-tree", "fetch", "grep", "help", "log", "ls-files", "ls-remote",
@@ -59,7 +72,12 @@ def _powershell_herestring_bounds(
     while cursor <= len(text):
         if text.startswith(closer, cursor):
             _charge_budget(scan_budget, 2)
-            return body_start, cursor, cursor + 2, quote
+            body_end = cursor
+            if body_end >= body_start + 2 and text[body_end - 2:body_end] == "\r\n":
+                body_end -= 2
+            elif body_end >= body_start + 1 and text[body_end - 1] == "\n":
+                body_end -= 1
+            return body_start, body_end, cursor + 2, quote
         nl = text.find("\n", cursor)
         if nl < 0:
             _charge_budget(scan_budget, max(1, len(text) - cursor))
@@ -67,6 +85,22 @@ def _powershell_herestring_bounds(
         _charge_budget(scan_budget, max(1, (nl + 1) - cursor))
         cursor = nl + 1
     return None
+
+
+def posix_strip_heredocs(
+    command: str, *, scan_budget: list[int] | None = None,
+) -> tuple[str, list[tuple[str, str, bool]], bool]:
+    """Mask POSIX heredoc body payloads out of ``command`` and return extracted blocks."""
+    return _strip_posix_heredocs(command, expr_end=_shell_expression_end, scan_budget=scan_budget)
+
+
+def scan_posix_heredoc_expansions(
+    body: str, *, scan_budget: list[int] | None = None,
+) -> list[str]:
+    """Extract executable command substitutions from an unquoted POSIX heredoc body."""
+    return _scan_posix_heredoc_expansions(
+        body, expr_end=_shell_expression_end, scan_budget=scan_budget,
+    )
 
 
 def _scan_expandable_ps_herestring(
@@ -82,7 +116,11 @@ def _scan_expandable_ps_herestring(
         if text[cursor] == "`" and cursor + 1 < body_end:
             cursor += 2
             continue
-        prefix = "${" if text.startswith("${", cursor) else "$(" if text.startswith("$(", cursor) else None
+        prefix = (
+            "${" if text.startswith("${", cursor)
+            else "$(" if text.startswith("$(", cursor)
+            else None
+        )
         if prefix is not None:
             end = _shell_expression_end(text, cursor, prefix, tool, scan_budget=scan_budget)
             if end is None or end > body_end:
@@ -103,8 +141,16 @@ def _shell_expression_end(
 ) -> int | None:
     posix = tool.lower() in {"bash", "sh"}
     powershell = tool.lower() in {"powershell", "pwsh"}
-    kind = "parameter" if prefix == "${" else "backtick" if prefix == "`" else "paren"
+    if prefix in {"$((", "(("}:
+        kind = "arith"
+    elif prefix == "${":
+        kind = "parameter"
+    elif prefix == "`":
+        kind = "backtick"
+    else:
+        kind = "paren"
     frames: list[tuple[str, str | None]] = [(kind, None)]
+    frame_heredocs: list[list[tuple[str, bool, bool]]] = [[]]
     cursor = index + len(prefix)
     escape = "\\" if posix else "`"
     while cursor < len(text):
@@ -122,10 +168,12 @@ def _shell_expression_end(
         if powershell and kind == "parameter":
             if text.startswith("${", cursor):
                 frames.append(("parameter", None))
+                frame_heredocs.append([])
                 cursor += 2
                 continue
             if char == "}":
                 frames.pop()
+                frame_heredocs.pop()
                 if not frames:
                     return cursor + 1
             cursor += 1
@@ -133,6 +181,7 @@ def _shell_expression_end(
         if kind == "backtick":
             if char == "`":
                 frames.pop()
+                frame_heredocs.pop()
                 if not frames:
                     return cursor + 1
             cursor += 1
@@ -180,27 +229,69 @@ def _shell_expression_end(
                 scan_budget[0] -= end - cursor
                 if scan_budget[0] < 0:
                     raise ValueError("shell substitution scan budget exhausted")
-            cursor = end + 1
+            cursor = end
+            continue
+        if posix and quote is None and kind == "paren":
+            if text.startswith("<<<", cursor):
+                cursor += 3
+                continue
+            if text.startswith("<<", cursor):
+                parsed = _parse_posix_heredoc_delim(text, cursor)
+                if parsed is not None:
+                    delim, strip_tabs, h_quoted, end_idx = parsed
+                    frame_heredocs[-1].append((delim, strip_tabs, h_quoted))
+                    cursor = end_idx
+                    continue
+            if char == "\n" and frame_heredocs[-1]:
+                new_cursor, _, body_unterm = _consume_posix_heredoc_bodies(
+                    text, cursor, frame_heredocs[-1], scan_budget=scan_budget,
+                )
+                frame_heredocs[-1] = []
+                if body_unterm:
+                    return None
+                cursor = new_cursor
+                continue
+        if posix and quote is None and (
+            text.startswith("$((", cursor) or text.startswith("((", cursor)
+        ):
+            pref = "$((" if text.startswith("$((", cursor) else "(("
+            frames.append(("arith", None))
+            frame_heredocs.append([])
+            cursor += len(pref)
             continue
         if text.startswith("${", cursor):
             frames.append(("parameter", None))
+            frame_heredocs.append([])
             cursor += 2
             continue
         if text.startswith("$(", cursor) or (
             powershell and quote is None and text.startswith("@(", cursor)
         ) or posix and quote is None and text[cursor:cursor + 2] in {"<(", ">("}:
             frames.append(("paren", None))
+            frame_heredocs.append([])
             cursor += 2
             continue
         if posix and char == "`":
             frames.append(("backtick", None))
+            frame_heredocs.append([])
             cursor += 1
             continue
         if quote is None:
-            if kind == "paren" and char == "(":
-                frames.append(("paren", None))
-            elif kind == "paren" and char == ")" or kind == "parameter" and char == "}":
+            if kind == "arith" and text.startswith("))", cursor):
                 frames.pop()
+                frame_heredocs.pop()
+                cursor += 2
+                if not frames:
+                    return cursor
+                continue
+            if kind in {"paren", "arith"} and char == "(":
+                frames.append(("paren", None))
+                frame_heredocs.append([])
+            elif kind == "paren" and char == ")" or kind == "parameter" and char == "}":
+                if frame_heredocs[-1]:
+                    return None
+                frames.pop()
+                frame_heredocs.pop()
                 if not frames:
                     return cursor + 1
         cursor += 1
@@ -675,21 +766,6 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
     return segments
 
 
-def safe_shell_command_substitutions(
-    seg: str, tool: str, *, scan_budget: list[int] | None = None,
-    spans: list[tuple[int, int]] | None = None,
-) -> list[str]:
-    """Extract substitutions, falling back on non-budget unterminated syntax."""
-    try:
-        return shell_command_substitutions(seg, tool, scan_budget=scan_budget, spans=spans)
-    except ValueError as err:
-        if "budget" in str(err):
-            raise
-        if spans is not None:
-            spans.clear()
-        return shell_command_substitutions(seg, tool, scan_budget=None, spans=spans)
-
-
 def shell_command_substitutions(
     seg: str, tool: str, *, scan_budget: list[int] | None = None,
     spans: list[tuple[int, int]] | None = None,
@@ -751,6 +827,20 @@ def shell_command_substitutions(
             continue
         substitution_prefix = None
         if quote != "'":
+            if lower_tool in {"bash", "sh"} and seg.startswith("$((", index):
+                end = _shell_expression_end(seg, index, "$((", tool, scan_budget=scan_budget)
+                if end is None:
+                    if scan_budget is not None:
+                        raise ValueError("unterminated shell arithmetic expansion")
+                    return substitutions
+                inner_subs = shell_command_substitutions(
+                    seg[index + 3:end - 2], tool, scan_budget=scan_budget,
+                )
+                substitutions.extend(inner_subs)
+                if spans is not None and inner_subs:
+                    spans.append((index, end))
+                index = end
+                continue
             if seg.startswith("$(", index):
                 substitution_prefix = "$("
             elif (
