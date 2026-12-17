@@ -35,6 +35,9 @@ DYNAMIC_SUBSCRIPTIONS_PROTOCOL: str = _SCHEMA
 DYNAMIC_SUBSCRIPTIONS_OPERATIONS = frozenset({"ensure", "retire", "list"})
 MAX_SUBSCRIBER_ID_LEN = 128
 MAX_SUBSCRIPTION_ID_LEN = 128
+DEFAULT_LIST_LIMIT = 100
+MAX_LIST_LIMIT = 200
+MAX_LIST_PAGE_BYTES = 524_288
 
 _ENSURE_REQUIRED = frozenset({"scope", "repo", "protocol"})
 _ENSURE_OPTIONAL = frozenset({
@@ -56,12 +59,16 @@ _RETIRE_ALLOWED = frozenset({
     "perspective",
 })
 _LIST_ALLOWED = frozenset({
+    "subscription_id",
     "scope",
     "perspective",
     "repo",
     "protocol",
     "api_base",
     "include_retired",
+    "include_targets",
+    "limit",
+    "offset",
 })
 
 
@@ -235,7 +242,12 @@ def validate_retire_request(payload: Mapping[str, Any]) -> dict[str, Any]:
 def validate_list_request(payload: Mapping[str, Any] | None) -> dict[str, Any]:
     """Validate and normalize a ``POST /v1/subscriptions/list`` request body."""
     if payload is None:
-        return {"include_retired": False}
+        return {
+            "include_retired": False,
+            "include_targets": True,
+            "limit": DEFAULT_LIST_LIMIT,
+            "offset": 0,
+        }
     if not isinstance(payload, Mapping):
         raise ValueError("list request must be a JSON object")
     extra = set(payload.keys()) - _LIST_ALLOWED
@@ -243,6 +255,13 @@ def validate_list_request(payload: Mapping[str, Any] | None) -> dict[str, Any]:
         raise ValueError(f"unknown list fields: {sorted(extra)}")
 
     out: dict[str, Any] = {}
+    if payload.get("subscription_id") is not None:
+        out["subscription_id"] = _validate_identifier(
+            payload["subscription_id"],
+            label="subscription_id",
+            max_len=MAX_SUBSCRIPTION_ID_LEN,
+            allow_empty=False,
+        )
     if payload.get("scope") is not None:
         out["scope"] = _validate_scope(payload["scope"])
     if payload.get("perspective") is not None:
@@ -263,4 +282,16 @@ def validate_list_request(payload: Mapping[str, Any] | None) -> dict[str, Any]:
     if type(inc) is not bool:
         raise ValueError("include_retired must be a boolean")
     out["include_retired"] = inc
+    inc_targets = payload.get("include_targets", True)
+    if type(inc_targets) is not bool:
+        raise ValueError("include_targets must be a boolean")
+    out["include_targets"] = inc_targets
+    limit = payload.get("limit", DEFAULT_LIST_LIMIT)
+    if type(limit) is not int or not 1 <= limit <= MAX_LIST_LIMIT:
+        raise ValueError(f"limit must be an integer between 1 and {MAX_LIST_LIMIT}")
+    out["limit"] = limit
+    offset = payload.get("offset", 0)
+    if type(offset) is not int or offset < 0:
+        raise ValueError("offset must be a non-negative integer")
+    out["offset"] = offset
     return out

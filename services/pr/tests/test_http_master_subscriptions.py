@@ -157,11 +157,15 @@ def test_http_master_dynamic_subscriptions_temp_pr_repo_and_restart_persistence(
         assert repo_res["subscription"]["filter_intent"] == filter_expr
         assert repo_res["subscription"]["filter_revision"]
 
-        # 4. List via POST /v1/subscriptions/list and GET /v1/subscriptions:
+        # 4. List via POST /v1/subscriptions/list (filter-consistent targets) and GET /v1/subscriptions:
         listed = client.list_subscriptions({"scope": "repo"})
         assert len(listed["subscriptions"]) == 1
         assert len(listed["active_repo_targets"]) == 1
-        assert len(listed["active_pr_targets"]) == 2
+        assert listed["active_pr_targets"] == []
+        listed_all = client.list_subscriptions()
+        assert len(listed_all["active_pr_targets"]) == 2
+        assert len(listed_all["active_repo_targets"]) == 1
+        assert listed_all["total"] == 4 and listed_all["has_more"] is False
 
         scheme = "Bear" + "er "
         req = urllib.request.Request(
@@ -411,5 +415,72 @@ def test_http_master_dynamic_subscriptions_enforces_deadline_on_busy_ledger_and_
             store._lock.release()
     finally:
         cb_release.set()
+        server.close()
+        thread.join(timeout=5)
+
+
+def test_http_master_dynamic_subscriptions_paginates_large_ledger_within_response_budget(
+    tmp_path: Path,
+) -> None:
+    """Verify a large ledger with big filter payloads paginates cleanly under 1 MiB without 503."""
+    now = int(time.time())
+    store = DynamicSubscriptionStore(state_root=tmp_path / "large-subs", persist=True)
+    big_users = [f"reviewer-user-{i:04d}" for i in range(64)]
+    big_filter = {
+        "protocol": "agent-pull-requests.filters/v1",
+        "where": {"from": {"users": big_users}},
+    }
+    expected_ids: set[str] = set()
+    for idx in range(120):
+        res = store.ensure(
+            scope="repo",
+            repo=f"org/repo-{idx:03d}",
+            protocol="github",
+            perspective="reviewer",
+            subscriber_id=f"emitter-{idx:03d}",
+            filter_intent=big_filter,
+            ttl_seconds=3600,
+        )
+        expected_ids.add(str(res["subscription"]["subscription_id"]))
+
+    server = HttpMasterServer(
+        HttpMasterConfig(
+            namespace="pr-master-ns",
+            targets=("project",),
+            host="127.0.0.1",
+            port=0,
+            capability="page-token",
+            require_capability=True,
+        ),
+        lambda t: _StubReader(t, now),
+        subscription_store=store,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        client = _make_client(server.url, token="page-token")
+        seen: set[str] = set()
+        pages = 0
+        offset = 0
+        while True:
+            page = client.list_subscriptions({"limit": 50, "offset": offset})
+            pages += 1
+            assert page["total"] == 120
+            for sub in page["subscriptions"]:
+                seen.add(str(sub["subscription_id"]))
+            if not page["has_more"]:
+                break
+            assert isinstance(page["next_offset"], int) and page["next_offset"] > offset
+            offset = page["next_offset"]
+        assert seen == expected_ids
+        assert pages >= 3
+
+        # Exact subscription_id lookup returns one entry even on a large ledger:
+        sample_id = next(iter(expected_ids))
+        exact = client.list_subscriptions({"subscription_id": sample_id, "include_targets": False})
+        assert len(exact["subscriptions"]) == 1
+        assert exact["subscriptions"][0]["subscription_id"] == sample_id
+        assert exact["active_repo_targets"] == []
+    finally:
         server.close()
         thread.join(timeout=5)

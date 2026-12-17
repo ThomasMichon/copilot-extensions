@@ -7,6 +7,7 @@ temporary (``temp``), single-PR lifetime (``pr``), and whole-repo filter-intent
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 import time
@@ -19,8 +20,10 @@ from agent_pull_requests.dynamic_subscriptions import (
     subscription_lock_deadline,
 )
 from agent_pull_requests.dynamic_subscriptions_federation import (
+    DEFAULT_LIST_LIMIT,
     DYNAMIC_SUBSCRIPTIONS_OPERATIONS,
     DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
+    MAX_LIST_PAGE_BYTES,
     capability_advertisement,
     validate_ensure_request,
     validate_list_request,
@@ -93,7 +96,7 @@ class MasterSubscriptionsHandler:
         self, validated: dict[str, Any], *, deadline: float | None = None,
     ) -> dict[str, Any]:
         with self._bounded_lock(deadline):
-            subs = self.store.list_subscriptions(
+            all_subs = self.store.list_subscriptions(
                 scope=validated.get("scope"),
                 perspective=validated.get("perspective"),
                 repo=validated.get("repo"),
@@ -101,20 +104,92 @@ class MasterSubscriptionsHandler:
                 api_base=validated.get("api_base"),
                 include_retired=bool(validated.get("include_retired", False)),
             )
-            active_pr = [
-                {"repo": r, "number": n, "protocol": p, "api_base": a}
-                for r, n, p, a in self.store.active_pr_targets()
-            ]
-            active_repo = self.store.active_repo_targets()
+        sub_id_filter = validated.get("subscription_id")
+        if sub_id_filter is not None:
+            all_subs = [s for s in all_subs if s.get("subscription_id") == sub_id_filter]
+
+        total = len(all_subs)
+        limit = int(validated.get("limit", DEFAULT_LIST_LIMIT))
+        offset = int(validated.get("offset", 0))
+        window = all_subs[offset : offset + limit]
+
+        # Enforce a strict per-page byte budget so large admitted ledgers paginate cleanly
+        # instead of exceeding the HTTP gateway's 1 MiB response ceiling.
+        page: list[dict[str, Any]] = []
+        used_bytes = 0
+        for item in window:
+            item_bytes = len(json.dumps(item, allow_nan=False, separators=(",", ":")).encode("utf-8"))
+            if page and used_bytes + item_bytes > MAX_LIST_PAGE_BYTES:
+                break
+            page.append(item)
+            used_bytes += item_bytes
+
+        next_offset = offset + len(page)
+        has_more = next_offset < total
+
+        include_targets = bool(validated.get("include_targets", True))
+        active_pr: list[dict[str, Any]] = []
+        active_repo: list[dict[str, Any]] = []
+        if include_targets:
+            seen_pr: set[tuple[str, int, str, str]] = set()
+            grouped_repo: dict[tuple[str, str, str], dict[str, Any]] = {}
+            for sub in page:
+                if sub.get("state") != "active":
+                    continue
+                repo_s = str(sub.get("repo") or "")
+                proto_s = str(sub.get("protocol") or "")
+                api_s = str(sub.get("api_base") or "")
+                num = sub.get("number")
+                if num is not None:
+                    pr_key = (repo_s.casefold(), int(num), proto_s, api_s)
+                    if pr_key not in seen_pr:
+                        seen_pr.add(pr_key)
+                        active_pr.append({
+                            "repo": repo_s, "number": int(num), "protocol": proto_s, "api_base": api_s,
+                        })
+                elif sub.get("scope") in {"repo", "temp"}:
+                    r_key = (repo_s.casefold(), proto_s, api_s)
+                    bucket = grouped_repo.setdefault(
+                        r_key,
+                        {
+                            "repo": repo_s,
+                            "protocol": proto_s,
+                            "api_base": api_s,
+                            "perspectives": [],
+                            "filter_revisions": [],
+                            "subscription_ids": [],
+                        },
+                    )
+                    persp_s = str(sub.get("perspective") or "")
+                    if persp_s and persp_s not in bucket["perspectives"]:
+                        bucket["perspectives"].append(persp_s)
+                    frev = str(sub.get("filter_revision") or "")
+                    if frev and frev not in bucket["filter_revisions"]:
+                        bucket["filter_revisions"].append(frev)
+                    sid = str(sub.get("subscription_id") or "")
+                    if sid:
+                        bucket["subscription_ids"].append(sid)
+            active_repo = list(grouped_repo.values())
+
         return {
-            "subscriptions": subs,
+            "subscriptions": page,
             "active_pr_targets": active_pr,
             "active_repo_targets": active_repo,
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "has_more": has_more,
+            "next_offset": next_offset if has_more else None,
         }
 
     def handle_get_list(self, *, deadline: float | None = None) -> tuple[int, dict[str, Any]]:
         try:
-            return 200, self._envelope(self._list_result({"include_retired": False}, deadline=deadline))
+            return 200, self._envelope(
+                self._list_result(
+                    {"include_retired": False, "include_targets": True, "limit": DEFAULT_LIST_LIMIT, "offset": 0},
+                    deadline=deadline,
+                ),
+            )
         except TimeoutError:
             return 503, {"error": "subscription_store_timeout"}
         except (OSError, ValueError, RuntimeError):

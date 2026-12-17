@@ -331,24 +331,40 @@ def _cmd_cancel(
                 recovered: list[Any] = list(retired)
                 if not recovered:
                     # Retry recovery after lost master response or partial local cleanup:
-                    # locate the already-retired descriptor on master, but skip local identity
-                    # cancellation if a newer replacement incarnation with the same identity is
-                    # currently active upstream.
-                    listed = client.list_subscriptions({"include_retired": True})
-                    all_subs = [i for i in (listed.get("subscriptions") or []) if isinstance(i, dict)]
-                    active_keys = {
-                        _subscription_identity(item)
-                        for item in all_subs
-                        if item.get("state") == "active"
-                    }
-                    for item in all_subs:
-                        if (
-                            item.get("subscription_id") == args.subscription_id
-                            and item.get("state") != "active"
-                        ):
-                            if _subscription_identity(item) not in active_keys:
-                                recovered.append(item)
-                            break
+                    # query the exact retired descriptor (bounded O(1) lookup) and verify no
+                    # active replacement incarnation exists upstream for the same identity.
+                    exact = client.list_subscriptions({
+                        "subscription_id": args.subscription_id,
+                        "include_retired": True,
+                        "include_targets": False,
+                        "limit": 1,
+                    })
+                    found_item = next(
+                        (
+                            i for i in (exact.get("subscriptions") or [])
+                            if isinstance(i, dict)
+                            and i.get("subscription_id") == args.subscription_id
+                            and i.get("state") != "active"
+                        ),
+                        None,
+                    )
+                    if found_item is not None:
+                        target_id = _subscription_identity(found_item)
+                        active_same = client.list_subscriptions({
+                            "scope": found_item.get("scope"),
+                            "repo": found_item.get("repo"),
+                            "protocol": found_item.get("protocol"),
+                            "api_base": found_item.get("api_base") or "",
+                            "perspective": found_item.get("perspective"),
+                            "include_retired": False,
+                            "include_targets": False,
+                        })
+                        has_active_replacement = any(
+                            isinstance(s, dict) and _subscription_identity(s) == target_id
+                            for s in (active_same.get("subscriptions") or [])
+                        )
+                        if not has_active_replacement:
+                            recovered.append(found_item)
                 local_retired = _retire_matching_local(root, watch_request, recovered, args.subscription_id)
                 return _emit(
                     {

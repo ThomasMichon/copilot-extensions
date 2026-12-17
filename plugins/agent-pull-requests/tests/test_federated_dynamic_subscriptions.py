@@ -118,6 +118,8 @@ class _FakeFederatedMaster:
                         repo=v.get("repo"), protocol=v.get("protocol"),
                         api_base=v.get("api_base"), include_retired=bool(v.get("include_retired", False)),
                     )
+                    if v.get("subscription_id") is not None:
+                        subs = [s for s in subs if s.get("subscription_id") == v["subscription_id"]]
                     self._send(200, {
                         "protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
                         "namespace": owner.namespace,
