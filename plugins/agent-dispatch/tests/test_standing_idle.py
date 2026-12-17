@@ -6,12 +6,13 @@ from typing import Any
 
 import pytest
 
+from agent_dispatch import standing_idle
 from agent_dispatch.assignment_local_standing import LocalStandingRelationshipWriter
+from agent_dispatch.core_v2.models import BridgeAdapterError
 from agent_dispatch.overrides import StandingAttachmentSelector, set_standing_attachment_deny
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_common import Task
 from agent_dispatch.standing_idle import StandingIdleFence, set_idle_posture
-from agent_dispatch.standing_recovery_driver import _NativeOwner
 from tests.test_local_standing_admission import grant_recovery
 from tests.test_local_standing_admission import local as local
 from tests.test_standing_admission import admission as admission
@@ -33,12 +34,27 @@ def request(task: Task, fixture: SimpleNamespace, posture: str = "parked") -> di
 def observe_idle(
     fixture: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, fault: str = ""
 ) -> None:
-    qualify = _NativeOwner.qualify
+    def route() -> object:
+        if fault == "unknown":
+            raise BridgeAdapterError("no active local endpoint")
+        return SimpleNamespace(base_url="http://fixture.invalid")
 
     def observe(
-        owner: _NativeOwner, participant: dict[str, Any], *, automatic: bool
-    ) -> dict[str, Any]:
-        response = qualify(owner, participant, automatic=automatic)
+        method: str,
+        path: str,
+        **kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        assert method == "GET" and kwargs["retry_on_conn_refresh"] is False
+        if path == "/health":
+            return 200, {
+                "service": "agent-bridge",
+                "ready": True,
+                "draining": False,
+                "capabilities": {"retained_workspace_creation_writer_inspection": 1},
+            }
+        assert path == "/api/v1/sessions/original-bridge?worktree_writer=true"
+        relationship = fixture.queue.task_relationship(fixture.task.id)
+        participant = relationship["native_participant"]
         if fault == "hold-race":
             fixture.queue.set_hold(fixture.task.id, reason="operator hold", actor="operator")
         elif fault == "policy-race":
@@ -52,17 +68,31 @@ def observe_idle(
                 ),
                 reason="operator hold",
             )
-        return {
-            **response,
+        return 200, {
+            "session_id": "original-bridge",
+            "acp_session_id": fixture.head["session_id"],
+            "project": fixture.workspace.project,
+            "worktree_id": fixture.workspace.worktree,
+            "target_dir": fixture.workspace.path,
             "status": "idle",
             "at_rest": False,
             "quiescent": fault != "busy",
             "stopping": False,
             "target_type": "local",
             "pid": 42,
+            "worktree_writer_observation": {
+                "key_digest": participant["journal_key"],
+                "worktree_writer": participant["writer_requirement"],
+                "bridge_instance": {"installation_root": participant["bridge_installation"]},
+                "automatic_recovery_stopped": False,
+            },
         }
 
-    monkeypatch.setattr(_NativeOwner, "qualify", observe)
+    monkeypatch.setattr(
+        standing_idle,
+        "HttpKeyedBridgeClient",
+        lambda **_: SimpleNamespace(_connection=route, _request_json=observe),
+    )
 
 
 def test_idle_posture_is_durable_and_retains_the_exact_pairing(
@@ -124,6 +154,7 @@ def test_idle_park_fails_closed_without_losing_original_custody(
         local.record_head = local.head["session_id"]
     elif fault == "unknown":
         local.bridge_unavailable = True
+    bridge_calls = len([call for call in local.calls if call[0] == "selected-bridge"])
 
     with app(local.queue) as api:
         response = api.put(
@@ -132,6 +163,11 @@ def test_idle_park_fails_closed_without_losing_original_custody(
         assert response.status_code == 409, response.text
         if fault == "policy-race":
             assert "denied locally" in response.text
+        if fault == "unknown":
+            assert "already-running Bridge owner" in response.text
+            assert (
+                len([call for call in local.calls if call[0] == "selected-bridge"]) == bridge_calls
+            )
     current = local.queue.get(paired.id)
     assert current.standing_revision == paired.standing_revision
     assert current.standing_charter == paired.standing_charter

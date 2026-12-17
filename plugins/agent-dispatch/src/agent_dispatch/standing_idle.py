@@ -6,15 +6,17 @@ import sqlite3
 from contextlib import closing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 from .assignment_local_standing import LocalStandingRelationshipWriter
 from .assignment_workspace import AssignmentWorkspace
 from .config import overrides_path
+from .core_v2.bridge_adapter import HttpKeyedBridgeClient
+from .core_v2.models import BridgeAdapterError
 from .overrides import StandingAttachmentSelector, standing_attachment_admission
 from .queue_records import TaskError
 from .queue_standing_charters import _encoded
 from .queue_standing_recovery import _recovery, recovery_binding
-from .standing_recovery_driver import _NativeOwner
 
 if TYPE_CHECKING:
     from .queue import TaskQueue
@@ -42,6 +44,55 @@ class StandingIdleFence:
             raise TaskError(
                 "standing idle posture requires exact revision, generation and native head"
             )
+
+
+def _observe_native(participant: dict[str, Any]) -> dict[str, Any]:
+    sid = participant.get("bridge_session_id")
+    if not isinstance(sid, str) or not sid.strip():
+        raise TaskError("standing idle observation requires an exact Bridge session")
+    client = HttpKeyedBridgeClient(timeout_s=3.0)
+    try:
+        connection = client._connection()
+        _, health = client._request_json(
+            "GET",
+            "/health",
+            pinned_conn=connection,
+            retry_on_conn_refresh=False,
+        )
+        _, observed = client._request_json(
+            "GET",
+            f"/api/v1/sessions/{quote(sid, safe='')}?worktree_writer=true",
+            pinned_conn=connection,
+            retry_on_conn_refresh=False,
+        )
+    except (BridgeAdapterError, OSError, ValueError) as exc:
+        raise TaskError(
+            "standing idle observation requires an already-running Bridge owner"
+        ) from exc
+    capabilities = health.get("capabilities", {}) if isinstance(health, dict) else {}
+    writer = observed.get("worktree_writer_observation") if isinstance(observed, dict) else None
+    installation = writer.get("bridge_instance") if isinstance(writer, dict) else None
+    if not (
+        isinstance(health, dict)
+        and health.get("service") == "agent-bridge"
+        and health.get("ready") is True
+        and health.get("draining") is False
+        and isinstance(capabilities, dict)
+        and type(capabilities.get("retained_workspace_creation_writer_inspection")) is int
+        and capabilities["retained_workspace_creation_writer_inspection"] == 1
+        and isinstance(observed, dict)
+        and observed.get("session_id") == sid
+        and observed.get("acp_session_id") == participant.get("native_session_id")
+        and isinstance(writer, dict)
+        and writer.get("key_digest") == participant.get("journal_key")
+        and writer.get("worktree_writer") == participant.get("writer_requirement")
+        and isinstance(installation, dict)
+        and installation.get("installation_root") == participant.get("bridge_installation")
+    ):
+        raise TaskError(
+            "standing idle observation does not confirm its retained Bridge participant"
+        )
+    return observed
 
 
 def set_idle_posture(
@@ -85,13 +136,13 @@ def set_idle_posture(
         raise TaskError("standing idle posture requires the supported local native standing owner")
 
     head = binding["accepted_materialization"]["head"]
-    native = _NativeOwner(owner, retained["request"], admission=False)
+    writer = owner._writer(retained["request"], source_required=False)
     try:
         owner._source(task)
     except (OSError, ValueError) as exc:
         raise TaskError("standing idle declaration source is unconfirmed") from exc
-    native.writer._inspect_resident(workspace, retained["request"]["request_id"], head)
-    observed = native.qualify(retained["native_participant"], automatic=parked)
+    writer._inspect_resident(workspace, retained["request"]["request_id"], head)
+    observed = _observe_native(retained["native_participant"])
     if (
         observed.get("target_type") != "local"
         or observed.get("project") != workspace.project
@@ -103,6 +154,7 @@ def set_idle_posture(
         observed.get("status") == "idle"
         and observed.get("quiescent") is True
         and observed.get("stopping") is False
+        and observed["worktree_writer_observation"].get("automatic_recovery_stopped") is False
         and type(observed.get("pid")) is int
         and observed["pid"] > 0
     ):
