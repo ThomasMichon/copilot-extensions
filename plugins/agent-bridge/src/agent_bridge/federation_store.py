@@ -527,24 +527,22 @@ class FederationHubStore:
                 if spoke is None or spoke.epoch != frame.epoch:
                     return None
                 self._seen_session_seqs[dedup_key] = frame.seq
-                if frame.session_id in spoke.sessions:
+                sess_row = spoke.sessions.get(frame.session_id)
+                if sess_row is not None:
                     spoke.session_cursors[frame.session_id] = max(
                         spoke.session_cursors.get(frame.session_id, 0), frame.seq
                     )
                 else:
                     self._retire_session_stream_locked(frame.spoke_id, frame.session_id)
+                wt_id = (sess_row or {}).get("worktree_id") or ((sess_row or {}).get("target") or {}).get("worktree_id")
 
-            self._emit_fleet(
-                "session_event",
-                {
-                    "spoke_id": frame.spoke_id,
-                    "epoch": frame.epoch,
-                    "session_id": frame.session_id,
-                    "hub_event_id": sse_event.id,
-                    "event": frame.event,
-                    "data": payload,
-                },
-            )
+            fleet_payload: dict[str, Any] = {
+                "spoke_id": frame.spoke_id, "epoch": frame.epoch, "session_id": frame.session_id,
+                "hub_event_id": sse_event.id, "event": frame.event, "data": payload,
+            }
+            if wt_id:
+                fleet_payload["worktree_id"] = wt_id
+            self._emit_fleet("session_event", fleet_payload)
             return sse_event
 
     def ingest_live_event(

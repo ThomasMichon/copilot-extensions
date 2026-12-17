@@ -441,7 +441,7 @@ def test_http_hello_invalidates_prior_epoch_rpc_and_paging_translates_before_cur
                 SnapshotFrame(
                     spoke_id="spoke-a",
                     epoch="ep-1",
-                    sessions=[{"session_id": "sess-1", "status": "idle"}],
+                    sessions=[{"session_id": "sess-1", "status": "idle", "continuity_id": "log-1"}],
                 ).model_dump_json()
             )
             # Ingest spoke seq 101 and 102 (assigned hub SSE IDs 1 and 2)
@@ -495,11 +495,11 @@ def test_http_hello_invalidates_prior_epoch_rpc_and_paging_translates_before_cur
             # Stale continuity_id on initial SSE stream attachment emits cursor_invalidated
             with client.stream(
                 "GET",
-                "/api/v1/sessions/sess-1/events?after=100&continuity_id=ep-old",
+                "/api/v1/sessions/sess-1/events?after=100&continuity_id=log-old",
                 headers=caller_hdrs,
             ) as stale_stream:
                 assert stale_stream.status_code == 200
-                assert stale_stream.headers.get("x-agent-bridge-continuity") == "ep-1"
+                assert stale_stream.headers.get("x-agent-bridge-continuity") == "log-1"
                 stale_text = "".join(stale_stream.iter_text())
             assert "event: bridge_control" in stale_text
             assert "cursor_invalidated" in stale_text
@@ -829,3 +829,89 @@ def test_http_heartbeat_sse_envelope_gap_detection_and_same_epoch_replace() -> N
                 assert ctrl_results[0][1]["detail"]["code"] == "cursor_invalidated"
                 assert ctrl_results[1][0] == 409
                 assert ctrl_results[1][1]["detail"]["code"] == "cursor_mismatch"
+
+
+def test_keyed_creation_repeated_query_worktree_ref_and_filtered_fleet_session_events() -> None:
+    """Cover workspace-creations, repeated query params, /sessions/<wt>/result, and worktree-filtered fleet streams."""
+    app = create_hub_app(_make_hub_config())
+    caller_hdrs = build_federation_auth_headers("caller-tok-123")
+    spoke_hdrs = build_federation_auth_headers("spoke-a-tok")
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/v1/federation/ws", headers=spoke_hdrs) as ws:
+            ws.send_text(HelloFrame(spoke_id="spoke-a", epoch="ep-1").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "hello_ack"
+            ws.send_text(
+                SnapshotFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    agents=[{"name": "alpha", "project": "p1"}],
+                    worktrees=[{"id": "wt-9", "agent": "alpha", "path": "/repo/wt-9"}],
+                    # Ordinary SessionInfo without synthetic continuity_id
+                    sessions=[{"session_id": "sess-9", "worktree_id": "wt-9", "status": "idle"}],
+                ).model_dump_json()
+            )
+            ws.send_text(
+                SessionEventFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    session_id="sess-9",
+                    seq=1,
+                    event="agent_message",
+                    data={"content": "hello"},
+                ).model_dump_json()
+            )
+            ws.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "pong"
+
+            # Worktree-filtered fleet WS receives managed session_event carrying worktree_id=wt-9
+            with client.websocket_connect(
+                "/api/v1/federation/stream?worktree_id=wt-9", headers=caller_hdrs
+            ) as fleet_ws:
+                msg = json.loads(fleet_ws.receive_text())
+                assert msg["event"] == "session_event"
+                assert msg["data"]["session_id"] == "sess-9"
+                assert msg["data"]["worktree_id"] == "wt-9"
+
+            # Keyed workspace-creations, repeated query params on attention, and /sessions/<wt>/result fallback
+            rpc_out: list[tuple[int, Any]] = []
+
+            def _run_rpcs() -> None:
+                r1 = client.post(
+                    "/api/v1/sessions/workspace-creations",
+                    headers=caller_hdrs,
+                    json={"agent": "alpha", "creation_key": "k-1"},
+                )
+                rpc_out.append((r1.status_code, r1.json()))
+                r2 = client.get(
+                    "/api/v1/sessions/wt-9/attention?reason=permission&reason=turn_end",
+                    headers=caller_hdrs,
+                )
+                rpc_out.append((r2.status_code, r2.json()))
+                r3 = client.get(
+                    "/api/v1/sessions/wt-9/result",
+                    headers=caller_hdrs,
+                )
+                rpc_out.append((r3.status_code, r3.json()))
+
+            t = threading.Thread(target=_run_rpcs)
+            t.start()
+            for _ in range(3):
+                req = json.loads(ws.receive_text())
+                ws.send_text(
+                    RpcResponseFrame(
+                        rpc_id=req["rpc_id"],
+                        status_code=200,
+                        body={"path": req["path"], "query": req["query"]},
+                    ).model_dump_json()
+                )
+            t.join(timeout=5.0)
+            assert rpc_out[0] == (200, {"path": "/api/v1/sessions/workspace-creations", "query": {}})
+            assert rpc_out[1] == (
+                200,
+                {
+                    "path": "/api/v1/sessions/wt-9/attention",
+                    "query": {"reason": ["permission", "turn_end"]},
+                },
+            )
+            assert rpc_out[2] == (200, {"path": "/api/v1/sessions/wt-9/result", "query": {}})

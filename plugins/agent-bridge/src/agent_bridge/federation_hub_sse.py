@@ -66,6 +66,7 @@ async def sse_from_log(
     signal_gaps: bool = False,
     expected_continuity_id: str | None = None,
     get_continuity_id: Callable[[], str | None] | None = None,
+    get_spoke_epoch: Callable[[], str | None] | None = None,
 ) -> AsyncIterator[str]:
     if expected_continuity_id is not None and get_continuity_id is not None:
         live_continuity = get_continuity_id()
@@ -84,6 +85,7 @@ async def sse_from_log(
     internal_cursor = 0 if use_spoke_seq else start
     wire_cursor = start
     current_log: EventLog | None = None
+    attached_epoch = get_spoke_epoch() if get_spoke_epoch is not None else None
     wait_without_log = 0.0
     gap_checked = False
     while not is_shutting_down(app):
@@ -99,7 +101,30 @@ async def sse_from_log(
                 yield ": heartbeat\n\n"
             continue
         wait_without_log = 0.0
-        if current_log is not None and event_log is not current_log:
+        if current_log is None:
+            if expected_continuity_id is not None and get_continuity_id is not None:
+                live_continuity = get_continuity_id()
+                if live_continuity is not None and live_continuity != expected_continuity_id:
+                    yield control_sse(
+                        "cursor_invalidated",
+                        "federated event log continuity changed before first event",
+                        prior_continuity_id=expected_continuity_id,
+                        continuity_id=live_continuity,
+                    )
+                    return
+            if get_spoke_epoch is not None:
+                now_epoch = get_spoke_epoch()
+                if attached_epoch is not None and now_epoch is not None and now_epoch != attached_epoch:
+                    yield control_sse(
+                        "cursor_invalidated",
+                        "federated spoke restarted before first event",
+                        continuity_id=get_continuity_id() if get_continuity_id is not None else None,
+                    )
+                    attached_epoch = now_epoch
+                    internal_cursor = 0
+                    wire_cursor = 0
+                    gap_checked = False
+        elif event_log is not current_log:
             # Spoke restarted under a new epoch and replaced the EventLog;
             # notify viewers and reset cursor so replacement events are not skipped.
             yield control_sse(
@@ -107,6 +132,8 @@ async def sse_from_log(
                 "federated event log replaced after spoke epoch change",
                 continuity_id=get_continuity_id() if get_continuity_id is not None else None,
             )
+            if get_spoke_epoch is not None:
+                attached_epoch = get_spoke_epoch()
             internal_cursor = 0
             wire_cursor = 0
             gap_checked = False

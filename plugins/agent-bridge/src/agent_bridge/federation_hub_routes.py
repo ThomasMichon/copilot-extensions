@@ -92,7 +92,19 @@ def _rpc_response_to_http(rpc_resp: RpcResponseFrame) -> Response:
 
 
 def _forward_query(request: Request) -> dict[str, Any]:
-    return {k: v for k, v in request.query_params.items() if k != "spoke_id"}
+    out: dict[str, Any] = {}
+    for k, v in request.query_params.multi_items():
+        if k == "spoke_id":
+            continue
+        if k in out:
+            existing = out[k]
+            if isinstance(existing, list):
+                existing.append(v)
+            else:
+                out[k] = [existing, v]
+        else:
+            out[k] = v
+    return out
 
 
 async def _forward_rpc(
@@ -381,6 +393,7 @@ def _session_continuity_id(
     *,
     live: bool = False,
 ) -> str | None:
+    """Return authoritative per-log continuity_id if present (never spoke epoch)."""
     row = (
         store.get_live_session(session_id, spoke_id=owner)
         if live
@@ -390,7 +403,7 @@ def _session_continuity_id(
         cid = row.get("continuity_id")
         if isinstance(cid, str) and cid:
             return cid
-    return _spoke_epoch(store, owner)
+    return None
 
 
 async def _dispatch_cursor_rpc(
@@ -470,6 +483,7 @@ async def session_events(
     raw_last_id = request.headers.get("Last-Event-ID", "").strip()
     requested_after = after if after is not None else (int(raw_last_id) if raw_last_id.isdigit() else None)
     effective_continuity = continuity_id
+    spoke_cursor_continuity: str | None = None
     if controlled:
         cursor_resp = await _dispatch_cursor_rpc(
             request, owner, "GET", session_id, query={"caller_id": caller_id}
@@ -489,6 +503,8 @@ async def session_events(
                 },
             )
         current_cid = cstate.get("continuity_id")
+        if isinstance(current_cid, str) and current_cid:
+            spoke_cursor_continuity = current_cid
         if continuity_id is not None and continuity_id != current_cid:
             raise HTTPException(
                 status_code=409,
@@ -538,8 +554,8 @@ async def session_events(
             reg_resp = await _dispatch_cursor_rpc(request, owner, "POST", session_id, body=reg_body)
             if reg_resp.status_code >= 400:
                 return JSONResponse(status_code=reg_resp.status_code, content=reg_resp.body)
-        if effective_continuity is None and isinstance(current_cid, str) and current_cid:
-            effective_continuity = current_cid
+        if effective_continuity is None and spoke_cursor_continuity:
+            effective_continuity = spoke_cursor_continuity
     elif caller_id and not transient and requested_after is None:
         cursor_resp = await _dispatch_cursor_rpc(
             request, owner, "GET", session_id, query={"caller_id": caller_id}
@@ -547,9 +563,10 @@ async def session_events(
         if cursor_resp.status_code == 200 and isinstance(cursor_resp.body, dict):
             acked = cursor_resp.body.get("last_acked_id")
             start = acked if isinstance(acked, int) and acked >= 0 else 0
-            if effective_continuity is None:
-                c_cid = cursor_resp.body.get("continuity_id")
-                if isinstance(c_cid, str) and c_cid:
+            c_cid = cursor_resp.body.get("continuity_id")
+            if isinstance(c_cid, str) and c_cid:
+                spoke_cursor_continuity = c_cid
+                if effective_continuity is None:
                     effective_continuity = c_cid
         elif cursor_resp.status_code == 404:
             start = 0
@@ -557,7 +574,7 @@ async def session_events(
             return JSONResponse(status_code=cursor_resp.status_code, content=cursor_resp.body)
     else:
         start = _parse_after(request, after)
-    live_continuity = _session_continuity_id(store, session_id, owner, live=False)
+    live_continuity = _session_continuity_id(store, session_id, owner, live=False) or spoke_cursor_continuity
     headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     if live_continuity:
         headers["X-Agent-Bridge-Continuity"] = live_continuity
@@ -570,9 +587,11 @@ async def session_events(
             use_spoke_seq=True,
             signal_gaps=controlled,
             expected_continuity_id=effective_continuity,
-            get_continuity_id=lambda: _session_continuity_id(
-                store, session_id, owner, live=False
+            get_continuity_id=lambda: (
+                _session_continuity_id(store, session_id, owner, live=False)
+                or spoke_cursor_continuity
             ),
+            get_spoke_epoch=lambda: _spoke_epoch(store, owner),
         ),
         media_type="text/event-stream",
         headers=headers,
@@ -647,6 +666,7 @@ async def live_session_events(
             get_continuity_id=lambda: _session_continuity_id(
                 store, session_id, owner, live=True
             ),
+            get_spoke_epoch=lambda: _spoke_epoch(store, owner),
         ),
         media_type="text/event-stream",
         headers=headers,
@@ -656,7 +676,13 @@ async def live_session_events(
 # -- Interactive RPC-routed caller operations --------------------------------
 
 
+_REF_TAKING_SESSION_SUBPATHS = frozenset(
+    {"result", "result/detail", "attention", "attention/current"}
+)
+
+
 @router.post("/api/v1/sessions")
+@router.post("/api/v1/sessions/workspace-creations")
 async def create_session(request: Request, spoke_id: str | None = None) -> Response:
     _require_caller_auth(request)
     body = await _json_body_optional(request)
@@ -688,11 +714,16 @@ async def create_session(request: Request, spoke_id: str | None = None) -> Respo
                     forward_body["agent"] = agent_name[len(target_spoke) + 1 :]
     if not target_spoke:
         raise HTTPException(status_code=404, detail="No owning spoke found for target agent")
+    forward_path = (
+        "/api/v1/sessions/workspace-creations"
+        if request.url.path.rstrip("/").endswith("/workspace-creations")
+        else "/api/v1/sessions"
+    )
     return await _forward_rpc(
         request,
         target_spoke,
         "POST",
-        "/api/v1/sessions",
+        forward_path,
         query=_forward_query(request),
         body=forward_body,
     )
@@ -739,7 +770,10 @@ async def proxy_session_subroute(
         if request.method != "POST":
             raise HTTPException(status_code=405, detail="Permission answers require POST")
         return await answer_permission(session_id, request, spoke_id=spoke_id)
-    owner = spoke_id or _hub_store(request.app).resolve_spoke_for_session(session_id)
+    store = _hub_store(request.app)
+    owner = spoke_id or store.resolve_spoke_for_session(session_id)
+    if owner is None and normalized in _REF_TAKING_SESSION_SUBPATHS:
+        owner = store.resolve_spoke_for_worktree(session_id)
     if owner is None:
         raise HTTPException(status_code=404, detail="Session not found")
     body = await _json_body_optional(request) if request.method in {"POST", "PUT", "PATCH"} else None
