@@ -174,6 +174,7 @@ class DynamicSubscription:
     state: State = "active"
     retired_at: float | None = None
     last_snapshot: dict[str, Any] | None = None
+    master_subscription_id: str = ""
 
     def identity_key(self) -> tuple[str, str, int, str, str, str, str]:
         return (
@@ -214,7 +215,7 @@ class DynamicSubscription:
         return True
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "subscription_id": self.subscription_id,
             "scope": self.scope,
             "repo": self.repo,
@@ -235,6 +236,9 @@ class DynamicSubscription:
             "retired_at": self.retired_at,
             "last_snapshot": copy.deepcopy(self.last_snapshot),
         }
+        if self.master_subscription_id:
+            out["master_subscription_id"] = self.master_subscription_id
+        return out
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> DynamicSubscription:
@@ -300,6 +304,9 @@ class DynamicSubscription:
         last_snap = raw.get("last_snapshot")
         if last_snap is not None and not isinstance(last_snap, dict):
             raise ValueError("invalid last_snapshot")
+        raw_master_id = raw.get("master_subscription_id", "")
+        if not isinstance(raw_master_id, str):
+            raise ValueError("invalid master_subscription_id")
         return cls(
             subscription_id=sub_id.strip(),
             scope=scope,
@@ -320,6 +327,7 @@ class DynamicSubscription:
             state=state,
             retired_at=retired_at,
             last_snapshot=copy.deepcopy(last_snap) if last_snap is not None else None,
+            master_subscription_id=raw_master_id.strip(),
         )
 
 
@@ -341,12 +349,37 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+_LOCK_DEADLINE = threading.local()
+
+
+@contextmanager
+def subscription_lock_deadline(deadline: float | None) -> Iterator[None]:
+    """Bind a monotonic request deadline to in-process and file-lock waits on the current thread."""
+    prev = getattr(_LOCK_DEADLINE, "value", None)
+    _LOCK_DEADLINE.value = deadline
+    try:
+        yield
+    finally:
+        _LOCK_DEADLINE.value = prev
+
+
+def _remaining_lock_budget(default: float = 5.0) -> float:
+    deadline = getattr(_LOCK_DEADLINE, "value", None)
+    if deadline is None:
+        return default
+    remaining = float(deadline) - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("dynamic subscription request deadline expired")
+    return min(default, remaining)
+
+
 @contextmanager
 def _interprocess_lock(lock_path: Path, *, timeout: float = 5.0) -> Iterator[None]:
     """Cross-platform inter-process lock guarding read-modify-write ledger updates."""
+    effective_timeout = _remaining_lock_budget(timeout)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + effective_timeout
     locked = False
     try:
         while True:
@@ -414,10 +447,24 @@ class DynamicSubscriptionStore:
         return self._state_root / f"{STATE_FILENAME}.lock"
 
     @contextmanager
+    def _acquire_store_lock(self) -> Iterator[None]:
+        deadline = getattr(_LOCK_DEADLINE, "value", None)
+        if deadline is not None:
+            remaining = float(deadline) - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise TimeoutError("dynamic subscription store lock timed out")
+        else:
+            self._lock.acquire()
+        try:
+            yield
+        finally:
+            self._lock.release()
+
+    @contextmanager
     def _transaction(self) -> Iterator[None]:
         """Serialize in-process and cross-process mutations with reload and rollback on failure."""
         lock_path = self._lock_path() if self._persist else None
-        with self._lock:
+        with self._acquire_store_lock():
             if lock_path is not None:
                 with _interprocess_lock(lock_path):
                     self._load_locked()
@@ -546,6 +593,7 @@ class DynamicSubscriptionStore:
         max_staleness_seconds: int = DEFAULT_PR_MAX_STALENESS_SECONDS,
         ttl_seconds: int = DEFAULT_REPO_TTL_SECONDS,
         now: float | None = None,
+        subscription_id: str | None = None,
     ) -> dict[str, Any]:
         """Idempotently enroll or refresh a dynamic subscription."""
         validated_scope = _validate_scope(scope)
@@ -601,15 +649,35 @@ class DynamicSubscriptionStore:
             effective_sub_id,
         )
 
+        validated_sub_id: str | None = None
+        if subscription_id is not None:
+            cleaned_id = subscription_id.strip()
+            if not cleaned_id or len(cleaned_id) > 128 or not cleaned_id.isascii() or not cleaned_id.isprintable():
+                raise ValueError(f"invalid subscription_id: {subscription_id!r}")
+            validated_sub_id = cleaned_id
+
         with self._transaction():
             self._sweep_locked(ts)
             for existing in self._subscriptions.values():
                 if existing.state == "active" and existing.identity_key() == target_key:
+                    if (
+                        validated_sub_id is not None
+                        and existing.master_subscription_id
+                        and existing.master_subscription_id != validated_sub_id
+                    ):
+                        # Upstream retired the prior incarnation and issued a replacement ID;
+                        # retire the stale local mirror so retrying cancel on the old ID cannot
+                        # redirect to the replacement.
+                        existing.state = "cancelled"
+                        existing.retired_at = ts
+                        break
                     existing.protocol = validated_proto
                     existing.api_base = norm_api
                     existing.last_accessed_at = ts
                     existing.idle_ttl_seconds = validated_idle
                     existing.max_staleness_seconds = validated_stale
+                    if validated_sub_id is not None:
+                        existing.master_subscription_id = validated_sub_id
                     if validated_scope == "repo":
                         existing.filter_intent = clean_filter
                         existing.filter_revision = filter_rev
@@ -622,8 +690,16 @@ class DynamicSubscriptionStore:
                 raise RuntimeError(
                     f"active dynamic subscription limit reached ({MAX_ACTIVE_SUBSCRIPTIONS})"
                 )
+            if validated_sub_id is not None:
+                chosen_id = (
+                    uuid.uuid4().hex
+                    if (validated_sub_id in self._subscriptions and self._subscriptions[validated_sub_id].state == "active")
+                    else validated_sub_id
+                )
+            else:
+                chosen_id = uuid.uuid4().hex
             sub = DynamicSubscription(
-                subscription_id=uuid.uuid4().hex,
+                subscription_id=chosen_id,
                 scope=validated_scope,
                 repo=validated_repo,
                 number=number,
@@ -639,6 +715,7 @@ class DynamicSubscriptionStore:
                 last_accessed_at=ts,
                 last_activity_at=ts,
                 expires_at=expires_at,
+                master_subscription_id=validated_sub_id or "",
             )
             self._subscriptions[sub.subscription_id] = sub
             self._save_locked()
@@ -827,7 +904,7 @@ class DynamicSubscriptionStore:
         ts = time.time() if now is None else float(now)
         repo_cf = repo.casefold() if repo else None
         norm_api = _normalize_api_base(api_base) if api_base is not None else None
-        with self._lock:
+        with self._acquire_store_lock():
             out: list[dict[str, Any]] = []
             for sub in sorted(self._subscriptions.values(), key=lambda s: s.created_at):
                 active = sub.is_active_at(ts)
@@ -854,7 +931,7 @@ class DynamicSubscriptionStore:
         ts = time.time() if now is None else float(now)
         seen: set[tuple[str, int, str, str]] = set()
         out: list[tuple[str, int, Protocol, str]] = []
-        with self._lock:
+        with self._acquire_store_lock():
             for sub in self._subscriptions.values():
                 if not sub.is_active_at(ts) or sub.number is None:
                     continue
@@ -869,7 +946,7 @@ class DynamicSubscriptionStore:
         """Read-only deduplicated active whole-repo demand grouped by provider binding."""
         ts = time.time() if now is None else float(now)
         grouped: dict[tuple[str, str, str], dict[str, Any]] = {}
-        with self._lock:
+        with self._acquire_store_lock():
             for sub in self._subscriptions.values():
                 if not sub.is_active_at(ts):
                     continue

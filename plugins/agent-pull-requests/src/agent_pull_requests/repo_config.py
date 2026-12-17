@@ -78,6 +78,7 @@ class ResolvedRepoConfig:
     project: str = ""
     anchor: Path | None = None
     source: str = "inferred"
+    binding_concrete: bool = False
 
     def subscription_descriptor(self) -> dict[str, Any]:
         """Secret-free descriptor persisted alongside dynamic subscriptions."""
@@ -837,6 +838,12 @@ def resolve_repo_config(
         remote_for_inference, gitea_hosts=gitea_hosts,
     )
 
+    concrete_protocol = (
+        explicit_proto
+        or normalize_protocol(merged_pr.get("provider"))
+        or inferred_proto
+        or (checkout_proto if checkout_matches_target else None)
+    )
     configured_protocol = (
         normalize_protocol(merged_pr.get("provider"))
         or inferred_proto
@@ -850,6 +857,7 @@ def resolve_repo_config(
     )
     resolved_protocol = explicit_proto or configured_protocol
     resolved_api = _validate_api_base(explicit_api) if explicit_api else configured_api
+    binding_concrete = bool(concrete_protocol is not None or explicit_api or configured_api)
     # Never carry configured forge credentials across an explicit protocol or endpoint override.
     override_mismatches_binding = (
         (explicit_proto is not None and explicit_proto != configured_protocol)
@@ -953,4 +961,5 @@ def resolve_repo_config(
         project=matched_project,
         anchor=anchor,
         source=source,
+        binding_concrete=binding_concrete,
     )

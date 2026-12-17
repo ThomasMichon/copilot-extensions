@@ -30,6 +30,14 @@ from urllib.parse import urlsplit
 
 from agent_procutil import no_window_kwargs
 
+from .dynamic_subscriptions_federation import (
+    DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
+    supports_advertisement,
+    validate_ensure_request,
+    validate_list_request,
+    validate_observe_request,
+    validate_retire_request,
+)
 from .repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
 from .watch_contract import PRSnapshot
 
@@ -434,6 +442,8 @@ class MasterClient:
         self._discovered_at: float | None = None
         self._known_covered: set[str] = set(config.targets.keys())
         self._bindings: dict[str, _TargetBinding] = {}
+        self._namespace: str | None = None
+        self._dynamic_subscriptions_supported: bool | None = None
         self._auth_lock = threading.Lock()
         self._cached_auth: str | None = None
         self._auth_expires_at: float = 0.0
@@ -613,6 +623,10 @@ class MasterClient:
                 or not _REPO_RE.fullmatch(identity["repo"])
             ):
                 raise MasterUnavailableError("master_response_invalid", "invalid repository entry")
+        self._namespace = payload["namespace"]
+        self._dynamic_subscriptions_supported = supports_advertisement(
+            payload.get("dynamic_subscriptions"),
+        )
         return payload
 
     def health(self) -> dict[str, Any]:
@@ -770,6 +784,64 @@ class MasterClient:
 
     def cancel(self, target: str, payload: dict[str, Any]) -> dict[str, Any]:
         return self._repository_operation(target, "cancel", payload)
+
+    def _ensure_master_metadata(self) -> tuple[str, bool]:
+        now = self._monotonic()
+        stale = (
+            self._namespace is None
+            or self._dynamic_subscriptions_supported is None
+            or self._discovered_at is None
+            or now - self._discovered_at >= self.config.discovery_ttl_seconds
+        )
+        if stale:
+            self._refresh_discovery()
+        return str(self._namespace or ""), bool(self._dynamic_subscriptions_supported)
+
+    def supports_dynamic_subscriptions(self) -> bool:
+        """Return True iff the upstream master advertises ``/v1/subscriptions``."""
+        _, supported = self._ensure_master_metadata()
+        return supported
+
+    def _subscription_operation(
+        self, operation: str, validated_request: dict[str, Any],
+    ) -> dict[str, Any]:
+        namespace, supported = self._ensure_master_metadata()
+        if not supported:
+            raise MasterUnavailableError(
+                "master_dynamic_subscriptions_unsupported",
+                "configured master does not advertise dynamic-subscriptions/v1",
+            )
+        envelope = {
+            "protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
+            "namespace": namespace,
+            "request": validated_request,
+        }
+        response = self._exchange("POST", f"/v1/subscriptions/{operation}", envelope)
+        if (
+            response.get("protocol") != DYNAMIC_SUBSCRIPTIONS_PROTOCOL
+            or response.get("namespace") != namespace
+            or not isinstance(response.get("result"), dict)
+        ):
+            raise MasterUnavailableError(
+                "master_response_invalid", f"invalid subscriptions/{operation} response envelope",
+            )
+        return dict(response["result"])
+
+    def ensure_subscription(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Enroll or refresh a ``temp``, ``pr``, or whole-repo ``repo`` subscription upstream."""
+        return self._subscription_operation("ensure", validate_ensure_request(payload))
+
+    def retire_subscription(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Retire a dynamic subscription by ID or ``(repo, number)`` upstream."""
+        return self._subscription_operation("retire", validate_retire_request(payload))
+
+    def list_subscriptions(self, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+        """List dynamic subscriptions registered on the upstream master."""
+        return self._subscription_operation("list", validate_list_request(payload))
+
+    def observe_subscription(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Record an observed PR snapshot upstream to refresh activity or retire terminal PRs."""
+        return self._subscription_operation("observe", validate_observe_request(payload))
 
     def fetch_pr(
         self, repo: str, number: int, *, expected_provider: str | None = None,

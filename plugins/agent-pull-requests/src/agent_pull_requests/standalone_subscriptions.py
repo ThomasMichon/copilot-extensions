@@ -9,6 +9,7 @@ one-off invocations and never falling back to ``agent-worktrees``).
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +35,21 @@ def resolve_state_root(invocation: Any = None, explicit: Path | None = None) -> 
     return installation_state_root(invocation) or state_dir()
 
 
+def daemon_recorded_master_id(resp: Any, master_sub_id: str | None) -> bool:
+    """Return True iff daemon response succeeded and recorded ``master_sub_id`` when provided."""
+    if not isinstance(resp, dict) or resp.get("error"):
+        return False
+    if master_sub_id is None:
+        return True
+    sub = resp.get("subscription")
+    if not isinstance(sub, dict):
+        return False
+    return (
+        sub.get("subscription_id") == master_sub_id
+        or sub.get("master_subscription_id") == master_sub_id
+    )
+
+
 def _try_daemon(
     watch_request: WatchRequest | None,
     kind: str,
@@ -48,6 +64,46 @@ def _try_daemon(
     if isinstance(resp, dict) and resp.get("ok") is True and not resp.get("error"):
         return resp
     return None
+
+
+def _try_master_subscription(
+    operation: str,
+    payload: dict[str, Any],
+    *,
+    state_root: Path,
+    master_config: str | Path | None = None,
+    master_client: Any = None,
+) -> tuple[bool, dict[str, Any] | None, str]:
+    """Push dynamic subscription intent upstream when a federated master is configured.
+
+    Returns ``(federated, master_result, error_detail)``. When no ``master.json`` is
+    configured, returns ``(False, None, "")`` with zero network I/O so standalone
+    behavior is completely unchanged.
+    """
+    from .master_cli import resolve_client
+    from .master_federation import MasterUnavailableError
+
+    if master_client is not None:
+        client = master_client
+    else:
+        try:
+            client = resolve_client(explicit=master_config, state_root=state_root)
+        except (ValueError, OSError) as exc:
+            return False, None, str(exc)
+    if client is None:
+        return False, None, ""
+    try:
+        if not client.supports_dynamic_subscriptions():
+            return False, None, ""
+        if operation == "ensure":
+            return True, client.ensure_subscription(payload), ""
+        if operation == "retire":
+            return True, client.retire_subscription(payload), ""
+        if operation == "observe":
+            return True, client.observe_subscription(payload), ""
+    except (MasterUnavailableError, ValueError, OSError) as exc:
+        return False, None, str(exc)
+    return False, None, ""
 
 
 def _has_active_pr_subscription(
@@ -83,6 +139,8 @@ def ensure_subscription_for_verb(
     subscriber_id: str = "",
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
+    master_config: str | Path | None = None,
+    master_client: Any = None,
 ) -> dict[str, Any]:
     """Ensure a dynamic subscription is recorded via WatchDaemon (if up) or local store."""
     eff_perspective: Perspective = perspective or config.perspective
@@ -99,22 +157,45 @@ def ensure_subscription_for_verb(
         "idle_ttl_seconds": DEFAULT_TEMP_IDLE_TTL_SECONDS,
         "max_staleness_seconds": DEFAULT_PR_MAX_STALENESS_SECONDS,
     }
-    daemon_resp = _try_daemon(watch_request, "ensure_subscription", payload)
-    if daemon_resp is not None:
-        return daemon_resp
-    store = DynamicSubscriptionStore(state_root=root, persist=True)
-    result = store.ensure(
-        scope=scope,
-        repo=repo,
-        protocol=config.protocol,
-        perspective=eff_perspective,
-        number=number,
-        api_base=norm_api,
-        subscriber_id=subscriber_id,
-        idle_ttl_seconds=DEFAULT_TEMP_IDLE_TTL_SECONDS,
-        max_staleness_seconds=DEFAULT_PR_MAX_STALENESS_SECONDS,
+    federated, master_res, fed_err = _try_master_subscription(
+        "ensure", payload, state_root=root, master_config=master_config, master_client=master_client,
     )
-    return {"ok": True, **result}
+    master_sub = master_res.get("subscription") if (federated and isinstance(master_res, dict)) else None
+    master_sub_id = (
+        str(master_sub["subscription_id"])
+        if isinstance(master_sub, dict) and isinstance(master_sub.get("subscription_id"), str) and master_sub["subscription_id"]
+        else None
+    )
+    local_payload = {**payload, **({"subscription_id": master_sub_id} if master_sub_id else {})}
+    daemon_resp = _try_daemon(watch_request, "ensure_subscription", local_payload)
+    if daemon_resp is not None and daemon_recorded_master_id(daemon_resp, master_sub_id):
+        local_resp = dict(daemon_resp)
+    else:
+        store = DynamicSubscriptionStore(state_root=root, persist=True)
+        result = store.ensure(
+            scope=scope,
+            repo=repo,
+            protocol=config.protocol,
+            perspective=eff_perspective,
+            number=number,
+            api_base=norm_api,
+            subscriber_id=subscriber_id,
+            idle_ttl_seconds=DEFAULT_TEMP_IDLE_TTL_SECONDS,
+            max_staleness_seconds=DEFAULT_PR_MAX_STALENESS_SECONDS,
+            subscription_id=master_sub_id,
+        )
+        local_resp = {"ok": True, **result}
+    if federated and master_res is not None:
+        local_resp["federated"] = True
+        local_resp["master_subscription"] = master_sub
+        if isinstance(master_sub, dict):
+            # Expose the authoritative upstream subscription descriptor/ID to callers
+            # (create/ready/nudge) so subsequent federated cancellations use the master ID.
+            local_resp["subscription"] = dict(master_sub)
+    elif fed_err:
+        local_resp["federated"] = False
+        local_resp["federation_error"] = fed_err
+    return local_resp
 
 
 def enroll_for_read(
@@ -125,13 +206,16 @@ def enroll_for_read(
     perspective: Perspective | None = None,
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
+    master_config: str | Path | None = None,
+    master_client: Any = None,
 ) -> dict[str, Any]:
     """Enroll subscription intent for a read/one-off command.
 
     - Reviewer-perspective single-PR reads enroll a lifetime ``scope="pr"``
       (``perspective="reviewer"``) subscription until merge/close/abandon.
     - Other one-off reads (repo-level or PR-level) enroll/refresh a ``scope="temp"``
-      subscription (while preserving any already-active ``scope="pr"`` lifetime subscription).
+      subscription (while preserving and syncing any already-active ``scope="pr"``
+      lifetime subscription upstream).
     """
     eff_perspective: Perspective = perspective or config.perspective
     if number is not None and eff_perspective == "reviewer":
@@ -143,13 +227,57 @@ def enroll_for_read(
             perspective="reviewer",
             watch_request=watch_request,
             state_root=state_root,
+            master_config=master_config,
+            master_client=master_client,
         )
     if number is not None:
         root = resolve_state_root(explicit=state_root)
         store = DynamicSubscriptionStore(state_root=root, persist=True)
         existing_pr = _has_active_pr_subscription(store, repo=repo, number=number, config=config)
         if existing_pr is not None:
-            return {"ok": True, "created": False, "subscription": existing_pr}
+            sync_payload: dict[str, Any] = {
+                "scope": "pr",
+                "repo": str(existing_pr.get("repo") or repo),
+                "number": number,
+                "protocol": str(existing_pr.get("protocol") or config.protocol),
+                "perspective": str(existing_pr.get("perspective") or eff_perspective),
+                "api_base": str(existing_pr.get("api_base") or _normalize_api_base(config.api_base)),
+                "subscriber_id": str(existing_pr.get("subscriber_id") or ""),
+                "idle_ttl_seconds": int(existing_pr.get("idle_ttl_seconds") or DEFAULT_TEMP_IDLE_TTL_SECONDS),
+                "max_staleness_seconds": int(existing_pr.get("max_staleness_seconds") or DEFAULT_PR_MAX_STALENESS_SECONDS),
+            }
+            out: dict[str, Any] = {"ok": True, "created": False, "subscription": existing_pr}
+            federated, master_res, fed_err = _try_master_subscription(
+                "ensure", sync_payload, state_root=root, master_config=master_config, master_client=master_client,
+            )
+            if federated and master_res is not None:
+                master_sub = master_res.get("subscription")
+                master_sub_id = (
+                    str(master_sub["subscription_id"])
+                    if isinstance(master_sub, dict) and isinstance(master_sub.get("subscription_id"), str) and master_sub["subscription_id"]
+                    else None
+                )
+                if master_sub_id is not None:
+                    store.ensure(
+                        scope="pr",
+                        repo=sync_payload["repo"],
+                        protocol=sync_payload["protocol"],
+                        perspective=sync_payload["perspective"],
+                        number=number,
+                        api_base=sync_payload["api_base"],
+                        subscriber_id=sync_payload["subscriber_id"],
+                        idle_ttl_seconds=sync_payload["idle_ttl_seconds"],
+                        max_staleness_seconds=sync_payload["max_staleness_seconds"],
+                        subscription_id=master_sub_id,
+                    )
+                out["federated"] = True
+                out["master_subscription"] = master_sub
+                if isinstance(master_sub, dict):
+                    out["subscription"] = dict(master_sub)
+            elif fed_err:
+                out["federated"] = False
+                out["federation_error"] = fed_err
+            return out
     return ensure_subscription_for_verb(
         scope="temp",
         repo=repo,
@@ -158,6 +286,8 @@ def enroll_for_read(
         perspective=eff_perspective,
         watch_request=watch_request,
         state_root=state_root,
+        master_config=master_config,
+        master_client=master_client,
     )
 
 
@@ -169,6 +299,8 @@ def enroll_for_author_lifecycle(
     subscriber_id: str = "",
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
+    master_config: str | Path | None = None,
+    master_client: Any = None,
 ) -> dict[str, Any]:
     """Enroll a single-PR lifetime subscription for author-side operations (create/ready/nudge/auto-merge)."""
     return ensure_subscription_for_verb(
@@ -180,6 +312,8 @@ def enroll_for_author_lifecycle(
         subscriber_id=subscriber_id,
         watch_request=watch_request,
         state_root=state_root,
+        master_config=master_config,
+        master_client=master_client,
     )
 
 
@@ -191,6 +325,8 @@ def enroll_for_review_lifecycle(
     subscriber_id: str = "",
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
+    master_config: str | Path | None = None,
+    master_client: Any = None,
 ) -> dict[str, Any]:
     """Enroll a single-PR lifetime subscription for review-side tasks until merge/close/abandon."""
     return ensure_subscription_for_verb(
@@ -202,6 +338,8 @@ def enroll_for_review_lifecycle(
         subscriber_id=subscriber_id,
         watch_request=watch_request,
         state_root=state_root,
+        master_config=master_config,
+        master_client=master_client,
     )
 
 
@@ -213,6 +351,8 @@ def observe_snapshot(
     config: ResolvedRepoConfig,
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
+    master_config: str | Path | None = None,
+    master_client: Any = None,
 ) -> list[dict[str, Any]]:
     """Record an observed snapshot and auto-retire subscriptions with accurate terminal state."""
     norm_api = _normalize_api_base(config.api_base)
@@ -223,17 +363,39 @@ def observe_snapshot(
     retired = store.observe_snapshot(
         repo, number, snapshot, protocol=config.protocol, api_base=norm_api,
     )
-    if (snapshot.merged or snapshot.pr_state == "closed") and watch_request is not None:
-        _try_daemon(
-            watch_request,
-            "retire_subscription",
-            {
-                "repo": repo,
-                "number": number,
-                "protocol": config.protocol,
-                "api_base": norm_api,
-            },
-        )
+    # Always forward authoritative PR observations upstream so open-PR activity refreshes
+    # last_activity_at (preventing premature staleness) and terminal snapshots retire cleanly.
+    observe_payload: dict[str, Any] = {
+        "repo": repo,
+        "number": number,
+        "protocol": config.protocol,
+        "api_base": norm_api,
+        "snapshot": {
+            "pr_state": snapshot.pr_state,
+            "merged": bool(snapshot.merged),
+            "head_sha": snapshot.head_sha,
+            "mergeable": snapshot.mergeable,
+            "review_decision": snapshot.review_decision,
+            "checks_state": snapshot.checks_state,
+            "updated_at": snapshot.updated_at,
+            "provider": snapshot.provider or config.protocol,
+        },
+    }
+    _try_master_subscription(
+        "observe", observe_payload, state_root=root, master_config=master_config, master_client=master_client,
+    )
+    if snapshot.merged or snapshot.pr_state == "closed":
+        if watch_request is not None:
+            _try_daemon(
+                watch_request,
+                "retire_subscription",
+                {
+                    "repo": repo,
+                    "number": number,
+                    "protocol": config.protocol,
+                    "api_base": norm_api,
+                },
+            )
     return retired
 
 
@@ -245,6 +407,8 @@ def retire_for_pr(
     perspective: Perspective | None = None,
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
+    master_config: str | Path | None = None,
+    master_client: Any = None,
 ) -> list[dict[str, Any]]:
     """Retire active dynamic subscriptions for ``(repo, number)`` on abandon/close/merge."""
     norm_api = _normalize_api_base(config.api_base)
@@ -257,6 +421,9 @@ def retire_for_pr(
     }
     if perspective is not None:
         payload["perspective"] = perspective
+    _try_master_subscription(
+        "retire", payload, state_root=root, master_config=master_config, master_client=master_client,
+    )
     daemon_resp = _try_daemon(watch_request, "retire_subscription", payload)
     if daemon_resp is not None:
         retired = daemon_resp.get("retired")
@@ -301,3 +468,62 @@ def read_cached_snapshot(
             store.touch_temp(repo, number, protocol=config.protocol, api_base=norm_api)
         return {"ok": True, "hit": True, **cached}
     return None
+
+
+def refine_config_from_master(
+    args: Any, repo: str, config: ResolvedRepoConfig, *, state_root: Path,
+) -> tuple[ResolvedRepoConfig, Any]:
+    """Adopt an unbound target's authoritative provider/endpoint from a covering federated master."""
+    from .master_cli import resolve_client_for_args
+    from .repo_config import normalize_protocol
+
+    client = resolve_client_for_args(args, state_root=state_root)
+    if client is None or config.binding_concrete or getattr(args, "protocol", None) or getattr(args, "api_base", None):
+        return config, client
+    target = client.resolve_target(repo)
+    if target is None:
+        return config, client
+    from contextlib import suppress
+
+    from .master_federation import MasterUnavailableError
+
+    # Prime discovery metadata before caching per-target capabilities so subsequent
+    # supports_dynamic_subscriptions() checks do not clear client._bindings.
+    with suppress(MasterUnavailableError, ValueError, OSError):
+        client.supports_dynamic_subscriptions()
+    binding = client._binding(target)
+    proto = normalize_protocol(binding.provider)
+    if proto is None:
+        return config, client
+    norm_ep = _normalize_api_base(binding.endpoint)
+    if proto == "github" and norm_ep in {"https://github.com", "https://api.github.com"}:
+        norm_ep = ""
+    changed = proto != config.protocol or norm_ep != _normalize_api_base(config.api_base)
+    return replace(
+        config,
+        protocol=proto,
+        api_base=norm_ep,
+        binding_concrete=True,
+        token_command="" if changed else config.token_command,
+        token_env="" if changed else config.token_env,
+    ), client
+
+
+def fetch_from_master_if_covered(
+    args: Any, repo: str, number: int, config: ResolvedRepoConfig,
+    *, state_root: Path, client: Any = None,
+) -> tuple[PRSnapshot, dict[str, Any]] | None:
+    """Fetch PR state from the configured federated master when it covers ``repo``."""
+    from .master_cli import _master_binding_matches, resolve_client_for_args
+
+    active = client if client is not None else resolve_client_for_args(args, state_root=state_root)
+    if active is None:
+        return None
+    has_binding = config.binding_concrete or bool(getattr(args, "protocol", None) or getattr(args, "api_base", None))
+    if has_binding:
+        if not _master_binding_matches(active, repo, config.protocol, config.api_base):
+            return None
+        return active.fetch_pr(repo, number, expected_provider=config.protocol)
+    if not active.covers(repo):
+        return None
+    return active.fetch_pr(repo, number, expected_provider=None)
