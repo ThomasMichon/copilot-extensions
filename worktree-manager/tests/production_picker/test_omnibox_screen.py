@@ -1144,3 +1144,84 @@ def test_omnibox_client_bypasses_configured_http_proxy(
         direct_thread.join(timeout=2.0)
 
 
+def test_omnibox_mock_mode_simulates_default_queue_without_live_io(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    network_calls: list[str] = []
+    monkeypatch.setattr(
+        oc,
+        "_open_direct",
+        lambda req, **_kw: network_calls.append(str(req.full_url)),
+    )
+    monkeypatch.setattr(
+        urllib.request.OpenerDirector,
+        "open",
+        lambda _self, req, *_a, **_kw: network_calls.append(str(getattr(req, "full_url", req))),
+    )
+    monkeypatch.setattr(
+        oc,
+        "queue_dispatch_task",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("live queue must not run")),
+    )
+
+    class _MockSource:
+        LOCAL = ("Local", "WSL")
+        LOCAL_LABEL = "Local"
+
+        def machines(self) -> list[tuple[str, str]]:
+            return [("Local", "WSL")]
+
+        def load(self) -> list[dict[str, Any]]:
+            return []
+
+        def bucket(
+            self, rows: list[dict[str, Any]]
+        ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+            return (rows, [], [])
+
+        def for_machine(
+            self, rows: list[dict[str, Any]], _m: str, _e: str
+        ) -> list[dict[str, Any]]:
+            return rows
+
+        def is_local(self, _m: str, _e: str) -> bool:
+            return True
+
+    async def _run() -> None:
+        mock_app = PickerApp(_MockSource(), live=False, mock_mode=True)
+        notices: list[str] = []
+        async with mock_app.run_test() as pilot:
+            await pilot.pause()
+            picker = mock_app.query_one(PickerScreen)
+            orig_notify = picker.notify
+
+            def _record_notify(message: str, *args: Any, **kwargs: Any) -> None:
+                notices.append(str(message))
+                orig_notify(message, *args, **kwargs)
+
+            monkeypatch.setattr(picker, "notify", _record_notify)
+            await pilot.press("ctrl+p")
+            await pilot.pause()
+            assert isinstance(mock_app.screen, OmniboxScreen)
+            mock_app.screen.query_one("#omnibox-prompt", Input).value = "Mock queued task"
+            await pilot.press("enter")
+            for _ in range(30):
+                if isinstance(mock_app.screen, OmniboxScreen) and mock_app.screen._verdict is not None:
+                    break
+                await asyncio.sleep(0.02)
+            await pilot.pause()
+            assert isinstance(mock_app.screen, OmniboxScreen)
+            assert mock_app.screen._verdict is not None
+            assert "mock_mode_simulated" in mock_app.screen._verdict.gate_reasons
+            await pilot.press("4")
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert getattr(picker, "_omnibox_last_prompt", "") == ""
+        assert network_calls == []
+        assert any("mock mode" in msg.lower() for msg in notices)
+
+    asyncio.run(_run())
+
+
+

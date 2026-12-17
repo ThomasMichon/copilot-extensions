@@ -323,6 +323,13 @@ class PickerScreenOmniboxMixin:
             if picker_review.refuse(picker):
                 picker.notify(picker_review.MESSAGE, severity="warning")
                 return
+            is_mock = bool(getattr(picker, "mock_mode", False)) or not bool(
+                getattr(picker, "real_ops", True)
+            )
+            if queue_fn is None and is_mock:
+                picker._omnibox_last_prompt = ""
+                picker.notify(f"Simulated queue task (mock mode): {prompt[:60]}")
+                return
             explicit_repo, project_name, fallback_dirs = self._omnibox_project_scope()
             scope_key = explicit_repo or project_name
             if not scope_key:
@@ -416,8 +423,13 @@ class PickerScreenOmniboxMixin:
         if isinstance(picker.app.screen, OmniboxScreen):
             return
         route_fn = getattr(picker, "_omnibox_route_fn", None)
-        if route_fn is None and picker_review.active():
-            route_fn = lambda _p: degraded_verdict("read_only_review_mode")  # noqa: E731
+        if route_fn is None:
+            if picker_review.active():
+                route_fn = lambda _p: degraded_verdict("read_only_review_mode")  # noqa: E731
+            elif bool(getattr(picker, "mock_mode", False)) or not bool(
+                getattr(picker, "real_ops", True)
+            ):
+                route_fn = lambda _p: degraded_verdict("mock_mode_simulated")  # noqa: E731
         queue_fn = getattr(picker, "_omnibox_queue_fn", None)
         last_prompt = str(getattr(picker, "_omnibox_last_prompt", "") or "")
         picker.app.push_screen(
