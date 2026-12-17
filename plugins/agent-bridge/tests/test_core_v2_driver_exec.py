@@ -28,6 +28,7 @@ pytestmark = [
 
 _POLICY_ENV = "AGENT_CONTAINERS_EXEC_REPOSITORY_POLICY_CONTEXT"
 _COPILOT_ARGS_ENV = "AGENT_CONTAINERS_EXEC_COPILOT_ARGS"
+_SUBDIR_ENV = "AGENT_CONTAINERS_EXEC_SUBDIR"
 
 
 def _driver_exec_target(
@@ -94,23 +95,25 @@ def test_build_venue_transport_scrubs_reserved_envs_from_target_overrides_and_am
     monkeypatch.setattr("agent_bridge.portable_policy.selected_context", lambda: "ctx-live-2")
     monkeypatch.setenv(_POLICY_ENV, "ambient-policy")
     monkeypatch.setenv(_COPILOT_ARGS_ENV, '["--ambient"]')
+    monkeypatch.setenv(_SUBDIR_ENV, "ambient/sub")
 
     # No structured copilot_args: spoofed or malformed AGENT_CONTAINERS_EXEC_COPILOT_ARGS
-    # in target.env / env_overrides must be stripped before launch.
+    # and AGENT_CONTAINERS_EXEC_SUBDIR in target.env / env_overrides must be stripped.
     no_args = build_venue_transport(
         "v2-test-2a",
         {
             "cwd": "/tmp",
             "target": _driver_exec_target(
-                env={_COPILOT_ARGS_ENV: "not-valid-json"},
+                env={_COPILOT_ARGS_ENV: "not-valid-json", _SUBDIR_ENV: "forged/sub"},
             ),
-            "env_overrides": {_COPILOT_ARGS_ENV: '["--injected"]'},
+            "env_overrides": {_COPILOT_ARGS_ENV: '["--injected"]', _SUBDIR_ENV: "override/sub"},
         },
     )
     assert isinstance(no_args, LocalDriverVenueTransport)
-    no_args_env = no_args._subprocess_env()
+    no_args_env = no_args._subprocess_env(extra={_SUBDIR_ENV: "extra/sub"})
     assert no_args_env[_POLICY_ENV] == "ctx-live-2"
     assert _COPILOT_ARGS_ENV not in no_args_env
+    assert _SUBDIR_ENV not in no_args_env
 
     restricted = build_venue_transport(
         "v2-test-2b",

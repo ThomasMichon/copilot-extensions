@@ -274,7 +274,7 @@ def session_isolation_readback(target: Any) -> dict[str, Any]:
     else:
         try:
             eff_cwd = effective_session_cwd(target, base_cwd)
-        except ValueError:
+        except (ValueError, OSError, RuntimeError):
             eff_cwd = None
     return {
         "subdir": subdir,

@@ -726,8 +726,6 @@ async def prepare_driver_exec_plugins(target: Any) -> list[str]:
     """Stage host-selected plugins inside a trusted driver-exec container before launch."""
     from .session_host.container_transport import _run_provider
 
-    if getattr(target, "plugin_policy", None) == "isolated":
-        return []
     venue = getattr(target, "venue", None)
     if not isinstance(venue, dict) or venue.get("transport") != "driver-exec":
         return []
