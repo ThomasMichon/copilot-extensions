@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import Any
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -49,7 +50,7 @@ def require_current_runtime(root: Path) -> None:
         raise ValueError("Pane lifecycle requires this installation's current completed runtime")
 
 
-def _register_pane(payload: dict, root: Path) -> dict:
+def _register_pane(payload: dict[str, Any], root: Path) -> dict[str, Any]:
     for _attempt in range(3):
         try:
             current = mappings.get_mapping(
@@ -144,7 +145,7 @@ def _notify_bridge_pane_exited(
     *,
     config_dir: Path | None = None,
     timeout_s: float = 1.0,
-) -> dict:
+) -> dict[str, Any]:
     """Best-effort bounded shutdown notify to local agent-bridge on confirmed pane exit."""
     resolved = _resolve_local_bridge_endpoint(config_dir=config_dir)
     if resolved is None:
@@ -176,7 +177,7 @@ def _notify_bridge_pane_exited(
         return {"applied": False, "reason": "bridge-unreachable"}
 
 
-def _exit_activity(project: str, worktree_id: str, exit_code: int, runtime: int, launch_id: str | None) -> dict:
+def _exit_activity(project: str, worktree_id: str, exit_code: int, runtime: int, launch_id: str | None) -> dict[str, Any]:
     try:
         from agent_procutil import no_window_kwargs
 
@@ -208,7 +209,7 @@ def admit(
     worktree_path: str | None = None, mux_bin: str | None = None,
     exit_code: int | None = None,
     runtime: int | None = None, launch_id: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     identity = installation_identity(root)
     if expected_installation is not None and expected_installation != identity:
         raise ValueError("Pane lifecycle installation changed")
@@ -247,7 +248,7 @@ def admit(
         )
     else:
         raise ValueError("Unsupported pane lifecycle boundary")
-    entry: dict | None = None
+    entry: dict[str, Any] | None = None
     if result.get("applied"):
         try:
             entry = mappings.get_mapping(project, worktree_id, root=root, strict=True)
@@ -273,7 +274,7 @@ def admit(
                 result,
                 bridge_shutdown=_notify_bridge_pane_exited(worktree_id, exit_code),
             )
-        if runtime is not None:
+        if runtime is not None and exit_code is not None:
             result = dict(
                 result,
                 activity=_exit_activity(project, worktree_id, exit_code, runtime, launch_id),
