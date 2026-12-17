@@ -65,7 +65,7 @@ from . import (
     venv_reclaim,
 )
 from .config import Config, RepoConfig
-from .checkout_data import preservation_reason
+from .checkout_data import preservation_hint, preservation_reason
 from .finalize_lock import FinalizeLock as FinalizeLock
 from .finalize_support import authority_fenced_write as _authority_fenced_write
 from .finalize_support import dry_run_finalize_preview as _dry_run_finalize_preview
@@ -1720,7 +1720,7 @@ def validate_and_finalize(
                 raise ValueError(venv_blocker)
             if not git_ops.remove_worktree(anchor, worktree_path):
                 output.warn("Could not remove worktree via git -- forcing directory removal.")
-            if reason := preservation_reason(worktree_path):
+            if reason := preservation_hint(worktree_path):
                 raise ValueError(reason)
 
             if local_only and branch == repo.default_branch:
@@ -1769,7 +1769,7 @@ def validate_and_finalize(
             wt_dir = Path(worktree_path)
             if wt_dir.exists():
                 for attempt in range(4):
-                    if reason := preservation_reason(wt_dir):
+                    if reason := preservation_hint(wt_dir):
                         raise ValueError(reason)
                     venv_reclaim.rmtree_best_effort(wt_dir)
                     if not wt_dir.exists():
