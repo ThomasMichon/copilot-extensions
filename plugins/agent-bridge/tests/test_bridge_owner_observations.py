@@ -717,3 +717,106 @@ async def test_frozen_worktrees_warm_local_if_stale_never_crawls(
     finally:
         await frozen.stop()
         await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_full_crawl_queues_behind_in_flight_local_only_refresh_and_observes_remote_sources(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import time
+    from agent_bridge import agent_registry
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+    from agent_bridge.routes import worktree_refresh, worktrees
+    from agent_bridge.topology import MachineConfig, SshEnvironment
+
+    host = "local-overlap-host"
+    local_machine = MachineConfig(
+        key=host, display_name="Local", ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="windows", alias="local-win", shell="pwsh")],
+    )
+    remote_machine = MachineConfig(
+        key="remote-host", display_name="Remote", ssh_ready=True,
+        ssh_environments=[SshEnvironment(name="windows", alias="remote-win", shell="pwsh")],
+    )
+    monkeypatch.setattr(
+        agent_registry, "_detect_local_machine", lambda *_args: (local_machine, "windows"),
+    )
+    resolver = AgentResolver(
+        {
+            "local-demo": AgentConfig(name="local-demo", project="demo-project"),
+            "remote-demo": AgentConfig(name="remote-demo", project="demo-project", host="remote-host"),
+        },
+        {host: local_machine, "remote-host": remote_machine},
+    )
+    cache = worktrees.WorktreeDiscoveryCache(interval=0)
+    cache.start(resolver)
+
+    local_started = asyncio.Event()
+    release_local = asyncio.Event()
+    local_reads = 0
+    remote_reads = 0
+
+    def payload(machine_key: str, worktree_id: str) -> str:
+        return json.dumps({
+            "version": 1,
+            "ok": True,
+            "contract_version": 1,
+            "reporting_context": {
+                "version": 1, "status": "resolved", "hostname": machine_key.upper(),
+                "machine": machine_key, "environment": "windows", "execution_machine": machine_key,
+            },
+            "projection": {
+                "quality": "current", "observed_at": time.time(),
+                "freshness": {"refreshed_age_s": 0.5, "bound_s": 90.0},
+            },
+            "worktrees": [{
+                "id": worktree_id, "path": f"/work/{worktree_id}",
+                "status": "active", "session_count": 0,
+            }],
+        })
+
+    async def fake_local_ex(
+        project: str, args: list[str] | None = None, *, timeout: float | None = None,
+    ) -> tuple[str | None, str]:
+        nonlocal local_reads
+        local_reads += 1
+        local_started.set()
+        await release_local.wait()
+        return payload(host, "local-wt"), ""
+
+    async def fake_ssh_ex(
+        host: str | None = None,
+        user: str | None = None,
+        project: str = "",
+        args: list[str] | None = None,
+        *,
+        timeout: float | None = None,
+        ssh_shell: str | None = None,
+    ) -> tuple[str | None, str]:
+        nonlocal remote_reads
+        remote_reads += 1
+        return payload("remote-host", "remote-wt"), ""
+
+    monkeypatch.setattr(worktrees, "_run_local_ex", fake_local_ex)
+    monkeypatch.setattr(worktrees, "_run_ssh_ex", fake_ssh_ex)
+    monkeypatch.setattr(worktree_refresh, "RETRY_SECONDS", 0.0)
+    try:
+        local_task = cache.warm_local_if_stale({"local-demo"})
+        assert local_task is not None
+        await asyncio.wait_for(local_started.wait(), timeout=2.0)
+        assert remote_reads == 0
+        # Full crawl arriving mid-local-refresh must queue behind it rather than returning it.
+        full_task = asyncio.create_task(cache.crawl(resolver))
+        await asyncio.sleep(0.02)
+        assert not full_task.done()
+        release_local.set()
+        await asyncio.wait_for(full_task, timeout=5.0)
+        assert local_reads >= 2
+        assert remote_reads == 1
+        all_rows = cache.get_all()
+        assert [row.id for row in all_rows["local-demo"]] == ["local-wt"]
+        assert [row.id for row in all_rows["remote-demo"]] == ["remote-wt"]
+    finally:
+        release_local.set()
+        await cache.stop()

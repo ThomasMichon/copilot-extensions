@@ -238,6 +238,7 @@ class WorktreeDiscoveryCache:
             lambda epoch: self._do_crawl(
                 resolver, classify=False, epoch=epoch, only_sources=scoped,
             ),
+            scope=scoped,
         )
 
     def _ensure_warm(self) -> asyncio.Task[None] | None:
