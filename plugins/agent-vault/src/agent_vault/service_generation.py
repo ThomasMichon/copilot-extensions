@@ -757,6 +757,6 @@ def ensure_selected(timeout: float = 60.0) -> bool:
         time.sleep(0.1)
     _report_unready(
         max(0.0, now - started), endpoint, status,
-        selection_valid=True, run_directory=run_directory,
+        selection_valid=selected(), run_directory=run_directory,
     )
     return False
