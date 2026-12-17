@@ -1489,17 +1489,44 @@ def test_evicted_pending_departures_after_400_row_partial_scans_preserve_reconci
         assert merged_audit["pull"]["facts"]["merged"] is True
         assert merged_audit["pull"].get("reconcile_pending") is None
 
-    # Reconciling PR #3 as still open clears it from pending_reconciliations -> now confirmed deselected!
+    # Reconciling PR #3 as still open clears it from pending_reconciliations and retains a
+    # bounded confirmed-deselection summary so audit() confirms deselection (NOT not_observed)!
     now[0] += 5
+    snap3 = _snapshot(identity, 3, pr_state="open", merged=False)
+    assert snap3.native_snapshot is not None
     projection.apply(
         {},
-        {(identity.key, identity.repo, 3): _snapshot(identity, 3, pr_state="open", merged=False)},
+        {(identity.key, identity.repo, 3): snap3},
         expires_at=now[0] + 600,
     )
     state_open = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
-    assert repository_audit(
+    validate_state(state_open, "ns-ado", version=2, activity=True)
+    audit_open = repository_audit(
         state_open, identity, "consumer-1", now=now[0], number=3, activity=True,
-    )["pull"] == {"number": 3, "outcome": "not_observed"}
+    )["pull"]
+    assert audit_open == {
+        "number": 3,
+        "outcome": "deselected",
+        "member": False,
+        "observed_at": now[0],
+        "error": "",
+        "facts": {
+            "pr_state": "open",
+            "merged": False,
+            "head_sha": snap3.native_snapshot["head_sha"],
+            "base_sha": snap3.native_snapshot["base_sha"],
+        },
+    }
+    q_deselected = projection.query(identity.key, number=3, expires_at=now[0] + 600)
+    assert q_deselected["pulls"] == []
+    assert q_deselected["deselected_reconciliations"] == [{
+        "number": 3,
+        "observed_at": now[0],
+        "head_sha": snap3.native_snapshot["head_sha"],
+        "base_sha": snap3.native_snapshot["base_sha"],
+    }]
+    assert (identity.key, identity.repo, 3) in projection.cached_keys(expires_at=now[0] + 600)
+    assert (identity.key, identity.repo, 3) not in projection.reconcile_pending_keys(expires_at=now[0] + 600)
     planned_done = projection.plans(
         {identity.key: {"outcome": "complete", "numbers": new_members}},
         expires_at=now[0] + 600,
@@ -1518,6 +1545,49 @@ def test_evicted_pending_departures_after_400_row_partial_scans_preserve_reconci
         corrupted["repositories"][0]["pending_reconciliations"] = bad_pending
         with pytest.raises(ValueError, match="pending_reconciliations"):
             validate_state(corrupted, "ns-ado", version=2, activity=True)
+
+    # Schema validation rejects malformed deselected_reconciliations (empty, unsorted, overlapping
+    # pulls or pending_reconciliations, oversize, invalid sha).
+    pending_overlap = state_open["repositories"][0]["pending_reconciliations"][0]
+    for bad_deselected in (
+        [],
+        [
+            {"number": 9001, "observed_at": now[0], "head_sha": "a" * 40, "base_sha": "b" * 40},
+            {"number": 9000, "observed_at": now[0], "head_sha": "a" * 40, "base_sha": "b" * 40},
+        ],
+        [{"number": new_members[0], "observed_at": now[0], "head_sha": "a" * 40, "base_sha": "b" * 40}],
+        [{"number": pending_overlap, "observed_at": now[0], "head_sha": "a" * 40, "base_sha": "b" * 40}],
+        [
+            {"number": 10_000 + i, "observed_at": now[0], "head_sha": "a" * 40, "base_sha": "b" * 40}
+            for i in range(MAX_PENDING_RECONCILIATIONS + 1)
+        ],
+        [{"number": 9000, "observed_at": now[0], "head_sha": "a" * 257, "base_sha": "b" * 40}],
+    ):
+        corrupted = copy.deepcopy(state_open)
+        corrupted["repositories"][0]["deselected_reconciliations"] = bad_deselected
+        with pytest.raises(ValueError, match="deselected_reconciliations"):
+            validate_state(corrupted, "ns-ado", version=2, activity=True)
+
+    # Re-admitting PR #3 into row["pulls"] clears its stale deselected_reconciliations summary.
+    now[0] += 5
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [*new_members, 3], "pages": 1, "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, 3): _snapshot(identity, 3, pr_state="open", merged=False)},
+        expires_at=now[0] + 600,
+    )
+    state_reentered = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    validate_state(state_reentered, "ns-ado", version=2, activity=True)
+    assert "deselected_reconciliations" not in state_reentered["repositories"][0]
+    audit_reentered = repository_audit(
+        state_reentered, identity, "consumer-1", now=now[0], number=3, activity=True,
+    )["pull"]
+    assert audit_reentered["outcome"] == "observed"
+    assert audit_reentered["member"] is True
 
 
 def test_filter_revision_invalidation_keeps_open_and_unknown_entries_reconcile_pending(

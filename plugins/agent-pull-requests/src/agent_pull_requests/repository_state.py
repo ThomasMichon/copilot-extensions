@@ -137,10 +137,12 @@ def validate(
     targets: dict[str, str] = {}
     for row in value["repositories"]:
         has_pending = isinstance(row, dict) and "pending_reconciliations" in row
+        has_deselected = isinstance(row, dict) and "deselected_reconciliations" in row
         _fields(
             row,
             "identity inventory pulls"
-            + (" pending_reconciliations" if has_pending else ""),
+            + (" pending_reconciliations" if has_pending else "")
+            + (" deselected_reconciliations" if has_deselected else ""),
         )
         identity = RepositoryIdentity.parse(row["identity"])
         if identity.namespace != namespace or identity.key in targets:
@@ -203,6 +205,7 @@ def validate(
             if activity:
                 from .repository_activity import validate as validate_activity
                 validate_activity(pull["activity"], pull["observed_at"])
+        pending_set: set[int] = set()
         if has_pending:
             pending_rows = row["pending_reconciliations"]
             if (
@@ -217,6 +220,36 @@ def validate(
                 if pending_num <= prev_pending or pending_num in numbers:
                     raise ValueError("invalid repository pending_reconciliations entry")
                 prev_pending = pending_num
+                pending_set.add(pending_num)
+        if has_deselected:
+            deselected_rows = row["deselected_reconciliations"]
+            if (
+                not isinstance(deselected_rows, list)
+                or not deselected_rows
+                or len(deselected_rows) > MAX_PENDING_RECONCILIATIONS
+            ):
+                raise ValueError("invalid repository deselected_reconciliations")
+            prev_deselected = 0
+            for item in deselected_rows:
+                item = _fields(item, "number observed_at head_sha base_sha")
+                _integer(item["number"], 1)
+                _integer(item["observed_at"])
+                if (
+                    item["number"] <= prev_deselected
+                    or item["number"] in numbers
+                    or item["number"] in pending_set
+                ):
+                    raise ValueError("invalid repository deselected_reconciliations entry")
+                if (
+                    not isinstance(item["head_sha"], str)
+                    or len(item["head_sha"]) > 256
+                    or (
+                        item["base_sha"] is not None
+                        and (not isinstance(item["base_sha"], str) or len(item["base_sha"]) > 256)
+                    )
+                ):
+                    raise ValueError("invalid repository deselected_reconciliations sha")
+                prev_deselected = item["number"]
     registrations: set[str] = set()
     for row in value["registrations"]:
         _fields(row, "registration_id request_id consumer target expires_at acknowledged cancelled" + (

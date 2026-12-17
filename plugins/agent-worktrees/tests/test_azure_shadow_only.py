@@ -484,3 +484,110 @@ def test_pr_comment_and_pr_review_block_before_reconcile_with_real_resolver(
     assert "error" not in d_res
     assert calls == ["get_pull:Project/repository#42", "get_diff:Project/repository#42"]
 
+
+def test_historical_ado_association_does_not_block_active_github_pr_in_shadow_only(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from agent_worktrees import config as cfg, pr_ops, providers as providers_pkg, tracking
+    from agent_worktrees.providers.base import PullResult
+
+    config, wid, _wt, _ = pr_repo
+    gh_pr_cfg = replace(config.default_repo.pr, provider="github", api_base="")
+    gh_repo_cfg = replace(config.default_repo, pr=gh_pr_cfg)
+    repo_key = next(iter(config.repos))
+    gh_config = replace(config, repos={**config.repos, repo_key: gh_repo_cfg})
+
+    # Seed a historical merged ADO PR alongside an active open GitHub PR on the same worktree.
+    rec = pr_ops._load_record_or_none(wid)
+    assert rec is not None
+    rec.prs = [
+        tracking.PRRecord(
+            number=10,
+            repo="Project/legacy-ado",
+            state="merged",
+            provider="azure-devops",
+            opened_at="2026-01-01T00:00:00Z",
+        ),
+        tracking.PRRecord(
+            number=77,
+            repo="owner/active-gh",
+            state="open",
+            provider="github",
+            opened_at="2026-06-01T00:00:00Z",
+        ),
+    ]
+    tracking.save_record(rec, cfg.tracking_dir() / f"{wid}.yaml")
+
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+    calls: list[str] = []
+
+    class _FakeGitHubProvider:
+        name = "github"
+
+        def get_pull(
+            self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+        ) -> PullResult:
+            calls.append(f"get_pull:{repo}#{number}")
+            return PullResult(state="open", number=number, url=f"https://github.com/{repo}/pull/{number}")
+
+        def post_comment(
+            self, repo: str, number: int, body: str, *, api_base: str = "", token: str | None = None,
+        ) -> str:
+            calls.append(f"post_comment:{repo}#{number}:{body}")
+            return ""
+
+        def submit_review(
+            self, repo: str, number: int, *, event: str, body: str = "",
+            api_base: str = "", token: str | None = None,
+        ) -> str:
+            calls.append(f"submit_review:{repo}#{number}:{event}:{body}")
+            return ""
+
+    monkeypatch.setattr(providers_pkg, "get_provider", lambda _name: _FakeGitHubProvider())
+    monkeypatch.setattr(providers_pkg, "account_token_for_slug", lambda _repo, _prcfg: "gh-tok")
+
+    # Active GitHub PR with explicit provider="github" is NOT blocked by historical ADO entry!
+    c_res = pr_reviewer_ops.pr_comment(wid, "github comment", config=gh_config)
+    assert "error" not in c_res
+    assert c_res["has_pr"] is True and c_res["number"] == 77
+
+    r_res = pr_reviewer_ops.pr_review(wid, event="APPROVED", body="lgtm", config=gh_config)
+    assert "error" not in r_res
+    assert r_res["has_pr"] is True and r_res["number"] == 77 and r_res["event"] == "APPROVED"
+    assert "post_comment:owner/active-gh#77:github comment" in calls
+    assert "submit_review:owner/active-gh#77:APPROVED:lgtm" in calls
+
+    # Active PR with unset provider="" falls back to GitHub repo config -> still NOT blocked!
+    rec_unset = pr_ops._load_record_or_none(wid)
+    assert rec_unset is not None
+    active_unset = rec_unset.active_pr()
+    assert active_unset is not None
+    active_unset.provider = ""
+    tracking.save_record(rec_unset, cfg.tracking_dir() / f"{wid}.yaml")
+
+    c_unset = pr_reviewer_ops.pr_comment(wid, "inherited gh comment", config=gh_config)
+    assert "error" not in c_unset
+    r_unset = pr_reviewer_ops.pr_review(wid, event="COMMENTED", body="note", config=gh_config)
+    assert "error" not in r_unset
+
+    # Only historical terminal PRs (most recent is a merged ADO PR) on a GitHub-configured repo
+    # yields no-open-PR rather than a shadow_only ADO block!
+    rec_hist = pr_ops._load_record_or_none(wid)
+    assert rec_hist is not None
+    for pr in rec_hist.prs:
+        pr.state = "merged"
+        if pr.number == 10:
+            pr.opened_at = "2026-07-01T00:00:00Z"
+    hist_active = rec_hist.active_pr()
+    assert hist_active is not None and hist_active.provider == "azure-devops"
+    tracking.save_record(rec_hist, cfg.tracking_dir() / f"{wid}.yaml")
+    c_hist = pr_reviewer_ops.pr_comment(wid, "no open pr", config=gh_config)
+    assert c_hist["has_pr"] is False
+    assert SHADOW_ONLY_ERROR_CODE not in c_hist.get("error", "")
+    r_hist = pr_reviewer_ops.pr_review(wid, event="APPROVED", body="no open pr", config=gh_config)
+    assert r_hist["has_pr"] is False
+    assert SHADOW_ONLY_ERROR_CODE not in r_hist.get("error", "")
+

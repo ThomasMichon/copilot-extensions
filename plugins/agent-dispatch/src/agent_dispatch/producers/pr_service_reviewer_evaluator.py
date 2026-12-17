@@ -180,7 +180,14 @@ def _audit_pr_state(
     pull_doc = doc.get("pull")
     if isinstance(pull_doc, Mapping) and pull_doc.get("reconcile_pending") is True:
         raise PRServiceUnavailableError("pr_audit_reconcile_pending")
-    if isinstance(pull_doc, Mapping) and pull_doc.get("outcome") not in (None, "observed"):
+    outcome = pull_doc.get("outcome") if isinstance(pull_doc, Mapping) else None
+    if outcome not in (None, "observed", "deselected"):
+        raise PRServiceUnavailableError("pr_audit_unobserved")
+    if outcome == "deselected" and (
+        not has_filtered_inventory
+        or not isinstance(pull_doc, Mapping)
+        or pull_doc.get("member") is not False
+    ):
         raise PRServiceUnavailableError("pr_audit_unobserved")
     if (
         has_filtered_inventory

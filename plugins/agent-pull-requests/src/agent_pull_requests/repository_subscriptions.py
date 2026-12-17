@@ -106,6 +106,14 @@ def _page(
         candidate_pending = {**result, "pending_reconciliations": pending}
         if len(json.dumps(candidate_pending, allow_nan=False).encode()) <= budget:
             result["pending_reconciliations"] = pending
+    deselected = [
+        item for item in row.get("deselected_reconciliations", ())
+        if item["number"] > after and (number is None or item["number"] == number)
+    ]
+    if deselected:
+        candidate_deselected = {**result, "deselected_reconciliations": deselected}
+        if len(json.dumps(candidate_deselected, allow_nan=False).encode()) <= budget:
+            result["deselected_reconciliations"] = deselected
     for pull in rows[:limit]:
         candidate = {**result, "pulls": [*result["pulls"], pull]}
         if len(json.dumps(candidate, allow_nan=False).encode()) > budget:

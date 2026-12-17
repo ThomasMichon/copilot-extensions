@@ -112,17 +112,17 @@ def _shadow_only_preflight_error(
     if record is None:
         return None
     active = record.active_pr()
-    targets_ado = (
-        (active is not None and active.provider == "azure-devops")
-        or any(pr.provider == "azure-devops" for pr in record.prs)
+    live_active = active if active is not None and not tracking._pr_is_terminal(active) else None
+    effective_provider = (
+        live_active.provider if live_active is not None and live_active.provider else ""
     )
-    if not targets_ado:
+    if not effective_provider:
         try:
             local_cfg = config if config is not None else cfg.load_config()
         except Exception:
             return None
-        targets_ado = local_cfg.default_repo.pr.provider == "azure-devops"
-    if not targets_ado:
+        effective_provider = local_cfg.default_repo.pr.provider
+    if effective_provider != "azure-devops":
         return None
     canonical_event = event.upper() if event is not None else None
     vote = (
@@ -134,10 +134,10 @@ def _shadow_only_preflight_error(
         enforce_ado_mutation_allowed(action, vote=vote)
     except ShadowOnlyMutationBlockedError as exc:
         out: dict[str, Any] = {"worktree_id": worktree_id}
-        if active is not None and active.number is not None and not tracking._pr_is_terminal(active):
+        if live_active is not None and live_active.number is not None:
             out["has_pr"] = True
-            out["number"] = active.number
-            out["repo"] = active.repo or (record.repo or "")
+            out["number"] = live_active.number
+            out["repo"] = live_active.repo or (record.repo or "")
         else:
             out["has_pr"] = False
         if canonical_event is not None:

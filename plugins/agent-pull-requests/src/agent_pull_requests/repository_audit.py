@@ -109,12 +109,33 @@ def audit(
         pending_reconciliations = (
             repository.get("pending_reconciliations", ()) if repository is not None else ()
         )
+        deselected_reconciliations = (
+            repository.get("deselected_reconciliations", ()) if repository is not None else ()
+        )
+        deselected = next(
+            (item for item in deselected_reconciliations if item["number"] == number),
+            None,
+        )
         if number in pending_reconciliations:
             result["pull"] = {
                 "number": number,
                 "outcome": "reconcile_pending",
                 "member": False,
                 "reconcile_pending": True,
+            }
+        elif deselected is not None:
+            result["pull"] = {
+                "number": number,
+                "outcome": "deselected",
+                "member": False,
+                "observed_at": deselected["observed_at"],
+                "error": "",
+                "facts": {
+                    "pr_state": "open",
+                    "merged": False,
+                    "head_sha": deselected["head_sha"],
+                    "base_sha": deselected["base_sha"],
+                },
             }
         else:
             result["pull"] = {"number": number, "outcome": "not_observed"}

@@ -771,6 +771,164 @@ def test_evaluator_keeps_evicted_merged_summary_and_failed_refresh_unknown(
     assert len(sub_evicted) == 1 and isinstance(sub_evicted[0], NoOp)
 
 
+def test_evaluator_settles_overflow_open_reconciliation_as_deselected(
+    tmp_path: Any,
+) -> None:
+    from pathlib import Path
+
+    from agent_dispatch.producers.evaluator import Abandon, NoOp
+    from agent_dispatch.producers.pr_service_reviewer_evaluator import (
+        PRServiceReviewerEvaluator,
+        check_retained_tasks,
+    )
+    from agent_dispatch.relevance_evaluation import RelevanceJudgment
+    from agent_pull_requests.repository_audit import audit as repository_audit
+    from agent_pull_requests.repository_contract import MAX_PULLS, RepositoryIdentity
+    from agent_pull_requests.repository_projection import RepositoryProjection
+    from agent_pull_requests.watch_replay_store import ReplayStore
+
+    now = [1_700_000_060]
+    rev = "f" * 64
+    store = ReplayStore(
+        Path(tmp_path) / "store-overflow-open",
+        "pr-master",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity(
+        "pr-master", "azure-devops", ADO_LEGACY_ENDPOINT, "ado-reader", SPACED_REPO,
+    )
+    projection = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: rev},
+    )
+
+    # Fill all 400 rows with active open members via two partial scans, then depart all 400
+    # and admit #401 so PR #1 overflows into pending_reconciliations.
+    cap = MAX_PULLS * 2
+    batch1 = list(range(1, MAX_PULLS + 1))
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "partial", "numbers": batch1, "pages": 20, "error": "page_limit",
+                "filter_revision": rev,
+            }
+        },
+        {(identity.key, identity.repo, n): _ado_snapshot(n) for n in batch1},
+        expires_at=now[0] + 600,
+    )
+    now[0] += 5
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "partial", "numbers": batch2, "pages": 20, "error": "page_limit",
+                "filter_revision": rev,
+            }
+        },
+        {(identity.key, identity.repo, n): _ado_snapshot(n) for n in batch2},
+        expires_at=now[0] + 600,
+    )
+    now[0] += 5
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [cap + 1], "pages": 1, "error": "",
+                "filter_revision": rev,
+            }
+        },
+        {(identity.key, identity.repo, cap + 1): _ado_snapshot(cap + 1)},
+        expires_at=now[0] + 600,
+    )
+
+    cfg: dict[str, Any] = {
+        "target": "spo-core",
+        "reviewer": REVIEWER_UUID,
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "expected_repo": SPACED_REPO,
+    }
+    task: dict[str, Any] = {
+        "task_id": "t-ado-overflow-open",
+        "payload_ref": f"exampleorg.visualstudio.com/{SPACED_REPO}#1",
+        "payload_inline": (
+            '{"reviewer_loop":{"pr_number":1,"repo":"SharePoint Online/SPO.Core",'
+            '"provider":"azure-devops","endpoint":"https://exampleorg.visualstudio.com",'
+            '"target_repo":"exampleorg.visualstudio.com/SharePoint Online/SPO.Core"}}'
+        ),
+    }
+
+    # Before post-scan reconciliation, overflow PR #1 stays reconcile_pending -> unknown / NoOp.
+    state_pending = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=now[0] + 600,
+    )
+    audit_pending = repository_audit(
+        state_pending, identity, "consumer-1", now=now[0], number=1, activity=True,
+    )
+    assert audit_pending["pull"]["outcome"] == "reconcile_pending"
+    retained_pending = check_retained_tasks(
+        cfg, [{"snapshot": task}], clock=lambda: float(now[0]), pr_client=_FakeAuditClient(audit_pending),  # type: ignore[arg-type]
+    )
+    assert retained_pending["t-ado-overflow-open"]["verdict"] == "unknown"
+    assert "pr_audit_reconcile_pending" in retained_pending["t-ado-overflow-open"]["reason"]
+
+    # Reconcile overflow PR #1 as still open -> audit() returns outcome="deselected" with facts,
+    # and Dispatch settles the task as obsolete / Abandon (NOT pr_audit_unobserved!).
+    now[0] += 5
+    projection.apply(
+        {},
+        {(identity.key, identity.repo, 1): _ado_snapshot(1, pr_state="open", merged=False)},
+        expires_at=now[0] + 600,
+    )
+    state_deselected = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=now[0] + 600,
+    )
+    audit_deselected = repository_audit(
+        state_deselected, identity, "consumer-1", now=now[0], number=1, activity=True,
+    )
+    assert audit_deselected["pull"]["outcome"] == "deselected"
+    assert audit_deselected["pull"]["member"] is False
+    assert audit_deselected["pull"]["facts"]["pr_state"] == "open"
+    assert audit_deselected["pull"]["facts"]["merged"] is False
+
+    deselected_client = _FakeAuditClient(audit_deselected)
+    retained_deselected = check_retained_tasks(
+        cfg, [{"snapshot": task}], clock=lambda: float(now[0]), pr_client=deselected_client,  # type: ignore[arg-type]
+    )
+    assert retained_deselected["t-ado-overflow-open"]["verdict"] == "obsolete"
+    assert "deselected" in retained_deselected["t-ado-overflow-open"]["reason"]
+
+    ev_deselected = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now[0]), pr_client=deselected_client,  # type: ignore[arg-type]
+    )
+    rec_deselected = ev_deselected.evaluate({"type": "task.reconsider", "task": task})
+    assert isinstance(rec_deselected[0], RelevanceJudgment) and rec_deselected[0].verdict == "obsolete"
+    sub_deselected = ev_deselected.evaluate({"type": "task.submitted", "task": task})
+    assert len(sub_deselected) == 1 and isinstance(sub_deselected[0], Abandon)
+    assert "deselected" in (sub_deselected[0].reason or "")
+
+    # Fail closed if deselected outcome lacks filtered complete inventory.
+    unfiltered_doc = {
+        **audit_deselected,
+        "inventory": {
+            "outcome": "complete",
+            "observed_at": now[0],
+            "error": "",
+        },
+    }
+    retained_unfiltered = check_retained_tasks(
+        cfg, [{"snapshot": task}], clock=lambda: float(now[0]), pr_client=_FakeAuditClient(unfiltered_doc),  # type: ignore[arg-type]
+    )
+    assert retained_unfiltered["t-ado-overflow-open"]["verdict"] == "unknown"
+    assert "pr_audit_unobserved" in retained_unfiltered["t-ado-overflow-open"]["reason"]
+    sub_unfiltered = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now[0]), pr_client=_FakeAuditClient(unfiltered_doc),  # type: ignore[arg-type]
+    ).evaluate({"type": "task.submitted", "task": task})
+    assert len(sub_unfiltered) == 1 and isinstance(sub_unfiltered[0], NoOp)
+
+
 def test_pr_service_client_capabilities_parses_ado_identity_for_pinned_callers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
