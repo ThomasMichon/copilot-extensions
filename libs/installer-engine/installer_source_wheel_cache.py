@@ -101,7 +101,8 @@ def _copy_wheel(
 
 
 def cached_source_wheel(
-    owner_root: Path, binding: bytes, output: Path | None, *, build, validate,
+    owner_root: Path, binding: bytes, output: Path | None, *,
+    build: Callable[[Path], Path], validate: Callable[[Path], object],
     max_archive_bytes: int, deadline: float,
     progress_deadline: Callable[[], float] | None = None,
 ) -> Path:
@@ -114,7 +115,7 @@ def cached_source_wheel(
     With no output directory, retain the stable content-bound archive URL so UV
     can reuse its extracted wheel. Published entries are never replaced.
     """
-    def current_deadline():
+    def current_deadline() -> float:
         selected = progress_deadline() if progress_deadline is not None else deadline
         _check_deadline(selected)
         return selected

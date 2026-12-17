@@ -14,7 +14,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from typing import Any, Callable, ContextManager, Iterator
+from typing import Any, Callable, ContextManager, Iterator, cast
 
 
 _cached_identity_component: ModuleType | None = None
@@ -39,7 +39,7 @@ def _identity_component(runtime: ModuleType | None = None) -> Any:
 def private_staging_dir(
     parent: Path, *, prefix: str = ".stage-", runtime: ModuleType | None = None,
 ) -> ContextManager[Path]:
-    return _identity_component(runtime).private_staging_dir(parent, prefix=prefix)
+    return cast(ContextManager[Path], _identity_component(runtime).private_staging_dir(parent, prefix=prefix))
 
 
 def pin_and_verify_private_directory_acl(

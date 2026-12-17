@@ -72,9 +72,46 @@ def _read_sddl(path: Path) -> str:
         kernel.LocalFree(sd)
 
 
+def _canonical_sddl_sid(user_sid: str) -> str:
+    """Resolve Windows SDDL abbreviation (e.g. LA for built-in Administrator -500)."""
+    if sys.platform != "win32":
+        return user_sid
+    import ctypes
+    from ctypes import wintypes
+
+    advapi: Any = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel: Any = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
+    sd = ctypes.c_void_p()
+    assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        f"O:{user_sid}", 1, ctypes.byref(sd), None,
+    )
+    ptr = wintypes.LPWSTR()
+    try:
+        assert advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, 1, 0x1, ctypes.byref(ptr), None)
+        try:
+            text = ptr.value or ""
+            return text[2:] if text.startswith("O:") else user_sid
+        finally:
+            kernel.LocalFree(ctypes.cast(ptr, ctypes.c_void_p))
+    finally:
+        kernel.LocalFree(sd)
+
+
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows S4U ACL regression test")
 def test_windows_private_retained_root_pins_explicit_token_user(tmp_path: Path) -> None:
-    user_sid = daemon_owner._current_sids(os.getpid())[0]
+    user_sid = _canonical_sddl_sid(daemon_owner._current_sids(os.getpid())[0])
     created = dep_config.private_retained_root(tmp_path, error_type=RuntimeError, name="helper-pub-1")
     sddl = _read_sddl(created)
     assert sddl.startswith(f"O:{user_sid}D:P"), f"Unexpected SDDL: {sddl}"
@@ -84,7 +121,7 @@ def test_windows_private_retained_root_pins_explicit_token_user(tmp_path: Path) 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows S4U ACL regression test")
 def test_windows_worktree_manager_private_state_pins_explicit_token_user(tmp_path: Path) -> None:
-    user_sid = daemon_owner._current_sids(os.getpid())[0]
+    user_sid = _canonical_sddl_sid(daemon_owner._current_sids(os.getpid())[0])
     state_dir = tmp_path / "wm-private"
     state_dir.mkdir()
     wm_private.protect(state_dir, directory=True)
@@ -196,17 +233,19 @@ def test_windows_private_state_protect_retries_dacl_then_owner_and_fails_closed(
 
 
 def _assert_explicit_token_user_dir(path: Path, user_sid: str) -> None:
+    canonical = _canonical_sddl_sid(user_sid)
     sddl = _read_sddl(path)
-    assert sddl.startswith(f"O:{user_sid}D:P"), f"Unexpected SDDL on {path}: {sddl}"
-    assert f"(A;OICI;FA;;;{user_sid})" in sddl, f"Missing explicit TokenUser ACE on {path}: {sddl}"
+    assert sddl.startswith(f"O:{canonical}D:P"), f"Unexpected SDDL on {path}: {sddl}"
+    assert f"(A;OICI;FA;;;{canonical})" in sddl, f"Missing explicit TokenUser ACE on {path}: {sddl}"
     assert ";;;OW)" not in sddl, f"Legacy OWNER RIGHTS ACE present on {path}: {sddl}"
 
 
 def _assert_explicit_token_user_tree(root: Path, user_sid: str) -> None:
-    _assert_explicit_token_user_dir(root, user_sid)
+    canonical = _canonical_sddl_sid(user_sid)
+    _assert_explicit_token_user_dir(root, canonical)
     for item in root.rglob("*"):
         sddl = _read_sddl(item)
-        assert f";;;{user_sid})" in sddl, f"Missing explicit TokenUser ACE on {item}: {sddl}"
+        assert f";;;{canonical})" in sddl, f"Missing explicit TokenUser ACE on {item}: {sddl}"
         assert ";;;OW)" not in sddl, f"Legacy OWNER RIGHTS ACE present on {item}: {sddl}"
 
 
@@ -316,9 +355,10 @@ def test_windows_audited_private_dir_helpers_pin_explicit_token_user(tmp_path: P
     attempt_dir = tmp_path / "headed-attempt"
     staged_ext = headed_staging.stage_extension(attempt_dir)
     _assert_explicit_token_user_dir(attempt_dir, user_sid)
+    canonical = _canonical_sddl_sid(user_sid)
     for item in (staged_ext, *staged_ext.rglob("*")):
         sddl = _read_sddl(item)
-        assert f";;;{user_sid})" in sddl, f"Missing explicit TokenUser ACE on {item}: {sddl}"
+        assert f";;;{canonical})" in sddl, f"Missing explicit TokenUser ACE on {item}: {sddl}"
         assert ";;;OW)" not in sddl, f"Legacy OWNER RIGHTS ACE present on {item}: {sddl}"
 
 

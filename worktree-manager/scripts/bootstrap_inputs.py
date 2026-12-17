@@ -13,7 +13,7 @@ import versioned_runtime as runtime
 
 def _preparation_asset_group(
     payload: Path, manifest_name: str, schema: str, canonical: str, destination: str,
-    *, targets: set[Path] | None = None, directories: set[Path] | None = None,
+    *, targets: set[str] | None = None, directories: set[str] | None = None,
 ) -> dict[Path, Path]:
     manifest = payload / manifest_name
     if not manifest.is_file():
@@ -48,7 +48,7 @@ def _preparation_asset_group(
     else:
         raise ValueError("Unsupported Manager source preparation assets")
 
-    def relative(value, *, allow_root=False):
+    def relative(value: object, *, allow_root: bool = False) -> Path:
         if allow_root and value == ".":
             return Path(".")
         if (
@@ -91,8 +91,8 @@ def _preparation_asset_group(
 
 
 def _preparation_assets(payload: Path) -> dict[Path, Path]:
-    targets: set[Path] = set()
-    directories: set[Path] = set()
+    targets: set[str] = set()
+    directories: set[str] = set()
     return {
         **_preparation_asset_group(
             payload, "packaged-assets.json", "copilot-extensions.packaged-assets",
@@ -113,7 +113,7 @@ def retain(
 ) -> tuple[Path, bool]:
     from worktree_manager.runtime_source import _git
     from worktree_manager.runtime_source_config import configured_source
-    from update_driver.core import create_queue_directory
+    from update_driver._directory import create_queue_directory
 
     payload = payload.resolve(strict=True)
     source = payload.parent

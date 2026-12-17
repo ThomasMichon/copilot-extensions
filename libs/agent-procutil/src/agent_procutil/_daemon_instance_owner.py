@@ -14,13 +14,15 @@ import tempfile
 import time
 import weakref
 from collections.abc import Iterator
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     import ctypes
 
 
-def _apis():
+def _apis() -> tuple[Any, Any]:
+    if sys.platform != "win32":
+        raise NotImplementedError("Windows security APIs require Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -33,7 +35,9 @@ def _apis():
     return advapi, kernel
 
 
-def _sid_text(pointer) -> str:
+def _sid_text(pointer: Any) -> str:
+    if sys.platform != "win32":
+        raise NotImplementedError("Windows security APIs require Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -42,13 +46,15 @@ def _sid_text(pointer) -> str:
     if not advapi.ConvertSidToStringSidW(pointer, ctypes.byref(text)):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        return text.value
+        return text.value or ""
     finally:
         kernel.LocalFree(ctypes.cast(text, ctypes.c_void_p))
 
 
 @lru_cache(maxsize=4)
 def _current_sids(pid: int) -> tuple[str, ...]:
+    if sys.platform != "win32":
+        return ()
     import ctypes
     from ctypes import wintypes
 
@@ -86,6 +92,8 @@ def _current_sids(pid: int) -> tuple[str, ...]:
 
 
 def _path_owner_sid(path: Path) -> str:
+    if sys.platform != "win32":
+        raise NotImplementedError("Windows security APIs require Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -128,6 +136,8 @@ def _attributes_type() -> type[ctypes.Structure]:
 
 @contextlib.contextmanager
 def _creation_attributes(*, directory: bool) -> Iterator[ctypes.Structure]:
+    if sys.platform != "win32":
+        raise NotImplementedError("Windows security APIs require Windows")
     import ctypes
     from ctypes import wintypes
 
@@ -165,12 +175,14 @@ def _creation_error(error: int, path: Path) -> OSError:
         return FileNotFoundError(errno.ENOENT, "private inventory parent is missing", str(path))
     if error == 5:
         return PermissionError(errno.EACCES, "private inventory creation was denied", str(path))
+    if sys.platform != "win32":
+        return OSError(error, "private inventory creation failed", str(path))
     import ctypes
-    return ctypes.WinError(error)
+    return cast(OSError, ctypes.WinError(error))
 
 
 def mkdir_private(path: Path, *, parents: bool = False, exist_ok: bool = False) -> None:
-    if os.name != "nt":
+    if sys.platform != "win32":
         path.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
         return
     import ctypes
@@ -268,7 +280,7 @@ def private_temp_dir(parent: Path, *, prefix: str = "") -> Iterator[Path]:
 
 
 def open_private(path: Path, flags: int, mode: int = 0o600) -> int:
-    if os.name != "nt":
+    if sys.platform != "win32":
         return os.open(path, flags, mode)
     if mode != 0o600:
         raise ValueError("private inventory file creation requires mode 0600")
@@ -305,7 +317,7 @@ def open_private(path: Path, flags: int, mode: int = 0o600) -> int:
                 raise _creation_error(ctypes.get_last_error(), path)
         # The HANDLE already carries access and noninheritance. Omitting text
         # flags keeps the CRT descriptor binary; append is its remaining policy.
-        descriptor = msvcrt.open_osfhandle(handle, flags & os.O_APPEND)
+        descriptor = cast(int, msvcrt.open_osfhandle(handle, flags & os.O_APPEND))
         handle = None
         try:
             os.set_inheritable(descriptor, False)

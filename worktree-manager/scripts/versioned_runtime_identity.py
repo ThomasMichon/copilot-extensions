@@ -443,7 +443,18 @@ def pin_and_verify_private_directory_acl(path: Path) -> None:
         _windows_private_sddl(sid), 1, ctypes.byref(descriptor), None,
     ):
         raise ctypes.WinError(ctypes.get_last_error())
+    canonical_sid = sid
     try:
+        expected_owner_text = w.LPWSTR()
+        if advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor, 1, 0x1, ctypes.byref(expected_owner_text), None,
+        ):
+            try:
+                owner_sddl = expected_owner_text.value or ""
+                if owner_sddl.startswith("O:"):
+                    canonical_sid = owner_sddl[2:]
+            finally:
+                kernel.LocalFree(ctypes.cast(expected_owner_text, w.LPVOID))
         owner_sid, dacl = w.LPVOID(), w.LPVOID()
         owner_defaulted, dacl_present, dacl_defaulted = w.BOOL(), w.BOOL(), w.BOOL()
         if not advapi.GetSecurityDescriptorOwner(
@@ -482,8 +493,8 @@ def pin_and_verify_private_directory_acl(path: Path) -> None:
         kernel.LocalFree(observed_sd)
 
     if (
-        not sddl.startswith(f"O:{sid}D:P")
-        or f"(A;OICI;FA;;;{sid})" not in sddl
+        not sddl.startswith(f"O:{canonical_sid}D:P")
+        or f"(A;OICI;FA;;;{canonical_sid})" not in sddl
         or ";;;OW)" in sddl
     ):
         raise PermissionError(f"Private directory ACL verification failed for {path}: {sddl}")

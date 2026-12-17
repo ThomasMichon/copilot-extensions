@@ -189,6 +189,8 @@ class StateStore:
 class ManagerLease:
     """Take ownership of the exec-transferred descriptor, including on failure."""
 
+    fd: int
+
     def __init__(self, directory: Path) -> None:
         if sys.platform != "linux":
             raise NotImplementedError("singleton manager lease currently requires Linux")
