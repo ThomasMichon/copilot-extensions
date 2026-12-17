@@ -194,7 +194,7 @@ def _next_snapshot(
     for row in rows:
         task = queue._fetch(conn, row["id"])
         if (
-            task is None or not set(task.requires) <= proven
+            task is None or task.exclusive_key is not None or not set(task.requires) <= proven
             or _uncertain_or_matching_exclusion(task.excludes, proven)
             or not machine_matches(task.target_machine, machine)
             or task.target_worktree not in (None, worktree)

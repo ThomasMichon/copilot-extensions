@@ -40,7 +40,9 @@ services, change priority or targeting, place or lease a task, suspend a
 worker, or deliver a wake.
 
 The preview excludes held, unavailable, and out-of-scope work before
-inference. It sends bounded titles and routing labels to the configured
+inference. The next-task preview also omits children with exclusive keys:
+custody across cleanup and pending native release stays with the queue owner.
+It sends bounded titles and routing labels to the configured
 decision backend, never prompts, payloads, session IDs, or worktree paths;
 use it only in lanes whose metadata is approved for that backend. The
 default model is `microsoft-decision-1-1`, with an explicit

@@ -243,6 +243,10 @@ def test_next_candidates_require_accepted_parent_and_exclude_held_work(
     assert created
     returned, created = queue.reserve_spawn(blocked.id, reserved_by="legacy")
     assert not created and returned.key == occupied.key
+    queue.create(
+        "Child with unknown exclusive custody", repo=repo,
+        standing_parent_id=charter.id, exclusive_key="different-lane",
+    )
     queue.create("Unrelated work", repo=repo)
     snapshot = read_candidates(queue, "next", charter.id, repo)
     assert {candidate.ref for candidate in snapshot.candidates} == {(ready.id,), (other.id,)}
