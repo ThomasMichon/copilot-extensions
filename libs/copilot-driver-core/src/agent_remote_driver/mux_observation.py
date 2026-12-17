@@ -273,10 +273,9 @@ def list_psmux(*, timeout: float = 5.0) -> dict[str, Observation] | None:
                     timeout=_remaining(deadline), data_dir=root,
                 )
                 break
-            except ObservationUnavailable:
-                if attempt == 1 or deadline - time.monotonic() <= 0.15:
+            except ObservationUnavailable as exc:
+                if attempt == 1 or "identity changed" not in str(exc) or deadline - time.monotonic() <= 0.15:
                     raise
-                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
         assert inventory is not None
         return {
             name: Observation("present", clients=clients, incarnation=incarnation)
