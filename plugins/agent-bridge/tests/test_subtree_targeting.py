@@ -1436,8 +1436,6 @@ class TestCoreV2SubtreeTargeting:
             seen_commands.append(cmd)
             if "inspect" in cmd:
                 return 0, json.dumps([{"Id": "cid-1", "State": {"Running": True}}]).encode(), b""
-            if any("_ab_root=" in part for part in cmd):
-                return 0, b"", b""
             denied = {
                 "version": 1,
                 "allowed": False,
@@ -1465,4 +1463,8 @@ class TestCoreV2SubtreeTargeting:
             await hosting_policy.require_target_hosting(target)
 
         assert seen_policy_workspaces == ["/workspaces/repo/nested-denied"]
-        assert any(any("_ab_root=" in part for part in cmd) for cmd in seen_commands)
+        # Containment check and policy check share one provider exec invocation (no extra round trip).
+        exec_cmds = [cmd for cmd in seen_commands if "exec" in cmd]
+        assert len(exec_cmds) == 1
+        assert "_ab_root=" in exec_cmds[0][-1]
+        assert "check /workspaces/repo/nested-denied" in exec_cmds[0][-1]

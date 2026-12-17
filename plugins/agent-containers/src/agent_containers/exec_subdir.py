@@ -14,21 +14,57 @@ _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def _skip_shell_word(text: str, pos: int) -> int:
-    """Advance *pos* past one POSIX shell word, honoring quotes and escapes."""
+    """Advance *pos* past one POSIX shell word, honoring quotes, escapes, and $(...)/`...`."""
     n = len(text)
     in_single = False
     in_double = False
+    in_backtick = False
+    subst_depth = 0
     while pos < n:
         ch = text[pos]
         if in_single:
             if ch == "'":
                 in_single = False
             pos += 1
+        elif in_backtick:
+            if ch == "\\" and pos + 1 < n:
+                pos += 2
+            elif ch == "`":
+                in_backtick = False
+                pos += 1
+            else:
+                pos += 1
         elif in_double:
             if ch == "\\" and pos + 1 < n:
                 pos += 2
-            elif ch == '"':
+            elif ch == "$" and pos + 1 < n and text[pos + 1] == "(":
+                subst_depth += 1
+                pos += 2
+            elif ch == ")" and subst_depth > 0:
+                subst_depth -= 1
+                pos += 1
+            elif ch == "`":
+                in_backtick = True
+                pos += 1
+            elif ch == '"' and subst_depth == 0:
                 in_double = False
+                pos += 1
+            else:
+                pos += 1
+        elif subst_depth > 0:
+            if ch == "'":
+                in_single = True
+                pos += 1
+            elif ch == '"':
+                in_double = True
+                pos += 1
+            elif ch == "\\" and pos + 1 < n:
+                pos += 2
+            elif ch == "(":
+                subst_depth += 1
+                pos += 1
+            elif ch == ")":
+                subst_depth -= 1
                 pos += 1
             else:
                 pos += 1
@@ -39,6 +75,12 @@ def _skip_shell_word(text: str, pos: int) -> int:
             elif ch == '"':
                 in_double = True
                 pos += 1
+            elif ch == "`":
+                in_backtick = True
+                pos += 1
+            elif ch == "$" and pos + 1 < n and text[pos + 1] == "(":
+                subst_depth += 1
+                pos += 2
             elif ch == "\\" and pos + 1 < n:
                 pos += 2
             elif ch in " \t\r\n;|&<>()":
@@ -53,12 +95,25 @@ def _find_last_top_level_cd(command: str) -> tuple[int, int] | None:
     n = len(command)
     pos = 0
     at_cmd_start = True
+    paren_depth = 0
+    brace_depth = 0
     last_span: tuple[int, int] | None = None
     while pos < n:
         while pos < n and command[pos] in " \t":
             pos += 1
         if pos >= n:
             break
+        if command[pos] == "(":
+            paren_depth += 1
+            pos += 1
+            at_cmd_start = True
+            continue
+        if command[pos] == ")":
+            if paren_depth > 0:
+                paren_depth -= 1
+            pos += 1
+            at_cmd_start = False
+            continue
         if command[pos] in ";\n":
             pos += 1
             at_cmd_start = True
@@ -75,7 +130,16 @@ def _find_last_top_level_cd(command: str) -> tuple[int, int] | None:
         word_end = _skip_shell_word(command, pos)
         word = command[pos:word_end]
         pos = word_end
-        if at_cmd_start and word == "cd":
+        if at_cmd_start and word == "{":
+            brace_depth += 1
+            at_cmd_start = True
+            continue
+        if at_cmd_start and word == "}":
+            if brace_depth > 0:
+                brace_depth -= 1
+            at_cmd_start = False
+            continue
+        if paren_depth == 0 and brace_depth == 0 and at_cmd_start and word == "cd":
             scan = pos
             while scan < n and command[scan] in " \t":
                 scan += 1

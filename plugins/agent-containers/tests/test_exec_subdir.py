@@ -88,6 +88,28 @@ def test_retarget_exec_subdir_ignores_cd_inside_quoted_arguments() -> None:
     assert dq_out.endswith(f"cd -- /workspaces/repo/packages/app-a && {dq_cmd}")
 
 
+def test_retarget_exec_subdir_ignores_cd_inside_subshell_and_command_substitution() -> None:
+    subshell_cmd = "cd /workspaces/repo && (cd /tmp && echo prep) && copilot --acp"
+    out = exec_subdir.retarget_exec_subdir(subshell_cmd, "/workspaces/repo", "packages/app-a")
+    assert out.endswith(
+        "cd -- /workspaces/repo/packages/app-a && (cd /tmp && echo prep) && copilot --acp"
+    )
+    assert "cd /workspaces/repo &&" not in out
+
+    subst_cmd = "cd /workspaces/repo && copilot --acp --arg $(cd /tmp && pwd)"
+    out_subst = exec_subdir.retarget_exec_subdir(subst_cmd, "/workspaces/repo", "packages/app-a")
+    assert out_subst.endswith(
+        "cd -- /workspaces/repo/packages/app-a && copilot --acp --arg $(cd /tmp && pwd)"
+    )
+    assert "cd /workspaces/repo &&" not in out_subst
+
+    brace_cmd = "cd /workspaces/repo && { cd /tmp && echo ok; } && copilot --acp"
+    out_brace = exec_subdir.retarget_exec_subdir(brace_cmd, "/workspaces/repo", "packages/app-a")
+    assert out_brace.endswith(
+        "cd -- /workspaces/repo/packages/app-a && { cd /tmp && echo ok; } && copilot --acp"
+    )
+
+
 def test_require_exec_hosting_admits_effective_subdir_and_denies_nested_checkout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -103,8 +125,6 @@ def test_require_exec_hosting_admits_effective_subdir_and_denies_nested_checkout
 
     def _fake_run(_target: object, command: str, **_kwargs: object) -> SimpleNamespace:
         executed.append(command)
-        if "_ab_root=" in command:
-            return SimpleNamespace(stdout="", stderr="", returncode=0)
         denied = {
             "version": 1,
             "allowed": False,
@@ -128,10 +148,11 @@ def test_require_exec_hosting_admits_effective_subdir_and_denies_nested_checkout
     with pytest.raises(RuntimeError, match="invalid policy"):
         hosting_policy.require_exec_hosting(target)  # type: ignore[arg-type]
 
-    assert any("_ab_root=" in cmd for cmd in executed)
-    policy_cmds = [cmd for cmd in executed if "agent-policy check" in cmd]
-    assert len(policy_cmds) == 1
-    assert "/workspaces/repo/nested-denied" in policy_cmds[0]
+    # Single container-exec round trip runs containment guard AND policy check at effective subdir.
+    assert len(executed) == 1
+    assert "_ab_root=" in executed[0]
+    assert "agent-policy check" in executed[0]
+    assert "/workspaces/repo/nested-denied" in executed[0]
 
     # Non-portable launch wrapper must also check policy at the effective subdir, not the root.
     wrapped = hosting_policy.exec_launch(
