@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import signal
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import Future
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -178,9 +182,13 @@ def test_verify_bounds_concurrency_to_max_workers(
 def test_probe_many_windows_cancellation_cleans_up_active_and_skips_queued(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Cancelling multi-host probes delivers one cancellation per active task
+    and lets slower siblings complete awaited cleanup without recancellation."""
     started: list[str] = []
     cleaned_up: list[str] = []
+    cleanup_interrupted: list[str] = []
     both_started = asyncio.Event()
+    cleanup_delays = {"win-a": 0.01, "win-b": 0.08}
 
     async def fake_probe_windows(
         name: str, _timeout: int, *, config_file: str | None = None,
@@ -193,7 +201,12 @@ def test_probe_many_windows_cancellation_cleans_up_active_and_skips_queued(
             await asyncio.sleep(60)
             return True
         finally:
-            cleaned_up.append(name)
+            try:
+                await asyncio.sleep(cleanup_delays[name])
+                cleaned_up.append(name)
+            except asyncio.CancelledError:
+                cleanup_interrupted.append(name)
+                raise
 
     monkeypatch.setattr(probe, "_probe_windows", fake_probe_windows)
 
@@ -210,18 +223,21 @@ def test_probe_many_windows_cancellation_cleans_up_active_and_skips_queued(
 
     asyncio.run(_exercise())
     assert started == ["win-a", "win-b"]
+    assert cleanup_interrupted == []
     assert sorted(cleaned_up) == ["win-a", "win-b"]
 
 
-def test_verify_windows_path_uses_cancellable_event_loop(
+@pytest.mark.parametrize("is_windows", [True, False])
+def test_verify_unpatched_multi_host_uses_cancellable_event_loop(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    is_windows: bool,
 ) -> None:
-    _patch_registry(monkeypatch, {"win-a", "win-b"})
-    monkeypatch.setattr(probe, "IS_WINDOWS", True)
+    _patch_registry(monkeypatch, {"host-a", "host-b"})
+    monkeypatch.setattr(probe, "IS_WINDOWS", is_windows)
     seen: dict[str, Any] = {}
 
-    def fake_windows_batch(
+    def fake_batch(
         names: list[str], timeout: int, *, max_workers: int,
     ) -> list[bool]:
         seen["names"] = list(names)
@@ -229,16 +245,74 @@ def test_verify_windows_path_uses_cancellable_event_loop(
         seen["max_workers"] = max_workers
         return [True, False]
 
-    monkeypatch.setattr(probe, "probe_aliases_windows", fake_windows_batch)
-    rc = ssh_main.main(["verify", "--timeout", "6", "win-a", "blocked", "win-b"])
+    monkeypatch.setattr(probe, "probe_aliases", fake_batch)
+    rc = ssh_main.main(["verify", "--timeout", "6", "host-a", "blocked", "host-b"])
     assert rc == 1
-    assert seen == {"names": ["win-a", "win-b"], "timeout": 6, "max_workers": 2}
+    assert seen == {"names": ["host-a", "host-b"], "timeout": 6, "max_workers": 2}
     assert capsys.readouterr().out.splitlines() == [
-        "[OK]   win-a reachable",
+        "[OK]   host-a reachable",
         "[FAIL] blocked is not permitted by current managed-profile evidence; "
         "run `agent-ssh doctor`",
-        "[FAIL] win-b unreachable",
+        "[FAIL] host-b unreachable",
     ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX SIGINT child-termination check")
+def test_verify_cli_process_sigint_terminates_active_probes_and_exits_promptly(
+    tmp_path: Path,
+) -> None:
+    """Sending SIGINT directly to the POSIX ``agent-ssh verify`` PID terminates
+    active child SSH processes, skips queued hosts, and exits promptly."""
+    config_d = tmp_path / "config.d"
+    config_d.mkdir()
+    pid_dir = tmp_path / "pids"
+    pid_dir.mkdir()
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_ssh = fake_bin / "ssh"
+    fake_ssh.write_text(
+        "#!/bin/sh\n"
+        f'printf "%s\\n" "$$" > "{pid_dir}/$$.pid"\n'
+        "exec sleep 60\n",
+        encoding="utf-8",
+    )
+    fake_ssh.chmod(0o755)
+    env = {**os.environ, "PATH": f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}"}
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "agent_ssh",
+            "verify",
+            "--config-d",
+            str(config_d),
+            "--timeout",
+            "30",
+            "host-a",
+            "host-b",
+        ],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    try:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline and len(list(pid_dir.glob("*.pid"))) < 2:
+            time.sleep(0.05)
+        pids = [int(p.read_text(encoding="utf-8").strip()) for p in pid_dir.glob("*.pid")]
+        assert len(pids) == 2
+        started_interrupt = time.monotonic()
+        os.kill(proc.pid, signal.SIGINT)
+        proc.wait(timeout=5.0)
+        assert time.monotonic() - started_interrupt < 5.0
+        for child_pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(child_pid, 0)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)
 
 
 def test_verify_keyboard_interrupt_cancels_queued_probes_immediately(

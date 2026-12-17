@@ -128,8 +128,9 @@ def _cmd_verify(args: argparse.Namespace) -> int:
         probe_results[idx] = bool(probe_alias(names[idx], args.timeout))
     elif len(probe_indices) > 1:
         worker_count = min(len(probe_indices), _VERIFY_MAX_WORKERS)
-        if probe_mod.IS_WINDOWS and probe_alias is probe_mod.probe_alias:
-            ordered = probe_mod.probe_aliases_windows(
+        use_async_batch = probe_alias is probe_mod.probe_alias and probe_mod.supports_async_batch()
+        if use_async_batch:
+            ordered = probe_mod.probe_aliases(
                 [names[idx] for idx in probe_indices],
                 args.timeout,
                 max_workers=worker_count,
