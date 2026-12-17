@@ -96,6 +96,18 @@ def repair_command() -> tuple[list[str], dict[str, str]]:
     )
 
 
+_MAX_WARNING_BYTES = driver.MAX_TEXT - 128
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= 3:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return encoded[: max_bytes - 3].decode("utf-8", errors="ignore") + "..."
+
+
 def _is_optional_incomplete(report: dict[str, Any]) -> bool:
     return (
         report.get("status") == "optional-incomplete"
@@ -111,6 +123,9 @@ def _optional_incomplete_warning(report: dict[str, Any]) -> str:
         for outcome in outcomes:
             if not isinstance(outcome, dict) or outcome.get("classification") == "required":
                 continue
+            owner_satisfied = outcome.get("satisfied")
+            if owner_satisfied is True:
+                continue
             observed = outcome.get("observedAfter") or outcome.get("observedBefore")
             obs_state = observed.get("state") if isinstance(observed, dict) else None
             obs_reason = observed.get("reason") if isinstance(observed, dict) else None
@@ -121,7 +136,14 @@ def _optional_incomplete_warning(report: dict[str, Any]) -> str:
             blocked_by = outcome.get("blockedBy") if isinstance(outcome.get("blockedBy"), list) else []
             restart_required = bool(outcome.get("restartRequired"))
             if (
-                obs_state == "ready"
+                owner_satisfied is None
+                and (
+                    obs_state == "ready"
+                    or (
+                        obs_state == "configuration-empty"
+                        and outcome.get("configurationEmpty") == "satisfied"
+                    )
+                )
                 and not installer_failed
                 and not blocked_by
                 and not restart_required
@@ -139,6 +161,8 @@ def _optional_incomplete_warning(report: dict[str, Any]) -> str:
                 reason = "blocked-by:" + ",".join(str(item) for item in blocked_by)
             elif restart_required:
                 reason = "restart-required"
+            elif obs_state and obs_reason:
+                reason = f"{obs_state}: {obs_reason}"
             elif obs_reason:
                 reason = str(obs_reason)
             elif obs_state:
@@ -146,9 +170,24 @@ def _optional_incomplete_warning(report: dict[str, Any]) -> str:
             else:
                 reason = "incomplete"
             entries.append(f"{module} ({reason})")
-    if entries:
-        return "skipped/incomplete optional module(s): " + ", ".join(entries)
-    return "optional module(s) incomplete (status: optional-incomplete)"
+    if not entries:
+        return "optional module(s) incomplete (status: optional-incomplete)"
+    prefix = "skipped/incomplete optional module(s): "
+    kept: list[str] = []
+    used = len(prefix.encode("utf-8"))
+    for index, entry in enumerate(entries):
+        remaining = len(entries) - index - 1
+        reserve = len(f", ... (+{remaining + 1} more)".encode("utf-8")) if remaining >= 0 else 0
+        sep = ", " if kept else ""
+        addition = len((sep + entry).encode("utf-8"))
+        if used + addition + (reserve if remaining > 0 else 0) > _MAX_WARNING_BYTES:
+            if not kept:
+                return _truncate_utf8(prefix + entry, _MAX_WARNING_BYTES)
+            omitted = len(entries) - len(kept)
+            return f"{prefix}{', '.join(kept)}, ... (+{omitted} more)"
+        kept.append(entry)
+        used += addition
+    return prefix + ", ".join(kept)
 
 
 def _request(command: list[str], environment: dict[str, str], cwd: Path, arguments: list[str]) -> dict[str, Any]:
@@ -253,10 +292,12 @@ def _maintain(
             return driver.make_result("applied", "selected driver runtime dependencies converged"), attempted
         if _is_optional_incomplete(completed):
             warning = _optional_incomplete_warning(completed)
-            print(f"agent-ssh driver-dependencies: warning: {warning}", file=sys.stderr)
             return driver.make_result(
                 "applied",
-                f"selected required driver runtime dependencies converged; warning: {warning}"[:driver.MAX_TEXT],
+                _truncate_utf8(
+                    f"selected required driver runtime dependencies converged; warning: {warning}",
+                    driver.MAX_TEXT,
+                ),
             ), attempted
         raise driver.DriverError("selected driver dependencies did not converge; inspect installation-repair")
     except OwnedCleanupError:
@@ -297,7 +338,9 @@ def command(args: argparse.Namespace) -> int:
         ]
         detail = f"checked {len(results)} SSH repository context(s)"
         if warnings:
-            detail = f"{detail}; warning: {' | '.join(warnings)}"[:driver.MAX_TEXT]
+            bounded_warning = _truncate_utf8(" | ".join(warnings), _MAX_WARNING_BYTES)
+            print(f"agent-ssh driver-dependencies: warning: {bounded_warning}", file=sys.stderr)
+            detail = _truncate_utf8(f"{detail}; warning: {bounded_warning}", driver.MAX_TEXT)
         result = driver.make_result(state, detail)
     print(json.dumps(result) if args.json else driver.render_human(result, "driver-dependencies"))
     return driver.exit_code(result)

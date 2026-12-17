@@ -171,11 +171,115 @@ def test_selected_dependencies_use_bound_owner_refresh(
         assert calls[-1][calls[-1].index("--module") + 1] == "example-market::example-provider/runtime"
     if apply and completion == "optional-incomplete" and required_satisfied:
         assert "example-market::example-provider/optional" in result["detail"]
-        assert "ordinary-legacy-ownership-unresolved" in result["detail"]
+        assert "unknown: ordinary-legacy-ownership-unresolved" in result["detail"]
         assert "example-market::example-provider/runtime" not in result["detail"]
-        err = capsys.readouterr().err
-        assert "example-market::example-provider/optional" in err
-        assert "ordinary-legacy-ownership-unresolved" in err
+
+
+def test_optional_incomplete_warning_filters_satisfied_configuration_empty_and_keeps_failing_state() -> None:
+    report = {
+        "status": "optional-incomplete",
+        "requiredSatisfied": True,
+        "interrupted": False,
+        "outcomes": [
+            {
+                "module": "market::pkg/opt-empty-owner-flag",
+                "classification": "optional",
+                "configurationEmpty": "satisfied",
+                "observedBefore": {"state": "configuration-empty", "reason": "validated-owner-readiness"},
+                "observedAfter": None,
+                "installer": None,
+                "blockedBy": [],
+                "restartRequired": False,
+                "satisfied": True,
+            },
+            {
+                "module": "market::pkg/opt-empty-policy-fallback",
+                "classification": "optional",
+                "configurationEmpty": "satisfied",
+                "observedBefore": {"state": "configuration-empty", "reason": "validated-owner-readiness"},
+                "observedAfter": None,
+                "installer": None,
+                "blockedBy": [],
+                "restartRequired": False,
+            },
+            {
+                "module": "market::pkg/opt-empty-unsatisfied",
+                "classification": "optional",
+                "configurationEmpty": "missing",
+                "observedBefore": {"state": "configuration-empty", "reason": "validated-owner-readiness"},
+                "observedAfter": None,
+                "installer": None,
+                "blockedBy": [],
+                "restartRequired": False,
+                "satisfied": False,
+            },
+            {
+                "module": "market::pkg/opt-not-ready",
+                "classification": "optional",
+                "observedBefore": {"state": "missing", "reason": "validated-owner-readiness"},
+                "observedAfter": {"state": "not-ready", "reason": "validated-owner-readiness"},
+                "installer": {"status": "exited", "exitCode": 0},
+                "blockedBy": [],
+                "restartRequired": False,
+                "satisfied": False,
+            },
+        ],
+    }
+    warning = dependencies._optional_incomplete_warning(report)
+    assert "opt-empty-owner-flag" not in warning
+    assert "opt-empty-policy-fallback" not in warning
+    assert "market::pkg/opt-empty-unsatisfied (configuration-empty: validated-owner-readiness)" in warning
+    assert "market::pkg/opt-not-ready (not-ready: validated-owner-readiness)" in warning
+
+
+def test_oversized_and_multi_context_optional_warnings_stay_bounded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    report = {
+        "status": "optional-incomplete",
+        "requiredSatisfied": True,
+        "interrupted": False,
+        "outcomes": [
+            {
+                "module": f"example-market::{'a' * 200}/opt-{index:03d}",
+                "classification": "optional",
+                "observedBefore": {
+                    "state": "unknown",
+                    "reason": "ordinary-legacy-ownership-unresolved",
+                },
+                "observedAfter": None,
+                "installer": None,
+                "blockedBy": [],
+                "restartRequired": False,
+                "satisfied": False,
+            }
+            for index in range(256)
+        ],
+    }
+    single_warning = dependencies._optional_incomplete_warning(report)
+    assert len(single_warning.encode("utf-8")) <= driver.MAX_TEXT
+    assert "more)" in single_warning
+
+    roots = [tmp_path / f"repo-{index}" for index in range(20)]
+    monkeypatch.setattr(
+        dependencies, "_maintain",
+        lambda cwd, **kwargs: (
+            driver.make_result(
+                "applied",
+                f"selected required driver runtime dependencies converged; warning: {single_warning}"[:driver.MAX_TEXT],
+            ),
+            True,
+        ),
+    )
+    args = argparse.Namespace(project_root=roots, machines=None, apply=True, json=True)
+    assert dependencies.command(args) == 0
+    captured = capsys.readouterr()
+    assert len(captured.err.encode("utf-8")) < 65536
+    assert len(captured.err.encode("utf-8")) <= driver.MAX_TEXT + 128
+    payload = json.loads(captured.out)
+    assert payload["state"] == "applied"
+    assert len(payload["detail"].encode("utf-8")) <= driver.MAX_TEXT
 
 
 @pytest.mark.parametrize(
@@ -220,10 +324,13 @@ def test_command_preserves_optional_incomplete_warning_and_exits_zero(
     )
     args = argparse.Namespace(project_root=[tmp_path], machines=None, apply=True, json=True)
     assert dependencies.command(args) == 0
-    payload = json.loads(capsys.readouterr().out)
+    captured = capsys.readouterr()
+    payload = json.loads(captured.out)
     assert payload["state"] == "applied"
     assert "example-market::example-provider/opt" in payload["detail"]
     assert "ordinary-legacy-ownership-unresolved" in payload["detail"]
+    assert "example-market::example-provider/opt" in captured.err
+    assert "ordinary-legacy-ownership-unresolved" in captured.err
 
 
 def test_no_selected_dependency_never_resolves_or_executes_an_owner(
