@@ -352,6 +352,12 @@ def supersede_waiting(
     ]
     if "--auto" in spec.argv and any("--auto" not in request.spec.argv for request in peers):
         raise StateError("explicit update already waiting; automatic request not admitted")
+    if "--auto" in spec.argv:
+        incoming_pinned = bool(dict(spec.context).get("WORKTREE_MANAGER_ROOT"))
+        peers = [
+            request for request in peers
+            if bool(dict(request.spec.context).get("WORKTREE_MANAGER_ROOT")) == incoming_pinned
+        ]
     db.executemany(
         """UPDATE requests SET state='completed',exit_code=125,error=?,finished_at=?
         WHERE id=?""",
