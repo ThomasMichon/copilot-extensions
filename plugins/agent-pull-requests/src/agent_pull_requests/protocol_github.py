@@ -251,6 +251,7 @@ class GitHubProtocolDriver:
             "number": int(pr.get("number", number)),
             "node_id": str(pr.get("id") or ""),
             "title": str(pr.get("title") or ""),
+            "body": str(pr.get("body") or ""),
             "url": str(pr.get("url") or ""),
             "state": str(pr.get("state") or ""),
             "isDraft": bool(pr.get("isDraft", False)),

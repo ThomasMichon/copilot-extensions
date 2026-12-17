@@ -26,8 +26,10 @@ from .cli_idempotency import IdempotencyLedger, ReconcileResult
 from .dynamic_subscriptions import _normalize_api_base
 from .protocol_base import ProtocolError, strip_wip_title
 from .protocol_drivers import get_protocol_driver, resolve_driver_and_config
+from .protocol_github import github_endpoints
 from .repo_config import (
     ResolvedRepoConfig,
+    _find_git_root,
     _read_git_origin_url,
     parse_remote_slug_and_protocol,
 )
@@ -97,9 +99,10 @@ def _validate_required_body_sections(body: str, required_sections: tuple[str, ..
         )
 
 
-def _validate_checkout_push_binding(cwd: Path, repo: str, config: ResolvedRepoConfig) -> None:
+def validate_checkout_push_binding(cwd: Path, repo: str, config: ResolvedRepoConfig) -> None:
     """Confirm the local checkout's origin remote matches the resolved target repo/protocol/endpoint."""
-    origin_url = _read_git_origin_url(cwd)
+    git_root = _find_git_root(cwd) or cwd
+    origin_url = _read_git_origin_url(git_root)
     if not origin_url:
         raise ValueError(
             f"local checkout {cwd} has no origin remote; refusing to push for target {repo!r}"
@@ -115,13 +118,44 @@ def _validate_checkout_push_binding(cwd: Path, repo: str, config: ResolvedRepoCo
             f"refusing local push: checkout origin protocol {origin_proto!r} "
             f"does not match target protocol {config.protocol!r}"
         )
-    norm_origin_api = _normalize_api_base(origin_api) if origin_api else ""
-    norm_cfg_api = _normalize_api_base(config.api_base) if config.api_base else ""
-    if norm_origin_api and norm_cfg_api and norm_origin_api != norm_cfg_api:
-        raise ValueError(
-            f"refusing local push: checkout origin endpoint {norm_origin_api!r} "
-            f"does not match target endpoint {norm_cfg_api!r}"
-        )
+    if config.protocol == "github":
+        origin_rest, _ = github_endpoints(origin_api)
+        cfg_rest, _ = github_endpoints(config.api_base)
+        if origin_rest.casefold() != cfg_rest.casefold():
+            raise ValueError(
+                f"refusing local push: checkout origin endpoint {origin_rest!r} "
+                f"does not match target endpoint {cfg_rest!r}"
+            )
+    else:
+        norm_origin_api = _normalize_api_base(origin_api) if origin_api else ""
+        norm_cfg_api = _normalize_api_base(config.api_base) if config.api_base else ""
+        if norm_origin_api and norm_cfg_api and norm_origin_api != norm_cfg_api:
+            raise ValueError(
+                f"refusing local push: checkout origin endpoint {norm_origin_api!r} "
+                f"does not match target endpoint {norm_cfg_api!r}"
+            )
+
+
+def _capture_create_baseline(
+    driver: Any, repo: str, *, config: ResolvedRepoConfig, source_head_sha: str,
+) -> dict[str, Any]:
+    preexisting: list[int] = []
+    baseline_captured = False
+    try:
+        pulls = driver.list_pulls(repo, state="all", limit=100, config=config)
+        preexisting = [
+            int(item["number"])
+            for item in pulls
+            if isinstance(item, dict) and int(item.get("number") or 0) > 0
+        ]
+        baseline_captured = len(pulls) < 100
+    except Exception:
+        baseline_captured = False
+    return {
+        "baseline_captured": baseline_captured,
+        "preexisting_numbers": preexisting,
+        "source_head_sha": source_head_sha,
+    }
 
 
 def _reconcile_standalone_create(
@@ -133,11 +167,22 @@ def _reconcile_standalone_create(
     title: str,
     config: ResolvedRepoConfig,
     raw_key: str,
+    attempt_meta: dict[str, Any] | None = None,
 ) -> ReconcileResult:
+    meta = dict(attempt_meta or {})
+    if not meta.get("baseline_captured"):
+        return (
+            "uncertain",
+            f"previous create with --key {raw_key!r} has no complete pre-dispatch baseline; "
+            "reconcile provider state manually before retrying",
+        )
+    raw_pre = meta.get("preexisting_numbers")
+    preexisting = {int(n) for n in raw_pre if isinstance(n, int)} if isinstance(raw_pre, list) else set()
+    expected_sha = str(meta.get("source_head_sha") or "").strip().lower()
     limit = 100
     try:
-        # Search across ALL states (open, closed, merged) so a created-then-closed PR
-        # is never misclassified as not_applied and reopened as a duplicate.
+        # Search across ALL states (open, closed, merged) and ignore any PR that existed
+        # before this attempt was dispatched.
         pulls = driver.list_pulls(repo, state="all", limit=limit, config=config)
     except Exception as exc:
         return (
@@ -145,23 +190,30 @@ def _reconcile_standalone_create(
             f"previous create with --key {raw_key!r} failed reconciliation ({exc}); check PR status",
         )
     for item in pulls:
+        num = int(item.get("number") or 0)
+        if num <= 0 or num in preexisting:
+            continue
         item_head = str(item.get("headRefName") or item.get("head_branch") or "")
         item_base = str(item.get("baseRefName") or item.get("base_branch") or "")
         item_title = str(item.get("title") or "")
-        if item_head == head and (not base or not item_base or item_base == base) and item_title == title:
-            return (
-                "applied",
-                {
-                    "repo": repo,
-                    "number": int(item.get("number") or 0),
-                    "url": str(item.get("url") or ""),
-                    "title": item_title,
-                    "head": item_head,
-                    "base": item_base,
-                    "state": str(item.get("state") or "").lower(),
-                    "created": True,
-                },
-            )
+        item_sha = str(item.get("headRefOid") or item.get("head_sha") or "").strip().lower()
+        if item_head != head or (base and item_base and item_base != base) or item_title != title:
+            continue
+        if expected_sha and item_sha and item_sha != expected_sha:
+            continue
+        return (
+            "applied",
+            {
+                "repo": repo,
+                "number": num,
+                "url": str(item.get("url") or ""),
+                "title": item_title,
+                "head": item_head,
+                "base": item_base,
+                "state": str(item.get("state") or "").lower(),
+                "created": True,
+            },
+        )
     if len(pulls) >= limit:
         return (
             "uncertain",
@@ -250,7 +302,18 @@ def _resolve_merge_mode(
     explicit_auto: bool,
     explicit_consent: bool,
 ) -> tuple[bool, str]:
-    """Resolve ``(auto, automerge_label)`` honoring label-consent vs native auto-merge."""
+    """Resolve ``(auto, automerge_label)`` honoring human-merge and consent-label policy."""
+    merge_actor = config.merge_actor.strip().lower()
+    if merge_actor == "human":
+        raise ValueError(
+            f"repository {config.repo!r} merge policy requires a human merge actor "
+            "(merge_actor='human'); refusing automated standalone merge"
+        )
+    if config.automerge_label and explicit_now:
+        raise ValueError(
+            f"repository {config.repo!r} uses consent-label merge policy "
+            f"({config.automerge_label!r}); use --consent instead of --now"
+        )
     if explicit_auto:
         return True, ""
     want_consent = explicit_consent or (bool(config.automerge_label) and not explicit_now)
@@ -412,7 +475,7 @@ def run_create(
             if not raw_title:
                 raise ValueError("creating a pull request with --head requires --title")
         else:
-            _validate_checkout_push_binding(cwd, repo, config)
+            validate_checkout_push_binding(cwd, repo, config)
             branch_override = getattr(args, "branch", None)
             tracked_entry = (
                 None
@@ -474,7 +537,14 @@ def run_create(
                 raw_key,
                 fp,
                 reconcile_fn=lambda: _reconcile_standalone_create(
-                    driver, repo, head=head, base=base, title=eff_title, config=config, raw_key=raw_key,
+                    driver,
+                    repo,
+                    head=head,
+                    base=base,
+                    title=eff_title,
+                    config=config,
+                    raw_key=raw_key,
+                    attempt_meta=ledger.get_attempt_meta(scope, raw_key),
                 ),
             )
             if cached is not None:
@@ -537,7 +607,10 @@ def run_create(
         else:
             try:
                 if ledger is not None:
-                    ledger.mark_dispatched(scope, raw_key, token)
+                    attempt_meta = _capture_create_baseline(
+                        driver, repo, config=config, source_head_sha=source_head_sha,
+                    )
+                    ledger.mark_dispatched(scope, raw_key, token, attempt_meta=attempt_meta)
                 result = driver.create_pull(
                     repo,
                     head=head,

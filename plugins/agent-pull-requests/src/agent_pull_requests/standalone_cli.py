@@ -430,16 +430,23 @@ def _cached_checks_state(
     repo: str,
     number: int,
     *,
+    expected_head_sha: str,
     config: ResolvedRepoConfig,
     watch_request: WatchRequest | None,
     state_root: Path,
 ) -> str:
+    """Reuse cached ``checks_state`` ONLY when the cached head SHA matches ``expected_head_sha``."""
+    target_sha = expected_head_sha.strip().lower()
+    if not target_sha:
+        return ""
     cached = read_cached_snapshot(
         repo, number, config=config, ensure_temp=False, fetch_on_miss=False,
         watch_request=watch_request, state_root=state_root,
     )
     if cached is not None and isinstance(cached.get("snapshot"), dict):
-        return str(cached["snapshot"].get("checks_state") or "").lower()
+        cached_sha = str(cached["snapshot"].get("head_sha") or "").strip().lower()
+        if cached_sha and cached_sha == target_sha:
+            return str(cached["snapshot"].get("checks_state") or "").lower()
     return ""
 
 
@@ -468,8 +475,14 @@ def fetch_status_standalone(
     root = resolve_state_root(explicit=state_root)
     enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
     status = driver.get_status(repo, number, config=config)
+    observed_head = str(status.get("headRefOid") or status.get("headSha") or status.get("head_sha") or "")
     prior_checks = _cached_checks_state(
-        repo, number, config=config, watch_request=watch_request, state_root=root,
+        repo,
+        number,
+        expected_head_sha=observed_head,
+        config=config,
+        watch_request=watch_request,
+        state_root=root,
     )
     observe_snapshot(
         repo,
@@ -572,8 +585,14 @@ def run_status(
                                     )
                                     resolved_ids.append(tid)
                             status["resolved_thread_ids"] = resolved_ids
+                observed_head = str(status.get("headRefOid") or status.get("headSha") or status.get("head_sha") or "")
                 prior_checks = _cached_checks_state(
-                    repo, number, config=config, watch_request=watch_request, state_root=root,
+                    repo,
+                    number,
+                    expected_head_sha=observed_head,
+                    config=config,
+                    watch_request=watch_request,
+                    state_root=root,
                 )
                 observe_snapshot(
                     repo,

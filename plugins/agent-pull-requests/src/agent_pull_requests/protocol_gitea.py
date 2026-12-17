@@ -413,13 +413,18 @@ class GiteaProtocolDriver:
             if isinstance(lbl, dict) and isinstance(lbl.get("name"), str)
         ]
         _, is_wip = strip_wip_title(str(pr.get("title") or ""), config.wip_title_prefixes)
+        head_repo = head.get("repo") if isinstance(head, dict) else None
+        head_full_name = str(head_repo.get("full_name") or "") if isinstance(head_repo, dict) else ""
         return {
             "repo": repo,
             "number": int(pr.get("number", number)),
             "title": str(pr.get("title") or ""),
+            "body": str(pr.get("body") or ""),
             "url": str(pr.get("html_url") or ""),
             "state": state,
             "isDraft": bool(pr.get("draft", False)) or is_wip,
+            "isCrossRepository": bool(head_full_name and head_full_name.casefold() != repo.casefold()),
+            "headRepository": head_full_name,
             "mergeable": mergeable,
             "reviewDecision": _derive_gitea_review_decision(reviews),
             "headRefName": str(head.get("ref") or "") if isinstance(head, dict) else "",

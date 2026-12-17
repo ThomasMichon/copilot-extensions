@@ -755,6 +755,93 @@ def test_review_round2_wait_edge_cases_merge_policy_work_item_and_nudge_outcomes
     assert no_live["has_pr"] is False and no_live["url"] == ""
 
 
+def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression coverage for Copilot Round 3 review findings on CE#16623."""
+    drivers = {"github": _FakeDriver("github"), "gitea": _FakeDriver("gitea"), "azure-devops": _FakeDriver("azure-devops")}
+    state_root = _isolate_env(tmp_path, monkeypatch, drivers)
+    gh = drivers["github"]
+
+    # 1. Cached checks are NOT reused after head SHA advances:
+    gh.snapshots_queue = [
+        PRSnapshot("open", False, HEAD_SHA, "MERGEABLE", "APPROVED", "success", "2026-12-16T12:00:00Z", "github"),
+    ]
+    assert cli.main(["cursor", "--repo", "org/sha", "--number", "4"]) == 0
+    capsys.readouterr()
+    new_sha = "b" * 40
+    gh.snapshot = PRSnapshot("open", False, new_sha, "MERGEABLE", "APPROVED", "", "2026-12-16T12:01:00Z", "github")
+    assert cli.main(["status", "--repo", "org/sha", "--number", "4", "--json"]) == 0
+    capsys.readouterr()
+    cached = DynamicSubscriptionStore(state_root=state_root, persist=True).cached_snapshot("org/sha", 4, protocol="github")
+    assert cached is not None and cached["snapshot"]["head_sha"] == new_sha
+    assert cached["snapshot"]["checks_state"] == ""
+
+    # 2. Missing head_sha fails closed when --expected-head is supplied:
+    gh.snapshot = PRSnapshot("open", False, "", "MERGEABLE", "", "", "", "github")
+    assert cli.main([
+        "comment", "--repo", "org/sha", "--number", "4", "--body", "hi", "--expected-head", HEAD_SHA, "--json",
+    ]) == 2
+    capsys.readouterr()
+
+    # 3. `push --title` fails closed:
+    assert cli.main(["push", "--title", "Commit msg", "--json"]) == 2
+    capsys.readouterr()
+
+    # 4. `merge` refuses human-merge repos and refuses `--now` on consent-label repos:
+    home = tmp_path / "home"
+    (home / ".agent-worktrees").mkdir(parents=True, exist_ok=True)
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "github", "merge_actor": "human"}}),
+        encoding="utf-8",
+    )
+    assert cli.main(["merge", "--repo", "org/human", "--number", "1", "--json"]) == 2
+    assert "human" in json.loads(capsys.readouterr().out)["error"]
+
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "github", "automerge_label": "auto-merge"}}),
+        encoding="utf-8",
+    )
+    assert cli.main(["merge", "--repo", "org/consent", "--number", "1", "--now", "--json"]) == 2
+    assert "--consent" in json.loads(capsys.readouterr().out)["error"]
+
+    # 5. `update --body` preserves existing agent-worktrees:source marker:
+    marker = "<!-- agent-worktrees:source codename=demo -->"
+
+    class _MarkerDriver(_FakeDriver):
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            base = super().get_status(repo, number, config=config, token=token)
+            base["body"] = f"Old body\n\n{marker}\n"
+            return base
+
+    md = _MarkerDriver("github")
+    drivers["github"] = md
+    assert cli.main(["update", "--repo", "org/m", "--number", "8", "--body", "New summary", "--json"]) == 0
+    capsys.readouterr()
+    upd_call = [c for c in md.calls if c[0] == "update_pull"][-1][1]
+    assert "New summary" in upd_call["body"] and marker in upd_call["body"]
+
+    # 6. Subdirectory git root + canonical GHE endpoint comparison:
+    ghe_repo = tmp_path / "ghe-repo"
+    sub = ghe_repo / "src"
+    sub.mkdir(parents=True)
+    git_exe = shutil.which("git")
+    assert git_exe is not None
+    subprocess.run([git_exe, "-C", str(ghe_repo), "init", "-b", "main"], check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_exe, "-C", str(ghe_repo), "remote", "add", "origin", "https://forge.example.test/org/app.git"],
+        check=True,
+        capture_output=True,
+    )
+    from agent_pull_requests.repo_config import ResolvedRepoConfig
+
+    standalone_create_merge.validate_checkout_push_binding(
+        sub,
+        "org/app",
+        ResolvedRepoConfig(repo="org/app", protocol="github", perspective="author", api_base="https://forge.example.test/api/v3"),
+    )
+
+
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
     """Static guard: standalone CLI modules must never shell out to agent-worktrees PR subcommands."""
     src_dir = Path(__file__).resolve().parents[1] / "src" / "agent_pull_requests"

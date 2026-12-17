@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -20,12 +21,13 @@ from .cli_convergence import (
 )
 from .protocol_base import ProtocolError, normalize_review_event
 from .protocol_drivers import get_protocol_driver
-from .repo_config import ResolvedRepoConfig, _read_git_origin_url, parse_remote_slug_and_protocol
+from .repo_config import ResolvedRepoConfig
 from .standalone_cli import (
     emit_error,
     resolve_cwd,
     resolve_pr_target,
     resolve_project,
+    resolve_target,
     run_author_capabilities,
     run_bar,
     run_cursor,
@@ -49,6 +51,9 @@ from .standalone_create_merge import (
 from .standalone_create_merge import (
     run_merge as run_merge,
 )
+from .standalone_create_merge import (
+    validate_checkout_push_binding,
+)
 from .standalone_subscriptions import (
     WatchRequest,
     enroll_for_author_lifecycle,
@@ -64,6 +69,35 @@ from .standalone_worktree import (
     update_local_tracked_pr,
 )
 
+_SOURCE_MARKER_RE = re.compile(r"<!--\s*agent-worktrees:source\b[^>]*-->")
+
+
+def _preserve_source_marker(new_body: str, existing_body: str) -> str:
+    """Preserve an existing ``agent-worktrees:source`` HTML marker when replacing PR body."""
+    if not existing_body:
+        return new_body
+    existing_markers = _SOURCE_MARKER_RE.findall(existing_body)
+    if not existing_markers:
+        return new_body
+    if len(existing_markers) > 1:
+        raise ValueError(
+            "existing PR description contains multiple ambiguous agent-worktrees:source markers; "
+            "refusing to overwrite description"
+        )
+    marker = existing_markers[0]
+    new_markers = _SOURCE_MARKER_RE.findall(new_body)
+    if len(new_markers) > 1:
+        raise ValueError("replacement PR description contains multiple agent-worktrees:source markers")
+    if len(new_markers) == 1:
+        if new_markers[0] != marker:
+            raise ValueError(
+                "replacement PR description alters the published agent-worktrees:source marker; "
+                "omit the marker to preserve the original automatically"
+            )
+        return new_body
+    trimmed = new_body.rstrip()
+    return f"{trimmed}\n\n{marker}\n" if trimmed else f"{marker}\n"
+
 
 def _verify_expected_head(
     driver: Any,
@@ -77,9 +111,10 @@ def _verify_expected_head(
         return ""
     snap = driver.get_snapshot(repo, number, config=config)
     observed = str(snap.head_sha or "")
-    if observed and observed.lower() != expected_head.strip().lower():
+    # Treat missing head_sha as a mismatch so guarded operations never run unfenced.
+    if not observed or observed.lower() != expected_head.strip().lower():
         raise ValueError(
-            f"head SHA mismatch on {repo}#{number}: expected {expected_head}, observed {observed}"
+            f"head SHA mismatch on {repo}#{number}: expected {expected_head}, observed {observed or '<missing>'}"
         )
     return observed
 
@@ -154,6 +189,11 @@ def run_push(args: argparse.Namespace) -> int:
     json_mode = bool(getattr(args, "json", False))
     try:
         _reject_unsupported_config(args)
+        if getattr(args, "title", None) is not None or getattr(args, "credential_command", None) is not None:
+            raise ValueError(
+                "--title and --credential-command on push require an explicit --worktrees-command; "
+                "refusing to silently ignore commit creation or credentialed provider readback"
+            )
         if getattr(args, "dry_run", False):
             if not convergence_enabled():
                 raise ValueError("--dry-run is disabled for push")
@@ -161,29 +201,40 @@ def run_push(args: argparse.Namespace) -> int:
             return 0
         cwd = Path(str(args.workspace)).resolve() if getattr(args, "workspace", None) else resolve_cwd(args)
         explicit_head = str(getattr(args, "head", None) or "").strip()
+        tracked = resolve_active_tracked_pr_entry(cwd, project=resolve_project(args))
+        has_explicit_target = any(
+            getattr(args, attr, None) is not None
+            for attr in ("repo", "protocol", "api_base")
+        )
+        if has_explicit_target:
+            target_repo, _, target_config = resolve_target(args, verb="push", require_number=False)
+            validate_checkout_push_binding(cwd, target_repo, target_config)
+        elif isinstance(tracked, dict) and tracked.get("repo"):
+            tracked_repo = str(tracked["repo"]).strip()
+            _, _, target_config = resolve_target(
+                argparse.Namespace(
+                    repo=tracked_repo,
+                    number=None,
+                    claimant_dir=str(cwd),
+                    project=resolve_project(args),
+                    protocol=None,
+                    perspective="author",
+                    api_base=None,
+                ),
+                verb="push",
+                require_number=False,
+            )
+            validate_checkout_push_binding(cwd, tracked_repo, target_config)
         if explicit_head:
             branch = explicit_head
         else:
-            tracked = resolve_active_tracked_pr_entry(cwd, project=resolve_project(args))
             tracked_branch = (
                 str(tracked.get("branch") or "").strip()
                 if isinstance(tracked, dict)
                 and str(tracked.get("state") or "open").lower() not in {"merged", "closed", "abandoned"}
                 else ""
             )
-            if tracked_branch:
-                tracked_repo = str(tracked.get("repo") or "").strip() if isinstance(tracked, dict) else ""
-                origin_url = _read_git_origin_url(cwd)
-                if tracked_repo and origin_url:
-                    origin_slug, _, _ = parse_remote_slug_and_protocol(origin_url)
-                    if origin_slug and origin_slug.casefold() != tracked_repo.casefold():
-                        raise ValueError(
-                            f"refusing push: checkout origin {origin_slug!r} does not match "
-                            f"tracked PR repository {tracked_repo!r}"
-                        )
-                branch = tracked_branch
-            else:
-                branch = current_git_branch(cwd)
+            branch = tracked_branch or current_git_branch(cwd)
         result = git_push_branch(
             branch,
             cwd=cwd,
@@ -247,20 +298,30 @@ def run_update(
         if getattr(args, "body", None) is not None or getattr(args, "body_file", None) is not None:
             body = _read_text_input(args, text_attr="body", file_attr="body_file", required=False)
 
+        pr_status: dict[str, Any] | None = None
+        if want_push or body is not None:
+            pr_status = driver.get_status(repo, number, config=config)
+
+        if body is not None and pr_status is not None:
+            body = _preserve_source_marker(body, str(pr_status.get("body") or ""))
+
         if want_push:
             cwd = resolve_cwd(args)
-            origin_url = _read_git_origin_url(cwd)
-            if origin_url:
-                origin_slug, _, _ = parse_remote_slug_and_protocol(origin_url)
-                if origin_slug and origin_slug.casefold() != repo.casefold():
+            if pr_status is not None:
+                head_repo = str(pr_status.get("headRepository") or "").strip()
+                if pr_status.get("isCrossRepository") is True or (
+                    head_repo and head_repo.casefold() != repo.casefold()
+                ):
                     raise ValueError(
-                        f"refusing update --push: checkout origin {origin_slug!r} does not match target PR repo {repo!r}"
+                        f"refusing update --push for fork/cross-repository PR {repo}#{number} "
+                        f"(head repository {head_repo or '<fork>'!r}); push directly to the fork remote"
                     )
-            pr_status = driver.get_status(repo, number, config=config)
+            validate_checkout_push_binding(cwd, repo, config)
             target_branch = (
                 str(pr_status.get("headRefName") or pr_status.get("head_branch") or "").strip()
-                or current_git_branch(cwd)
-            )
+                if pr_status is not None
+                else ""
+            ) or current_git_branch(cwd)
             push_result = git_push_branch(target_branch, cwd=cwd, dry_run=False)
 
         if not has_metadata:

@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -361,6 +362,24 @@ def update_local_tracked_pr(
         if target_idx is not None:
             prs[target_idx] = entry
         else:
+            # Stamp monotonic opened_at so newly appended PRs rank above older open PRs.
+            if not entry.get("opened_at"):
+                now_dt = datetime.now(timezone.utc)
+                latest_dt: datetime | None = None
+                for existing in prs:
+                    raw_ts = existing.get("opened_at")
+                    if isinstance(raw_ts, str) and raw_ts.strip():
+                        try:
+                            parsed_dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                            if parsed_dt.tzinfo is None:
+                                parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                            if latest_dt is None or parsed_dt > latest_dt:
+                                latest_dt = parsed_dt
+                        except ValueError:
+                            pass
+                if latest_dt is not None and now_dt <= latest_dt:
+                    now_dt = latest_dt + timedelta(seconds=1)
+                entry["opened_at"] = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
             prs.append(entry)
         record["prs"] = prs
         record["pr"] = dict(entry)
@@ -425,17 +444,19 @@ def git_push_branch(
             raise ValueError(
                 f"local HEAD mismatch in {root}: expected {expected_head}, observed {observed_head or '<none>'}"
             )
-    if expected_remote_head:
+    if expected_remote_head is not None:
+        # Distinguish omitted (None) from "" (remote branch must be absent).
         # Verify the remote tip read-only without enabling force-pushing so fast-forward
         # protection is always preserved (never discarding published commits).
         ls_out = _git_output(root, "ls-remote", remote, f"refs/heads/{branch}")
         if ls_out is None:
             raise RuntimeError(f"failed to observe remote tip for {remote}/{branch}")
         remote_sha = ls_out.strip().split()[0] if ls_out.strip() else ""
-        if remote_sha.lower() != expected_remote_head.strip().lower():
+        expected_clean = expected_remote_head.strip().lower()
+        if remote_sha.lower() != expected_clean:
             raise ValueError(
                 f"remote head mismatch on {remote}/{branch}: "
-                f"expected {expected_remote_head}, observed {remote_sha or '<absent>'}"
+                f"expected {expected_remote_head or '<absent>'}, observed {remote_sha or '<absent>'}"
             )
     git_bin = shutil.which("git") or "git"
     argv = [git_bin, "-C", str(root), "push", "-u", remote, f"HEAD:{branch}"]
