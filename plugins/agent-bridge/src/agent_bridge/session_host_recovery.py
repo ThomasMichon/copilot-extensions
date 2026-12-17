@@ -894,11 +894,11 @@ class _SessionHostRecoveryMixin:
             remote_cwd, acp_command = apply_codespace_subtree(
                 cs_target, base_ws, subdir=target.subdir, plugin_policy=target.plugin_policy,
             )
-            if target.cwd and remote_cwd != target.cwd:
+            if target.cwd and base_ws != target.cwd:
                 raise AgentHostingError("CodeSpace recovery changed the retained execution checkout")
             target.codespace = cs_target
-            target.cwd = remote_cwd
-            self._db.update_session_target(session.session_id, target.to_json(), remote_cwd)
+            target.cwd = base_ws
+            self._db.update_session_target(session.session_id, target.to_json(), base_ws)
             from .venue_plugins import prepare_venue_plugins
             from .session_host.codespace_transport import codespace_child_preparer
             spawner.prepare_child = codespace_child_preparer(

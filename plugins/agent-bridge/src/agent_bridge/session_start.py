@@ -691,8 +691,8 @@ class _SessionStartMixin:
                     base_ws = await resolve_execution_workspace(cs_target, cs_spawner.transport)
                     remote_cwd, acp_command = apply_codespace_subtree(cs_target, base_ws, subdir=target.subdir, plugin_policy=target.plugin_policy)
                     target.codespace = cs_target
-                    target.cwd = remote_cwd
-                    self._db.update_session_target(session_id, target.to_json(), remote_cwd)
+                    target.cwd = base_ws
+                    self._db.update_session_target(session_id, target.to_json(), base_ws)
                     if not parity_fault:
                         from .session_host.codespace_transport import codespace_child_preparer
                         cs_spawner.prepare_child = cast(

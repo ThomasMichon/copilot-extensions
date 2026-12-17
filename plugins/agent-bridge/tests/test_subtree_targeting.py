@@ -295,6 +295,12 @@ class TestIsolatedPluginPreparation:
             json.dumps({"enabledPlugins": {"child@shared-mp": True}}),
             encoding="utf-8",
         )
+        subtree_settings = sub / ".github" / "copilot" / "settings.json"
+        subtree_settings.parent.mkdir(parents=True, exist_ok=True)
+        subtree_settings.write_text(
+            json.dumps({"enabledPlugins": {"island@subtree-mp": True}}),
+            encoding="utf-8",
+        )
         settings_path = repo / ".github" / "copilot" / "settings.local.json"
         settings_path.write_text(
             json.dumps({
@@ -305,6 +311,7 @@ class TestIsolatedPluginPreparation:
                 "extraKnownMarketplaces": {
                     "unused-mp": {"source": {"source": "directory", "path": "/tmp/unused"}},
                     "shared-mp": {"source": {"source": "directory", "path": "/tmp/shared"}},
+                    "subtree-mp": {"source": {"source": "directory", "path": "/tmp/subtree"}},
                     "restored-mp": {"source": {"source": "directory", "path": "/tmp/staged"}},
                 },
             }),
@@ -318,6 +325,7 @@ class TestIsolatedPluginPreparation:
                 "extraKnownMarketplaces": {
                     "unused-mp": {"source": {"source": "directory", "path": "/tmp/unused"}},
                     "shared-mp": {"source": {"source": "directory", "path": "/tmp/shared"}},
+                    "subtree-mp": {"source": {"source": "directory", "path": "/tmp/subtree"}},
                     "restored-mp": {"source": {"source": "directory", "path": "/tmp/staged"}},
                 },
                 "marketplaceOrigins": {
@@ -341,6 +349,7 @@ class TestIsolatedPluginPreparation:
         assert updated["enabledPlugins"]["operator-authored@custom"] is True
         assert "unused-mp" not in updated["extraKnownMarketplaces"]
         assert "shared-mp" in updated["extraKnownMarketplaces"]
+        assert "subtree-mp" in updated["extraKnownMarketplaces"]
         assert updated["extraKnownMarketplaces"]["restored-mp"] == {
             "source": {"source": "github", "repo": "org/original"},
         }
@@ -554,7 +563,8 @@ class TestCoreV2SubtreeTargeting:
             },
         )
         serialized = serialize_spawn_target(real_target)
-        assert "subdir" not in serialized
+        assert serialized["subdir"] == "sub/app"
+        assert serialized["plugin_policy"] == "isolated"
 
         reg = SessionRegistryStore(tmp_path / "reg.db")
         reg.upsert(
@@ -738,3 +748,30 @@ class TestCoreV2SubtreeTargeting:
         )
         with pytest.raises(ValueError, match="privileged relay"):
             subtree_targeting.apply_to_spawn_target(relay_target, plugin_policy="isolated")
+
+    def test_new_writer_old_reader_fails_closed_for_subtree_and_accepts_ordinary_targets(self) -> None:
+        from dataclasses import fields
+
+        legacy_keys = {
+            f.name for f in fields(spawn_target.SpawnTarget)
+            if f.name not in {"subdir", "plugin_policy"}
+        }
+
+        def _old_reader_loads(raw_json: str) -> dict[str, object]:
+            data: dict[str, object] = dict(json.loads(raw_json))
+            unexpected = set(data) - legacy_keys
+            if unexpected:
+                raise TypeError(f"Old SpawnTarget reader rejected unsupported fields: {sorted(unexpected)}")
+            return data
+
+        ordinary = spawn_target.SpawnTarget(type="local", cwd="/tmp/wt")
+        assert _old_reader_loads(ordinary.to_json())["cwd"] == "/tmp/wt"
+
+        subtree_target = spawn_target.SpawnTarget(
+            type="local", cwd="/tmp/wt", subdir="sub/app", plugin_policy="isolated",
+        )
+        with pytest.raises(TypeError, match="subdir"):
+            _old_reader_loads(subtree_target.to_json())
+        restored = spawn_target.SpawnTarget.from_json(subtree_target.to_json())
+        assert restored.subdir == "sub/app"
+        assert restored.plugin_policy == "isolated"

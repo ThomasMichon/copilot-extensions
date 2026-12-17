@@ -136,11 +136,16 @@ def _prune_local_projected_plugins(
                     prior_plugins.pop(source)
                     changed = True
         needed_marketplaces: set[str] = set()
-        for rel in SETTINGS_RELS:
-            layer = data if rel == (".github", "copilot", "settings.local.json") else _settings_document(repo.joinpath(*rel))
-            for src, enabled in layer.get("enabledPlugins", {}).items():
-                if enabled and "@" in src:
-                    needed_marketplaces.add(src.rsplit("@", 1)[1])
+        scan_roots = [repo] if ws == repo else [repo, ws]
+        for scan_root in scan_roots:
+            for rel in SETTINGS_RELS:
+                if scan_root == repo and rel == (".github", "copilot", "settings.local.json"):
+                    layer = data
+                else:
+                    layer = _settings_document(scan_root.joinpath(*rel))
+                for src, enabled in layer.get("enabledPlugins", {}).items():
+                    if enabled and "@" in src:
+                        needed_marketplaces.add(src.rsplit("@", 1)[1])
         if isinstance(marketplaces, dict):
             for name, value in list(prior_marketplaces.items()):
                 if name not in marketplaces or marketplaces[name] != value:
@@ -556,10 +561,10 @@ async def prepare_venue_plugins(
             f"_ab_repo=$(env {unset_git} git -C {ws_q} rev-parse --show-toplevel 2>/dev/null || true)\n"
             f"_ab_git_dir=$(env {unset_git} git -C {ws_q} rev-parse --absolute-git-dir 2>/dev/null || true)\n"
             'if [ -n "$_ab_repo" ] && [ -n "$_ab_git_dir" ] && [ -f "$_ab_git_dir/copilot-venue-plugins/ownership.json" ]; then\n'
-            'python3 - "$_ab_repo" "$_ab_git_dir" <<\'ISOLATED_PRUNE_PY\'\n'
+            f'python3 - "$_ab_repo" "$_ab_git_dir" {ws_q} <<\'ISOLATED_PRUNE_PY\'\n'
             "import fcntl, json, os, sys\n"
             "from pathlib import Path\n"
-            "repo, git_dir = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()\n"
+            "repo, git_dir, ws = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve(), Path(sys.argv[3]).resolve()\n"
             "state, sdir = git_dir / 'copilot-venue-plugins', repo / '.github' / 'copilot'\n"
             "receipt_p, settings_p = state / 'ownership.json', sdir / 'settings.local.json'\n"
             "if not state.resolve().is_relative_to(git_dir) or not sdir.resolve().is_relative_to(repo): sys.exit(0)\n"
@@ -577,11 +582,12 @@ async def prepare_venue_plugins(
             "            if k in cur_p and cur_p[k] == v:\n"
             "                cur_p.pop(k); owned_p.pop(k); changed = True\n"
             "    needed = set()\n"
-            "    for rel in (('.github','copilot','settings.json'),('.github','copilot','settings.local.json'),('.claude','settings.json'),('.claude','settings.local.json')):\n"
-            "        p = repo.joinpath(*rel)\n"
-            "        doc = data if rel == ('.github','copilot','settings.local.json') else (json.loads(p.read_text('utf-8')) if p.is_file() else {})\n"
-            "        for src, en in (doc.get('enabledPlugins') or {}).items():\n"
-            "            if en and '@' in src: needed.add(src.rsplit('@', 1)[1])\n"
+            "    for root in ([repo] if ws == repo else [repo, ws]):\n"
+            "        for rel in (('.github','copilot','settings.json'),('.github','copilot','settings.local.json'),('.claude','settings.json'),('.claude','settings.local.json')):\n"
+            "            p = root.joinpath(*rel)\n"
+            "            doc = data if (root == repo and rel == ('.github','copilot','settings.local.json')) else (json.loads(p.read_text('utf-8')) if p.is_file() else {})\n"
+            "            for src, en in (doc.get('enabledPlugins') or {}).items():\n"
+            "                if en and '@' in src: needed.add(src.rsplit('@', 1)[1])\n"
             "    owned_m, cur_m = dict(rec.get('extraKnownMarketplaces', {})), data.get('extraKnownMarketplaces')\n"
             "    origins, active = dict(rec.get('marketplaceOrigins', {})), dict(rec.get('marketplaceOriginActive', {}))\n"
             "    if isinstance(cur_m, dict):\n"

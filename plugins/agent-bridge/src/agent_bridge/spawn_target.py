@@ -179,16 +179,18 @@ class SpawnTarget:
         return bool(self.native_resume_id and (self.worktree_id or not self.cwd))
 
     def to_json(self) -> str:
-        """Persist preparation provenance inside prior readers' extensible metadata."""
+        """Persist preparation provenance; emit top-level subtree fields when set so older readers fail closed."""
         data = {
             key: value for key, value in asdict(self).items()
             if key not in {
                 "native_resume_id", "static_plugin_args", "local_plugin_preparation",
                 "prepared_plugins", "plugin_preparation_request", "bridge_preapproved",
-                "subdir", "plugin_policy",
             }
             and (
-                key not in {"execution_space_key", "remote_acp", "remote_acp_capabilities"}
+                key not in {
+                    "execution_space_key", "remote_acp", "remote_acp_capabilities",
+                    "subdir", "plugin_policy",
+                }
                 or value is not None
             )
         }
@@ -200,16 +202,11 @@ class SpawnTarget:
         venue = data["venue"] or {}
         overrides = venue.get(REQUEST_OVERRIDES_KEY, {})
         overrides.pop("plugin_preparation", None)
+        overrides.pop("subtree", None)
         if plugin_args is not None or self.local_plugin_preparation:
             overrides["plugin_preparation"] = {
                 "static_plugin_args": plugin_args,
                 "local_plugin_preparation": self.local_plugin_preparation,
-            }
-        overrides.pop("subtree", None)
-        if self.subdir is not None or self.plugin_policy is not None:
-            overrides["subtree"] = {
-                **({"subdir": self.subdir} if self.subdir is not None else {}),
-                **({"plugin_policy": self.plugin_policy} if self.plugin_policy is not None else {}),
             }
         if overrides or REQUEST_OVERRIDES_KEY in venue:
             venue[REQUEST_OVERRIDES_KEY] = overrides
