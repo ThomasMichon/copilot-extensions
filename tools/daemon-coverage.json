@@ -626,6 +626,7 @@
       "b:transport.py::_resolve_worktree._run::create_subprocess_exec": 1,
       "b:worktree_owner_operation.py::run_owner_operation::create_subprocess_exec": 1,
       "c:auth_preflight.py::enforce_host_ado_login::create_subprocess_exec": 1,
+      "c:relay_ensure.py::ensure_bridge_credential_relay_async::create_subprocess_exec": 1,
       "k:provider_ssh.py::_run_channel::Popen": 1,
       "k:provider_ssh.py::_serve_ssh::start_server": 1,
       "k:rescue_protocol.py::_docker_bytes::Popen": 1,
