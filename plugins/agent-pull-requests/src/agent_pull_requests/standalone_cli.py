@@ -706,6 +706,13 @@ def run_wait(
 
         raw_until = getattr(args, "until", None)
         until_tokens = _validate_until_tokens(raw_until)
+        unsupported_direct = sorted(until_tokens & {"threads_changed", "policies_changed", "gates_changed", "ready_for_human"})
+        if unsupported_direct:
+            raise ValueError(f"--until transition(s) {unsupported_direct} require rich observation streams unavailable in standalone wait")
+        if config.protocol == "azure-devops" and (until_tokens & {"approvals_changed", "commented"}):
+            raise ValueError(f"--until transition(s) {sorted(until_tokens & {'approvals_changed', 'commented'})} are unsupported for azure-devops (use votes_changed or review_changed)")
+        if config.protocol in {"github", "gitea"} and "votes_changed" in until_tokens:
+            raise ValueError(f"--until 'votes_changed' is unsupported for {config.protocol} (use approvals_changed or review_changed)")
         since_cursor = str(getattr(args, "since", None) or "").strip()
 
         driver = get_protocol_driver(config.protocol)
@@ -723,6 +730,8 @@ def run_wait(
             master_result = _fetch_from_master_if_covered(args, repo, number, config, state_root=root)
             if master_result is not None:
                 snap, status = master_result
+                if "commented" in until_tokens:
+                    raise ValueError("--until 'commented' is not exposed by federated master snapshots")
             elif status_override is not None:
                 status = status_override(repo, number)
                 snap = snapshot_from_status(status, provider=config.protocol)
@@ -759,16 +768,10 @@ def run_wait(
 
             if until_tokens:
                 if baseline_snap is None and not baseline_cursor:
-                    # Without --since, recognize already-terminal requested states immediately
-                    # rather than adopting them as baseline and timing out.
-                    if (snap.merged and ("merged" in until_tokens or "any" in until_tokens)):
+                    if snap.merged and ("merged" in until_tokens or "any" in until_tokens):
                         matched = ["merged"]
                         break
-                    if (
-                        snap.pr_state == "closed"
-                        and not snap.merged
-                        and ("closed" in until_tokens or "any" in until_tokens)
-                    ):
+                    if snap.pr_state == "closed" and not snap.merged and ("closed" in until_tokens or "any" in until_tokens):
                         matched = ["closed"]
                         break
                     baseline_snap = snap
@@ -778,14 +781,23 @@ def run_wait(
                 )
                 if matched:
                     break
-                # Advance checks baseline when a new run becomes pending so a subsequent
-                # success on the same head still fires checks_succeeded/checks_passed.
-                if (
-                    baseline_snap is not None
-                    and snap.checks_state.lower() in {"pending", "in_progress", "queued"}
-                    and baseline_snap.checks_state.lower() != snap.checks_state.lower()
-                ):
-                    baseline_snap = replace(baseline_snap, checks_state=snap.checks_state.lower())
+                # Lazily adopt concrete fields that were unknown in the initial baseline
+                # (e.g. mergeability "" -> MERGEABLE -> CONFLICTING) plus pending checks.
+                if baseline_snap is not None:
+                    updates: dict[str, Any] = {}
+                    if not baseline_snap.mergeable and snap.mergeable:
+                        updates["mergeable"] = snap.mergeable
+                    if not baseline_snap.head_sha and snap.head_sha:
+                        updates["head_sha"] = snap.head_sha
+                    if not baseline_snap.review_decision and snap.review_decision:
+                        updates["review_decision"] = snap.review_decision
+                    if (not baseline_snap.checks_state and snap.checks_state) or (
+                        snap.checks_state.lower() in {"pending", "in_progress", "queued"}
+                        and baseline_snap.checks_state.lower() != snap.checks_state.lower()
+                    ):
+                        updates["checks_state"] = snap.checks_state.lower()
+                    if updates:
+                        baseline_snap = replace(baseline_snap, **updates)
             else:
                 if str(status.get("state") or "").upper() in _WAIT_TERMINAL_STATES or snap.merged:
                     break
@@ -836,8 +848,10 @@ def run_cursor(
             repo, number, config=config, ensure_temp=True, fetch_on_miss=False,
             watch_request=watch_request, state_root=root,
         )
-        if cached is not None and isinstance(cached.get("snapshot"), dict):
-            snap = snapshot_from_cached_dict(cached["snapshot"], provider=config.protocol)
+        cached_snap = cached.get("snapshot") if isinstance(cached, dict) else None
+        cached_obs = cached_snap.get("observation") if isinstance(cached_snap, dict) else None
+        if isinstance(cached_snap, dict) and isinstance(cached_obs, dict) and cached_obs.get("fingerprints"):
+            snap = snapshot_from_cached_dict(cached_snap, provider=config.protocol)
         else:
             driver = get_protocol_driver(config.protocol)
             snap = driver.get_snapshot(repo, number, config=config)

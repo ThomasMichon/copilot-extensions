@@ -341,7 +341,12 @@ def _resolve_merge_mode(
     explicit_auto: bool,
     explicit_consent: bool,
 ) -> tuple[bool, str]:
-    """Resolve ``(auto, automerge_label)`` honoring human-merge and consent-label policy."""
+    """Resolve ``(auto, automerge_label)`` honoring role, human-merge, and consent-label policy."""
+    if config.has_roles:
+        raise ValueError(
+            f"repository {config.repo!r} defines pr.roles overrides; "
+            "refusing standalone merge without actor role resolution (pass --worktrees-command)"
+        )
     merge_actor = config.merge_actor.strip().lower()
     strategy = config.strategy.strip().lower()
     is_canonical_human_merge = (
@@ -535,6 +540,11 @@ def run_create(
             if not raw_title:
                 raise ValueError("creating a pull request with --head requires --title")
         else:
+            if config.has_roles:
+                raise ValueError(
+                    f"repository {config.repo!r} defines pr.roles overrides; "
+                    "refusing standalone create without actor role resolution (pass --worktrees-command)"
+                )
             if config.fork_enabled or getattr(args, "confirm_fork", False):
                 raise ValueError(
                     "fork-based PR creation (pr.fork.enabled / --confirm-fork) requires "
@@ -680,6 +690,7 @@ def run_create(
         if explicit_head is None:
             push_info = git_push_branch(
                 head, cwd=cwd, dry_run=False, expected_head=source_head_sha or None,
+                protected_branches=config.protected_branches, default_branch=config.default_branch,
             )
             if getattr(args, "no_open", False):
                 if ledger is not None:

@@ -532,9 +532,21 @@ def git_push_branch(
     dry_run: bool = False,
     expected_head: str | None = None,
     expected_remote_head: str | None = None,
+    protected_branches: tuple[str, ...] = (),
+    default_branch: str = "",
 ) -> dict[str, Any]:
     """Push current HEAD to ``<remote>/<branch>`` directly via fast-forward Git with isolated env."""
     branch = validate_publication_branch(branch)
+    protected = {b.strip() for b in protected_branches if isinstance(b, str) and b.strip()}
+    if default_branch.strip():
+        protected.add(default_branch.strip())
+    if not protected:
+        protected = {"main", "master"}
+    if branch in protected:
+        raise ValueError(
+            f"refusing standalone push to protected branch {branch!r} "
+            f"(protected: {sorted(protected)})"
+        )
     root = (cwd or Path.cwd()).resolve()
     push_oid = ""
     if expected_head:

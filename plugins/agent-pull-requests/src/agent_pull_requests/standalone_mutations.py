@@ -219,12 +219,13 @@ def run_push(args: argparse.Namespace) -> int:
             getattr(args, attr, None) is not None
             for attr in ("repo", "protocol", "api_base")
         )
+        push_config: ResolvedRepoConfig | None = None
         if has_explicit_target:
-            target_repo, _, target_config = resolve_target(args, verb="push", require_number=False)
-            validate_checkout_push_binding(cwd, target_repo, target_config)
+            target_repo, _, push_config = resolve_target(args, verb="push", require_number=False)
+            validate_checkout_push_binding(cwd, target_repo, push_config)
         elif isinstance(tracked, dict) and tracked.get("repo"):
             tracked_repo = str(tracked["repo"]).strip()
-            _, _, target_config = resolve_target(
+            _, _, push_config = resolve_target(
                 argparse.Namespace(
                     repo=tracked_repo,
                     number=None,
@@ -237,11 +238,11 @@ def run_push(args: argparse.Namespace) -> int:
                 verb="push",
                 require_number=False,
             )
-            validate_checkout_push_binding(cwd, tracked_repo, target_config)
+            validate_checkout_push_binding(cwd, tracked_repo, push_config)
         else:
             # Always validate checkout push binding & publication_checks for any git checkout.
             try:
-                inferred_repo, _, inferred_config = resolve_target(
+                inferred_repo, _, push_config = resolve_target(
                     argparse.Namespace(
                         repo=None,
                         number=None,
@@ -255,9 +256,14 @@ def run_push(args: argparse.Namespace) -> int:
                     require_number=False,
                 )
             except ValueError:
-                inferred_repo, inferred_config = "", None
-            if inferred_repo and inferred_config is not None:
-                validate_checkout_push_binding(cwd, inferred_repo, inferred_config)
+                inferred_repo, push_config = "", None
+            if inferred_repo and push_config is not None:
+                validate_checkout_push_binding(cwd, inferred_repo, push_config)
+        if push_config is not None and push_config.has_roles:
+            raise ValueError(
+                f"repository {push_config.repo!r} defines pr.roles overrides; "
+                "refusing standalone push without actor role resolution (pass --worktrees-command)"
+            )
         if explicit_head:
             branch = explicit_head
         else:
@@ -274,6 +280,8 @@ def run_push(args: argparse.Namespace) -> int:
             dry_run=False,
             expected_head=getattr(args, "expected_head", None),
             expected_remote_head=getattr(args, "expected_remote_head", None),
+            protected_branches=push_config.protected_branches if push_config is not None else (),
+            default_branch=push_config.default_branch if push_config is not None else "",
         )
     except (ValueError, RuntimeError, OSError) as exc:
         emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None))

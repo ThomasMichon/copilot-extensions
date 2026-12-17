@@ -529,6 +529,7 @@ def test_local_checkout_create_pushes_branch_and_subscribes_without_worktrees(
         dry_run: bool = False,
         expected_head: str | None = None,
         expected_remote_head: str | None = None,
+        **_extra: Any,
     ) -> dict[str, Any]:
         del cwd, dry_run, expected_head, expected_remote_head
         pushed.append(branch)
@@ -1157,6 +1158,114 @@ def test_round9_partial_status_render_fork_create_human_merge_and_wait_transitio
     assert cli.main(["create", "--repo", "org/app", "--title", "Retry fork", "--json"]) == 2
     assert "fork" in json.loads(capsys.readouterr().out)["error"].lower()
     assert pushed == []
+
+
+def test_round10_roles_protected_push_wait_validation_mergeable_and_cursor_obs(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify pr.roles refusal, protected-branch push refusal, wait transition validation, lazy mergeability adoption, and observation-aware cursor cache."""
+    class _SeqDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__("github")
+            self.seq: list[PRSnapshot] = []
+            self.snapshot_calls = 0
+
+        def get_snapshot(self, repo: str, number: int, *, config: Any, token: Any = None) -> PRSnapshot:
+            self.snapshot_calls += 1
+            if self.seq:
+                return self.seq.pop(0)
+            return self.snapshot
+
+    driver = _SeqDriver()
+    _isolate_env(tmp_path, monkeypatch, {"github": driver})
+    home = tmp_path / "home"
+    (home / ".agent-worktrees").mkdir(parents=True, exist_ok=True)
+
+    # 1. Unsupported wait transitions fail immediately with 0 provider polls:
+    for bad in ("threads_changed", "ready_for_human", "votes_changed"):
+        assert cli.main(["wait", "--repo", "org/app", "--number", "5", "--until", bad, "--interval", "0", "--timeout", "1", "--json"]) == 2
+        capsys.readouterr()
+    assert driver.snapshot_calls == 0
+
+    # 2. Unknown mergeability baseline ("") lazily adopts "MERGEABLE" then fires "mergeable_changed" on "CONFLICTING":
+    driver.seq = [
+        PRSnapshot(pr_state="open", merged=False, head_sha=HEAD_SHA, mergeable="", provider="github"),
+        PRSnapshot(pr_state="open", merged=False, head_sha=HEAD_SHA, mergeable="MERGEABLE", provider="github"),
+        PRSnapshot(pr_state="open", merged=False, head_sha=HEAD_SHA, mergeable="CONFLICTING", provider="github"),
+    ]
+    assert cli.main([
+        "wait", "--repo", "org/app", "--number", "5",
+        "--until", "mergeable_changed", "--interval", "0", "--timeout", "5", "--json",
+    ]) == 0
+    wait_out = json.loads(capsys.readouterr().out)
+    assert "mergeable_changed" in wait_out["transitions"]
+    assert driver.snapshot_calls == 3
+
+    # 3. Observation-less cached snapshot from `status` is treated as cache miss by `cursor`,
+    #    producing a baseline cursor usable with `wait --since <cursor> --until approvals_changed`:
+    assert cli.main(["status", "--repo", "org/app", "--number", "8", "--json"]) == 0
+    capsys.readouterr()
+    driver.snapshot_calls = 0
+    driver.seq = [
+        PRSnapshot(
+            pr_state="open", merged=False, head_sha=HEAD_SHA, mergeable="MERGEABLE",
+            provider="github", observation={"fingerprints": {"approvals": "fp1", "comments": "c1"}},
+        ),
+        PRSnapshot(
+            pr_state="open", merged=False, head_sha=HEAD_SHA, mergeable="MERGEABLE",
+            provider="github", observation={"fingerprints": {"approvals": "fp2", "comments": "c1"}},
+        ),
+    ]
+    assert cli.main(["cursor", "--repo", "org/app", "--number", "8"]) == 0
+    cur = capsys.readouterr().out.strip()
+    assert driver.snapshot_calls == 1
+    assert cli.main([
+        "wait", "--repo", "org/app", "--number", "8",
+        "--since", cur, "--until", "approvals_changed", "--interval", "0", "--timeout", "5", "--json",
+    ]) == 0
+    assert "approvals_changed" in json.loads(capsys.readouterr().out)["transitions"]
+
+    # 4. Protected default branch push is refused BEFORE running git push or setting AGENT_WORKTREES_PR_PUSH=1:
+    git_bin = shutil.which("git") or "git"
+    wt_dir = tmp_path / "prot-wt"
+    wt_dir.mkdir()
+    subprocess.run([git_bin, "init", "-b", "main"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.name", "Test"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.email", "t@example.test"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "remote", "add", "origin", "https://github.com/org/prot.git"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    (wt_dir / "f.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run([git_bin, "add", "f.txt"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "commit", "-m", "init"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"default_branch": "main", "protected_branches": ["main", "dev"], "pr": {"enabled": True, "provider": "github", "self_approve": True, "merge_actor": "submitter-direct"}}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(wt_dir)
+    assert cli.main(["push", "--json"]) == 2
+    assert "protected" in json.loads(capsys.readouterr().out)["error"].lower()
+    assert cli.main(["push", "--head", "dev", "--json"]) == 2
+    assert "protected" in json.loads(capsys.readouterr().out)["error"].lower()
+
+    # 5. Repository with pr.roles overrides refuses standalone merge/create/push:
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({
+            "default_branch": "main",
+            "pr": {
+                "enabled": True,
+                "provider": "github",
+                "self_approve": True,
+                "merge_actor": "submitter-direct",
+                "roles": {"write": {"merge_actor": "", "self_approve": False}},
+            },
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main(["merge", "--repo", "org/roles", "--number", "9", "--now", "--json"]) == 2
+    assert "pr.roles" in json.loads(capsys.readouterr().out)["error"]
+    assert cli.main(["create", "--repo", "org/prot", "--title", "Role PR", "--json"]) == 2
+    assert "pr.roles" in json.loads(capsys.readouterr().out)["error"]
+    assert cli.main(["push", "--head", "feat/x", "--json"]) == 2
+    assert "pr.roles" in json.loads(capsys.readouterr().out)["error"]
 
 
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:

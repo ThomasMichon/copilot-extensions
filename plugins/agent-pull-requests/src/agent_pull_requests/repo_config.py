@@ -67,6 +67,8 @@ class ResolvedRepoConfig:
     merge_actor: str = ""
     self_approve: bool = False
     pr_enabled: bool | None = None
+    has_roles: bool = False
+    protected_branches: tuple[str, ...] = ()
     strategy: str = ""
     fork_enabled: bool = False
     required_body_sections: tuple[str, ...] = ()
@@ -912,6 +914,16 @@ def resolve_repo_config(
         else None
     )
     self_approve = bool(merged_pr.get("self_approve", False))
+    raw_roles = merged_pr.get("roles")
+    has_roles = isinstance(raw_roles, dict) and bool(raw_roles)
+    raw_protected = (
+        machine_repo.get("protected_branches")
+        or project_cfg.get("protected_branches")
+        or inrepo_cfg.get("protected_branches")
+        or global_cfg.get("protected_branches")
+    )
+    parsed_protected = _as_str_tuple(raw_protected)
+    protected_branches = parsed_protected if parsed_protected else ((default_branch,) if default_branch else ())
 
     return ResolvedRepoConfig(
         repo=effective_repo,
@@ -930,6 +942,8 @@ def resolve_repo_config(
         merge_actor=str(merged_pr.get("merge_actor") or "").strip(),
         self_approve=self_approve,
         pr_enabled=pr_enabled,
+        has_roles=has_roles,
+        protected_branches=protected_branches,
         strategy=strategy,
         fork_enabled=fork_enabled,
         required_body_sections=_as_str_tuple(merged_pr.get("required_body_sections")),
