@@ -105,7 +105,7 @@ def open_wheel_bundle_snapshot(
     Storage includes both unpacked inputs and retained copies. All byte/count
     bounds and the single deadline are inclusive and supplied by the caller.
     """
-    from installer_dependency_config import native_retained_path
+    from installer_dependency_config import native_retained_path, private_retained_root
 
     _check_deadline(deadline)
     if any(type(value) is not int or value <= 0 for value in (
@@ -156,8 +156,7 @@ def open_wheel_bundle_snapshot(
                     total += member.file_size
                     if total > max_total_bytes or 2 * total > max_snapshot_bytes:
                         raise WheelError("wheel bundle total or storage byte budget exceeded")
-                directory = root / "bundle"
-                directory.mkdir(mode=0o700)
+                directory = private_retained_root(root, error_type=WheelError, name="bundle")
                 for member in members:
                     _check_deadline(deadline)
                     name = member.filename.removeprefix("wheels/")
@@ -590,7 +589,7 @@ def open_wheel_snapshot(
     Acquisition uses the original deadline. An optional later finite deadline
     bounds retained verification only after the complete set has been acquired.
     """
-    from installer_dependency_config import native_retained_path
+    from installer_dependency_config import native_retained_path, private_retained_root
 
     retained_path: Callable[[Path], str] = native_retained_path
     root = Path(retained_path(root))
@@ -624,8 +623,7 @@ def open_wheel_snapshot(
             raise WheelError("wheel snapshot storage byte budget exceeded")
         originals[name] = source, before
     _check_deadline(deadline)
-    directory = root / "wheels"
-    directory.mkdir(mode=0o700)
+    directory = private_retained_root(root, error_type=WheelError, name="wheels")
     retained: dict[str, Path] = {}
     streams: dict[str, BinaryIO] = {}
     records: dict[str, _SnapshotRecord] = {}

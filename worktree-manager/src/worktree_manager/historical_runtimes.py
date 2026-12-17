@@ -17,10 +17,12 @@ import re
 import stat
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
+from typing import Any, cast
 
+from agent_procutil._daemon_instance_owner import mkdir_private
 import worktree_manager
 
-from . import self_install_runtime
+from . import runtime_identity, self_install_runtime
 from .native_path_retirement import PinnedPath
 
 REVISION = 1
@@ -45,7 +47,7 @@ class _Preserve(ValueError):
     pass
 
 
-def _digest(value: dict) -> str:
+def _digest(value: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(
         value, sort_keys=True, separators=(",", ":"), allow_nan=False,
     ).encode("utf-8")).hexdigest()
@@ -79,7 +81,7 @@ def _ordinary_generation(name: str) -> bool:
 
 
 @lru_cache(maxsize=4)
-def _load_owner(scripts: Path):
+def _load_owner(scripts: Path) -> Any:
     installer = self_install_runtime.load_runtime_installer(scripts)
     if Path(installer.runtime.__file__).resolve() != (scripts / "versioned_runtime.py").resolve():
         raise _Preserve("current-runtime-provider-mismatch")
@@ -97,19 +99,19 @@ def _load_owner(scripts: Path):
     return owner
 
 
-def _owner():
-    scripts = self_install_runtime.runtime_scripts(
+def _owner() -> Any:
+    scripts = runtime_identity.runtime_scripts(
         Path(worktree_manager.__file__).resolve().parent,
-        self_install_runtime.running_payload_dir,
+        runtime_identity.running_payload_dir,
     )
     return _load_owner(scripts.resolve())
 
 
-def _publication(owner):
+def _publication(owner: Any) -> Any:
     return owner.runtime._runtime_component("versioned_runtime_publication")
 
 
-def _read_record(path: Path, owner) -> dict:
+def _read_record(path: Path, owner: Any) -> dict[str, Any]:
     _plain(path)
     before = _publication(owner).state_path(path, private=True)
     if before is None or before.size > _MAX_RECORD:
@@ -117,14 +119,14 @@ def _read_record(path: Path, owner) -> dict:
     record = owner._json(path)
     if _publication(owner).state_path(path, private=True) != before:
         raise _Preserve("owner-record-changed")
-    return record
+    return cast(dict[str, Any], record)
 
 
 def _journal_path(root: Path, name: str) -> Path:
     return root / _JOURNAL_DIR / (hashlib.sha256(name.encode()).hexdigest() + ".json")
 
 
-def _evidence_shape(evidence: dict) -> None:
+def _evidence_shape(evidence: dict[str, Any]) -> None:
     if (not isinstance(evidence, dict)
             or set(evidence) != {"root", "versions", "slot", "entries"}
             or not isinstance(evidence["entries"], dict)
@@ -140,7 +142,7 @@ def _evidence_shape(evidence: dict) -> None:
             raise _Preserve("invalid-inventory-relative-path")
 
 
-def _journal(root: Path, name: str, owner) -> dict | None:
+def _journal(root: Path, name: str, owner: Any) -> dict[str, Any] | None:
     path = _journal_path(root, name)
     if not os.path.lexists(path):
         return None
@@ -157,7 +159,7 @@ def _journal(root: Path, name: str, owner) -> dict | None:
     return record
 
 
-def _protected(root: Path, name: str, owner) -> None:
+def _protected(root: Path, name: str, owner: Any) -> None:
     runtime = owner.runtime
     if runtime.is_dev_generation(name) or name.lower() == "dev":
         raise _Preserve("development-generation")
@@ -167,7 +169,7 @@ def _protected(root: Path, name: str, owner) -> None:
         raise _Preserve("selected-referenced-or-live-generation")
 
 
-def _recognize(root: Path, name: str, owner) -> str:
+def _recognize(root: Path, name: str, owner: Any) -> str:
     """Finite retained detector knowledge; this never establishes disposal rights."""
     slot = root / "versions" / name
     _plain(slot)
@@ -189,7 +191,7 @@ def _recognize(root: Path, name: str, owner) -> str:
     return ARCHIVE[int((slot / "application.json").is_file())][0]
 
 
-def _snapshot(root: Path, name: str, owner) -> tuple[str, dict]:
+def _snapshot(root: Path, name: str, owner: Any) -> tuple[str, dict[str, Any]]:
     slot = root / "versions" / name
     detector = _recognize(root, name, owner)
     # This is the current installer's positive package, contract, completion,
@@ -211,7 +213,7 @@ def _snapshot(root: Path, name: str, owner) -> tuple[str, dict]:
     return detector, evidence
 
 
-def _remaining(root: Path, name: str, evidence: dict, owner) -> dict:
+def _remaining(root: Path, name: str, evidence: dict[str, Any], owner: Any) -> dict[str, Any]:
     _evidence_shape(evidence)
     for path, key in ((root, "root"), (root / "versions", "versions")):
         if owner._state(path) != evidence[key]:
@@ -234,10 +236,10 @@ def _remaining(root: Path, name: str, evidence: dict, owner) -> dict:
             owner.native_retained_path(slot / relative),
         ).lstat().st_nlink != 1:
             raise _Preserve("hardlinked-runtime-artifact")
-    return current
+    return cast(dict[str, Any], current)
 
 
-def _finding(root: Path, name: str, owner) -> dict:
+def _finding(root: Path, name: str, owner: Any) -> dict[str, Any]:
     base = {"revision": REVISION, "name": name, "resource": str(root / "versions" / name)}
     detector = "manager-runtime-unknown"
     try:
@@ -266,7 +268,7 @@ def _finding(root: Path, name: str, owner) -> dict:
         )
 
 
-def inspect(root: Path, bin_dir: Path | None = None) -> list[dict]:
+def inspect(root: Path, bin_dir: Path | None = None) -> list[dict[str, Any]]:
     """Assess one explicit installation root, without discovering or changing it."""
     root = Path(root)
     try:
@@ -313,7 +315,7 @@ def _sync_directory(path: Path) -> None:
             os.close(descriptor)
 
 
-def _journal_stamp(path: Path) -> tuple:
+def _journal_stamp(path: Path) -> tuple[Any, ...]:
     _plain(path)
     state = path.lstat()
     return tuple(getattr(state, name) for name in (
@@ -321,12 +323,12 @@ def _journal_stamp(path: Path) -> tuple:
     ))
 
 
-def _write_journal(path: Path, record: dict, owner) -> None:
+def _write_journal(path: Path, record: dict[str, Any], owner: Any) -> None:
     content = json.dumps(record, sort_keys=True, allow_nan=False).encode("utf-8")
     if len(content) > _MAX_RECORD:
         raise _Preserve("removal-journal-exceeds-bound")
     _plain(path.parent)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
+    mkdir_private(path.parent, exist_ok=True)
     _plain(path.parent)
     _sync_directory(path.parent.parent)
     descriptor = _publication(owner)._created_file(path)
@@ -342,7 +344,7 @@ def _write_journal(path: Path, record: dict, owner) -> None:
         raise _Preserve("removal-journal-publication-changed")
 
 
-def _remove_entry(path: Path, expected: dict, owner, *, parents: dict | None = None) -> None:
+def _remove_entry(path: Path, expected: dict[str, Any], owner: Any, *, parents: dict[str, Any] | None = None) -> None:
     if os.name != "nt" or expected.get("kind") not in {"file", "directory"}:
         raise _Preserve("native-runtime-disposal-unsupported")
     phase = "pin"
@@ -379,7 +381,7 @@ def _remove_entry(path: Path, expected: dict, owner, *, parents: dict | None = N
         ) from error
 
 
-def _remove_selected(root: Path, name: str, finding: dict, owner) -> None:
+def _remove_selected(root: Path, name: str, finding: dict[str, Any], owner: Any) -> None:
     """Installer-owned callback, invoked only under canonical slot custody."""
     _scope(root)
     _protected(root, name, owner)
@@ -428,7 +430,7 @@ def _remove_selected(root: Path, name: str, finding: dict, owner) -> None:
     _remove_entry(path, journal_state, owner, parents=parents)
 
 
-def apply(root: Path, bin_dir: Path | None, finding: dict) -> dict:
+def apply(root: Path, bin_dir: Path | None, finding: dict[str, Any]) -> dict[str, Any]:
     """Apply exactly one assessed finding; retain unknown or interrupted effects."""
     root = Path(root)
     resource = finding.get("resource", "") if isinstance(finding, dict) else ""

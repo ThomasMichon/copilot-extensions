@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import sys
-import tempfile
 from pathlib import Path
 
 SOURCE = Path(__file__).absolute().parent.parent
@@ -46,8 +45,10 @@ def construct(
         if target.resolve() != target:
             raise FoundationInputError("foundation target must not traverse a link")
         target.mkdir(exist_ok=True)
-        with tempfile.TemporaryDirectory(prefix="inputs-", dir=target) as temporary:
-            frozen = engine.freeze_inputs(SOURCE, Path(temporary) / "source")
+        with runtime._runtime_component("versioned_runtime_identity").private_staging_dir(
+            target, prefix="inputs-",
+        ) as temporary:
+            frozen = engine.freeze_inputs(SOURCE, temporary / "source")
             if (
                 inspect(frozen.plugin).digest != source_hash or inspect(SOURCE).digest != source_hash
                 or inspect(origin).digest != source_hash

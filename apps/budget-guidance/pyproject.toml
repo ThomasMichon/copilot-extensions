@@ -7,7 +7,7 @@ exclude-newer = "7 days"
 
 [project]
 name = "budget-guidance"
-version = "0.3.31-dev1"
+version = "0.3.32-dev1"
 description = "Provider-neutral current AI usage budget posture."
 readme = "README.md"
 license = "MIT"

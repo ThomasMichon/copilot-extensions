@@ -14,6 +14,7 @@ import tempfile
 from typing import ContextManager, Iterator, Protocol, cast
 
 from agent_procutil import no_window_kwargs, windowless_python
+from agent_procutil._daemon_instance_owner import mkdir_private
 
 from . import automatic_updates_startup as startup
 from .mux_file_lock import _try_lock_file_once, _unlock_file
@@ -198,7 +199,7 @@ def _parent(path: Path) -> None:
         parent = parent.parent
     startup.checked_path(parent, directory=True)
     for item in reversed(missing):
-        item.mkdir(mode=0o700)
+        mkdir_private(item)
         startup.checked_path(item, directory=True)
     startup.checked_path(path.parent, directory=True)
 

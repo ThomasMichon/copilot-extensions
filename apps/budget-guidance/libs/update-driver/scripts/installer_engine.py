@@ -767,7 +767,7 @@ def _candidate(
         root, wheel_inputs.receipt() if wheel_inputs is not None else None,
         core=_package_name(plugin),
     )
-    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    runtime._runtime_component("versioned_runtime_identity").mkdir_private(root, parents=True, exist_ok=True)
     (root / ".installer-inputs").mkdir(parents=True, exist_ok=True)
     report("source-fingerprint")
     with _source_phase("source-selection", child_timeout, {}) as source_progress:

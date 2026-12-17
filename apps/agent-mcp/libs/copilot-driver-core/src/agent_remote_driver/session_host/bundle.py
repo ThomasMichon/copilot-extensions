@@ -10,6 +10,7 @@ import zipfile
 from pathlib import Path
 
 import agent_procutil
+from agent_procutil._daemon_instance_owner import private_temp_dir
 
 _MAIN = "agent_remote_driver.session_host.entry:main"
 _LEGACY_MAIN = "agent_remote_driver.session_host.legacy_launcher:main"
@@ -198,8 +199,8 @@ def build_session_host_bundle(
     if out.exists():
         return out, sha
 
-    with tempfile.TemporaryDirectory(prefix="agent-driver-bundle-", dir=dest) as td:
-        tmp_out = Path(td) / "bundle.pyz"
+    with private_temp_dir(dest, prefix="agent-driver-bundle-") as td:
+        tmp_out = td / "bundle.pyz"
         with tmp_out.open("wb") as stream:
             stream.write(b"#!/usr/bin/env python3\n")
             with zipfile.ZipFile(stream, "w", compression=zipfile.ZIP_DEFLATED) as archive:
