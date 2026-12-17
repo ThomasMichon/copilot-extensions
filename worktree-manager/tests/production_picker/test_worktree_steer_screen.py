@@ -696,23 +696,87 @@ def test_poll_updates_open_card_without_losing_values_or_replaying_stale_snapsho
     asyncio.run(run())
 
 
-def test_saturated_list_checks_displayed_missing_targets(monkeypatch: pytest.MonkeyPatch) -> None:
-    expected = _sample_record(machine="hosta-linux")
-    different = _sample_record(worktree_id="unlisted", machine="hostb-linux")
-    calls: list[tuple[str, str]] = []
+def test_saturated_poll_preserves_verified_cards_and_rotates_exact_lookups(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def run() -> None:
+        from worktree_manager.production_picker.picker_tui import engine
 
-    def lookup(worktree_id: str, *, machine: str, repo: str, **_: Any) -> WorktreeSteerRecord:
-        assert repo == expected.repo
-        calls.append((machine, worktree_id))
-        return expected
+        monkeypatch.setattr(engine, "POLL_SECS", 0)
+        row = _fixture_worktree()
+        verified = _sample_record(
+            machine="hosta-linux", card={"request_input": [{"name": "note", "type": "text"}]},
+        )
+        missing = [_fixture_worktree(f"extra-wt-{i:04d}") for i in range(31)]
+        last = replace(verified, id="extension", worktree_id="extra-wt-0030")
+        fleet = [
+            verified,
+            *[replace(verified, id=f"outside-{i}", worktree_id=f"other-wt-{i:04d}")
+              for i in range(499)],
+        ]
+        monkeypatch.setattr(wsd, "resolve_dispatch_endpoint", lambda: ("http://127.0.0.1:9999", ""))
+        monkeypatch.setattr(wsd, "check_worktree_steering_supported", lambda **_: True)
+        monkeypatch.setattr(wsd, "list_worktree_steers", lambda **_: fleet)
+        calls: list[str] = []
 
-    monkeypatch.setattr(wsd, "get_worktree_steer", lookup)
-    rows = wsd._complete_displayed_scope(
-        [different], ((expected.machine, expected.worktree_id),),
-        expected.repo, "http://127.0.0.1:9999", "",
-    )
-    assert rows == [different, expected]
-    assert calls == [(expected.machine, expected.worktree_id)]
+        def lookup(worktree_id: str, *, machine: str, repo: str, **_: Any) -> WorktreeSteerRecord | None:
+            assert (repo, machine) == (verified.repo, verified.machine)
+            calls.append(worktree_id)
+            if worktree_id == "extra-wt-0000":
+                raise wsc.WorktreeSteerError("exact observation timed out")
+            if worktree_id == "extra-wt-0001":
+                return replace(verified, id="closed", worktree_id=worktree_id, status="answered")
+            return last if worktree_id == last.worktree_id else None
+
+        monkeypatch.setattr(wsd, "get_worktree_steer", lookup)
+        app = PickerApp(_FixtureSource([row, *missing]), live=False, mock_mode=False)
+        async with app.run_test(size=(110, 36)) as pilot:
+            picker = app.query_one(PickerScreen)
+            monkeypatch.setattr(picker, "_scope_data", lambda: [row, *missing])
+            monkeypatch.setattr(picker, "_omnibox_project_scope", lambda: (verified.repo, "", ()))
+            run_bg = picker._run_bg
+            jobs: list[tuple[Callable[[], object], Callable[[object], None]]] = []
+
+            def capture(
+                label: str, work: Callable[[], object], done: Callable[[object], None], **kw: Any,
+            ) -> None:
+                if label == "Worktree steering poll":
+                    jobs.append((work, done))
+                else:
+                    run_bg(label, work, done, **kw)
+
+            monkeypatch.setattr(picker, "_run_bg", capture)
+            picker._worktree_steers = [verified]
+            picker._worktree_steers_resolved_repo = verified.repo
+            picker.action_open_worktree_steer(row)
+            await pilot.pause()
+            screen = app.screen
+            assert isinstance(screen, WorktreeSteerScreen)
+            screen.query_one(Input).value = "keep this during saturation"
+
+            async def poll() -> None:
+                picker._maybe_poll_worktree_steers(force=True)
+                work, done = jobs.pop(0)
+                done(await asyncio.to_thread(work))
+
+            await poll()
+            assert calls == [f"extra-wt-{i:04d}" for i in range(30)]
+            assert picker._worktree_steer_for_record(row) is verified
+            assert picker._worktree_steer_for_record(missing[-1]) is None
+            assert picker._worktree_steers_previous_poll.unresolved == {
+                (verified.machine, "extra-wt-0000"), (verified.machine, last.worktree_id),
+            }
+            assert not screen.query_one(Input).disabled
+            await poll()
+            assert calls[30] == last.worktree_id
+            assert picker._worktree_steer_for_record(missing[-1]) is last
+            assert picker._worktree_steers_previous_poll.unresolved == {
+                (verified.machine, "extra-wt-0000"),
+            }
+            assert screen.query_one(Input).value == "keep this during saturation"
+            assert not screen.query_one(Input).disabled
+
+    asyncio.run(run())
 
 
 def test_superseded_draft_is_readable_but_never_loaded_in_replacement() -> None:
