@@ -13,7 +13,7 @@ docstring for the reasoning.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from . import config as cfg, pr_ops, tracking
 from .config import Config
@@ -21,16 +21,21 @@ from .pr_nudge_ops import _provider_mismatch_error
 
 if TYPE_CHECKING:
     from .pr_selected_publication import Publication
+    from .tracking import PRRecord
 
 
-def _resolve_active_pr(worktree_id: str, config: Config | None):
+def _resolve_active_pr(
+    worktree_id: str, config: Config | None,
+) -> tuple[
+    dict[str, Any], PRRecord | None, str, str, str, Config | None, dict[str, Any] | None,
+]:
     """Shared resolution: tracked record -> reconciled active PR -> provider
     inputs. Returns ``(base, active_or_none, provider_name, target_repo,
     api_base, config, error_dict_or_none)``. ``error_dict_or_none`` is set
     (at which point callers should return it, merged with ``base``) on any
     failure to resolve down to a live, non-terminal tracked PR.
     """
-    base: dict = {"worktree_id": worktree_id}
+    base: dict[str, Any] = {"worktree_id": worktree_id}
     record = pr_ops._load_record_or_none(worktree_id)
     if record is None:
         return (base, None, "", "", "", config,
@@ -59,14 +64,15 @@ def _resolve_active_pr(worktree_id: str, config: Config | None):
     return base, active, provider_name, target_repo, api_base, config, None
 
 
-def pr_diff(worktree_id: str, *, config: Config | None = None) -> dict:
+def pr_diff(worktree_id: str, *, config: Config | None = None) -> dict[str, Any]:
     """Read the active tracked PR's current unified diff."""
     base, active, provider_name, target_repo, api_base, config, err = (
         _resolve_active_pr(worktree_id, config)
     )
     if err is not None:
         return {**base, **err}
-    out: dict = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
+    assert active is not None and active.number is not None and config is not None
+    out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
     try:
         from . import providers
 
@@ -85,7 +91,7 @@ def pr_diff(worktree_id: str, *, config: Config | None = None) -> dict:
 def pr_comment(
     worktree_id: str, body: str, *, config: Config | None = None,
     publication: Publication | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Post a general comment on the active tracked PR."""
     if publication is not None:
         from .pr_selected_publication import publish
@@ -98,7 +104,8 @@ def pr_comment(
     )
     if err is not None:
         return {**base, **err}
-    out: dict = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
+    assert active is not None and active.number is not None and config is not None
+    out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo}
     try:
         from . import providers
 
@@ -121,7 +128,7 @@ def pr_comment(
 def pr_review(
     worktree_id: str, *, event: str, body: str = "", config: Config | None = None,
     publication: Publication | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """Publish a review verdict on the active tracked PR."""
     if publication is not None:
         from .pr_selected_publication import publish
@@ -135,8 +142,9 @@ def pr_review(
     )
     if err is not None:
         return {**base, **err}
-    out: dict = {**base, "has_pr": True, "number": active.number, "repo": target_repo,
-                 "event": event.upper()}
+    assert active is not None and active.number is not None and config is not None
+    out: dict[str, Any] = {**base, "has_pr": True, "number": active.number, "repo": target_repo,
+                           "event": event.upper()}
     try:
         from . import providers
 
