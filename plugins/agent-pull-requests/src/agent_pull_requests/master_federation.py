@@ -71,18 +71,13 @@ class MasterUnavailableError(RuntimeError):
     """Fail-closed refusal when the configured upstream master cannot serve fresh state."""
 
     def __init__(
-        self,
-        code: str,
-        detail: str = "",
-        *,
-        retryable: bool = False,
-        refresh_hint_sent: bool = False,
+        self, code: str, detail: str = "", *, retryable: bool = False, refresh_hint_sent: bool = False,
     ) -> None:
-        self.code = code
-        self.detail = detail
-        self.retryable = retryable
-        self.refresh_hint_sent = refresh_hint_sent
+        self.code, self.detail = code, detail
+        self.retryable, self.refresh_hint_sent = retryable, refresh_hint_sent
         super().__init__(f"{code}: {detail}" if detail else code)
+        from .rotating_logs import note_master_error
+        note_master_error(code=code, detail=detail, message=str(self))
 
 
 @dataclass(frozen=True)
@@ -500,7 +495,8 @@ class MasterClient:
             except (OSError, subprocess.SubprocessError) as exc:
                 self._cached_auth, self._auth_expires_at = None, 0.0
                 self._cached_auth_by_harness.pop(cache_key, None)
-                raise MasterUnavailableError("master_credential_unavailable", str(exc)) from None
+                msg = "credential command timed out" if isinstance(exc, subprocess.TimeoutExpired) else f"credential command execution failed ({type(exc).__name__})"
+                raise MasterUnavailableError("master_credential_unavailable", msg) from None
             token = proc.stdout.rstrip("\r\n")
             if (
                 proc.returncode != 0 or not 1 <= len(token) <= 16384
@@ -612,6 +608,10 @@ class MasterClient:
                     continue
                 raise MasterUnavailableError("master_http_error", f"HTTP {exc.code}") from None
             except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                if isinstance(exc, TimeoutError) or (
+                    isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError)
+                ):
+                    raise MasterUnavailableError("master_timeout", "request timed out") from None
                 raise MasterUnavailableError("master_unreachable", str(exc)) from None
         try:
             text = raw.decode("utf-8").strip()

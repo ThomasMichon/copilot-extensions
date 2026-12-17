@@ -77,13 +77,17 @@ def emit_error(
     message: str, *, json_mode: bool, repo: str | None = None,
     number: int | None = None, exc: BaseException | None = None,
 ) -> None:
+    from . import consumer_telemetry, rotating_logs
+
+    active_exc = exc if exc is not None else sys.exc_info()[1]
+    consumer_telemetry.note_failure_reason(message, exc=active_exc)
+    rotating_logs.note_cli_detail(message)
     if json_mode:
         payload: dict[str, object] = {"error": message}
         if repo:
             payload["repo"] = repo
         if number is not None:
             payload["number"] = number
-        active_exc = exc if exc is not None else sys.exc_info()[1]
         if active_exc is not None and hasattr(active_exc, "retryable"):
             payload["retryable"] = bool(getattr(active_exc, "retryable", False))
             if hasattr(active_exc, "refresh_hint_sent"):

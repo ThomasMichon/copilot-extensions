@@ -952,11 +952,19 @@ def main(
     cmd_idx = 0
     while cmd_idx < len(raw_tokens) and raw_tokens[cmd_idx].startswith("-"):
         cmd_idx += 2 if raw_tokens[cmd_idx] in ("-p", "--project") else 1
-    if cmd_idx < len(raw_tokens) and raw_tokens[cmd_idx] in ("bar", "rounds"):
-        args, extra_unknown = parser.parse_known_args(raw_tokens)
-        args.passthrough = [*extra_unknown, *list(getattr(args, "passthrough", ()) or ())]
-    else:
-        args = parser.parse_args(argv)
+    try:
+        if cmd_idx < len(raw_tokens) and raw_tokens[cmd_idx] in ("bar", "rounds"):
+            args, extra_unknown = parser.parse_known_args(raw_tokens)
+            args.passthrough = [*extra_unknown, *list(getattr(args, "passthrough", ()) or ())]
+        else:
+            args = parser.parse_args(argv)
+    except SystemExit as exc:
+        if exc.code == 2:
+            from . import consumer_telemetry as _ct
+            from . import rotating_logs as _rl
+            _ct.note_failure_reason("usage_error")
+            _rl.note_cli_detail("argparse usage error (exit 2)")
+        raise
     if args.command == "workspace":
         from .workspace_cli import run as run_workspace
         return cast(Callable[..., int], run_workspace)(args, workspace_host)
@@ -974,14 +982,11 @@ def main(
     from . import consumer_telemetry
     from .watch_invocation import WatchInvocation
     previous = _WATCH_INVOCATION
-    _WATCH_INVOCATION = WatchInvocation.capture(
-        require_selected=not (args.command == "serve" and args.passive_instance),
-    )
+    _WATCH_INVOCATION = WatchInvocation.capture(require_selected=not (args.command == "serve" and args.passive_instance))
     consumer_telemetry.note_validated_invocation(_WATCH_INVOCATION)
     try:
         if getattr(args, "worktrees_command", None) is not None:
             from .worktree_author_parsers import reject_peer_binding_overrides
-
             if (err_rc := reject_peer_binding_overrides(args)) is not None:
                 return err_rc
         return cast(Callable[[argparse.Namespace], int], args.handler)(args)
@@ -990,6 +995,5 @@ def main(
 
 
 if __name__ == "__main__":
-    from . import consumer_telemetry as _consumer_telemetry
-    from ._process_entry import run as _process_entry
-    raise SystemExit(_consumer_telemetry.instrument(lambda: _process_entry(main))())
+    from ._process_entry import main as _entry_main
+    raise SystemExit(_entry_main())

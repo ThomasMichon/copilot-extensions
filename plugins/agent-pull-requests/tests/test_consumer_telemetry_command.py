@@ -720,4 +720,122 @@ def test_unbound_checkout_and_redirected_profile_cannot_admit_telemetry(
 def test_contract_metadata_matches_process_telemetry_capability() -> None:
     path = Path(consumer_telemetry.__file__).parent / "metadata" / "consumer-telemetry-contract.json"
     data = json.loads(path.read_text(encoding="utf-8"))
-    assert data == capability(["pull_requests.lifecycle.v1"])
+    assert data == capability(["pull_requests.lifecycle.v1", "pull_requests.lifecycle.v2"])
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("master_credential_unavailable: vault missing", "master_credential_unavailable"),
+    ("master_inventory_incomplete: unavailable", "master_inventory_incomplete"),
+    ("master_pr_facts_unavailable", "master_pr_facts_unavailable"),
+    ("master_pr_observation_error: snapshot_unavailable", "snapshot_unavailable"),
+    ("snapshot_unavailable", "snapshot_unavailable"),
+    ("master_timeout: deadline expired", "master_timeout"),
+    ("master_identity_mismatch: provider mismatch", "master_identity_mismatch"),
+    ("provider_error: 502 bad gateway", "provider_error"),
+    ("unrecognized arguments: owner/repo 42", "usage_error"),
+    ("something completely unexpected", "other"),
+])
+def test_classify_failure_reason_maps_closed_enum_values(raw: str, expected: str) -> None:
+    assert consumer_telemetry.classify_failure_reason(raw) == expected
+
+
+def test_admitted_command_emits_specific_failure_reasons_content_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import master_federation
+
+    root = _admit(tmp_path, monkeypatch)
+
+    def _fail_cred() -> int:
+        try:
+            raise master_federation.MasterUnavailableError(
+                "master_credential_unavailable", "owner/secret-repo token=gho_SecretValue12345",
+            )
+        except master_federation.MasterUnavailableError:
+            return 1
+
+    def _fail_inventory() -> int:
+        consumer_telemetry.note_failure_reason("master_inventory_incomplete: unavailable")
+        return 1
+
+    # 1. Default (legacy v1 receiver) projects expanded reasons to v1 closed enum (`unavailable`).
+    monkeypatch.delenv(consumer_telemetry.SCHEMA_OPT_IN_ENV, raising=False)
+    assert _run(monkeypatch, ["status", "--repo", "owner/secret-repo", "--number", "7"], _fail_cred) == 1
+
+    # 2. Explicit v2 opt-in emits fine-grained reasons under `pull_requests.lifecycle.v2`.
+    monkeypatch.setenv(consumer_telemetry.SCHEMA_OPT_IN_ENV, consumer_telemetry.SOURCE_SCHEMA_V2)
+    assert _run(monkeypatch, ["status", "--repo", "owner/secret-repo", "--number", "7"], _fail_cred) == 1
+    assert _run(monkeypatch, ["wait", "--repo", "owner/secret-repo", "--number", "7"], _fail_inventory) == 1
+
+    # 3. Rollback (unsetting v2 opt-in) immediately restores legacy v1 projection.
+    monkeypatch.delenv(consumer_telemetry.SCHEMA_OPT_IN_ENV, raising=False)
+    assert _run(monkeypatch, ["wait", "--repo", "owner/secret-repo", "--number", "7"], _fail_inventory) == 1
+
+    records = _readback(root)
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        assert [(r["source_schema"], r["event"]["action"], r["event"]["reason"]) for r in records] == [
+            ("pull_requests.lifecycle.v1", "status", "unavailable"),
+            ("pull_requests.lifecycle.v2", "status", "master_credential_unavailable"),
+            ("pull_requests.lifecycle.v2", "wait", "master_inventory_incomplete"),
+            ("pull_requests.lifecycle.v1", "wait", "unavailable"),
+        ]
+        serialized = json.dumps(records)
+        assert "secret-repo" not in serialized
+        assert "gho_SecretValue12345" not in serialized
+    else:
+        assert records == []
+
+
+def test_real_argparse_and_handled_protocol_error_classify_telemetry_reasons(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import __main__ as apr_main
+    from agent_pull_requests import protocol_base, standalone_cli
+
+    root = _admit(tmp_path, monkeypatch)
+    monkeypatch.setenv(consumer_telemetry.SCHEMA_OPT_IN_ENV, consumer_telemetry.SOURCE_SCHEMA_V2)
+
+    # 1. Real argparse SystemExit(2) classifies as `usage_error`.
+    monkeypatch.setattr(sys, "argv", ["agent-pull-requests", "status", "--unknown-option"])
+    with pytest.raises(SystemExit) as exc_info:
+        consumer_telemetry.instrument(apr_main.main)()
+    assert exc_info.value.code == 2
+
+    # 2. Handled ProtocolError in emit_error classifies as `provider_error`.
+    def _handled_protocol_fail() -> int:
+        try:
+            raise protocol_base.ProtocolError("GitHub GraphQL error (HTTP 502): Bad Gateway")
+        except protocol_base.ProtocolError as exc:
+            standalone_cli.emit_error(str(exc), json_mode=True)
+            return 1
+
+    assert (
+        _run(monkeypatch, ["status", "--repo", "o/r", "--number", "1"], _handled_protocol_fail)
+        == 1
+    )
+
+    # 3. Handled ValueError validation failure classifies as `usage_error`.
+    def _handled_value_err() -> int:
+        try:
+            raise ValueError("--interval must be positive")
+        except ValueError as exc:
+            standalone_cli.emit_error(str(exc), json_mode=True)
+            return 2
+
+    assert _run(monkeypatch, ["wait", "--repo", "o/r", "--number", "1"], _handled_value_err) == 2
+
+    # 4. Same handled ValueError under legacy v1 emits `other` (never rejected by v1 receiver).
+    monkeypatch.delenv(consumer_telemetry.SCHEMA_OPT_IN_ENV, raising=False)
+    assert _run(monkeypatch, ["wait", "--repo", "o/r", "--number", "1"], _handled_value_err) == 2
+
+    records = _readback(root)
+    if sys.platform.startswith("linux") or sys.platform == "win32":
+        assert [(r["source_schema"], r["event"]["action"], r["event"]["reason"]) for r in records] == [
+            ("pull_requests.lifecycle.v2", "status", "usage_error"),
+            ("pull_requests.lifecycle.v2", "status", "provider_error"),
+            ("pull_requests.lifecycle.v2", "wait", "usage_error"),
+            ("pull_requests.lifecycle.v1", "wait", "other"),
+        ]
+    else:
+        assert records == []
+
