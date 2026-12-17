@@ -346,3 +346,94 @@ def test_explicit_context_refuses_conflicting_bridge_override_launch(
         _cfg(0), poll_after=0.0, listening_fn=lambda _p: False,
     )
     assert (port, live) == (None, False)
+
+
+def test_bridge_cli_command_prefers_root_local_interpreter_over_mismatched_path_shim(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import os
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    selected = tmp_path / "selected-bridge"
+    rel = Path("Scripts") / "python.exe" if os.name == "nt" else Path("bin") / "python"
+    slot_py = selected / "versions" / "1.0.0" / ".venv" / rel
+    slot_py.parent.mkdir(parents=True)
+    slot_py.write_text("", encoding="utf-8")
+    (selected / "current-version").write_text("1.0.0\n", encoding="utf-8")
+
+    # Point override at /elevated under selected; discovery & child env normalize to parent.
+    elevated = selected / "elevated"
+    elevated.mkdir()
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(elevated))
+    monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
+
+    # Even if PATH contains a shim pointing elsewhere, the selected root's interpreter wins.
+    other_bin = tmp_path / "bin"
+    other_bin.mkdir()
+    shim = other_bin / ("agent-bridge.ps1" if os.name == "nt" else "agent-bridge")
+    shim.write_text('$_root = "/somewhere/else"\n_root="/somewhere/else"\n', encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda name: str(shim) if name == "agent-bridge" else None)
+
+    resolved = relay_ensure._bridge_cli_command()
+    assert resolved is not None
+    prefix, env = resolved
+    assert prefix == [str(slot_py), "-m", "agent_bridge"]
+    assert Path(env["AGENT_BRIDGE_CONFIG_DIR"]) == selected
+    assert Path(env["AGENT_BRIDGE_INSTALL_DIR"]) == selected
+
+
+def test_bridge_cli_command_refuses_mismatched_path_shim_and_normalizes_elevated_root(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import os
+
+    monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+    selected = tmp_path / "selected-bridge"
+    elevated = selected / "elevated"
+    elevated.mkdir(parents=True)
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(elevated))
+    monkeypatch.delenv("AGENT_BRIDGE_INSTALL_DIR", raising=False)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    mismatched = bin_dir / ("agent-bridge.ps1" if os.name == "nt" else "agent-bridge")
+    mismatched.write_text('_root="/different/bridge/root"\n', encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda name: str(mismatched) if name == "agent-bridge" else None)
+
+    assert relay_ensure._bridge_cli_command() is None
+
+    # An environment-preserving entrypoint (no hardcoded root) gets normalized parent overrides.
+    generic = bin_dir / "agent-bridge-generic"
+    generic.write_text("#!/bin/sh\nexec python -m agent_bridge \"$@\"\n", encoding="utf-8")
+    monkeypatch.setattr("shutil.which", lambda name: str(generic) if name == "agent-bridge" else None)
+
+    resolved = relay_ensure._bridge_cli_command()
+    assert resolved is not None
+    prefix, env = resolved
+    assert prefix == [str(generic)]
+    assert Path(env["AGENT_BRIDGE_CONFIG_DIR"]) == selected
+    assert Path(env["AGENT_BRIDGE_INSTALL_DIR"]) == selected
+
+
+def test_build_relay_launch_env_checks_host_relay_port_separately_from_remote_port(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setattr("agent_codespaces.config.load_merged_config", lambda *a, **k: _cfg(0))
+    monkeypatch.setattr("agent_codespaces.relay_token.token_for", lambda name, **kw: "tok")
+    monkeypatch.setattr("agent_codespaces.gh_account.fast_credential_account_for_codespace", lambda name: None)
+
+    checked: list[int] = []
+
+    def fake_listening(port: int, timeout: float = 0.5) -> bool:
+        checked.append(port)
+        return port == 52222
+
+    monkeypatch.setattr(relay_launch, "relay_listening", fake_listening)
+
+    prelude, port = relay_launch.build_relay_launch_env(
+        "cs-owner", relay_port=51111, host_relay_port=52222,
+    )
+    assert port == 51111
+    assert "export LC_GIT_CREDENTIAL_RELAY=51111;" in prelude
+    assert checked == [52222]
+    assert capsys.readouterr().err == ""

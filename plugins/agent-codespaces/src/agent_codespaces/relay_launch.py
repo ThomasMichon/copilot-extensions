@@ -572,7 +572,10 @@ def scoped_relay_token(codespace_name: str, cfg: Any) -> str:
 
 
 def build_relay_launch_env(
-    codespace_name: str, relay_port: int | None = None
+    codespace_name: str,
+    relay_port: int | None = None,
+    *,
+    host_relay_port: int | None = None,
 ) -> tuple[str, int]:
     """Return ``(prelude_env, relay_port)`` for a detached CodeSpace launch.
 
@@ -612,8 +615,9 @@ def build_relay_launch_env(
     # Record the per-token Azure scope the relay authorizer enforces (see
     # :func:`relay_azure_resources`).
     token = scoped_relay_token(codespace_name, cfg)
+    check_port = int(host_relay_port) if host_relay_port is not None else port
     warn_if_relay_unavailable(
-        port, codespace_name, context="Session Host dispatch",
+        check_port, codespace_name, context="Session Host dispatch",
     )
     return (
         build_relay_env(

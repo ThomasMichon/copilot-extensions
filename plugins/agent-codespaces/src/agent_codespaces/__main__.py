@@ -1375,27 +1375,9 @@ def _ssh_session(
     # _build_relay_env AFTER the relay token is minted so the scrub is never
     # clobbered by the relay exports.
     relay_token: str | None = None
-    if not args.no_relay:
-        from . import relay_ensure
-
-        relay_port = relay_ensure.prepare_ssh_relay_port(
-            config, args.name, no_relay=False,
-            effective_port_fn=relay_launch.effective_relay_port,
-            listening_fn=_relay_listening,
-            warn_fn=relay_launch.warn_if_relay_unavailable,
-            telemetry_note=ct.note,
-        )
-        # Per-codespace relay token: the shared relay gates get-azure-token
-        # (it also serves network-reachable containers), so the codespace path
-        # must present its own secret for the official azure-auth-helper scope
-        # broker. Minted/persisted host-side; injected over SSH as LC_* so it
-        # survives the login shell into the relay client. Minted WITH the
-        # configured Azure scope: an unscoped token records no resources and
-        # the broker then denies every get-azure-token.
-        relay_token = relay_launch.scoped_relay_token(args.name, config)
 
     # Launch prelude: always scrub injected PATs (#160/#77); add the relay
-    # exports only when the relay is in use, after the token mint.
+    # exports only when the relay is in use, after the token mint inside _run().
     def _make_relay_env(port: int) -> str:
         return _build_relay_env(
             port, relay_token, use_relay=not args.no_relay,
@@ -1405,7 +1387,7 @@ def _ssh_session(
             identity_env=getattr(config.credentials, "identity_env", None),
         )
 
-    relay_env = _make_relay_env(relay_port)
+    relay_env = _make_relay_env(relay_port) if args.no_relay else ""
 
     manager = ConnectionManager()
     relay_forward = None
@@ -1464,7 +1446,28 @@ def _ssh_session(
         )
 
     async def _run() -> int:
-        nonlocal relay_forward, relay_port, relay_env
+        nonlocal relay_forward, relay_port, relay_token, relay_env, defer_to_owner
+
+        if not args.no_relay:
+            from . import relay_ensure
+
+            relay_port = await relay_ensure.prepare_ssh_relay_port_async(
+                config, args.name, no_relay=False,
+                effective_port_fn=relay_launch.effective_relay_port,
+                listening_fn=_relay_listening,
+                warn_fn=relay_launch.warn_if_relay_unavailable,
+                telemetry_note=ct.note,
+                timeout=overall_timeout,
+            )
+            relay_token = relay_launch.scoped_relay_token(args.name, config)
+            relay_env = _make_relay_env(relay_port)
+        if defer_to_owner:
+            try:
+                _owner.hold(args.name, owner_tenant)
+                log.info("Deferring credential relay for %s to the Connection Owner (tenant=%s)", args.name, owner_tenant)
+            except Exception as exc:
+                log.warning("Owner hold for %s failed (%s) -- owning the relay directly instead", args.name, exc)
+                defer_to_owner = False
 
         # Stage 3 (ssh-to-target): a Shutdown CodeSpace boots on connect, so be
         # patient -- retry to the boot deadline, then fail fast with a clear,
@@ -1748,24 +1751,6 @@ def _ssh_session(
     except TargetBusyError as busy:
         print(busy.user_message(), file=sys.stderr)
         return _BUSY_EXIT
-
-    # Place the Owner hold only AFTER the target lock is held, so a busy-target
-    # rejection above can't leak a hold that would linger until its TTL. The
-    # matching release lives in _run_with_cleanup's finally, which runs iff we
-    # reach it (i.e. iff the lock was acquired and the hold was placed).
-    if defer_to_owner:
-        try:
-            _owner.hold(args.name, owner_tenant)
-            log.info(
-                "Deferring credential relay for %s to the Connection Owner "
-                "(tenant=%s)", args.name, owner_tenant,
-            )
-        except Exception as exc:
-            log.warning(
-                "Owner hold for %s failed (%s) -- owning the relay directly "
-                "instead", args.name, exc,
-            )
-            defer_to_owner = False
 
     async def _run_with_cleanup() -> int:
         try:

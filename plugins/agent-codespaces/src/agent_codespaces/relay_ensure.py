@@ -9,8 +9,10 @@ listening.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -155,6 +157,13 @@ def resolve_relay_port_with_source(config: Any) -> tuple[int | None, str]:
     return None, "none"
 
 
+_SHIM_ROOT_RE = re.compile(
+    r"""(?:^|\n)\s*(?:\$_root|_root)\s*=\s*["']([^"'\r\n]+)["']"""
+    r"""|(?:^|\n)\s*set\s+"?AGENT_BRIDGE_INSTALL_DIR=([^"\r\n]+)"?""",
+    re.IGNORECASE,
+)
+
+
 def _powershell_bridge_shim() -> str | None:
     for entry in os.environ.get("PATH", "").split(os.pathsep):
         cleaned = entry.strip().strip('"')
@@ -165,9 +174,86 @@ def _powershell_bridge_shim() -> str | None:
     return None
 
 
+def _python_relpath() -> Path:
+    return Path("Scripts") / "python.exe" if os.name == "nt" else Path("bin") / "python"
+
+
+def _launcher_for_root(root: Path) -> list[str] | None:
+    """Resolve the direct Python launcher inside a selected Bridge root, if installed."""
+    rel = _python_relpath()
+    try:
+        ver = (root / "current-version").read_text(encoding="utf-8-sig").strip()
+    except OSError:
+        ver = ""
+    if ver and "/" not in ver and "\\" not in ver and ver not in {".", ".."}:
+        for slot in (root / "versions" / ver / ".venv" / rel, root / "versions" / ver / rel):
+            if slot.is_file():
+                return [str(slot), "-m", "agent_bridge"]
+    for venv in (root / "venv" / rel, root / ".venv" / rel):
+        if venv.is_file():
+            return [str(venv), "-m", "agent_bridge"]
+    return None
+
+
+def _shim_pinned_root(binary: str) -> Path | None:
+    """Extract a hardcoded Bridge root from a generated binstub shim, if any."""
+    try:
+        raw = Path(binary).read_bytes()[:8192]
+    except OSError:
+        return None
+    if b"\x00" in raw:
+        return None
+    text = raw.decode("utf-8", errors="ignore")
+    match = _SHIM_ROOT_RE.search(text)
+    if not match:
+        return None
+    value = (match.group(1) or match.group(2) or "").strip()
+    if not value:
+        return None
+    home = str(Path.home())
+    value = (
+        value.replace("$HOME", home)
+        .replace("${HOME}", home)
+        .replace("%USERPROFILE%", home)
+        .replace("$env:USERPROFILE", home)
+    )
+    if any(marker in value for marker in ("$", "%")):
+        return None
+    return _normalize_bridge_root(Path(value))
+
+
+def _normalize_child_env(selected_root: Path | None) -> dict[str, str]:
+    """Scrub caller venv vars and normalize Bridge root overrides to the primary dir."""
+    env = {k: v for k, v in os.environ.items() if k not in _ENV_SCRUB}
+    for var in ("AGENT_BRIDGE_CONFIG_DIR", "AGENT_BRIDGE_INSTALL_DIR"):
+        raw = env.get(var, "").strip()
+        if raw:
+            env[var] = str(_normalize_bridge_root(Path(raw)))
+    if selected_root is not None:
+        normalized = str(_normalize_bridge_root(selected_root))
+        env["AGENT_BRIDGE_CONFIG_DIR"] = normalized
+        env["AGENT_BRIDGE_INSTALL_DIR"] = normalized
+    return env
+
+
+def _wrap_path_binary(binary: str) -> list[str]:
+    if os.name == "nt" and Path(binary).suffix.lower() == ".ps1":
+        host = (
+            Path(os.environ.get("SystemRoot", r"C:\Windows"))
+            / "System32"
+            / "WindowsPowerShell"
+            / "v1.0"
+            / "powershell.exe"
+        )
+        return [
+            str(host), "-NoProfile", "-NonInteractive",
+            "-ExecutionPolicy", "Bypass", "-File", binary,
+        ]
+    return [binary]
+
+
 def _bridge_cli_command() -> tuple[list[str], dict[str, str]] | None:
     """Resolve the selected ``agent-bridge`` CLI prefix and scrubbed environment."""
-    env = {k: v for k, v in os.environ.items() if k not in _ENV_SCRUB}
     override = _explicit_bridge_override()
     if worktrees.explicit_context():
         try:
@@ -191,40 +277,34 @@ def _bridge_cli_command() -> tuple[list[str], dict[str, str]] | None:
                 os.environ["COPILOT_EXTENSIONS_CONTEXT"],
                 "agent-bridge",
             )
-            return prefix, env
+            return prefix, _normalize_child_env(None)
         return None
 
-    binary = shutil.which("agent-bridge")
-    if binary:
-        if os.name == "nt" and Path(binary).suffix.lower() == ".ps1":
-            host = (
-                Path(os.environ.get("SystemRoot", r"C:\Windows"))
-                / "System32"
-                / "WindowsPowerShell"
-                / "v1.0"
-                / "powershell.exe"
-            )
-            return [
-                str(host), "-NoProfile", "-NonInteractive",
-                "-ExecutionPolicy", "Bypass", "-File", binary,
-            ], env
-        return [binary], env
+    dirs = bridge_config_dirs()
+    selected_root = dirs[0] if dirs else None
+    for root in dirs:
+        direct = _launcher_for_root(root)
+        if direct is not None:
+            return direct, _normalize_child_env(root)
 
-    if os.name == "nt":
-        ps1 = _powershell_bridge_shim()
-        if ps1:
-            host = (
-                Path(os.environ.get("SystemRoot", r"C:\Windows"))
-                / "System32"
-                / "WindowsPowerShell"
-                / "v1.0"
-                / "powershell.exe"
-            )
-            return [
-                str(host), "-NoProfile", "-NonInteractive",
-                "-ExecutionPolicy", "Bypass", "-File", ps1,
-            ], env
-    return None
+    binary = shutil.which("agent-bridge")
+    if not binary and os.name == "nt":
+        binary = _powershell_bridge_shim()
+    if not binary:
+        return None
+    pinned = _shim_pinned_root(binary)
+    if (
+        pinned is not None
+        and selected_root is not None
+        and _path_key(pinned) != _path_key(selected_root)
+    ):
+        log.warning(
+            "Refusing automatic agent-bridge ensure: PATH shim (%s) targets %s "
+            "instead of selected Bridge root %s",
+            binary, pinned, selected_root,
+        )
+        return None
+    return _wrap_path_binary(binary), _normalize_child_env(selected_root)
 
 
 def _ensure_disabled() -> bool:
@@ -241,14 +321,7 @@ def ensure_bridge_credential_relay(
     poll_after: float = _DEFAULT_ENSURE_POLL,
     listening_fn: Callable[[int], bool] | None = None,
 ) -> tuple[int | None, bool]:
-    """Ensure the host ``agent-bridge`` daemon and credential relay are listening.
-
-    Returns ``(resolved_port, is_listening)``. Fast-paths without spawning any
-    subprocess when a published or explicitly configured port is already
-    listening. Otherwise invokes ``agent-bridge service start`` (which reaps
-    dead advertised routes and boots the daemon + relay) and waits briefly for
-    the live port to answer TCP.
-    """
+    """Ensure the host ``agent-bridge`` daemon and credential relay are listening."""
     from .relay_launch import relay_listening
 
     check_listening = listening_fn or relay_listening
@@ -262,55 +335,135 @@ def ensure_bridge_credential_relay(
     if resolved_cli is None:
         return port, False
     prefix, env = resolved_cli
-    try:
-        subprocess.run(
-            [*prefix, "service", "start"],
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            env=env,
-            **no_window_kwargs(),
-        )
-    except (OSError, subprocess.SubprocessError, ContextRefused) as exc:
-        log.debug("Automatic agent-bridge ensure failed: %s", exc)
+    budget = max(0.0, float(timeout))
+    deadline = time.monotonic() + budget
+    if budget > 0:
+        try:
+            subprocess.run(
+                [*prefix, "service", "start"],
+                capture_output=True,
+                text=True,
+                timeout=budget,
+                env=env,
+                **no_window_kwargs(),
+            )
+        except (OSError, subprocess.SubprocessError, ContextRefused) as exc:
+            log.debug("Automatic agent-bridge ensure failed: %s", exc)
 
-    deadline = time.monotonic() + max(0.0, poll_after)
+    poll_deadline = min(deadline, time.monotonic() + max(0.0, poll_after))
     while True:
         port, _source = resolve_relay_port_with_source(config)
         if port is not None and check_listening(port):
             return port, True
-        remaining = deadline - time.monotonic()
+        remaining = poll_deadline - time.monotonic()
         if remaining <= 0:
             return port, False
         time.sleep(min(0.2, remaining))
 
 
-def prepare_ssh_relay_port(
+async def _terminate_subprocess(proc: asyncio.subprocess.Process) -> None:
+    if proc.returncode is not None:
+        return
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        return
+    except OSError:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+        return
+    except (asyncio.TimeoutError, TimeoutError):
+        pass
+    except asyncio.CancelledError:
+        try:
+            proc.kill()
+        except OSError:
+            pass
+        raise
+    try:
+        proc.kill()
+    except OSError:
+        return
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=2.0)
+    except (asyncio.TimeoutError, TimeoutError, OSError):
+        pass
+
+
+async def ensure_bridge_credential_relay_async(
+    config: Any,
+    *,
+    timeout: float | None = None,
+    poll_after: float = _DEFAULT_ENSURE_POLL,
+    listening_fn: Callable[[int], bool] | None = None,
+) -> tuple[int | None, bool]:
+    """Cancellable async counterpart of :func:`ensure_bridge_credential_relay`."""
+    from .relay_launch import relay_listening
+
+    check_listening = listening_fn or relay_listening
+    port, _source = resolve_relay_port_with_source(config)
+    if port is not None and check_listening(port):
+        return port, True
+    if _ensure_disabled():
+        return port, False
+
+    resolved_cli = _bridge_cli_command()
+    if resolved_cli is None:
+        return port, False
+    prefix, env = resolved_cli
+    budget = (
+        min(float(timeout), _DEFAULT_ENSURE_TIMEOUT)
+        if timeout is not None and timeout > 0
+        else _DEFAULT_ENSURE_TIMEOUT
+    )
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + max(0.0, budget)
+    proc: asyncio.subprocess.Process | None = None
+    try:
+        remaining = deadline - loop.time()
+        if remaining > 0:
+            proc = await asyncio.create_subprocess_exec(
+                *prefix, "service", "start",
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+                env=env,
+                **no_window_kwargs(),
+            )
+            await asyncio.wait_for(proc.wait(), timeout=remaining)
+    except asyncio.CancelledError:
+        if proc is not None:
+            await _terminate_subprocess(proc)
+        raise
+    except (asyncio.TimeoutError, TimeoutError):
+        if proc is not None:
+            await _terminate_subprocess(proc)
+    except (OSError, ContextRefused) as exc:
+        log.debug("Automatic agent-bridge ensure failed: %s", exc)
+
+    poll_deadline = min(deadline, loop.time() + max(0.0, poll_after))
+    while True:
+        port, _source = resolve_relay_port_with_source(config)
+        if port is not None and check_listening(port):
+            return port, True
+        remaining = poll_deadline - loop.time()
+        if remaining <= 0:
+            return port, False
+        await asyncio.sleep(min(0.2, remaining))
+
+
+def _finalize_prepared_relay_port(
     config: Any,
     codespace_name: str,
+    ensured_port: int | None,
+    is_live: bool,
     *,
-    no_relay: bool,
     effective_port_fn: Callable[[Any], int],
     listening_fn: Callable[[int], bool],
     warn_fn: Callable[..., bool],
     telemetry_note: Callable[..., Any],
 ) -> int:
-    """Resolve and auto-ensure the host credential relay before CodeSpace SSH."""
-    from .relay_launch import LEGACY_RELAY_PORT
-
-    relay_port = effective_port_fn(config)
-    if no_relay:
-        return relay_port
-
-    resolved_port, _source = resolve_relay_port_with_source(config)
-    if listening_fn(relay_port) and (
-        resolved_port is not None or relay_port != LEGACY_RELAY_PORT
-    ):
-        return relay_port
-
-    ensured_port, is_live = ensure_bridge_credential_relay(
-        config, listening_fn=listening_fn,
-    )
     resolved_port, _source = resolve_relay_port_with_source(config)
     relay_port = ensured_port if ensured_port is not None else effective_port_fn(config)
     if is_live or (resolved_port is not None and listening_fn(relay_port)):
@@ -333,3 +486,80 @@ def prepare_ssh_relay_port(
         )
         warn_fn(None, codespace_name, context="CodeSpace connect")
     return relay_port
+
+
+def prepare_ssh_relay_port(
+    config: Any,
+    codespace_name: str,
+    *,
+    no_relay: bool,
+    effective_port_fn: Callable[[Any], int],
+    listening_fn: Callable[[int], bool],
+    warn_fn: Callable[..., bool],
+    telemetry_note: Callable[..., Any],
+    timeout: float | None = None,
+) -> int:
+    """Resolve and auto-ensure the host credential relay before CodeSpace SSH."""
+    from .relay_launch import LEGACY_RELAY_PORT
+
+    relay_port = effective_port_fn(config)
+    if no_relay:
+        return relay_port
+
+    resolved_port, _source = resolve_relay_port_with_source(config)
+    if listening_fn(relay_port) and (
+        resolved_port is not None or relay_port != LEGACY_RELAY_PORT
+    ):
+        return relay_port
+
+    ensure_timeout = (
+        min(float(timeout), _DEFAULT_ENSURE_TIMEOUT)
+        if timeout is not None and timeout > 0
+        else _DEFAULT_ENSURE_TIMEOUT
+    )
+    ensured_port, is_live = ensure_bridge_credential_relay(
+        config, timeout=ensure_timeout, listening_fn=listening_fn,
+    )
+    return _finalize_prepared_relay_port(
+        config, codespace_name, ensured_port, is_live,
+        effective_port_fn=effective_port_fn,
+        listening_fn=listening_fn,
+        warn_fn=warn_fn,
+        telemetry_note=telemetry_note,
+    )
+
+
+async def prepare_ssh_relay_port_async(
+    config: Any,
+    codespace_name: str,
+    *,
+    no_relay: bool,
+    effective_port_fn: Callable[[Any], int],
+    listening_fn: Callable[[int], bool],
+    warn_fn: Callable[..., bool],
+    telemetry_note: Callable[..., Any],
+    timeout: float | None = None,
+) -> int:
+    """Async cancellable relay ensure bounded by the caller's overall timeout."""
+    from .relay_launch import LEGACY_RELAY_PORT
+
+    relay_port = effective_port_fn(config)
+    if no_relay:
+        return relay_port
+
+    resolved_port, _source = resolve_relay_port_with_source(config)
+    if listening_fn(relay_port) and (
+        resolved_port is not None or relay_port != LEGACY_RELAY_PORT
+    ):
+        return relay_port
+
+    ensured_port, is_live = await ensure_bridge_credential_relay_async(
+        config, timeout=timeout, listening_fn=listening_fn,
+    )
+    return _finalize_prepared_relay_port(
+        config, codespace_name, ensured_port, is_live,
+        effective_port_fn=effective_port_fn,
+        listening_fn=listening_fn,
+        warn_fn=warn_fn,
+        telemetry_note=telemetry_note,
+    )

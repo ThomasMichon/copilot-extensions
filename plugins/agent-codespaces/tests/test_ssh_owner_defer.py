@@ -462,3 +462,33 @@ def test_ssh_cancelled_protocol_probe_preserves_cleanup(
     assert harness.lock.released
     assert owner.list_holds() == []
     assert relay.stop.await_count == (0 if defer_to_owner else 1)
+
+
+def test_ssh_overall_timeout_bounds_and_cancels_hanging_bridge_ensure(
+    monkeypatch: pytest.MonkeyPatch,
+    harness: types.SimpleNamespace,
+    tmp_path: Path,
+) -> None:
+    import sys
+    import time
+    from agent_codespaces import relay_ensure
+
+    monkeypatch.setenv("AGENT_BRIDGE_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("AGENT_BRIDGE_NO_ENSURE", raising=False)
+    monkeypatch.delenv("AGENT_CODESPACES_NO_BRIDGE_ENSURE", raising=False)
+    monkeypatch.setattr(m, "_relay_listening", lambda port, timeout=0.5: False)
+    # Use a real sleeping subprocess to prove cancellation kills it within the overall timeout.
+    monkeypatch.setattr(
+        relay_ensure,
+        "_bridge_cli_command",
+        lambda: ([sys.executable, "-c", "import time; time.sleep(30)"], {}),
+    )
+
+    started = time.monotonic()
+    rc = m.main(["ssh", "cs-test", "--remote-cmd", "true", "--timeout", "0.25"])
+    elapsed = time.monotonic() - started
+
+    assert rc == 124
+    assert elapsed < 5.0
+    assert harness.lock.released
+    assert owner.list_holds() == []

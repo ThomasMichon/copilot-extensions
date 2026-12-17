@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import sys
 import time
 from pathlib import Path
 from typing import Any
@@ -168,7 +167,7 @@ def test_service_start_does_not_accept_still_drained_promoted_previous(
     monkeypatch.setattr(m, "_active_endpoint_is_forward", lambda: False)
     monkeypatch.setattr(m, "_reconcile_live_dynamic_daemon", lambda: False)
     monkeypatch.setattr(m, "_systemd_available", lambda: False)
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(m, "_win_task_exists", lambda: False)
     monkeypatch.setattr(
         routing,
         "reap_stale_active",
@@ -214,7 +213,7 @@ def test_service_start_reaps_dead_active_before_spawning(
     monkeypatch.setattr(m, "_active_endpoint_is_forward", lambda: False)
     monkeypatch.setattr(m, "_reconcile_live_dynamic_daemon", lambda: False)
     monkeypatch.setattr(m, "_systemd_available", lambda: False)
-    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(m, "_win_task_exists", lambda: False)
 
     order: list[str] = []
     running = {"live": False}
@@ -244,3 +243,80 @@ def test_service_start_reaps_dead_active_before_spawning(
 
     assert order == ["reap", "spawn"]
     assert "agent-bridge started (port 52000)" in capsys.readouterr().out
+
+
+def test_ensure_daemon_reap_refuses_to_undrain_concurrently_replaced_predecessor(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from types import SimpleNamespace
+    from zdd import routing
+
+    monkeypatch.delenv("AGENT_BRIDGE_NO_ENSURE", raising=False)
+    monkeypatch.setattr(m, "_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setattr(m, "_active_endpoint_is_forward", lambda: False)
+    monkeypatch.setattr(m, "_reconcile_live_dynamic_daemon", lambda: False)
+    monkeypatch.setattr(
+        routing,
+        "reap_stale_active",
+        lambda *_a, **_k: {
+            "reaped": True,
+            "reason": "promoted previous",
+            "dead_port": 51000,
+            "promoted_port": 51002,
+        },
+    )
+    # Concurrent deploy replaced active.json with successor 52999 before undrain.
+    reads = {"n": 0}
+
+    def fake_read_active(*_a: Any, **_k: Any) -> Any:
+        reads["n"] += 1
+        return SimpleNamespace(port=51002 if reads["n"] == 1 else 52999)
+
+    monkeypatch.setattr(routing, "read_active_endpoint", fake_read_active)
+    monkeypatch.setattr(
+        m,
+        "_service_health_on_port",
+        lambda port, **_k: (
+            {"service": "agent-bridge", "status": "ok", "ready": True, "draining": True}
+            if port == 51002
+            else None
+        ),
+    )
+    monkeypatch.setattr(
+        m,
+        "_undrain_service_at",
+        lambda _port: (_ for _ in ()).throw(
+            AssertionError("must never undrain a concurrently replaced retiring daemon")
+        ),
+    )
+
+    from agent_bridge.service_process_state import _reap_stale_active_route
+
+    assert _reap_stale_active_route(m) is False
+
+
+def test_ensure_daemon_reap_skips_when_cutover_lock_is_held(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from zdd import routing
+    from zdd.cutover_lock import CutoverLock
+
+    monkeypatch.setattr(m, "_INSTALL_DIR", str(tmp_path))
+    monkeypatch.setattr(
+        routing,
+        "reap_stale_active",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            AssertionError("must not reap while CutoverLock is held")
+        ),
+    )
+
+    from agent_bridge.service_process_state import _reap_stale_active_route
+
+    holder = CutoverLock(tmp_path)
+    holder.acquire(timeout=0.0)
+    try:
+        with pytest.raises(ReadDeadlineExpired):
+            with command_deadline(0.05):
+                _reap_stale_active_route(m)
+    finally:
+        holder.release()
