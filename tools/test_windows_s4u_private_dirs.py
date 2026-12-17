@@ -85,3 +85,30 @@ def test_windows_worktree_manager_private_state_pins_explicit_token_user(tmp_pat
     wm_private.verify_private(state_file, directory=False, allow_inherited=True)
     wm_private.protect(state_file, directory=False)
     wm_private.verify_private(state_file, directory=False)
+
+
+def test_worktree_manager_verify_windows_sddl_handles_s4u_sidecar_owner() -> None:
+    sid = "S-1-5-21-100-200-300-1001"
+    # S4U-created SQLite sidecar with Owner=BUILTIN\Administrators (BA or S-1-5-32-544)
+    # is accepted ONLY for allow_inherited files whose inherited DACL grants explicit TokenUser+SYSTEM.
+    wm_private._verify_windows_sddl(
+        f"O:BAD:AI(A;ID;FA;;;{sid})(A;ID;FA;;;SY)", sid, directory=False, allow_inherited=True,
+    )
+    wm_private._verify_windows_sddl(
+        f"O:S-1-5-32-544D:AI(A;ID;FA;;;{sid})(A;ID;FA;;;SY)", sid, directory=False, allow_inherited=True,
+    )
+    # Without allow_inherited, Owner=BA is rejected.
+    with pytest.raises(OSError):
+        wm_private._verify_windows_sddl(
+            f"O:BAD:P(A;;FA;;;{sid})(A;;FA;;;SY)", sid, directory=False, allow_inherited=False,
+        )
+    # Owner=BA with legacy OW-only inherited DACL is rejected even with allow_inherited=True.
+    with pytest.raises(OSError):
+        wm_private._verify_windows_sddl(
+            "O:BAD:AI(A;ID;FA;;;OW)(A;ID;FA;;;SY)", sid, directory=False, allow_inherited=True,
+        )
+    # Unrelated/foreign owner (e.g. SY) is rejected even with explicit TokenUser ACE.
+    with pytest.raises(OSError):
+        wm_private._verify_windows_sddl(
+            f"O:SYD:AI(A;ID;FA;;;{sid})(A;ID;FA;;;SY)", sid, directory=False, allow_inherited=True,
+        )

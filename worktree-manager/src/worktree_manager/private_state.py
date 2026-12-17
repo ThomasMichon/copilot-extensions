@@ -126,6 +126,51 @@ def protect(path: Path, *, directory: bool = False) -> None:
         kernel.LocalFree(descriptor)
 
 
+def _verify_windows_sddl(
+    raw: str, sid: str, *, directory: bool, allow_inherited: bool,
+) -> None:
+    """Validate Windows owner and protected/inherited private DACL SDDL."""
+    import re
+
+    dacl_pos = raw.find("D:")
+    if not raw.startswith("O:") or dacl_pos < 2:
+        raise OSError("Private storage requires TokenUser ownership and a protected DACL.")
+    owner_sid = raw[2:dacl_pos]
+    for marker in ("G:", "S:"):
+        marker_pos = owner_sid.find(marker)
+        if marker_pos >= 0:
+            owner_sid = owner_sid[:marker_pos]
+    dacl_sddl = raw[dacl_pos:]
+    sacl_pos = dacl_sddl.find("S:")
+    if sacl_pos >= 0:
+        dacl_sddl = dacl_sddl[:sacl_pos]
+
+    inheritance = "OICI" if directory else ""
+    system = f"(A;{inheritance};FA;;;SY)"
+    if owner_sid == sid:
+        for principal in (sid, "OW"):
+            owner_ace = f"(A;{inheritance};FA;;;{principal})"
+            if dacl_sddl in {"D:P" + owner_ace + system, "D:P" + system + owner_ace}:
+                return
+    if allow_inherited and not directory:
+        # SQLite sidecars inherit the already-verified private parent's ACEs.
+        # Under S4U, SQLite-created sidecars may carry Owner=BUILTIN\Administrators
+        # (BA / S-1-5-32-544); admit them ONLY when the inherited DACL grants
+        # explicit TokenUser + SYSTEM access (never OW-only).
+        escaped_sid = re.escape(sid)
+        match = re.fullmatch(
+            rf"D:(?:P|AI|AR)*((?:\(A;(?:ID)?;FA;;;(?:{escaped_sid}|OW|SY)\)){{2}})",
+            dacl_sddl,
+        )
+        if match:
+            trustees = set(re.findall(rf";;;({escaped_sid}|OW|SY)\)", match[1]))
+            if owner_sid == sid and trustees in ({sid, "SY"}, {"OW", "SY"}):
+                return
+            if owner_sid in {"BA", "S-1-5-32-544"} and trustees == {sid, "SY"}:
+                return
+    raise OSError("Private storage requires a protected owner/SYSTEM DACL.")
+
+
 def verify_private(
     path: Path, *, directory: bool = False, allow_inherited: bool = False,
 ) -> None:
@@ -170,30 +215,9 @@ def verify_private(
     if not convert(descriptor, 1, info_flags, ctypes.byref(text), None):
         raise ctypes.WinError(ctypes.get_last_error())
     try:
-        sid = _windows_token_user_sid()
-        raw = text.value or ""
-        if not raw.startswith(f"O:{sid}D:"):
-            raise OSError("Private storage requires TokenUser ownership and a protected DACL.")
-        dacl_sddl = raw[len(f"O:{sid}"):]
-        inheritance = "OICI" if directory else ""
-        system = f"(A;{inheritance};FA;;;SY)"
-        for principal in (sid, "OW"):
-            owner = f"(A;{inheritance};FA;;;{principal})"
-            if dacl_sddl in {"D:P" + owner + system, "D:P" + system + owner}:
-                return
-        if allow_inherited and not directory:
-            import re
-
-            # SQLite sidecars inherit the already-verified private parent's ACEs.
-            escaped_sid = re.escape(sid)
-            match = re.fullmatch(
-                rf"D:(?:P|AI|AR)*((?:\(A;(?:ID)?;FA;;;(?:{escaped_sid}|OW|SY)\)){{2}})",
-                dacl_sddl,
-            )
-            if match:
-                trustees = set(re.findall(rf";;;({escaped_sid}|OW|SY)\)", match[1]))
-                if trustees in ({sid, "SY"}, {"OW", "SY"}):
-                    return
-        raise OSError("Private storage requires a protected owner/SYSTEM DACL.")
+        _verify_windows_sddl(
+            text.value or "", _windows_token_user_sid(),
+            directory=directory, allow_inherited=allow_inherited,
+        )
     finally:
         kernel.LocalFree(text)
