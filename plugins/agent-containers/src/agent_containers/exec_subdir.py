@@ -13,15 +13,26 @@ _WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 
 
-def _skip_shell_word(text: str, pos: int) -> int:
-    """Advance *pos* past one POSIX shell word, honoring quotes, escapes, and $(...)/`...`."""
-    n = len(text)
+def _split_top_level_statements(command: str) -> list[tuple[str, str]]:
+    """Split *command* on unquoted ``;`` and ``&&`` while rejecting unsupported compound syntax.
+
+    Returns a list of ``(statement_text, separator)`` pairs where ``separator``
+    is ``";"``, ``"&&"``, or ``""`` (for the final statement). Raises
+    ``ValueError`` on newlines, subshells ``(...)``, brace groups ``{ ...; }``,
+    pipelines ``|``, fallback chains ``||``, or background ``&``.
+    """
+    if "\n" in command or "\r" in command:
+        raise ValueError("exec subdir targeting does not support multiline acp_command")
+    n = len(command)
+    pos = 0
+    stmt_start = 0
+    statements: list[tuple[str, str]] = []
     in_single = False
     in_double = False
     in_backtick = False
     subst_depth = 0
     while pos < n:
-        ch = text[pos]
+        ch = command[pos]
         if in_single:
             if ch == "'":
                 in_single = False
@@ -37,7 +48,7 @@ def _skip_shell_word(text: str, pos: int) -> int:
         elif in_double:
             if ch == "\\" and pos + 1 < n:
                 pos += 2
-            elif ch == "$" and pos + 1 < n and text[pos + 1] == "(":
+            elif ch == "$" and pos + 1 < n and command[pos + 1] == "(":
                 subst_depth += 1
                 pos += 2
             elif ch == ")" and subst_depth > 0:
@@ -78,123 +89,81 @@ def _skip_shell_word(text: str, pos: int) -> int:
             elif ch == "`":
                 in_backtick = True
                 pos += 1
-            elif ch == "$" and pos + 1 < n and text[pos + 1] == "(":
+            elif ch == "$" and pos + 1 < n and command[pos + 1] == "(":
                 subst_depth += 1
                 pos += 2
             elif ch == "\\" and pos + 1 < n:
                 pos += 2
-            elif ch in " \t\r\n;|&<>()":
-                break
+            elif ch in "()|":
+                raise ValueError(
+                    "exec subdir targeting does not support compound shell forms"
+                )
+            elif command[pos : pos + 2] == "&&":
+                statements.append((command[stmt_start:pos].strip(), "&&"))
+                pos += 2
+                stmt_start = pos
+            elif ch == "&":
+                raise ValueError(
+                    "exec subdir targeting does not support compound shell forms"
+                )
+            elif ch == ";":
+                statements.append((command[stmt_start:pos].strip(), ";"))
+                pos += 1
+                stmt_start = pos
             else:
                 pos += 1
-    return pos
+    if in_single or in_double or in_backtick or subst_depth != 0:
+        raise ValueError("exec subdir targeting received an unterminated shell expression")
+    tail = command[stmt_start:].strip()
+    if tail:
+        statements.append((tail, ""))
+    if not statements:
+        raise ValueError("exec subdir targeting requires a non-empty acp_command")
+    for text, _sep in statements:
+        if not text:
+            raise ValueError("exec subdir targeting does not support empty shell statements")
+        first = shlex.split(text, posix=True)[:1]
+        if first in (["{"], ["}"]):
+            raise ValueError("exec subdir targeting does not support brace-group shell forms")
+    return statements
 
 
-def _find_final_command_placement(command: str) -> tuple[int, int]:
-    """Return ``(replace_start, replace_end)`` immediately before the final top-level command.
+def _is_cd_statement(text: str) -> bool:
+    words = shlex.split(text, posix=True)
+    if not words or words[0] != "cd":
+        return False
+    rest = words[2:] if len(words) >= 2 and words[1] == "--" else words[1:]
+    return len(rest) == 1
 
-    If the immediately preceding top-level command is ``cd [--] <dir> (&&|;)``,
-    the returned span covers that ``cd`` (replacing it). Otherwise it returns a
-    zero-width insertion point right before the final top-level command so any
-    earlier brace groups or setup commands cannot leave the final command in
-    the wrong working directory.
-    """
-    n = len(command)
-    pos = 0
-    at_cmd_start = True
-    paren_depth = 0
-    brace_depth = 0
-    prev_cd_span: tuple[int, int] | None = None
-    final_cmd_start = 0
-    while pos < n:
-        while pos < n and command[pos] in " \t":
-            pos += 1
-        if pos >= n:
-            break
-        if command[pos] == "(":
-            if paren_depth == 0 and brace_depth == 0 and at_cmd_start:
-                final_cmd_start = pos
-                prev_cd_span = None
-            paren_depth += 1
-            pos += 1
-            at_cmd_start = True
-            continue
-        if command[pos] == ")":
-            if paren_depth > 0:
-                paren_depth -= 1
-            pos += 1
-            at_cmd_start = False
-            continue
-        if command[pos] in ";\n":
-            pos += 1
-            at_cmd_start = True
-            continue
-        if command[pos : pos + 2] == "&&":
-            pos += 2
-            at_cmd_start = True
-            continue
-        if command[pos : pos + 2] == "||" or command[pos] == "|":
-            pos += 2 if command[pos : pos + 2] == "||" else 1
-            at_cmd_start = True
-            continue
-        cmd_start = pos
-        word_end = _skip_shell_word(command, pos)
-        word = command[pos:word_end]
-        pos = word_end
-        if at_cmd_start and word == "{":
-            if paren_depth == 0 and brace_depth == 0:
-                final_cmd_start = cmd_start
-                prev_cd_span = None
-            brace_depth += 1
-            at_cmd_start = True
-            continue
-        if at_cmd_start and word == "}":
-            if brace_depth > 0:
-                brace_depth -= 1
-            at_cmd_start = False
-            continue
-        if paren_depth == 0 and brace_depth == 0 and at_cmd_start:
-            if word == "cd":
-                scan = pos
-                while scan < n and command[scan] in " \t":
-                    scan += 1
-                arg_end = _skip_shell_word(command, scan)
-                if command[scan:arg_end] == "--":
-                    scan = arg_end
-                    while scan < n and command[scan] in " \t":
-                        scan += 1
-                    arg_end = _skip_shell_word(command, scan)
-                if arg_end > scan:
-                    sep = arg_end
-                    while sep < n and command[sep] in " \t":
-                        sep += 1
-                    if command[sep : sep + 2] == "&&":
-                        sep += 2
-                        while sep < n and command[sep] in " \t":
-                            sep += 1
-                        prev_cd_span = (cmd_start, sep)
-                        final_cmd_start = sep
-                        pos = sep
-                        at_cmd_start = True
-                        continue
-                    if sep < n and command[sep] == ";":
-                        sep += 1
-                        while sep < n and command[sep] in " \t":
-                            sep += 1
-                        prev_cd_span = (cmd_start, sep)
-                        final_cmd_start = sep
-                        pos = sep
-                        at_cmd_start = True
-                        continue
-            if prev_cd_span is None or prev_cd_span[1] != cmd_start:
-                prev_cd_span = None
-            final_cmd_start = cmd_start
-        at_cmd_start = False
-        if word_end == cmd_start:
-            pos += 1
-    if prev_cd_span is not None and prev_cd_span[1] == final_cmd_start:
-        return prev_cd_span
-    return (final_cmd_start, final_cmd_start)
+
+def _is_env_prefix_statement(text: str) -> bool:
+    words = shlex.split(text, posix=True)
+    return bool(words) and words[0] in {"unset", "export"}
+
+
+def _retarget_simple_command(acp_command: str, guard: str) -> str:
+    """Place *guard* directly before the single launch command, rejecting compound forms."""
+    statements = _split_top_level_statements(acp_command)
+    prefix_parts: list[str] = []
+    idx = 0
+    while idx < len(statements) - 1 and _is_env_prefix_statement(statements[idx][0]):
+        text, sep = statements[idx]
+        prefix_parts.append(f"{text}{sep} ")
+        idx += 1
+    if idx < len(statements) - 1 and _is_cd_statement(statements[idx][0]):
+        idx += 1
+    if idx != len(statements) - 1:
+        raise ValueError(
+            "exec subdir targeting requires a simple launch command, "
+            "not a compound shell expression"
+        )
+    launch_text, trailing_sep = statements[idx]
+    if trailing_sep or _is_cd_statement(launch_text):
+        raise ValueError(
+            "exec subdir targeting requires a simple launch command, "
+            "not a compound shell expression"
+        )
+    return "".join(prefix_parts) + guard + launch_text
 
 
 def normalize_exec_subdir(raw: str | None) -> str | None:
@@ -271,5 +240,4 @@ def retarget_exec_subdir(acp_command: str, workspace_folder: str, subdir: str | 
     target_cwd = resolve_exec_target_cwd(workspace_folder, rel)
     sub_q = shlex.quote(target_cwd)
     guard = f"{subdir_containment_check(workspace_folder, target_cwd)} && cd -- {sub_q} && "
-    start, end = _find_final_command_placement(acp_command)
-    return acp_command[:start] + guard + acp_command[end:]
+    return _retarget_simple_command(acp_command, guard)

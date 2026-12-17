@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from agent_containers import copilot_process_auth as process_auth
@@ -88,12 +90,23 @@ def test_retarget_exec_subdir_ignores_cd_inside_quoted_arguments() -> None:
     assert dq_out.endswith(f"cd -- /workspaces/repo/packages/app-a && {dq_cmd}")
 
 
-def test_retarget_exec_subdir_ignores_cd_inside_subshell_and_command_substitution() -> None:
-    subshell_cmd = "cd /workspaces/repo && (cd /tmp && echo prep) && copilot --acp"
-    out = exec_subdir.retarget_exec_subdir(subshell_cmd, "/workspaces/repo", "packages/app-a")
-    assert out.startswith("cd /workspaces/repo && (cd /tmp && echo prep) && ")
-    assert out.endswith("cd -- /workspaces/repo/packages/app-a && copilot --acp")
+@pytest.mark.parametrize(
+    "compound_cmd",
+    [
+        "cd /workspaces/repo && copilot --acp || exit $?",
+        "(cd /workspaces/repo && copilot --acp)",
+        "cd /workspaces/repo && (cd /tmp && echo prep) && copilot --acp",
+        "cd /workspaces/repo && { cd /tmp && echo ok; } && copilot --acp",
+        "cd /workspaces/repo && copilot --acp | cat",
+        "cd /workspaces/repo && echo hi && copilot --acp",
+    ],
+)
+def test_retarget_exec_subdir_rejects_unsupported_compound_forms(compound_cmd: str) -> None:
+    with pytest.raises(ValueError, match=r"compound|brace-group"):
+        exec_subdir.retarget_exec_subdir(compound_cmd, "/workspaces/repo", "packages/app-a")
 
+
+def test_retarget_exec_subdir_preserves_command_substitution_in_simple_command() -> None:
     subst_cmd = "cd /workspaces/repo && copilot --acp --arg $(cd /tmp && pwd)"
     out_subst = exec_subdir.retarget_exec_subdir(subst_cmd, "/workspaces/repo", "packages/app-a")
     assert out_subst.endswith(
@@ -101,12 +114,24 @@ def test_retarget_exec_subdir_ignores_cd_inside_subshell_and_command_substitutio
     )
     assert "cd /workspaces/repo &&" not in out_subst
 
-    # Brace group runs in the parent shell and changes cwd to /tmp; retargeting must
-    # restore packages/app-a immediately before launching copilot --acp.
-    brace_cmd = "cd /workspaces/repo && { cd /tmp && echo ok; } && copilot --acp"
-    out_brace = exec_subdir.retarget_exec_subdir(brace_cmd, "/workspaces/repo", "packages/app-a")
-    assert out_brace.startswith("cd /workspaces/repo && { cd /tmp && echo ok; } && ")
-    assert out_brace.endswith("cd -- /workspaces/repo/packages/app-a && copilot --acp")
+
+def test_retarget_exec_subdir_executes_in_target_subdir_posix(tmp_path: Path) -> None:
+    import shutil
+    import subprocess
+    import sys
+
+    if sys.platform == "win32" or not shutil.which("sh"):
+        pytest.skip("POSIX /bin/sh execution check")
+    root = tmp_path / "ws"
+    sub = root / "packages" / "app-a"
+    sub.mkdir(parents=True)
+    cmd = exec_subdir.retarget_exec_subdir(
+        f"cd {root} && pwd -P",
+        str(root),
+        "packages/app-a",
+    )
+    proc = subprocess.run(["sh", "-c", cmd], capture_output=True, text=True, check=True)
+    assert Path(proc.stdout.strip()).resolve() == sub.resolve()
 
 
 def test_require_exec_hosting_admits_effective_subdir_and_denies_nested_checkout(
