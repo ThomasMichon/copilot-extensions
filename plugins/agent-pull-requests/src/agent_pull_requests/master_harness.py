@@ -40,7 +40,7 @@ _STDERR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
         re.compile(
             r"""(?i)(["']?(?:token|secret|password|passwd|api[_-]?key|access[_-]?token"""
             r"""|refresh[_-]?token|authorization|cookie|credential)["']?\s*[:=]\s*)"""
-            r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}"'&]+)"""
+            r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^,;}"'&\r\n]+)"""
         ),
         r"\1[REDACTED]",
     ),
@@ -335,6 +335,18 @@ _HARNESS_CLEARED_ENV: tuple[str, ...] = (
 )
 
 
+def _private_isolated_helper_dir() -> Path:
+    """Return an owner-private, repo-free directory for running credential helpers."""
+    base = Path.home() / ".agent-pull-requests" / "credential-cwd"
+    base.mkdir(parents=True, exist_ok=True)
+    if os.name != "nt":
+        try:
+            os.chmod(base, 0o700)
+        except OSError:
+            pass
+    return base
+
+
 def harness_subprocess_cwd(harness: HarnessDeclaration | None) -> str | None:
     """Return a repository-isolated working directory for a harness credential helper."""
     if harness is None or harness.vault is None:
@@ -344,9 +356,7 @@ def harness_subprocess_cwd(harness: HarnessDeclaration | None) -> str | None:
     if harness.vault.config_path is not None:
         return str(harness.vault.config_path.parent)
     if harness.vault.name:
-        import tempfile
-
-        return tempfile.gettempdir()
+        return str(_private_isolated_helper_dir())
     return None
 
 
@@ -361,6 +371,7 @@ def harness_subprocess_env(
     # explicit vault name, or KPDB path cannot override the selected harness.
     for key in _HARNESS_CLEARED_ENV:
         env.pop(key, None)
+    env["PYTHONSAFEPATH"] = "1"
     env[HARNESS_ENV] = harness.harness_id
     if harness.identity:
         env["AGENT_PULL_REQUESTS_HARNESS_IDENTITY"] = harness.identity
@@ -382,12 +393,20 @@ def redact_credential_stderr(
 ) -> str:
     """Return a bounded, single-line, secret-redacted diagnostic extracted from stderr."""
     cleaned = " ".join(stderr.replace("\r", "\n").splitlines()).strip()
-    secret = known_secret.strip()
-    if secret:
-        cleaned = cleaned.replace(secret, "[REDACTED_TOKEN]")
-        collapsed = " ".join(secret.replace("\r", "\n").splitlines()).strip()
-        if collapsed and collapsed != secret:
-            cleaned = cleaned.replace(collapsed, "[REDACTED_TOKEN]")
+    if known_secret:
+        candidates: set[str] = set()
+        stripped = known_secret.strip()
+        if stripped:
+            candidates.add(stripped)
+        collapsed = " ".join(known_secret.replace("\r", "\n").splitlines()).strip()
+        if collapsed:
+            candidates.add(collapsed)
+        for line in known_secret.replace("\r", "\n").splitlines():
+            part = line.strip()
+            if part:
+                candidates.add(part)
+        for cand in sorted(candidates, key=len, reverse=True):
+            cleaned = cleaned.replace(cand, "[REDACTED_TOKEN]")
     for pattern, replacement in _STDERR_REDACTIONS:
         cleaned = pattern.sub(replacement, cleaned)
     if len(cleaned) > limit:

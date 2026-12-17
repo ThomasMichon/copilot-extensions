@@ -202,6 +202,15 @@ def test_format_credential_diagnostic_handles_stdout_errors_without_echoing_secr
         "b=c2",
     ):
         assert leaked not in redacted
+    multi_word = redact_credential_stderr("login failed: password=correct horse battery staple")
+    for word in ("correct", "horse", "battery", "staple"):
+        assert word not in multi_word
+    partial_echo = redact_credential_stderr(
+        "vault error near opaqueFirstLine999",
+        known_secret="opaqueFirstLine999\nhelper warning",  # noqa: S106
+    )
+    assert "opaqueFirstLine999" not in partial_echo
+    assert "[REDACTED_TOKEN]" in partial_echo
     bad_val = "bad value with space"
     msg = format_credential_diagnostic(
         returncode=0, stderr="", token=bad_val, harness_id="alpha",
@@ -685,12 +694,16 @@ def test_cli_status_keeps_binding_and_subscriptions_on_repo_scoped_harness(
 def test_vault_name_without_cwd_runs_helper_outside_other_repo_checkout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import tempfile
+
     beta_repo = tmp_path / "beta-repo"
     beta_repo.mkdir()
     helper = tmp_path / "check_cwd.py"
     helper.write_text(
         "import os, sys\n"
         "assert not os.path.samefile(os.getcwd(), os.environ['FORBIDDEN_CWD'])\n"
+        "assert not os.path.samefile(os.getcwd(), os.environ['FORBIDDEN_TMP'])\n"
+        "assert os.environ.get('PYTHONSAFEPATH') == '1'\n"
         "sys.stdout.write('alpha_isolated_tok\\n')\n",
         encoding="utf-8",
     )
@@ -703,7 +716,10 @@ def test_vault_name_without_cwd_runs_helper_outside_other_repo_checkout(
             "alpha": {
                 "vault": {"name": "vault-alpha"},
                 "credential_command": [sys.executable, str(helper)],
-                "credential_env": {"FORBIDDEN_CWD": str(beta_repo)},
+                "credential_env": {
+                    "FORBIDDEN_CWD": str(beta_repo),
+                    "FORBIDDEN_TMP": tempfile.gettempdir(),
+                },
             },
         },
     })
