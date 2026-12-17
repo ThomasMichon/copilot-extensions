@@ -901,3 +901,85 @@ while True:
     assert (time.monotonic() - t0) < 2.0
     assert not client.running
     await client.close()
+
+
+@pytest.mark.asyncio
+async def test_hub_snapshot_readiness_tied_omnibox_and_windows_tree_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge import decision_client as dc_mod
+    from agent_bridge.federation_store import FederationHubStore
+    from agent_bridge.federation_wire import HelloFrame, SnapshotFrame
+
+    # 1. FederationHubStore: hello-before-snapshot & new-epoch reset must stay incomplete
+    store = FederationHubStore()
+    now = time.time()
+    store.register_spoke(HelloFrame(spoke_id="spoke-1", epoch="e1"), now=now)
+    hub_app = FastAPI()
+    hub_app.state.federation_store = store
+
+    snap_before = FleetSnapshotProvider().build_from_app(hub_app, now=now)
+    assert snap_before.inventory_complete is False
+    assert snap_before.inventory_freshness == "unknown"
+
+    store.apply_snapshot(
+        SnapshotFrame(
+            spoke_id="spoke-1",
+            epoch="e1",
+            worktrees=[{"id": "wt-rem-1234", "repo": "r", "title": "Remote"}],
+        ),
+        now=now,
+    )
+    snap_ready = FleetSnapshotProvider().build_from_app(hub_app, now=now + 1.0)
+    assert snap_ready.inventory_complete is True
+    assert snap_ready.inventory_freshness == "fresh"
+
+    store.register_spoke(HelloFrame(spoke_id="spoke-1", epoch="e2"), now=now + 2.0)
+    snap_new_epoch = FleetSnapshotProvider().build_from_app(hub_app, now=now + 2.0)
+    assert snap_new_epoch.inventory_complete is False
+    assert snap_new_epoch.inventory_freshness == "unknown"
+
+    # 2. Tied omnibox_outcome fails closed instead of choosing spawn vs queue arbitrarily
+    cfg = DecisionRouterConfig(shadow_log_path="")
+    tied_asker = FakeAsker(
+        lambda _: {
+            "model": "microsoft-decision-1-1",
+            "answers": [
+                _choice_ans("ask_type", [("spawn-new-agent", 0.90), ("steward-direct", 0.10)]),
+                _choice_ans(
+                    "omnibox_outcome",
+                    [("create-worktree", 0.50), ("queue-task", 0.50)],
+                    tied=True,
+                ),
+                _choice_ans("target_worktree", [("new-worktree", 0.95), ("steward-self", 0.05)]),
+                *_clean_safety_answers(),
+            ],
+        }
+    )
+    tied_dec = await PromptRouter(tied_asker, cfg).route("Build a new analyzer", _make_snapshot(3))
+    assert tied_dec.action == "steward-direct"
+    assert any(r.startswith("inconsistent_disposition:") for r in tied_dec.gate_reasons)
+
+    # 3. Windows teardown invokes terminate_windows_tree on batch-wrapped children
+    tree_killed: list[int] = []
+
+    class FakeProc:
+        pid = 4242
+        returncode: int | None = None
+
+        async def wait(self) -> int:
+            self.returncode = 0
+            return 0
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+    async def fake_term_tree(proc: Any) -> None:
+        tree_killed.append(int(proc.pid))
+
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(dc_mod, "terminate_windows_tree", fake_term_tree)
+    client = PersistentDecisionClient(cfg)
+    client._proc = FakeProc()  # type: ignore[assignment]
+    await client.close()
+    assert tree_killed == [4242]

@@ -7,6 +7,8 @@ import contextlib
 import json
 import logging
 import os
+import signal
+import sys
 import time
 from collections import deque
 from typing import Any
@@ -14,6 +16,7 @@ from typing import Any
 from agent_procutil import no_window_kwargs
 
 from .decision_config import DecisionRouterConfig
+from .procgroup import safe_killpg, terminate_windows_tree
 from .transport import _wrap_batch_for_windows
 
 log = logging.getLogger("agent-bridge")
@@ -81,6 +84,9 @@ class PersistentDecisionClient:
         env = dict(os.environ)
         cmd = _wrap_batch_for_windows(list(self._config.copilot_command), env)
         try:
+            spawn_kwargs: dict[str, Any] = dict(no_window_kwargs())
+            if sys.platform != "win32":
+                spawn_kwargs["start_new_session"] = True
             proc = await asyncio.create_subprocess_exec(
                 cmd[0],
                 *cmd[1:],
@@ -88,7 +94,7 @@ class PersistentDecisionClient:
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
-                **no_window_kwargs(),
+                **spawn_kwargs,
             )
         except OSError as exc:
             raise DecisionRpcError(
@@ -135,8 +141,13 @@ class PersistentDecisionClient:
         stderr_task = self._stderr_task
         self._stderr_task = None
         if proc is not None and proc.returncode is None:
-            with contextlib.suppress(ProcessLookupError):
-                proc.terminate()
+            if sys.platform == "win32":
+                with contextlib.suppress(Exception):
+                    await terminate_windows_tree(proc)
+            else:
+                if not (proc.pid and safe_killpg(proc.pid, signal.SIGTERM)):
+                    with contextlib.suppress(ProcessLookupError):
+                        proc.terminate()
             try:
                 await asyncio.wait_for(proc.wait(), timeout=_CLOSE_TIMEOUT_S)
             except (asyncio.TimeoutError, TimeoutError):

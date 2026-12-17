@@ -343,15 +343,43 @@ class FleetSnapshotProvider:
         hub_store = getattr(app.state, "federation_store", None)
         if hub_store is not None and hasattr(hub_store, "list_spokes"):
             source = "agent-bridge-hub"
-            for spoke in hub_store.list_spokes():
+            spokes = hub_store.list_spokes()
+            hub_freshness_list: list[str] = []
+            hub_all_ready = bool(spokes)
+            for spoke in spokes:
                 sid = str(spoke.get("spoke_id") or "")
+                spoke_st = str(spoke.get("status") or "unknown")
                 if sid:
-                    spoke_health[sid] = str(spoke.get("status") or "unknown")
-            hub_complete = bool(spoke_health) and all(
-                st == "connected" for st in spoke_health.values()
+                    spoke_health[sid] = spoke_st
+                snap_ts = spoke.get("last_snapshot_at")
+                snap_received = (
+                    isinstance(snap_ts, (int, float))
+                    if "last_snapshot_at" in spoke
+                    else bool(spoke.get("snapshot_received", False))
+                )
+                if spoke_st != "connected":
+                    hub_all_ready = False
+                    hub_freshness_list.append("stale")
+                elif not snap_received:
+                    hub_all_ready = False
+                    hub_freshness_list.append("unknown")
+                elif isinstance(snap_ts, (int, float)):
+                    spoke_age = max(0.0, current - float(snap_ts))
+                    snapshot_age = max(snapshot_age, spoke_age)
+                    if spoke_age > max_age_s:
+                        hub_all_ready = False
+                        hub_freshness_list.append("stale")
+                    else:
+                        hub_freshness_list.append("fresh")
+                else:
+                    hub_freshness_list.append("fresh")
+            hub_rank = {"unavailable": 3, "unknown": 2, "stale": 1, "fresh": 0}
+            source_complete.append(hub_all_ready)
+            source_freshness.append(
+                max(hub_freshness_list, key=lambda f: hub_rank.get(f, 2))
+                if hub_freshness_list
+                else "unknown"
             )
-            source_complete.append(hub_complete)
-            source_freshness.append("fresh" if hub_complete else "stale")
             if hasattr(hub_store, "list_worktrees"):
                 for raw_wt in hub_store.list_worktrees():
                     self._merge_worktree_dict(items_by_id, raw_wt)

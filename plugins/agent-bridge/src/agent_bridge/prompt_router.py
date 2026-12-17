@@ -783,7 +783,7 @@ class PromptRouter:
     ) -> RouteDecision:
         th = self._config.thresholds
         ask_val, ask_p1, _, _, _, ask_tied, ask_ref = _safe_choice(ans.get("ask_type"))
-        omni_val, _, _, _, _, _, omni_ref = _safe_choice(ans.get("omnibox_outcome"))
+        omni_val, _, _, _, _, omni_tied, omni_ref = _safe_choice(ans.get("omnibox_outcome"))
         safety_probs, safety_ref = self._extract_safety(ans)
         reasons: list[str] = []
 
@@ -844,7 +844,7 @@ class PromptRouter:
         consistent = (
             ask_val in ("route-verbatim", "draft-and-route") and omni_val == "route-existing"
         ) or (ask_val == "spawn-new-agent" and omni_val in ("create-worktree", "queue-task"))
-        if not consistent or ask_tied:
+        if not consistent or ask_tied or omni_tied:
             reasons.append(f"inconsistent_disposition:{ask_val}/{omni_val}")
             return RouteDecision(
                 action="steward-direct",

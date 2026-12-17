@@ -51,6 +51,7 @@ class SpokeRecord:
     status: SpokeStatus = "connected"
     connected_at: float = field(default_factory=time.time)
     last_heartbeat_at: float = field(default_factory=time.time)
+    last_snapshot_at: float | None = None
     disconnected_at: float | None = None
     agents: dict[str, dict[str, Any]] = field(default_factory=dict)
     worktrees: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -73,6 +74,8 @@ class SpokeRecord:
             "stale": self.status != "connected",
             "connected_at": self.connected_at,
             "last_heartbeat_at": self.last_heartbeat_at,
+            "last_snapshot_at": self.last_snapshot_at,
+            "snapshot_received": self.last_snapshot_at is not None,
             "disconnected_at": self.disconnected_at,
             "capabilities": dict(self.capabilities),
             "counts": {
@@ -322,6 +325,7 @@ class FederationHubStore:
                     existing.disconnected_at = None
                     if not same_epoch:
                         existing.epoch = hello.epoch
+                        existing.last_snapshot_at = None
                         existing.agents.clear()
                         existing.worktrees.clear()
                         existing.sessions.clear()
@@ -358,6 +362,7 @@ class FederationHubStore:
                     return False
                 spoke.status = "connected"
                 spoke.last_heartbeat_at = ts
+                spoke.last_snapshot_at = ts
                 spoke.disconnected_at = None
 
                 old_sessions = set(spoke.sessions)
