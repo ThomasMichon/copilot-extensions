@@ -219,6 +219,60 @@ def test_replay_observer_refresh_hint_priority_midread_retention_and_no_fabricat
     assert 99999 not in cached_nums
 
 
+def test_replay_observer_recurring_overlapping_hints_never_skip_periodic_members(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = 1_700_000_000
+    store = ReplayStore(
+        tmp_path / "ring", "ns-ring", clock=lambda: now,
+        repository_cache=True, repository_continuing=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity(
+        "ns-ring", "azure-devops", "https://dev.azure.com/org", "ado-acct", "Proj/Repo",
+    )
+    cfg = tmp_path / "inv.json"
+    cfg.write_text("{}", encoding="utf-8")
+    binding = NativeObservationBinding(
+        identity.key,
+        identity.repo,
+        sys.executable,
+        credential_command=(sys.executable,),
+        repository_identity=identity,
+        inventory_config=str(cfg),
+    )
+    observer = ReplayObserver(store, bindings=(binding,), native_read_concurrency=1)
+    open_numbers = list(range(1, 51))
+    seen_per_cycle: list[list[int]] = []
+
+    monkeypatch.setattr("agent_pull_requests.watch_observer.qualify_native", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "agent_pull_requests.watch_observer.fetch_inventory",
+        lambda *_a, **_k: {"outcome": "complete", "numbers": list(open_numbers), "pages": 1, "error": ""},
+    )
+
+    def fake_fetch(_repo: str, number: int, _command: str, **_kwargs: Any) -> PRSnapshot:
+        seen_per_cycle[-1].append(number)
+        return _snapshot(identity.repo, number, "a" * 40)
+
+    monkeypatch.setattr("agent_pull_requests.watch_observer.fetch_snapshot", fake_fetch)
+
+    # Requeue overlapping hints (#31..#46) every cycle across 4 cycles and verify every member #1..#50 is refreshed.
+    all_visited: set[int] = set()
+    for _ in range(4):
+        seen_per_cycle.append([])
+        for pr_num in range(31, 47):
+            observer.enqueue_refresh_hint(identity.key, pr_num)
+        res = observer.cycle(expires_at=now + 600)
+        assert res["status"] == "observed"
+        # All 16 hints were serviced in the cycle -> no follow-up wake needed.
+        assert observer.last_cycle_needs_hint_followup is False
+        all_visited.update(seen_per_cycle[-1])
+    assert all_visited == set(range(1, 51))
+    # Specifically verify #17 and #18 were NOT skipped after cycle 1.
+    assert 17 in seen_per_cycle[1] and 18 in seen_per_cycle[1]
+
+
 def test_repository_gateway_refresh_hint_capabilities_validation_and_errors(tmp_path: Path) -> None:
     async def scenario() -> None:
         now = 1_700_000_000

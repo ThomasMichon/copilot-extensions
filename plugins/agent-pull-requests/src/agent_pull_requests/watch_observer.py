@@ -436,16 +436,24 @@ class ReplayObserver:
             periodic_pool.extend(reconcile[(len(members) + width - 1) // width:])
             periodic_pool = periodic_pool[:_MAX_REPOSITORY_READS]
 
-            hinted_keys, claimed_hints, has_hint_overflow = self._refresh_hints.select_targets(
+            hinted_keys, claimed_hints, _has_hint_overflow = self._refresh_hints.select_targets(
                 keys,
                 periodic_runnable_count=len(periodic_pool),
                 max_total=_MAX_REPOSITORY_READS,
             )
-            if has_hint_overflow:
-                self.last_cycle_needs_hint_followup = True
             hinted_set = set(hinted_keys)
             periodic_budget = max(0, _MAX_REPOSITORY_READS - len(hinted_keys))
-            periodic_only = [key for key in periodic_pool if key not in hinted_set][:periodic_budget]
+            periodic_prefix = periodic_pool[:periodic_budget]
+            periodic_prefix_set = set(periodic_prefix)
+            # Also fill any remaining slots freed by overlap between periodic_prefix and hinted_set,
+            # while tracking cursor advancement strictly on the contiguous serviced prefix.
+            periodic_only: list[TargetKey] = []
+            for key in periodic_pool:
+                if len(hinted_keys) + len(periodic_only) >= _MAX_REPOSITORY_READS:
+                    break
+                if key not in hinted_set:
+                    periodic_only.append(key)
+                    periodic_prefix_set.add(key)
             # Interleave hinted and periodic lanes so backpressure on one lane cannot starve the other.
             selected: list[TargetKey] = []
             for idx in range(max(len(hinted_keys), len(periodic_only))):
@@ -454,8 +462,20 @@ class ReplayObserver:
                 if idx < len(periodic_only):
                     selected.append(periodic_only[idx])
             selected_set = set(selected)
-            selected_members = [key for key in members if key in selected_set]
-            selected_reconcile = [key for key in reconcile if key in selected_set]
+            # Restrict cursor accounting to the contiguous periodic prefix of each ring
+            # so out-of-prefix hinted PRs never advance the periodic cursor past unvisited members.
+            selected_members: list[TargetKey] = []
+            for key in members:
+                if key in periodic_prefix_set:
+                    selected_members.append(key)
+                else:
+                    break
+            selected_reconcile: list[TargetKey] = []
+            for key in reconcile:
+                if key in periodic_prefix_set:
+                    selected_reconcile.append(key)
+                else:
+                    break
             selected_member_set = set(selected_members)
             selected_reconcile_set = set(selected_reconcile)
             member_keys = set(members) | {key for key in hinted_keys if key in current_keys}
@@ -472,11 +492,10 @@ class ReplayObserver:
                         elif key in selected_reconcile_set:
                             completed[1] += 1
                         claimed_gen = claimed_hints.get((key[0], key[2]))
-                        if claimed_gen is not None:
-                            if self._refresh_hints.complete(key[0], key[2], claimed_gen):
-                                self.last_cycle_hints_completed += 1
-                            elif (key[0], key[2]) in self._refresh_hints.snapshot():
-                                self.last_cycle_needs_hint_followup = True
+                        if claimed_gen is not None and self._refresh_hints.complete(
+                            key[0], key[2], claimed_gen,
+                        ):
+                            self.last_cycle_hints_completed += 1
 
             def progress(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
                 capture_batch([(target, snapshot)], on_committed=_record_committed)
@@ -522,6 +541,19 @@ class ReplayObserver:
                         completed_keys, deferred_keys, completed[1],
                         self._deferred_reconcile_resume,
                     )
+                deferred_scope_ids = {self._scope_id(k) for k in deferred_keys}
+                if deferred_scopes:
+                    deferred_scope_ids.update("batch:" + scope_id for scope_id in deferred_scopes)
+                deferred_pairs = {(k[0], k[2]) for k in deferred_keys}
+                available_by_pair = {(k[0], k[2]): k for k in keys}
+                remaining_hints = self._refresh_hints.snapshot()
+                if any(
+                    pair in available_by_pair
+                    and pair not in deferred_pairs
+                    and self._scope_id(available_by_pair[pair]) not in deferred_scope_ids
+                    for pair in remaining_hints
+                ):
+                    self.last_cycle_needs_hint_followup = True
             if result["status"] != "observed":
                 return result
             for name in totals:
