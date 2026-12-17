@@ -414,7 +414,25 @@ class PromptRouter:
                 decision.action = "steward-direct"
                 decision.omnibox_outcome = "steward-answer"
 
-        decision.latency_ms = (time.perf_counter() - t0) * 1000.0
+        elapsed_s = time.perf_counter() - t0
+        effective_age_s = snapshot.snapshot_age_s + elapsed_s
+        if effective_age_s > self._config.snapshot_max_age_s and decision.action in (
+            "spawn-new",
+            "queue-task",
+            "route-existing",
+            "disambiguate-top2",
+        ):
+            decision.gate_reasons.append(f"snapshot_expired_in_flight:{effective_age_s:.1f}s")
+            decision.related_worktree_id = (
+                decision.target_worktree_id or decision.related_worktree_id
+            )
+            decision.target_worktree_id = None
+            decision.target_short_id = None
+            decision.action = "steward-direct"
+            decision.omnibox_outcome = "steward-answer"
+            decision.degraded = True
+
+        decision.latency_ms = elapsed_s * 1000.0
         self._emit_shadow_log(prompt, mode, decision)
         return decision
 

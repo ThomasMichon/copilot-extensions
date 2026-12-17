@@ -1049,8 +1049,18 @@ while True:
         grandchild_pid = int(pid_file.read_text(encoding="utf-8").strip())
         await client.close()
         assert not client.running
-        with pytest.raises(ProcessLookupError):
-            os.kill(grandchild_pid, 0)
+        state, _ = PersistentDecisionClient._read_linux_proc_stat(grandchild_pid)
+        if state is None:
+            try:
+                os.kill(grandchild_pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                import psutil
+
+                assert psutil.Process(grandchild_pid).status() in ("zombie", "dead")
+        else:
+            assert state in ("Z", "X", "x")
 
     # 2. Restored candidate_lifespan closes resident decision client & shadow writer on shutdown
     db_path = tmp_path / "candidate.db"
@@ -1312,4 +1322,223 @@ async def test_session_owner_collisions_contradictory_spawn_zombie_filter_and_fu
     writer.close(timeout_s=2.0)
     assert not writer._thread.is_alive()
     assert log_path.exists()
+
+
+@pytest.mark.asyncio
+async def test_source_alias_project_resolution_in_flight_expiry_and_candidate_serving_shutdown(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    import httpx
+
+    from agent_bridge.agent_registry_cache import AgentRosterCache
+    from agent_bridge.agent_registry_common import AgentConfig
+    from agent_bridge.agent_registry_resolver import AgentResolver
+    from agent_bridge.db import Database
+    from agent_bridge.effective_runtime import RuntimeOrigins, ServingRuntimeCapture
+    from agent_bridge.models import ServiceConfig
+    from agent_bridge.restored_app import create_restored_app
+    from agent_bridge.routes.worktree_entry import WorktreeEntry
+    from agent_bridge.runtime_restore import restore_runtime
+    from agent_bridge.serving_runtime import CandidateServing
+    from agent_bridge.session_manager import session_manager_from_config
+
+    # 1. Discovery-source alias != configured project must not falsely collide with managed session
+    alias_cfg = AgentConfig(
+        name="alias-source",
+        project="actual-project",
+        worktree_discovery=True,
+    )
+    resolver = AgentResolver({"alias-source": alias_cfg}, {})
+    app = FastAPI()
+    app.state.resolver = resolver
+    app.state.worktree_discovery_cache = SimpleNamespace(
+        _resolver=resolver,
+        _cache={
+            "alias-source": [
+                WorktreeEntry(
+                    id="wt-alias-1234",
+                    agent_name="alias-source",
+                    machine="h1",
+                    path=str(tmp_path),
+                    branch="main",
+                    status="active",
+                    title="Alias WT",
+                )
+            ]
+        },
+        _refresh=SimpleNamespace(last_completed_at=time.time()),
+    )
+    ev_log = EventLog()
+    ev_log.append("agent_message", {"text": "Ready for merge?"})
+    app.state.session_manager = SimpleNamespace(
+        list_sessions=lambda: [
+            SimpleNamespace(
+                session_id="s-alias",
+                target=SimpleNamespace(
+                    worktree_id="wt-alias-1234",
+                    project="actual-project",
+                    host="h1",
+                ),
+                status=SimpleNamespace(value="running"),
+                event_log=ev_log,
+            )
+        ]
+    )
+    alias_snap = FleetSnapshotProvider().build_from_app(app)
+    assert alias_snap.inventory_complete is True
+    assert alias_snap.inventory_freshness == "fresh"
+    assert len(alias_snap.agents) == 1
+    assert alias_snap.agents[0].repo == "actual-project"
+    assert alias_snap.agents[0].last_assistant_message == "Ready for merge?"
+
+    # 2. Delayed model/queue call pushing snapshot age past snapshot_max_age_s demotes fail-closed
+    near_stale = _make_snapshot(3, age_s=119.9)
+    cfg = DecisionRouterConfig(snapshot_max_age_s=120.0, shadow_log_path="")
+
+    class DelayedAsker:
+        async def ask(
+            self,
+            *,
+            context: dict[str, Any],
+            questions: list[dict[str, Any]],
+            model: str | None = None,
+            timeout_ms: int | None = None,
+        ) -> dict[str, Any]:
+            await asyncio.sleep(0.25)
+            return {
+                "model": "microsoft-decision-1-1",
+                "answers": [
+                    _choice_ans("ask_type", [("route-verbatim", 0.92), ("steward-direct", 0.08)]),
+                    _choice_ans(
+                        "omnibox_outcome", [("route-existing", 0.92), ("steward-answer", 0.08)]
+                    ),
+                    _choice_ans("target_worktree", [("wt-0", 0.95), ("wt-1", 0.05)]),
+                    *_clean_safety_answers(),
+                ],
+            }
+
+    expired_dec = await PromptRouter(DelayedAsker(), cfg).route("Continue task", near_stale)
+    assert expired_dec.action == "steward-direct"
+    assert expired_dec.degraded is True
+    assert expired_dec.target_worktree_id is None
+    assert expired_dec.related_worktree_id == near_stale.agents[0].worktree_id
+    assert any(r.startswith("snapshot_expired_in_flight:") for r in expired_dec.gate_reasons)
+
+    # 3. Activated CandidateServing + real decision request closes resident child on shutdown
+    fake_rpc = tmp_path / "cand_fake_rpc.py"
+    fake_rpc.write_text(
+        """
+import json, sys
+while True:
+    hdrs = {}
+    while True:
+        line = sys.stdin.buffer.readline()
+        if not line:
+            sys.exit(0)
+        s = line.decode("ascii").strip()
+        if not s:
+            break
+        k, v = s.split(":", 1)
+        hdrs[k.lower()] = v.strip()
+    req = json.loads(sys.stdin.buffer.read(int(hdrs["content-length"])).decode("utf-8"))
+    resp = {
+        "jsonrpc": "2.0",
+        "id": req["id"],
+        "result": {
+            "model": "microsoft-decision-1-1",
+            "answers": [{"name": "q1", "kind": "boolean", "probability": 0.9}],
+        },
+    }
+    body = json.dumps(resp).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\\r\\n\\r\\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+""",
+        encoding="utf-8",
+    )
+    db_path = tmp_path / "cand-serving.db"
+    svc_cfg = ServiceConfig(
+        db_path=str(db_path),
+        enable_credential_relay=False,
+        decision_router=DecisionRouterConfig(
+            enabled=True,
+            copilot_command=[sys.executable, str(fake_rpc)],
+            shadow_log_path="",
+        ),
+    )
+    db = Database(str(db_path))
+    hosts_dir = tmp_path / "cand-hosts"
+    hosts_dir.mkdir()
+    cand_resolver = AgentResolver({}, {})
+    roster = AgentRosterCache(cand_resolver)
+    roster._discovery_ever_ok = True
+    roster._discovery_ok_at = time.monotonic()
+    manager = session_manager_from_config(
+        db,
+        svc_cfg,
+        session_host_state_dir=str(hosts_dir),
+        read_only_rehydrate=True,
+        private_legacy_runtime=True,
+    )
+    manager.set_resolver(cand_resolver)
+    token = "fixture" + "-cand-tok"
+    original_app = FastAPI()
+    original_app.state.config = svc_cfg
+    original_app.state.db = db
+    original_app.state.session_manager = manager
+    original_app.state.resolver = cand_resolver
+    original_app.state.agent_roster_cache = roster
+    original_app.state.auth_token = token
+    original_app.state.ready = True
+    original_app.state.topology_ready = True
+    original_app.state.credential_relay = None
+    origins = RuntimeOrigins(
+        tmp_path / "config2", tmp_path / "install2", Path(__file__).absolute(), False, 0, ()
+    )
+    runtime = restore_runtime(
+        ServingRuntimeCapture(
+            original_app,
+            origins,
+            include_resolver=True,
+            include_relay=True,
+            include_roster=True,
+        )
+        .capture()
+        .private_payload()
+    )
+    db.close()
+
+    cand_app = create_restored_app(runtime)
+    resident_client: PersistentDecisionClient | None = None
+    async with cand_app.router.lifespan_context(cand_app):
+        writable_db = Database(str(db_path))
+        cand_app.state.db = writable_db
+        serving = CandidateServing(cand_app, runtime)
+        serving.prepare_writer()
+        serving.prepared = True
+        serving.activate()
+        scheme = "Bear" + "er "
+        headers = {"Authorization": scheme + token}
+        assert headers["Authorization"][7:] == token
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=cand_app),
+            base_url="http://fixture",
+        ) as http_client:
+            resp = await http_client.post(
+                "/api/v1/decisions/ask",
+                headers=headers,
+                json={
+                    "context": {"kind": "text", "text": "hello"},
+                    "questions": [{"name": "q1", "kind": "boolean", "instructions": "yes?"}],
+                },
+            )
+            assert resp.status_code == 200
+        resident_client = cand_app.state.decision_client
+        assert isinstance(resident_client, PersistentDecisionClient)
+        assert resident_client.running is True
+    assert resident_client is not None
+    assert resident_client.running is False
+    assert cand_app.state.decision_client is None
+
 

@@ -399,19 +399,35 @@ class FleetSnapshotProvider:
                     warm_fn()
                 except Exception:
                     log.debug("Background worktree warm skipped", exc_info=True)
+            source_projects: dict[str, str] = {}
+            effective_resolver = getattr(wt_cache, "_resolver", None) or resolver
+            if effective_resolver is not None:
+                from .routes.worktree_refresh import worktree_sources
+
+                for src_name, src_cfg in worktree_sources(effective_resolver).items():
+                    proj = str(getattr(src_cfg, "project", None) or "").strip()
+                    if proj:
+                        source_projects[str(src_name)] = proj
             raw_cache = getattr(wt_cache, "_cache", None)
             if isinstance(raw_cache, dict):
                 for cache_key, entries in raw_cache.items():
+                    cache_key_str = str(cache_key) if cache_key else ""
                     for entry in entries or []:
                         raw = (
                             entry.model_dump()
                             if hasattr(entry, "model_dump")
                             else (dict(entry) if isinstance(entry, dict) else vars(entry))
                         )
+                        source_key = str(raw.get("agent_name") or cache_key_str).strip()
+                        resolved_repo = source_projects.get(source_key) or source_projects.get(
+                            cache_key_str
+                        )
+                        if resolved_repo is None:
+                            resolved_repo = cache_key_str if effective_resolver is None else ""
                         self._merge_worktree_dict(
                             items_by_id,
                             raw,
-                            default_repo=str(cache_key) if cache_key else "",
+                            default_repo=resolved_repo,
                             collisions=collisions,
                         )
             refresh = getattr(wt_cache, "_refresh", None)
