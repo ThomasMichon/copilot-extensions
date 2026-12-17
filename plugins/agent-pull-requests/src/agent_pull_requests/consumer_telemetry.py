@@ -561,7 +561,7 @@ def note_failure_reason(
     """Record a closed failure reason for the active instrumented CLI invocation."""
     reason = classify_failure_reason(code_or_detail, exc=exc)
     current = _recorded_failure_reason.get()
-    if current is None or (current == "other" and reason != "other"):
+    if current is None or reason != "other":
         _recorded_failure_reason.set(reason)
     return reason
 

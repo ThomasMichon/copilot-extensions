@@ -158,10 +158,18 @@ def test_master_timeout_and_credential_timeout_classify_and_never_leak_argv(
         credential_command=(str(tmp_path / "helper"), "--password", "opaqueCredentialValue9764"),
     )
     client = master_federation.MasterClient(cfg, credential_runner=_timeout_cred)
-    with pytest.raises(master_federation.MasterUnavailableError) as exc_info:
-        client._authorize()
-    assert exc_info.value.code == "master_credential_unavailable"
-    assert "opaqueCredentialValue9764" not in exc_info.value.detail
+
+    def _run_auth() -> int:
+        try:
+            client._authorize()
+        except master_federation.MasterUnavailableError as exc:
+            assert exc.code == "master_credential_unavailable"
+            assert "opaqueCredentialValue9764" not in exc.detail
+            return 1
+        return 0
+
+    monkeypatch.setattr("sys.argv", ["agent-pull-requests", "status"])
+    assert rotating_logs.instrument_cli(_run_auth)() == 1
     assert "opaqueCredentialValue9764" not in (tmp_path / "logs" / "master.jsonl").read_text(
         encoding="utf-8",
     )
@@ -255,6 +263,8 @@ def test_master_error_and_cli_invocation_write_rotating_logs(
 def test_watch_daemon_rotates_boot_trace_and_logs_poll_errors(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import time as _time
+
     logs_dir = tmp_path / "logs"
     logs_dir.mkdir(parents=True)
     trace = logs_dir / "boot-trace.jsonl"
@@ -267,7 +277,7 @@ def test_watch_daemon_rotates_boot_trace_and_logs_poll_errors(
     daemon = WatchDaemon(
         fetch=_boom,
         poll_interval=0.05,
-        idle_exit=0.1,
+        idle_exit=0.5,
         persist=True,
         active=True,
         state_root=tmp_path,
@@ -276,20 +286,58 @@ def test_watch_daemon_rotates_boot_trace_and_logs_poll_errors(
         backup = logs_dir / "boot-trace.jsonl.1"
         assert backup.exists()
         assert backup.stat().st_size <= rotating_logs.DEFAULT_MAX_BYTES
-        rotating_logs.log_daemon_event(
-            event="poll_error",
-            key="owner/repo#7",
-            code="snapshot_unavailable",
-            detail="cold cache",
-            state_root=tmp_path,
+        # Constructing MasterUnavailableError directly must not perform synchronous disk I/O.
+        assert not (logs_dir / "master.jsonl").exists()
+        reg = daemon.compute(
+            "ensure_subscription",
+            {
+                "repo": "owner/repo",
+                "number": 7,
+                "scope": "pr",
+                "protocol": "github",
+                "perspective": "author",
+            },
         )
+        assert reg.get("ok") is True
         daemon_log = logs_dir / "daemon.jsonl"
-        assert daemon_log.exists()
-        rows = [json.loads(line) for line in daemon_log.read_text(encoding="utf-8").splitlines()]
-        assert rows[-1]["event"] == "poll_error"
-        assert rows[-1]["code"] == "snapshot_unavailable"
+        deadline = _time.monotonic() + 3.0
+        rows: list[dict[str, Any]] = []
+        while _time.monotonic() < deadline:
+            if daemon_log.exists():
+                lines = [ln for ln in daemon_log.read_text(encoding="utf-8").splitlines() if ln]
+                rows = [json.loads(ln) for ln in lines]
+                if any(r.get("event") == "poll_error" for r in rows):
+                    break
+            _time.sleep(0.05)
+        poll_rows = [r for r in rows if r.get("event") == "poll_error"]
+        assert poll_rows, f"expected async poll_error from registered watch, got {rows}"
+        assert poll_rows[-1]["code"] == "snapshot_unavailable"
     finally:
         daemon.close()
+
+
+def test_terminal_retry_reason_overrides_intermediate_retry_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import consumer_telemetry
+
+    monkeypatch.setenv("AGENT_PULL_REQUESTS_TELEMETRY_SCHEMA", "pull_requests.lifecycle.v2")
+    tok = consumer_telemetry._recorded_failure_reason.set(None)
+    try:
+        consumer_telemetry.note_failure_reason("master_pr_not_found")
+        assert consumer_telemetry.current_failure_reason() == "unavailable"
+        consumer_telemetry.note_failure_reason("master_identity_mismatch")
+        assert consumer_telemetry.current_failure_reason() == "master_identity_mismatch"
+        rec = consumer_telemetry.record(
+            "status",
+            code=1,
+            interrupted=False,
+            duration_ms=10,
+            failure_reason=consumer_telemetry.current_failure_reason(),
+        )
+        assert rec["reason"] == "master_identity_mismatch"
+    finally:
+        consumer_telemetry._recorded_failure_reason.reset(tok)
 
 
 def test_async_daemon_log_sink_close_exits_promptly_when_queue_is_saturated(

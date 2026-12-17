@@ -354,6 +354,8 @@ class WatchDaemon:
                     self._refuse_guarded_work()
                 elif isinstance(error, OSError):
                     self._persistence_error = "state_write_failed"
+                if isinstance(error, OSError) and self._log_sink is not None:
+                    self._log_sink.offer(event="persistence_error", code="subscription_state_write_failed", detail=str(error))
                 raise
             self._persistence_error = None
 
@@ -983,17 +985,7 @@ class WatchDaemon:
 
 
 __all__ = [
-    "Fetch",
-    "Notify",
-    "WatchDaemon",
-    "default_notify",
-    "endpoint_from_rendezvous",
-    "lock_path",
-    "read_lock_data",
-    "read_subscriptions_state",
-    "rendezvous_fields",
-    "state_dir",
-    "subscriptions_path",
-    "write_lock_data",
-    "write_subscriptions_state",
+    "Fetch", "Notify", "WatchDaemon", "default_notify", "endpoint_from_rendezvous",
+    "lock_path", "read_lock_data", "read_subscriptions_state", "rendezvous_fields",
+    "state_dir", "subscriptions_path", "write_lock_data", "write_subscriptions_state",
 ]

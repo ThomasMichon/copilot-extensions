@@ -371,12 +371,17 @@ admit `engine_unavailable`, `image_unavailable`, `not_running` and
 PR-activity records: `kind: "pr"`, `action`, `outcome` (no `retry`), `reason`
 (`none`, `interrupted`, `other`, `auth_failed`, `provider_rejected`,
 `conflict`, `checks_pending`, `review_required`, `gate_refused`,
-`nothing_to_publish`, `unavailable`, `master_credential_unavailable`,
-`master_inventory_incomplete`, `master_pr_facts_unavailable`,
-`snapshot_unavailable`, `master_timeout`, `master_identity_mismatch`,
-`provider_error`, `usage_error`), optional `label_result` (`applied`,
+`nothing_to_publish`, `unavailable`), optional `label_result` (`applied`,
 `already_present`, `repaired`, `not_requested`, `unsupported`, `failed`) and
 `duration_ms`.
+
+`pull_requests.lifecycle.v2` (explicit opt-in via
+`AGENT_PULL_REQUESTS_TELEMETRY_SCHEMA=pull_requests.lifecycle.v2`; default
+producers emit `pull_requests.lifecycle.v1` with legacy projection) extends
+that PR-activity `reason` vocabulary with `master_credential_unavailable`,
+`master_inventory_incomplete`, `master_pr_facts_unavailable`,
+`snapshot_unavailable`, `master_timeout`, `master_identity_mismatch`,
+`provider_error`, and `usage_error`.
 
 No stage or PR record carries names, paths, repositories, PR numbers, URLs,
 branches, accounts, hosts, command lines, seeds or error text. Unknown fields

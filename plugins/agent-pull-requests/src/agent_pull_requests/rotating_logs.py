@@ -83,6 +83,9 @@ _SENSITIVE_KEYS = frozenset({
 })
 
 _cli_detail: ContextVar[str] = ContextVar("apr_log_cli_detail", default="")
+_cli_master_error: ContextVar[tuple[str, str] | None] = ContextVar(
+    "apr_log_cli_master_error", default=None,
+)
 _cli_instrumented: ContextVar[bool] = ContextVar("apr_log_cli_instrumented", default=False)
 
 
@@ -146,11 +149,15 @@ def redact_record(record: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def resolve_logs_dir(state_root: Path | None = None) -> Path:
-    """Return ``<state_root>/logs`` using the active plugin state directory."""
+    """Return ``<state_root>/logs`` using the active installation/plugin state directory."""
     if state_root is not None:
         return Path(state_root) / "logs"
+    from . import consumer_telemetry
     from .watch_storage import state_dir
 
+    validated = consumer_telemetry._validated_state_root.get()
+    if isinstance(validated, Path):
+        return validated / "logs"
     return state_dir() / "logs"
 
 
@@ -228,10 +235,14 @@ def _backup_path(path: Path, index: int) -> Path:
 
 
 def _write_bounded_tail(src: Path, dst: Path, *, max_bytes: int) -> bool:
-    """Copy at most the trailing ``max_bytes`` of ``src`` into ``dst`` on a newline boundary."""
+    """Atomically stage ``src`` and copy at most its trailing ``max_bytes`` into ``dst``."""
+    staged = dst.with_name(f".{src.name}.{os.getpid()}.rot")
     tmp = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
     try:
-        with src.open("rb") as inp:
+        # Move src out of the live path first so concurrent shell appends create a fresh
+        # file instead of being deleted by an unlink after reading.
+        os.replace(src, staged)
+        with staged.open("rb") as inp:
             inp.seek(0, os.SEEK_END)
             total = inp.tell()
             start = max(0, total - max_bytes)
@@ -250,13 +261,14 @@ def _write_bounded_tail(src: Path, dst: Path, *, max_bytes: int) -> bool:
         finally:
             os.close(fd)
         os.replace(tmp, dst)
-        src.unlink()
+        staged.unlink(missing_ok=True)
         return True
     except OSError:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
+        for leftover in (tmp, staged):
+            try:
+                leftover.unlink(missing_ok=True)
+            except OSError:
+                pass
         return False
 
 
@@ -470,16 +482,12 @@ def log_master_event(
 
 
 def note_master_error(*, code: str, detail: str, message: str) -> None:
-    """Record a master failure reason in telemetry, CLI detail, and rotating master logs."""
+    """Record a master failure reason in memory (never blocking exception construction on disk)."""
     from . import consumer_telemetry
 
     consumer_telemetry.note_failure_reason(code)
     note_cli_detail(message)
-    if (
-        os.environ.get("AGENT_PULL_REQUESTS_HOME", "").strip()
-        or not os.environ.get("PYTEST_CURRENT_TEST")
-    ):
-        log_master_event(event="error", code=code, detail=detail)
+    _cli_master_error.set((code, detail))
 
 
 def log_daemon_event(
@@ -595,6 +603,7 @@ def instrument_cli(main: Any) -> Any:
         caught_exc: BaseException | None = None
         inst_tok = _cli_instrumented.set(True)
         detail_tok = reset_cli_detail()
+        master_tok = _cli_master_error.set(None)
         try:
             result = main()
             code = 0 if result is None else (result if type(result) is int else 1)
@@ -624,10 +633,13 @@ def instrument_cli(main: Any) -> Any:
                 detail = consume_cli_detail()
                 if not detail and caught_exc is not None:
                     detail = f"{type(caught_exc).__name__}: {caught_exc}"
+                master_err = _cli_master_error.get()
                 if (
                     os.environ.get("AGENT_PULL_REQUESTS_HOME", "").strip()
                     or not os.environ.get("PYTEST_CURRENT_TEST")
                 ):
+                    if master_err is not None and code != 0:
+                        log_master_event(event="error", code=master_err[0], detail=master_err[1])
                     log_cli_event(
                         action=action,
                         outcome=outcome,
@@ -639,6 +651,7 @@ def instrument_cli(main: Any) -> Any:
             except BaseException:  # noqa: S110 - logging must never alter CLI exit or exception
                 pass
             finally:
+                _cli_master_error.reset(master_tok)
                 restore_cli_detail(detail_tok)
                 _cli_instrumented.reset(inst_tok)
 
