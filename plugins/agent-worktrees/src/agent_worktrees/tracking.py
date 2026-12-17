@@ -2285,6 +2285,9 @@ def _save_record_unlocked(
     current = load_record(path) if path.exists() else None
     record_reporting.refresh_for_save(record, path, current)
     with paired_claims.save_guard(record, current):
+        if record.status not in ("finalized", "archived"):
+            from . import claim_history as _ch
+            _ch.invalidate_worktree_finalized(format_claim_ref(record.execution_machine, record.repo, record.worktree_id), worktree_id=record.worktree_id, machine=record.execution_machine, project=record.repo)
         _save_record_contents_unlocked(
             record, path, current=current,
             preserve_handoff_reservations=preserve_handoff_reservations,
@@ -3271,9 +3274,8 @@ def update_status(
     ``save=False`` lets a foreground caller do the whole read-modify-write under
     a single :class:`_RecordLock` (load -> update_status(save=False) -> save),
     keeping the cross-process lock scoped to the RMW window (#4547)."""
-    if record.status == "finalized" and new_status not in ("finalized", "archived"):
-        from . import claim_history as _ch
-        _ch.invalidate_worktree_finalized(format_claim_ref(record.execution_machine, record.repo, record.worktree_id), worktree_id=record.worktree_id, machine=record.execution_machine, project=record.repo)
+    if not save and record.status == "finalized" and new_status not in ("finalized", "archived"):
+        from . import claim_history as _ch; _ch.invalidate_worktree_finalized(format_claim_ref(record.execution_machine, record.repo, record.worktree_id), worktree_id=record.worktree_id, machine=record.execution_machine, project=record.repo)
     record.status = new_status
     if new_status == "active":
         record.completed_at = None

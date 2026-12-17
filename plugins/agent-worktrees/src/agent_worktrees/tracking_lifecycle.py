@@ -658,11 +658,6 @@ def create_new_record(
     _mark_controller_projection_dirty(
         record, *(relation.controller_session_id for relation in controllers)
     )
-    from . import claim_history as _reactivated_history
-    _reactivated_history.invalidate_worktree_finalized(
-        tracking.format_claim_ref(record.execution_machine, repo, worktree_id),
-        worktree_id=worktree_id, machine=record.execution_machine, project=repo,
-    )
     path = tracking_path / f"{worktree_id}.yaml"
     if receiving_allocation is not None:
         from .execution_spaces import project_record_config
@@ -733,11 +728,6 @@ def create_new_record_if_absent(
             checkout_managed=checkout_managed,
             pair_kind=pair_kind or None,
             creation_nonce=secrets.token_hex(8),
-        )
-        from . import claim_history as _reactivated_history
-        _reactivated_history.invalidate_worktree_finalized(
-            tracking.format_claim_ref(record.execution_machine, repo, worktree_id),
-            worktree_id=worktree_id, machine=record.execution_machine, project=repo,
         )
         tracking._save_record_unlocked(record, path)
     record._loaded_from = path

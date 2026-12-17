@@ -16,13 +16,15 @@ Anything that cannot be positively proven returns ``None`` (fail closed).
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 
-from . import claim_history, config as cfg, git_ops, tracking_claims
+from . import claim_history, config as cfg, git_acquisition_budget, git_ops, tracking_claims
 
 _UNSAFE_HISTORY_NOTE_TOKENS = ("abandon", "orphan", "fail", "cancel", "error")
 _DEFAULT_HISTORY_FOR_REF = claim_history.history_for_ref
+_CENSUS_BUDGET_SECONDS = 5.0
 
 
 def _candidate_worktree_refs(
@@ -66,6 +68,53 @@ class WorktreeHistoryIndex:
         self._order: int = 0
         self._latest_by_ref: dict[str, tuple[int, dict[str, Any]]] = {}
         self._unreadable: bool = False
+        # anchor_str -> (worktrees_dir_stat_sig, set[branch_ref] | None)
+        self._anchor_census: dict[
+            str, tuple[tuple[int, int, int] | None, set[str] | None],
+        ] = {}
+
+    @staticmethod
+    def _anchor_worktrees_sig(anchor: str) -> tuple[int, int, int] | None:
+        anchor_path = Path(anchor)
+        for candidate in (anchor_path / ".git" / "worktrees", anchor_path / "worktrees"):
+            try:
+                st = candidate.stat()
+                return (st.st_dev, st.st_ino, st.st_mtime_ns)
+            except OSError:
+                continue
+        return None
+
+    def active_branches_for_anchor(self, anchor: str) -> set[str] | None:
+        """Bounded, per-sweep cached ``git worktree list --porcelain`` branch set.
+
+        Returns ``None`` on error/timeout (caller fails closed). Revalidates
+        against ``.git/worktrees`` stat mtime so mid-sweep creations invalidate.
+        """
+        sig = self._anchor_worktrees_sig(anchor)
+        cached = self._anchor_census.get(anchor)
+        if cached is not None and cached[0] == sig:
+            return cached[1]
+        try:
+            with git_acquisition_budget.acquisition_budget(
+                time.monotonic() + _CENSUS_BUDGET_SECONDS,
+            ):
+                listed = git_ops.git(
+                    "worktree", "list", "--porcelain",
+                    cwd=anchor, check=False, timeout=_CENSUS_BUDGET_SECONDS,
+                )
+        except Exception:
+            self._anchor_census[anchor] = (sig, None)
+            return None
+        if listed.returncode != 0:
+            self._anchor_census[anchor] = (sig, None)
+            return None
+        branches: set[str] = set()
+        for line in listed.stdout.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("branch "):
+                branches.add(stripped[7:].strip())
+        self._anchor_census[anchor] = (sig, branches)
+        return branches
 
     def _reset(self, *, unreadable: bool = False) -> None:
         self._file_id = None
@@ -228,7 +277,11 @@ def _history_proves_pruned_child_safe(
 
 
 def _checkout_survives_for_pruned_child(
-    worktree_id: str, branch: str, repo: cfg.RepoConfig,
+    worktree_id: str,
+    branch: str,
+    repo: cfg.RepoConfig,
+    *,
+    history_index: WorktreeHistoryIndex | None = None,
 ) -> bool:
     """True (fail closed) if a checkout directory or linked git worktree still exists."""
     worktree_root = getattr(repo, "worktree_root", "") or ""
@@ -239,41 +292,35 @@ def _checkout_survives_for_pruned_child(
                 return True
         except OSError:
             return True
-    try:
-        listed = git_ops.git(
-            "worktree", "list", "--porcelain",
-            cwd=repo.anchor, check=False,
-        )
-    except Exception:
-        return True
-    if listed.returncode != 0:
-        return True
-    for line in listed.stdout.splitlines():
-        if line.strip() == f"branch {branch}":
-            return True
-    return False
+    index = history_index if history_index is not None else WorktreeHistoryIndex()
+    branches = index.active_branches_for_anchor(str(repo.anchor))
+    if branches is None:
+        return True  # census unavailable -> fail closed
+    return branch in branches
 
 
 def _branch_proves_pruned_child_safe(
-    ref: str, config: cfg.Config, *, repo_for_project: Any,
+    ref: str,
+    config: cfg.Config,
+    *,
+    repo: cfg.RepoConfig,
+    worktree_id: str,
+    history_index: WorktreeHistoryIndex | None = None,
 ) -> bool | None:
-    """Return ``True`` if the pruned child's checkout is gone and its branch is on upstream."""
-    parsed = tracking_claims.parse_claim_ref(ref)
-    if parsed is None:
-        return None
-    repo = repo_for_project(parsed.project, config)
-    if repo is None:
-        return None
-    branch = f"refs/heads/worktree/{parsed.worktree_id}"
-    if _checkout_survives_for_pruned_child(parsed.worktree_id, branch, repo):
-        return None
+    """Return ``True`` if the pruned child's branch exists, checkout is gone, and content is on upstream."""
+    branch = f"refs/heads/worktree/{worktree_id}"
     upstream = f"{repo.remote}/{repo.default_branch}"
     try:
+        # Check cheap branch existence first before running any worktree census.
         verify = git_ops.git(
             "rev-parse", "--verify", "--quiet", branch,
             cwd=repo.anchor, check=False,
         )
         if verify.returncode != 0:
+            return None
+        if _checkout_survives_for_pruned_child(
+            worktree_id, branch, repo, history_index=history_index,
+        ):
             return None
         from . import finalize as _finalize
 
@@ -294,13 +341,32 @@ def pruned_child_safe(
     history_index: WorktreeHistoryIndex | None = None,
 ) -> bool | None:
     """Consult durable local evidence for an absent (pruned) same-machine child worktree."""
+    parsed = tracking_claims.parse_claim_ref(claim.ref)
+    if parsed is None:
+        return None
+    repo = repo_for_project(parsed.project, config)
+    if repo is None:
+        return None  # cannot verify checkout absence without resolving the child's repo
+    index = history_index if history_index is not None else WorktreeHistoryIndex()
+    branch = f"refs/heads/worktree/{parsed.worktree_id}"
+
     verdict = _history_proves_pruned_child_safe(
-        claim.ref, config, history_index=history_index,
+        claim.ref, config, history_index=index,
     )
     if verdict is True:
+        # Even with finalized history, never clear the parent claim if a
+        # retained/dirty checkout for that child still survives on disk.
+        if _checkout_survives_for_pruned_child(
+            parsed.worktree_id, branch, repo, history_index=index,
+        ):
+            return None
         return True
     if verdict is False:
         return None  # explicit invalidation or unreadable ledger: do not fall back to branch
     return _branch_proves_pruned_child_safe(
-        claim.ref, config, repo_for_project=repo_for_project,
+        claim.ref,
+        config,
+        repo=repo,
+        worktree_id=parsed.worktree_id,
+        history_index=index,
     )

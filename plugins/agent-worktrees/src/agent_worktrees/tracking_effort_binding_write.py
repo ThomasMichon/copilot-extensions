@@ -47,8 +47,6 @@ def apply_bind(args: dict[str, Any]) -> dict[str, Any]:
                         "an explicit replacement"
                     }
                 replacing = record.active_effort is not None
-                if record.status == "finalized":
-                    tracking.update_status(record, "active", save=False)
                 record.active_effort = ref
                 record.effort_revision += 1
                 tracking.set_disposition(

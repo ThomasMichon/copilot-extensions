@@ -63,6 +63,13 @@ def _setup_project(
     return tdir, conf
 
 
+def _git_no_branch_clean_worktrees(*args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+    """Fake git where no child branch exists and `worktree list` reports no active child checkout."""
+    if args[:2] == ("worktree", "list"):
+        return subprocess.CompletedProcess(list(args), 0, "", "")
+    return subprocess.CompletedProcess(list(args), 1, "", "")
+
+
 def _make_record(
     tdir: Path,
     worktree_id: str,
@@ -538,10 +545,7 @@ def test_real_writer_to_reader_child_finalization_and_reactivation_invalidation(
     tdir, conf = _setup_project(tmp_path, monkeypatch)
     history_file = tmp_path / "claim-history.jsonl"
     monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
-    monkeypatch.setattr(
-        git_ops, "git",
-        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
-    )
+    monkeypatch.setattr(git_ops, "git", _git_no_branch_clean_worktrees)
     child_ref = "worker-a/demo/wt-real-child"
     claim = tracking.ResourceClaim(kind="worktree", ref=child_ref, state="active")
 
@@ -616,10 +620,7 @@ def test_reopen_and_create_if_absent_invalidate_finalization_proof(
     tdir, conf = _setup_project(tmp_path, monkeypatch)
     history_file = tmp_path / "claim-history.jsonl"
     monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
-    monkeypatch.setattr(
-        git_ops, "git",
-        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
-    )
+    monkeypatch.setattr(git_ops, "git", _git_no_branch_clean_worktrees)
 
     # Path A: finalize -> reopen_finalized_owner() -> YAML disappears -> NOT safe.
     child_a = "worker-a/demo/wt-reopened"
@@ -656,10 +657,7 @@ def test_bare_child_ref_matches_qualified_finalization_history_and_batches_ledge
     _tdir, conf = _setup_project(tmp_path, monkeypatch)
     history_file = tmp_path / "claim-history.jsonl"
     monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
-    monkeypatch.setattr(
-        git_ops, "git",
-        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
-    )
+    monkeypatch.setattr(git_ops, "git", _git_no_branch_clean_worktrees)
 
     # Real writer persists qualified machine/project/worktree_id; bare parent claim matches.
     claim_history.record_worktree_finalized(
@@ -741,10 +739,7 @@ def test_history_index_refreshes_on_mid_sweep_invalidation_backwards_clock_and_o
     tdir, conf = _setup_project(tmp_path, monkeypatch)
     history_file = tmp_path / "claim-history.jsonl"
     monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
-    monkeypatch.setattr(
-        git_ops, "git",
-        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
-    )
+    monkeypatch.setattr(git_ops, "git", _git_no_branch_clean_worktrees)
 
     # Seed substantial unrelated PR history to verify creation/invalidation is O(1)
     # and never opens claim-history.jsonl when no worktree finalization marker exists.
@@ -1092,10 +1087,7 @@ def test_safe_of_proves_pruned_child_via_durable_claim_history(
 
     # Without durable evidence -> fails closed (None).
     monkeypatch.setattr(claim_history, "history_for_ref", lambda _ref: [])
-    monkeypatch.setattr(
-        git_ops, "git",
-        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
-    )
+    monkeypatch.setattr(git_ops, "git", _git_no_branch_clean_worktrees)
     assert sweep.safe_of(claim, conf) is None
 
     # Durable history showing finalized transition -> proves safe (True).
@@ -1192,10 +1184,7 @@ def test_claims_sweep_apply_spares_pruned_child_recreated_while_waiting_for_pare
     tdir, conf = _setup_project(tmp_path, monkeypatch)
     history_file = tmp_path / "claim-history.jsonl"
     monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
-    monkeypatch.setattr(
-        git_ops, "git",
-        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
-    )
+    monkeypatch.setattr(git_ops, "git", _git_no_branch_clean_worktrees)
 
     child_ref = "worker-a/demo/wt-raced-child"
     claim_history.record_worktree_finalized(
@@ -1249,3 +1238,67 @@ def test_follow_up_add_and_effort_bind_register_v2_invalidation_capable_writers(
     _ = (tracking_effort_binding_write, tracking_followup_write)
     assert tracking_write._VERB_VERSIONS["follow_up_add"] >= 2
     assert tracking_write._VERB_VERSIONS["effort_bind"] >= 2
+
+
+def test_history_proven_child_spares_surviving_checkout_and_reuses_census_and_invalidates_stale_save(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+
+    census_calls = 0
+
+    def _counting_git(*args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal census_calls
+        if args[:2] == ("worktree", "list"):
+            census_calls += 1
+            return subprocess.CompletedProcess(list(args), 0, "", "")
+        return subprocess.CompletedProcess(list(args), 1, "", "")
+
+    monkeypatch.setattr(git_ops, "git", _counting_git)
+
+    # 1) History-proven child with a surviving checkout dir MUST fail closed (None).
+    ref_retained = "worker-a/demo/wt-retained-dirty"
+    claim_history.record_worktree_finalized(
+        ref_retained, worktree_id="wt-retained-dirty", machine="worker-a", project="demo",
+    )
+    retained_dir = tmp_path / ".demo" / "wt-retained-dirty"
+    retained_dir.mkdir(parents=True)
+    assert sweep.safe_of(
+        tracking.ResourceClaim(kind="worktree", ref=ref_retained, state="active"), conf,
+    ) is None
+    retained_dir.rmdir()
+    assert sweep.safe_of(
+        tracking.ResourceClaim(kind="worktree", ref=ref_retained, state="active"), conf,
+    ) is True
+
+    # 2) Per-sweep resolver reuses one `git worktree list` census across 10 pruned children.
+    for idx in range(10):
+        claim_history.record_worktree_finalized(
+            f"worker-a/demo/wt-census-{idx}",
+            worktree_id=f"wt-census-{idx}", machine="worker-a", project="demo",
+        )
+    census_calls = 0
+    _gone, safe = sweep.make_resolvers(conf)
+    for idx in range(10):
+        assert safe(
+            tracking.ResourceClaim(
+                kind="worktree", ref=f"worker-a/demo/wt-census-{idx}", state="active",
+            ),
+        ) is True
+    assert census_calls == 1
+
+    # 3) A stale active snapshot saved AFTER a concurrent finalization still
+    # invalidates the finalization proof inside the locked save transaction.
+    stale = _make_record(tdir, "wt-stale-save")
+    assert stale.status == "active"
+    stale_ref = "worker-a/demo/wt-stale-save"
+    claim_history.record_worktree_finalized(
+        stale_ref, worktree_id="wt-stale-save", machine="worker-a", project="demo",
+    )
+    tracking.save_record(stale, tdir / "wt-stale-save.yaml")
+    (tdir / "wt-stale-save.yaml").unlink()
+    assert sweep.safe_of(
+        tracking.ResourceClaim(kind="worktree", ref=stale_ref, state="active"), conf,
+    ) is None
