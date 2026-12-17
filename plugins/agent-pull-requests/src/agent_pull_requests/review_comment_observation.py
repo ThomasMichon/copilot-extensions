@@ -85,10 +85,10 @@ def observe_prepared_comment(
 @dataclass
 class _Acquired:
     observation: dict[str, Any] | None = None
-    threads: dict[str, Any] = field(default_factory=dict)
-    comments: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
+    threads: dict[int, dict[str, Any]] = field(default_factory=dict)
+    comments: dict[tuple[int, int], dict[str, Any]] = field(default_factory=dict)
     error: str | None = None
-    object_ids: dict[tuple[str, str], str] = field(default_factory=dict)
+    object_ids: dict[tuple[int, int], str] = field(default_factory=dict)
 
 
 def _acquired(generation: dict[str, Any], scope: dict[str, Any]) -> _Acquired:
