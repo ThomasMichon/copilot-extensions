@@ -98,7 +98,7 @@ def add_related_plugins(spec: dict[str, Any], sources: list[str | dict[str, Any]
     if not sources:
         return spec
     plugins = [selection_spec(value) for value in sources]
-    venue = spec.get("venue") if isinstance(spec.get("venue"), dict) else {}
+    venue: dict[str, Any] = raw if isinstance((raw := spec.get("venue")), dict) else {}
     container = spec.get("container")
     if isinstance(container, dict) and container:
         if RESTRICTED_PROFILE in (
