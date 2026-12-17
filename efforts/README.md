@@ -8,6 +8,9 @@ that pattern to this repository.
 
 ## Active effort index
 
+[Compact plugin discovery](active/compact-plugin-discovery/README.md) tracks
+the default command and capability pointers for #16730.
+
 The [Native ADO Worker Credentials](active/native-ado-worker-credentials/README.md)
 plan addresses #16470 through the existing credential owner and native publication
 path, with immutable worker policy and separate rollout authorization.
