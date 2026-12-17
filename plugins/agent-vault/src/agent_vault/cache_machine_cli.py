@@ -63,6 +63,10 @@ def register_verify(subparsers: argparse._SubParsersAction[argparse.ArgumentPars
 
 def cmd_cache_verify(args: Any) -> int:
     """Verify selected cache entries without exposing values or starting a service."""
+    from .multi_repo import run_scoped_aggregate, should_use_multi_repo_dispatch
+
+    if should_use_multi_repo_dispatch():
+        return run_scoped_aggregate(args, cmd_cache_verify, include_entries=True)
     from .cache import get_cache
     plan = command_plan(args)
     if plan is None:

@@ -34,6 +34,10 @@ def _failure(message: str) -> int:
 
 def command(args: Any) -> int:
     """Inspect explicit/configured targets without starting a service or fallback."""
+    from .multi_repo import run_scoped_aggregate, should_use_multi_repo_dispatch
+
+    if should_use_multi_repo_dispatch():
+        return run_scoped_aggregate(args, command, include_entries=True)
     from . import cli, config
     from .cache_targets import command_plan
 

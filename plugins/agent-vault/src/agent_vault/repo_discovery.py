@@ -19,6 +19,8 @@ from typing import Any
 from configuration_layers import ConfigurationError, read_source
 
 _REGISTRY_DIR = ".agent-worktrees"  # marketplace-isolation: allow registry
+_SUITE_DIR = ".copilot-extensions"
+_SUITE_HOME_ENV = "COPILOT_EXTENSIONS_HOME"
 _REPOS_FILE = "repos.yaml"
 _PROJECTS_FILE = "projects.yaml"
 _REPO_CONFIG_NAME = ".agent-vault.json"
@@ -371,8 +373,22 @@ def _resolve_repo_path(
     return None
 
 
+def _active_footprint_registry(home: Path, *, check_env: bool = True) -> Path | None:
+    """Return ``<suite>/registry`` when the active footprint registry has ``repos.yaml``."""
+    suite_env = os.environ.get(_SUITE_HOME_ENV) if check_env else None
+    suite_root = Path(suite_env).expanduser() if suite_env else (home / _SUITE_DIR)
+    candidate = suite_root / "registry"
+    repos_file = candidate / _REPOS_FILE
+    if repos_file.exists() or repos_file.is_symlink():
+        return candidate
+    return None
+
+
 def _registry_home(home_dir: Path | None = None, *, strict: bool = True) -> Path | None:
     if home_dir is not None:
+        footprint = _active_footprint_registry(home_dir, check_env=False)
+        if footprint is not None:
+            return footprint
         return home_dir / _REGISTRY_DIR
     raw_context = os.environ.get("COPILOT_EXTENSIONS_CONTEXT", "")
     runtime_override = os.environ.get("AGENT_RT_ROOT") or os.environ.get("AGENT_VAULT_HOME")
@@ -414,6 +430,9 @@ def _registry_home(home_dir: Path | None = None, *, strict: bool = True) -> Path
                 return None
         except OSError:
             return None
+    footprint = _active_footprint_registry(home)
+    if footprint is not None:
+        return footprint
     return home / _REGISTRY_DIR
 
 
@@ -519,17 +538,59 @@ def discover_registered_repos(
     return discovered
 
 
-def discover_enabled_repo(
+def discover_enabled_repos(
     home_dir: Path | None = None, *, strict: bool = True,
-) -> DiscoveredVaultRepo | None:
-    """Return the unique registered repo enabling vault, or ``None`` if absent/ambiguous."""
+) -> list[DiscoveredVaultRepo]:
+    """Return every registered repository anchor opting into vault, in canonical order."""
     try:
         candidates = discover_registered_repos(home_dir, strict=True)
     except ConfigurationError:
         if strict:
             raise
-        return None
-    enabled = [repo for repo in candidates if repo.enabled]
+        return []
+    return [repo for repo in candidates if repo.enabled]
+
+
+def resolve_project_repo(
+    project: str,
+    home_dir: Path | None = None,
+    *,
+    strict: bool = True,
+) -> DiscoveredVaultRepo:
+    """Resolve one named opted-in repository from the active registry, failing closed."""
+    clean = project.strip()
+    if not clean:
+        raise ConfigurationError("project selector must be a non-empty repository name")
+    candidates = discover_registered_repos(home_dir, strict=strict)
+    target = clean.casefold()
+    for repo in candidates:
+        if repo.name.casefold() == target:
+            if not repo.enabled:
+                raise ConfigurationError(
+                    f"repository {repo.name!r} does not opt in to agent-vault (enabled != true)"
+                )
+            return repo
+    known = ", ".join(repo.name for repo in candidates if repo.enabled) or "(none)"
+    raise ConfigurationError(
+        f"unknown or unconfigured project {project!r}; opted-in registered repositories: {known}"
+    )
+
+
+def ambiguous_enabled_repos(home_dir: Path | None = None) -> list[str]:
+    """Return competing opted-in repo names when single-repo discovery is ambiguous."""
+    enabled = discover_enabled_repos(home_dir, strict=False)
+    if len(enabled) <= 1:
+        return []
+    if discover_enabled_repo(home_dir, strict=False) is not None:
+        return []
+    return [repo.name for repo in enabled]
+
+
+def discover_enabled_repo(
+    home_dir: Path | None = None, *, strict: bool = True,
+) -> DiscoveredVaultRepo | None:
+    """Return the unique registered repo enabling vault, or ``None`` if absent/ambiguous."""
+    enabled = discover_enabled_repos(home_dir, strict=strict)
     if not enabled:
         return None
     if len(enabled) == 1:

@@ -33,6 +33,10 @@ def _supported(health: dict[str, Any]) -> bool:
 
 def command(args: Any) -> int:
     """Query the already-running service; never start one or fall back locally."""
+    from .multi_repo import run_scoped_aggregate, should_use_multi_repo_dispatch
+
+    if should_use_multi_repo_dispatch():
+        return run_scoped_aggregate(args, command, include_entries=False, always_json=True)
     from . import cli, config
 
     request: dict[str, Any] = {"action": "diagnostics", "op": args.op}

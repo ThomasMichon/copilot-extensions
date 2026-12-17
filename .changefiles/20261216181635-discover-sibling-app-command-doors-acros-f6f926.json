@@ -1,0 +1,9 @@
+{
+  "comment": "Discover sibling app command doors across app-footprint and shared local bin directories for <repo> <slug> routing",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
