@@ -29,6 +29,7 @@ def _private_staging_dir(parent: Path, *, prefix: str) -> ContextManager[Path]:
     if spec is None or spec.loader is None:
         raise RuntimeError(f"Cannot load {identity_path}")
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return cast(ContextManager[Path], module.private_staging_dir(parent, prefix=prefix))
 
