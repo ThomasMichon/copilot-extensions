@@ -27,70 +27,68 @@ def _split_top_level_statements(command: str) -> list[tuple[str, str]]:
     pos = 0
     stmt_start = 0
     statements: list[tuple[str, str]] = []
-    in_single = False
-    in_double = False
-    in_backtick = False
-    subst_depth = 0
+    stack: list[str] = []
     while pos < n:
         ch = command[pos]
-        if in_single:
+        top = stack[-1] if stack else ""
+        if top == "'":
             if ch == "'":
-                in_single = False
+                stack.pop()
             pos += 1
-        elif in_backtick:
+        elif top == "`":
             if ch == "\\" and pos + 1 < n:
                 pos += 2
             elif ch == "`":
-                in_backtick = False
+                stack.pop()
                 pos += 1
             else:
                 pos += 1
-        elif in_double:
+        elif top == '"':
             if ch == "\\" and pos + 1 < n:
                 pos += 2
             elif ch == "$" and pos + 1 < n and command[pos + 1] == "(":
-                subst_depth += 1
+                stack.append("$(")
                 pos += 2
-            elif ch == ")" and subst_depth > 0:
-                subst_depth -= 1
-                pos += 1
             elif ch == "`":
-                in_backtick = True
+                stack.append("`")
                 pos += 1
-            elif ch == '"' and subst_depth == 0:
-                in_double = False
+            elif ch == '"':
+                stack.pop()
                 pos += 1
             else:
                 pos += 1
-        elif subst_depth > 0:
+        elif top == "$(":
             if ch == "'":
-                in_single = True
+                stack.append("'")
                 pos += 1
             elif ch == '"':
-                in_double = True
+                stack.append('"')
+                pos += 1
+            elif ch == "`":
+                stack.append("`")
                 pos += 1
             elif ch == "\\" and pos + 1 < n:
                 pos += 2
             elif ch == "(":
-                subst_depth += 1
+                stack.append("$(")
                 pos += 1
             elif ch == ")":
-                subst_depth -= 1
+                stack.pop()
                 pos += 1
             else:
                 pos += 1
         else:
             if ch == "'":
-                in_single = True
+                stack.append("'")
                 pos += 1
             elif ch == '"':
-                in_double = True
+                stack.append('"')
                 pos += 1
             elif ch == "`":
-                in_backtick = True
+                stack.append("`")
                 pos += 1
             elif ch == "$" and pos + 1 < n and command[pos + 1] == "(":
-                subst_depth += 1
+                stack.append("$(")
                 pos += 2
             elif ch == "\\" and pos + 1 < n:
                 pos += 2
@@ -112,7 +110,7 @@ def _split_top_level_statements(command: str) -> list[tuple[str, str]]:
                 stmt_start = pos
             else:
                 pos += 1
-    if in_single or in_double or in_backtick or subst_depth != 0:
+    if stack:
         raise ValueError("exec subdir targeting received an unterminated shell expression")
     tail = command[stmt_start:].strip()
     if tail:

@@ -114,6 +114,16 @@ def test_retarget_exec_subdir_preserves_command_substitution_in_simple_command()
     )
     assert "cd /workspaces/repo &&" not in out_subst
 
+    quoted_in_subst = 'cd /workspaces/repo && copilot --acp --log-dir $(dirname "$HOME/log")'
+    out_q = exec_subdir.retarget_exec_subdir(quoted_in_subst, "/workspaces/repo", "packages/app-a")
+    assert out_q.endswith(
+        'cd -- /workspaces/repo/packages/app-a && copilot --acp --log-dir $(dirname "$HOME/log")'
+    )
+
+    nested_dq = 'copilot --acp --log-dir "$(dirname "$HOME/log")"'
+    out_ndq = exec_subdir.retarget_exec_subdir(nested_dq, "/workspaces/repo", "packages/app-a")
+    assert out_ndq.endswith(f"cd -- /workspaces/repo/packages/app-a && {nested_dq}")
+
 
 def test_retarget_exec_subdir_executes_in_target_subdir_posix(tmp_path: Path) -> None:
     import shutil
