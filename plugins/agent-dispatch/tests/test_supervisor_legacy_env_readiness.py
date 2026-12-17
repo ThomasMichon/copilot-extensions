@@ -183,7 +183,7 @@ def test_ensure_serve_waits_through_master_handoff_without_spawning_duplicate(
         lambda *_args, **_kwargs: observations.pop(0) if observations else {"status": "ready", "pid": 4242},
     )
 
-    def _unobserved(_root: Path) -> None:
+    def _unobserved(_root: Path, **_kwargs: Any) -> None:
         census_calls.append(_root)
         raise RuntimeError(
             "incumbent supervisor has no supported profile readiness; "
@@ -230,7 +230,7 @@ def test_ensure_serve_fails_closed_after_handoff_grace_expires(
     )
     monkeypatch.setattr(lane, "master_observation", lambda *_args, **_kwargs: None)
 
-    def _unobserved(_root: Path) -> None:
+    def _unobserved(_root: Path, **_kwargs: Any) -> None:
         raise RuntimeError(
             "incumbent supervisor has no supported profile readiness; "
             "no duplicate was started and no incumbent or worker was stopped"
@@ -251,3 +251,129 @@ def test_ensure_serve_fails_closed_after_handoff_grace_expires(
             generation=generation,
         )
     assert spawned == []
+
+
+def test_ensure_serve_refuses_duplicate_when_profile_changes_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "dispatch"
+    run_directory = root / "run"
+    run_directory.mkdir(parents=True)
+    profile = root / "supervisor.env"
+    profile.write_text("AGENT_DISPATCH_SUPERVISE_MODE=serve\nAGENT_DISPATCH_SUPERVISE_MACHINE=new-host\n", encoding="utf-8")
+    generation = hashlib.sha256(profile.read_bytes()).hexdigest()
+
+    pid = os.getpid()
+    token = "old-scope-token"
+    status_path, lock = _write_master_status(
+        run_directory, "supervisor:old-host:default", pid=pid, start_token=token,
+    )
+    payload = json.loads(status_path.read_text(encoding="utf-8"))
+    payload["profile_binding"] = {"path": str(profile), "generation": "older-generation"}
+    status_path.write_text(json.dumps(payload), encoding="utf-8")
+
+    spawned: list[Any] = []
+    try:
+        monkeypatch.setattr(lane, "os", SimpleNamespace(name="nt", environ=os.environ, path=os.path))
+        monkeypatch.setattr(lane, "require_selected_runtime", lambda _root: None)
+        monkeypatch.setattr("agent_dispatch.config.run_dir", lambda: run_directory)
+        monkeypatch.setattr(
+            "agent_dispatch.action_controls.action_decision",
+            lambda *_args, **_kwargs: SimpleNamespace(inhibited=False, error=None),
+        )
+        monkeypatch.setattr(
+            "agent_dispatch.companion.process_start_token",
+            lambda candidate: token if candidate == pid else None,
+        )
+        monkeypatch.setattr(
+            "agent_procutil.daemon_instances.inspect_instances",
+            lambda *_args, **_kwargs: [
+                {
+                    "pid": str(pid),
+                    "state": "running",
+                    "birth": "birth-1",
+                    "runtime_root": str(root),
+                }
+            ],
+        )
+        monkeypatch.setattr(
+            "agent_procutil._daemon_instance_identity.identity_state",
+            lambda candidate, birth: "matching" if candidate == pid and birth == "birth-1" else "dead",
+        )
+        monkeypatch.setattr(
+            supervisor_processes,
+            "iter_windows_processes",
+            lambda **_kwargs: [SimpleNamespace(pid=pid)],
+        )
+        monkeypatch.setattr(supervisor_processes, "_is_supervisor_runtime", lambda *_: True)
+        monkeypatch.setattr(
+            "agent_dispatch.procutil.spawn_dispatch_daemon",
+            lambda *args, **kwargs: spawned.append((args, kwargs)),
+        )
+
+        with pytest.raises(RuntimeError, match="already owns this profile on another scope"):
+            lane.ensure(
+                root,
+                profile,
+                ["supervise", "serve", "--legacy-env", "--interval", "30", "--machine", "new-host"],
+                timeout=5.0,
+                generation=generation,
+            )
+        assert spawned == []
+    finally:
+        lock.release()
+
+
+def test_ensure_serve_does_not_spawn_duplicate_when_successor_acquires_lease_during_census(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "dispatch"
+    run_directory = root / "run"
+    run_directory.mkdir(parents=True)
+    profile = root / "supervisor.env"
+    profile.write_text("AGENT_DISPATCH_SUPERVISE_MODE=serve\n", encoding="utf-8")
+    generation = hashlib.sha256(profile.read_bytes()).hexdigest()
+
+    observations: list[dict[str, Any] | None] = [
+        None,
+        {"status": "starting", "pid": 5151, "native_observed": True},
+        {"status": "ready", "pid": 5151, "native_observed": True},
+    ]
+    spawned: list[Any] = []
+    census_timeouts: list[float | None] = []
+
+    monkeypatch.setattr(lane, "os", SimpleNamespace(name="nt", environ=os.environ, path=os.path))
+    monkeypatch.setattr(lane, "require_selected_runtime", lambda _root: None)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr("agent_dispatch.config.run_dir", lambda: run_directory)
+    monkeypatch.setattr(
+        "agent_dispatch.action_controls.action_decision",
+        lambda *_args, **_kwargs: SimpleNamespace(inhibited=False, error=None),
+    )
+    monkeypatch.setattr(
+        lane,
+        "master_observation",
+        lambda *_args, **_kwargs: observations.pop(0) if observations else {"status": "ready", "pid": 5151},
+    )
+
+    def _census_passes(_root: Path, *, timeout: float | None = None, **_kwargs: Any) -> None:
+        census_timeouts.append(timeout)
+
+    monkeypatch.setattr(lane, "require_observed_incumbents", _census_passes)
+    monkeypatch.setattr(
+        "agent_dispatch.procutil.spawn_dispatch_daemon",
+        lambda *args, **kwargs: spawned.append((args, kwargs)),
+    )
+
+    result = lane.ensure(
+        root,
+        profile,
+        ["supervise", "serve", "--legacy-env", "--interval", "30", "--machine", "test-host"],
+        timeout=5.0,
+        generation=generation,
+    )
+    assert result["status"] == "ready"
+    assert result["pid"] == 5151
+    assert spawned == []
+    assert len(census_timeouts) == 1
+    assert census_timeouts[0] is not None and census_timeouts[0] <= 5.0
