@@ -682,3 +682,35 @@ async def test_local_only_cold_wait_timeout_keeps_background_refresh_alive(
     finally:
         release.set()
         await cache.stop()
+
+
+@pytest.mark.asyncio
+async def test_frozen_worktrees_warm_local_if_stale_never_crawls(
+    metadata_boundary: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_bridge.agent_registry import AgentConfig, AgentResolver
+    from agent_bridge.loop_governance import LoopGovernance
+    from agent_bridge.routes import worktrees
+    from agent_bridge.worktree_runtime import capture_worktrees, restore_worktrees
+
+    bound = metadata_boundary
+    resolver = AgentResolver({"example": AgentConfig(name="example", project="demo-project")}, {})
+    governance = LoopGovernance(helper=lambda _checkpoint: {"status": "ready"})
+    cache = worktrees.WorktreeDiscoveryCache(interval=0)
+    cache.start(resolver, governance=governance)
+    payload = capture_worktrees(cache, resolver, governance)
+    frozen = restore_worktrees(payload, resolver)
+
+    async def forbidden(*_args: Any, **_kwargs: Any) -> tuple[str | None, str]:
+        raise AssertionError("frozen cache must not run local discovery")
+
+    monkeypatch.setattr(worktrees, "_run_local_ex", forbidden)
+    try:
+        assert frozen.warm_local_if_stale({"example"}) is None
+        bound.request.app.state.resolver = resolver
+        bound.request.app.state.worktree_discovery_cache = frozen
+        assert frozen.private_payload() == payload
+    finally:
+        await frozen.stop()
+        await cache.stop()

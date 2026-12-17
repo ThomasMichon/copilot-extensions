@@ -67,7 +67,6 @@ async def test_completed_cache_roundtrip_preserves_entries_and_refuses_discovery
     assert restored is not cache and restored._resolver is None and restored._task is None
     assert restored.private_payload() == payload
     await restored.crawl_if_empty()
-    assert restored.warm_local_if_stale({"actual"}) is None
     returned = restored.get_all()
     assert returned["actual"][0].turn_count == 7
     assert returned["actual"][0].closure == {"schema": 1, "opaque": ["retained"]}
