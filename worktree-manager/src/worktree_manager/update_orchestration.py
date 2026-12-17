@@ -258,6 +258,12 @@ def run_update_steps(
                 footprint_migration_shims.install(home)
                 try:
                     legacy_daemons = footprint_migration_monitor.reconcile_post_update_legacy_daemons(home)
+                    if legacy_daemons.get("replacement_monitor_failed"):
+                        run.say(
+                            "Replacement new-footprint status-monitor failed to start; kept legacy "
+                            "status-monitor running. Run 'agent-worktrees status-monitor-restart' "
+                            "to start the selected monitor, then re-run update."
+                        )
                     retired_monitors = legacy_daemons.get("retired_monitors") or []
                     if retired_monitors:
                         pids = ", ".join(str(item["pid"]) for item in retired_monitors)

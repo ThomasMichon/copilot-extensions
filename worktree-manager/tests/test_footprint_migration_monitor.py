@@ -417,3 +417,41 @@ def test_post_update_legacy_daemon_reconciliation_excludes_aliased_roots_and_abo
     assert report_rb["retired_monitors"] == []
     assert report_rb["replacement_monitor_ensured"] is False
 
+    # 3. Failed replacement ensure leaves legacy monitor running; a subsequent update retries and retires it.
+    events: list[str] = []
+    ensure_outcomes = [False, True]
+
+    def ensure_flaky(_h: Path) -> bool:
+        ok = ensure_outcomes.pop(0)
+        events.append(f"ensure:{ok}")
+        return ok
+
+    def retire_track(
+        _roots: list[Path], holders: list[ProcessInfo], **_kw: object,
+    ) -> list[dict[str, Any]]:
+        for h in holders:
+            events.append(f"retire:{h.pid}")
+        return [{"pid": h.pid, "method": "shutdown", "exited": True} for h in holders]
+
+    first = monitor.reconcile_post_update_legacy_daemons(
+        home,
+        enumerator=lambda: [active_monitor],
+        retire_fn=retire_track,
+        ensure_new_monitor=ensure_flaky,
+    )
+    assert first["replacement_monitor_failed"] is True
+    assert first["replacement_monitor_ensured"] is False
+    assert first["retired_monitors"] == []
+    assert events == ["ensure:False"]
+
+    second = monitor.reconcile_post_update_legacy_daemons(
+        home,
+        enumerator=lambda: [active_monitor],
+        retire_fn=retire_track,
+        ensure_new_monitor=ensure_flaky,
+    )
+    assert second["replacement_monitor_failed"] is False
+    assert second["replacement_monitor_ensured"] is True
+    assert second["retired_monitors"] == [{"pid": 48001, "method": "shutdown", "exited": True}]
+    assert events == ["ensure:False", "ensure:True", "retire:48001"]
+

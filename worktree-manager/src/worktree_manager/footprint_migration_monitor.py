@@ -230,6 +230,7 @@ def reconcile_post_update_legacy_daemons(
         "remaining_monitors": [],
         "legacy_bridge_pids": [],
         "replacement_monitor_ensured": False,
+        "replacement_monitor_failed": False,
     }
     if not is_new_selected(home):
         return empty
@@ -264,21 +265,28 @@ def reconcile_post_update_legacy_daemons(
     ]
     retired: list[dict[str, Any]] = []
     remaining: list[dict[str, Any]] = []
-    for proc in legacy_monitors:
-        # Revalidate selector/migration state immediately before every destructive call.
-        if not is_new_selected(home):
-            break
-        for outcome in retire_fn([legacy_aw], [proc], grace=grace):
-            if outcome.get("exited"):
-                retired.append(outcome)
-            else:
-                remaining.append(outcome)
     replacement_ensured = False
-    if retired and is_new_selected(home):
+    replacement_failed = False
+    if legacy_monitors and is_new_selected(home):
+        # Ensure the selected new-footprint monitor BEFORE retiring legacy monitors
+        # so a failed replacement never drops status production and retries on the next update.
         replacement_ensured = bool(ensure_new_monitor(home))
+        if not replacement_ensured:
+            replacement_failed = True
+        else:
+            for proc in legacy_monitors:
+                # Revalidate selector/migration state immediately before every destructive call.
+                if not is_new_selected(home):
+                    break
+                for outcome in retire_fn([legacy_aw], [proc], grace=grace):
+                    if outcome.get("exited"):
+                        retired.append(outcome)
+                    else:
+                        remaining.append(outcome)
     return {
         "retired_monitors": retired,
         "remaining_monitors": remaining,
         "legacy_bridge_pids": sorted({proc.pid for proc in legacy_bridges}),
         "replacement_monitor_ensured": replacement_ensured,
+        "replacement_monitor_failed": replacement_failed,
     }
