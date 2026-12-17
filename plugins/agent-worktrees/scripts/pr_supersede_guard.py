@@ -479,7 +479,8 @@ def _scan_close_attempts(
             pending.extend((child, shell, dict(inherited)) for child in children)
             for start, end in reversed(spans):
                 segment = segment[:start] + "__substitution__" + segment[end:]
-            segment = _asp.strip_heredoc_bodies(segment, shell)
+            heredoc_bodies: list[str] = []
+            segment = _asp.strip_heredoc_bodies(segment, shell, bodies=heredoc_bodies)
             for group in _command_groups(segment, shell):
                 assignments = dict(inherited)
                 tokens = _literal_invocation(group, shell, scan_budget, assignments)
@@ -499,17 +500,14 @@ def _scan_close_attempts(
                                 end = next((i for i in range(start + 1, len(tokens)) if tokens[i] in {";", "\\;", "+"}), len(tokens))
                                 pending.append((_requote(tokens[start + 1:end], "bash") or "", "bash", dict(assignments)))
                     else:
-                        for index, token in enumerate(tokens[1:], 1):
+                        for index, token in enumerate(tokens[1:-1], 1):
                             option = token.lower()
-                            if index + 1 >= len(tokens):
-                                break
                             if executable in {"bash", "sh"} and (option == "--command" or re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", token)):
                                 pending.append((tokens[index + 1], executable, dict(assignments)))
                                 break
                             elif (executable == "cmd" and option in {"/c", "/k"}) or (
                                 executable in {"powershell", "pwsh"} and option in {"-c", "-command", "--command"}
                             ):
-                                # A single decoded argument is the script itself; rescan it as source.
                                 rest = tokens[index + 1:]
                                 nested = rest[0] if len(rest) == 1 else _requote(rest, executable)
                                 if nested is None:
@@ -517,6 +515,8 @@ def _scan_close_attempts(
                                 else:
                                     pending.append((nested, executable, dict(assignments)))
                                 break
+                        else:
+                            pending.extend((body, executable, dict(assignments)) for body in heredoc_bodies)
                 env_repo, env_host = _env_selection(assignments, overrides, shell)
                 close = _pr_close_attempt(tokens, env_repo, env_host)
                 if close:

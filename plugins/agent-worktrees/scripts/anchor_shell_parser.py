@@ -71,7 +71,7 @@ def _powershell_herestring_bounds(
 
 def _heredoc_spec(text: str, index: int) -> tuple[int, str, bool, bool] | None:
     """Parse ``<<[-]DELIM`` at ``index`` -> ``(after_word, delim, strip_tabs, quoted)``."""
-    if not text.startswith("<<", index) or text.startswith("<<<", index):
+    if not text.startswith("<<", index) or text.startswith("<<<", index) or (index > 0 and text[index - 1] == "<"):
         return None
     cursor = index + 2
     strip_tabs = cursor < len(text) and text[cursor] == "-"
@@ -119,20 +119,30 @@ def _heredoc_spec(text: str, index: int) -> tuple[int, str, bool, bool] | None:
 
 def _heredoc_body_end(
     text: str, start: int, delimiter: str, strip_tabs: bool,
-    *, scan_budget: list[int] | None = None,
+    *, scan_budget: list[int] | None = None, folded: bool = False,
 ) -> tuple[int, int] | None:
     """Locate ``delimiter`` line starting at ``start`` -> ``(body_end, after_delim_line)``."""
     cursor = start
     while cursor <= len(text):
-        nl = text.find("\n", cursor)
-        line_end, next_cursor = (len(text), len(text)) if nl < 0 else (nl, nl + 1)
-        _charge_budget(scan_budget, max(1, next_cursor - cursor))
-        line = text[cursor:line_end].removesuffix("\r")
+        line_start = cursor
+        parts: list[str] = []
+        while True:
+            nl = text.find("\n", cursor)
+            line_end, next_cursor = (len(text), len(text)) if nl < 0 else (nl, nl + 1)
+            _charge_budget(scan_budget, max(1, next_cursor - cursor))
+            raw = text[cursor:line_end].removesuffix("\r")
+            if folded and raw.endswith("\\") and nl >= 0:
+                parts.append(raw[:-1])
+                cursor = next_cursor
+                continue
+            parts.append(raw)
+            cursor = next_cursor
+            break
+        line = "".join(parts)
         if (line.lstrip("\t") if strip_tabs else line) == delimiter:
-            return cursor, next_cursor
+            return line_start, cursor
         if nl < 0:
             return None
-        cursor = next_cursor
     return None
 
 
@@ -163,7 +173,15 @@ def _scan_expandable_body(
             end = _shell_expression_end(text, cursor, prefix, tool, scan_budget=scan_budget)
             if end is None or end > body_end:
                 return False
-            if prefix != "${":
+            if prefix == "${":
+                if posix:
+                    inner_spans: list[tuple[int, int]] = []
+                    nested = shell_command_substitutions(text[cursor + 2:end - 1], tool, scan_budget=scan_budget, spans=inner_spans)
+                    if substitutions is not None:
+                        substitutions.extend(nested)
+                    if spans is not None:
+                        spans.extend((cursor + 2 + s, cursor + 2 + e) for s, e in inner_spans)
+            else:
                 if substitutions is not None:
                     substitutions.append(text[cursor + len(prefix):end - 1])
                 if spans is not None:
@@ -174,12 +192,14 @@ def _scan_expandable_body(
     return True
 
 
-def strip_heredoc_bodies(seg: str, tool: str) -> str:
+def strip_heredoc_bodies(
+    seg: str, tool: str, *, bodies: list[str] | None = None,
+) -> str:
     """Remove POSIX heredoc body lines from ``seg`` after substitutions were extracted."""
     if tool.lower() not in {"bash", "sh"} or "<<" not in seg:
         return seg
     out: list[str] = []
-    pending: list[tuple[str, bool]] = []
+    pending: list[tuple[str, bool, bool]] = []
     quote: str | None = None
     index = 0
     while index < len(seg):
@@ -201,16 +221,20 @@ def strip_heredoc_bodies(seg: str, tool: str) -> str:
         elif ch == "\n" and pending:
             out.append(ch)
             index += 1
-            for delim, strip_tabs in pending:
-                found = _heredoc_body_end(seg, index, delim, strip_tabs)
+            for delim, strip_tabs, is_quoted in pending:
+                found = _heredoc_body_end(seg, index, delim, strip_tabs, folded=not is_quoted)
                 if found is None:
+                    if bodies is not None:
+                        bodies.append(seg[index:])
                     return "".join(out)
+                if bodies is not None:
+                    bodies.append(seg[index:found[0]])
                 index = found[1]
             pending.clear()
             continue
         elif (spec := _heredoc_spec(seg, index)) is not None:
-            after, delim, strip_tabs, _ = spec
-            pending.append((delim, strip_tabs))
+            after, delim, strip_tabs, is_quoted = spec
+            pending.append((delim, strip_tabs, is_quoted))
             out.append(seg[index:after])
             index = after
             continue
@@ -237,7 +261,7 @@ def _shell_expression_end(
         if posix and pending_heredocs and char == "\n":
             cursor += 1
             for delim, strip_tabs, is_quoted in pending_heredocs:
-                found = _heredoc_body_end(text, cursor, delim, strip_tabs, scan_budget=scan_budget)
+                found = _heredoc_body_end(text, cursor, delim, strip_tabs, scan_budget=scan_budget, folded=not is_quoted)
                 if found is None:
                     return None
                 body_end, next_cursor = found
@@ -318,7 +342,7 @@ def _shell_expression_end(
             if end < 0:
                 return None
             _charge_budget(scan_budget, end - cursor)
-            cursor = end + 1
+            cursor = end if (posix and pending_heredocs) else end + 1
             continue
         if text.startswith("${", cursor):
             frames.append(("parameter", None))
@@ -647,7 +671,7 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
     backtick_substitution = False
     line_comment = False
     block_comment = False
-    pending_heredocs: list[tuple[int | None, str, bool]] = []
+    pending_heredocs: list[tuple[int | None, str, bool, bool]] = []
     index = 0
     while index < len(cmd):
         char = cmd[index]
@@ -676,8 +700,8 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
                 continue
         if posix_escapes and pending_heredocs and char == "\n":
             index += 1
-            for owner_idx, delim, strip_tabs in pending_heredocs:
-                found = _heredoc_body_end(cmd, index, delim, strip_tabs)
+            for owner_idx, delim, strip_tabs, is_quoted in pending_heredocs:
+                found = _heredoc_body_end(cmd, index, delim, strip_tabs, folded=not is_quoted)
                 body_end_idx = len(cmd) if found is None else found[1]
                 chunk = "\n" + cmd[index:body_end_idx]
                 if owner_idx is None:
@@ -735,7 +759,7 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
             index = bounds[2]
             continue
         elif posix_escapes and (spec := _heredoc_spec(cmd, index)) is not None:
-            pending_heredocs.append((None, spec[1], spec[2]))
+            pending_heredocs.append((None, spec[1], spec[2], spec[3]))
             current.append(cmd[index:spec[0]])
             index = spec[0]
             continue
@@ -822,8 +846,8 @@ def shell_segments(cmd: str, tool: str) -> list[str]:
                 if pending_heredocs:
                     flushed_idx = len(segments) - 1
                     pending_heredocs = [
-                        (flushed_idx if owner is None else owner, d, st)
-                        for owner, d, st in pending_heredocs
+                        (flushed_idx if owner is None else owner, d, st, iq)
+                        for owner, d, st, iq in pending_heredocs
                     ]
             current = []
             if (
@@ -862,7 +886,7 @@ def shell_command_substitutions(
         if posix and pending_heredocs and char == "\n":
             index += 1
             for delim, strip_tabs, is_quoted in pending_heredocs:
-                found = _heredoc_body_end(seg, index, delim, strip_tabs, scan_budget=scan_budget)
+                found = _heredoc_body_end(seg, index, delim, strip_tabs, scan_budget=scan_budget, folded=not is_quoted)
                 body_end, next_index = (len(seg), len(seg)) if found is None else found
                 if not is_quoted and not _scan_expandable_body(
                     seg, index, body_end, tool,
