@@ -23,6 +23,7 @@ def dispatch(argv: list[str]) -> int:
     parser.add_argument("--max-pages", type=int, default=4)
     parser.add_argument("--max-pulls", type=int, default=200)
     parser.add_argument("--query-offset", type=int, default=0)
+    parser.add_argument("--result-version", type=int, choices=(1, 2), default=1)
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--json", action="store_true")
     try:
@@ -58,6 +59,7 @@ def dispatch(argv: list[str]) -> int:
             credential_source=source, max_pages=args.max_pages, max_pulls=args.max_pulls,
             deadline=deadline,
             query_offset=args.query_offset,
+            result_version=args.result_version,
         )
         print(json.dumps(result, allow_nan=False))
         return 0
