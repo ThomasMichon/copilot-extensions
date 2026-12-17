@@ -61,11 +61,13 @@ silent context loss.
 
 ### machine-hoisted-default-vault-resolution
 
-Machine-hoisted MCP definitions that do not belong to a specific repository may
-use bare `agent-vault` credential commands. Those invocations resolve against
-the machine's configured default vault per
+Machine-hoisted MCP definitions that do not belong to a specific repository
+execute repository-independently (never inheriting an incidental caller CWD
+checkout's vault configuration) and may use bare `agent-vault` credential
+commands. Those invocations resolve against the machine's configured default
+vault per
 [Vault Service](../../vault/README.md#footprint-registry-and-multi-repo-scope),
-allowing hoisted bridges to authenticate reliably from any working directory
+allowing hoisted bridges to authenticate reliably from any session directory
 while failing closed when no default vault is configured and multiple opted-in
 repositories compete.
 

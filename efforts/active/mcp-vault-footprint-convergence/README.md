@@ -86,7 +86,7 @@ Public-safe summary of the operator directions (2026-12-16):
 
 ### Phase 2 — `agent-vault` Footprint Registry, Multi-Repo Scoping & `<repo> vault` Pass-Through
 - [ ] Update `agent-vault` `repo_discovery.py` to prefer the active footprint registry (`~/.copilot-extensions/registry/repos.yaml`, falling back to legacy `~/.agent-worktrees/repos.yaml`) and expose `discover_enabled_repos()`.
-- [ ] Add `--project` (repeatable), `--vault`, and `--all-projects` scoping across aggregate (`cache-populate`, `cache-status`, `cache-inspect`, `cache-verify`, `which`, `diagnostics`) and single-entry commands, batching multi-repo sweeps per vault and resolving single-entry bare calls via CWD -> explicit selector -> unique repo -> machine `default_vault` -> fail-closed.
+- [ ] Add `--project` (repeatable), `--vault`, and `--all-projects` scoping across aggregate (`cache-populate`, `cache-status`, `cache-inspect`, `cache-verify`, `which`, `diagnostics`) and single-entry commands, batching multi-repo sweeps per vault and resolving single-entry calls via explicit selector (`--project` / `--vault` / `--configuration-root`) -> CWD (for repository-scoped invocations) -> unique repo -> machine `default_vault` -> fail-closed (with repository-independent callers bypassing CWD so hoisted bridges never inherit a conflicting checkout's vault).
 - [ ] Fix `agent-worktrees` `<repo> vault` pass-through so app-footprint `agent-vault` resolves cleanly without legacy-root breakage.
 
 ### Phase 3 — `agent-mcp` Owner-Repo Tracking, Per-Repo Duplication & Sanitized `PATH` Propagation
@@ -101,8 +101,8 @@ Public-safe summary of the operator directions (2026-12-16):
 ## Validation Plan
 
 - [ ] `tools/check-effort-vision-structure.py` and `tools/check-no-internal-identifiers.py` pass for Phase 1.
-- [ ] Targeted `agent-vault` and `agent-worktrees` unit/CLI tests pass for footprint registry discovery, multi-repo aggregate sweeps, default-vault vs. fail-closed single-entry scoping, and `<repo> vault` pass-through.
-- [ ] Targeted `agent-mcp` unit/integration tests pass for `owner_repo` tracking, per-repo adapter duplication without collision, machine-hoisted bare `agent-vault`, and sanitized `PATH` filtering across direct and resident `serve` paths.
+- [ ] Targeted `agent-vault` and `agent-worktrees` unit/CLI tests pass for footprint registry discovery, multi-repo aggregate sweeps, explicit-selector-over-CWD precedence, repository-independent default-vault vs. fail-closed single-entry scoping, and `<repo> vault` pass-through.
+- [ ] Targeted `agent-mcp` unit/integration tests pass for `owner_repo` tracking, per-repo adapter duplication without collision, machine-hoisted bare `agent-vault` launched from a conflicting repo CWD, and sanitized `PATH` filtering across direct and resident `serve` paths.
 - [ ] Targeted `agent-machines` unit/CLI tests pass for footprint/config doctor rules and maintenance queue integrity, serialization, interrupted-outcome reconciliation, and receipt creation.
 - [ ] Static checks (`tools/typecheck.py --new-code`, `tools/check-module-size.py`, `tools/check-changefile-presence.py`, `tools/check-install-contract.py`) pass on every implementation PR.
 

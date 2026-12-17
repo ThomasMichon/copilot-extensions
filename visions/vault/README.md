@@ -168,11 +168,13 @@ rather than retired legacy roots, and scopes commands cleanly by command class:
   distinct store unlocks at most once.
 - **Single-entry commands** (entry reads and mutations, excluding the aggregate
   fleet/cache operations above) require one unambiguous vault context: explicit
-  project, wrapper, or vault selector first; then current repository context;
-  then a unique opted-in registered repository; then a configured machine
-  default vault (allowing machine-hoisted MCP definitions and other
-  repository-independent callers to invoke bare `agent-vault` against the
-  machine's default store). When none of those uniquely resolves a backing
+  project, wrapper, or vault selector first; then current repository context
+  (for repository-scoped invocations); then a unique opted-in registered
+  repository; then a configured machine default vault. Repository-independent
+  callers — including machine-hoisted MCP definitions with no owning repository
+  — bypass ambient checkout CWD so an incidental working directory never
+  substitutes another repository's vault for the machine default. When no
+  selector, owning context, or machine default uniquely resolves a backing
   vault across multiple opted-in repositories, single-entry commands fail
   closed rather than guessing.
 
