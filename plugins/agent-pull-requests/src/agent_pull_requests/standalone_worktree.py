@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 import yaml
 from agent_procutil import no_window_kwargs
 
-from .dynamic_subscriptions import _interprocess_lock
+from .dynamic_subscriptions import _interprocess_lock, _normalize_api_base
 from .repo_config import (
     _GIT_ISOLATION_DROP,
     _git_output,
@@ -29,6 +29,7 @@ from .repo_config import (
     _project_config_dir,
     _read_git_origin_url,
     _resolve_worktrees_root,
+    normalize_protocol,
     parse_remote_slug_and_protocol,
 )
 
@@ -473,11 +474,50 @@ def update_local_tracked_pr(
     return {"ok": True, "worktree_record": str(path), "pr": entry}
 
 
+def _entry_matches_binding(
+    entry: dict[str, Any],
+    *,
+    protocol: str,
+    api_base: str,
+    inherited_protocol: str = "",
+    inherited_api_base: str = "",
+) -> bool:
+    """Return True iff tracked PR entry matches the closed PR's provider and endpoint."""
+    want_proto = normalize_protocol(protocol) or ""
+    want_api = _normalize_api_base(api_base) if api_base else ""
+    want_host = (urlsplit(want_api).hostname or "").lower() if want_api else (
+        "github.com" if want_proto == "github" else ""
+    )
+    entry_proto = normalize_protocol(entry.get("provider")) or normalize_protocol(inherited_protocol) or ""
+    if want_proto and entry_proto and entry_proto != want_proto:
+        return False
+    obs_api = str(entry.get("head_observed_api_base") or "").strip()
+    if obs_api:
+        norm_obs = _normalize_api_base(obs_api)
+        if want_api and norm_obs != want_api:
+            return False
+        if want_proto == "github" and not want_api and norm_obs not in {"", "https://github.com", "https://api.github.com"}:
+            return False
+    raw_url = str(entry.get("url") or "").strip()
+    if raw_url and "://" in raw_url:
+        entry_host = (urlsplit(raw_url).hostname or "").lower()
+        if want_host and entry_host and entry_host != want_host:
+            return False
+    elif not obs_api and inherited_api_base:
+        norm_inh = _normalize_api_base(inherited_api_base)
+        inh_host = (urlsplit(norm_inh).hostname or "").lower()
+        if want_host and inh_host and inh_host != want_host:
+            return False
+    return True
+
+
 def mark_local_tracked_pr_closed(
     cwd: Path | None = None,
     *,
     repo: str,
     number: int,
+    protocol: str = "",
+    api_base: str = "",
     project: str | None = None,
     home: Path | None = None,
     worktrees_home: Path | None = None,
@@ -491,7 +531,16 @@ def mark_local_tracked_pr_closed(
     )
     if found is None:
         return False
-    path, _ = found
+    path, snapshot = found
+    # Resolve inherited provider slug/binding outside the record lock so no Git calls run under lock.
+    inherited_repo = _default_repo_for_record(
+        snapshot, cwd=cwd, project=project, home=home, worktrees_home=worktrees_home,
+    )
+    root = (cwd or Path.cwd()).resolve()
+    remote_url = _read_git_origin_url(root)
+    _, inh_proto, inh_api = parse_remote_slug_and_protocol(remote_url) if remote_url else (None, None, "")
+    inherited_protocol = inh_proto or ""
+    inherited_api_base = inh_api or ""
     with _interprocess_lock(path.with_suffix(".lock")):
         try:
             loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
@@ -499,7 +548,8 @@ def mark_local_tracked_pr_closed(
             return False
         if not isinstance(loaded, dict):
             return False
-        default_repo = str(loaded.get("repo") or "")
+        raw_rec_repo = str(loaded.get("repo") or "").strip()
+        default_repo = raw_rec_repo if "/" in raw_rec_repo else inherited_repo
         now_iso = datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
         updated = False
         raw_prs = loaded.get("prs")
@@ -508,7 +558,15 @@ def mark_local_tracked_pr_closed(
                 if not isinstance(item, dict) or item.get("number") != number:
                     continue
                 item_repo = str(item.get("repo") or default_repo)
-                if item_repo and item_repo.casefold() != repo.casefold():
+                if not item_repo or item_repo.casefold() != repo.casefold():
+                    continue
+                if not _entry_matches_binding(
+                    item,
+                    protocol=protocol,
+                    api_base=api_base,
+                    inherited_protocol=inherited_protocol,
+                    inherited_api_base=inherited_api_base,
+                ):
                     continue
                 entry = dict(item)
                 entry["state"] = "closed"
@@ -523,7 +581,17 @@ def mark_local_tracked_pr_closed(
         single_pr = loaded.get("pr")
         if isinstance(single_pr, dict) and single_pr.get("number") == number:
             s_repo = str(single_pr.get("repo") or default_repo)
-            if not s_repo or s_repo.casefold() == repo.casefold():
+            if (
+                s_repo
+                and s_repo.casefold() == repo.casefold()
+                and _entry_matches_binding(
+                    single_pr,
+                    protocol=protocol,
+                    api_base=api_base,
+                    inherited_protocol=inherited_protocol,
+                    inherited_api_base=inherited_api_base,
+                )
+            ):
                 s_entry = dict(single_pr)
                 s_entry["state"] = "closed"
                 if not s_entry.get("closed_at"):

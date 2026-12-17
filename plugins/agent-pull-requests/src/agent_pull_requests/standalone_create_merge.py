@@ -512,6 +512,17 @@ def run_create(
 
         repo, _, config = resolve_target(args, verb="create", require_number=False)
         driver = get_protocol_driver(config.protocol)
+        if config.has_roles:
+            raise ValueError(
+                f"repository {config.repo!r} defines pr.roles overrides; "
+                "refusing standalone create without actor role resolution (pass --worktrees-command)"
+            )
+        if config.publication_checks:
+            checks_list = ", ".join(config.publication_checks)
+            raise ValueError(
+                f"repository {config.repo!r} requires pr.publication_checks ({checks_list}); "
+                "pass an explicit --worktrees-command so configured publication checks run"
+            )
 
         explicit_head = getattr(args, "head", None)
         base = getattr(args, "base", None) or config.default_branch
@@ -520,14 +531,9 @@ def run_create(
         if explicit_head is not None:
             wt_only = [
                 flag for attr, flag in (
-                    ("no_open", "--no-open"),
-                    ("branch", "--branch"),
-                    ("topic", "--topic"),
-                    ("new", "--new"),
-                    ("no_attribution", "--no-attribution"),
-                    ("confirm_fork", "--confirm-fork"),
-                )
-                if getattr(args, attr, False)
+                    ("no_open", "--no-open"), ("branch", "--branch"), ("topic", "--topic"),
+                    ("new", "--new"), ("no_attribution", "--no-attribution"), ("confirm_fork", "--confirm-fork"),
+                ) if getattr(args, attr, False)
             ]
             if wt_only:
                 raise ValueError(
@@ -540,11 +546,6 @@ def run_create(
             if not raw_title:
                 raise ValueError("creating a pull request with --head requires --title")
         else:
-            if config.has_roles:
-                raise ValueError(
-                    f"repository {config.repo!r} defines pr.roles overrides; "
-                    "refusing standalone create without actor role resolution (pass --worktrees-command)"
-                )
             if config.fork_enabled or getattr(args, "confirm_fork", False):
                 raise ValueError(
                     "fork-based PR creation (pr.fork.enabled / --confirm-fork) requires "
@@ -579,19 +580,11 @@ def run_create(
             raw_title = str(getattr(args, "title", None) or "").strip() or latest_git_commit_subject(cwd)
             if not raw_title:
                 raise ValueError("pull request --title is required when no commit subject is available")
-            raw_branch = (
-                str(branch_override).strip()
-                if branch_override
-                else (tracked_branch or current_git_branch(cwd))
-            )
+            raw_branch = str(branch_override).strip() if branch_override else (tracked_branch or current_git_branch(cwd))
             head = (
                 validate_publication_branch(raw_branch)
                 if branch_override or tracked_branch
-                else derive_publication_branch(
-                    raw_branch,
-                    title=raw_title,
-                    topic=str(getattr(args, "topic", None) or ""),
-                )
+                else derive_publication_branch(raw_branch, title=raw_title, topic=str(getattr(args, "topic", None) or ""))
             )
             if head == base:
                 raise ValueError(f"refusing to open a pull request from base branch {base!r} to itself")
@@ -603,14 +596,8 @@ def run_create(
         norm_api = _normalize_api_base(config.api_base)
         scope = f"create:{config.protocol}:{norm_api}:{repo.casefold()}"
         fp = IdempotencyLedger.fingerprint({
-            "repo": repo,
-            "api_base": norm_api,
-            "head": head,
-            "source_head_sha": source_head_sha,
-            "base": base,
-            "title": eff_title,
-            "body": eff_body,
-            "draft": bool(getattr(args, "draft", False)),
+            "repo": repo, "api_base": norm_api, "head": head, "source_head_sha": source_head_sha,
+            "base": base, "title": eff_title, "body": eff_body, "draft": bool(getattr(args, "draft", False)),
         })
         ledger = IdempotencyLedger() if raw_key else None
         if is_dry:
@@ -688,11 +675,16 @@ def run_create(
                 raise
 
         if explicit_head is None:
-            push_info = git_push_branch(
-                head, cwd=cwd, dry_run=False, expected_head=source_head_sha or None,
-                expected_remote_head="" if getattr(args, "new", False) else None,
-                protected_branches=config.protected_branches, default_branch=config.default_branch,
-            )
+            try:
+                push_info = git_push_branch(
+                    head, cwd=cwd, dry_run=False, expected_head=source_head_sha or None,
+                    expected_remote_head="" if getattr(args, "new", False) else None,
+                    protected_branches=config.protected_branches, default_branch=config.default_branch,
+                )
+            except Exception:
+                if ledger is not None:
+                    ledger.release_not_attempted(scope, raw_key, token)
+                raise
             if getattr(args, "no_open", False):
                 if ledger is not None:
                     ledger.release_not_attempted(scope, raw_key, token)

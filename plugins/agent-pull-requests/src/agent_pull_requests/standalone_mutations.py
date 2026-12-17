@@ -694,7 +694,12 @@ def run_close_or_abandon(
         retired = retire_for_pr(repo, number, config=config, watch_request=watch_request, state_root=root)
         result["retired_subscriptions"] = retired
         if mark_local_tracked_pr_closed(
-            resolve_cwd(args), repo=repo, number=number, project=resolve_project(args),
+            resolve_cwd(args),
+            repo=repo,
+            number=number,
+            protocol=config.protocol,
+            api_base=config.api_base,
+            project=resolve_project(args),
         ):
             result["local_tracked_pr_closed"] = True
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:

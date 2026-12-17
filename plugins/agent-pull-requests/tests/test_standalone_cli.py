@@ -1283,7 +1283,8 @@ def test_round11_new_absent_branch_fail_closed_push_abandon_local_and_set_active
 ) -> None:
     """Verify create --new absent-branch check, fail-closed push policy, abandon local closure, and set --number active-entry preservation."""
     driver = _FakeDriver("github")
-    _isolate_env(tmp_path, monkeypatch, {"github": driver})
+    gitea_drv = _FakeDriver("gitea")
+    _isolate_env(tmp_path, monkeypatch, {"github": driver, "gitea": gitea_drv})
     home = tmp_path / "home"
     (home / ".agent-worktrees").mkdir(parents=True, exist_ok=True)
     git_bin = shutil.which("git") or "git"
@@ -1369,6 +1370,61 @@ def test_round11_new_absent_branch_fail_closed_push_abandon_local_and_set_active
     other_out = json.loads(capsys.readouterr().out)
     assert other_out.get("local_tracked_pr_closed") is not True
     assert len(yaml.safe_load(rec.read_text(encoding="utf-8"))["prs"]) == 1
+
+
+    # 5. Round 12: create --head respects pr.publication_checks; push failure releases keyed reservation;
+    #    abandon verifies provider/endpoint AND resolves inherited project slug:
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "github", "publication_checks": ["self-review"]}}),
+        encoding="utf-8",
+    )
+    assert cli.main(["create", "--repo", "org/app", "--head", "feat/demo", "--title", "Checked", "--json"]) == 2
+    assert "publication_checks" in json.loads(capsys.readouterr().out)["error"]
+
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "github"}}),
+        encoding="utf-8",
+    )
+    push_attempts = {"n": 0}
+
+    def _flaky_push(branch: str, **kw: Any) -> dict[str, Any]:
+        push_attempts["n"] += 1
+        if push_attempts["n"] == 1:
+            raise RuntimeError("transient push failure")
+        return {"pushed": True, "branch": branch, "remote": "origin", "head_sha": HEAD_SHA}
+
+    monkeypatch.setattr(standalone_create_merge, "git_push_branch", _flaky_push)
+    assert cli.main(["create", "--repo", "org/app", "--title", "Retry key", "--key", "push-fail-key-1", "--json"]) == 1
+    capsys.readouterr()
+    # Reservation was released on push failure so same-process retry with the same key succeeds:
+    assert cli.main(["create", "--repo", "org/app", "--title", "Retry key", "--key", "push-fail-key-1", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["number"] == 42
+
+    # Tracking record stores registered project name in `repo` and PR entry omits `repo`;
+    # closing a Gitea PR with same slug+number must NOT close the GitHub entry, while closing GitHub MUST:
+    rec.write_text(
+        yaml.safe_dump({
+            "worktree_id": "wt-r11",
+            "worktree_path": str(wt),
+            "repo": "r11proj",
+            "prs": [{"number": 7, "state": "open", "provider": "github", "url": "https://github.com/org/app/pull/7"}],
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main([
+        "abandon", "--repo", "org/app", "--number", "7", "--protocol", "gitea",
+        "--api-base", "https://forge.example.test", "--confirm", "--reason", "wrong forge", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out).get("local_tracked_pr_closed") is not True
+    assert yaml.safe_load(rec.read_text(encoding="utf-8"))["prs"][0]["state"] == "open"
+
+    assert cli.main([
+        "abandon", "--repo", "org/app", "--number", "7", "--protocol", "github",
+        "--confirm", "--reason", "real close", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out).get("local_tracked_pr_closed") is True
+    closed_rec = yaml.safe_load(rec.read_text(encoding="utf-8"))["prs"][0]
+    assert closed_rec["state"] == "closed" and closed_rec["provider_confirmed_terminal"] is True
 
 
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
