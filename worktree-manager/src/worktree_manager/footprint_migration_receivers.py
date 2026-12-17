@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import shutil as shutil  # noqa: F401 - preserved for tests patching receivers.shutil.which
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -38,9 +38,12 @@ from .footprint_migration_footprints import (
     _output_to as _output_to,
     footprint_applications as footprint_applications,
     installed_apps as installed_apps,
+    refresh_promoted_overlays as _refresh_promoted_overlays_default,
     retire_other as retire_other,
     run_logged as run_logged,
 )
+
+OverlayRefresher = Callable[[Path, str, Path], dict[str, Any]]
 
 if TYPE_CHECKING:
     from .footprint_migration import Context
@@ -62,6 +65,7 @@ class ReceiverSteps:
         service_timeout: float = SERVICE_TIMEOUT_S, stage_deadline: float = STAGE_DEADLINE_S,
         monitor: Monitor = monitors.retire, monitor_grace: float = monitors.GRACE_S,
         registrations: registrations_mod.Backend | None = None,
+        overlay_refresher: OverlayRefresher | None = None,
     ) -> None:
         self.footprint = footprint
         self.footprints: Footprints = footprints or RealFootprints()
@@ -70,6 +74,7 @@ class ReceiverSteps:
         self.monitor = monitor
         self.monitor_grace = monitor_grace
         self.registrations = registrations
+        self.overlay_refresher = overlay_refresher
         self.service_timeout = service_timeout
         self.stage_deadline = stage_deadline
         self.apps: list[AppPlan] = []
@@ -740,13 +745,33 @@ class ReceiverSteps:
         return result
 
     def restore_deferred(self, context: Context, *, outgoing: bool) -> dict[str, Any]:
-        """Start restore-only services after maintenance releases."""
+        """Start restore-only services and refresh promoted overlays after maintenance releases."""
         if not outgoing and getattr(self, "_incoming_start_blocked", False):
             return {"started": [], "failures": [], "notes": ["deferred services left stopped: incoming footprint did not qualify"]}
         side = self._side(context, outgoing=outgoing)
         apps = services.restore_on_complete(context.home, self.apps, side=side, already=())
         started, failures, advice = self._attempt_start(context, apps, side=side, admit_maintenance=False)
-        return {"started": started, "failures": failures, "notes": advice}
+        notes = list(advice)
+        result: dict[str, Any] = {"started": started, "failures": failures, "notes": notes}
+        if not outgoing and (self.overlay_refresher is not None or self.runner is run_logged):
+            log = states.migration_dir(context.home, context.migration_id) / "services.log"
+            try:
+                if self.overlay_refresher is not None:
+                    overlay_report = self.overlay_refresher(context.home, side, log)
+                else:
+                    overlay_report = _refresh_promoted_overlays_default(
+                        context.home, side, log, timeout=self.service_timeout,
+                    )
+                result["promotedOverlays"] = overlay_report
+                if overlay_report.get("status") not in ("ok", "skipped"):
+                    notes.append(
+                        f"promoted-footprint overlay refresh finished with status "
+                        f"{overlay_report.get('status')!r}; run 'agent-worktrees refresh-promoted-overlays' to inspect"
+                    )
+            except Exception as error:  # noqa: BLE001 - overlay refresh is best-effort post-switch
+                result["promotedOverlays"] = {"status": "error", "error": _failure(error), "side": side}
+                notes.append(f"promoted-footprint overlay refresh skipped: {_failure(error)}")
+        return result
 
     def verify(self, context: Context) -> list[dict[str, Any]]:
         home = context.home

@@ -58,24 +58,50 @@ class StdioTransport(Transport):
         )
 
     async def start(self) -> None:
+        from pathlib import Path
+
         from ..execution_context import inherited_environment
+        from ..home import default_home_dir
+        from ..path_env import build_child_env, resolve_execution_cwd
 
         self._closing = False
         self._disconnect_emitted = False
-        env = inherited_environment(self.cfg)
+        env = build_child_env(
+            inherited_environment(self.cfg),
+            caller_path=self.cfg.inherited_path,
+            owner_repo=self.cfg.owner_repo,
+            owner_repo_root=self.cfg.owner_repo_root,
+            workspace_roots=(Path.cwd(),),
+        )
         env.update(self.cfg.server.env)
         env.update(await self.injector.child_env())
 
         argv = self.cfg.server.command
         if not argv and self.cfg.server.npm:
             # ``server.npm`` names a package; pick the fastest available runner
-            # (bunx -> npx) at spawn time. Neutral: never requires bun.
-            argv = resolve_npm_command(self.cfg.server.npm, self.cfg.server.npm_args)
+            # (bunx -> npx) at spawn time against the sanitized child PATH.
+            from .._exec import _which
+
+            sanitized_path = env.get("PATH")
+            try:
+                argv = resolve_npm_command(
+                    self.cfg.server.npm,
+                    self.cfg.server.npm_args,
+                    which=lambda binary: _which(binary, path=sanitized_path),
+                    env=env,
+                )
+            except TypeError:
+                argv = resolve_npm_command(self.cfg.server.npm, self.cfg.server.npm_args)
         if not argv:
             raise ValueError("stdio transport requires server.command or server.npm")
         # Resolve argv[0] so .cmd/.bat shims (e.g. npx.cmd) spawn on Windows --
         # create_subprocess_exec only auto-appends .exe, not PATHEXT.
-        argv = resolve_argv(argv)
+        argv = resolve_argv(argv, path=env.get("PATH"))
+        child_cwd: str | None = None
+        if self.cfg.owner_repo is not None or self.cfg.source_path is not None:
+            child_cwd = resolve_execution_cwd(
+                self.cfg.owner_repo, self.cfg.owner_repo_root, default_home_dir(),
+            )
         log.info("spawning upstream MCP: %s", " ".join(argv))
         # ``server.reap: tree`` -- govern the whole spawned tree so a launcher's
         # grandchildren (npx -> node ...) can't leak. On POSIX this needs the
@@ -94,6 +120,7 @@ class StdioTransport(Transport):
                 stdout=asyncio.subprocess.PIPE,
                 stderr=None,  # inherit -- child diagnostics go to our stderr
                 env=env,
+                cwd=child_cwd,
                 limit=_STREAM_LIMIT,  # raise the 64 KiB default so large lines survive
                 # Windows: spawn the upstream with no console window (a bridge spawns
                 # one upstream per session; without this each flashes a cmd/python

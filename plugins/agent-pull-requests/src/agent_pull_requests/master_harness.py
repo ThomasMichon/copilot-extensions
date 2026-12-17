@@ -14,6 +14,96 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
+
+_TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
+_REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
+
+
+def validate_master_url(raw: object) -> str:
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError("master url must be a non-empty string")
+    value = raw.strip().rstrip("/")
+    parsed = urlsplit(value)
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("master url must not contain credentials, query, or fragment")
+    if parsed.scheme == "https" and parsed.hostname:
+        return value
+    if parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port:
+        return value
+    raise ValueError("master url must use https:// (or http://127.0.0.1:<port> loopback)")
+
+
+def validate_abs_path(raw: object, label: str) -> Path:
+    if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
+        raise ValueError(f"{label} must be an absolute path")
+    path = Path(raw)
+    if not path.is_absolute() or ".." in path.parts:
+        raise ValueError(f"{label} must be a canonical absolute path")
+    return path
+
+
+def validate_credential_command(
+    raw: object, *, url: str, allow_empty_https: bool = False,
+) -> tuple[str, ...]:
+    if raw is None:
+        if url.startswith("https://") and not allow_empty_https:
+            raise ValueError("https master configuration requires credential_command")
+        return ()
+    if (
+        not isinstance(raw, list)
+        or not 1 <= len(raw) <= 64
+        or any(not isinstance(item, str) or not item or "\0" in item for item in raw)
+    ):
+        raise ValueError("credential_command must be a non-empty list of strings")
+    validate_abs_path(raw[0], "credential_command[0]")
+    return tuple(raw)
+
+
+def validate_targets(raw: object) -> dict[str, str]:
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict) or len(raw) > 128:
+        raise ValueError("targets must be a mapping of owner/repo to target slug")
+    normalized: dict[str, str] = {}
+    for repo, target in raw.items():
+        if (
+            not isinstance(repo, str)
+            or not _REPO_RE.fullmatch(repo)
+            or not isinstance(target, str)
+            or not _TARGET_RE.fullmatch(target)
+        ):
+            raise ValueError(f"invalid target mapping: {repo!r} -> {target!r}")
+        key = repo.casefold()
+        if key in normalized:
+            raise ValueError(f"duplicate case-folded target mapping for {repo!r}")
+        normalized[key] = target
+    return normalized
+
+
+def validate_master_config_bounds(cfg: Any) -> None:
+    validate_master_url(cfg.url)
+    if type(cfg.max_age_seconds) is not int or not 1 <= cfg.max_age_seconds <= 86400:
+        raise ValueError("max_age_seconds must be an integer between 1 and 86400")
+    if (
+        isinstance(cfg.timeout_seconds, bool)
+        or not isinstance(cfg.timeout_seconds, (int, float))
+        or not 0.5 <= float(cfg.timeout_seconds) <= 120.0
+    ):
+        raise ValueError("timeout_seconds must be between 0.5 and 120.0")
+    if type(cfg.auto_discover) is not bool:
+        raise ValueError("auto_discover must be a boolean")
+    if type(cfg.discovery_ttl_seconds) is not int or not 1 <= cfg.discovery_ttl_seconds <= 3600:
+        raise ValueError("discovery_ttl_seconds must be an integer between 1 and 3600")
+    if type(cfg.credential_ttl_seconds) is not int or not 1 <= cfg.credential_ttl_seconds <= 3600:
+        raise ValueError("credential_ttl_seconds must be an integer between 1 and 3600")
+    if cfg.default_harness is not None and cfg.default_harness not in cfg.harnesses:
+        raise ValueError(f"default_harness {cfg.default_harness!r} is not declared in harnesses")
 
 HARNESS_ENV = "AGENT_PULL_REQUESTS_HARNESS"
 _HARNESS_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")

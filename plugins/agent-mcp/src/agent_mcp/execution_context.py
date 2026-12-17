@@ -87,10 +87,13 @@ def _identity(cfg: Any, key: str, *, trace_bookkeeping: bool = False) -> str:
         or any(auth.normalized_kind not in {"none", "env"} for auth in cfg.auths)
     ):
         raise SharingUnavailable("execution context requires current direct execution")
-    # Strip inactive default stdio-resilience fields so non-resilient configs
-    # keep byte-identical v2 digests with older peers and checkpoints during
-    # mixed-version cutover (resilient configs are rejected above).
+    # Strip inactive default stdio-resilience and owner-repo/path fields so
+    # unchanged configs keep byte-identical v2 digests with older peers and
+    # checkpoints during mixed-version cutover.
     config_dict = asdict(cfg)
+    for optional_field in ("owner_repo", "owner_repo_root", "inherited_path"):
+        if config_dict.get(optional_field) is None:
+            config_dict.pop(optional_field, None)
     server_dict = config_dict.get("server")
     if isinstance(server_dict, dict):
         for field_name in (

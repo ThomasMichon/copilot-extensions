@@ -12,6 +12,7 @@ foreach ($_support in @('resolve-runtime.ps1', 'bootstrap-uv.ps1', 'bootstrap-ca
 $env:AGENT_RT_ROOT = $_root
 $AgentRtPy = $null
 . $_resolver -TraceMode read-only
+if ($env:AGENT_RT_ROOT) { $_root = $env:AGENT_RT_ROOT }
 if (-not $AgentRtPy) {
     throw 'Codespaces owner runtime unavailable; use explicit installation management.'
 }

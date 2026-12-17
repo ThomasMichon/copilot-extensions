@@ -659,7 +659,11 @@ def cmd_bind_session(args: argparse.Namespace) -> int:
                 session_id, native_lifecycle_source.witness(None, resident=False),
             ),
         )
-        worktree_trust.ensure_record_trusted(tracking.load_record(tracking._owning_tracking_dir(wt_id) / f"{wt_id}.yaml"))
+        bound_record = tracking.load_record(tracking._owning_tracking_dir(wt_id) / f"{wt_id}.yaml")
+        worktree_trust.ensure_record_trusted(bound_record)
+        from . import promoted_footprint_overlay
+
+        promoted_footprint_overlay.sync_record_and_pair_overlays(bound_record, ensure_trust=False)
         profile_assignment.bind(
             getattr(args, "assignment_token", None)
             or os.environ.get(profile_assignment.ASSIGNMENT_TOKEN_ENV),

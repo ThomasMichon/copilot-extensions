@@ -51,6 +51,7 @@ class SpokeRecord:
     status: SpokeStatus = "connected"
     connected_at: float = field(default_factory=time.time)
     last_heartbeat_at: float = field(default_factory=time.time)
+    last_snapshot_at: float | None = None
     disconnected_at: float | None = None
     agents: dict[str, dict[str, Any]] = field(default_factory=dict)
     worktrees: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -73,6 +74,8 @@ class SpokeRecord:
             "stale": self.status != "connected",
             "connected_at": self.connected_at,
             "last_heartbeat_at": self.last_heartbeat_at,
+            "last_snapshot_at": self.last_snapshot_at,
+            "snapshot_received": self.last_snapshot_at is not None,
             "disconnected_at": self.disconnected_at,
             "capabilities": dict(self.capabilities),
             "counts": {
@@ -322,6 +325,7 @@ class FederationHubStore:
                     existing.disconnected_at = None
                     if not same_epoch:
                         existing.epoch = hello.epoch
+                        existing.last_snapshot_at = None
                         existing.agents.clear()
                         existing.worktrees.clear()
                         existing.sessions.clear()
@@ -358,6 +362,7 @@ class FederationHubStore:
                     return False
                 spoke.status = "connected"
                 spoke.last_heartbeat_at = ts
+                spoke.last_snapshot_at = ts
                 spoke.disconnected_at = None
 
                 old_sessions = set(spoke.sessions)
@@ -527,24 +532,22 @@ class FederationHubStore:
                 if spoke is None or spoke.epoch != frame.epoch:
                     return None
                 self._seen_session_seqs[dedup_key] = frame.seq
-                if frame.session_id in spoke.sessions:
+                sess_row = spoke.sessions.get(frame.session_id)
+                if sess_row is not None:
                     spoke.session_cursors[frame.session_id] = max(
                         spoke.session_cursors.get(frame.session_id, 0), frame.seq
                     )
                 else:
                     self._retire_session_stream_locked(frame.spoke_id, frame.session_id)
+                wt_id = (sess_row or {}).get("worktree_id") or ((sess_row or {}).get("target") or {}).get("worktree_id")
 
-            self._emit_fleet(
-                "session_event",
-                {
-                    "spoke_id": frame.spoke_id,
-                    "epoch": frame.epoch,
-                    "session_id": frame.session_id,
-                    "hub_event_id": sse_event.id,
-                    "event": frame.event,
-                    "data": payload,
-                },
-            )
+            fleet_payload: dict[str, Any] = {
+                "spoke_id": frame.spoke_id, "epoch": frame.epoch, "session_id": frame.session_id,
+                "hub_event_id": sse_event.id, "event": frame.event, "data": payload,
+            }
+            if wt_id:
+                fleet_payload["worktree_id"] = wt_id
+            self._emit_fleet("session_event", fleet_payload)
             return sse_event
 
     def ingest_live_event(
@@ -618,7 +621,9 @@ class FederationHubStore:
             )
             return sse_event
 
-    def record_heartbeat(self, spoke_id: str, *, now: float | None = None) -> bool:
+    def record_heartbeat(
+        self, spoke_id: str, *, epoch: str | None = None, now: float | None = None
+    ) -> bool:
         """Refresh a spoke's heartbeat timestamp and heal stale -> connected."""
         ts = time.time() if now is None else now
         with self._acquire_spoke_lock(spoke_id, create=False) as acquired:
@@ -628,6 +633,8 @@ class FederationHubStore:
             with self._lock:
                 spoke = self._spokes.get(spoke_id)
                 if spoke is None:
+                    return False
+                if epoch is not None and spoke.epoch != epoch:
                     return False
                 spoke.last_heartbeat_at = ts
                 if spoke.status == "stale":
@@ -940,7 +947,13 @@ class FederationHubStore:
 
     def resolve_spoke_for_session(self, session_id: str) -> str | None:
         with self._lock:
-            return self._session_owner.get(session_id)
+            owner = self._session_owner.get(session_id)
+            if owner is not None:
+                return owner
+            for s_id, sid in reversed(self._session_logs):
+                if sid == session_id:
+                    return s_id
+            return None
 
     def resolve_spoke_for_live_session(self, handle: str) -> str | None:
         """Resolve owning spoke consistently with resolve_live_session()."""
@@ -949,6 +962,10 @@ class FederationHubStore:
             owner = resolved.get("spoke_id")
             if isinstance(owner, str) and owner:
                 return owner
+        with self._lock:
+            for s_id, sid in reversed(self._live_logs):
+                if sid == handle:
+                    return s_id
         return None
 
     def resolve_spoke_for_worktree(self, worktree_id: str) -> str | None:
@@ -979,3 +996,8 @@ class FederationHubStore:
         with self._lock:
             spoke = self._spokes.get(spoke_id)
             return spoke is not None and spoke.status == "connected"
+
+    def has_active_epoch(self, spoke_id: str, epoch: str) -> bool:
+        with self._lock:
+            spoke = self._spokes.get(spoke_id)
+            return spoke is not None and spoke.epoch == epoch and spoke.status != "disconnected"

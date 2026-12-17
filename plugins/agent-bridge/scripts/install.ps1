@@ -2688,9 +2688,10 @@ if (-not $_gate -or -not [IO.File]::Exists($_gate) -or -not (
             $AgentRtPy = $null
             . $_resolver -TraceMode ready
             if ($AgentRtPy) {
-                $env:AGENT_BRIDGE_INSTALL_DIR = $_root
-                $env:AGENT_BRIDGE_CONFIG_DIR = $_root
-                $env:AGENT_BRIDGE_CONNECT_LOG = Join-Path $_root 'logs\connect.log'
+                $_appRoot = if ($env:AGENT_RT_ROOT) { $env:AGENT_RT_ROOT } else { $_root }
+                $env:AGENT_BRIDGE_INSTALL_DIR = $_appRoot
+                $env:AGENT_BRIDGE_CONFIG_DIR = $_appRoot
+                $env:AGENT_BRIDGE_CONNECT_LOG = Join-Path $_appRoot 'logs\connect.log'
                 Remove-Item Env:AGENT_BRIDGE_INSTALLATION_ID -ErrorAction SilentlyContinue
                 $_nativeArgs = $args
                 $_argumentMode = Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue

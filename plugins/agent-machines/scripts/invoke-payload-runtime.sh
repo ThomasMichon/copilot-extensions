@@ -100,6 +100,9 @@ resolve_runtime() {
         . "$RUNTIME_RESOLVER"
         result=$?
         set -e
+        if [[ "$result" -eq 0 && -n "${AGENT_RT_ROOT:-}" ]]; then
+            RUNTIME_ROOT="$AGENT_RT_ROOT"
+        fi
         if [[ "$result" -ne 0 ]]; then
             printf '[agent-machines] runtime resolver failed; update the owning installation.\n' >&2
             entry_fail 126

@@ -40,6 +40,8 @@ $url = 'https://raw.githubusercontent.com/ThomasMichon/copilot-extensions/main/i
     current-version                       # active slot pointer
     state/                                # durable application state (outside slots)
   promoted-footprint-override.json        # optional local promoted-footprint override
+  main-marketplace/                       # Manager-owned local promoted main checkout/mirror (direct main sourcing)
+  main-marketplace-state.json             # provenance for main-marketplace (commit, tree, dev_head)
   agent-worktrees/
     promoted-footprint-overlays.json      # external ownership ledger for settings.local.json
   maintenance.json                        # standby / maintenance notice
@@ -176,16 +178,34 @@ Any missing, malformed, linked, or unvalidated override target fails closed.
 
 ### Pure-schema marketplace overlay for managed checkouts
 
-When a local promoted-footprint override is active, `agent-worktrees` stamps
-pure Copilot schema into `<checkout>/.github/copilot/settings.local.json`
-(untracked and git-excluded via `.git/info/exclude`), pointing
-`extraKnownMarketplaces.copilot-extensions` to `<root>/marketplace`
-(`source: "directory"`). **Zero** non-Copilot keys are written into
-`settings.local.json`, and ownership provenance is kept externally in
+On the new footprint (`install-footprint` = `new`), **both** direct `main`
+sourcing and locally-produced promotions serve Copilot plugins from a local
+promotion footprint through the exact same registration path:
+
+- **Direct `main` sourcing** materializes a verified, clean promoted checkout
+  mirror of `main` (without `.git` or `.changefiles`) at
+  `~/.copilot-extensions/main-marketplace` (locked by `.main-marketplace.rw.lock`,
+  with provenance in `main-marketplace-state.json`), updated automatically on
+  fresh onboarding, `footprint migrate`, and `worktree-manager update`.
+- **Local promotion overrides / deploy leases** take precedence over
+  `main-marketplace` and point to `<root>/marketplace`.
+
+In both cases, `agent-worktrees` stamps pure Copilot schema into
+`<checkout>/.github/copilot/settings.local.json` (untracked and git-excluded
+via `.git/info/exclude`), pointing `extraKnownMarketplaces.copilot-extensions`
+to the active local marketplace directory (`source: "directory"`). **Zero**
+non-Copilot keys are written into `settings.local.json`, and ownership
+provenance is kept externally in
 `~/.copilot-extensions/agent-worktrees/promoted-footprint-overlays.json`.
-Run `agent-worktrees refresh-promoted-overlays` to refresh overlays across
-managed anchors and worktrees (or cleanly retire them after removing the
-override).
+
+Existing worktrees repair `.github/copilot/settings.local.json` dynamically on
+worktree launch/resume, `knowledge compose-plugins --prepare-projections`,
+`worktree_sync`, `bind-session`, background `SessionStart`, fresh onboarding,
+`footprint migrate`, and `worktree-manager update`. Run
+`agent-worktrees refresh-promoted-overlays --json` at any time to sweep all
+registered projects, `worktree`/`knowledge`-class repositories, and live
+`git worktree list` checkouts (or cleanly retire overlays after returning to
+`legacy` with no override).
 
 ### Promoting, rolling back, and pruning local footprints
 

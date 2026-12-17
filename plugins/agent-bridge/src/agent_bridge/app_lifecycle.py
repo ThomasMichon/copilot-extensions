@@ -216,6 +216,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
                     except asyncio.CancelledError:
                         pass
         finally:
+            from .routes.decisions import close_decision_runtime
+
+            await close_decision_runtime(app)
             try:
                 from .app_agent_roster import stop_agent_roster_cache
 
