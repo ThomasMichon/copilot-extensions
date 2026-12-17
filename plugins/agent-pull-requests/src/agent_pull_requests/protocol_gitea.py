@@ -92,7 +92,11 @@ def _review_fingerprint_observation(reviews: list[dict[str, Any]]) -> dict[str, 
     digest = hashlib.sha256(
         json.dumps(summary, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
-    return {"fingerprints": {"approvals": digest}}
+    commented = [r for r in summary if str(r.get("state") or "").upper() == "COMMENT"]
+    comment_digest = hashlib.sha256(
+        json.dumps(commented, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return {"fingerprints": {"approvals": digest, "comments": comment_digest}}
 
 
 class GiteaProtocolDriver:

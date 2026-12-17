@@ -1050,6 +1050,115 @@ def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_
     assert "fork" in json.loads(capsys.readouterr().out)["error"].lower()
 
 
+def test_round9_partial_status_render_fork_create_human_merge_and_wait_transitions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify partial-status human rendering, persisted fork create refusal, canonical human-merge, and wait transitions."""
+    class _ObsDriver(_FakeDriver):
+        def __init__(self) -> None:
+            super().__init__("github")
+            self._polls = 0
+
+        def get_snapshot(self, repo: str, number: int, *, config: Any, token: Any = None) -> PRSnapshot:
+            self._polls += 1
+            fp = "c1" if self._polls == 1 else "c2"
+            return PRSnapshot(
+                pr_state="open",
+                merged=False,
+                head_sha=HEAD_SHA,
+                mergeable="MERGEABLE",
+                review_decision="",
+                checks_state="pending",
+                updated_at=f"2026-12-16T00:0{self._polls}:00Z",
+                provider="github",
+                observation={"fingerprints": {"approvals": fp, "comments": fp}},
+            )
+
+    obs_driver = _ObsDriver()
+    state_root = _isolate_env(tmp_path, monkeypatch, {"github": obs_driver})
+    home = tmp_path / "home"
+    (home / ".agent-worktrees").mkdir(parents=True, exist_ok=True)
+
+    # 1. Partial status rendering (status --no-live and wait) must never raise KeyError on missing fields.
+    store = DynamicSubscriptionStore(state_root=state_root, persist=True)
+    store.ensure(scope="pr", repo="org/app", protocol="github", perspective="author", number=91)
+    store.observe_snapshot(
+        "org/app", 91,
+        PRSnapshot(pr_state="open", merged=False, head_sha=HEAD_SHA, mergeable="MERGEABLE", review_decision="APPROVED", provider="github"),
+        protocol="github",
+    )
+    assert cli.main(["status", "--repo", "org/app", "--number", "91", "--no-live"]) == 0
+    out_status = capsys.readouterr().out
+    assert "draft:           (unknown)" in out_status
+    assert "title:           (unknown)" in out_status
+    assert "url:             (unknown)" in out_status
+
+    # 2. Wait with non-JSON human output AND watch_contract/commented observation transitions:
+    assert cli.main([
+        "wait", "--repo", "org/app", "--number", "91",
+        "--until", "commented,approvals_changed,mergeable_changed",
+        "--interval", "0", "--timeout", "5",
+    ]) == 0
+    out_wait = capsys.readouterr().out
+    assert "repo:            org/app" in out_wait
+    assert "draft:           (unknown)" in out_wait
+    assert "timed out:       no" in out_wait
+
+    # 3. Canonical human-merge config (pr.enabled=True without automerge_label/self_approve/submitter-direct) blocks --now:
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"enabled": True, "provider": "github"}}),
+        encoding="utf-8",
+    )
+    assert cli.main(["merge", "--repo", "org/human-canon", "--number", "12", "--now", "--json"]) == 2
+    assert "human" in json.loads(capsys.readouterr().out)["error"].lower()
+
+    # 4. Re-running create on a persisted fork-headed tracked PR refuses before pushing even when fork_enabled=False:
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"enabled": True, "provider": "github", "self_approve": True, "merge_actor": "submitter-direct"}}),
+        encoding="utf-8",
+    )
+    git_bin = shutil.which("git") or "git"
+    wt_dir = tmp_path / "fork-tracked-wt"
+    wt_dir.mkdir()
+    subprocess.run([git_bin, "init", "-b", "feature/fork"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.name", "Test"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.email", "t@example.test"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "remote", "add", "origin", "https://github.com/org/app.git"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    (wt_dir / "f.txt").write_text("x\n", encoding="utf-8")
+    subprocess.run([git_bin, "add", "f.txt"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "commit", "-m", "fork commit"], cwd=wt_dir, check=True, capture_output=True)  # noqa: S603
+    (home / ".agent-worktrees" / "repos.yaml").write_text(
+        yaml.safe_dump({"repos": {"forkproj": {"remote": "https://github.com/org/app.git"}}}),
+        encoding="utf-8",
+    )
+    wt_meta = home / ".forkproj" / "worktrees"
+    wt_meta.mkdir(parents=True)
+    (wt_meta / "wt-fork.yaml").write_text(
+        yaml.safe_dump({
+            "worktree_id": "wt-fork",
+            "worktree_path": str(wt_dir),
+            "prs": [{
+                "repo": "org/app",
+                "number": 77,
+                "state": "open",
+                "branch": "fork-branch",
+                "remote": "fork-origin",
+                "head_repo": "contrib/app",
+            }],
+        }),
+        encoding="utf-8",
+    )
+    pushed: list[str] = []
+    monkeypatch.setattr(
+        "agent_pull_requests.standalone_create_merge.git_push_branch",
+        lambda *a, **kw: pushed.append("pushed"),
+    )
+    monkeypatch.chdir(wt_dir)
+    assert cli.main(["create", "--repo", "org/app", "--title", "Retry fork", "--json"]) == 2
+    assert "fork" in json.loads(capsys.readouterr().out)["error"].lower()
+    assert pushed == []
+
+
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
     """Static guard: standalone CLI modules must never shell out to agent-worktrees PR subcommands."""
     src_dir = Path(__file__).resolve().parents[1] / "src" / "agent_pull_requests"

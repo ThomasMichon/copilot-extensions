@@ -20,6 +20,7 @@ WATCH_QUERY = (
     "repository(owner: $owner, name: $name) { "
     "pullRequest(number: $number) { "
     "state merged mergeable reviewDecision headRefOid updatedAt "
+    "reviews(last: 100) { nodes { id state submittedAt author { login } commit { oid } } } "
     "commits(last: 1) { nodes { commit { statusCheckRollup { state } } } } "
     "} } }"
 )

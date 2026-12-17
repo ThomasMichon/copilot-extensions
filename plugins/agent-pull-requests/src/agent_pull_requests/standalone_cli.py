@@ -41,7 +41,8 @@ from .standalone_worktree import (
     list_tracked_prs,
     resolve_active_tracked_pr,
 )
-from .watch_contract import PRSnapshot
+from .watch_contract import ALL_TRANSITIONS as _WATCH_CONTRACT_TRANSITIONS
+from .watch_contract import Baseline, PRSnapshot, compute_transitions
 
 _WAIT_TERMINAL_STATES = frozenset({"MERGED", "CLOSED"})
 _PROJECT_ENV = "AGENT_PULL_REQUESTS_PROJECT"
@@ -174,6 +175,7 @@ def snapshot_from_status(
 
 
 def snapshot_from_cached_dict(raw: dict[str, Any], *, provider: str) -> PRSnapshot:
+    obs = raw.get("observation")
     return PRSnapshot(
         pr_state=str(raw.get("pr_state") or "open"),
         merged=bool(raw.get("merged", False)),
@@ -183,6 +185,7 @@ def snapshot_from_cached_dict(raw: dict[str, Any], *, provider: str) -> PRSnapsh
         checks_state=str(raw.get("checks_state") or "").lower(),
         updated_at=str(raw.get("updated_at") or ""),
         provider=str(raw.get("provider") or provider),
+        observation=obs if isinstance(obs, dict) else None,
     )
 
 
@@ -205,26 +208,19 @@ def status_from_snapshot(
     }
 
 
-_ALL_TRANSITIONS = frozenset({
-    "approved",
-    "changes_requested",
-    "conflict",
-    "mergeable",
-    "checks_failed",
-    "checks_succeeded",
-    "checks_passed",
-    "approval_dismissed",
-    "merged",
-    "closed",
-    "pushed",
-    "review_changed",
-    "updated",
-    "any",
+_ALL_TRANSITIONS = frozenset(_WATCH_CONTRACT_TRANSITIONS) | frozenset({
+    "approved", "changes_requested", "commented", "conflict", "mergeable",
+    "checks_failed", "checks_succeeded", "checks_passed", "approval_dismissed",
+    "merged", "closed", "pushed", "review_changed", "updated", "any",
+})
+_OBSERVATION_TRANSITIONS = frozenset({
+    "commented", "review_changed", "votes_changed", "approvals_changed",
+    "threads_changed", "policies_changed", "gates_changed", "ready_for_human",
 })
 
 
 def _cursor_fields(snap: PRSnapshot) -> dict[str, Any]:
-    return {
+    fields: dict[str, Any] = {
         "pr_state": snap.pr_state,
         "merged": snap.merged,
         "head_sha": snap.head_sha,
@@ -233,6 +229,9 @@ def _cursor_fields(snap: PRSnapshot) -> dict[str, Any]:
         "checks_state": snap.checks_state,
         "updated_at": snap.updated_at,
     }
+    if isinstance(snap.observation, dict):
+        fields["observation"] = snap.observation
+    return fields
 
 
 def snapshot_cursor(snap: PRSnapshot) -> str:
@@ -260,6 +259,7 @@ def decode_cursor(token: str, *, provider: str = "") -> PRSnapshot | None:
         return None
     if not isinstance(parsed, dict):
         return None
+    obs = parsed.get("observation")
     return PRSnapshot(
         pr_state=str(parsed.get("pr_state") or "open"),
         merged=bool(parsed.get("merged", False)),
@@ -269,6 +269,7 @@ def decode_cursor(token: str, *, provider: str = "") -> PRSnapshot | None:
         checks_state=str(parsed.get("checks_state") or "").lower(),
         updated_at=str(parsed.get("updated_at") or ""),
         provider=provider,
+        observation=obs if isinstance(obs, dict) else None,
     )
 
 
@@ -346,6 +347,27 @@ def _matched_transitions(
         cur_mergeable == "MERGEABLE"
     ) and base_mergeable != "MERGEABLE":
         matched.append("mergeable")
+    if baseline is not None:
+        wc_wanted = (
+            _WATCH_CONTRACT_TRANSITIONS
+            if "any" in until_tokens
+            else tuple(t for t in _WATCH_CONTRACT_TRANSITIONS if t in until_tokens)
+        )
+        for fired in compute_transitions(Baseline.from_snapshot(baseline), current, wc_wanted):
+            if fired not in matched:
+                matched.append(fired)
+        if ("commented" in until_tokens or "any" in until_tokens) and (
+            isinstance(baseline.observation, dict) and isinstance(current.observation, dict)
+        ):
+            base_fp = baseline.observation.get("fingerprints")
+            cur_fp = current.observation.get("fingerprints")
+            if (
+                isinstance(base_fp, dict) and isinstance(cur_fp, dict)
+                and "comments" in base_fp and "comments" in cur_fp
+                and base_fp["comments"] != cur_fp["comments"]
+                and "commented" not in matched
+            ):
+                matched.append("commented")
     if "updated" in until_tokens and changed:
         matched.append("updated")
     if "any" in until_tokens and changed and not matched:
@@ -705,7 +727,8 @@ def run_wait(
                 status = status_override(repo, number)
                 snap = snapshot_from_status(status, provider=config.protocol)
             else:
-                daemon_cached = _try_daemon(
+                needs_obs = bool(until_tokens & _OBSERVATION_TRANSITIONS) or "any" in until_tokens
+                daemon_cached = None if needs_obs else _try_daemon(
                     watch_request,
                     "cached_snapshot",
                     {

@@ -344,10 +344,16 @@ def _resolve_merge_mode(
     """Resolve ``(auto, automerge_label)`` honoring human-merge and consent-label policy."""
     merge_actor = config.merge_actor.strip().lower()
     strategy = config.strategy.strip().lower()
-    if merge_actor == "human" or strategy in {"pr-human-merge", "human-merge", "human"}:
+    is_canonical_human_merge = (
+        config.pr_enabled is True
+        and not config.automerge_label
+        and not config.self_approve
+        and merge_actor != "submitter-direct"
+    )
+    if merge_actor == "human" or strategy in {"pr-human-merge", "human-merge", "human"} or is_canonical_human_merge:
         raise ValueError(
             f"repository {config.repo!r} merge policy requires a human merge actor "
-            "(merge_actor='human' / human-merge strategy); refusing automated standalone merge"
+            "(human-merge configuration); refusing automated standalone merge"
         )
     if (config.automerge_label or strategy in {"pr-consent", "consent"}) and (explicit_now or explicit_auto):
         flag = "--now" if explicit_now else "--auto"
@@ -541,6 +547,18 @@ def run_create(
                 if getattr(args, "new", False)
                 else resolve_active_tracked_pr_entry(cwd, project=project)
             )
+            if isinstance(tracked_entry, dict) and str(tracked_entry.get("state") or "open").lower() not in {"merged", "closed", "abandoned"}:
+                t_remote = str(tracked_entry.get("remote") or "").strip()
+                t_head_repo = str(tracked_entry.get("head_repo") or "").strip()
+                t_base_repo = str(tracked_entry.get("repo") or repo).strip()
+                if (t_remote and t_remote != "origin") or (
+                    t_head_repo and t_base_repo and t_head_repo.casefold() != t_base_repo.casefold()
+                ):
+                    raise ValueError(
+                        f"refusing standalone create for fork-headed tracked PR "
+                        f"(remote={t_remote!r}, head_repo={t_head_repo!r}); "
+                        "push directly to the fork remote or pass an explicit --worktrees-command"
+                    )
             tracked_branch = (
                 str(tracked_entry.get("branch") or "").strip()
                 if isinstance(tracked_entry, dict)

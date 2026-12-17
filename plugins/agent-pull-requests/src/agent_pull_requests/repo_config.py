@@ -65,6 +65,8 @@ class ResolvedRepoConfig:
     hold_labels: tuple[str, ...] = ()
     wip_title_prefixes: tuple[str, ...] = ()
     merge_actor: str = ""
+    self_approve: bool = False
+    pr_enabled: bool | None = None
     strategy: str = ""
     fork_enabled: bool = False
     required_body_sections: tuple[str, ...] = ()
@@ -904,6 +906,12 @@ def resolve_repo_config(
     raw_fork = merged_pr.get("fork")
     fork_enabled = bool(raw_fork.get("enabled", False)) if isinstance(raw_fork, dict) else bool(raw_fork)
     strategy = str(merged_pr.get("strategy") or "").strip()
+    pr_enabled: bool | None = (
+        bool(merged_pr.get("enabled", False)) or bool(merged_pr.get("required", False))
+        if ("enabled" in merged_pr or "required" in merged_pr)
+        else None
+    )
+    self_approve = bool(merged_pr.get("self_approve", False))
 
     return ResolvedRepoConfig(
         repo=effective_repo,
@@ -920,6 +928,8 @@ def resolve_repo_config(
         hold_labels=_as_str_tuple(merged_pr.get("hold_labels")),
         wip_title_prefixes=_as_str_tuple(merged_pr.get("wip_title_prefixes")),
         merge_actor=str(merged_pr.get("merge_actor") or "").strip(),
+        self_approve=self_approve,
+        pr_enabled=pr_enabled,
         strategy=strategy,
         fork_enabled=fork_enabled,
         required_body_sections=_as_str_tuple(merged_pr.get("required_body_sections")),
