@@ -165,8 +165,10 @@ def test_spoke_ws_snapshot_deltas_live_sse_two_writer_safety_and_shutdown() -> N
             # on both canonical singular /permission and plural /permissions routes.
             for perm_path in (
                 "/api/v1/live-sessions/live-1/permission",
+                "/api/v1/live-sessions/live-1/permission/",
                 "/api/v1/live-sessions/live-1/permissions",
                 "/api/v1/sessions/live-1/permission",
+                "/api/v1/sessions/live-1/permission/",
                 "/api/v1/sessions/live-1/permissions",
             ):
                 refused = client.post(

@@ -81,6 +81,14 @@ class FederationRpcRouter:
             connection.on_drop()
         return True
 
+    def _signal_queue_close(self, queue: asyncio.Queue[dict[str, Any] | None]) -> None:
+        while queue.full():
+            try:
+                queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+        queue.put_nowait(None)
+
     def invalidate_stale_epoch(self, spoke_id: str, new_epoch: str) -> bool:
         """Drop any active RPC link and pending RPCs bound to an older epoch."""
         current = self._connections.get(spoke_id)
@@ -90,20 +98,20 @@ class FederationRpcRouter:
         sse_entry = self._sse_queues.get(spoke_id)
         if sse_entry is not None and sse_entry[0] != new_epoch:
             self._sse_queues.pop(spoke_id, None)
-            sse_entry[1].put_nowait(None)
+            self._signal_queue_close(sse_entry[1])
         self._fail_pending_for_spoke(
             spoke_id, f"Spoke {spoke_id!r} replaced epoch {current.epoch} with {new_epoch}"
         )
         return True
 
     def open_sse_command_channel(
-        self, spoke_id: str, epoch: str
+        self, spoke_id: str, epoch: str, *, maxsize: int = 64
     ) -> tuple[SpokeConnection, asyncio.Queue[dict[str, Any] | None]]:
-        """Open an SSE fallback command channel and register it as the spoke's RPC link."""
-        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        """Open a bounded SSE fallback command channel and register it as the spoke's RPC link."""
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=maxsize)
         previous = self._sse_queues.get(spoke_id)
         if previous is not None:
-            previous[1].put_nowait(None)
+            self._signal_queue_close(previous[1])
         self._sse_queues[spoke_id] = (epoch, queue)
 
         async def _enqueue(frame: dict[str, Any]) -> None:
@@ -111,6 +119,11 @@ class FederationRpcRouter:
 
         conn = self.register_connection(spoke_id, epoch, _enqueue)
         return conn, queue
+
+    def is_pending_rpc(self, rpc_id: str) -> bool:
+        """True when *rpc_id* still has an active awaiting caller (not timed out)."""
+        entry = self._pending.get(rpc_id)
+        return entry is not None and not entry[1].done()
 
     def close_sse_command_channel(
         self,
@@ -207,7 +220,7 @@ class FederationRpcRouter:
     def shutdown(self) -> None:
         """Fail all in-flight RPCs and close SSE fallback queues on hub shutdown."""
         for _epoch, queue in list(self._sse_queues.values()):
-            queue.put_nowait(None)
+            self._signal_queue_close(queue)
         self._sse_queues.clear()
         for spoke_id in list(self._connections):
             self._fail_pending_for_spoke(spoke_id, "Federation hub shutting down")

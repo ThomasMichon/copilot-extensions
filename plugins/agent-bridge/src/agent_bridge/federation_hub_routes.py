@@ -647,6 +647,9 @@ async def proxy_session_subroute(
     session_id: str, subpath: str, request: Request, spoke_id: str | None = None
 ) -> Response:
     _require_caller_auth(request)
+    normalized = subpath.strip("/")
+    if normalized in {"permission", "permissions"}:
+        return await answer_permission(session_id, request, spoke_id=spoke_id)
     owner = spoke_id or _hub_store(request.app).resolve_spoke_for_session(session_id)
     if owner is None:
         raise HTTPException(status_code=404, detail="Session not found")
@@ -655,7 +658,7 @@ async def proxy_session_subroute(
         request,
         owner,
         request.method,
-        f"/api/v1/sessions/{session_id}/{subpath}",
+        f"/api/v1/sessions/{session_id}/{normalized}",
         query=_forward_query(request),
         body=body,
     )
@@ -686,6 +689,9 @@ async def proxy_live_session_subroute(
     session_id: str, subpath: str, request: Request, spoke_id: str | None = None
 ) -> Response:
     _require_caller_auth(request)
+    normalized = subpath.strip("/")
+    if normalized in {"permission", "permissions"}:
+        raise HTTPException(status_code=409, detail=_READONLY_PERMISSION_DETAIL)
     owner = spoke_id or _hub_store(request.app).resolve_spoke_for_live_session(session_id)
     if owner is None:
         raise HTTPException(status_code=404, detail="Live session not found")
@@ -694,7 +700,7 @@ async def proxy_live_session_subroute(
         request,
         owner,
         request.method,
-        f"/api/v1/live-sessions/{session_id}/{subpath}",
+        f"/api/v1/live-sessions/{session_id}/{normalized}",
         query=_forward_query(request),
         body=body,
     )

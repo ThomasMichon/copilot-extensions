@@ -245,6 +245,9 @@ async def spoke_http_commands(
                     continue
                 if item is None:
                     return
+                rpc_id = item.get("rpc_id")
+                if isinstance(rpc_id, str) and not rpc.is_pending_rpc(rpc_id):
+                    continue
                 yield f"event: rpc_request\ndata: {json.dumps(item, separators=(',', ':'))}\n\n"
         finally:
             rpc.close_sse_command_channel(spoke_id, connection=conn, queue=queue)
