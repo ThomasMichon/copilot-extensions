@@ -3,7 +3,7 @@
 - **Subject:** Portable credential lifecycle and authentication transaction authority
 - **Scope:** leaf (cross-cutting service)
 - **Status:** Active
-- **Last revised:** 2026-11-15
+- **Last revised:** 2026-12-16
 - **Reality docs:** [agent-vault](../../plugins/agent-vault/README.md),
   [credential relay](../../libs/credential-relay/README.md)
 
@@ -152,6 +152,23 @@ artifacts across authorized machines. Transport never acquires credential
 lifecycle authority, unlock material or the right to merge conflicting Vault
 state. Reusing that provider for health or preferences does not disclose
 credentials or make those capabilities depend on Vault availability.
+
+### footprint-registry-and-multi-repo-scope
+
+Vault resolves registered repositories from the active suite footprint registry
+rather than retired legacy roots, and scopes commands cleanly by command class:
+
+- **Aggregate fleet/cache commands** (cache population, status, inspection,
+  verification, diagnostics, and context inspection) scope narrowly when invoked
+  inside a repository checkout, via a project-scoped wrapper (`<repo> vault`),
+  or with an explicit project selector, and otherwise sweep all opted-in
+  registered repositories (with an explicit all-projects override when invoked
+  from inside a checkout). Multi-repo sweeps resolve each repository's declared
+  targets against its own root and group execution by backing vault so each
+  distinct store unlocks at most once.
+- **Single-entry and mutating commands** require one unambiguous vault context
+  and fail closed when invoked outside a repository with multiple opted-in
+  repositories unless an explicit project or wrapper selects one.
 
 ## Behaviors
 

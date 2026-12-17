@@ -17,17 +17,38 @@ description: >-
 # Performing Machine Maintenance
 
 Use this workflow when work belongs on a machine that cannot currently be
-reached through its declared SSH transports. It has two entry points:
+reached through its declared SSH transports, or when fleet agents stage
+mechanical host maintenance (diagnostics, one-time repairs, worktree/footprint
+doctoring, local config fixes) for later execution on a target machine.
 
-- **Source-side handoff:** a remote deployment or update cannot reach the
-  target, so the work must become durable.
-- **Target-side drain:** a session is running on the target and can perform its
-  queued maintenance.
+It supports two complementary lanes:
 
-The issue tracker records the obligation. This plugin or another declared
-auto-update system owns repeatable state. The
+1. **Carrier-backed mechanical maintenance queue (`agent-machines maintain` /
+   `<repo> machines maintain`, when adopted):** for mechanical host tasks
+   queued per machine on a configured synchronization carrier (such as
+   OneDrive). Each task is a self-contained, write-once bundle (script +
+   supporting files + an integrity manifest committed last) paired with a
+   write-once outcome receipt checked before execution and flushed before
+   clearing the pending entry. Agents author and enqueue tasks and confirm
+   outcomes from receipts later without copy-pasting scripts.
+   - **Boundary:** Mechanical maintenance handles host/footprint diagnostics
+     and local repairs — not Git commits or pull requests, which stay with
+     repository agents and reviewed PR sweeps. Never place secrets, tokens, or
+     credentials in queued bundles, logs, or receipts.
+   - **Operator authority & console execution:** Do **not** reject an
+     operator's request for an agent to run `maintain` when the operator has
+     granted authority for the maintenance action. At the same time, note that
+     the **operator running `maintain` directly in an interactive console is
+     the most reliable way** to ensure UAC elevation prompts, interactive vault
+     unlocks, and other console/interactive elements are handled cleanly.
+2. **Issue-backed declarative maintenance (below):** for durable,
+   repository-tracked obligations on unreachable machines whose repeatable
+   state belongs in requirement packages or a declared auto-update owner.
+
+The issue tracker records durable repository obligations. This plugin or
+another declared auto-update system owns repeatable state. The
 `agent-dispatch:agent-dispatch` workflow may own the execution claim. Do not
-invent a second queue or execute issue prose as a script.
+invent ad-hoc competing queues or execute arbitrary issue prose as a script.
 
 ## Required queue locator
 
