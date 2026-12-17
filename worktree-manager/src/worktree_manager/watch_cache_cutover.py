@@ -24,7 +24,6 @@ import json
 import logging
 import os
 import shlex
-import signal
 import subprocess
 import sys
 import time
@@ -34,6 +33,7 @@ from typing import Any
 
 from agent_procutil import no_window_kwargs, spawn_daemon
 from agent_procutil.daemon_instances import DaemonInstanceSpec
+from zdd import diagnostics
 
 from . import mux_daemon_process
 from .mux_file_lock import _try_lock_file_once, _unlock_file
@@ -41,12 +41,17 @@ from .mux_file_lock import _try_lock_file_once, _unlock_file
 logger = logging.getLogger(__name__)
 
 _WIN_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-_WIN_PROCESS_TERMINATE = 0x0001
 _WIN_STILL_ACTIVE = 259
 _WIN_ERROR_INVALID_PARAMETER = 87
 
 DEFAULT_UPGRADE_CHECK_INTERVAL_S = 15.0
+DEFAULT_READY_TIMEOUT_S = 5.0
+DEFAULT_READY_POLL_S = 0.1
 _WATCH_CACHE_STATE_DIRNAME = "watch-cache"
+
+
+class WatchCacheCutoverError(RuntimeError):
+    """Raised when spawning or confirming a replacement ``watch-cache`` fails."""
 
 
 def watch_cache_key(project: str, out_path: Path | None) -> str:
@@ -99,29 +104,38 @@ def pid_is_alive(pid: int) -> bool:
         return False
 
 
-def _terminate_pid(pid: int) -> bool:
-    """Terminate a confirmed stale ``watch-cache`` PID without touching unrelated processes."""
+def process_birth_identity(pid: int) -> str | None:
+    """Return an OS process-birth token for *pid*, or ``None`` if unavailable."""
+    if type(pid) is not int or pid <= 0:
+        return None
+    try:
+        birth = diagnostics.process_start_time(pid)
+    except Exception:  # noqa: BLE001
+        return None
+    return str(birth) if isinstance(birth, str) and birth.strip() else None
+
+
+def _terminate_pid_if_identity(
+    pid: int,
+    *,
+    expected_start_time: str | None,
+    start_time_fn: Callable[[int], str | None] = process_birth_identity,
+) -> bool:
+    """Terminate *pid* only when its live OS birth identity matches *expected_start_time*."""
     if type(pid) is not int or pid <= 0 or pid == os.getpid():
         return False
-    if sys.platform == "win32":
-        try:
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            handle = kernel32.OpenProcess(_WIN_PROCESS_TERMINATE, False, int(pid))
-            if not handle:
-                return ctypes.get_last_error() == _WIN_ERROR_INVALID_PARAMETER
-            try:
-                return bool(kernel32.TerminateProcess(handle, 0))
-            finally:
-                kernel32.CloseHandle(handle)
-        except Exception:
-            return False
-    try:
-        os.kill(pid, signal.SIGTERM)
-        return True
-    except ProcessLookupError:
-        return True
-    except OSError:
+    if not expected_start_time or not expected_start_time.strip():
         return False
+    live_birth = start_time_fn(pid)
+    if live_birth is None or live_birth != expected_start_time:
+        return False
+    try:
+        result = diagnostics.terminate_pid_if_identity(pid, expected_start_time, exit_timeout=5.0)
+    except Exception:  # noqa: BLE001
+        return False
+    return all(
+        result.get(key) is True for key in ("killed", "identity_verified", "exit_confirmed")
+    )
 
 
 def read_watch_cache_marker(root: Path, key: str) -> dict[str, Any] | None:
@@ -140,13 +154,23 @@ def record_watch_cache_marker(
     pid: int,
     version: str,
     watch_args: Sequence[str],
+    start_time: str | None = None,
+    ready: bool = True,
 ) -> None:
     path = marker_path(root, key)
+    resolved_root = mux_daemon_process.selected_root(root)
+    birth = start_time if start_time is not None else process_birth_identity(pid)
+    if not birth:
+        return
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "pid": int(pid),
+            "start_time": str(birth),
             "version": str(version),
+            "root": str(resolved_root),
+            "key": str(key),
+            "ready": bool(ready),
             "args": list(watch_args),
             "recorded_at": time.time(),
         }
@@ -155,6 +179,87 @@ def record_watch_cache_marker(
         os.replace(tmp, path)
     except OSError:
         return
+
+
+def _marker_is_live_owner(
+    marker: Mapping[str, Any] | None,
+    *,
+    root: Path,
+    key: str,
+    expected_version: str | None = None,
+    exclude_pid: int | None = None,
+    is_alive_fn: Callable[[int], bool] = pid_is_alive,
+    start_time_fn: Callable[[int], str | None] = process_birth_identity,
+) -> tuple[int, str, str] | None:
+    """Validate that *marker* represents a ready, live watcher owning *(root, key)*."""
+    if marker is None or marker.get("ready") is not True:
+        return None
+    pid = marker.get("pid")
+    version = marker.get("version")
+    recorded_birth = marker.get("start_time")
+    recorded_root = marker.get("root")
+    recorded_key = marker.get("key")
+    if (
+        type(pid) is not int
+        or pid <= 0
+        or (exclude_pid is not None and pid == exclude_pid)
+        or not isinstance(version, str)
+        or not version
+        or not isinstance(recorded_birth, str)
+        or not recorded_birth
+        or not isinstance(recorded_root, str)
+        or recorded_key != key
+    ):
+        return None
+    resolved_root = mux_daemon_process.selected_root(root)
+    if os.path.normcase(os.path.abspath(recorded_root)) != os.path.normcase(str(resolved_root)):
+        return None
+    if expected_version is not None and version != expected_version:
+        return None
+    if not is_alive_fn(pid):
+        return None
+    live_birth = start_time_fn(pid)
+    if live_birth is None or live_birth != recorded_birth:
+        return None
+    return pid, version, recorded_birth
+
+
+def wait_for_child_ready(
+    root: Path,
+    key: str,
+    *,
+    expected_pid: int,
+    expected_version: str,
+    expected_start_time: str,
+    timeout_s: float = DEFAULT_READY_TIMEOUT_S,
+    poll_s: float = DEFAULT_READY_POLL_S,
+    is_alive_fn: Callable[[int], bool] = pid_is_alive,
+    start_time_fn: Callable[[int], str | None] = process_birth_identity,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> bool:
+    """Wait until the spawned child publishes a ready marker matching its exact birth identity."""
+    deadline = time.monotonic() + max(0.05, float(timeout_s))
+    step = max(0.01, float(poll_s))
+    while True:
+        if not is_alive_fn(expected_pid):
+            return False
+        live_birth = start_time_fn(expected_pid)
+        if live_birth is None or live_birth != expected_start_time:
+            return False
+        owner = _marker_is_live_owner(
+            read_watch_cache_marker(root, key),
+            root=root,
+            key=key,
+            expected_version=expected_version,
+            is_alive_fn=is_alive_fn,
+            start_time_fn=start_time_fn,
+        )
+        if owner is not None and owner[0] == expected_pid and owner[2] == expected_start_time:
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        sleep_fn(min(step, remaining))
 
 
 def build_watch_cache_args(
@@ -304,9 +409,21 @@ def extract_slot_version_from_cmdline(cmdline: str, *, root: Path) -> str | None
     return None
 
 
-def _list_watch_cache_processes() -> list[tuple[int, str]]:
-    """Return ``(pid, cmdline)`` pairs for live Python processes running ``watch-cache``."""
-    results: list[tuple[int, str]] = []
+def _resolve_out_path(out_path: Path | None, *, cwd: Path | None) -> tuple[Path | None, bool]:
+    """Resolve *out_path* to an absolute path using *cwd*; returns ``(path, resolvable)``."""
+    if out_path is None:
+        return None, True
+    expanded = out_path.expanduser()
+    if expanded.is_absolute():
+        return expanded.resolve(), True
+    if cwd is None:
+        return None, False
+    return (cwd / expanded).resolve(), True
+
+
+def _list_watch_cache_processes() -> list[tuple[int, str, str | None, Path | None]]:
+    """Return ``(pid, cmdline, start_time, cwd)`` tuples for live ``watch-cache`` processes."""
+    results: list[tuple[int, str, str | None, Path | None]] = []
     if sys.platform == "win32":
         script = (
             "Get-CimInstance Win32_Process | "
@@ -332,7 +449,8 @@ def _list_watch_cache_processes() -> list[tuple[int, str]]:
         items = [parsed] if isinstance(parsed, dict) else (parsed if isinstance(parsed, list) else [])
         for item in items:
             if isinstance(item, dict) and type(item.get("pid")) is int and isinstance(item.get("cmd"), str):
-                results.append((item["pid"], item["cmd"]))
+                pid = item["pid"]
+                results.append((pid, item["cmd"], process_birth_identity(pid), None))
         return results
 
     proc_root = Path("/proc")
@@ -349,7 +467,12 @@ def _list_watch_cache_processes() -> list[tuple[int, str]]:
                 continue
             cmdline = " ".join(shlex.quote(p) for p in parts)
             if "worktree_manager" in cmdline and "watch-cache" in cmdline:
-                results.append((int(entry.name), cmdline))
+                pid = int(entry.name)
+                try:
+                    proc_cwd: Path | None = (entry / "cwd").resolve(strict=True)
+                except OSError:
+                    proc_cwd = None
+                results.append((pid, cmdline, process_birth_identity(pid), proc_cwd))
         return results
 
     try:
@@ -365,7 +488,8 @@ def _list_watch_cache_processes() -> list[tuple[int, str]]:
             continue
         pid_s, _, cmd = stripped.partition(" ")
         if pid_s.isdigit() and cmd.strip():
-            results.append((int(pid_s), cmd.strip()))
+            pid = int(pid_s)
+            results.append((pid, cmd.strip(), process_birth_identity(pid), None))
     return results
 
 
@@ -445,71 +569,97 @@ def maybe_cutover_self(
     version_reader: Callable[[Path], str | None] | None = None,
     spawner: Callable[[Path, Path, Sequence[str]], int | None] | None = None,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
+    start_time_fn: Callable[[int], str | None] = process_birth_identity,
+    ready_waiter: Callable[..., bool] | None = None,
+    ready_timeout_s: float = DEFAULT_READY_TIMEOUT_S,
     my_pid: int | None = None,
 ) -> dict[str, Any] | None:
     """Check if a newer runtime version is selected (or already active) and hand off cleanly.
 
-    Returns a cutover outcome dict when this process should exit cleanly, or ``None``
-    when this process should keep running.
+    Returns a cutover outcome dict when this process should exit cleanly, ``None``
+    when no upgrade is pending (or another cutover holds the lock), and raises
+    :class:`WatchCacheCutoverError` on spawn or startup-acknowledgement failure so
+    the caller backs off instead of retrying every tick or retiring prematurely.
     """
     from .self_install import current_version
 
     self_pid = os.getpid() if my_pid is None else my_pid
-    key = watch_cache_key(project, out_path)
+    resolved_root = mux_daemon_process.selected_root(root)
+    resolved_out = out_path.expanduser().resolve() if out_path is not None else None
+    key = watch_cache_key(project, resolved_out)
     read_ver = version_reader if version_reader is not None else current_version
-    selected = read_ver(root)
+    selected = read_ver(resolved_root)
 
-    # First check if a live replacement on the selected version already superseded us.
-    marker = read_watch_cache_marker(root, key)
-    if (
-        marker is not None
-        and type(marker.get("pid")) is int
-        and marker["pid"] != self_pid
-        and isinstance(marker.get("version"), str)
-        and marker["version"] != running_version
-        and (selected is None or marker["version"] == selected)
-        and is_alive_fn(marker["pid"])
-    ):
+    # Yield immediately if a verified ready replacement on the selected version already superseded us.
+    live_owner = _marker_is_live_owner(
+        read_watch_cache_marker(resolved_root, key),
+        root=resolved_root,
+        key=key,
+        expected_version=selected if selected and selected != running_version else None,
+        exclude_pid=self_pid,
+        is_alive_fn=is_alive_fn,
+        start_time_fn=start_time_fn,
+    )
+    if live_owner is not None and live_owner[1] != running_version:
         return {
             "action": "superseded",
             "from_version": running_version,
-            "to_version": marker["version"],
-            "replacement_pid": marker["pid"],
+            "to_version": live_owner[1],
+            "replacement_pid": live_owner[0],
         }
 
     if not selected or selected == running_version:
         return None
 
-    target_slot = root / "versions" / selected
+    target_slot = resolved_root / "versions" / selected
     spawn_fn = (
         spawner
         if spawner is not None
         else (lambda r, s, a: spawn_watch_cache_slot(root=r, slot=s, watch_args=a))
     )
+    wait_fn = ready_waiter if ready_waiter is not None else wait_for_child_ready
 
     def _do_handoff() -> dict[str, Any] | None:
-        fresh_marker = read_watch_cache_marker(root, key)
-        if (
-            fresh_marker is not None
-            and type(fresh_marker.get("pid")) is int
-            and fresh_marker["pid"] != self_pid
-            and fresh_marker.get("version") == selected
-            and is_alive_fn(fresh_marker["pid"])
-        ):
+        fresh_owner = _marker_is_live_owner(
+            read_watch_cache_marker(resolved_root, key),
+            root=resolved_root,
+            key=key,
+            expected_version=selected,
+            exclude_pid=self_pid,
+            is_alive_fn=is_alive_fn,
+            start_time_fn=start_time_fn,
+        )
+        if fresh_owner is not None:
             return {
                 "action": "superseded",
                 "from_version": running_version,
                 "to_version": selected,
-                "replacement_pid": fresh_marker["pid"],
+                "replacement_pid": fresh_owner[0],
             }
         try:
-            new_pid = spawn_fn(root, target_slot, watch_args)
+            new_pid = spawn_fn(resolved_root, target_slot, watch_args)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("watch-cache self-cutover to %s failed: %s", selected, exc)
-            return None
+            raise WatchCacheCutoverError(f"watch-cache spawn for {selected} failed: {exc}") from exc
         if type(new_pid) is not int or new_pid <= 0 or not is_alive_fn(new_pid):
-            return None
-        record_watch_cache_marker(root, key, pid=new_pid, version=selected, watch_args=watch_args)
+            raise WatchCacheCutoverError(f"watch-cache replacement for {selected} did not stay alive")
+        child_birth = start_time_fn(new_pid)
+        if not child_birth:
+            raise WatchCacheCutoverError(f"could not capture birth identity for replacement pid {new_pid}")
+        ready = wait_fn(
+            resolved_root,
+            key,
+            expected_pid=new_pid,
+            expected_version=selected,
+            expected_start_time=child_birth,
+            timeout_s=ready_timeout_s,
+            is_alive_fn=is_alive_fn,
+            start_time_fn=start_time_fn,
+        )
+        if not ready:
+            _terminate_pid_if_identity(new_pid, expected_start_time=child_birth, start_time_fn=start_time_fn)
+            raise WatchCacheCutoverError(
+                f"watch-cache replacement pid {new_pid} for {selected} did not publish ready acknowledgement"
+            )
         return {
             "action": "cutover",
             "from_version": running_version,
@@ -517,17 +667,20 @@ def maybe_cutover_self(
             "replacement_pid": new_pid,
         }
 
-    return _with_cutover_lock(root, key, _do_handoff)
+    return _with_cutover_lock(resolved_root, key, _do_handoff)
 
 
 def cutover_watch_caches_after_update(
     *,
     root: Path,
     slot: Path,
-    process_lister: Callable[[], list[tuple[int, str]]] | None = None,
+    process_lister: Callable[[], Sequence[tuple[int, str] | tuple[int, str, str | None, Path | None]]] | None = None,
     spawner: Callable[[Path, Path, Sequence[str]], int | None] | None = None,
-    terminator: Callable[[int], bool] | None = None,
+    terminator: Callable[[int, str | None], bool] | None = None,
     is_alive_fn: Callable[[int], bool] = pid_is_alive,
+    start_time_fn: Callable[[int], str | None] = process_birth_identity,
+    ready_waiter: Callable[..., bool] | None = None,
+    ready_timeout_s: float = DEFAULT_READY_TIMEOUT_S,
 ) -> dict[str, Any]:
     """Restart any running ``watch-cache`` processes pinned to older slots under *root*."""
     resolved_root = mux_daemon_process.selected_root(root)
@@ -545,12 +698,24 @@ def cutover_watch_caches_after_update(
         if spawner is not None
         else (lambda r, s, a: spawn_watch_cache_slot(root=r, slot=s, watch_args=a))
     )
-    term_fn = terminator if terminator is not None else _terminate_pid
+    term_fn = (
+        terminator
+        if terminator is not None
+        else (lambda pid, birth: _terminate_pid_if_identity(pid, expected_start_time=birth, start_time_fn=start_time_fn))
+    )
+    wait_fn = ready_waiter if ready_waiter is not None else wait_for_child_ready
 
     stale_groups: dict[str, dict[str, Any]] = {}
-    live_on_target: dict[str, int] = {}
+    live_on_target: dict[str, tuple[int, str | None]] = {}
+    skipped_unresolvable: list[dict[str, Any]] = []
 
-    for pid, cmdline in lister():
+    for entry in lister():
+        if len(entry) == 2:
+            pid, cmdline = entry
+            proc_birth = start_time_fn(pid)
+            proc_cwd: Path | None = None
+        else:
+            pid, cmdline, proc_birth, proc_cwd = entry
         if pid == os.getpid():
             continue
         proc_ver = extract_slot_version_from_cmdline(cmdline, root=resolved_root)
@@ -559,26 +724,48 @@ def cutover_watch_caches_after_update(
         parsed = parse_watch_cache_cmdline(cmdline)
         if parsed is None:
             continue
-        project, out_path, watch_args = parsed
-        key = watch_cache_key(project, out_path)
+        project, raw_out, raw_args = parsed
+        resolved_out, resolvable = _resolve_out_path(raw_out, cwd=proc_cwd)
+        if not resolvable:
+            skipped_unresolvable.append({"pid": pid, "project": project, "reason": "unresolvable-relative-out"})
+            continue
+        if resolved_out is not None and raw_out is not None and resolved_out != raw_out:
+            # Replace the relative --out argument with its resolved absolute path.
+            watch_args: list[str] = []
+            idx = 0
+            while idx < len(raw_args):
+                if raw_args[idx] == "--out" and idx + 1 < len(raw_args):
+                    watch_args.extend(["--out", str(resolved_out)])
+                    idx += 2
+                else:
+                    watch_args.append(raw_args[idx])
+                    idx += 1
+        else:
+            watch_args = list(raw_args)
+        key = watch_cache_key(project, resolved_out)
         if proc_ver == target_version:
-            live_on_target[key] = pid
+            live_on_target[key] = (pid, proc_birth)
             continue
         grp = stale_groups.setdefault(
             key,
             {
                 "project": project,
-                "out_path": out_path,
+                "out_path": resolved_out,
                 "watch_args": watch_args,
-                "stale_pids": [],
+                "stale_procs": [],
                 "from_versions": set(),
             },
         )
-        grp["stale_pids"].append(pid)
+        grp["stale_procs"].append((pid, proc_birth))
         grp["from_versions"].add(proc_ver)
 
     if not stale_groups:
-        return {"outcome": "noop", "reason": "no-stale-watch-cache", "cutovers": []}
+        return {
+            "outcome": "noop",
+            "reason": "no-stale-watch-cache",
+            "cutovers": [],
+            **({"skipped": skipped_unresolvable} if skipped_unresolvable else {}),
+        }
 
     cutovers: list[dict[str, Any]] = []
     for key, grp in stale_groups.items():
@@ -586,20 +773,27 @@ def cutover_watch_caches_after_update(
             k: str = key,
             g: Mapping[str, Any] = grp,
         ) -> dict[str, Any]:
-            replacement_pid = live_on_target.get(k)
-            if replacement_pid is None or not is_alive_fn(replacement_pid):
-                marker = read_watch_cache_marker(resolved_root, k)
-                if (
-                    marker is not None
-                    and type(marker.get("pid")) is int
-                    and marker.get("version") == target_version
-                    and is_alive_fn(marker["pid"])
-                ):
-                    replacement_pid = marker["pid"]
+            replacement_pid: int | None = None
+            census = live_on_target.get(k)
+            if census is not None:
+                c_pid, c_birth = census
+                if c_birth and is_alive_fn(c_pid) and start_time_fn(c_pid) == c_birth:
+                    replacement_pid = c_pid
+            if replacement_pid is None:
+                owner = _marker_is_live_owner(
+                    read_watch_cache_marker(resolved_root, k),
+                    root=resolved_root,
+                    key=k,
+                    expected_version=target_version,
+                    is_alive_fn=is_alive_fn,
+                    start_time_fn=start_time_fn,
+                )
+                if owner is not None:
+                    replacement_pid = owner[0]
             spawned = False
             if replacement_pid is None:
                 try:
-                    replacement_pid = spawn_fn(resolved_root, slot, g["watch_args"])
+                    candidate_pid = spawn_fn(resolved_root, slot, g["watch_args"])
                 except Exception as exc:  # noqa: BLE001
                     return {
                         "project": g["project"],
@@ -607,20 +801,48 @@ def cutover_watch_caches_after_update(
                         "reason": f"{type(exc).__name__}: {exc}",
                         "retired_pids": [],
                     }
-                if type(replacement_pid) is not int or replacement_pid <= 0 or not is_alive_fn(replacement_pid):
+                if type(candidate_pid) is not int or candidate_pid <= 0 or not is_alive_fn(candidate_pid):
                     return {
                         "project": g["project"],
                         "action": "error",
                         "reason": "replacement-not-live",
                         "retired_pids": [],
                     }
-                spawned = True
-                record_watch_cache_marker(
-                    resolved_root, k, pid=replacement_pid, version=target_version, watch_args=g["watch_args"],
+                child_birth = start_time_fn(candidate_pid)
+                if not child_birth:
+                    return {
+                        "project": g["project"],
+                        "action": "error",
+                        "reason": "replacement-identity-unavailable",
+                        "retired_pids": [],
+                    }
+                ready = wait_fn(
+                    resolved_root,
+                    k,
+                    expected_pid=candidate_pid,
+                    expected_version=target_version,
+                    expected_start_time=child_birth,
+                    timeout_s=ready_timeout_s,
+                    is_alive_fn=is_alive_fn,
+                    start_time_fn=start_time_fn,
                 )
+                if not ready:
+                    term_fn(candidate_pid, child_birth)
+                    return {
+                        "project": g["project"],
+                        "action": "error",
+                        "reason": "replacement-startup-unconfirmed",
+                        "retired_pids": [],
+                    }
+                replacement_pid = candidate_pid
+                spawned = True
             retired: list[int] = []
-            for old_pid in sorted(set(g["stale_pids"]), reverse=True):
-                if old_pid != replacement_pid and term_fn(old_pid):
+            seen_pids: set[int] = set()
+            for old_pid, old_birth in sorted(g["stale_procs"], key=lambda pair: pair[0], reverse=True):
+                if old_pid in seen_pids or old_pid == replacement_pid:
+                    continue
+                seen_pids.add(old_pid)
+                if old_birth and term_fn(old_pid, old_birth):
                     retired.append(old_pid)
             return {
                 "project": g["project"],
@@ -641,4 +863,5 @@ def cutover_watch_caches_after_update(
         "outcome": "partial" if any_err else "cutover",
         "target_version": target_version,
         "cutovers": cutovers,
+        **({"skipped": skipped_unresolvable} if skipped_unresolvable else {}),
     }

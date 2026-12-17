@@ -109,16 +109,17 @@ def main(argv: list[str] | None = None) -> int:
         and isinstance(outcome, dict) and outcome.get("ok") is True
         or result["action"] == "noop" and result.get("reason") == "already-active-version"
     )
-    if serving:
-        # Only once this footprint's daemon serves, so the profile is never left without one.
-        result = {**result, "footprint_handoff": _retire_outgoing_footprint(root)}
-    if result["action"] not in ("error", "refused"):
-        result = {**result, "watch_cache_cutover": _cutover_watch_caches(root, slot)}
-    print(json.dumps({**result, "runtime_generation": slot.name}), flush=True)
-    return int(
+    activation_failed = (
         result["action"] in ("error", "refused")
         or (isinstance(outcome, dict) and outcome.get("ok") is False)
     )
+    if serving:
+        # Only once this footprint's daemon serves, so the profile is never left without one.
+        result = {**result, "footprint_handoff": _retire_outgoing_footprint(root)}
+    if not activation_failed:
+        result = {**result, "watch_cache_cutover": _cutover_watch_caches(root, slot)}
+    print(json.dumps({**result, "runtime_generation": slot.name}), flush=True)
+    return int(activation_failed)
 
 
 if __name__ == "__main__":

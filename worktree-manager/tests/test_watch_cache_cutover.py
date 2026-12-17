@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import os
+import sys
 from pathlib import Path
 from typing import Any
 
-from worktree_manager import terminal_bridge_cache, watch_cache_cutover
+import pytest
+
+from worktree_manager import bootstrap_activation, mux_daemon_cutover, terminal_bridge_cache, watch_cache_cutover
 
 
 def test_parse_watch_cache_cmdline_preserves_flags_and_skips_once() -> None:
@@ -34,30 +38,37 @@ def test_parse_watch_cache_cmdline_preserves_flags_and_skips_once() -> None:
     assert watch_cache_cutover.parse_watch_cache_cmdline("python -m worktree_manager mux-daemon run") is None
 
 
-def test_extract_slot_version_from_cmdline_handles_win_extended_paths(tmp_path: Path) -> None:
+def test_extract_slot_version_from_cmdline_native_and_win_extended_paths(tmp_path: Path) -> None:
     root = tmp_path / ".worktree-manager"
     old_slot = root / "versions" / "0.16.22-dev1+repair.abc123"
     launcher = old_slot / ".runtime-bootstrap" / "runtime_launcher.py"
-    cmdline = (
-        f'"\\\\?\\{launcher}" -m worktree_manager terminal watch-cache --project demo'
-    )
+    prefix = "\\\\?\\" if os.name == "nt" else ""
+    cmdline = f'"{prefix}{launcher}" -m worktree_manager terminal watch-cache --project demo'
     assert watch_cache_cutover.extract_slot_version_from_cmdline(cmdline, root=root) == "0.16.22-dev1+repair.abc123"
 
     other_root = tmp_path / ".other-root"
     assert watch_cache_cutover.extract_slot_version_from_cmdline(cmdline, root=other_root) is None
 
 
-def test_maybe_cutover_self_spawns_replacement_and_exits_once(tmp_path: Path) -> None:
+def test_maybe_cutover_self_waits_for_ready_ack_and_validates_owner_identity(tmp_path: Path) -> None:
     root = tmp_path / ".worktree-manager"
     spawned: list[tuple[Path, Path, list[str]]] = []
     alive: set[int] = {9001}
+    births: dict[int, str] = {9001: "birth-9001"}
+    watch_args = ["--project", "demo-project", "--auto-open", "--include-remote"]
+    key = watch_cache_cutover.watch_cache_key("demo-project", None)
 
     def _spawner(r: Path, slot: Path, args: Any) -> int:
         spawned.append((r, slot, list(args)))
         alive.add(9002)
+        births[9002] = "birth-9002"
+        # Child publishes ready marker with its own birth identity.
+        watch_cache_cutover.record_watch_cache_marker(
+            r, key, pid=9002, version=slot.name, watch_args=list(args),
+            start_time="birth-9002", ready=True,
+        )
         return 9002
 
-    watch_args = ["--project", "demo-project", "--auto-open", "--include-remote"]
     # Same version -> no-op.
     assert (
         watch_cache_cutover.maybe_cutover_self(
@@ -69,13 +80,14 @@ def test_maybe_cutover_self_spawns_replacement_and_exits_once(tmp_path: Path) ->
             version_reader=lambda _r: "0.18.1-dev1",
             spawner=_spawner,
             is_alive_fn=lambda pid: pid in alive,
+            start_time_fn=lambda pid: births.get(pid),
             my_pid=9001,
         )
         is None
     )
     assert spawned == []
 
-    # Upgraded version -> spawns ONE replacement and records marker.
+    # Upgraded version -> spawns ONE replacement, confirms child ready marker, and returns cutover.
     res = watch_cache_cutover.maybe_cutover_self(
         root=root,
         running_version="0.18.1-dev1",
@@ -85,6 +97,8 @@ def test_maybe_cutover_self_spawns_replacement_and_exits_once(tmp_path: Path) ->
         version_reader=lambda _r: "0.18.2-dev1",
         spawner=_spawner,
         is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
+        ready_timeout_s=0.5,
         my_pid=9001,
     )
     assert res == {
@@ -96,7 +110,7 @@ def test_maybe_cutover_self_spawns_replacement_and_exits_once(tmp_path: Path) ->
     assert len(spawned) == 1
     assert spawned[0][1] == root / "versions" / "0.18.2-dev1"
 
-    # A second stale process seeing the live replacement marker yields without spawning a duplicate.
+    # Second stale process seeing the verified live marker yields without spawning a duplicate.
     res2 = watch_cache_cutover.maybe_cutover_self(
         root=root,
         running_version="0.18.1-dev1",
@@ -106,6 +120,7 @@ def test_maybe_cutover_self_spawns_replacement_and_exits_once(tmp_path: Path) ->
         version_reader=lambda _r: "0.18.2-dev1",
         spawner=_spawner,
         is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
         my_pid=9003,
     )
     assert res2 == {
@@ -116,24 +131,45 @@ def test_maybe_cutover_self_spawns_replacement_and_exits_once(tmp_path: Path) ->
     }
     assert len(spawned) == 1
 
+    # Reused PID (different birth identity) must NOT count as a valid live replacement.
+    births[9002] = "reused-birth-other-process"
+    with pytest.raises(watch_cache_cutover.WatchCacheCutoverError):
+        watch_cache_cutover.maybe_cutover_self(
+            root=root,
+            running_version="0.18.1-dev1",
+            project="demo-project",
+            out_path=None,
+            watch_args=watch_args,
+            version_reader=lambda _r: "0.18.2-dev1",
+            spawner=lambda _r, _s, _a: None,
+            is_alive_fn=lambda pid: pid in alive,
+            start_time_fn=lambda pid: births.get(pid),
+            my_pid=9004,
+        )
 
-def test_maybe_cutover_self_does_not_exit_when_spawn_fails(tmp_path: Path) -> None:
+
+def test_maybe_cutover_self_raises_on_delayed_startup_failure_for_backoff(tmp_path: Path) -> None:
     root = tmp_path / ".worktree-manager"
-    res = watch_cache_cutover.maybe_cutover_self(
-        root=root,
-        running_version="0.18.1-dev1",
-        project="demo-project",
-        out_path=None,
-        watch_args=["--project", "demo-project"],
-        version_reader=lambda _r: "0.18.2-dev1",
-        spawner=lambda _r, _s, _a: None,
-        is_alive_fn=lambda _pid: True,
-        my_pid=1001,
-    )
-    assert res is None
+    alive: set[int] = {1001, 1002}
+    births: dict[int, str] = {1001: "b-1001", 1002: "b-1002"}
+    # Child spawns and stays alive briefly but never writes ready=True marker.
+    with pytest.raises(watch_cache_cutover.WatchCacheCutoverError, match="ready acknowledgement"):
+        watch_cache_cutover.maybe_cutover_self(
+            root=root,
+            running_version="0.18.1-dev1",
+            project="demo-project",
+            out_path=None,
+            watch_args=["--project", "demo-project"],
+            version_reader=lambda _r: "0.18.2-dev1",
+            spawner=lambda _r, _s, _a: 1002,
+            is_alive_fn=lambda pid: pid in alive,
+            start_time_fn=lambda pid: births.get(pid),
+            ready_timeout_s=0.05,
+            my_pid=1001,
+        )
 
 
-def test_cutover_watch_caches_after_update_collapses_parent_child_and_retires_stale(tmp_path: Path) -> None:
+def test_cutover_watch_caches_after_update_collapses_parent_child_and_validates_identity(tmp_path: Path) -> None:
     root = tmp_path / ".worktree-manager"
     old_launcher = root / "versions" / "0.16.22-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
     new_slot = root / "versions" / "0.18.2-dev1"
@@ -141,66 +177,188 @@ def test_cutover_watch_caches_after_update_collapses_parent_child_and_retires_st
         f'python.exe -I -S -B -X utf8 "{old_launcher}" '
         "-m worktree_manager terminal watch-cache --project demo-project --auto-open --include-remote"
     )
-    # Simulate Windows venv redirector parent (60916) + child (74360) sharing the same command line.
+    key = watch_cache_cutover.watch_cache_key("demo-project", None)
     spawned: list[tuple[Path, Path, list[str]]] = []
-    terminated: list[int] = []
+    terminated: list[tuple[int, str | None]] = []
     alive: set[int] = {60916, 74360}
+    births: dict[int, str] = {60916: "birth-60916", 74360: "birth-74360"}
 
     def _spawner(r: Path, slot: Path, args: Any) -> int:
         spawned.append((r, slot, list(args)))
         alive.add(88001)
+        births[88001] = "birth-88001"
+        watch_cache_cutover.record_watch_cache_marker(
+            r, key, pid=88001, version=slot.name, watch_args=list(args),
+            start_time="birth-88001", ready=True,
+        )
         return 88001
 
-    def _terminator(pid: int) -> bool:
-        terminated.append(pid)
+    def _terminator(pid: int, expected_birth: str | None) -> bool:
+        if expected_birth is None or births.get(pid) != expected_birth:
+            return False
+        terminated.append((pid, expected_birth))
         alive.discard(pid)
         return True
 
     outcome = watch_cache_cutover.cutover_watch_caches_after_update(
         root=root,
         slot=new_slot,
-        process_lister=lambda: [(60916, cmd), (74360, cmd)],
+        process_lister=lambda: [(60916, cmd, "birth-60916", None), (74360, cmd, "birth-74360", None)],
         spawner=_spawner,
         terminator=_terminator,
         is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
+        ready_timeout_s=0.5,
     )
     assert outcome["outcome"] == "cutover"
     assert len(spawned) == 1
     assert spawned[0][1] == new_slot
     assert spawned[0][2] == ["--project", "demo-project", "--auto-open", "--include-remote"]
-    assert sorted(terminated) == [60916, 74360]
+    assert sorted(terminated) == [(60916, "birth-60916"), (74360, "birth-74360")]
 
 
-def test_cutover_watch_caches_after_update_preserves_old_pids_if_spawn_fails(tmp_path: Path) -> None:
+def test_cutover_watch_caches_clears_dead_census_candidate_and_refuses_reused_pid(tmp_path: Path) -> None:
     root = tmp_path / ".worktree-manager"
     old_launcher = root / "versions" / "0.16.22-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    new_launcher = root / "versions" / "0.18.2-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
     new_slot = root / "versions" / "0.18.2-dev1"
-    cmd = f'python "{old_launcher}" -m worktree_manager terminal watch-cache --project demo-project'
+    old_cmd = f'python "{old_launcher}" -m worktree_manager terminal watch-cache --project demo-project'
+    new_cmd = f'python "{new_launcher}" -m worktree_manager terminal watch-cache --project demo-project'
+    key = watch_cache_cutover.watch_cache_key("demo-project", None)
+
+    # Dead census candidate (55555) exited after enumeration; must spawn a fresh replacement instead of
+    # skipping spawn and killing the incumbent. Also simulate PID reuse on old PID 74360.
+    alive: set[int] = {74360}
+    births: dict[int, str] = {74360: "reused-birth-unrelated"}
+    spawned: list[int] = []
     terminated: list[int] = []
 
-    def _record_term(pid: int) -> bool:
+    def _spawner(r: Path, slot: Path, args: Any) -> int:
+        alive.add(88002)
+        births[88002] = "birth-88002"
+        spawned.append(88002)
+        watch_cache_cutover.record_watch_cache_marker(
+            r, key, pid=88002, version=slot.name, watch_args=list(args),
+            start_time="birth-88002", ready=True,
+        )
+        return 88002
+
+    def _terminator(pid: int, expected_birth: str | None) -> bool:
+        if expected_birth is None or births.get(pid) != expected_birth:
+            return False
         terminated.append(pid)
         return True
 
     outcome = watch_cache_cutover.cutover_watch_caches_after_update(
         root=root,
         slot=new_slot,
-        process_lister=lambda: [(74360, cmd)],
-        spawner=lambda _r, _s, _a: None,
-        terminator=_record_term,
-        is_alive_fn=lambda _pid: True,
+        process_lister=lambda: [
+            (55555, new_cmd, "dead-birth-55555", None),
+            (74360, old_cmd, "original-birth-74360", None),
+        ],
+        spawner=_spawner,
+        terminator=_terminator,
+        is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
+        ready_timeout_s=0.5,
     )
-    assert outcome["outcome"] == "partial"
+    assert spawned == [88002]
+    assert terminated == []  # PID 74360 had a reused birth identity and was NOT killed.
+    assert outcome["cutovers"][0]["retired_pids"] == []
+
+
+def test_cutover_watch_caches_resolves_relative_out_or_skips_when_cwd_unknown(tmp_path: Path) -> None:
+    root = tmp_path / ".worktree-manager"
+    incumbent_cwd = tmp_path / "work"
+    incumbent_cwd.mkdir()
+    old_launcher = root / "versions" / "0.16.22-dev1" / ".runtime-bootstrap" / "runtime_launcher.py"
+    new_slot = root / "versions" / "0.18.2-dev1"
+    cmd = f'python "{old_launcher}" -m worktree_manager terminal watch-cache --project demo-project --out cache/titles.json'
+    expected_abs = (incumbent_cwd / "cache" / "titles.json").resolve()
+    key = watch_cache_cutover.watch_cache_key("demo-project", expected_abs)
+
+    # Unknown cwd -> skipped, incumbent untouched.
+    terminated: list[int] = []
+
+    def _record_skip_term(pid: int, _b: str | None) -> bool:
+        terminated.append(pid)
+        return True
+
+    skipped = watch_cache_cutover.cutover_watch_caches_after_update(
+        root=root,
+        slot=new_slot,
+        process_lister=lambda: [(7001, cmd, "b-7001", None)],
+        spawner=lambda _r, _s, _a: 9999,
+        terminator=_record_skip_term,
+        is_alive_fn=lambda _p: True,
+        start_time_fn=lambda _p: "b-7001",
+    )
+    assert skipped["outcome"] == "noop"
+    assert skipped["skipped"][0]["reason"] == "unresolvable-relative-out"
     assert terminated == []
 
+    # Known cwd -> resolved absolute --out forwarded to replacement.
+    forwarded_args: list[list[str]] = []
+    alive: set[int] = {7001}
+    births: dict[int, str] = {7001: "b-7001"}
 
-def test_watch_title_cache_exits_cleanly_when_upgrade_checker_cuts_over(tmp_path: Path) -> None:
+    def _spawner(r: Path, slot: Path, args: Any) -> int:
+        forwarded_args.append(list(args))
+        alive.add(7002)
+        births[7002] = "b-7002"
+        watch_cache_cutover.record_watch_cache_marker(
+            r, key, pid=7002, version=slot.name, watch_args=list(args),
+            start_time="b-7002", ready=True,
+        )
+        return 7002
+
+    migrated = watch_cache_cutover.cutover_watch_caches_after_update(
+        root=root,
+        slot=new_slot,
+        process_lister=lambda: [(7001, cmd, "b-7001", incumbent_cwd)],
+        spawner=_spawner,
+        terminator=lambda pid, b: births.get(pid) == b,
+        is_alive_fn=lambda pid: pid in alive,
+        start_time_fn=lambda pid: births.get(pid),
+        ready_timeout_s=0.5,
+    )
+    assert migrated["outcome"] == "cutover"
+    assert forwarded_args == [["--project", "demo-project", "--out", str(expected_abs)]]
+
+
+def test_bootstrap_activation_skips_watch_cache_migration_when_cutover_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root = tmp_path / "manager"
+    slot = root / "versions" / "1.2.3"
+    (slot / ".runtime-bootstrap").mkdir(parents=True)
+    called: list[tuple[Path, Path]] = []
+
+    monkeypatch.setattr(sys, "prefix", str(slot))
+    monkeypatch.setattr(
+        mux_daemon_cutover,
+        "activate_after_update",
+        lambda **_kw: {"action": "cutover", "result": {"ok": False, "error": "health-timeout"}},
+    )
+    def _fake_cutover(r: Path, s: Path) -> dict[str, Any]:
+        called.append((r, s))
+        return {"outcome": "cutover"}
+
+    monkeypatch.setattr(bootstrap_activation, "_cutover_watch_caches", _fake_cutover)
+    code = bootstrap_activation.main(["--root", str(root)])
+    assert code == 1
+    assert called == []
+
+
+def test_watch_title_cache_backs_off_on_cutover_error_and_exits_on_cutover(tmp_path: Path) -> None:
     out_file = tmp_path / "title-cache.json"
     calls = 0
 
     def _checker() -> dict[str, Any] | None:
         nonlocal calls
         calls += 1
+        if calls == 1:
+            raise watch_cache_cutover.WatchCacheCutoverError("spawn failed")
         return {"action": "cutover", "from_version": "0.18.1-dev1", "to_version": "0.18.2-dev1", "replacement_pid": 9999}
 
     res = terminal_bridge_cache.watch_title_cache(
@@ -212,7 +370,7 @@ def test_watch_title_cache_exits_cleanly_when_upgrade_checker_cuts_over(tmp_path
         upgrade_check_interval_s=0.05,
         upgrade_checker=_checker,
     )
-    assert calls == 1
+    assert calls == 2
     assert res["ok"] is True
     assert res["cutover"]["action"] == "cutover"
     assert res["cutover"]["replacement_pid"] == 9999

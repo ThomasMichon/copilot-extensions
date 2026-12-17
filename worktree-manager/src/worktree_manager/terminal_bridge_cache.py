@@ -627,6 +627,9 @@ def watch_title_cache(
     next_upgrade_check_at = 0.0
     upgrade_backoff = upgrade_interval
     effective_upgrade_checker: Callable[[], dict[str, Any] | None] | None = upgrade_checker
+    ready_marker_publisher: Callable[[], None] | None = None
+    ready_marker_published = False
+    resolved_out_path = out_path.expanduser().resolve() if out_path is not None else None
     if effective_upgrade_checker is None and not once and max_iterations is None:
         current_slot = runtime_identity.running_slot()
         if current_slot is not None:
@@ -634,33 +637,44 @@ def watch_title_cache(
             slot_name = current_slot.name
             watch_args = watch_cache_cutover.build_watch_cache_args(
                 project=project,
-                out_path=out_path,
+                out_path=resolved_out_path,
                 interval_s=interval_s,
                 auto_open=auto_open,
                 include_remote=include_remote,
                 close_cooldown_s=close_cooldown_s,
             )
-            watch_cache_cutover.record_watch_cache_marker(
-                manager_root,
-                watch_cache_cutover.watch_cache_key(project, out_path),
-                pid=os.getpid(),
-                version=slot_name,
-                watch_args=watch_args,
-            )
+            marker_key = watch_cache_cutover.watch_cache_key(project, resolved_out_path)
+
+            def _publish_ready_marker(
+                r: Path = manager_root,
+                k: str = marker_key,
+                v: str = slot_name,
+                a: list[str] = watch_args,
+            ) -> None:
+                watch_cache_cutover.record_watch_cache_marker(
+                    r,
+                    k,
+                    pid=os.getpid(),
+                    version=v,
+                    watch_args=a,
+                    ready=True,
+                )
 
             def _default_upgrade_checker(
                 r: Path = manager_root,
                 v: str = slot_name,
                 a: list[str] = watch_args,
+                out_p: Path | None = resolved_out_path,
             ) -> dict[str, Any] | None:
                 return watch_cache_cutover.maybe_cutover_self(
                     root=r,
                     running_version=v,
                     project=project,
-                    out_path=out_path,
+                    out_path=out_p,
                     watch_args=a,
                 )
 
+            ready_marker_publisher = _publish_ready_marker
             effective_upgrade_checker = _default_upgrade_checker
             next_upgrade_check_at = time.monotonic() + upgrade_interval
     feed = _PersistentFeedClient(project, runtime_home=runtime_home)
@@ -756,6 +770,10 @@ def watch_title_cache(
                             sync_retry_backoff = min(periodic_interval, 1.0)
                             sync_next_retry_at = 0.0
             last_ok = read_ok and not write_failed
+
+            if not ready_marker_published and ready_marker_publisher is not None:
+                ready_marker_publisher()
+                ready_marker_published = True
 
             if once or (max_iterations is not None and iterations >= max_iterations):
                 break
