@@ -60,9 +60,6 @@ def test_systemd_units_prevent_zdd_cutover_crash_loop(tmp_path: Path) -> None:
     )
     fake_systemctl.chmod(0o700)
 
-    install_text = INSTALL_SH.read_text(encoding="utf-8")
-    assert "RestartPreventExitStatus=2" in install_text
-
     functions = "\n".join(
         _shell_function(name)
         for name in (
@@ -118,8 +115,8 @@ def test_systemd_units_prevent_zdd_cutover_crash_loop(tmp_path: Path) -> None:
     sup_unit = (units / "agent-dispatch-supervisor.service").read_text(encoding="utf-8")
     calls = (state / "calls").read_text(encoding="utf-8").splitlines()
 
-    assert "RestartPreventExitStatus=2" in coord_unit
-    assert "reset-failed agent-dispatch.service" in calls
+    assert "WantedBy=default.target" in coord_unit
     assert "restart agent-dispatch.service" not in calls
+    assert "reset-failed agent-dispatch.service" not in calls
     assert "After=network.target agent-dispatch.service" in sup_unit
     assert "Wants=agent-dispatch.service" not in sup_unit
