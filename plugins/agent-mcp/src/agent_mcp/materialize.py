@@ -38,8 +38,10 @@ import secrets
 import shutil
 import stat
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import Any
 
 from .cli_tools import load_cli_tools
 from .config import BridgeConfig
@@ -97,10 +99,10 @@ class MaterializedTool:
 
     stub: str
     tool_name: str
-    definition: dict
+    definition: dict[str, Any]
 
 
-def plan_tools(tools: list[dict]) -> list[MaterializedTool]:
+def plan_tools(tools: list[dict[str, Any]]) -> list[MaterializedTool]:
     """Map raw upstream tools to stubs, resolving on-disk name collisions.
 
     Two upstream tools whose sanitized names collide get a numeric suffix so the
@@ -216,7 +218,7 @@ def _wait_for_source_digest_key(
     path: Path,
     *,
     attempts: int = 50,
-    sleeper=time.sleep,
+    sleeper: Callable[[float], None] = time.sleep,
 ) -> bytes:
     """Wait briefly for a concurrent first-use writer to finish the key."""
     for _ in range(attempts):
@@ -311,7 +313,7 @@ def build_manifest(
     source_digest: str | None = None,
     owner_repo: str | None = None,
     owner_repo_root: str | None = None,
-) -> dict:
+) -> dict[str, Any]:
     """The stub->tool map + bridge reference that ``agent-mcp call`` reads."""
     manifest = {
         "schema": 1,

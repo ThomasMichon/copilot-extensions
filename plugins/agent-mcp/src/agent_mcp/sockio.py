@@ -27,6 +27,7 @@ import sys
 import threading
 import time
 from pathlib import Path
+from typing import Any
 
 from .home import default_home_dir as default_home_dir
 
@@ -105,7 +106,7 @@ def _endpoint_path(socket_path: str | Path) -> Path:
     return Path(str(socket_path) + ".endpoint")
 
 
-def _read_endpoint(socket_path: str | Path) -> dict | None:
+def _read_endpoint(socket_path: str | Path) -> dict[str, Any] | None:
     """Parse the ``<socket>.endpoint`` sidecar, or ``None`` if absent/invalid.
 
     A malformed or out-of-range ``port`` is treated as invalid (``None``) rather
@@ -185,8 +186,10 @@ def _connect(path: str | Path, *, timeout: float | None = None) -> tuple[socket.
     ep = _read_endpoint(path)
     if ep is not None:
         try:
-            options = {} if timeout is None else {"timeout": timeout}
-            sock = socket.create_connection((_TCP_HOST, ep["port"]), **options)
+            if timeout is None:
+                sock = socket.create_connection((_TCP_HOST, ep["port"]))
+            else:
+                sock = socket.create_connection((_TCP_HOST, ep["port"]), timeout=timeout)
         except OSError as exc:
             raise HostUnreachableError(
                 f"serve host unreachable at {_TCP_HOST}:{ep['port']}: {exc}") from exc
@@ -247,8 +250,8 @@ def attach(path: str | Path, bridge: str | Path, *, expected_generation: str | N
     from .path_env import sanitize_inherited_path
     from .request_context import capture_context, supports_context
 
-    fields = request_fields(path, bridge)
-    req: dict = {
+    fields = request_fields(path, str(bridge))
+    req: dict[str, Any] = {
         "op": "attach", "bridge": str(bridge),
         "configuration_context": capture_context(str(bridge)),
     }
@@ -261,7 +264,7 @@ def attach(path: str | Path, bridge: str | Path, *, expected_generation: str | N
     if token is not None:
         req["token"] = token
     try:
-        hello: dict = {"op": "ping"}
+        hello: dict[str, Any] = {"op": "ping"}
         if token is not None:
             hello["token"] = token
         sock.sendall((json.dumps(hello) + "\n").encode())
@@ -307,7 +310,7 @@ def _close(sock: socket.socket) -> None:
         pass
 
 
-def pump(sock: socket.socket, *, session_owner=None) -> None:
+def pump(sock: socket.socket, *, session_owner: Any = None) -> None:
     """Bidirectionally pump line-delimited JSON-RPC between stdio and ``sock``.
 
     stdin -> socket and socket -> stdout run on two daemon threads (blocking I/O,

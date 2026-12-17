@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from agent_mcp import config, materialize, path_env, repository_bridges, serve
+from agent_mcp import config, incoming, materialize, path_env, repository_bridges, serve
 from agent_mcp.auth.injectors import CommandInjector
 
 
@@ -205,7 +205,7 @@ def test_serve_dispatch_re_sanitizes_caller_path_and_isolates_per_repo_pool_keys
         path.write_text("server:\n  type: http\n  url: https://example.invalid/mcp\n", encoding="utf-8")
 
     monkeypatch.setattr(path_env, "_broadly_writable_roots", lambda: [])
-    monkeypatch.setattr(serve.incoming, "launch_generation", lambda: None)
+    monkeypatch.setattr(incoming, "launch_generation", lambda: None)
 
     seen_calls: list[tuple[str, config.BridgeConfig]] = []
 

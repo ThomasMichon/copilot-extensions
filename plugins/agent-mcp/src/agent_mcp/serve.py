@@ -285,7 +285,7 @@ class Server:
                 return {"ok": False, "error": "missing 'bridge'"}
             try:
                 root = request_root(req)
-                cfg = execution_context.load_config(  # type: ignore[no-untyped-call]
+                cfg = execution_context.load_config(
                     bridge, req, load_config, repository_root=root)
             except Exception as exc:
                 return execution_context.config_failure(exc)
@@ -360,7 +360,7 @@ class Server:
             return
         try:
             root = request_root(req)
-            cfg = execution_context.load_config(  # type: ignore[no-untyped-call]
+            cfg = execution_context.load_config(
                 bridge, req, load_config, repository_root=root)
         except Exception as exc:
             await self._send(writer, execution_context.config_failure(exc))
