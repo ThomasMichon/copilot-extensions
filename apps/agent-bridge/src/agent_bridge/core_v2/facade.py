@@ -24,6 +24,7 @@ from .acp_driver import AcpDriverConfig
 from .actor import SessionActor, SessionSnapshot, SessionState
 from .engine import SessionEngine
 from .facade_compat import _FacadeCompatMixin, resolve_keyed_create_id
+from .facade_event_logs import _FacadeEventLogsMixin
 from .facade_ops import _FacadeOpsMixin
 from .facade_prompts import _FacadePromptsMixin, _TurnHandle
 from .facade_resume import _FacadeResumeMixin
@@ -57,7 +58,7 @@ def core_v2_enabled_from_env(environ: Mapping[str, str] | None = None) -> bool:
 
 
 class CoreV2SessionFacade(
-    _FacadeResumeMixin, _FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMixin
+    _FacadeResumeMixin, _FacadeCompatMixin, _FacadePromptsMixin, _FacadeOpsMixin, _FacadeEventLogsMixin
 ):
     """Adapter exposing the ``SessionManager`` seam over ``SessionEngine`` + legacy fallback."""
 
@@ -875,7 +876,7 @@ class CoreV2SessionFacade(
         self._registry.remove_session(sid)
         self._engine.unregister_session(sid)
         self._transports.pop(sid, None)
-        self._event_logs.pop(sid, None)
+        self._retire_event_log(sid)
         self._pop_subscriber_state(sid)
         self._permission_callbacks.pop(sid, None)
         self._progress.pop(sid, None)

@@ -59,6 +59,13 @@ def create_restored_app(runtime: RestoredRuntime) -> FastAPI:
             app.state.candidate_ready = True
             yield
         finally:
+            if getattr(app.state, "federation_spoke", None) is not None:
+                from .federation_spoke_runtime import stop_spoke_federation
+
+                await stop_spoke_federation(app)
+            from .routes.decisions import close_decision_runtime
+
+            await close_decision_runtime(app)
             status_runtime = getattr(app.state, "status_runtime", None)
             if status_runtime is not None:
                 await status_runtime.close()
@@ -97,6 +104,9 @@ def create_restored_app(runtime: RestoredRuntime) -> FastAPI:
             async with candidate_resources(app):
                 yield
         finally:
+            from .routes.decisions import close_decision_runtime
+
+            await close_decision_runtime(app)
             subject = getattr(app.state, "session_manager", None)
             if subject is None:
                 subject = getattr(app.state, "db", None)

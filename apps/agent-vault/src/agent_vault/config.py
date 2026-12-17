@@ -436,10 +436,22 @@ def _validate_config_data(
             validate_unlock_broker_config(data["unlock_broker"], label=label)
         except UnlockBrokerConfigError as exc:
             raise RuntimeError(str(exc)) from exc
-    if "windows_scheduled_task" in data and data["windows_scheduled_task"] not in (
-        "preserve", "enabled", "absent",
+    if "runtime_profile" in data and data["runtime_profile"] not in (
+        "base", "ssh", "federated-relay", "ssh-federated-relay",
     ):
-        raise RuntimeError(f"{label}: windows_scheduled_task must be preserve, enabled or absent")
+        raise RuntimeError(
+            f"{label}: runtime_profile must be base, ssh, federated-relay or ssh-federated-relay",
+        )
+    if "windows_scheduled_task" in data:
+        task_policy = data["windows_scheduled_task"]
+        valid_task_policy = task_policy in ("preserve", "enabled", "absent") or (
+            not allow_native_only and type(task_policy) is bool
+        )
+        if not valid_task_policy:
+            raise RuntimeError(
+                f"{label}: windows_scheduled_task must be preserve, enabled or absent"
+                + ("" if allow_native_only else " (or boolean in repository configuration)"),
+            )
     if "enabled" in data and type(data["enabled"]) is not bool:
         raise RuntimeError(f"{label}: enabled must be a boolean")
     for key in ("kpdb", "group", "vault_group", "vault", "default_vault"):

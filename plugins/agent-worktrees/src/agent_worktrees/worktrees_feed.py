@@ -38,6 +38,8 @@ def publication_frames(
         **({"project": result["project"]} if result.get("contract_version") == 2 else {}),
         **({"reporting_context": result["reporting_context"]}
            if "reporting_context" in result else {}),
+        **({"charter_included": True} if result.get("charter_included") is True else {}),
+        **({"selection": result["feed_selection"]} if "feed_selection" in result else {}),
     }
     for row in rows:
         if old.get(row["id"]) != row:
@@ -118,7 +120,7 @@ class WorktreesFeed:
         self, payload: dict[str, Any], disconnected: Callable[[], bool],
     ) -> Generator[dict[str, Any], None, None]:
         try:
-            project, _selection = request_selection(payload)
+            project, selection = request_selection(payload)
             if payload.get("passive") is True:
                 # A subscription is producer demand; passive reads are point reads.
                 raise ProjectionError("passive reads cannot subscribe to the feed")
@@ -149,6 +151,12 @@ class WorktreesFeed:
                     yield self._notice(reason, previous)
                     return
                 result = self._owner.handle(payload)
+                if result.get("ok") is True:
+                    result = {
+                        **result,
+                        "feed_selection": selection,
+                        **({"charter_included": True} if payload.get("include_charter") is True else {}),
+                    }
                 if isinstance(result.get("projection"), dict):
                     # A demand read's per-call age would make every poll a change.
                     result["projection"] = {

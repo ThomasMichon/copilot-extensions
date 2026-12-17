@@ -25,6 +25,7 @@ from typing import Any
 
 from work_coalescing_singleton import CoalescingServer
 
+from . import rotating_logs
 from .dynamic_subscriptions import DynamicSubscriptionStore
 from .dynamic_subscriptions_daemon import (
     BoundFetch,
@@ -161,6 +162,7 @@ class WatchDaemon:
         self._idle_exit = idle_exit
         self._persist_enabled = persist
         self._state_root = state_root
+        self._log_sink = rotating_logs.AsyncDaemonLogSink(state_root=state_root) if persist else None
         self._persistence_error: str | None = None
         self._observation_errors: dict[str, str] = {}
         self._persist_lock = threading.RLock()
@@ -189,11 +191,11 @@ class WatchDaemon:
             before_notify=self._before_notify,
         )
         if persist and active:
+            rotating_logs.rotate_boot_trace(state_root=self._state_root)
             try:
                 self._reattach_from_disk()
             except BaseException:
                 from .watch_retirement import WatchRetirement
-
                 with WatchRetirement(close_owner=self.close):
                     raise
 
@@ -352,6 +354,8 @@ class WatchDaemon:
                     self._refuse_guarded_work()
                 elif isinstance(error, OSError):
                     self._persistence_error = "state_write_failed"
+                if isinstance(error, OSError) and self._log_sink is not None:
+                    self._log_sink.offer(event="persistence_error", code="subscription_state_write_failed", detail=str(error))
                 raise
             self._persistence_error = None
 
@@ -798,6 +802,8 @@ class WatchDaemon:
         with self._lifecycle_operation(timeout) as deadline:
             self._close_mutation_admission(deadline)
             self._stop_workers(deadline, bounded=False)
+            if self._log_sink is not None:
+                self._log_sink.close()
 
     def _stop_workers(
         self, deadline: float, *, bounded: bool, preserve_queued: bool = False,
@@ -869,19 +875,21 @@ class WatchDaemon:
                     else:
                         snap = self._fetch(key.repo, key.number)
                     self._observation_errors.pop(str(key), None)
-                except Exception:
+                except Exception as exc:
                     snap = None
                     if key.worktrees_command:
                         self._observation_errors[str(key)] = "native_snapshot_unavailable"
+                    if self._log_sink is not None:
+                        self._log_sink.offer(event="poll_error", key=str(key), code=getattr(exc, "code", "") or type(exc).__name__, detail=str(exc))
                 if self._shutdown_event.is_set():
                     break
                 if snap is not None and key.protocol and not key.worktrees_command:
                     try:
-                        self._dynamic.observe_snapshot(
-                            key.repo, key.number, snap, protocol=key.protocol, api_base=key.api_base,
-                        )
-                    except (OSError, PermissionError):
+                        self._dynamic.observe_snapshot(key.repo, key.number, snap, protocol=key.protocol, api_base=key.api_base)
+                    except (OSError, PermissionError) as exc:
                         self._persistence_error = "dynamic_state_write_failed"
+                        if self._log_sink is not None:
+                            self._log_sink.offer(event="persistence_error", key=str(key), code="dynamic_state_write_failed", detail=str(exc))
                 try:
                     with self._persist_lock:
                         before = self._registry.revision()
@@ -977,17 +985,7 @@ class WatchDaemon:
 
 
 __all__ = [
-    "Fetch",
-    "Notify",
-    "WatchDaemon",
-    "default_notify",
-    "endpoint_from_rendezvous",
-    "lock_path",
-    "read_lock_data",
-    "read_subscriptions_state",
-    "rendezvous_fields",
-    "state_dir",
-    "subscriptions_path",
-    "write_lock_data",
-    "write_subscriptions_state",
+    "Fetch", "Notify", "WatchDaemon", "default_notify", "endpoint_from_rendezvous",
+    "lock_path", "read_lock_data", "read_subscriptions_state", "rendezvous_fields",
+    "state_dir", "subscriptions_path", "write_lock_data", "write_subscriptions_state",
 ]

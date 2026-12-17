@@ -1199,6 +1199,9 @@ function _resolve_cs_py([string]$TraceMode = 'ready') {
     $env:AGENT_RT_ROOT = $_root
     $AgentRtPy = $null
     . $resolver -TraceMode $TraceMode
+    if ($AgentRtPy -and $env:AGENT_RT_ROOT) {
+        $env:AGENT_CODESPACES_HOME = $env:AGENT_RT_ROOT
+    }
     return $AgentRtPy
 }
 function _run_cs_runtime([string]$Python, [string[]]$Arguments) {

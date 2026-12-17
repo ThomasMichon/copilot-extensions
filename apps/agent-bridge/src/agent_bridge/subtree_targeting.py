@@ -230,6 +230,59 @@ def _is_driver_exec_venue(target: Any) -> bool:
     return isinstance(venue, Mapping) and venue.get("transport") == "driver-exec"
 
 
+def driver_exec_supports_subdir(target: Any) -> bool:
+    """Whether a driver-exec venue explicitly advertises ``driver_exec_subdir`` support."""
+    venue = getattr(target, "venue", None)
+    if not isinstance(venue, Mapping) or venue.get("transport") != "driver-exec":
+        return False
+    caps = venue.get("capabilities")
+    return isinstance(caps, Mapping) and bool(caps.get("driver_exec_subdir"))
+
+
+def apply_container_exec_subdir_env(target: Any, env: dict[str, str]) -> None:
+    """Populate ``AGENT_CONTAINERS_EXEC_SUBDIR`` for container command targets, failing closed."""
+    subdir = getattr(target, "subdir", None)
+    if not subdir:
+        return
+    if _is_driver_exec_venue(target) and not driver_exec_supports_subdir(target):
+        raise RuntimeError(
+            "subdir requires a driver-exec container provider declaring "
+            "capabilities.driver_exec_subdir"
+        )
+    ws = resolve_guest_workspace_folder(target)
+    if not ws:
+        raise RuntimeError("subdir requires workspace_folder on container targets")
+    resolve_remote_subdir(ws, subdir)
+    env["AGENT_CONTAINERS_EXEC_SUBDIR"] = subdir
+
+
+def session_isolation_readback(target: Any) -> dict[str, Any]:
+    """Return normalized ``(subdir, effective_cwd, plugin_policy)`` readback for a session target."""
+    subdir = getattr(target, "subdir", None)
+    raw_policy = getattr(target, "plugin_policy", None)
+    policy: PluginPolicy = "isolated" if raw_policy == "isolated" else "inherit"
+    target_type = getattr(target, "type", None)
+    raw_cwd = getattr(target, "cwd", None)
+    if target_type == "local":
+        base_cwd = raw_cwd if isinstance(raw_cwd, str) and raw_cwd.strip() else None
+    else:
+        base_cwd = resolve_guest_workspace_folder(target) or (
+            raw_cwd if isinstance(raw_cwd, str) and raw_cwd.strip() and raw_cwd != "." else None
+        )
+    if base_cwd is None or (target_type == "local" and base_cwd == "." and subdir is not None):
+        eff_cwd = None
+    else:
+        try:
+            eff_cwd = effective_session_cwd(target, base_cwd)
+        except (ValueError, OSError, RuntimeError):
+            eff_cwd = None
+    return {
+        "subdir": subdir,
+        "effective_cwd": eff_cwd,
+        "plugin_policy": policy,
+    }
+
+
 def check_reusable_session_boundaries(existing: Any, req: Any) -> str | None:
     """Return a conflict message if *existing* mismatches explicitly requested subtree/policy."""
     existing_target = existing.target
@@ -377,8 +430,16 @@ def apply_to_spawn_target(
         if target.type == "ssh":
             raise ValueError("subdir is not supported for SSH targets")
         if _is_driver_exec_venue(target) and not has_container:
-            raise ValueError("subdir is not supported for driver-exec container targets")
-        if target.type != "local" and not has_container and not has_codespace:
+            if not driver_exec_supports_subdir(target):
+                raise ValueError(
+                    "subdir requires a driver-exec container provider declaring "
+                    "capabilities.driver_exec_subdir"
+                )
+            ws = resolve_guest_workspace_folder(target)
+            if not ws:
+                raise ValueError("subdir requires workspace_folder on driver-exec container targets")
+            resolve_remote_subdir(ws, norm_subdir)
+        elif target.type != "local" and not has_container and not has_codespace:
             raise ValueError(f"subdir is not supported for target type '{target.type}'")
         target.subdir = norm_subdir
         if target.type == "local" and not target.uses_worktree_owner and target.cwd and target.cwd != ".":

@@ -92,6 +92,15 @@ _GH_API_PULL = re.compile(
 )
 
 
+_GH_MENTION = re.compile(r"g['\"`\\^]*h", re.IGNORECASE)
+_LINE_CONTINUATION = re.compile(r"[\\`^]\r?\n")
+
+
+def _may_be_close(cmd: str) -> bool:
+    normalized = _LINE_CONTINUATION.sub("", cmd)
+    return "close" in normalized.lower() and bool(_GH_MENTION.search(normalized))
+
+
 def _truthy_off(v: str | None) -> bool:
     return (v or "").strip().lower() in {"off", "0", "false", "no"}
 
@@ -232,10 +241,8 @@ def _skip_cmd_if(tokens: list[str]) -> None:
 
 def _literals(tool: str) -> str:
     if tool.lower() in {"powershell", "pwsh"}:
-        return r"""'(?:''|[^'])*'|"(?:`.|[^"`])*"|`."""
-    if tool.lower() == "cmd":
-        return r'"[^"]*"|\^.'
-    return r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
+        return r"""@'\r?\n(?:[\s\S]*?\r?\n)?'@|@"\r?\n(?:[\s\S]*?\r?\n)?"@|'(?:''|[^'])*'|"(?:`.|[^"`])*"|`."""
+    return r'"[^"]*"|\^.' if tool.lower() == "cmd" else r"""'[^']*'|"(?:\\.|[^"\\])*"|\\."""
 
 
 def _without_redirections(segment: str, tool: str) -> str:
@@ -417,8 +424,8 @@ def _find_close_attempts(cmd: str, tool: str = "bash") -> tuple[list[CloseAttemp
     ``gh`` repo resolution). The second value is ``incomplete``: other targets may
     be hidden behind substitutions or an unfinished bounded parse.
     """
-    # Match needs_observations(): every detected form spells "close".
-    if "close" not in cmd.lower():
+    # Match needs_observations(): every detected form invokes gh and spells "close".
+    if not _may_be_close(cmd):
         return [], False
     if tool.lower() in _CANONICAL_SHELLS:
         return _find_close_attempts_as(cmd, tool)
@@ -458,10 +465,18 @@ def _scan_close_attempts(
     pending: list[tuple[str, str, dict[str, str]]], attempts: list[CloseAttempt],
     scan_budget: list[int], substitutions: list[bool], overrides: set[str],
 ) -> None:
-    from anchor_shell_parser import shell_command_substitutions, shell_segments
+    from anchor_shell_parser import _shell_expression_end, shell_command_substitutions, shell_segments
+    from posix_heredoc_parser import process_posix_heredocs, requote_shell_tokens as _requote
 
     while pending:
         command, shell, inherited = pending.pop()
+        if shell.lower() in {"bash", "sh"} and "<<" in command:
+            command = process_posix_heredocs(
+                command, shell, inherited, expr_end=_shell_expression_end,
+                shell_segments=shell_segments, command_groups=_command_groups,
+                literal_invocation=_literal_invocation, scan_budget=scan_budget,
+                pending=pending, substitutions=substitutions,
+            )
         # A GH_REPO/GH_HOST set elsewhere in the command can redirect later calls.
         overrides |= (local := _env_overrides(command, shell))
         # A selector inherited from an outer wrapper is unknown once the script changes it.
@@ -522,24 +537,6 @@ def _scan_close_attempts(
                 api = _api_close_attempt(tokens, env_repo, env_host, body_hint)
                 if api:
                     attempts.append(api)
-
-
-def _requote(tokens: list[str], shell: str) -> str | None:
-    """Rebuild decoded arguments for ``shell``; ``None`` when ``cmd`` cannot quote one."""
-    parts = []
-    for token in tokens:
-        if token and re.fullmatch(r"[\w./:@%+=,-]+", token):
-            parts.append(token)
-        elif shell == "cmd":
-            if '"' in token:
-                return None
-            parts.append(f'"{token}"')
-        elif shell in {"bash", "sh"}:
-            import shlex
-            parts.append(shlex.quote(token))
-        else:
-            parts.append("'" + token.replace("'", "''") + "'")
-    return " ".join(parts)
 
 
 def _windows_shell(shell: str) -> bool:
@@ -699,7 +696,7 @@ def needs_observations(payload: dict[str, Any]) -> bool:
         return False
     args = _as_args(payload.get("toolArgs") if "toolArgs" in payload else payload.get("tool_input"))
     command = _pick(args, CMD_ARG_KEYS)
-    if not command or "close" not in command.lower():
+    if not command or not _may_be_close(command):
         return False
     try:
         return bool(_find_close_attempts(command, tool)[0])
@@ -878,7 +875,7 @@ def decide(
             str(event.get("toolName") or event.get("tool_name") or ""),
         )
         for event in (events if events is not None else [payload])
-        if (command := _event_command(event)) and "close" in command.lower()
+        if (command := _event_command(event)) and _may_be_close(command)
     ]
     classified: list[tuple[tuple[list[CloseAttempt], bool], str]] = []
     parse_error: ValueError | None = None

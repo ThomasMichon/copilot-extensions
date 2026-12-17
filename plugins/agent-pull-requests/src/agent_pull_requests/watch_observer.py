@@ -65,6 +65,7 @@ class NativeObservationBinding:
     inventory_config: str | None = None
     snapshot_batch: str | None = None
     inventory_query: str | None = None
+    population_filter: object | None = None
 
     def __post_init__(self) -> None:
         ConsumerScope("observer", self.account, self.repo)
@@ -97,6 +98,18 @@ class NativeObservationBinding:
                 or self.repository_identity.endpoint not in ("https://github.com", "https://api.github.com")
             ):
                 raise ValueError("compact inventory requires the explicit GitHub.com binding")
+        if self.population_filter is not None:
+            from pr_filters import Expression
+            from .population_inventory_observer import validate_population_filter
+            if (
+                self.repository_identity is None
+                or self.repository_identity.provider != "azure-devops"
+                or self.snapshot_batch is not None
+                or self.inventory_query is not None
+                or not isinstance(self.population_filter, Expression)
+            ):
+                raise ValueError("population_filter requires an explicit Azure DevOps Expression binding")
+            validate_population_filter(self.population_filter, self.repository_identity.repo)
         for argv in (self.prefix, self.credential_command):
             if argv is not None:
                 if (
@@ -141,10 +154,18 @@ class ReplayObserver:
             binding.snapshot_batch is not None or binding.inventory_query is not None for binding in bindings
         ) and not store.github_snapshot_batches:
             raise ValueError("query bindings require the selected persistent owner")
-        if store.repository_filtered and any(binding.inventory_query is not None for binding in bindings):
-            raise ValueError("compact inventory requires unfiltered repository observation")
+        if store.repository_filtered and any(
+            binding.inventory_query is not None or binding.population_filter is not None
+            for binding in bindings
+        ):
+            raise ValueError("compact inventory and population_filter require unfiltered repository observation")
         self.bindings = MappingProxyType(selected)
         identities = tuple(b.repository_identity for b in bindings if b.repository_identity is not None)
+        filtered_inventory_revisions = {
+            b.account: cast(str, getattr(b.population_filter, "revision"))
+            for b in bindings
+            if b.repository_identity is not None and b.population_filter is not None
+        }
         self.repositories: FilteredProjection | RepositoryProjection | None
         if identities and store.repository_filtered:
             from pr_filters import PROTOCOL
@@ -152,16 +173,24 @@ class ReplayObserver:
                 identity.key: {"protocol": PROTOCOL, "fields": []} for identity in identities
             })
         else:
-            self.repositories = cast(
-                Callable[[ReplayStore, tuple[RepositoryIdentity, ...]], RepositoryProjection], RepositoryProjection,
-            )(store, identities) if identities else None
+            self.repositories = (
+                RepositoryProjection(
+                    store, identities,
+                    filtered_inventory_revisions=filtered_inventory_revisions,
+                )
+                if identities else None
+            )
         self._repository_cursor = 0
         self._repository_reconcile_cursor = 0
         self._deferred_member_resume: dict[str, TargetKey] = {}
         self._deferred_reconcile_resume: dict[str, TargetKey] = {}
         self._query_cursors: dict[str, int] = {}
+        self._population_query_cursors: dict[tuple[str, str], int] = {}
         # In-process monotonic cooldown keyed by (provider, canonical_api_base, namespace).
         self._population_not_before: dict[tuple[str, str, str], float] = {}
+        # In-process monotonic ADO cooldown keyed by (provider, canonical_api_base, account).
+        self._ado_cooldown_not_before: dict[tuple[str, str, str], float] = {}
+        self._population_qualify_cache: dict[tuple[object, ...], tuple[float, Document]] = {}
         self._refresh_hints = RefreshHintQueue()
         self.last_cycle_hints_completed = 0
         self.last_cycle_needs_hint_followup = False
@@ -218,6 +247,9 @@ class ReplayObserver:
         if self.repositories is None:
             return self._consume(waiting, **authority)
         repositories = cast(_LegacyProjection, self.repositories)
+        reconcile_revisions = getattr(repositories, "reconcile_filter_revisions", None)
+        if callable(reconcile_revisions):
+            self._disk_call(lambda: reconcile_revisions(**authority), **authority)
         inventories: dict[str, Document] = {}
         qualified: set[tuple[str, str]] = set()
         configured = {
@@ -340,17 +372,33 @@ class ReplayObserver:
         for binding in self.bindings.values():
             if binding.repository_identity is None:
                 continue
+            if binding.population_filter is not None and self._is_ado_cooled_down(binding):
+                inventories[binding.account] = {
+                    "outcome": "unavailable", "numbers": [], "pages": 0,
+                    "error": "provider_retry_after_cooldown",
+                    "filter_revision": getattr(binding.population_filter, "revision"),
+                }
+                continue
             try:
-                qualify_native(binding, checkpoint=check)
+                if binding.population_filter is not None:
+                    from .population_inventory_observer import qualify as qualify_population_binding
+                    qualify_population_binding(
+                        binding, checkpoint=check, cache=self._population_qualify_cache,
+                    )
+                else:
+                    qualify_native(binding, checkpoint=check)
                 qualified.add((binding.account, binding.repo))
             except RepositoryNativeUnsupported:
                 raise
             except ValueError:
                 check()
-                inventories[binding.account] = {
+                inv_err: Document = {
                     "outcome": "unavailable", "numbers": [], "pages": 0,
                     "error": "qualification_unavailable",
                 }
+                if binding.population_filter is not None:
+                    inv_err["filter_revision"] = getattr(binding.population_filter, "revision")
+                inventories[binding.account] = inv_err
                 continue
             current = [target for target in waiting if (
                 target.account, target.repo
@@ -368,7 +416,10 @@ class ReplayObserver:
             if (binding.account, binding.repo) not in qualified:
                 continue
             try:
-                if binding.inventory_query is not None:
+                if binding.population_filter is not None:
+                    from .population_inventory_observer import inventory as population_inventory
+                    inventories[binding.account] = population_inventory(self, binding, **authority)
+                elif binding.inventory_query is not None:
                     from .inventory_query_observer import inventory as query_inventory
                     inventories[binding.account] = query_inventory(self, binding, **authority)
                 else:
@@ -382,10 +433,13 @@ class ReplayObserver:
                 raise
             except ValueError:
                 check()
-                inventories[binding.account] = {
+                inv_unavail: Document = {
                     "outcome": "unavailable", "numbers": [], "pages": 0,
                     "error": "inventory_unavailable",
                 }
+                if binding.population_filter is not None:
+                    inv_unavail["filter_revision"] = getattr(binding.population_filter, "revision")
+                inventories[binding.account] = inv_unavail
         totals["unavailable"] += sum(
             scan["outcome"] == "unavailable" for scan in inventories.values()
         )
@@ -409,41 +463,44 @@ class ReplayObserver:
             known_pairs=known_pairs,
         )
         seen = set(prepared)
-        while len(prepared) > _MAX_REPOSITORY_READS:
-            batch = {key: prepared.pop(key) for key in list(prepared)[:_MAX_REPOSITORY_READS]}
-            batch_ancestry = {
-                key: prepared_ancestry.pop(key) for key in batch if key in prepared_ancestry
-            }
-            self._disk_call(lambda: repositories.apply_facts(
-                inventories, batch, observed_at=observed_at,
-                **({"commit_ancestry": batch_ancestry} if batch_ancestry else {}),
-                **authority,
-            ), **authority)
-        self._disk_call(lambda: repositories.apply_facts(
-            inventories, prepared, observed_at=observed_at,
-            **({"commit_ancestry": prepared_ancestry} if prepared_ancestry else {}),
-            **authority,
-        ), **authority)
-        prepared.clear()
-        prepared_ancestry.clear()
+        from .population_inventory_observer import publish_or_drain_inventory
+        recovery_reads, drained_keys, early_result = publish_or_drain_inventory(
+            self, repositories, inventories, prepared, prepared_ancestry,
+            qualified=qualified, deferred_scopes=deferred_scopes,
+            observed_at=observed_at, totals=totals,
+            budget=_MAX_REPOSITORY_READS, batch_size=_MAX_READS, **authority,
+        )
+        if early_result is not None:
+            return early_result
+        seen.update(
+            key for key in drained_keys
+            if key[2] not in inventories.get(key[0], {}).get("numbers", ())
+        )
         inventoried = True
+        reconcile_pending_fn = getattr(repositories, "reconcile_pending_keys", None)
+        pending_reconcile_keys: frozenset[TargetKey] = (
+            self._disk_call(lambda: reconcile_pending_fn(**authority), **authority)
+            if callable(reconcile_pending_fn) else frozenset()
+        )
+        seen -= pending_reconcile_keys
         keys = sorted(key for key in repository_targets if key not in seen and key[:2] in qualified)
         retained_hint_keys = sorted(
             key for key in cached_keys
             if key not in seen and key not in repository_targets and key[:2] in qualified
         )
         hint_available_keys = keys + retained_hint_keys
-        if hint_available_keys:
+        read_budget = _MAX_REPOSITORY_READS - recovery_reads
+        if hint_available_keys and read_budget > 0:
             current_keys = self._disk_call(lambda: repositories.members(**authority), **authority)
             # Keep the full un-excluded rings so periodic cursors never skip indices across hinted cycles.
             all_members = [key for key in keys if key in current_keys]
             all_reconcile = [key for key in keys if key not in current_keys]
             members, rotated_members, member_start = self._select_window(
-                all_members, self._repository_cursor, _MAX_REPOSITORY_READS,
+                all_members, self._repository_cursor, read_budget,
                 self._deferred_member_resume,
             )
             reconcile, rotated_reconcile, reconcile_start = self._select_window(
-                all_reconcile, self._repository_reconcile_cursor, _MAX_READS,
+                all_reconcile, self._repository_reconcile_cursor, min(_MAX_READS, read_budget),
                 self._deferred_reconcile_resume,
             )
             periodic_pool: list[TargetKey] = []
@@ -454,22 +511,22 @@ class ReplayObserver:
                 if index < len(reconcile):
                     periodic_pool.append(reconcile[index])
             periodic_pool.extend(reconcile[(len(members) + width - 1) // width:])
-            periodic_pool = periodic_pool[:_MAX_REPOSITORY_READS]
+            periodic_pool = periodic_pool[:read_budget]
 
             hinted_keys, claimed_hints, _has_hint_overflow = self._refresh_hints.select_targets(
                 hint_available_keys,
                 periodic_runnable_count=len(periodic_pool),
-                max_total=_MAX_REPOSITORY_READS,
+                max_total=read_budget,
             )
             hinted_set = set(hinted_keys)
-            periodic_budget = max(0, _MAX_REPOSITORY_READS - len(hinted_keys))
+            periodic_budget = max(0, read_budget - len(hinted_keys))
             periodic_prefix = periodic_pool[:periodic_budget]
             periodic_prefix_set = set(periodic_prefix)
             # Also fill any remaining slots freed by overlap between periodic_prefix and hinted_set,
             # while tracking cursor advancement strictly on the contiguous serviced prefix.
             periodic_only: list[TargetKey] = []
             for key in periodic_pool:
-                if len(hinted_keys) + len(periodic_only) >= _MAX_REPOSITORY_READS:
+                if len(hinted_keys) + len(periodic_only) >= read_budget:
                     break
                 if key not in hinted_set:
                     periodic_only.append(key)
@@ -666,17 +723,38 @@ class ReplayObserver:
         return {"status": "observed", **totals}
 
     @staticmethod
-    def _population_cooldown_bucket(identity: RepositoryIdentity) -> tuple[str, str, str]:
-        parsed = urlsplit(identity.endpoint)
+    def _canonical_endpoint(endpoint: str) -> str:
+        parsed = urlsplit(endpoint)
         host = (parsed.hostname or "").casefold()
         port = parsed.port or (443 if parsed.scheme.casefold() == "https" else 80)
-        authority = f"{host}:{port}" if host else identity.endpoint.rstrip("/")
-        canonical_endpoint = f"{parsed.scheme.casefold()}://{authority}{parsed.path.rstrip('/')}"
-        return (identity.provider, canonical_endpoint, identity.namespace)
+        authority = f"{host}:{port}" if host else endpoint.rstrip("/")
+        return f"{parsed.scheme.casefold()}://{authority}{parsed.path.rstrip('/')}"
+
+    @classmethod
+    def _population_cooldown_bucket(cls, identity: RepositoryIdentity) -> tuple[str, str, str]:
+        return (identity.provider, cls._canonical_endpoint(identity.endpoint), identity.namespace)
+
+    @classmethod
+    def _ado_cooldown_bucket(cls, identity: RepositoryIdentity) -> tuple[str, str, str]:
+        return (identity.provider, cls._canonical_endpoint(identity.endpoint), identity.account)
 
     def _record_population_cooldown(self, bucket: tuple[str, str, str], seconds: int) -> None:
         hold_until = time.monotonic() + seconds
         self._population_not_before[bucket] = max(self._population_not_before.get(bucket, 0.0), hold_until)
+
+    def _record_ado_cooldown(self, identity: RepositoryIdentity, seconds: int) -> None:
+        hold_until = time.monotonic() + seconds
+        bucket = self._ado_cooldown_bucket(identity)
+        self._ado_cooldown_not_before[bucket] = max(
+            self._ado_cooldown_not_before.get(bucket, 0.0), hold_until,
+        )
+
+    def _is_ado_cooled_down(self, binding: NativeObservationBinding) -> bool:
+        identity = binding.repository_identity
+        if identity is None or identity.provider != "azure-devops":
+            return False
+        bucket = self._ado_cooldown_bucket(identity)
+        return time.monotonic() < self._ado_cooldown_not_before.get(bucket, 0.0)
 
     def _scope_id(self, key: TargetKey) -> str:
         binding = self.bindings.get(key[:2])
@@ -817,6 +895,10 @@ class ReplayObserver:
                     if binding is None:
                         unbound += 1
                         continue
+                    if self._is_ado_cooled_down(binding):
+                        if deferred_keys is not None:
+                            deferred_keys.add((target.account, target.repo, target.number))
+                        continue
                     if (target.account, target.repo, target.number) not in cache_keys:
                         waiting = target
                         target = self._disk_call(lambda: self.store.waiting_target(waiting, **authority), **authority)
@@ -867,6 +949,8 @@ class ReplayObserver:
         if stopped.is_set():
             return None
         self.store.check_current(expires_at, checkpoint)
+        if self._is_ado_cooled_down(binding):
+            return None
         try:
             from .snapshot_batch_observer import allowed
             if not allowed(self, binding, expires_at=expires_at, checkpoint=checkpoint):

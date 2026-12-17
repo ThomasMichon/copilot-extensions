@@ -26,10 +26,12 @@ from .protocol_azure_devops_helpers import (
     votes_observation as _votes_observation,
 )
 from .protocol_base import (
+    ADO_VERDICT_VOTE_CODES,
     ProtocolError,
     ResolvedToken,
     basic_pat_auth_header,
     bearer_auth_header,
+    enforce_ado_mutation_allowed,
     http_json_request,
     is_transient_status,
     normalize_review_event,
@@ -56,6 +58,11 @@ class AzureDevOpsProtocolDriver:
     """In-process standalone Azure DevOps REST 7.1 pull-request protocol driver."""
 
     protocol: Protocol = "azure-devops"
+
+    def __init__(self, *, shadow_only: bool = False) -> None:
+        if type(shadow_only) is not bool:
+            raise ValueError("shadow_only must be a boolean")
+        self.shadow_only = shadow_only
 
     def _org_base(self, config: ResolvedRepoConfig) -> str:
         base = _validate_api_base(config.api_base) if config.api_base else ""
@@ -541,6 +548,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("create_pull", shadow_only=self.shadow_only)
         reject_disallowed_mention(title, what="PR title")
         reject_disallowed_mention(body, what="PR description")
         tok = self._token(config, token)
@@ -597,6 +605,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("update_pull", shadow_only=self.shadow_only)
         patch: dict[str, Any] = {}
         if title is not None:
             reject_disallowed_mention(title, what="PR title")
@@ -641,6 +650,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("merge_pull", shadow_only=self.shadow_only)
         _ = automerge_label
         strategy = _MERGE_STRATEGIES.get(method.strip().lower())
         if strategy is None:
@@ -703,6 +713,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("close_pull", shadow_only=self.shadow_only)
         tok = self._token(config, token)
         comment_warning = ""
         if comment.strip():
@@ -734,6 +745,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("mark_ready", shadow_only=self.shadow_only)
         tok = self._token(config, token)
         pr = self._fetch_pr_raw(repo, number, config=config, token=tok)
         if not pr.get("isDraft"):
@@ -756,7 +768,9 @@ class AzureDevOpsProtocolDriver:
         *,
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
+        shadow_only: bool = False,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("post_comment", shadow_only=self.shadow_only or shadow_only)
         reject_disallowed_mention(body, what="comment")
         tok = self._token(config, token)
         url = f"{self._pr_base(config, repo)}/{number}/threads?{_API_VERSION}"
@@ -793,7 +807,12 @@ class AzureDevOpsProtocolDriver:
         comments: tuple[dict[str, Any], ...] = (),
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
+        shadow_only: bool = False,
     ) -> dict[str, Any]:
+        raw_vote = ADO_VERDICT_VOTE_CODES.get(event.strip().upper()) if isinstance(event, str) else None
+        enforce_ado_mutation_allowed(
+            "submit_review", shadow_only=self.shadow_only or shadow_only, vote=raw_vote,
+        )
         canonical = normalize_review_event(event)
         if body:
             reject_disallowed_mention(body, what="review")
@@ -896,6 +915,7 @@ class AzureDevOpsProtocolDriver:
         config: ResolvedRepoConfig,
         token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
+        enforce_ado_mutation_allowed("set_thread_resolved", shadow_only=self.shadow_only)
         tid = thread_id.strip()
         if not tid or not tid.isdigit():
             raise ProtocolError(f"Azure DevOps thread_id must be a numeric id, got {thread_id!r}")

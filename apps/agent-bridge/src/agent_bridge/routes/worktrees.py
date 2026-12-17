@@ -30,6 +30,7 @@ from ..session_manager import (
     DaemonDrainingError,
     SessionManager,
 )
+from .transcript_cache import coalescer_for_app as _transcript_coalescer_for_app
 from .worktree_binstub import resolve_local_binstub as _resolve_local_binstub
 from .worktree_entry import WorktreeEntry as _WorktreeEntry
 from .worktree_entry import observe_worktree_list as _observe_worktree_list
@@ -1063,44 +1064,46 @@ async def handoff_worktree_request(
 # -- Session reading (worktree-scoped) ----------------------------------------
 
 
+async def _run_for_agent_ex(
+    agent_name: str,
+    config: AgentConfig,
+    resolver: AgentResolver,
+    args: list[str],
+) -> tuple[str | None, str]:
+    """Like :func:`_run_for_agent`, also returning stderr for option-support checks."""
+    if not config.project:
+        return None, ""
+    if not config.host:
+        return await _run_local_ex(config.project, args)
+    try:
+        target = resolver.resolve(agent_name)
+    except (KeyError, ValueError) as exc:
+        log.warning("Cannot resolve agent %s for session read: %s", agent_name, exc)
+        return None, str(exc)
+    if _is_local_target(target.host, resolver, target.execution_space_key):
+        return await _run_local_ex(config.project, args)
+    if target.ssh_shell in {"pwsh", "powershell", "cmd"}:
+        return await _run_ssh_ex(
+            host=target.host or config.host, user=target.user or config.ssh_user,
+            project=config.project, args=args, ssh_shell=target.ssh_shell,
+        )
+    return await _run_ssh_ex(
+        host=target.host or config.host,
+        user=target.user or config.ssh_user,
+        project=config.project,
+        args=args,
+    )
+
+
 async def _run_for_agent(
     agent_name: str,
     config: AgentConfig,
     resolver: AgentResolver,
     args: list[str],
 ) -> str | None:
-    """Run ``<project> <args>`` on the host that owns ``agent_name``.
-
-    Mirrors the host dispatch in ``_crawl_agent`` (local vs SSH, resolved
-    through topology), but with an arbitrary subcommand instead of the
-    hardcoded ``list --json``.
-    """
-    if not config.project:
-        return None
-
-    if not config.host:
-        return await _run_local(config.project, args)
-
-    try:
-        target = resolver.resolve(agent_name)
-    except (KeyError, ValueError) as exc:
-        log.warning("Cannot resolve agent %s for session read: %s", agent_name, exc)
-        return None
-
-    if _is_local_target(target.host, resolver, target.execution_space_key):
-        return await _run_local(config.project, args)
-
-    if target.ssh_shell in {"pwsh", "powershell", "cmd"}:
-        return await _run_ssh(
-            host=target.host or config.host, user=target.user or config.ssh_user,
-            project=config.project, args=args, ssh_shell=target.ssh_shell,
-        )
-    return await _run_ssh(
-        host=target.host or config.host,
-        user=target.user or config.ssh_user,
-        project=config.project,
-        args=args,
-    )
+    """Run ``<project> <args>`` on the host that owns ``agent_name``."""
+    stdout, _stderr = await _run_for_agent_ex(agent_name, config, resolver, args)
+    return stdout
 
 
 @router.get("/api/v1/worktrees/{worktree_id}/sessions")
@@ -1209,13 +1212,20 @@ async def get_worktree_lineage(
 
 @router.get("/api/v1/worktrees/{worktree_id}/sessions/{session_id}/transcript")
 async def get_worktree_session_transcript(
-    worktree_id: str, session_id: str, request: Request,
+    worktree_id: str,
+    session_id: str,
+    request: Request,
+    tail: int | None = Query(default=None, ge=1, le=5000),
 ) -> dict[str, Any]:
     """Return the rendered transcript for a session in a worktree.
 
     Shells out to ``<project> session-transcript <session_id> --json`` on
-    the machine that owns the worktree, so Neuron Forge (or any consumer)
-    can view a CLI transcript for *any* session in *any* worktree.
+    the machine that owns the worktree, so a consumer can view a CLI
+    transcript for *any* session in *any* worktree. When ``tail`` is given,
+    passes ``--tail <N>`` to read from EOF (falling back to an unbounded
+    read plus slice for older remote binaries) and short-TTL caches the
+    bounded response; concurrent requests always coalesce into a single
+    subprocess invocation.
 
     Falls through to a registered cold-store provider when there is no
     live owning agent, or the owning agent's local session-state has
@@ -1225,64 +1235,79 @@ async def get_worktree_session_transcript(
     cache = cache_for_app(request.app)
     await cache.crawl_if_empty()
 
-    owner = await _owning_agent(worktree_id, request)
-    agent_name: str | None = None
-    events: list[Any] = []
-    meta: dict[str, Any] | None = None
+    async def _load() -> dict[str, Any]:
+        owner = await _owning_agent(worktree_id, request)
+        agent_name: str | None = None
+        events: list[Any] = []
+        meta: dict[str, Any] | None = None
 
-    if owner is not None:
-        agent_name, config = owner
-        resolver = request.app.state.resolver
-        raw = await _run_for_agent(
-            agent_name, config, resolver,
-            ["session-transcript", session_id, "--json"],
-        )
-        if raw is None:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Failed to read transcript for session {session_id}",
-            )
-        try:
-            data = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            raise HTTPException(
-                status_code=502,
-                detail=f"Invalid transcript JSON for session {session_id}",
-            ) from exc
-        events = data.get("events", []) if isinstance(data, dict) else []
-        meta = data.get("meta") if isinstance(data, dict) else None
+        if owner is not None:
+            agent_name, config = owner
+            resolver = request.app.state.resolver
+            if tail is not None:
+                raw, stderr = await _run_for_agent_ex(
+                    agent_name, config, resolver,
+                    ["session-transcript", session_id, "--tail", str(tail), "--json"],
+                )
+                if raw is None and is_option_unsupported(stderr, "--tail"):
+                    raw = await _run_for_agent(
+                        agent_name, config, resolver,
+                        ["session-transcript", session_id, "--json"],
+                    )
+            else:
+                raw = await _run_for_agent(
+                    agent_name, config, resolver,
+                    ["session-transcript", session_id, "--json"],
+                )
+            if raw is None:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Failed to read transcript for session {session_id}",
+                )
+            try:
+                data = json.loads(raw)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Invalid transcript JSON for session {session_id}",
+                ) from exc
+            events = data.get("events", []) if isinstance(data, dict) else []
+            if tail is not None and len(events) > tail:
+                events = events[-tail:]
+            meta = data.get("meta") if isinstance(data, dict) else None
 
-    if not events:
-        mgr: SessionManager = request.app.state.session_manager
-        cold = await mgr.fetch_cold_store_session(session_id)
-        # ``cold is not None`` is already the provider's validated identity
-        # hit -- a legitimate archive can have zero events, so gate on
-        # ``worktree_id`` instead of event truthiness: this route is
-        # worktree-scoped but cold-store is keyed by session_id alone, so a
-        # provider answer for a *different* worktree_id must not be
-        # accepted as this worktree's transcript.
-        if cold is not None and (
-            cold.worktree_id is None or cold.worktree_id == worktree_id
-        ):
-            events = list(cold.events)
-            meta = {
-                "read_only": True,
-                "at_rest": True,
-                "worktree_id": cold.worktree_id,
-            }
-        elif owner is None:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Worktree {worktree_id} not found on any agent",
-            )
+        if not events:
+            mgr: SessionManager = request.app.state.session_manager
+            cold = await mgr.fetch_cold_store_session(session_id)
+            if cold is not None and (
+                cold.worktree_id is None or cold.worktree_id == worktree_id
+            ):
+                events = list(cold.events[-tail:] if tail is not None else cold.events)
+                meta = {
+                    "read_only": True,
+                    "at_rest": True,
+                    "worktree_id": cold.worktree_id,
+                }
+            elif owner is None:
+                raise HTTPException(
+                    status_code=404,
+                    detail=f"Worktree {worktree_id} not found on any agent",
+                )
 
-    return {
-        "worktree_id": worktree_id,
-        "agent_name": agent_name,
-        "session_id": session_id,
-        "events": events,
-        "meta": meta,
-    }
+        return {
+            "worktree_id": worktree_id,
+            "agent_name": agent_name,
+            "session_id": session_id,
+            "events": events,
+            "meta": meta,
+        }
+
+    coalescer = _transcript_coalescer_for_app(request.app)
+    return await coalescer.get_or_fetch(
+        (worktree_id, session_id, tail),
+        _load,
+        cacheable=tail is not None,
+    )
 
 
 @router.post("/api/v1/worktrees/{worktree_id}/restart")

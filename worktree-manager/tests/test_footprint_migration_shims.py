@@ -1441,5 +1441,550 @@ def test_target_is_current_requires_owner_execute_bit_for_mixed_modes(
         ) is True
 
 
+def test_shims_migrate_runtime_root_pointers_and_all_app_resolvers_with_rollback(
+    tmp_path: Path,
+) -> None:
+    """Migrated apps update existing runtime-root pointers and bin/resolve-runtime.* shims reversibly."""
+    home = tmp_path
+    suite = home / ".copilot-extensions"
+    (suite / "install-footprint").parent.mkdir(parents=True, exist_ok=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    # Seed migrated apps + protected SSH carrier.
+    for app, ver in (("agent-worktrees", "1.5.0"), ("agent-codespaces", "0.9.0"), ("agent-dispatch", "0.28.0"), ("agent-ssh", "0.5.0")):
+        _seed_new_app(home, app, ver)
+        pointer = suite / app / "runtime-root"
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        pointer.write_text(f"{home / ('.' + app)}\n", encoding="utf-8")
+
+    # Seed legacy bin/resolve-runtime.{ps1,sh} and retained service entrypoints.
+    cs_bin = home / ".agent-codespaces" / "bin"
+    cs_bin.mkdir(parents=True, exist_ok=True)
+    orig_cs_ps1 = "# original codespaces resolver\n$AgentRtPy = 'legacy'\n"
+    orig_cs_sh = "#!/bin/sh\nAGENT_RT_PY='legacy'\n"
+    orig_owner_ps1 = "# original codespaces-owner\n"
+    orig_owner_sh = "#!/bin/sh\necho original\n"
+    (cs_bin / "resolve-runtime.ps1").write_text(orig_cs_ps1, encoding="utf-8")
+    (cs_bin / "resolve-runtime.sh").write_text(orig_cs_sh, encoding="utf-8")
+    (cs_bin / "codespaces-owner.ps1").write_text(orig_owner_ps1, encoding="utf-8")
+    (cs_bin / "codespaces-owner.sh").write_text(orig_owner_sh, encoding="utf-8")
+
+    installed = shims.install(home)
+    assert installed["status"] == "installed"
+
+    # Non-carrier runtime-root pointers now point to ~/.copilot-extensions/apps/<app>.
+    for app in ("agent-worktrees", "agent-codespaces", "agent-dispatch"):
+        assert (suite / app / "runtime-root").read_text(encoding="utf-8").strip() == str(suite / "apps" / app)
+    # Protected SSH carrier pointer is never touched.
+    assert (suite / "agent-ssh" / "runtime-root").read_text(encoding="utf-8").strip() == str(home / ".agent-ssh")
+
+    # Non-worktrees app resolve-runtime.{ps1,sh} preserve the trace-contract header required by runtime-gate.
+    shimmed_ps1 = (cs_bin / "resolve-runtime.ps1").read_text(encoding="utf-8")
+    shimmed_sh = (cs_bin / "resolve-runtime.sh").read_text(encoding="utf-8")
+    assert shims.SHIM_MARKER in shimmed_ps1 and ".agent-codespaces" in shimmed_ps1
+    assert "# Trace contract: normal/read-only/ready-v1" in shimmed_ps1
+    assert shims.SHIM_MARKER in shimmed_sh and ".agent-codespaces" in shimmed_sh
+    assert "# Trace contract: normal/read-only/ready-v1" in shimmed_sh
+
+    # Retained service entrypoints (codespaces-owner.{ps1,sh}) forward BOTH interpreter and state root.
+    owner_ps1 = (cs_bin / "codespaces-owner.ps1").read_text(encoding="utf-8")
+    owner_sh = (cs_bin / "codespaces-owner.sh").read_text(encoding="utf-8")
+    assert shims.SHIM_MARKER in owner_ps1 and "AGENT_CODESPACES_HOME" in owner_ps1
+    assert "param([switch]$EnsureSelected)" in owner_ps1
+    assert "ensure_owner_running(None)" in owner_ps1
+    assert "-m agent_codespaces @_arguments" in owner_ps1
+    assert shims.SHIM_MARKER in owner_sh and 'export AGENT_CODESPACES_HOME="$new_root"' in owner_sh
+    assert "exec \"$py\" -I -B -X utf8 -m 'agent_codespaces' 'owner' \"$@\"" in owner_sh
+
+    # Rollback restores runtime-root pointers, resolvers, and service entrypoints byte-for-byte.
+    removed = shims.remove(home)
+    assert removed["status"] == "removed"
+    for app in ("agent-worktrees", "agent-codespaces", "agent-dispatch"):
+        assert (suite / app / "runtime-root").read_text(encoding="utf-8") == f"{home / ('.' + app)}\n"
+    assert (cs_bin / "resolve-runtime.ps1").read_text(encoding="utf-8") == orig_cs_ps1
+    assert (cs_bin / "resolve-runtime.sh").read_text(encoding="utf-8") == orig_cs_sh
+    assert (cs_bin / "codespaces-owner.ps1").read_text(encoding="utf-8") == orig_owner_ps1
+    assert (cs_bin / "codespaces-owner.sh").read_text(encoding="utf-8") == orig_owner_sh
+
+
+def test_windows_retained_service_shims_preserve_cli_contracts_and_rollback(
+    tmp_path: Path,
+) -> None:
+    """codespaces-owner.ps1 preserves owner/owner --status/-EnsureSelected; session-sync-task.ps1 preserves run --prune and repo env."""
+    import venv
+
+    home = tmp_path
+    suite = home / ".copilot-extensions"
+    (suite / "install-footprint").parent.mkdir(parents=True, exist_ok=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    cs_slot = _seed_new_app(home, "agent-codespaces", "0.9.0")
+    logger_slot = _seed_new_app(home, "agent-logger", "0.8.1")
+
+    cs_bin = home / ".agent-codespaces" / "bin"
+    cs_bin.mkdir(parents=True, exist_ok=True)
+    orig_owner_ps1 = "# original codespaces-owner.ps1\n"
+    (cs_bin / "codespaces-owner.ps1").write_text(orig_owner_ps1, encoding="utf-8")
+
+    logger_bin = home / ".agent-logger" / "bin"
+    logger_bin.mkdir(parents=True, exist_ok=True)
+    repo_cfg_line = "$env:AGENT_LOGGER_REPO_CONFIG = 'C:\\Users\\demo\\o''brien\\config.yaml'"
+    repos_yaml_line = "$env:AGENT_WORKTREES_REPOS_YAML = 'C:\\Users\\demo\\repos.yaml'"
+    orig_logger_ps1 = (
+        "# original session-sync-task.ps1\n"
+        "$env:AGENT_LOGGER_HOME = 'C:\\legacy'\n"
+        f"{repo_cfg_line}\n"
+        f"{repos_yaml_line}\n"
+        "& python -m agent_logger.sync.engine run --prune\n"
+    )
+    (logger_bin / "session-sync-task.ps1").write_text(orig_logger_ps1, encoding="utf-8")
+    # Unrelated logger-sync.ps1 is not the Windows scheduled-task launcher and must not be touched.
+    (logger_bin / "logger-sync.ps1").write_text("# untouched\n", encoding="utf-8")
+
+    assert shims.install(home)["status"] == "installed"
+    # Second install must stay idempotent and preserve the extracted repo config lines.
+    assert shims.install(home)["installed"] == 0
+
+    task_ps1 = (logger_bin / "session-sync-task.ps1").read_text(encoding="utf-8")
+    assert shims.SHIM_MARKER in task_ps1
+    assert repo_cfg_line in task_ps1
+    assert repos_yaml_line in task_ps1
+    assert "-m agent_logger.sync.engine run --prune" in task_ps1
+    assert "Scheduled Logger sync does not accept command arguments." in task_ps1
+    assert (logger_bin / "logger-sync.ps1").read_text(encoding="utf-8") == "# untouched\n"
+
+    if os.name == "nt":
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        assert shell is not None
+        # Build real lightweight venvs so -I -B -X utf8 executes real Python modules.
+        for slot, mod_files in (
+            (
+                cs_slot,
+                {
+                    "agent_codespaces/__init__.py": "",
+                    "agent_codespaces/__main__.py": (
+                        "import json, os, sys\n"
+                        "print(json.dumps({'argv': sys.argv[1:], 'home': os.environ.get('AGENT_CODESPACES_HOME'), 'rt': os.environ.get('AGENT_RT_ROOT')}))\n"
+                    ),
+                    "agent_codespaces/connection_owner.py": (
+                        "import json, os\n"
+                        "def ensure_owner_running(arg):\n"
+                        "    print(json.dumps({'ensured': True, 'arg': arg, 'home': os.environ.get('AGENT_CODESPACES_HOME'), 'rt': os.environ.get('AGENT_RT_ROOT')}))\n"
+                        "    return True\n"
+                    ),
+                },
+            ),
+            (
+                logger_slot,
+                {
+                    "agent_logger/__init__.py": "",
+                    "agent_logger/sync/__init__.py": "",
+                    "agent_logger/sync/engine.py": (
+                        "import json, os, sys\n"
+                        "print(json.dumps({'argv': sys.argv[1:], 'home': os.environ.get('AGENT_LOGGER_HOME'), "
+                        "'rt': os.environ.get('AGENT_RT_ROOT'), "
+                        "'repo_cfg': os.environ.get('AGENT_LOGGER_REPO_CONFIG'), "
+                        "'repos_yaml': os.environ.get('AGENT_WORKTREES_REPOS_YAML')}))\n"
+                    ),
+                },
+            ),
+        ):
+            venv_dir = slot / ".venv"
+            shutil.rmtree(venv_dir, ignore_errors=True)
+            venv.create(venv_dir, with_pip=False, symlinks=False)
+            site_dir = venv_dir / "Lib" / "site-packages"
+            for rel, code in mod_files.items():
+                dest = site_dir / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(code, encoding="utf-8")
+
+        env = {**os.environ, "HOME": str(home), "USERPROFILE": str(home)}
+        expected_cs = str(suite / "apps" / "agent-codespaces")
+        expected_logger = str(suite / "apps" / "agent-logger")
+
+        # 1. Retained Windows task passes `owner` -> Python receives ['owner'], never ['owner', 'owner'].
+        r_task = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(cs_bin / "codespaces-owner.ps1"), "owner"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_task.returncode == 0, r_task.stderr
+        assert json.loads(r_task.stdout.strip()) == {"argv": ["owner"], "home": expected_cs, "rt": expected_cs}
+
+        # 2. `owner --status` forwards cleanly without duplicating `owner`.
+        r_status = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(cs_bin / "codespaces-owner.ps1"), "owner", "--status"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_status.returncode == 0, r_status.stderr
+        assert json.loads(r_status.stdout.strip()) == {"argv": ["owner", "--status"], "home": expected_cs, "rt": expected_cs}
+
+        # 3. `-EnsureSelected` runs ensure_owner_running(None) without forwarding the switch to Python.
+        r_ensure = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(cs_bin / "codespaces-owner.ps1"), "-EnsureSelected"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_ensure.returncode == 0, r_ensure.stderr
+        assert json.loads(r_ensure.stdout.strip()) == {
+            "ensured": True, "arg": None, "home": expected_cs, "rt": expected_cs,
+        }
+
+        # 4. `-EnsureSelected` with extra arguments is rejected.
+        r_bad_ensure = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(cs_bin / "codespaces-owner.ps1"), "-EnsureSelected", "owner"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_bad_ensure.returncode != 0
+        assert "does not accept command arguments" in (r_bad_ensure.stderr + r_bad_ensure.stdout)
+
+        # 5. Logger `session-sync-task.ps1` runs `run --prune` with new AGENT_LOGGER_HOME and preserved repo env.
+        r_log = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(logger_bin / "session-sync-task.ps1")],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_log.returncode == 0, r_log.stderr
+        assert json.loads(r_log.stdout.strip()) == {
+            "argv": ["run", "--prune"],
+            "home": expected_logger,
+            "rt": expected_logger,
+            "repo_cfg": "C:\\Users\\demo\\o'brien\\config.yaml",
+            "repos_yaml": "C:\\Users\\demo\\repos.yaml",
+        }
+
+        # 6. Logger `session-sync-task.ps1` rejects command arguments.
+        r_log_bad = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(logger_bin / "session-sync-task.ps1"), "extra"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_log_bad.returncode != 0
+        assert "does not accept command arguments" in (r_log_bad.stderr + r_log_bad.stdout)
+
+    # Rollback restores both Windows service launchers byte-for-byte.
+    assert shims.remove(home)["status"] == "removed"
+    assert (cs_bin / "codespaces-owner.ps1").read_text(encoding="utf-8") == orig_owner_ps1
+    assert (logger_bin / "session-sync-task.ps1").read_text(encoding="utf-8") == orig_logger_ps1
+
+
+def test_onboarding_overlay_refresh_cli_overrides_inherited_promoted_footprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit --local-promoted-footprint overrides inherited COPILOT_EXTENSIONS_PROMOTED_FOOTPRINT."""
+    from types import SimpleNamespace
+
+    from worktree_manager import (
+        footprint_migration_services as migration_services,
+        harness_onboarding,
+        promoted_footprint,
+    )
+
+    home = tmp_path / "home"
+    root = home / ".copilot-extensions"
+    launcher = root / "apps" / "agent-worktrees" / "versions" / "1.0.0" / "agent-worktrees.ps1"
+    launcher.parent.mkdir(parents=True, exist_ok=True)
+    launcher.write_text("# stub\n", encoding="utf-8")
+    folder_a = tmp_path / "footprint-a"
+    folder_b = tmp_path / "footprint-b"
+    anchor = tmp_path / "anchor"
+    anchor.mkdir()
+
+    monkeypatch.setenv(promoted_footprint.OVERRIDE_ENV, str(folder_a))
+    monkeypatch.setenv(promoted_footprint.OVERRIDE_DISABLE_ENV, "1")
+    monkeypatch.setattr(
+        migration_services, "side_launcher",
+        lambda _h, _app, _side: (launcher, root / "apps" / "agent-worktrees"),
+    )
+
+    captured: dict[str, Any] = {}
+
+    def fake_run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
+        captured["argv"] = argv
+        captured["env"] = dict(kwargs.get("env") or {})
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+    harness_onboarding._refresh_onboarded_overlays(
+        root, local_promoted_folder=folder_b, anchors={"harness": anchor},
+    )
+    assert captured["env"][promoted_footprint.OVERRIDE_ENV] == str(folder_b)
+    assert promoted_footprint.OVERRIDE_DISABLE_ENV not in captured["env"]
+    assert "--checkout" in captured["argv"] and str(anchor) in captured["argv"]
+
+
+def test_dispatch_and_index_retained_service_shims_move_interpreter_and_state_roots_with_rollback(
+    tmp_path: Path,
+) -> None:
+    """Dispatch runtime-gate.{ps1,sh} and Index service-runtime.{ps1,sh} move code+state roots together and roll back cleanly."""
+    import venv
+
+    home = tmp_path
+    suite = home / ".copilot-extensions"
+    (suite / "install-footprint").parent.mkdir(parents=True, exist_ok=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    disp_slot = _seed_new_app(home, "agent-dispatch", "0.28.0")
+    idx_slot = _seed_new_app(home, "agent-index", "0.9.0")
+
+    disp_bin = home / ".agent-dispatch" / "bin"
+    disp_bin.mkdir(parents=True, exist_ok=True)
+    orig_disp_ps1 = "# original dispatch runtime-gate.ps1\n"
+    orig_disp_sh = "#!/bin/sh\necho original-dispatch\n"
+    (disp_bin / "runtime-gate.ps1").write_text(orig_disp_ps1, encoding="utf-8")
+    (disp_bin / "runtime-gate.sh").write_text(orig_disp_sh, encoding="utf-8")
+
+    idx_root = home / ".agent-index"
+    idx_bin = idx_root / "bin"
+    idx_bin.mkdir(parents=True, exist_ok=True)
+    orig_idx_ps1 = "# original index service-runtime.ps1\n"
+    orig_idx_sh = "#!/bin/bash\necho original-index\n"
+    (idx_bin / "service-runtime.ps1").write_text(orig_idx_ps1, encoding="utf-8")
+    (idx_bin / "service-runtime.sh").write_text(orig_idx_sh, encoding="utf-8")
+    (idx_root / "service.env").write_text("AGENT_INDEX_MARKER=legacy\n", encoding="utf-8")
+    (suite / "apps" / "agent-index" / "service.env").write_text(
+        "AGENT_INDEX_MARKER=incoming\n", encoding="utf-8",
+    )
+
+    assert shims.install(home)["status"] == "installed"
+    assert shims.install(home)["installed"] == 0
+
+    assert shims.SHIM_MARKER in (disp_bin / "runtime-gate.ps1").read_text(encoding="utf-8")
+    assert 'export AGENT_DISPATCH_INSTALL_DIR="$new_root"' in (disp_bin / "runtime-gate.sh").read_text(encoding="utf-8")
+    assert shims.SHIM_MARKER in (idx_bin / "service-runtime.ps1").read_text(encoding="utf-8")
+    assert 'export AGENT_INDEX_HOME="$app_root"' in (idx_bin / "service-runtime.sh").read_text(encoding="utf-8")
+
+    expected_disp = str(suite / "apps" / "agent-dispatch")
+    expected_idx = str(suite / "apps" / "agent-index")
+
+    for slot, mod_files in (
+        (
+            disp_slot,
+            {
+                "agent_dispatch/__init__.py": "",
+                "agent_dispatch/__main__.py": (
+                    "import json, os, sys\n"
+                    "stdin = '' if sys.stdin.isatty() else sys.stdin.read()\n"
+                    "print(json.dumps({'module': 'agent_dispatch', 'argv': sys.argv[1:], "
+                    "'stdin': stdin, "
+                    "'install_dir': os.environ.get('AGENT_DISPATCH_INSTALL_DIR'), "
+                    "'rt': os.environ.get('AGENT_RT_ROOT')}))\n"
+                ),
+                "agent_dispatch/board_cli.py": (
+                    "import json, os, sys\n"
+                    "print(json.dumps({'module': 'agent_dispatch.board_cli', 'argv': sys.argv[1:], "
+                    "'install_dir': os.environ.get('AGENT_DISPATCH_INSTALL_DIR')}))\n"
+                ),
+            },
+        ),
+        (
+            idx_slot,
+            {
+                "agent_index/__init__.py": "",
+                "agent_index/__main__.py": (
+                    "import json, os, sys\n"
+                    "print(json.dumps({'argv': sys.argv[1:], "
+                    "'home': os.environ.get('AGENT_INDEX_HOME'), "
+                    "'marker': os.environ.get('AGENT_INDEX_MARKER'), "
+                    "'uv': os.environ.get('AGENT_INDEX_UV')}))\n"
+                ),
+            },
+        ),
+    ):
+        venv_dir = slot / ".venv"
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        venv.create(venv_dir, with_pip=False, symlinks=(os.name != "nt"))
+        site_dir = (
+            venv_dir / "Lib" / "site-packages"
+            if os.name == "nt"
+            else next((venv_dir / "lib").glob("python*/site-packages"))
+        )
+        for rel, code in mod_files.items():
+            dest = site_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(code, encoding="utf-8")
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"AGENT_DISPATCH_INSTALL_DIR", "AGENT_INDEX_HOME", "AGENT_INDEX_MARKER", "AGENT_RT_ROOT"}
+    }
+    env["HOME"] = str(home) if os.name == "nt" else home.as_posix()
+    env["USERPROFILE"] = str(home)
+
+    if os.name == "nt":
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        assert shell is not None
+        r_disp = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(disp_bin / "runtime-gate.ps1"), "serve", "--check"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_disp.returncode == 0, r_disp.stderr
+        assert json.loads(r_disp.stdout.strip()) == {
+            "module": "agent_dispatch", "argv": ["serve", "--check"], "stdin": "",
+            "install_dir": expected_disp, "rt": expected_disp,
+        }
+
+        # Board CLI module selection via AGENT_DISPATCH_COMMAND_MODULE + unsupported module rejection.
+        r_board = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(disp_bin / "runtime-gate.ps1"), "--port", "9090"],
+            env={**env, "AGENT_DISPATCH_COMMAND_MODULE": "agent_dispatch.board_cli"},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_board.returncode == 0, r_board.stderr
+        assert json.loads(r_board.stdout.strip()) == {
+            "module": "agent_dispatch.board_cli", "argv": ["--port", "9090"], "install_dir": expected_disp,
+        }
+        r_bad_mod = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(disp_bin / "runtime-gate.ps1")],
+            env={**env, "AGENT_DISPATCH_COMMAND_MODULE": "os"},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_bad_mod.returncode == 126
+
+        # Legacy argument-passing mode preserves embedded JSON quotes, empty args, and UTF-8 piped input.
+        r_legacy_pipe = subprocess.run(
+            [
+                shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                (
+                    "$PSNativeCommandArgumentPassing = 'Legacy'; "
+                    f"'café — résumé' | & '{disp_bin / 'runtime-gate.ps1'}' --criteria-json '[\"label\"]' ''"
+                ),
+            ],
+            env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+        )
+        assert r_legacy_pipe.returncode == 0, r_legacy_pipe.stderr
+        parsed_pipe = json.loads(r_legacy_pipe.stdout.strip())
+        assert parsed_pipe["argv"] == ["--criteria-json", '["label"]', ""]
+        assert parsed_pipe["stdin"].strip() == "café — résumé"
+
+        # Simulate legacy service.ps1 loading legacy service.env first, then dot-sourcing service-runtime.ps1.
+        r_idx = subprocess.run(
+            [
+                shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                (
+                    "$env:AGENT_INDEX_MARKER = 'legacy'; "
+                    f". '{idx_bin / 'service-runtime.ps1'}' -Root '{idx_root}' -Uv 'C:\\uv.exe'; "
+                    "& $IndexServicePython -I -B -X utf8 -m agent_index start"
+                ),
+            ],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_idx.returncode == 0, r_idx.stderr
+        assert json.loads(r_idx.stdout.strip()) == {
+            "argv": ["start"], "home": expected_idx, "marker": "incoming", "uv": "C:\\uv.exe",
+        }
+    else:
+        r_disp = subprocess.run(
+            ["/bin/sh", str(disp_bin / "runtime-gate.sh"), "serve", "--check"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_disp.returncode == 0, r_disp.stderr
+        assert json.loads(r_disp.stdout.strip()) == {
+            "module": "agent_dispatch", "argv": ["serve", "--check"], "stdin": "",
+            "install_dir": expected_disp, "rt": expected_disp,
+        }
+
+        r_board = subprocess.run(
+            ["/bin/sh", str(disp_bin / "runtime-gate.sh"), "--port", "9090"],
+            env={**env, "AGENT_DISPATCH_COMMAND_MODULE": "agent_dispatch.board_cli"},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_board.returncode == 0, r_board.stderr
+        assert json.loads(r_board.stdout.strip()) == {
+            "module": "agent_dispatch.board_cli", "argv": ["--port", "9090"], "install_dir": expected_disp,
+        }
+        r_bad_mod = subprocess.run(
+            ["/bin/sh", str(disp_bin / "runtime-gate.sh")],
+            env={**env, "AGENT_DISPATCH_COMMAND_MODULE": "os"},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_bad_mod.returncode == 126
+
+        r_idx = subprocess.run(
+            ["/bin/bash", str(idx_bin / "service-runtime.sh"), idx_root.as_posix(), "/usr/bin/uv", "service", ""],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_idx.returncode == 0, r_idx.stderr
+        assert json.loads(r_idx.stdout.strip()) == {
+            "argv": ["start"], "home": expected_idx, "marker": "incoming", "uv": "/usr/bin/uv",
+        }
+
+    # Rollback restores all four Dispatch and Index service files byte-for-byte.
+    assert shims.remove(home)["status"] == "removed"
+    assert (disp_bin / "runtime-gate.ps1").read_text(encoding="utf-8") == orig_disp_ps1
+    assert (disp_bin / "runtime-gate.sh").read_text(encoding="utf-8") == orig_disp_sh
+    assert (idx_bin / "service-runtime.ps1").read_text(encoding="utf-8") == orig_idx_ps1
+    assert (idx_bin / "service-runtime.sh").read_text(encoding="utf-8") == orig_idx_sh
+
+
+def test_bridge_retained_posix_service_shim_moves_interpreter_and_config_roots_with_rollback(
+    tmp_path: Path,
+) -> None:
+    """Retained ~/.agent-bridge/bin/start-agent-bridge forwards both interpreter and install/config/log roots with rollback."""
+    import venv
+
+    home = tmp_path
+    suite = home / ".copilot-extensions"
+    (suite / "install-footprint").parent.mkdir(parents=True, exist_ok=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    bridge_slot = _seed_new_app(home, "agent-bridge", "0.21.0")
+    bridge_bin = home / ".agent-bridge" / "bin"
+    bridge_bin.mkdir(parents=True, exist_ok=True)
+    orig_start = "#!/usr/bin/env bash\necho original-bridge\n"
+    (bridge_bin / "start-agent-bridge").write_text(orig_start, encoding="utf-8")
+
+    assert shims.install(home)["status"] == "installed"
+    assert shims.install(home)["installed"] == 0
+
+    shimmed = (bridge_bin / "start-agent-bridge").read_text(encoding="utf-8")
+    assert shims.SHIM_MARKER in shimmed
+    assert 'export AGENT_BRIDGE_INSTALL_DIR="$new_root"' in shimmed
+    assert 'export AGENT_BRIDGE_CONFIG_DIR="$new_root"' in shimmed
+    assert 'export AGENT_BRIDGE_CONNECT_LOG="$new_root/logs/connect.log"' in shimmed
+    assert 'exec "$py" -I -B -X utf8 -m agent_bridge start "$@"' in shimmed
+
+    if os.name != "nt":
+        venv_dir = bridge_slot / ".venv"
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        venv.create(venv_dir, with_pip=False, symlinks=True)
+        site_dir = next((venv_dir / "lib").glob("python*/site-packages"))
+        pkg = site_dir / "agent_bridge"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "__init__.py").write_text("", encoding="utf-8")
+        (pkg / "__main__.py").write_text(
+            "import json, os, sys\n"
+            "print(json.dumps({'argv': sys.argv[1:], "
+            "'install': os.environ.get('AGENT_BRIDGE_INSTALL_DIR'), "
+            "'config': os.environ.get('AGENT_BRIDGE_CONFIG_DIR'), "
+            "'log': os.environ.get('AGENT_BRIDGE_CONNECT_LOG'), "
+            "'cwd': os.getcwd()}))\n",
+            encoding="utf-8",
+        )
+        env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"AGENT_BRIDGE_INSTALL_DIR", "AGENT_BRIDGE_CONFIG_DIR", "AGENT_BRIDGE_CONNECT_LOG", "AGENT_RT_ROOT"}
+        }
+        env["HOME"] = home.as_posix()
+        env["USERPROFILE"] = str(home)
+        r = subprocess.run(
+            ["/bin/bash", str(bridge_bin / "start-agent-bridge"), "--port", "7777"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r.returncode == 0, r.stderr
+        expected = (suite / "apps" / "agent-bridge").as_posix()
+        data = json.loads(r.stdout.strip())
+        assert data["argv"] == ["start", "--port", "7777"]
+        assert data["install"] == expected
+        assert data["config"] == expected
+        assert data["log"] == f"{expected}/logs/connect.log"
+        assert Path(data["cwd"]).resolve() == (suite / "apps" / "agent-bridge").resolve()
+
+    assert shims.remove(home)["status"] == "removed"
+    assert (bridge_bin / "start-agent-bridge").read_text(encoding="utf-8") == orig_start
+
+
+
+
+
 
 

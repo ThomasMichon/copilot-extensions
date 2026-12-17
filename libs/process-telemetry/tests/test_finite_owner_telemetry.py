@@ -147,29 +147,54 @@ def test_pr_activity_projection_has_no_identity_fields() -> None:
 
 
 def test_pull_requests_schema_registered_and_projects_closed_actions() -> None:
-    assert SOURCES["agent-pull-requests"] == ("pull_requests.lifecycle.v1",)
+    assert SOURCES["agent-pull-requests"] == (
+        "pull_requests.lifecycle.v1",
+        "pull_requests.lifecycle.v2",
+    )
     owner = SinkSlot().configure_commands(source="agent-pull-requests")
     assert owner.source_schema == "pull_requests.lifecycle.v1"
 
-    offered, project = for_schema("pull_requests.lifecycle.v1")
+    offered_v1, project_v1 = for_schema("pull_requests.lifecycle.v1")
     event = {
         "kind": "pr", "action": "wait", "outcome": "success", "reason": "none",
         "duration_ms": 250, "repo": "example/alpha", "number": 99,
         "title": "sensitive title", "url": "https://example.test/pull/99",
     }
-    assert project(offered(event)) == {
+    assert project_v1(offered_v1(event)) == {
         "kind": "pr", "action": "wait", "outcome": "success", "reason": "none",
         "duration_ms": 250,
     }
 
     with pytest.raises(ValueError):
-        project(offered({
+        project_v1(offered_v1({
             "kind": "pr", "action": "unknown_verb", "outcome": "success", "reason": "none",
         }))
     with pytest.raises(ValueError):
-        project(offered({
+        project_v1(offered_v1({
             "kind": "stage", "stage": "claim", "outcome": "success", "reason": "none",
         }))
+
+    # Legacy v1 keeps its original closed enum unchanged; v2 admits expanded reasons.
+    offered_v2, project_v2 = for_schema("pull_requests.lifecycle.v2")
+    for reason in (
+        "master_credential_unavailable", "master_inventory_incomplete",
+        "master_pr_facts_unavailable", "snapshot_unavailable",
+        "master_timeout", "master_identity_mismatch",
+        "provider_error", "usage_error",
+    ):
+        with pytest.raises(ValueError):
+            project_v1(offered_v1({
+                "kind": "pr", "action": "status", "outcome": "failure",
+                "reason": reason, "duration_ms": 42,
+            }))
+        projected = project_v2(offered_v2({
+            "kind": "pr", "action": "status", "outcome": "failure",
+            "reason": reason, "duration_ms": 42, "detail": "private stderr",
+        }))
+        assert projected == {
+            "kind": "pr", "action": "status", "outcome": "failure",
+            "reason": reason, "duration_ms": 42,
+        }
 
 
 def test_buffered_sink_immediate_offer_after_start_has_zero_contention() -> None:

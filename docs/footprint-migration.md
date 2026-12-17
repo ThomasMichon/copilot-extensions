@@ -158,12 +158,66 @@ Run these checks before starting the next host in the fleet:
      `worktree_record_writer.installation_root` under `apps/agent-worktrees`.
    - Unlock Vault (`agent-vault unlock`) if used on this host.
    - Re-enable autonomous Dispatch supervisors only after verification passes.
-5. **Rollback readiness check (read-only):**
+5. **Local promotion footprint & existing-worktree overlays:**
+   - On direct `main` hosts (no explicit `promoted-footprint-override.json`),
+     confirm `~/.copilot-extensions/main-marketplace` and
+     `~/.copilot-extensions/main-marketplace-state.json` exist and contain zero
+     `.local-promotion-in-progress.json` marker.
+   - Confirm `agent-worktrees refresh-promoted-overlays --json` reports
+     `"ok": true`, `"override_active": true`, and `"errors": []`, and that
+     existing worktrees' `.github/copilot/settings.local.json` entries point
+     `extraKnownMarketplaces.copilot-extensions` to the local promotion
+     footprint directory.
+6. **Rollback readiness check (read-only):**
    - `worktree-manager footprint migrate --plan` reports
      `"direction": "new-to-legacy"`, `"selector": "new"`, and `"ready": true`.
 
 Allow the migrated host to soak under normal use before migrating additional
 machines.
+
+## Fleet-wide cutover: retiring global `copilot-extensions`
+
+Once **every** machine in the fleet has migrated to `selector=new` and soaked
+cleanly, retire the global remote `copilot-extensions` marketplace registration
+in this order (do not uninstall global `copilot-extensions` while any machine
+still relies on `selector=legacy`):
+
+1. **Verify every host resolves a local promotion footprint:**
+   - Direct `main` hosts have a current `~/.copilot-extensions/main-marketplace`
+     (materialized by `footprint migrate`, onboarding, or `worktree-manager update`).
+   - Local-promotion hosts have a validated `promoted-footprint-override.json`
+     pointing to their constant local promoted footprint `<root>`.
+2. **Repair `.github/copilot/settings.local.json` across every existing worktree:**
+   - Run `agent-worktrees refresh-promoted-overlays --json` on each host and
+     confirm `"ok": true`, `"override_active": true`, and `"errors": []`.
+   - This sweeps all registered project anchors, all `worktree`/`knowledge`-class
+     repositories in `repos.yaml`, and every live `git worktree list` checkout,
+     healing stale footprint paths or legacy GitHub `copilot-extensions` entries
+     while preserving custom operator edits and unrelated `enabledPlugins`.
+   - Any existing worktree opened or resumed later also repairs its own
+     `.github/copilot/settings.local.json` dynamically before Copilot starts
+     (`prepare_for_launch`, `compose-plugins`, `worktree_sync`, `bind-session`,
+     and background `SessionStart`).
+3. **Audit user-global activation and uninstall global `copilot-extensions` registrations on each host:**
+   - Repository `.github/copilot/settings.local.json` overlays redirect
+     marketplace sources (`extraKnownMarketplaces`), not user-global
+     `enabledPlugins` or user-level session-extension activation (which Copilot's
+     loader still requires at user level). Before removing global installations,
+     audit `~/.copilot/settings.json` / `~/.copilot/installed-plugins/` to confirm
+     every required plugin and session extension has a supported local-source
+     replacement or re-installation from the local promotion footprint directory.
+   - Once verified, remove obsolete global remote `copilot-extensions` plugin
+     installations and the remote `copilot-extensions` marketplace registration
+     via Copilot's plugin CLI
+     (`copilot plugin uninstall <plugin>@copilot-extensions` /
+     `copilot plugin marketplace remove copilot-extensions`) so no session
+     silently falls back to a stale global remote payload under
+     `~/.copilot/installed-plugins/copilot-extensions/`.
+4. **Coordinated restart of live agents:**
+   - Restart active Copilot sessions (via clean context handoff / resume or
+     coordinated Picker / Bridge restart) so every running agent reloads its
+     plugins exclusively from the local promotion footprint declared in its
+     worktree's `.github/copilot/settings.local.json`.
 
 ## Rolling back to the legacy footprint
 

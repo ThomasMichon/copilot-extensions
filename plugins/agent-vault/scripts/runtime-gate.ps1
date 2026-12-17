@@ -271,6 +271,7 @@ function Resolve-RuntimePython {
     $script:AgentRtPy = $null
     $env:AGENT_RT_ROOT = $runtimeRoot
     . $runtimeResolver -TraceMode $TraceMode
+    if ($env:AGENT_RT_ROOT) { $script:runtimeRoot = $env:AGENT_RT_ROOT }
     return $AgentRtPy
 }
 

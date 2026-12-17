@@ -98,6 +98,30 @@ def _page(
                   key=lambda pull: pull["number"])
     result: dict[str, Any] = {"identity": identity.document(), "inventory": row["inventory"],
               "pulls": [], "more": False, "cursor": state["next_sequence"] - 1, "now": now}
+    pending = [
+        num for num in row.get("pending_reconciliations", ())
+        if num > after and (number is None or num == number)
+    ]
+    if pending:
+        candidate_pending = {**result, "pending_reconciliations": pending}
+        if len(json.dumps(candidate_pending, allow_nan=False).encode()) <= budget:
+            result["pending_reconciliations"] = pending
+    deselected = [
+        item for item in row.get("deselected_reconciliations", ())
+        if item["number"] > after and (number is None or item["number"] == number)
+    ]
+    if deselected:
+        candidate_deselected = {**result, "deselected_reconciliations": deselected}
+        if len(json.dumps(candidate_deselected, allow_nan=False).encode()) <= budget:
+            result["deselected_reconciliations"] = deselected
+    terminal = [
+        item for item in row.get("terminal_reconciliations", ())
+        if item["number"] > after and (number is None or item["number"] == number)
+    ]
+    if terminal:
+        candidate_terminal = {**result, "terminal_reconciliations": terminal}
+        if len(json.dumps(candidate_terminal, allow_nan=False).encode()) <= budget:
+            result["terminal_reconciliations"] = terminal
     for pull in rows[:limit]:
         candidate = {**result, "pulls": [*result["pulls"], pull]}
         if len(json.dumps(candidate, allow_nan=False).encode()) > budget:
@@ -210,14 +234,33 @@ class RepositorySubscriptions:
                     if creation_cutoff is not None:
                         check_creation()
                     after = state["next_sequence"] - 1 if request["after"] is None else request["after"]
-                    floor = state["events"][0]["sequence"] - 1 if state["events"] else state["next_sequence"] - 1
+                    target_repo_row = next((
+                        item for item in state["repositories"]
+                        if RepositoryIdentity.parse(item["identity"]).key == key
+                    ), None)
+                    target_floor = (
+                        int(target_repo_row["inventory"].get("history_floor") or 0)
+                        if target_repo_row is not None else 0
+                    )
+                    global_floor = state["events"][0]["sequence"] - 1 if state["events"] else state["next_sequence"] - 1
+                    floor = max(global_floor, target_floor)
                     if after < floor:
                         raise RepositoryHistoryGap("query a new baseline before a new subscription")
                     if after >= state["next_sequence"]:
                         raise ValueError("future repository cursor")
+                    target_floors = {
+                        RepositoryIdentity.parse(item["identity"]).key: int(
+                            item["inventory"].get("history_floor") or 0
+                        )
+                        for item in state["repositories"]
+                        if item["inventory"].get("history_floor")
+                    }
                     state["registrations"] = [old for old in state["registrations"] if not (
                         old["expires_at"] + 86400 < now
-                        and old["delivered"] <= old["acknowledged"]
+                        and (
+                            old["delivered"] <= old["acknowledged"]
+                            or old["acknowledged"] < target_floors.get(old["target"], 0)
+                        )
                     )]
                     if len(state["registrations"]) >= MAX_REGISTRATIONS:
                         raise RepositoryRequestConflict("subscription capacity reached")
@@ -271,6 +314,16 @@ class RepositorySubscriptions:
                     limit = _integer(payload.get("limit", 16), 1, 16)
                     if not row["acknowledged"] <= after <= row["delivered"]:
                         raise ValueError("event cursor must retain the admitted delivery position")
+                    target_repo_row = next((
+                        item for item in state["repositories"]
+                        if RepositoryIdentity.parse(item["identity"]).key == key
+                    ), None)
+                    target_floor = (
+                        int(target_repo_row["inventory"].get("history_floor") or 0)
+                        if target_repo_row is not None else 0
+                    )
+                    if target_floor and after < target_floor:
+                        raise RepositoryHistoryGap("event history gap; rebaseline from query before resuming")
                     raw_excluded = row["request"].get("exclude_authors")
                     excluded_set = frozenset(raw_excluded) if isinstance(raw_excluded, list) else frozenset()
                     events = [event for event in state["events"] if (
@@ -295,9 +348,17 @@ class RepositorySubscriptions:
                     if row["acknowledged_event"] == event_id:
                         result = {"status": "acknowledged", "event_id": event_id}
                     else:
+                        target_repo_row = next((
+                            item for item in state["repositories"]
+                            if RepositoryIdentity.parse(item["identity"]).key == key
+                        ), None)
+                        target_floor = (
+                            int(target_repo_row["inventory"].get("history_floor") or 0)
+                            if target_repo_row is not None else 0
+                        )
                         event = next((event for event in state["events"]
                                       if event["event_id"] == event_id and event["target"] == key), None)
-                        if event is None:
+                        if event is None or (target_floor and event["sequence"] <= target_floor):
                             raise RepositoryHistoryGap("original event no longer retained")
                         if event["sequence"] > row["delivered"]:
                             raise ValueError("event was not admitted for delivery")

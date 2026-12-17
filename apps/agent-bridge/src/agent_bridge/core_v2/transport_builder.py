@@ -22,6 +22,7 @@ from .session_view import deserialize_spawn_target
 from .transports import VenueCapabilities, VenueTransport
 
 _CONTAINERS_COPILOT_ARGS_ENV = "AGENT_CONTAINERS_EXEC_COPILOT_ARGS"
+_CONTAINERS_EXEC_SUBDIR_ENV = "AGENT_CONTAINERS_EXEC_SUBDIR"
 
 _LEGACY_ONLY_START_KWARGS = frozenset({
     "creation_session_id",
@@ -330,11 +331,15 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         prepare_target = _bind_from_metadata(_extra_copilot_args(target, metadata))
     merged_env.pop(_CONTAINERS_POLICY_CONTEXT_ENV, None)
     merged_env.pop(_CONTAINERS_COPILOT_ARGS_ENV, None)
+    merged_env.pop(_CONTAINERS_EXEC_SUBDIR_ENV, None)
     driver_exec_target: SpawnTarget | None = None
     if target.spawn_command and _is_agent_containers_target(target):
         extra_args = _extra_copilot_args(target, metadata)
         if extra_args:
             merged_env[_CONTAINERS_COPILOT_ARGS_ENV] = json.dumps(extra_args)
+        if target.subdir:
+            from ..subtree_targeting import apply_container_exec_subdir_env
+            apply_container_exec_subdir_env(target, merged_env)
         if _declares_driver_exec_policy(target):
             merged_env[_CONTAINERS_POLICY_CONTEXT_ENV] = policy_context
             venue = target.venue if isinstance(target.venue, dict) else {}

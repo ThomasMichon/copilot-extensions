@@ -970,13 +970,19 @@ def list_worktree_sessions(record: tracking.WorktreeRecord) -> list[dict[str, An
     return out
 
 
-def read_session_transcript(session_id: str) -> list[dict[str, Any]]:
+def read_session_transcript(
+    session_id: str,
+    *,
+    tail: int | None = None,
+) -> list[dict[str, Any]]:
     """Return the renderable events for a single Copilot session.
 
     Reads ``~/.copilot/session-state/<session_id>/events.jsonl`` and
     returns the subset of events that render meaningfully in a transcript
-    view (see ``_RENDERABLE_EVENT_TYPES``).  Returns an empty list if the
-    session or its event log is absent.
+    view (see ``_RENDERABLE_EVENT_TYPES``).  When *tail* is a positive integer,
+    reads backwards from EOF and returns at most the newest *tail* renderable
+    events in chronological order.  Returns an empty list if the session or
+    its event log is absent.
     """
     valid_session_id = validate_session_id(session_id)
     if valid_session_id is None:
@@ -985,6 +991,17 @@ def read_session_transcript(session_id: str) -> list[dict[str, Any]]:
     events_file = session_dir / valid_session_id / "events.jsonl"
     if not events_file.is_file():
         return []
+
+    if tail is not None:
+        if tail <= 0:
+            return []
+        from . import session_tail as session_tail_mod
+
+        return session_tail_mod.read_renderable_transcript_tail(
+            events_file,
+            _RENDERABLE_EVENT_TYPES,
+            tail=tail,
+        )
 
     events: list[dict[str, Any]] = []
     try:

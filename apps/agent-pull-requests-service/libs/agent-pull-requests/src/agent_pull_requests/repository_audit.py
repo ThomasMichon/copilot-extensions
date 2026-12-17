@@ -58,7 +58,7 @@ def _registrations(
 
 def _pull(pull: dict[str, Any]) -> dict[str, Any]:
     facts, activity = pull["facts"], pull.get("activity")
-    return {
+    doc: dict[str, Any] = {
         "number": pull["number"], "member": pull["member"], "observed_at": pull["observed_at"],
         "error": pull["error"],
         "facts": None if facts is None else {
@@ -69,6 +69,9 @@ def _pull(pull: dict[str, Any]) -> dict[str, Any]:
             name: activity[name] for name in ("candidate", "conflict")
         },
     }
+    if pull.get("reconcile_pending") is True:
+        doc["reconcile_pending"] = True
+    return doc
 
 
 def audit(
@@ -82,9 +85,14 @@ def audit(
     _integer(max_age_seconds, 1, 86400)
     if reviewer is not None and (number is None or not activity):
         raise ValueError("reviewer audit requires a pull number and selected activity storage")
-    floor = state["events"][0]["sequence"] - 1 if state["events"] else state["next_sequence"] - 1
+    global_floor = state["events"][0]["sequence"] - 1 if state["events"] else state["next_sequence"] - 1
     repository = next((row for row in state["repositories"]
                        if RepositoryIdentity.parse(row["identity"]).key == identity.key), None)
+    target_floor = (
+        int(repository["inventory"].get("history_floor") or 0)
+        if repository is not None else 0
+    )
+    floor = max(global_floor, target_floor)
     own, foreign = _registrations(state, identity.key, consumer, now, floor)
     pulls = repository["pulls"] if repository is not None else []
     result: dict[str, Any] = {
@@ -97,11 +105,67 @@ def audit(
     if number is None:
         return result
     selected = next((pull for pull in pulls if pull["number"] == number), None)
-    result["pull"] = {"number": number, "outcome": "not_observed"} if selected is None else {
-        "outcome": "observed", **_pull(selected), "perspectives": {
-            "author": author_action(selected, now=now, max_age_seconds=max_age_seconds),
-        },
-    }
+    if selected is None:
+        pending_reconciliations = (
+            repository.get("pending_reconciliations", ()) if repository is not None else ()
+        )
+        deselected_reconciliations = (
+            repository.get("deselected_reconciliations", ()) if repository is not None else ()
+        )
+        terminal_reconciliations = (
+            repository.get("terminal_reconciliations", ()) if repository is not None else ()
+        )
+        deselected = next(
+            (item for item in deselected_reconciliations if item["number"] == number),
+            None,
+        )
+        terminal = next(
+            (item for item in terminal_reconciliations if item["number"] == number),
+            None,
+        )
+        if number in pending_reconciliations:
+            result["pull"] = {
+                "number": number,
+                "outcome": "reconcile_pending",
+                "member": False,
+                "reconcile_pending": True,
+            }
+        elif terminal is not None:
+            result["pull"] = {
+                "number": number,
+                "outcome": "terminal",
+                "member": False,
+                "observed_at": terminal["observed_at"],
+                "error": "",
+                "facts": {
+                    "pr_state": terminal["pr_state"],
+                    "merged": terminal["merged"],
+                    "head_sha": terminal["head_sha"],
+                    "base_sha": terminal["base_sha"],
+                },
+            }
+        elif deselected is not None:
+            result["pull"] = {
+                "number": number,
+                "outcome": "deselected",
+                "member": False,
+                "observed_at": deselected["observed_at"],
+                "error": "",
+                "facts": {
+                    "pr_state": "open",
+                    "merged": False,
+                    "head_sha": deselected["head_sha"],
+                    "base_sha": deselected["base_sha"],
+                },
+            }
+        else:
+            result["pull"] = {"number": number, "outcome": "not_observed"}
+    else:
+        result["pull"] = {
+            "outcome": "observed", **_pull(selected), "perspectives": {
+                "author": author_action(selected, now=now, max_age_seconds=max_age_seconds),
+            },
+        }
     if reviewer is not None:
         from .repository_reviewer import projection
         projected, actions = projection(

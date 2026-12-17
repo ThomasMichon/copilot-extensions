@@ -246,6 +246,7 @@ function Resolve-RuntimePython {
     try {
         $env:AGENT_RT_ROOT = $runtimeRoot
         . $runtimeResolver -TraceMode $TraceMode
+        if ($env:AGENT_RT_ROOT) { $script:runtimeRoot = $env:AGENT_RT_ROOT }
     } finally {
         $env:AGENT_RT_ROOT = $previousRoot
     }

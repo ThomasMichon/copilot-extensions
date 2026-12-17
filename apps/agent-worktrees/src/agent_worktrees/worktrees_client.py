@@ -412,8 +412,7 @@ def emit_current(args: Namespace) -> int:
     }
     if passive:
         request["passive"] = True
-    if not getattr(args, "follow", False):
-        request["include_charter"] = True
+    request["include_charter"] = True
     if getattr(args, "refresh", False):
         import uuid
 

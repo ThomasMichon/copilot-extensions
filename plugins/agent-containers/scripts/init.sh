@@ -429,8 +429,9 @@ if [[ -z "$_payload" || ! -f "$_payload/scripts/runtime-gate.sh" ]]; then
                 exit 126
             fi
             if [[ -n "$AGENT_RT_PY" ]]; then
-                export AGENT_CONTAINERS_HOME="$_root"
-                export AGENT_CONTAINERS_STATE_DIR="$_root"
+                _app_root="${AGENT_RT_ROOT:-$_root}"
+                export AGENT_CONTAINERS_HOME="$_app_root"
+                export AGENT_CONTAINERS_STATE_DIR="$_app_root"
                 exec "$AGENT_RT_PY" -m agent_containers "$@"
             fi
         fi
@@ -616,7 +617,7 @@ cat > "$TMP" << EOF
   "deployed_by": "$(hostname)-$(uname -s | tr '[:upper:]' '[:lower:]')",
   "source": {
     "kind": "$KIND",
-    "path": "$PLUGIN_DIR",
+    "path": "${COPILOT_PLUGIN_STAGED_FROM:-$PLUGIN_DIR}",
     "repo": "copilot-extensions",
     "plugin": "agent-containers",
     "version": "$VER",

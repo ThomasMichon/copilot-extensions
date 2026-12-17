@@ -74,18 +74,24 @@ def resolve_cwd(args: argparse.Namespace) -> Path:
 
 
 def emit_error(
-    message: str,
-    *,
-    json_mode: bool,
-    repo: str | None = None,
-    number: int | None = None,
+    message: str, *, json_mode: bool, repo: str | None = None,
+    number: int | None = None, exc: BaseException | None = None,
 ) -> None:
+    from . import consumer_telemetry, rotating_logs
+
+    active_exc = exc if exc is not None else sys.exc_info()[1]
+    consumer_telemetry.note_failure_reason(message, exc=active_exc)
+    rotating_logs.note_cli_detail(message)
     if json_mode:
         payload: dict[str, object] = {"error": message}
         if repo:
             payload["repo"] = repo
         if number is not None:
             payload["number"] = number
+        if active_exc is not None and hasattr(active_exc, "retryable"):
+            payload["retryable"] = bool(getattr(active_exc, "retryable", False))
+            if hasattr(active_exc, "refresh_hint_sent"):
+                payload["refresh_hint_sent"] = bool(getattr(active_exc, "refresh_hint_sent", False))
         print(json.dumps(payload))
     else:
         print(f"agent-pull-requests: {message}", file=sys.stderr)
@@ -641,10 +647,11 @@ def run_status(
                 observe_snapshot(
                     repo, number,
                     snapshot_from_status(status, provider=config.protocol, fallback_checks_state=prior_checks),
-                    config=config, watch_request=watch_request, state_root=root, master_config=m_cfg,
+                    config=config, watch_request=watch_request, state_root=root,
+                    master_config=m_cfg, master_client=master_client,
                 )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc)
         return 2 if isinstance(exc, ValueError) else 1
 
     emit_status_formatted(
@@ -833,7 +840,7 @@ def run_wait(
                 break
             sleep_fn(min(interval, remaining))
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
+        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None), exc=exc)
         return 2 if isinstance(exc, ValueError) else 1
 
     if last_status is None or last_snap is None:

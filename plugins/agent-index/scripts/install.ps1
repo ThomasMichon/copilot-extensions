@@ -2554,7 +2554,10 @@ function Write-ServiceFiles {
     $launcherContent = @"
 `$ErrorActionPreference = 'Stop'
 `$env:PYTHONUTF8 = '1'
-`$envFile = '$($EnvFile -replace "'","''")'
+. '$((Join-Path $InstallDir 'bin\service-runtime.ps1') -replace "'","''")' ``
+    -Root '$($InstallDir -replace "'","''")' -Uv '$($uv -replace "'","''")'
+`$env:AGENT_INDEX_HOME = `$IndexServiceRoot
+`$envFile = Join-Path `$IndexServiceRoot 'service.env'
 if (Test-Path `$envFile) {
     Get-Content `$envFile | ForEach-Object {
         `$line = `$_.Trim()
@@ -2564,8 +2567,6 @@ if (Test-Path `$envFile) {
         }
     }
 }
-. '$((Join-Path $InstallDir 'bin\service-runtime.ps1') -replace "'","''")' ``
-    -Root '$($InstallDir -replace "'","''")' -Uv '$($uv -replace "'","''")'
 & `$IndexServicePython -I -B -X utf8 -m agent_index start
 exit `$LASTEXITCODE
 "@

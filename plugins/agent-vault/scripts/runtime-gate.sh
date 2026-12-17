@@ -120,6 +120,9 @@ resolve_runtime() {
     . "$RUNTIME_RESOLVER"
     result=$?
     set -e
+    if [[ "$result" -eq 0 && -n "${AGENT_RT_ROOT:-}" ]]; then
+        RUNTIME_ROOT="$AGENT_RT_ROOT"
+    fi
     return "$result"
 }
 
