@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from collections.abc import Callable
 
@@ -100,6 +100,13 @@ class StandingRecoveryRevokeBody(StandingRevisionBody):
 class StandingRecoveryBatchBody(_Body):
     cursor: StrictStr | None = Field(default=None, min_length=1, max_length=1024)
     limit: StrictInt = Field(default=1, ge=1, le=10)
+
+
+class StandingIdleBody(StandingReserveBody):
+    expected_generation: StrictInt = _Revision
+    owner_session_id: StrictStr = _Text
+    expected_head_revision: StrictInt = _Revision
+    posture: Literal["parked", "active"]
 
 
 def standing_capability(queue: TaskQueue) -> dict[str, Any]:
@@ -230,6 +237,28 @@ def register_standing_routes(
             owner_session_id=body.owner_session_id,
             expected_conclusion_revision=body.expected_conclusion_revision,
         ), task_id)
+
+    @app.put("/tasks/{task_id}/standing/idle-posture", dependencies=control)
+    def idle_posture(task_id: str, body: StandingIdleBody) -> dict[str, Any]:
+        from .standing_idle import StandingIdleFence, set_idle_posture
+
+        workspace = _workspace(body.workspace)
+        return mutate("idle_posture_changed", lambda: set_idle_posture(
+            queue, task_id, workspace,
+            fence=StandingIdleFence(
+                body.expected_revision, body.expected_generation, body.owner_session_id,
+                body.expected_head_revision,
+            ),
+            parked=body.posture == "parked",
+        ), task_id)
+
+    @app.get("/standing-charters/idle-posture-capabilities", dependencies=control)
+    def idle_posture_capabilities() -> dict[str, int]:
+        from .assignment_local_standing import LocalStandingRelationshipWriter
+
+        return {"logical_idle_posture": int(isinstance(
+            queue._standing_relationship_writer, LocalStandingRelationshipWriter,
+        ))}
 
     @app.post("/tasks/{task_id}/standing/recovery-grant", dependencies=control)
     def recovery_grant(task_id: str, body: StandingRecoveryGrantBody) -> dict[str, Any]:

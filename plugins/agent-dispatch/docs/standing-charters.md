@@ -36,6 +36,7 @@ is never retried against a newer state on the caller's behalf.
 | `accept` | Accept one already-existing native head; `--expected-owner-session-id` names a predecessor for succession. The same head may re-accept after a declaration change to cover the new revision without a new owner |
 | `cancel` | Cancel an unaccepted reservation (including one retired before acceptance) and settle its original relationship; never inspects, accepts or launches a head |
 | `release` | Detach an owner with exact native conclusion evidence |
+| `idle-posture` (HTTP) | Record or clear a logical idle park against the current accepted native owner; does not stop or resume its process |
 | `recovery-grant` | Delegate bounded recovery of an already accepted pairing; never staff or launch |
 | `recovery-revoke` | Revoke future recovery while retaining unresolved effects and custody |
 | `retire` | Close admission; retain any occupant, hold and unresolved obligation |
@@ -124,6 +125,20 @@ or clear task relationships. The native process is available for its existing
 work owners. Unsupported historical journals, admitted-runtime custody,
 unsettled cold-update recovery, missing process identity and changed owners
 remain explicit holds rather than alternate launch paths.
+
+### Logical idle posture
+
+The control-authorized idle-posture route requires the exact standing revision,
+assignment generation, workspace incarnation and accepted native head. To
+record `parked`, the local Worktrees and Bridge owners must confirm the original
+relationship and a positively quiescent session. The coordinator rechecks the
+binding, holds and any pending recovery in its write transaction. A logical
+park preserves the assignment, acceptance and task status. It is an audit
+record of an idle observation, not a recovery veto or a claim that the
+process stopped. `active` clears that record without waking the process or
+overriding Bridge's independent recovery stop. Read the record only against
+the same accepted binding; it does not apply to a successor. A steering
+answer does not clear it.
 
 ### Recovery under agent-roles
 
@@ -252,6 +267,8 @@ an older peer CLI refuses the unknown flag. The HTTP filter is
 | `POST /tasks/{id}/standing/accept` | reserve fields plus `expected_generation`, `owner_session_id`, `expected_head_revision`, optional `expected_owner_session_id` |
 | `POST /tasks/{id}/standing/cancel` | reserve fields plus `expected_generation` |
 | `POST /tasks/{id}/standing/release` | reserve fields plus `expected_generation`, `owner_session_id`, `expected_conclusion_revision` |
+| `PUT /tasks/{id}/standing/idle-posture` | reserve fields plus `expected_generation`, `owner_session_id`, `expected_head_revision`, `posture` (`parked` or `active`) |
+| `GET /standing-charters/idle-posture-capabilities` | No body; returns `logical_idle_posture` (`1` for the supported local owner, otherwise `0`) |
 | `POST /tasks/{id}/standing/recovery-grant` | reserve fields plus `expected_generation`, `owner_session_id`, `grant_id`, `authority_ref`, finite `expires_at` and positive integer `max_attempts` |
 | `POST /tasks/{id}/standing/recovery-revoke` | `expected_revision`, `grant_id` |
 | `POST /standing/recovery/reconcile` | optional nullable `cursor`, integer `limit` (1-10, default 1); control-authorized bounded native recovery page |
@@ -299,6 +316,9 @@ consumer; explicit alternate factories report `0`. The supervisor negotiates
 it before posting a bounded page, retaining its cursor on an unknown response.
 Older providers without this capability receive no recovery request. Source
 enrollment without a grant still has no recovery effect.
+
+`logical_idle_posture: 1` advertises the local control route, not physical
+suspension, a recovery veto or event-wake support.
 
 ## Mixed versions and rollback
 
