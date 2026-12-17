@@ -493,6 +493,116 @@ def test_reap_pair_fast_skips_unfinalized_and_already_retired_without_locks(
     assert report2["ok"] and report2["already_retired"] and not report2["removed"]
 
 
+def test_bulk_candidate_pair_ids_skips_historically_absent_pairs_but_keeps_extant_and_orphaned_companions(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Bulk --clean --paired skips pre-receipt finalized pairs absent on both sides without skipping orphaned -k siblings."""
+    from agent_worktrees import paired_cleanup_bulk
+
+    harness_tdir = tmp_path / "repos" / "harness-repo" / "worktrees"
+    knowledge_tdir = tmp_path / "repos" / "knowledge-repo" / "worktrees"
+    harness_tdir.mkdir(parents=True)
+    knowledge_tdir.mkdir(parents=True)
+
+    def _write_pair(
+        wid: str,
+        *,
+        primary_exists: bool,
+        sibling_exists: bool,
+        primary_status: str = "finalized",
+        sibling_status: str = "finalized",
+        with_receipt: bool = False,
+        with_sibling_yaml: bool = True,
+    ) -> None:
+        p_path = tmp_path / "checkouts" / "harness" / wid
+        s_path = tmp_path / "checkouts" / "knowledge" / f"{wid}-k"
+        if primary_exists:
+            p_path.mkdir(parents=True, exist_ok=True)
+        if sibling_exists:
+            s_path.mkdir(parents=True, exist_ok=True)
+        p_rec = tracking.WorktreeRecord(
+            worktree_id=wid,
+            branch=f"worktree/{wid}",
+            worktree_path=str(p_path),
+            repo="harness-repo",
+            machine="test-host",
+            platform="windows",
+            started_at="2026-11-01T10:00:00",
+            last_resumed_at="2026-11-01T10:00:00",
+            resume_count=0,
+            title=None,
+            status=primary_status,  # type: ignore[arg-type]
+            completed_at="2026-11-01T11:00:00" if primary_status == "finalized" else None,
+            pair_id=f"pair-{wid}",
+            pair_role="harness",
+            pair_kind="worktree",
+            pair_ref=f"test-host/knowledge-repo/{wid}-k",
+        )
+        tracking.save_record(p_rec, harness_tdir / f"{wid}.yaml")
+        if with_receipt:
+            (harness_tdir / f"{wid}.paired-cleanup.json").write_text('{"version": 2}\n', encoding="utf-8")
+        if with_sibling_yaml:
+            s_rec = tracking.WorktreeRecord(
+                worktree_id=f"{wid}-k",
+                branch=f"worktree/{wid}-k",
+                worktree_path=str(s_path),
+                repo="knowledge-repo",
+                machine="test-host",
+                platform="windows",
+                started_at="2026-11-01T10:00:00",
+                last_resumed_at="2026-11-01T10:00:00",
+                resume_count=0,
+                title=None,
+                status=sibling_status,  # type: ignore[arg-type]
+                completed_at="2026-11-01T11:00:00" if sibling_status == "finalized" else None,
+                pair_id=f"pair-{wid}",
+                pair_role="knowledge",
+                pair_kind="worktree",
+                pair_ref=f"test-host/harness-repo/{wid}",
+            )
+            tracking.save_record(s_rec, knowledge_tdir / f"{wid}-k.yaml")
+
+    _write_pair("wt-historical-gone", primary_exists=False, sibling_exists=False)
+    _write_pair("wt-historical-no-sib", primary_exists=False, sibling_exists=False, with_sibling_yaml=False)
+    _write_pair("wt-orphaned-k", primary_exists=False, sibling_exists=True)
+    _write_pair("wt-extant-both", primary_exists=True, sibling_exists=True)
+    _write_pair("wt-with-receipt", primary_exists=False, sibling_exists=False, with_receipt=True)
+    _write_pair("wt-active-sib", primary_exists=False, sibling_exists=False, sibling_status="active")
+
+    monkeypatch.setattr("agent_worktrees.config.tracking_dir", lambda: harness_tdir)
+    monkeypatch.setattr(
+        "agent_worktrees.config.project_dir",
+        lambda name: tmp_path / "repos" / name,
+    )
+
+    ids = paired_cleanup_bulk._candidate_pair_ids()
+    assert "wt-historical-gone" not in ids
+    assert "wt-historical-no-sib" not in ids
+    assert "wt-orphaned-k" in ids
+    assert "wt-extant-both" in ids
+    assert "wt-with-receipt" in ids
+    assert "wt-active-sib" in ids
+
+
+def test_reap_pair_fast_fails_without_locks_when_companion_absent_and_no_receipt(
+    existing_pair: SimpleNamespace, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit reap_pair refuses absent-companion pairs without acquiring FinalizeLock when no receipt exists."""
+    parent, child = _make_finalized_pair(existing_pair)
+    shutil.rmtree(Path(parent.worktree_path))
+    shutil.rmtree(Path(child.worktree_path))
+
+    def forbid_lock(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("FinalizeLock must not be acquired for absent-companion pair without receipt")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(finalize_lock, "FinalizeLock", forbid_lock)
+        report = paired_cleanup.reap_pair(parent.worktree_id)
+    assert not report["ok"] and not report["removed"]
+    assert "missing pair checkout requires an existing validated joint-cleanup receipt" in report["reason"]
+    assert "Next step:" in report["reason"]
+
+
 # ---------------------------------------------------------------------------
 # Windows mux retry/timeout, WinError 5 retry, and Next-step guidance
 # ---------------------------------------------------------------------------

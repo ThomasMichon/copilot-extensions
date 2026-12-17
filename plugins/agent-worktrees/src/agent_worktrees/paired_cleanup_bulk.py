@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import argparse
+from pathlib import Path
 from typing import Any
 
 from . import config as cfg
-from . import output, paired_cleanup, tracking
+from . import output, paired_cleanup, paired_cleanup_state, tracking
 
 
 def selected_worktree_ids(args: argparse.Namespace) -> list[str]:
@@ -30,9 +31,55 @@ def selected_worktree_ids(args: argparse.Namespace) -> list[str]:
     return ordered
 
 
+def _is_historically_absent_pair(
+    rec: tracking.WorktreeRecord,
+    tdir: Path,
+    companion_dirs: dict[str, Path],
+) -> bool:
+    """Return True for a finalized historical pair with neither checkout on disk and no receipt.
+
+    Bulk ``cleanup --clean --paired`` should not re-scan hundreds of already-gone
+    pre-receipt finalized records on every pass. Any pair with an extant harness
+    checkout, an extant (orphaned) companion checkout, a journal/completed receipt,
+    an unfinalized companion, or a missing companion registry stays in scope.
+    """
+    if rec.status != "finalized":
+        return False
+    if not rec.worktree_path or not paired_cleanup_state.absent(rec.worktree_path):
+        return False
+    receipt = tdir / f"{rec.worktree_id}.paired-cleanup.json"
+    if receipt.exists() or receipt.is_symlink():
+        return False
+    ref = rec.pair_claim_ref
+    if ref is None or not ref.is_qualified or not ref.project:
+        return False
+    comp_dir = companion_dirs.get(ref.project)
+    if comp_dir is None:
+        comp_dir = cfg.project_dir(ref.project) / "worktrees"
+        companion_dirs[ref.project] = comp_dir
+    if not comp_dir.is_dir():
+        return False
+    sibling_yaml = comp_dir / f"{ref.worktree_id}.yaml"
+    if sibling_yaml.is_symlink():
+        return False
+    if not sibling_yaml.exists():
+        return True
+    try:
+        sibling = tracking.load_record(sibling_yaml)
+    except (OSError, ValueError):
+        return False
+    return (
+        sibling.status in {"finalized", "archived"}
+        and bool(sibling.worktree_path)
+        and paired_cleanup_state.absent(sibling.worktree_path)
+    )
+
+
 def _candidate_pair_ids() -> list[str]:
     """Ordered harness worktree IDs eligible to attempt joint cleanup in this project."""
-    records = tracking.list_records(cfg.tracking_dir())
+    tdir = cfg.tracking_dir()
+    records = tracking.list_records(tdir)
+    companion_dirs: dict[str, Path] = {}
     eligible = [
         rec for rec in records
         if rec.is_paired
@@ -41,6 +88,7 @@ def _candidate_pair_ids() -> list[str]:
         and rec.kind not in tracking.MANAGED_KINDS
         and rec.status != "archived"
         and (rec.dispatch_attempt is None or rec.status == "finalized")
+        and not _is_historically_absent_pair(rec, tdir, companion_dirs)
     ]
     eligible.sort(key=lambda rec: (rec.started_at or "", rec.worktree_id))
     return [rec.worktree_id for rec in eligible]
