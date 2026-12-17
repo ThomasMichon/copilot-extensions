@@ -620,7 +620,7 @@ def resolve_context(
     )
     repo_base_dir = repo_path.parent if repo_path else None
     explicit_vault = vault_override()
-    if explicit_vault is not None and strict and explicit_vault not in registry:
+    if explicit_vault is not None and explicit_vault not in registry:
         known = ", ".join(sorted(registry)) or "(none)"
         raise RuntimeError(
             f"unknown vault {explicit_vault!r}; configured vaults: {known}"

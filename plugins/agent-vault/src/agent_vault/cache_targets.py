@@ -212,6 +212,9 @@ def configured_source(
 
 def command_plan(args: Any) -> CommandTargets | None:
     """Snapshot targets and their access policy through the same configuration owner."""
+    preplanned = getattr(args, "_preplanned_targets", None)
+    if isinstance(preplanned, CommandTargets):
+        return preplanned
     from configuration_context import RepositoryContextRequired
 
     from .extensions import get_registry

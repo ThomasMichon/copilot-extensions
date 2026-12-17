@@ -227,6 +227,7 @@ def invocation_contract() -> InvocationContract:
         ],
     }
     contract["capabilities"].append("native-default-owner-v1")
+    contract["capabilities"].append("repository-scope-selectors-v1")
     return contract
 
 

@@ -430,6 +430,7 @@ def test_native_invocation_contract_is_read_only(monkeypatch: pytest.MonkeyPatch
     monkeypatch.setattr(cli, "_main", lambda argv: pytest.fail("metadata reached dispatch"))
     assert cli.main(["invocation-contract", "--json"]) == 0
     contract = json.loads(capsys.readouterr().out)
+    assert contract["capabilities"].pop() == "repository-scope-selectors-v1"
     assert contract["capabilities"].pop() == "native-default-owner-v1"
     assert contract == {
         "schema": "agent-vault.invocation", "version": 1,

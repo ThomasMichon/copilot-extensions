@@ -192,11 +192,12 @@ def test_aggregate_sweep_batches_by_vault_and_resolves_relative_manifests(
     assert len(batches) == 2
     assert batches[0].vault_name == "alpha"
     assert batches[0].projects == ("repo-a", "repo-b")
+    # Distinct groups on a shared vault are root-qualified so entries never collide.
     assert batches[0].entries == (
-        ("a/direct", "password"),
-        ("service/a-token", "password"),
-        ("b/only", "password"),
-        ("service/b-token", "password"),
+        ("/a/direct", "password"),
+        ("/service/a-token", "password"),
+        ("/b/only", "password"),
+        ("/service/b-token", "password"),
     )
     assert batches[1].vault_name == "beta"
     assert batches[1].projects == ("repo-c",)
@@ -266,3 +267,113 @@ def test_repository_independent_uses_default_vault_and_fails_closed_when_ambiguo
     assert ctx.vault_name == "beta"
     assert ctx.sources["vault"] == "global"
     assert ctx.group is None
+
+
+def test_review_regressions_non_strict_unknown_vault_group_ownership_colons_rootless_and_json_envelope(
+    multi_repo_env: SimpleNamespace,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # 1. Unknown explicit --vault fails closed even for non-strict resolve_context() callers.
+    with invocation.use_invocation_scope(vault="alhpa"):
+        with pytest.raises(RuntimeError, match="unknown vault"):
+            config.resolve_context(strict=False)
+
+    # 2. invocation_contract advertises repository-scope-selectors-v1.
+    assert "repository-scope-selectors-v1" in invocation.invocation_contract()["capabilities"]
+
+    # 3. Bare entry names in distinct groups on a shared vault remain distinct, and
+    #    colon-containing entry names from a non-primary repo pass through intact.
+    (multi_repo_env.repo_a / ".agent-vault.json").write_text(
+        json.dumps({"enabled": True, "vault": "alpha", "group": "GroupA", "cache_entries": ["token"]}),
+        encoding="utf-8",
+    )
+    (multi_repo_env.repo_b / ".agent-vault.json").write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "vault": "alpha",
+                "group": "GroupB",
+                "cache_entries": ["token", "service:prod"],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Unrelated beta repo has an unreadable manifest -- --vault alpha must skip it before plan load.
+    (multi_repo_env.repo_c / ".agent-vault.json").write_text(
+        json.dumps({"enabled": True, "vault": "beta", "cache_manifests": ["missing-manifest.txt"]}),
+        encoding="utf-8",
+    )
+    args = SimpleNamespace(entry=[], manifest=None, machine=None, json=True)
+    with invocation.use_invocation_scope(vault="alpha"):
+        targets = multi_repo.resolve_aggregate_targets(args)
+    batches = multi_repo.group_targets_by_vault(targets)
+    assert len(batches) == 1
+    assert batches[0].entries == (
+        ("/GroupA/token", "password"),
+        ("/GroupB/token", "password"),
+        ("/GroupB/service:prod", "password"),
+    )
+
+    # 4. Mixed local vs selected-service maintenance owners never collapse into one batch.
+    (multi_repo_env.repo_b / ".agent-vault.json").write_text(
+        json.dumps(
+            {
+                "enabled": True,
+                "vault": "alpha",
+                "group": "GroupB",
+                "cache_entries": ["service:prod"],
+                "cache_maintenance": "selected-service",
+            }
+        ),
+        encoding="utf-8",
+    )
+    with invocation.use_invocation_scope(vault="alpha"):
+        mixed_targets = multi_repo.resolve_aggregate_targets(args)
+    mixed_batches = multi_repo.group_targets_by_vault(mixed_targets)
+    assert len(mixed_batches) == 2
+    assert {b.service_owned for b in mixed_batches} == {False, True}
+
+    # 5. Multi-batch JSON emits one parseable attributed JSON envelope, and preplanned
+    #    structured entries keep colons uncorrupted.
+    seen_plans: list[list[tuple[str, str]]] = []
+
+    def fake_runner(batch_args: SimpleNamespace) -> int:
+        from agent_vault.cache_targets import command_plan
+
+        plan = command_plan(batch_args)
+        assert plan is not None
+        seen_plans.append(list(plan.entries))
+        print(json.dumps({"count": len(plan.entries), "service_owned": plan.service_owned}))
+        return 0
+
+    with invocation.use_invocation_scope(vault="alpha"):
+        assert multi_repo.run_scoped_aggregate(args, fake_runner, include_entries=True) == 0
+    envelope = json.loads(capsys.readouterr().out)
+    assert len(envelope["batches"]) == 2
+    assert any(entries == [("service:prod", "password")] for entries in seen_plans)
+
+    # 6. Rootless --vault selection never recurses in run_scoped_aggregate.
+    multi_repo_env.native.write_text(
+        json.dumps(
+            {
+                "vaults": {
+                    "alpha": {"kpdb": str(multi_repo_env.home / "alpha.kdbx")},
+                    "beta": {"kpdb": str(multi_repo_env.home / "beta.kdbx")},
+                    "gamma": {"kpdb": str(multi_repo_env.home / "gamma.kdbx")},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    calls: list[str] = []
+
+    def rootless_runner(batch_args: SimpleNamespace) -> int:
+        if multi_repo.should_use_multi_repo_dispatch():
+            return multi_repo.run_scoped_aggregate(batch_args, rootless_runner, include_entries=False)
+        calls.append(config.resolve_context().vault_name or "")
+        return 0
+
+    with invocation.use_invocation_scope(vault="gamma"):
+        assert rootless_runner(SimpleNamespace(json=False)) == 0
+    assert calls == ["gamma"]
