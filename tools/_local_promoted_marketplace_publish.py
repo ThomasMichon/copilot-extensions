@@ -32,6 +32,7 @@ if str(_TOOLS_DIR) not in sys.path:
 
 import _local_promoted_footprint_fs as _fs
 import prepare_runtime_source as preparation
+from source_preparation_process import procutil_module
 
 LocalPromotionError = _fs.LocalPromotionError
 
@@ -108,9 +109,356 @@ def _exchange_directories(first: Path, second: Path) -> bool:
     raise OSError(err, os.strerror(err), str(first), None, str(second))
 
 
+_SDDL_OWNER_DACL_INFO = 0x5  # OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+_SDDL_PROTECTED_DACL_INFO = 0x80000004  # PROTECTED_DACL_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION
+_SDDL_PROTECTED_OWNER_DACL_INFO = 0x80000005  # OWNER | DACL | PROTECTED_DACL
+_WIN_FILE_RW_MASK = 0x0012019F  # FILE_GENERIC_READ (0x00120089) | FILE_GENERIC_WRITE (0x00120116)
+
+
+def _sddl_has_explicit_user_access(
+    sddl: str, user_sid: str, *, directory: bool,
+) -> bool:
+    """Return True when *sddl* pins owner to *user_sid* and grants explicit allow access.
+
+    Legacy Windows directories hardened with ``OWNER RIGHTS`` (``OW`` / ``S-1-3-4``)
+    instead of an explicit ``TokenUser`` ACE fail under S4U scheduled tasks, where
+    ``TokenOwner`` defaults to ``BUILTIN\\Administrators`` (deny-only in non-elevated
+    UAC-filtered tokens). Requiring an explicit allow ACE for ``user_sid`` (with
+    ``OI`` and ``CI`` inheritance flags on directories, and without ``IO``
+    inherit-only) detects and repairs that trap.
+    """
+    if not sddl or not user_sid:
+        return False
+    owner_idx = sddl.find("O:")
+    if owner_idx < 0:
+        return False
+    owner_start = owner_idx + 2
+    owner_end = len(sddl)
+    for marker in ("G:", "D:", "S:"):
+        pos = sddl.find(marker, owner_start)
+        if pos >= 0 and pos < owner_end:
+            owner_end = pos
+    if sddl[owner_start:owner_end] != user_sid:
+        return False
+
+    dacl_idx = sddl.find("D:")
+    if dacl_idx < 0:
+        return False
+    dacl_start = dacl_idx + 2
+    sacl_idx = sddl.find("S:", dacl_start)
+    dacl_text = sddl[dacl_start:sacl_idx] if sacl_idx >= 0 else sddl[dacl_start:]
+
+    has_allow = False
+    pos = 0
+    while True:
+        open_idx = dacl_text.find("(", pos)
+        if open_idx < 0:
+            break
+        close_idx = dacl_text.find(")", open_idx + 1)
+        if close_idx < 0:
+            break
+        pos = close_idx + 1
+        parts = dacl_text[open_idx + 1:close_idx].split(";")
+        if len(parts) != 6:
+            continue
+        ace_type, ace_flags, rights, _, _, trustee = parts
+        if trustee != user_sid:
+            continue
+        if ace_type in ("D", "OD"):
+            return False
+        if ace_type != "A" or "IO" in ace_flags:
+            continue
+        if directory and ("OI" not in ace_flags or "CI" not in ace_flags):
+            continue
+        if _sddl_rights_grant_access(rights):
+            has_allow = True
+    return has_allow
+
+
+def _sddl_rights_grant_access(rights: str) -> bool:
+    if not rights:
+        return False
+    if rights.startswith(("0x", "0X")):
+        try:
+            return (int(rights, 16) & _WIN_FILE_RW_MASK) == _WIN_FILE_RW_MASK
+        except ValueError:
+            return False
+    return "FA" in rights or "GA" in rights or ("FR" in rights and "FW" in rights)
+
+
+def _read_windows_sddl(path: Path) -> str:
+    if sys.platform != "win32":
+        return ""
+    from ctypes import wintypes
+
+    _fs.ordinary(path)
+    owner_mod = procutil_module("_daemon_instance_owner")
+    advapi, kernel = owner_mod._apis()
+    advapi.GetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi.GetNamedSecurityInfoW.restype = wintypes.DWORD
+    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+        ctypes.POINTER(wintypes.LPWSTR), ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = wintypes.BOOL
+    descriptor = ctypes.c_void_p()
+    err = advapi.GetNamedSecurityInfoW(
+        str(path), 1, _SDDL_OWNER_DACL_INFO,
+        None, None, None, None, ctypes.byref(descriptor),
+    )
+    if err:
+        raise ctypes.WinError(err)
+    sddl_ptr = wintypes.LPWSTR()
+    try:
+        if not advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            descriptor, 1, _SDDL_OWNER_DACL_INFO, ctypes.byref(sddl_ptr), None,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return sddl_ptr.value or ""
+        finally:
+            kernel.LocalFree(ctypes.cast(sddl_ptr, ctypes.c_void_p))
+    finally:
+        kernel.LocalFree(descriptor)
+
+
+def _windows_file_has_explicit_user_access(path: Path, user_sid: str) -> bool:
+    if sys.platform != "win32":
+        return True
+    try:
+        return _sddl_has_explicit_user_access(
+            _read_windows_sddl(path), user_sid, directory=False,
+        )
+    except OSError:
+        return False
+
+
+def _ensure_windows_explicit_user_dir_acl(directory: Path) -> bool:
+    """Repair a legacy Windows directory DACL lacking explicit ``TokenUser`` access.
+
+    Returns ``True`` when the directory's owner/DACL was updated, ``False`` when
+    it already satisfied explicit-user access or on non-Windows platforms.
+    """
+    if sys.platform != "win32" or not os.path.lexists(directory):
+        return False
+    from ctypes import wintypes
+
+    _fs.ordinary(directory)
+    owner_mod = procutil_module("_daemon_instance_owner")
+    user_sid = owner_mod._current_sids(os.getpid())[0]
+    sddl = _read_windows_sddl(directory)
+    if _sddl_has_explicit_user_access(sddl, user_sid, directory=True):
+        return False
+
+    advapi, kernel = owner_mod._apis()
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi.GetSecurityDescriptorOwner.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi.GetSecurityDescriptorOwner.restype = wintypes.BOOL
+    advapi.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+
+    canonical = (
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)"
+        f"(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})"
+    )
+    descriptor = ctypes.c_void_p()
+    if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        canonical, 1, ctypes.byref(descriptor), None,
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        owner_ptr = ctypes.c_void_p()
+        owner_defaulted = wintypes.BOOL()
+        dacl_present = wintypes.BOOL()
+        dacl_ptr = ctypes.c_void_p()
+        dacl_defaulted = wintypes.BOOL()
+        if not advapi.GetSecurityDescriptorOwner(
+            descriptor, ctypes.byref(owner_ptr), ctypes.byref(owner_defaulted),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not advapi.GetSecurityDescriptorDacl(
+            descriptor, ctypes.byref(dacl_present),
+            ctypes.byref(dacl_ptr), ctypes.byref(dacl_defaulted),
+        ) or not dacl_present.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+
+        # Try setting both owner (pinned to TokenUser) and protected DACL; fall back
+        # to DACL-only if a non-elevated caller lacks WRITE_OWNER on an existing dir.
+        err = advapi.SetNamedSecurityInfoW(
+            str(directory), 1, _SDDL_PROTECTED_OWNER_DACL_INFO,
+            owner_ptr, None, dacl_ptr, None,
+        )
+        if err == 5:
+            err = advapi.SetNamedSecurityInfoW(
+                str(directory), 1, _SDDL_PROTECTED_DACL_INFO,
+                None, None, dacl_ptr, None,
+            )
+        if err:
+            raise ctypes.WinError(err)
+        return True
+    finally:
+        kernel.LocalFree(descriptor)
+
+
+def _win_acl_receipt_path(target: Path) -> Path:
+    return target.parent / f".{target.name}.win-acl-v1"
+
+
+def _win_acl_receipt_token(target: Path, user_sid: str) -> str:
+    import hashlib
+
+    manifest = target / _fs.MANIFEST_NAME
+    digest = hashlib.sha256(manifest.read_bytes()).hexdigest() if os.path.lexists(manifest) else ""
+    return f"{user_sid}:{digest}\n"
+
+
+def repair_windows_footprint_acls(target: Path, *, deadline: float) -> bool:
+    """Repair legacy Windows ACLs on an existing unchanged promoted footprint.
+
+    Inspects the root, every ordinary mirrored directory (including nested
+    subdirectories so a legacy protected descendant cannot hide behind healthy
+    ancestors), and the top-level manifests/catalogs. Also gates skipping a
+    full-tree file scan on a sibling completion receipt written only after a
+    complete repair/verification pass succeeds, so an interrupted repair always
+    retries on the next same-commit invocation.
+    """
+    if sys.platform != "win32" or not os.path.lexists(target):
+        return False
+    owner_mod = procutil_module("_daemon_instance_owner")
+    user_sid = owner_mod._current_sids(os.getpid())[0]
+
+    top_dirs = [target, *(target / d for d in ("apps", "source", "wheels", MARKETPLACE_DIR))]
+    check_files = [
+        target / _fs.MANIFEST_NAME,
+        target / _fs.INSTALL_SOURCE_NAME,
+        target / MARKETPLACE_MANIFEST_NAME,
+        *(target / MARKETPLACE_DIR / rel for rel in _MARKETPLACE_JSON_REL),
+    ]
+    receipt_path = _win_acl_receipt_path(target)
+    expected_token = _win_acl_receipt_token(target, user_sid)
+    receipt_matches = False
+    if os.path.lexists(receipt_path):
+        try:
+            _fs.ordinary(receipt_path)
+            receipt_matches = receipt_path.read_text(encoding="utf-8") == expected_token
+        except (OSError, LocalPromotionError):
+            receipt_matches = False
+
+    needs_repair = not receipt_matches
+    if not needs_repair:
+        for d in top_dirs:
+            if not os.path.lexists(d):
+                continue
+            _fs.ordinary(d)
+            if not stat.S_ISDIR(d.lstat().st_mode):
+                continue
+            if not _sddl_has_explicit_user_access(_read_windows_sddl(d), user_sid, directory=True):
+                needs_repair = True
+                break
+            if d is target:
+                continue
+            for root_str, dirnames, _ in os.walk(d, followlinks=False):
+                preparation._remaining(deadline)
+                current = Path(root_str)
+                for dirname in dirnames:
+                    sub = current / dirname
+                    _fs.ordinary(sub)
+                    if stat.S_ISDIR(sub.lstat().st_mode) and not _sddl_has_explicit_user_access(
+                        _read_windows_sddl(sub), user_sid, directory=True,
+                    ):
+                        needs_repair = True
+                        break
+                if needs_repair:
+                    break
+            if needs_repair:
+                break
+    if not needs_repair:
+        for f in check_files:
+            if os.path.lexists(f):
+                _fs.ordinary(f)
+                if stat.S_ISREG(f.lstat().st_mode) and not _windows_file_has_explicit_user_access(
+                    f, user_sid,
+                ):
+                    needs_repair = True
+                    break
+    if not needs_repair:
+        return False
+
+    repaired = False
+    with _fs.hold_footprint_lease(target, exclusive=True, deadline=deadline):
+        # Invalidate any prior completion receipt before mutating ACLs so an
+        # interruption after repairing directories cannot skip remaining files on retry.
+        if os.path.lexists(receipt_path):
+            _fs.ordinary(receipt_path)
+            _unlink_file_with_retry(receipt_path, deadline=deadline)
+        if _ensure_windows_explicit_user_dir_acl(target):
+            repaired = True
+        for d in top_dirs[1:]:
+            if not os.path.lexists(d):
+                continue
+            _fs.ordinary(d)
+            if not stat.S_ISDIR(d.lstat().st_mode):
+                continue
+            if _ensure_windows_explicit_user_dir_acl(d):
+                repaired = True
+            for root_str, dirnames, filenames in os.walk(d, followlinks=False):
+                preparation._remaining(deadline)
+                current = Path(root_str)
+                for dirname in dirnames:
+                    sub = current / dirname
+                    _fs.ordinary(sub)
+                    if stat.S_ISDIR(sub.lstat().st_mode) and _ensure_windows_explicit_user_dir_acl(sub):
+                        repaired = True
+                for filename in filenames:
+                    entry = current / filename
+                    _fs.ordinary(entry)
+                    if stat.S_ISREG(entry.lstat().st_mode) and not _windows_file_has_explicit_user_access(
+                        entry, user_sid,
+                    ):
+                        _write_file_atomic(entry, entry.read_bytes(), mode=0o600, deadline=deadline)
+                        repaired = True
+        for f in check_files[:3]:
+            if os.path.lexists(f):
+                _fs.ordinary(f)
+                if stat.S_ISREG(f.lstat().st_mode) and not _windows_file_has_explicit_user_access(
+                    f, user_sid,
+                ):
+                    _write_file_atomic(f, f.read_bytes(), mode=0o600, deadline=deadline)
+                    repaired = True
+        _write_file_atomic(
+            receipt_path, _win_acl_receipt_token(target, user_sid).encode("utf-8"),
+            mode=0o600, deadline=deadline,
+        )
+    return repaired
+
+
 def _write_temp_bytes(path: Path, data: bytes, *, mode: int = 0o600) -> None:
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(path, flags, mode)
+    if os.name == "nt":
+        # Pin Owner and explicit allow ACE to TokenUser so S4U scheduled tasks
+        # (whose default TokenOwner is BUILTIN\Administrators) never produce files
+        # unreadable to non-elevated UAC-filtered processes.
+        fd = procutil_module("_daemon_instance_owner").open_private(path, flags, 0o600)
+    else:
+        fd = os.open(path, flags, mode)
     try:
         with os.fdopen(fd, "wb") as stream:
             fd = -1
@@ -174,7 +522,7 @@ def _unlink_file_with_retry(path: Path, *, deadline: float | None = None) -> Non
 def _write_file_atomic(
     target: Path, data: bytes, *, mode: int = 0o600, deadline: float | None = None,
 ) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
+    preparation._private_output_directory(target.parent)
     tmp = target.parent / f".{target.name}.{uuid.uuid4().hex[:12]}.tmp"
     _write_temp_bytes(tmp, data, mode=0o600)
     try:
@@ -228,7 +576,12 @@ def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
     and prunes obsolete files/directories afterward so concurrent readers always
     see an existing directory, complete manifests, and all referenced payloads.
     """
-    dst.mkdir(parents=True, exist_ok=True)
+    preparation._private_output_directory(dst)
+    win_user_sid: str | None = None
+    repaired_acl = False
+    if os.name == "nt":
+        win_user_sid = procutil_module("_daemon_instance_owner")._current_sids(os.getpid())[0]
+        repaired_acl = _ensure_windows_explicit_user_dir_acl(dst)
     payload_files: list[str] = []
     plugin_manifests: list[str] = []
     catalog_files: list[str] = []
@@ -247,6 +600,16 @@ def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
             else:
                 payload_files.append(rel)
 
+    if sys.platform == "win32":
+        for rel_dir in sorted(src_dirs):
+            preparation._remaining(deadline)
+            candidate_dir = dst / rel_dir
+            if os.path.lexists(candidate_dir):
+                _fs.ordinary(candidate_dir)
+                if stat.S_ISDIR(candidate_dir.lstat().st_mode):
+                    if _ensure_windows_explicit_user_dir_acl(candidate_dir):
+                        repaired_acl = True
+
     expected_files = set(payload_files) | set(plugin_manifests) | set(catalog_files)
     for rel in (*sorted(payload_files), *sorted(plugin_manifests), *sorted(catalog_files)):
         preparation._remaining(deadline)
@@ -264,9 +627,19 @@ def _sync_directory_in_place(src: Path, dst: Path, *, deadline: float) -> None:
             ):
                 try:
                     if dst_file.read_bytes() == src_bytes:
-                        if os.name != "nt" and stat.S_IMODE(dst_info.st_mode) != mode:
-                            os.chmod(dst_file, mode)
-                        continue
+                        acl_ok = (
+                            win_user_sid is None
+                            or (
+                                not repaired_acl
+                                and rel not in _MARKETPLACE_JSON_REL
+                                and not _is_plugin_manifest(rel)
+                            )
+                            or _windows_file_has_explicit_user_access(dst_file, win_user_sid)
+                        )
+                        if acl_ok:
+                            if os.name != "nt" and stat.S_IMODE(dst_info.st_mode) != mode:
+                                os.chmod(dst_file, mode)
+                            continue
                 except OSError:
                     pass
         _write_file_atomic(dst_file, src_bytes, mode=mode, deadline=deadline)

@@ -210,6 +210,11 @@ def _inspect_prior_manifest(target: Path) -> tuple[bool, bool, str | None, bytes
     return True, is_flat, commit, raw
 
 
+def repair_windows_footprint_acls(target: Path, *, deadline: float) -> bool:
+    """Repair legacy Windows ACLs on an existing unchanged promoted footprint."""
+    return _publish.repair_windows_footprint_acls(target, deadline=deadline)
+
+
 def begin_constant_target_mirror(
     target: Path,
     staged: Path,
@@ -220,6 +225,7 @@ def begin_constant_target_mirror(
 ) -> ConstantTargetTransaction:
     """Mirror verified ``staged`` directories and receipts into constant ``target`` transactionally."""
     preparation._remaining(deadline)
+    _publish._ensure_windows_explicit_user_dir_acl(target)
     nonce = uuid.uuid4().hex[:12]
     backup_staging = target.parent / f".{target.name}.backup-{nonce}"
     procutil_module("_daemon_instance_owner").mkdir_private(backup_staging)
