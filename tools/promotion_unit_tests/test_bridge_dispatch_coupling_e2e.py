@@ -16,38 +16,87 @@ import importlib
 from pathlib import Path
 import sys
 import types
-import typing
 from typing import Any, TypeVar
+
+import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 _T = TypeVar("_T")
 _BOOT_ID = "22222222-2222-2222-2222-222222222222"
 
 
-def _ensure_plugin_paths() -> None:
-    if "typing_extensions" not in sys.modules:
-        try:
-            importlib.import_module("typing_extensions")
-        except ModuleNotFoundError:
-            shim = types.ModuleType("typing_extensions")
-            for attr in ("Unpack", "TypedDict", "NotRequired", "Required", "Self", "ParamSpec", "Concatenate"):
-                setattr(shim, attr, getattr(typing, attr, Any))
-            sys.modules["typing_extensions"] = shim
-    candidates: list[Path] = [
-        ROOT / "plugins/agent-bridge/src",
-        ROOT / "plugins/agent-dispatch/src",
-    ]
+class _StubSessionBusyError(RuntimeError):
+    def __init__(self, session_id: str, busy_items: list[str] | None = None) -> None:
+        super().__init__(f"session {session_id} busy: {busy_items}")
+        self.session_id = session_id
+        self.busy_items = list(busy_items or [])
+
+
+def _load_source_module(monkeypatch: pytest.MonkeyPatch, name: str, rel_path: str) -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, ROOT / rel_path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, name, module)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture(autouse=True)
+def _e2e_core_v2_modules(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Load real ``agent_bridge.core_v2`` and ``agent_dispatch.core_v2`` without native ctypes/SSH modules."""
     libs_root = ROOT / "libs"
     if libs_root.is_dir():
-        candidates.extend(sorted(p for p in libs_root.glob("*/src") if p.is_dir()))
-    for candidate in candidates:
-        text = str(candidate)
-        if text not in sys.path:
-            sys.path.insert(0, text)
+        for lib_src in sorted(p for p in libs_root.glob("*/src") if p.is_dir()):
+            monkeypatch.syspath_prepend(str(lib_src))
+    monkeypatch.syspath_prepend(str(ROOT / "plugins/agent-dispatch/src"))
+
+    pkg = types.ModuleType("agent_bridge")
+    pkg.__path__ = [str(ROOT / "plugins/agent-bridge/src/agent_bridge")]
+    monkeypatch.setitem(sys.modules, "agent_bridge", pkg)
+
+    core_pkg = types.ModuleType("agent_bridge.core_v2")
+    core_pkg.__path__ = [str(ROOT / "plugins/agent-bridge/src/agent_bridge/core_v2")]
+    monkeypatch.setitem(sys.modules, "agent_bridge.core_v2", core_pkg)
+
+    sh_pkg = types.ModuleType("agent_bridge.session_host")
+    setattr(
+        sh_pkg,
+        "far_side_client",
+        types.SimpleNamespace(ATTACH_TIMEOUT_S=10.0, Attachment=Any, AttachRefusedError=RuntimeError),
+    )
+    setattr(
+        sh_pkg,
+        "far_side_v2",
+        types.SimpleNamespace(AttachRefusedError=RuntimeError),
+    )
+    monkeypatch.setitem(sys.modules, "agent_bridge.session_host", sh_pkg)
+
+    tr_stub = types.ModuleType("agent_bridge.transport")
+    setattr(tr_stub, "SpawnTarget", type("SpawnTarget", (), {}))
+    monkeypatch.setitem(sys.modules, "agent_bridge.transport", tr_stub)
+
+    sm_stub = types.ModuleType("agent_bridge.session_manager")
+    setattr(sm_stub, "SessionBusyError", _StubSessionBusyError)
+    monkeypatch.setitem(sys.modules, "agent_bridge.session_manager", sm_stub)
+
+    base = "plugins/agent-bridge/src/agent_bridge/"
+    for mod_name, rel in (
+        ("agent_bridge.session_status", base + "session_status.py"),
+        ("agent_bridge.session_activity", base + "session_activity.py"),
+        ("agent_bridge.core_v2.operations", base + "core_v2/operations.py"),
+        ("agent_bridge.core_v2.transports", base + "core_v2/transports.py"),
+        ("agent_bridge.core_v2.reconciler", base + "core_v2/reconciler.py"),
+        ("agent_bridge.core_v2.actor_types", base + "core_v2/actor_types.py"),
+        ("agent_bridge.core_v2.actor_lifecycle", base + "core_v2/actor_lifecycle.py"),
+        ("agent_bridge.core_v2.actor", base + "core_v2/actor.py"),
+        ("agent_bridge.core_v2.engine", base + "core_v2/engine.py"),
+    ):
+        _load_source_module(monkeypatch, mod_name, rel)
 
 
 def _mod(name: str) -> Any:
-    _ensure_plugin_paths()
     return importlib.import_module(name)
 
 
@@ -68,6 +117,14 @@ class _DeterministicLoop(asyncio.BaseEventLoop):
 
     def _process_events(self, event_list: Any) -> None:
         return None
+
+    def run_in_executor(self, executor: Any, func: Any, *args: Any) -> asyncio.Future[Any]:  # type: ignore[override]
+        fut: asyncio.Future[Any] = self.create_future()
+        try:
+            fut.set_result(func(*args))
+        except BaseException as exc:
+            fut.set_exception(exc)
+        return fut
 
     def _run_once(self) -> None:
         if not self._ready and self._scheduled:
