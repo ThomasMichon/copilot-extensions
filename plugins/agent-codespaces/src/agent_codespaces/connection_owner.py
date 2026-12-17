@@ -330,13 +330,10 @@ def record_pending_delivery(codespace: str, tenant: str, pending: dict[str, Any]
 
 def get_pending_delivery(codespace: str, tenant: str) -> dict[str, Any] | None:
     getter: Callable[..., Any] = owner_session_records.get_pending_delivery
-    return cast(
-        "dict[str, Any] | None",
-        getter(
-            codespace, tenant, owner_file=OWNER_FILE,
-            lock=_owner_lock, read_holds=_read_holds, write_holds=_write_holds,
-        ),
-    )
+    return cast("dict[str, Any] | None", getter(
+        codespace, tenant, owner_file=OWNER_FILE,
+        lock=_owner_lock, read_holds=_read_holds, write_holds=_write_holds,
+    ))
 
 
 def heartbeat(
@@ -906,14 +903,9 @@ def make_supervised_relay_factory(
     def factory(codespace: str) -> RelayChannel:
         ssh_config = config_source_cls(codespace, gh_env=gh_env).get_ssh_config()
         relay_port = port_resolver(config)
-        return cast(
-            RelayChannel,
-            relay_cls(
-                ssh_config,
-                relay_port,
-                host_port_resolver=lambda: port_resolver(config),
-            ),
-        )
+        return cast(RelayChannel, relay_cls(
+            ssh_config, relay_port, host_port_resolver=lambda: port_resolver(config),
+        ))
 
     return factory
 
