@@ -98,6 +98,14 @@ def _page(
                   key=lambda pull: pull["number"])
     result: dict[str, Any] = {"identity": identity.document(), "inventory": row["inventory"],
               "pulls": [], "more": False, "cursor": state["next_sequence"] - 1, "now": now}
+    pending = [
+        num for num in row.get("pending_reconciliations", ())
+        if num > after and (number is None or num == number)
+    ]
+    if pending:
+        candidate_pending = {**result, "pending_reconciliations": pending}
+        if len(json.dumps(candidate_pending, allow_nan=False).encode()) <= budget:
+            result["pending_reconciliations"] = pending
     for pull in rows[:limit]:
         candidate = {**result, "pulls": [*result["pulls"], pull]}
         if len(json.dumps(candidate, allow_nan=False).encode()) > budget:
@@ -224,9 +232,19 @@ class RepositorySubscriptions:
                         raise RepositoryHistoryGap("query a new baseline before a new subscription")
                     if after >= state["next_sequence"]:
                         raise ValueError("future repository cursor")
+                    target_floors = {
+                        RepositoryIdentity.parse(item["identity"]).key: int(
+                            item["inventory"].get("history_floor") or 0
+                        )
+                        for item in state["repositories"]
+                        if item["inventory"].get("history_floor")
+                    }
                     state["registrations"] = [old for old in state["registrations"] if not (
                         old["expires_at"] + 86400 < now
-                        and old["delivered"] <= old["acknowledged"]
+                        and (
+                            old["delivered"] <= old["acknowledged"]
+                            or old["acknowledged"] < target_floors.get(old["target"], 0)
+                        )
                     )]
                     if len(state["registrations"]) >= MAX_REGISTRATIONS:
                         raise RepositoryRequestConflict("subscription capacity reached")

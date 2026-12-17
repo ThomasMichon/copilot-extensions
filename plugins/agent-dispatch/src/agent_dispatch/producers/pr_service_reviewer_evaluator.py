@@ -178,6 +178,8 @@ def _audit_pr_state(
         and inventory_doc.get("outcome") == "complete"
     )
     pull_doc = doc.get("pull")
+    if isinstance(pull_doc, Mapping) and pull_doc.get("reconcile_pending") is True:
+        raise PRServiceUnavailableError("pr_audit_reconcile_pending")
     if (
         has_filtered_inventory
         and isinstance(pull_doc, Mapping)

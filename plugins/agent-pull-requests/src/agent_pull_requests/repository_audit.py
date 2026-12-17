@@ -105,11 +105,25 @@ def audit(
     if number is None:
         return result
     selected = next((pull for pull in pulls if pull["number"] == number), None)
-    result["pull"] = {"number": number, "outcome": "not_observed"} if selected is None else {
-        "outcome": "observed", **_pull(selected), "perspectives": {
-            "author": author_action(selected, now=now, max_age_seconds=max_age_seconds),
-        },
-    }
+    if selected is None:
+        pending_reconciliations = (
+            repository.get("pending_reconciliations", ()) if repository is not None else ()
+        )
+        if number in pending_reconciliations:
+            result["pull"] = {
+                "number": number,
+                "outcome": "reconcile_pending",
+                "member": False,
+                "reconcile_pending": True,
+            }
+        else:
+            result["pull"] = {"number": number, "outcome": "not_observed"}
+    else:
+        result["pull"] = {
+            "outcome": "observed", **_pull(selected), "perspectives": {
+                "author": author_action(selected, now=now, max_age_seconds=max_age_seconds),
+            },
+        }
     if reviewer is not None:
         from .repository_reviewer import projection
         projected, actions = projection(

@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Any, TypeVar
 
 from .repository_contract import (
-    MAX_EVENTS, MAX_PULLS, RepositoryBackpressure, RepositoryIdentity,
+    MAX_EVENTS, MAX_PENDING_RECONCILIATIONS, MAX_PULLS, RepositoryBackpressure, RepositoryIdentity,
     endpoint_matches, normalize_exclude_authors,
 )
 from .watch_contract import PRSnapshot
@@ -82,15 +82,36 @@ def commit_ancestry(
     return validate_commit_shas(raw)
 
 
-def _active(state: dict[str, Any], now: int) -> list[dict[str, Any]]:
+def _target_history_floors(state: dict[str, Any]) -> dict[str, int]:
+    floors: dict[str, int] = {}
+    for row in state["repositories"]:
+        floor = row["inventory"].get("history_floor")
+        if type(floor) is int and floor > 0:
+            floors[RepositoryIdentity.parse(row["identity"]).key] = floor
+    return floors
+
+
+def _active(
+    state: dict[str, Any], now: int, *, history_floors: Mapping[str, int] | None = None,
+) -> list[dict[str, Any]]:
+    floors = _target_history_floors(state) if history_floors is None else history_floors
     return [row for row in state["registrations"] if (
-        not row["cancelled"] and row["expires_at"] > now
-        or row.get("delivered", row["acknowledged"]) > row["acknowledged"]
+        row["acknowledged"] >= floors.get(row["target"], 0)
+        and (
+            not row["cancelled"] and row["expires_at"] > now
+            or row.get("delivered", row["acknowledged"]) > row["acknowledged"]
+        )
     )]
 
 
-def _registration_protects(row: dict[str, Any], event: dict[str, Any], now: int) -> bool:
+def _registration_protects(
+    row: dict[str, Any], event: dict[str, Any], now: int, *, history_floor: int = 0,
+) -> bool:
     if row["target"] != event["target"] or row["acknowledged"] >= event["sequence"]:
+        return False
+    if history_floor and (
+        event["sequence"] <= history_floor or row["acknowledged"] < history_floor
+    ):
         return False
     if not (
         not row["cancelled"] and row["expires_at"] > now
@@ -111,10 +132,26 @@ def _event(
     facts: dict[str, Any] | None, now: int,
 ) -> str:
     if len(state["events"]) == MAX_EVENTS:
+        floors = _target_history_floors(state)
+        active = _active(state, now, history_floors=floors)
         first = state["events"][0]
-        if any(_registration_protects(row, first, now) for row in _active(state, now)):
-            raise RepositoryBackpressure("repository event backpressure; unresolved delivery retained")
-        state["events"].pop(0)
+        first_floor = floors.get(first["target"], 0)
+        if not any(
+            _registration_protects(row, first, now, history_floor=first_floor)
+            for row in active
+        ):
+            state["events"].pop(0)
+        else:
+            obsolete_idx = next(
+                (
+                    idx for idx, ev in enumerate(state["events"])
+                    if ev["sequence"] <= floors.get(ev["target"], 0)
+                ),
+                None,
+            )
+            if obsolete_idx is None:
+                raise RepositoryBackpressure("repository event backpressure; unresolved delivery retained")
+            state["events"].pop(obsolete_idx)
     event_id = uuid.uuid4().hex
     state["events"].append({
         "sequence": state["next_sequence"], "event_id": event_id,
@@ -127,22 +164,37 @@ def _event(
 def _trim_bytes(state: dict[str, Any], now: int, first_new: int, version: int) -> None:
     from .repository_state import encoded_sizes, sizes_fit
     total, payload = encoded_sizes(state)
-    events, removed = state["events"], 0
-    active = _active(state, now)
+    if sizes_fit(total, payload, version=version):
+        return
+    floors = _target_history_floors(state)
+    active = _active(state, now, history_floors=floors)
+    retained = list(state["events"])
     while not sizes_fit(total, payload, version=version):
-        if removed == len(events):
+        if not retained:
             raise RepositoryBackpressure("current facts exceed the reserved payload capacity")
-        first = events[removed]
-        protected = any(_registration_protects(row, first, now) for row in active)
-        if protected or first["sequence"] >= first_new:
-            raise RepositoryBackpressure("unsettled or newly published events exceed capacity")
-        amount = len(json.dumps(first, allow_nan=False).encode()) + (
-            2 if len(events) - removed > 1 else 0
+        first = retained[0]
+        first_floor = floors.get(first["target"], 0)
+        first_protected = any(
+            _registration_protects(row, first, now, history_floor=first_floor)
+            for row in active
         )
+        if not first_protected and first["sequence"] < first_new:
+            evict_idx: int | None = 0
+        else:
+            evict_idx = next(
+                (
+                    idx for idx, ev in enumerate(retained)
+                    if ev["sequence"] < first_new
+                    and ev["sequence"] <= floors.get(ev["target"], 0)
+                ),
+                None,
+            )
+        if evict_idx is None:
+            raise RepositoryBackpressure("unsettled or newly published events exceed capacity")
+        victim = retained.pop(evict_idx)
+        amount = len(json.dumps(victim, allow_nan=False).encode()) + (2 if retained else 0)
         total, payload = total - amount, payload - amount
-        removed += 1
-    if removed:
-        state["events"] = events[removed:]
+    state["events"] = retained
 
 
 def _active_review_numbers(document: dict[str, Any], identity: RepositoryIdentity) -> frozenset[int]:
@@ -171,21 +223,57 @@ def _active_review_numbers(document: dict[str, Any], identity: RepositoryIdentit
     return frozenset(held)
 
 
+def _is_terminal_facts(facts: object) -> bool:
+    return isinstance(facts, dict) and (
+        facts.get("merged") is True or facts.get("pr_state") == "closed"
+    )
+
+
+def _is_confirmed_terminal_pull(pull: Mapping[str, Any]) -> bool:
+    return (
+        pull.get("error") != "selection_reentry_unconfirmed"
+        and _is_terminal_facts(pull.get("facts"))
+    )
+
+
+def _add_pending_reconciliation(row: dict[str, Any], number: int) -> None:
+    pending = list(row.get("pending_reconciliations", ()))
+    if number not in pending:
+        if len(pending) >= MAX_PENDING_RECONCILIATIONS:
+            raise RepositoryBackpressure("pending departure reconciliation capacity reached")
+        pending.append(number)
+        pending.sort()
+        row["pending_reconciliations"] = pending
+
+
+def _remove_pending_reconciliation(row: dict[str, Any], number: int) -> bool:
+    pending = row.get("pending_reconciliations")
+    if not isinstance(pending, list) or number not in pending:
+        return False
+    pending.remove(number)
+    if not pending:
+        row.pop("pending_reconciliations", None)
+    return True
+
+
 def _evict_departed_tombstone(
     row: dict[str, Any],
     known: dict[int, dict[str, Any]] | None = None,
     *,
     protected: frozenset[int] = frozenset(),
     allow_deselected_open: bool = False,
+    prefer_pending_overflow: bool = False,
 ) -> bool:
-    """Evict the oldest confirmed-terminal departed pull to bound retained summaries.
+    """Evict one departed pull to bound retained summaries.
 
     Active members, returning PRs in the current scan, and protected PRs
     (including unresolved departures on unfiltered repositories and PRs held by
     active review operations) are never evicted. On ``population_filter``
-    targets (``allow_deselected_open=True``), once no terminal tombstones remain,
-    confirmed non-member deselections (even while still open) may be evicted in
-    oldest-first order so assignment churn cannot exhaust the 400-row ring.
+    targets (``allow_deselected_open=True``), already-reconciled deselected open
+    non-members are evicted first (lossless), followed by confirmed terminal
+    tombstones and finally pending departures whose numbers overflow into the
+    bounded ``pending_reconciliations`` list so reconciliation and audit status
+    are preserved without deadlocking new-member admission.
     """
     terminal_candidates = [
         (index, pull["departed_at"], pull["number"])
@@ -193,35 +281,44 @@ def _evict_departed_tombstone(
         if not pull["member"]
         and pull["number"] not in protected
         and pull["departed_at"] is not None
-        and pull.get("error") != "selection_reentry_unconfirmed"
-        and isinstance(pull.get("facts"), dict)
-        and (pull["facts"].get("merged") is True or pull["facts"].get("pr_state") == "closed")
+        and _is_confirmed_terminal_pull(pull)
     ]
-    candidates = terminal_candidates
-    if not candidates and allow_deselected_open:
-        # Prefer already-reconciled deselected open non-members so pending
-        # post-departure reconciliations stay protected until their snapshot succeeds.
+    if allow_deselected_open:
         reconciled_open = [
             (index, pull["departed_at"], pull["number"])
             for index, pull in enumerate(row["pulls"])
             if not pull["member"]
             and pull["number"] not in protected
             and pull["departed_at"] is not None
+            and not _is_confirmed_terminal_pull(pull)
             and pull.get("reconcile_pending") is not True
         ]
-        candidates = reconciled_open or [
-            (index, pull["departed_at"], pull["number"])
-            for index, pull in enumerate(row["pulls"])
-            if not pull["member"]
-            and pull["number"] not in protected
-            and pull["departed_at"] is not None
-        ]
+        pending_open = (
+            [
+                (index, pull["departed_at"], pull["number"])
+                for index, pull in enumerate(row["pulls"])
+                if not pull["member"]
+                and pull["number"] not in protected
+                and pull["departed_at"] is not None
+                and pull.get("reconcile_pending") is True
+            ]
+            if len(row.get("pending_reconciliations", ())) < MAX_PENDING_RECONCILIATIONS
+            else []
+        )
+        if prefer_pending_overflow:
+            candidates = reconciled_open or pending_open or terminal_candidates
+        else:
+            candidates = reconciled_open or terminal_candidates or pending_open
+    else:
+        candidates = terminal_candidates
     if not candidates:
         return False
     index, _, number = min(candidates, key=lambda item: (item[1], item[2]))
-    row["pulls"].pop(index)
+    evicted = row["pulls"].pop(index)
     if known is not None:
         known.pop(number, None)
+    if allow_deselected_open and evicted.get("reconcile_pending") is True:
+        _add_pending_reconciliation(row, number)
     return True
 
 
@@ -304,7 +401,10 @@ def _invalidate_filter_revision(
     for pull in row["pulls"]:
         if pull["member"]:
             pull.update(member=False, departed_at=now)
-            pull.pop("reconcile_pending", None)
+            if _is_confirmed_terminal_pull(pull):
+                pull.pop("reconcile_pending", None)
+            else:
+                pull["reconcile_pending"] = True
             if not _try_event(state, key, pull["number"], "departure", pull["facts"], now):
                 dropped = True
     if dropped:
@@ -358,8 +458,9 @@ class RepositoryProjection:
                 if row is not None and _invalidate_filter_revision(state, row, key, expected_rev, now):
                     invalidated_rows.append(row)
             if invalidated_rows:
+                version = 2 if self.store.repository_continuing else 1
                 try:
-                    _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
+                    _trim_bytes(state, now, first_new, version)
                 except RepositoryBackpressure:
                     # Drop newly emitted invalidation events if a protected ring is at byte capacity,
                     # persist invalidated state, and mark history_floor so subscribers rebaseline.
@@ -369,6 +470,7 @@ class RepositoryProjection:
                     state["next_sequence"] = first_new
                     for inv_row in invalidated_rows:
                         _mark_history_gap(state, inv_row)
+                    _trim_bytes(state, now, state["next_sequence"], version)
                 commit()
             return bool(invalidated_rows)
 
@@ -396,22 +498,29 @@ class RepositoryProjection:
             for key, identity in self.identities.items():
                 previous = next((row for row in state["repositories"]
                                  if RepositoryIdentity.parse(row["identity"]).key == key), None)
-                numbers = set(inventories[key]["numbers"])
+                scan_numbers = set(inventories[key]["numbers"])
+                reconcile_numbers: set[int] = set()
                 if previous is not None:
                     if key in self._filtered_inventory_keys:
                         held = _active_review_numbers(document, identity)
-                        numbers.update(pull["number"] for pull in previous["pulls"] if (
-                            pull["member"]
-                            or pull.get("reconcile_pending") is True
-                            or pull["number"] in held
-                        ))
+                        for pull in previous["pulls"]:
+                            if pull["member"] or pull["number"] in held:
+                                scan_numbers.add(pull["number"])
+                            elif pull.get("reconcile_pending") is True:
+                                reconcile_numbers.add(pull["number"])
+                        reconcile_numbers.update(previous.get("pending_reconciliations", ()))
+                        reconcile_numbers -= scan_numbers
                     else:
-                        numbers.update(pull["number"] for pull in previous["pulls"] if (
+                        scan_numbers.update(pull["number"] for pull in previous["pulls"] if (
                             pull["member"] or pull["facts"] is None
                             or pull.get("error") == "selection_reentry_unconfirmed"
                             or pull["facts"]["pr_state"] == "open" and not pull["facts"]["merged"]
                         ))
-                for number in sorted(numbers)[:MAX_PULLS * 2]:
+                planned_numbers = (
+                    sorted(scan_numbers)[:MAX_PULLS * 2]
+                    + sorted(reconcile_numbers)[:MAX_PENDING_RECONCILIATIONS]
+                )
+                for number in sorted(planned_numbers):
                     targets[(key, identity.repo, number)] = ObservationTarget(
                         key, identity.repo, number, frozenset(),
                     )
@@ -442,6 +551,10 @@ class RepositoryProjection:
                     result.update(
                         (identity.key, identity.repo, pull["number"])
                         for pull in row["pulls"]
+                    )
+                    result.update(
+                        (identity.key, identity.repo, num)
+                        for num in row.get("pending_reconciliations", ())
                     )
             return frozenset(result)
         return self._transaction(selected, **authority)
@@ -562,6 +675,64 @@ class RepositoryProjection:
                         )
                     pull.update(facts=facts, observed_at=observed_at, error="")
                     pull.pop("reconcile_pending", None)
+                pending_numbers = list(row.get("pending_reconciliations", ()))
+                if pending_numbers:
+                    pending_protected = (
+                        frozenset(
+                            num
+                            for (snap_key, _repo, num), snap in snapshots.items()
+                            if snap_key == key and snap is not None
+                        )
+                        | _active_review_numbers(document, identity)
+                    )
+                    allow_deselected = key in self._filtered_inventory_keys
+                for number in pending_numbers:
+                    selected = (key, identity.repo, number)
+                    if selected not in snapshots:
+                        continue
+                    facts = copy.deepcopy(snapshots[selected])
+                    try:
+                        if facts is not None:
+                            validate_facts(facts, activity=self.store.repository_activity)
+                            if facts["provider"] != identity.provider:
+                                raise ValueError("normalized provider binding mismatch")
+                    except (ValueError, TypeError):
+                        facts = None
+                    if facts is None:
+                        continue
+                    if _is_terminal_facts(facts):
+                        _remove_pending_reconciliation(row, number)
+                        if len(row["pulls"]) >= MAX_PULLS * 2 and not _evict_departed_tombstone(
+                            row, known,
+                            protected=pending_protected,
+                            allow_deselected_open=allow_deselected,
+                            prefer_pending_overflow=True,
+                        ):
+                            _add_pending_reconciliation(row, number)
+                            continue
+                        event_id = _event(state, key, number, "terminal", facts, now)
+                        restored: dict[str, Any] = {
+                            "number": number, "member": False, "departed_at": observed_at,
+                            "observed_at": observed_at, "error": "", "facts": facts,
+                        }
+                        if self.store.repository_activity:
+                            from .repository_activity import advance, validate_commit_shas
+                            raw_commits = (
+                                commit_ancestry.get(selected)
+                                if commit_ancestry is not None else None
+                            )
+                            valid_commits = (
+                                validate_commit_shas(raw_commits)
+                                if raw_commits is not None else None
+                            )
+                            restored["activity"] = advance(
+                                None, facts, None, event_id, observed_at,
+                                commit_shas=valid_commits, initial_candidate_facts=None,
+                            )
+                        row["pulls"].append(restored)
+                        known[number] = restored
+                    else:
+                        _remove_pending_reconciliation(row, number)
             _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
             return {"status": "projected", "cursor": state["next_sequence"] - 1}
         return self.store._review_transaction(apply, persist=True, **authority)
@@ -610,15 +781,7 @@ class RepositoryProjection:
             for number, pull in known.items():
                 if number not in incoming_numbers and pull["member"]:
                     pull.update(member=False, departed_at=now)
-                    pull_facts = pull.get("facts")
-                    is_terminal = (
-                        isinstance(pull_facts, dict)
-                        and (
-                            pull_facts.get("merged") is True
-                            or pull_facts.get("pr_state") == "closed"
-                        )
-                    )
-                    if allow_deselected_open and not is_terminal:
+                    if allow_deselected_open and not _is_confirmed_terminal_pull(pull):
                         pull["reconcile_pending"] = True
                     _event(state, key, number, "departure", pull["facts"], now)
         for number in scan["numbers"]:
@@ -638,6 +801,7 @@ class RepositoryProjection:
                     )
                 ):
                     raise RepositoryBackpressure("retained repository summary capacity reached")
+                _remove_pending_reconciliation(row, number)
                 new_pull: dict[str, Any] = {
                     "number": number, "member": True, "departed_at": None,
                     "observed_at": None, "error": "", "facts": None,

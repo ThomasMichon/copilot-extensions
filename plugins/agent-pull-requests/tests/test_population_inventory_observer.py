@@ -222,7 +222,9 @@ def _binding(
     return identity, binding
 
 
-def _snapshot(identity: RepositoryIdentity, number: int, *, pr_state: str = "open") -> PRSnapshot:
+def _snapshot(
+    identity: RepositoryIdentity, number: int, *, pr_state: str = "open", merged: bool = False,
+) -> PRSnapshot:
     return decode_snapshot(
         {
             "schema": "agent-worktrees.pr-snapshot",
@@ -232,7 +234,7 @@ def _snapshot(identity: RepositoryIdentity, number: int, *, pr_state: str = "ope
             "repo": identity.repo,
             "pr": number,
             "pr_state": pr_state,
-            "merged": False,
+            "merged": merged,
             "head_sha": f"{number:040x}",
             "base_ref": "main",
             "base_sha": "b" * 40,
@@ -1066,6 +1068,22 @@ def test_reconcile_filter_revisions_succeeds_under_protected_full_event_ring(
         expires_at=now[0] + 600,
     )
     first_event_id = delivered["events"][0]["event_id"]
+    cancelled_reply = subs.execute(
+        identity.key, "consumer-2", "subscribe",
+        {"request_id": "req-cancelled", "ttl": 3600, "after": 0},
+        expires_at=now[0] + 600,
+    )
+    cancelled_reg_id = cancelled_reply["subscription"]["registration_id"]
+    subs.execute(
+        identity.key, "consumer-2", "events",
+        {"registration_id": cancelled_reg_id, "limit": 1},
+        expires_at=now[0] + 600,
+    )
+    subs.execute(
+        identity.key, "consumer-2", "cancel",
+        {"registration_id": cancelled_reg_id},
+        expires_at=now[0] + 600,
+    )
 
     def _fill_ring(doc: dict[str, Any]) -> None:
         state = doc["repository_cache"]
@@ -1125,6 +1143,67 @@ def test_reconcile_filter_revisions_succeeds_under_protected_full_event_ring(
         expires_at=now[0] + 600,
     )
     assert rebased["status"] == "active"
+    rebased_reg_id = rebased["subscription"]["registration_id"]
+
+    # Obsolete delivery protection from the old gapped subscription MUST be released so
+    # subsequent inventory publication succeeds on the full ring without RepositoryBackpressure!
+    now[0] += 10
+    proj_b.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [20], "pages": 1, "error": "",
+                "filter_revision": expr_b.revision,
+            }
+        },
+        {(identity.key, identity.repo, 20): _snapshot(identity, 20)},
+        expires_at=now[0] + 600,
+    )
+    assert proj_b.members(expires_at=now[0] + 600) == frozenset({
+        (identity.key, identity.repo, 20),
+    })
+
+    # Rebased subscriber receives the newly published events after rebaselining.
+    rebased_events = subs_b.execute(
+        identity.key, "consumer-1", "events",
+        {"registration_id": rebased_reg_id, "limit": 16},
+        expires_at=now[0] + 600,
+    )
+    assert any(ev["number"] == 20 for ev in rebased_events["events"])
+
+    # Old gapped subscriber STILL receives RepositoryHistoryGap (on events, acknowledge, and stream)
+    # even after subsequent inventory updates evicted its obsolete delivered event!
+    with pytest.raises(RepositoryHistoryGap):
+        subs_b.execute(
+            identity.key, "consumer-1", "events",
+            {"registration_id": reg_id},
+            expires_at=now[0] + 600,
+        )
+    with pytest.raises(RepositoryHistoryGap):
+        subs_b.execute(
+            identity.key, "consumer-1", "acknowledge",
+            {"registration_id": reg_id, "event_id": first_event_id},
+            expires_at=now[0] + 600,
+        )
+    with pytest.raises(RepositoryHistoryGap):
+        subs_b.execute(
+            identity.key, "consumer-2", "acknowledge",
+            {"registration_id": cancelled_reg_id, "event_id": first_event_id},
+            expires_at=now[0] + 600,
+        )
+    from agent_pull_requests.repository_stream import RepositoryStream
+    old_stream = RepositoryStream(
+        subs_b, identity.key, "consumer-1",
+        {"registration_id": reg_id, "reviewer": USER_B},
+        last_event_id=None,
+    )
+    with pytest.raises(RepositoryHistoryGap):
+        old_stream.sample(expires_at=now[0] + 600)
+    state_after = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    audit_after = repository_audit(
+        state_after, identity, "consumer-1", now=now[0], activity=True,
+    )
+    assert any(r["gap"] is True for r in audit_after["registrations"])
+    assert any(r["gap"] is False for r in audit_after["registrations"])
 
 
 def test_six_simultaneous_filtered_departures_reconcile_across_cycles_and_cooldown(
@@ -1261,3 +1340,259 @@ def test_six_simultaneous_filtered_departures_reconcile_across_cycles_and_cooldo
     )
     for n in six:
         assert (identity.key, identity.repo, n) not in planned_after
+
+
+def test_evicted_pending_departures_after_400_row_partial_scans_preserve_reconciliation(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.repository_audit import audit as repository_audit
+    from agent_pull_requests.repository_contract import MAX_PENDING_RECONCILIATIONS
+    from agent_pull_requests.repository_state import validate as validate_state
+
+    now = [int(time.time())]
+    store = ReplayStore(
+        tmp_path / "store-pending-overflow",
+        "ns-ado",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity("ns-ado", "azure-devops", ENDPOINT, "ado-reader", REPO)
+    expr = _ado_filter()
+    projection = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: expr.revision},
+    )
+
+    cap = MAX_PULLS * 2
+    # Two partial scans fill all 400 rows with member=True.
+    batch1 = list(range(1, MAX_PULLS + 1))
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "partial", "numbers": batch1, "pages": 20, "error": "page_limit",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch1},
+        expires_at=now[0] + 600,
+    )
+    now[0] += 10
+    batch2 = list(range(MAX_PULLS + 1, cap + 1))
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "partial", "numbers": batch2, "pages": 20, "error": "page_limit",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in batch2},
+        expires_at=now[0] + 600,
+    )
+    assert len(projection.members(expires_at=now[0] + 600)) == cap
+
+    # Complete scan drops all 400 old members (marking them reconcile_pending=True) and admits
+    # 3 new members (#401, #402, #403) without admission deadlock. Oldest pending #1, #2, #3
+    # overflow from row["pulls"] into pending_reconciliations.
+    now[0] += 10
+    new_members = [cap + 1, cap + 2, cap + 3]
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": new_members, "pages": 1, "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in new_members},
+        expires_at=now[0] + 600,
+    )
+    assert projection.members(expires_at=now[0] + 600) == frozenset(
+        (identity.key, identity.repo, n) for n in new_members
+    )
+
+    # Evicted pending PRs (#1, #2, #3) MUST NOT return not_observed on audit!
+    state = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    validate_state(state, "ns-ado", version=2, activity=True)
+    for num in (1, 2, 3):
+        audit_doc = repository_audit(state, identity, "consumer-1", now=now[0], number=num, activity=True)
+        assert audit_doc["pull"] == {
+            "number": num,
+            "outcome": "reconcile_pending",
+            "member": False,
+            "reconcile_pending": True,
+        }
+        q_doc = projection.query(identity.key, number=num, expires_at=now[0] + 600)
+        assert q_doc["pulls"] == []
+        assert q_doc["pending_reconciliations"] == [num]
+
+    # plans() still schedules evicted pending PRs (#1, #2, #3) alongside new members!
+    planned = projection.plans(
+        {identity.key: {"outcome": "complete", "numbers": new_members}},
+        expires_at=now[0] + 600,
+    )
+    for num in (1, 2, 3, *new_members):
+        assert (identity.key, identity.repo, num) in planned
+
+    # Failed snapshot (None) keeps PR #1 pending (still NOT not_observed).
+    now[0] += 5
+    projection.apply({}, {(identity.key, identity.repo, 1): None}, expires_at=now[0] + 600)
+    state_fail = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    assert repository_audit(
+        state_fail, identity, "consumer-1", now=now[0], number=1, activity=True,
+    )["pull"]["outcome"] == "reconcile_pending"
+
+    # Reconciling PR #1 as merged restores its terminal summary so audit confirms the merge;
+    # reconciling PR #2 as merged preserves PR #1's terminal summary too!
+    now[0] += 5
+    projection.apply(
+        {},
+        {(identity.key, identity.repo, 1): _snapshot(identity, 1, pr_state="closed", merged=True)},
+        expires_at=now[0] + 600,
+    )
+    now[0] += 5
+    projection.apply(
+        {},
+        {(identity.key, identity.repo, 2): _snapshot(identity, 2, pr_state="closed", merged=True)},
+        expires_at=now[0] + 600,
+    )
+    state_merged = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    for num in (1, 2):
+        merged_audit = repository_audit(
+            state_merged, identity, "consumer-1", now=now[0], number=num, activity=True,
+        )
+        assert merged_audit["pull"]["outcome"] == "observed"
+        assert merged_audit["pull"]["member"] is False
+        assert merged_audit["pull"]["facts"]["merged"] is True
+        assert merged_audit["pull"].get("reconcile_pending") is None
+
+    # Reconciling PR #3 as still open clears it from pending_reconciliations -> now confirmed deselected!
+    now[0] += 5
+    projection.apply(
+        {},
+        {(identity.key, identity.repo, 3): _snapshot(identity, 3, pr_state="open", merged=False)},
+        expires_at=now[0] + 600,
+    )
+    state_open = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    assert repository_audit(
+        state_open, identity, "consumer-1", now=now[0], number=3, activity=True,
+    )["pull"] == {"number": 3, "outcome": "not_observed"}
+    planned_done = projection.plans(
+        {identity.key: {"outcome": "complete", "numbers": new_members}},
+        expires_at=now[0] + 600,
+    )
+    for num in (1, 2, 3):
+        assert (identity.key, identity.repo, num) not in planned_done
+
+    # Schema validation rejects malformed pending_reconciliations (empty, unsorted, overlapping, oversize).
+    for bad_pending in (
+        [],
+        [5, 4],
+        [new_members[0]],
+        list(range(10_000, 10_000 + MAX_PENDING_RECONCILIATIONS + 1)),
+    ):
+        corrupted = copy.deepcopy(state_open)
+        corrupted["repositories"][0]["pending_reconciliations"] = bad_pending
+        with pytest.raises(ValueError, match="pending_reconciliations"):
+            validate_state(corrupted, "ns-ado", version=2, activity=True)
+
+
+def test_filter_revision_invalidation_keeps_open_and_unknown_entries_reconcile_pending(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.repository_audit import audit as repository_audit
+
+    now = [int(time.time())]
+    store = ReplayStore(
+        tmp_path / "store-inv-pending",
+        "ns-ado",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity("ns-ado", "azure-devops", ENDPOINT, "ado-reader", REPO)
+    expr_a = _ado_filter(user=USER_A, group=GROUP_A)
+    expr_b = _ado_filter(user=USER_B, group=GROUP_A)
+    proj_a = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: expr_a.revision},
+    )
+
+    # Admit 3 active members under rev A: #10 open, #11 unknown (facts=None), #12 confirmed merged.
+    proj_a.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [10, 11, 12], "pages": 1, "error": "",
+                "filter_revision": expr_a.revision,
+            }
+        },
+        {
+            (identity.key, identity.repo, 10): _snapshot(identity, 10, pr_state="open", merged=False),
+            (identity.key, identity.repo, 11): None,
+            (identity.key, identity.repo, 12): _snapshot(identity, 12, pr_state="closed", merged=True),
+        },
+        expires_at=now[0] + 600,
+    )
+
+    # Filter revision changes (rev A -> rev B): open #10 and unknown #11 MUST become
+    # reconcile_pending=True, while already-confirmed-terminal #12 clears reconcile_pending.
+    now[0] += 10
+    proj_b = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: expr_b.revision},
+    )
+    assert proj_b.reconcile_filter_revisions(expires_at=now[0] + 600) is True
+    state_inv = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    assert repository_audit(state_inv, identity, "c", now=now[0], number=10, activity=True)["pull"]["reconcile_pending"] is True
+    assert repository_audit(state_inv, identity, "c", now=now[0], number=11, activity=True)["pull"]["reconcile_pending"] is True
+    assert repository_audit(state_inv, identity, "c", now=now[0], number=12, activity=True)["pull"].get("reconcile_pending") is None
+
+    # plans() keeps #10 and #11 scheduled for post-invalidation reconciliation, not #12.
+    planned_inv = proj_b.plans(
+        {identity.key: {"outcome": "complete", "numbers": [20]}},
+        expires_at=now[0] + 600,
+    )
+    assert (identity.key, identity.repo, 10) in planned_inv
+    assert (identity.key, identity.repo, 11) in planned_inv
+    assert (identity.key, identity.repo, 12) not in planned_inv
+
+    # Even after a fresh complete scan for rev B excludes #10 and #11, they STAY reconcile_pending=True
+    # until a snapshot succeeds!
+    now[0] += 10
+    proj_b.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [20], "pages": 1, "error": "",
+                "filter_revision": expr_b.revision,
+            }
+        },
+        {(identity.key, identity.repo, 20): _snapshot(identity, 20)},
+        expires_at=now[0] + 600,
+    )
+    state_complete = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    assert repository_audit(state_complete, identity, "c", now=now[0], number=10, activity=True)["pull"]["reconcile_pending"] is True
+    assert repository_audit(state_complete, identity, "c", now=now[0], number=11, activity=True)["pull"]["reconcile_pending"] is True
+
+    # Once snapshots succeed (#10 merged while service was stopped; #11 still open),
+    # reconcile_pending clears and plans() stops polling both.
+    now[0] += 10
+    proj_b.apply(
+        {},
+        {
+            (identity.key, identity.repo, 10): _snapshot(identity, 10, pr_state="closed", merged=True),
+            (identity.key, identity.repo, 11): _snapshot(identity, 11, pr_state="open", merged=False),
+        },
+        expires_at=now[0] + 600,
+    )
+    state_reconciled = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    audit10 = repository_audit(state_reconciled, identity, "c", now=now[0], number=10, activity=True)["pull"]
+    audit11 = repository_audit(state_reconciled, identity, "c", now=now[0], number=11, activity=True)["pull"]
+    assert audit10["facts"]["merged"] is True and audit10.get("reconcile_pending") is None
+    assert audit11["facts"]["pr_state"] == "open" and audit11.get("reconcile_pending") is None
+    planned_after = proj_b.plans(
+        {identity.key: {"outcome": "complete", "numbers": [20]}},
+        expires_at=now[0] + 600,
+    )
+    assert (identity.key, identity.repo, 10) not in planned_after
+    assert (identity.key, identity.repo, 11) not in planned_after
+

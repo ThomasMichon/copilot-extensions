@@ -6,8 +6,8 @@ import json
 from typing import Any
 
 from .repository_contract import (
-    MAX_CACHE_BYTES, MAX_EVENTS, MAX_PULLS, MAX_REGISTRATIONS, MAX_TARGETS,
-    RepositoryBackpressure, RepositoryIdentity, normalize_exclude_authors,
+    MAX_CACHE_BYTES, MAX_EVENTS, MAX_PENDING_RECONCILIATIONS, MAX_PULLS, MAX_REGISTRATIONS,
+    MAX_TARGETS, RepositoryBackpressure, RepositoryIdentity, normalize_exclude_authors,
 )
 
 METADATA_RESERVE_BYTES = 1_048_576
@@ -136,7 +136,12 @@ def validate(
             raise ValueError("repository cache capacity exceeded")
     targets: dict[str, str] = {}
     for row in value["repositories"]:
-        _fields(row, "identity inventory pulls")
+        has_pending = isinstance(row, dict) and "pending_reconciliations" in row
+        _fields(
+            row,
+            "identity inventory pulls"
+            + (" pending_reconciliations" if has_pending else ""),
+        )
         identity = RepositoryIdentity.parse(row["identity"])
         if identity.namespace != namespace or identity.key in targets:
             raise ValueError("repository namespace mismatch or repeated target")
@@ -198,6 +203,20 @@ def validate(
             if activity:
                 from .repository_activity import validate as validate_activity
                 validate_activity(pull["activity"], pull["observed_at"])
+        if has_pending:
+            pending_rows = row["pending_reconciliations"]
+            if (
+                not isinstance(pending_rows, list)
+                or not pending_rows
+                or len(pending_rows) > MAX_PENDING_RECONCILIATIONS
+            ):
+                raise ValueError("invalid repository pending_reconciliations")
+            prev_pending = 0
+            for pending_num in pending_rows:
+                _integer(pending_num, 1)
+                if pending_num <= prev_pending or pending_num in numbers:
+                    raise ValueError("invalid repository pending_reconciliations entry")
+                prev_pending = pending_num
     registrations: set[str] = set()
     for row in value["registrations"]:
         _fields(row, "registration_id request_id consumer target expires_at acknowledged cancelled" + (

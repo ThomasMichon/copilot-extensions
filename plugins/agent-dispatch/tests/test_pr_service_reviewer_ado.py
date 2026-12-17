@@ -521,6 +521,29 @@ def test_evaluator_keeps_reconcile_pending_departure_unknown_until_reconciled() 
     sub_pending = ev_pending.evaluate({"type": "task.submitted", "task": task})
     assert isinstance(sub_pending[0], NoOp)
 
+    # Evicted pending departure (outcome='reconcile_pending', reconcile_pending=True) MUST also stay
+    # unknown / NoOp with pr_audit_reconcile_pending rather than settling as deselected!
+    evicted_pending_doc = {
+        **base_doc,
+        "pull": {
+            "number": 4242,
+            "outcome": "reconcile_pending",
+            "member": False,
+            "reconcile_pending": True,
+        },
+    }
+    evicted_client = _FakeAuditClient(evicted_pending_doc)
+    retained_evicted = check_retained_tasks(
+        cfg, [{"snapshot": task}], clock=lambda: float(now), pr_client=evicted_client,  # type: ignore[arg-type]
+    )
+    assert retained_evicted["t-ado-pending"]["verdict"] == "unknown"
+    assert "pr_audit_reconcile_pending" in retained_evicted["t-ado-pending"]["reason"]
+    ev_evicted = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now), pr_client=evicted_client,  # type: ignore[arg-type]
+    )
+    sub_evicted = ev_evicted.evaluate({"type": "task.submitted", "task": task})
+    assert isinstance(sub_evicted[0], NoOp)
+
     # Once post-departure snapshot confirms open and clears reconcile_pending, settle as deselected.
     reconciled_doc = {
         **base_doc,
