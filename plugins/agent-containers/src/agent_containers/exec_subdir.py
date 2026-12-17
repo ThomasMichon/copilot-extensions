@@ -144,11 +144,8 @@ def resolve_exec_subdir() -> str | None:
     return normalize_exec_subdir(os.environ.get(AGENT_CONTAINERS_EXEC_SUBDIR_ENV))
 
 
-def retarget_exec_subdir(acp_command: str, workspace_folder: str, subdir: str | None) -> str:
-    """Retarget *acp_command* into *subdir* under *workspace_folder* with symlink guarding."""
-    rel = normalize_exec_subdir(subdir)
-    if not rel:
-        return acp_command
+def resolve_exec_target_cwd(workspace_folder: str, subdir: str | None) -> str:
+    """Resolve validated POSIX *subdir* beneath *workspace_folder* without escaping it."""
     if (
         not isinstance(workspace_folder, str)
         or not workspace_folder.startswith("/")
@@ -156,20 +153,38 @@ def retarget_exec_subdir(acp_command: str, workspace_folder: str, subdir: str | 
     ):
         raise ValueError("exec subdir targeting requires an absolute POSIX workspace_folder")
     base = posixpath.normpath(workspace_folder)
+    rel = normalize_exec_subdir(subdir)
+    if not rel:
+        return base
     target_cwd = posixpath.normpath(posixpath.join(base, rel))
     prefix = base.rstrip("/") + "/"
     if not target_cwd.startswith(prefix):
         raise ValueError(f"subdir '{rel}' escapes workspace root '{workspace_folder}'")
+    return target_cwd
+
+
+def subdir_containment_check(workspace_folder: str, target_cwd: str) -> str:
+    """Return a POSIX shell guard checking *target_cwd* stays in *workspace_folder*."""
+    base = posixpath.normpath(workspace_folder)
     root_q = shlex.quote(base)
     sub_q = shlex.quote(target_cwd)
-    guard = (
+    return (
         f"(_ab_root=$(cd -P -- {root_q} && pwd -P) && "
         f"_ab_sub=$(cd -P -- {sub_q} && pwd -P) && "
         'case "$_ab_sub" in "$_ab_root"/*) ;; '
         '*) echo "subdir escapes workspace root" >&2; exit 1 ;; esac) '
-        '|| { echo "subdir resolution failed" >&2; exit 1; } && '
-        f"cd -- {sub_q} && "
+        '|| { echo "subdir resolution failed" >&2; exit 1; }'
     )
+
+
+def retarget_exec_subdir(acp_command: str, workspace_folder: str, subdir: str | None) -> str:
+    """Retarget *acp_command* into *subdir* under *workspace_folder* with symlink guarding."""
+    rel = normalize_exec_subdir(subdir)
+    if not rel:
+        return acp_command
+    target_cwd = resolve_exec_target_cwd(workspace_folder, rel)
+    sub_q = shlex.quote(target_cwd)
+    guard = f"{subdir_containment_check(workspace_folder, target_cwd)} && cd -- {sub_q} && "
     span = _find_last_top_level_cd(acp_command)
     if span is not None:
         start, end = span

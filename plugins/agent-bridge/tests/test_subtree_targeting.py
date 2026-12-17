@@ -1400,3 +1400,69 @@ class TestCoreV2SubtreeTargeting:
         assert session.target.subdir == "sub/app"
         assert session.target.plugin_policy == "isolated"
         db.close()
+
+    @pytest.mark.asyncio
+    async def test_container_policy_checks_effective_subdir_and_denies_nested_checkout(
+        self,
+    ) -> None:
+        from unittest.mock import patch
+        from repository_policy import AgentHostingError
+        from agent_bridge import hosting_policy
+
+        target = spawn_target.SpawnTarget(
+            type="command",
+            cwd=".",
+            user="dev",
+            spawn_command=["agent-containers", "exec", "--stdio", "c1"],
+            venue={
+                "provider": "agent-containers",
+                "transport": "driver-exec",
+                "target_id": "container:c1",
+                "instance_id": "cid-1",
+                "workspace_folder": "/workspaces/repo",
+                "provider_command": ["agent-containers"],
+                "portable_receiving_policy": {"version": 1},
+                "capabilities": {"driver_exec_subdir": True},
+            },
+            subdir="nested-denied",
+            plugin_policy="isolated",
+        )
+        seen_policy_workspaces: list[str] = []
+        seen_commands: list[list[str]] = []
+
+        async def _fake_run_provider(
+            cmd: list[str], **_kwargs: object,
+        ) -> tuple[int, bytes, bytes]:
+            seen_commands.append(cmd)
+            if "inspect" in cmd:
+                return 0, json.dumps([{"Id": "cid-1", "State": {"Running": True}}]).encode(), b""
+            if any("_ab_root=" in part for part in cmd):
+                return 0, b"", b""
+            denied = {
+                "version": 1,
+                "allowed": False,
+                "repository": "/workspaces/repo/nested-denied",
+                "expose_agent": False,
+                "sources": ["/workspaces/repo/nested-denied/.agent-worktrees/config.yaml"],
+                "denied_by": ["expose_agent"],
+            }
+            return 0, json.dumps(denied).encode(), b""
+
+        def _fake_policy_check(
+            ws: str, op: str, metadata: dict[str, object], *, text_transport: bool = False,
+        ) -> tuple[str, bytes]:
+            seen_policy_workspaces.append(ws)
+            return f"check {ws}", b"payload"
+
+        with (
+            patch(
+                "agent_bridge.session_host.container_transport._run_provider",
+                side_effect=_fake_run_provider,
+            ),
+            patch("agent_bridge.provider_hosting._policy_check", side_effect=_fake_policy_check),
+            pytest.raises(AgentHostingError),
+        ):
+            await hosting_policy.require_target_hosting(target)
+
+        assert seen_policy_workspaces == ["/workspaces/repo/nested-denied"]
+        assert any(any("_ab_root=" in part for part in cmd) for cmd in seen_commands)

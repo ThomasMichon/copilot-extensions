@@ -379,6 +379,21 @@ async def _container_policy(target: SpawnTarget, operation: str) -> dict[str, An
         if rc:
             raise AgentHostingError(f"Container execution checkout unavailable: {error.decode(errors='replace')}")
         workspace = parse_execution_checkout(output.decode())
+    if target.subdir:
+        from .subtree_targeting import remote_subdir_guard_prelude, resolve_remote_subdir
+
+        try:
+            effective = resolve_remote_subdir(workspace, target.subdir)
+        except ValueError as exc:
+            raise AgentHostingError(str(exc)) from exc
+        assert effective is not None
+        guard_cmd = remote_subdir_guard_prelude(workspace, effective) + "true"
+        rc, _out, err = await _run_provider([*prefix, guard_cmd], timeout=provider_timeout, **options)
+        if rc:
+            raise AgentHostingError(
+                f"Container execution subdir failed containment check: {err.decode(errors='replace').strip()}"
+            )
+        workspace = effective
     command, payload = await asyncio.to_thread(
         _policy_check, workspace, operation, metadata, text_transport=bool(venue.get("driver")),
     )

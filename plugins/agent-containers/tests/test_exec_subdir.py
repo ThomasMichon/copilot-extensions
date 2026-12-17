@@ -86,3 +86,56 @@ def test_retarget_exec_subdir_ignores_cd_inside_quoted_arguments() -> None:
     dq_cmd = 'copilot --acp --plugin-dir "/cache/plugin; cd /tmp && addon"'
     dq_out = exec_subdir.retarget_exec_subdir(dq_cmd, "/workspaces/repo", "packages/app-a")
     assert dq_out.endswith(f"cd -- /workspaces/repo/packages/app-a && {dq_cmd}")
+
+
+def test_require_exec_hosting_admits_effective_subdir_and_denies_nested_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from agent_containers import hosting_policy
+
+    monkeypatch.setenv(exec_subdir.AGENT_CONTAINERS_EXEC_SUBDIR_ENV, "nested-denied")
+    monkeypatch.delenv("AGENT_CONTAINERS_EXEC_REPOSITORY_POLICY_CONTEXT", raising=False)
+
+    executed: list[str] = []
+
+    def _fake_run(_target: object, command: str, **_kwargs: object) -> SimpleNamespace:
+        executed.append(command)
+        if "_ab_root=" in command:
+            return SimpleNamespace(stdout="", stderr="", returncode=0)
+        denied = {
+            "version": 1,
+            "allowed": False,
+            "repository": "/workspaces/repo/nested-denied",
+            "expose_agent": False,
+            "sources": ["/workspaces/repo/nested-denied/.agent-worktrees/config.yaml"],
+            "denied_by": ["expose_agent"],
+        }
+        return SimpleNamespace(stdout=json.dumps(denied), stderr="", returncode=0)
+
+    monkeypatch.setattr(hosting_policy, "_run", _fake_run)
+    monkeypatch.setattr("agent_containers.config._installation_owner", lambda: None)
+
+    target = SimpleNamespace(
+        container_id="cid-1",
+        user="dev",
+        workspace_folder="/workspaces/repo",
+        fleet=SimpleNamespace(driver=None),
+        actual_profile="trusted",
+    )
+    with pytest.raises(RuntimeError, match="invalid policy"):
+        hosting_policy.require_exec_hosting(target)  # type: ignore[arg-type]
+
+    assert any("_ab_root=" in cmd for cmd in executed)
+    policy_cmds = [cmd for cmd in executed if "agent-policy check" in cmd]
+    assert len(policy_cmds) == 1
+    assert "/workspaces/repo/nested-denied" in policy_cmds[0]
+
+    # Non-portable launch wrapper must also check policy at the effective subdir, not the root.
+    wrapped = hosting_policy.exec_launch(
+        "copilot --acp", "/workspaces/repo", portable=False, subdir="nested-denied",
+    )
+    assert "_ab_root=$(cd -P -- /workspaces/repo && pwd -P)" in wrapped
+    assert "cd -- /workspaces/repo/nested-denied && WORKTREES=" in wrapped

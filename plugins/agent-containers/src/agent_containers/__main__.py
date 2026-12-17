@@ -938,13 +938,25 @@ def _launch_container_agent(
     portable_policy: bool = False,
 ) -> int:
     """Launch through the trust-profiled transport while holding its lock."""
-    from .exec_subdir import resolve_exec_subdir, retarget_exec_subdir
+    from .exec_subdir import (
+        resolve_exec_subdir,
+        resolve_exec_target_cwd,
+        retarget_exec_subdir,
+    )
 
     workspace_folder = fleet.workspace_folder or config.workspace_folder
     exec_subdir = resolve_exec_subdir()
+    effective_dir = (
+        resolve_exec_target_cwd(workspace_folder, exec_subdir)
+        if exec_subdir else workspace_folder
+    )
     if actual_profile == RESTRICTED_PROFILE:
         acp_command = retarget_exec_subdir(acp_command, workspace_folder, exec_subdir)
-        acp_command = hosting_policy.guarded_launch(acp_command, workspace_folder)
+        acp_command = hosting_policy.guarded_launch(
+            acp_command,
+            effective_dir,
+            containment_root=workspace_folder if exec_subdir else None,
+        )
         spawn_cmd = build_restricted_acp_spawn_command(
             container_id or args.name,
             user,
@@ -1045,6 +1057,7 @@ def _launch_container_agent(
             ),
             workspace_folder,
             portable=portable_policy and not plan.ssh,
+            subdir=exec_subdir,
         )
         remote_command = build_remote_command(acp_command, remote_env)
         spawn_cmd = build_ssh_command(
