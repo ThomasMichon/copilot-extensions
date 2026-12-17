@@ -84,19 +84,29 @@ def _catalog(contributions: object) -> dict:
     supplied = contributions["templates"]
     if not isinstance(supplied, list) or len(supplied) >= MAX_ITEMS:
         raise PlanError("template catalog must be a bounded list")
-    result = {}
-    for template in builtin_templates() + supplied:
-        record(template, "fleet-manager.loadout-template", {
-            "id", "revision", "source", "slots", "provides", "requires", "resources", "configuration",
-        })
-        for name in ("id", "revision", "source"):
-            identifier(template[name], "template provenance")
-        if template["id"] in result:
-            raise PlanError("duplicate template identity")
-        if not isinstance(template["configuration"], dict):
-            raise PlanError("template configuration must be an object")
-        references(template["provides"], "provided capability")
-        result[template["id"]] = template
+    result: dict[str, dict] = {}
+    seen_supplied: set[str] = set()
+    for is_supplied, group in ((False, builtin_templates()), (True, supplied)):
+        for template in group:
+            record(template, "fleet-manager.loadout-template", {
+                "id", "revision", "source", "slots", "provides", "requires", "resources", "configuration",
+            })
+            for name in ("id", "revision", "source"):
+                identifier(template[name], "template provenance")
+            template_id = template["id"]
+            if template_id in seen_supplied:
+                raise PlanError("duplicate template identity")
+            if template_id in result:
+                if not is_supplied or canonical(template) != canonical(result[template_id]):
+                    raise PlanError("duplicate template identity")
+                seen_supplied.add(template_id)
+                continue
+            if not isinstance(template["configuration"], dict):
+                raise PlanError("template configuration must be an object")
+            references(template["provides"], "provided capability")
+            result[template_id] = template
+            if is_supplied:
+                seen_supplied.add(template_id)
     return result
 
 
