@@ -979,6 +979,11 @@ def main(
     )
     consumer_telemetry.note_validated_invocation(_WATCH_INVOCATION)
     try:
+        if getattr(args, "worktrees_command", None) is not None:
+            from .worktree_author_parsers import reject_peer_binding_overrides
+
+            if (err_rc := reject_peer_binding_overrides(args)) is not None:
+                return err_rc
         return cast(Callable[[argparse.Namespace], int], args.handler)(args)
     finally:
         _WATCH_INVOCATION = previous

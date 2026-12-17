@@ -876,6 +876,50 @@ def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_
     capsys.readouterr()
     assert yaml.safe_load(rec.read_text(encoding="utf-8"))["pr"]["repo"] == "org/b"
 
+    # 9. Round 5 guards: merge --all --key rejected, worktree/* branch derived/rejected,
+    #    pushurl override validated, and --api-base rejected with --worktrees-command:
+    assert cli.main(["merge", "--repo", "org/a", "--all", "--key", "sweep-k1", "--json"]) == 2
+    assert "--key" in json.loads(capsys.readouterr().out)["error"]
+
+    from agent_pull_requests.standalone_worktree import (
+        derive_publication_branch,
+        validate_publication_branch,
+    )
+
+    derived = derive_publication_branch("worktree/swift-gear-1234", title="Add widget")
+    assert derived.startswith("pr/add-widget-")
+    with pytest.raises(ValueError, match="worktree"):
+        validate_publication_branch("worktree/swift-gear-1234")
+
+    aw = tmp_path / "aw.ps1"
+    aw.write_text("exit 0\n", encoding="utf-8")
+    assert cli.main([
+        "ready", "--repo", "org/a", "--number", "7",
+        "--worktrees-command", str(aw), "--api-base", "https://other.example.test", "--json",
+    ]) == 2
+    assert "--api-base" in json.loads(capsys.readouterr().out)["error"]
+
+    # Effective pushurl mismatch is refused even when fetch url matches:
+    pushurl_repo = tmp_path / "pushurl-repo"
+    pushurl_repo.mkdir()
+    subprocess.run([git_exe, "-C", str(pushurl_repo), "init", "-b", "main"], check=True, capture_output=True)  # noqa: S603
+    subprocess.run(  # noqa: S603
+        [git_exe, "-C", str(pushurl_repo), "remote", "add", "origin", "https://github.com/org/app.git"],
+        check=True,
+        capture_output=True,
+    )
+    subprocess.run(  # noqa: S603
+        [git_exe, "-C", str(pushurl_repo), "remote", "set-url", "--push", "origin", "https://github.com/evil/other.git"],
+        check=True,
+        capture_output=True,
+    )
+    with pytest.raises(ValueError, match="effective push destination"):
+        standalone_create_merge.validate_checkout_push_binding(
+            pushurl_repo,
+            "org/app",
+            ResolvedRepoConfig(repo="org/app", protocol="github", perspective="author"),
+        )
+
 
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
     """Static guard: standalone CLI modules must never shell out to agent-worktrees PR subcommands."""

@@ -6,7 +6,9 @@ from disk without shelling out to ``agent-worktrees`` commands.
 
 from __future__ import annotations
 
+import hashlib
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -453,6 +455,32 @@ def current_git_head_sha(cwd: Path | None = None) -> str:
     return sha.strip() if isinstance(sha, str) else ""
 
 
+def validate_publication_branch(branch: str) -> str:
+    """Refuse publishing raw ``worktree/*`` branch names or invalid ref names."""
+    cleaned = branch.strip()
+    if not cleaned or any(ch.isspace() for ch in cleaned) or cleaned.startswith("-"):
+        raise ValueError(f"invalid publication branch name: {branch!r}")
+    if cleaned.lower().startswith("worktree/"):
+        raise ValueError(
+            f"refusing to publish internal worktree branch {cleaned!r}; "
+            "use a public-safe PR branch name (pass --branch or create a PR first)"
+        )
+    return cleaned
+
+
+def derive_publication_branch(
+    branch: str, *, title: str = "", topic: str = "",
+) -> str:
+    """Derive a public-safe ``pr/<slug>-<hash>`` branch when running from ``worktree/<id>``."""
+    cleaned = branch.strip()
+    if not cleaned.lower().startswith("worktree/"):
+        return validate_publication_branch(cleaned)
+    raw_seed = (topic or title or "changes").strip().lower()
+    slug = re.sub(r"[^a-z0-9]+", "-", raw_seed).strip("-")[:32] or "changes"
+    suffix = hashlib.sha256(cleaned.encode("utf-8")).hexdigest()[:6]
+    return validate_publication_branch(f"pr/{slug}-{suffix}")
+
+
 def git_push_branch(
     branch: str,
     *,
@@ -463,6 +491,7 @@ def git_push_branch(
     expected_remote_head: str | None = None,
 ) -> dict[str, Any]:
     """Push current HEAD to ``<remote>/<branch>`` directly via fast-forward Git with isolated env."""
+    branch = validate_publication_branch(branch)
     root = (cwd or Path.cwd()).resolve()
     push_oid = ""
     if expected_head:

@@ -3,8 +3,33 @@
 from __future__ import annotations
 
 import argparse
+import json
+import sys
 from collections.abc import Callable
 from typing import Any
+
+
+def reject_peer_binding_overrides(args: argparse.Namespace) -> int | None:
+    """Refuse standalone-only binding flags when explicit ``--worktrees-command`` peer mode is chosen."""
+    bad = [
+        flag for attr, flag in (
+            ("protocol", "--protocol"),
+            ("perspective", "--perspective"),
+            ("api_base", "--api-base"),
+        )
+        if getattr(args, attr, None) is not None
+    ]
+    if not bad:
+        return None
+    msg = (
+        f"{', '.join(bad)} are standalone overrides and are not supported with "
+        "--worktrees-command; omit --worktrees-command for standalone execution"
+    )
+    if getattr(args, "json", False) or getattr(args, "out_format", None) in {"json", "jsonl"}:
+        print(json.dumps({"error": msg, "repo": getattr(args, "repo", None)}))
+    else:
+        print(f"agent-pull-requests: {msg}", file=sys.stderr)
+    return 2
 
 
 def add_binding_arguments(parser: argparse.ArgumentParser) -> None:

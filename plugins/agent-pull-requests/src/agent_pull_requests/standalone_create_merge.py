@@ -30,6 +30,7 @@ from .protocol_github import github_endpoints
 from .repo_config import (
     ResolvedRepoConfig,
     _find_git_root,
+    _git_output,
     _read_git_origin_url,
     parse_remote_slug_and_protocol,
 )
@@ -49,11 +50,13 @@ from .standalone_subscriptions import (
 from .standalone_worktree import (
     current_git_branch,
     current_git_head_sha,
+    derive_publication_branch,
     git_push_branch,
     latest_git_commit_subject,
     resolve_active_tracked_pr_entry,
     resolve_local_worktree_id,
     update_local_tracked_pr,
+    validate_publication_branch,
 )
 
 
@@ -99,41 +102,53 @@ def _validate_required_body_sections(body: str, required_sections: tuple[str, ..
         )
 
 
+def _effective_push_urls(git_root: Path, remote: str = "origin") -> list[str]:
+    """Return all effective push URLs for ``remote``, honoring ``pushurl`` and ``pushInsteadOf``."""
+    raw = _git_output(git_root, "remote", "get-url", "--push", "--all", remote)
+    if raw is not None:
+        urls = [line.strip() for line in raw.splitlines() if line.strip()]
+        if urls:
+            return urls
+    fallback = _read_git_origin_url(git_root) if remote == "origin" else ""
+    return [fallback] if fallback else []
+
+
 def validate_checkout_push_binding(cwd: Path, repo: str, config: ResolvedRepoConfig) -> None:
-    """Confirm the local checkout's origin remote matches the resolved target repo/protocol/endpoint."""
+    """Confirm every effective push URL for ``origin`` matches the resolved target repo/protocol/endpoint."""
     git_root = _find_git_root(cwd) or cwd
-    origin_url = _read_git_origin_url(git_root)
-    if not origin_url:
+    push_urls = _effective_push_urls(git_root, remote="origin")
+    if not push_urls:
         raise ValueError(
-            f"local checkout {cwd} has no origin remote; refusing to push for target {repo!r}"
+            f"local checkout {cwd} has no origin push URL; refusing to push for target {repo!r}"
         )
-    origin_slug, origin_proto, origin_api = parse_remote_slug_and_protocol(origin_url)
-    if not origin_slug or origin_slug.casefold() != repo.casefold():
-        raise ValueError(
-            f"refusing local push: checkout origin {origin_slug or origin_url!r} "
-            f"does not match target repository {repo!r}"
-        )
-    if origin_proto is not None and origin_proto != config.protocol:
-        raise ValueError(
-            f"refusing local push: checkout origin protocol {origin_proto!r} "
-            f"does not match target protocol {config.protocol!r}"
-        )
-    if config.protocol == "github":
-        origin_rest, _ = github_endpoints(origin_api)
-        cfg_rest, _ = github_endpoints(config.api_base)
-        if origin_rest.casefold() != cfg_rest.casefold():
+    for push_url in push_urls:
+        origin_slug, origin_proto, origin_api = parse_remote_slug_and_protocol(push_url)
+        if not origin_slug or origin_slug.casefold() != repo.casefold():
             raise ValueError(
-                f"refusing local push: checkout origin endpoint {origin_rest!r} "
-                f"does not match target endpoint {cfg_rest!r}"
+                f"refusing local push: effective push destination {origin_slug or push_url!r} "
+                f"does not match target repository {repo!r}"
             )
-    else:
-        norm_origin_api = _normalize_api_base(origin_api) if origin_api else ""
-        norm_cfg_api = _normalize_api_base(config.api_base) if config.api_base else ""
-        if norm_origin_api and norm_cfg_api and norm_origin_api != norm_cfg_api:
+        if origin_proto is not None and origin_proto != config.protocol:
             raise ValueError(
-                f"refusing local push: checkout origin endpoint {norm_origin_api!r} "
-                f"does not match target endpoint {norm_cfg_api!r}"
+                f"refusing local push: effective push destination protocol {origin_proto!r} "
+                f"does not match target protocol {config.protocol!r}"
             )
+        if config.protocol == "github":
+            origin_rest, _ = github_endpoints(origin_api)
+            cfg_rest, _ = github_endpoints(config.api_base)
+            if origin_rest.casefold() != cfg_rest.casefold():
+                raise ValueError(
+                    f"refusing local push: effective push destination endpoint {origin_rest!r} "
+                    f"does not match target endpoint {cfg_rest!r}"
+                )
+        else:
+            norm_origin_api = _normalize_api_base(origin_api) if origin_api else ""
+            norm_cfg_api = _normalize_api_base(config.api_base) if config.api_base else ""
+            if norm_origin_api and norm_cfg_api and norm_origin_api != norm_cfg_api:
+                raise ValueError(
+                    f"refusing local push: effective push destination endpoint {norm_origin_api!r} "
+                    f"does not match target endpoint {norm_cfg_api!r}"
+                )
 
 
 def _capture_create_baseline(
@@ -189,6 +204,8 @@ def _reconcile_standalone_create(
             "uncertain",
             f"previous create with --key {raw_key!r} failed reconciliation ({exc}); check PR status",
         )
+    want_fork_owner, has_fork_sep, head_branch_only = head.partition(":")
+    expected_head_branch = head_branch_only if has_fork_sep else head
     for item in pulls:
         num = int(item.get("number") or 0)
         if num <= 0 or num in preexisting:
@@ -197,9 +214,25 @@ def _reconcile_standalone_create(
         item_base = str(item.get("baseRefName") or item.get("base_branch") or "")
         item_title = str(item.get("title") or "")
         item_sha = str(item.get("headRefOid") or item.get("head_sha") or "").strip().lower()
-        if item_head != head or (base and item_base and item_base != base) or item_title != title:
+        if item_head != expected_head_branch or (base and item_base and item_base != base) or item_title != title:
             continue
         if expected_sha and item_sha and item_sha != expected_sha:
+            continue
+        try:
+            cand_status = driver.get_status(repo, num, config=config)
+        except (ProtocolError, RuntimeError, ValueError, OSError):
+            return (
+                "uncertain",
+                f"previous create with --key {raw_key!r} could not verify head repository of PR #{num}",
+            )
+        cand_head_repo = str(cand_status.get("headRepository") or "").strip()
+        if has_fork_sep:
+            cand_owner = cand_head_repo.split("/", 1)[0] if "/" in cand_head_repo else ""
+            if cand_owner and cand_owner.casefold() != want_fork_owner.casefold():
+                continue
+        elif cand_status.get("isCrossRepository") is True or (
+            cand_head_repo and cand_head_repo.casefold() != repo.casefold()
+        ):
             continue
         return (
             "applied",
@@ -491,16 +524,25 @@ def run_create(
                 and str(tracked_entry.get("state") or "open").lower() not in {"merged", "closed", "abandoned"}
                 else ""
             )
-            head = (
+            raw_title = str(getattr(args, "title", None) or "").strip() or latest_git_commit_subject(cwd)
+            if not raw_title:
+                raise ValueError("pull request --title is required when no commit subject is available")
+            raw_branch = (
                 str(branch_override).strip()
                 if branch_override
                 else (tracked_branch or current_git_branch(cwd))
             )
+            head = (
+                validate_publication_branch(raw_branch)
+                if branch_override or tracked_branch
+                else derive_publication_branch(
+                    raw_branch,
+                    title=raw_title,
+                    topic=str(getattr(args, "topic", None) or ""),
+                )
+            )
             if head == base:
                 raise ValueError(f"refusing to open a pull request from base branch {base!r} to itself")
-            raw_title = str(getattr(args, "title", None) or "").strip() or latest_git_commit_subject(cwd)
-            if not raw_title:
-                raise ValueError("pull request --title is required when no commit subject is available")
 
         eff_title = raw_title if allow_mentions else sanitize_outbound_mentions(raw_title)
         eff_body = read_text_input(args, text_attr="body", file_attr="body_file", required=False)
@@ -720,6 +762,8 @@ def run_merge(
         if getattr(args, "all", False):
             if getattr(args, "number", None) is not None:
                 raise ValueError("--all cannot be combined with --number")
+            if raw_key:
+                raise ValueError("--key is not supported with merge --all")
             repo, _, config = resolve_target(args, verb="merge", require_number=False)
             driver = get_protocol_driver(config.protocol)
             sweep_limit = 100
