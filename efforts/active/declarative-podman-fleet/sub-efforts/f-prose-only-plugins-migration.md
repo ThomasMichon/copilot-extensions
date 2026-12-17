@@ -22,4 +22,5 @@ Back to [master effort](../README.md).
 - Never break marketplace plugin IDs (`agent-*@copilot-extensions`), published CLI binary names, or `install/<domain>/bootstrap.{sh,ps1}` URLs.
 
 ## Acceptance Gate
+- Evaluated against [authoritative runtime replacement](../../../../visions/installer/README.md#authoritative-runtime-replacement): incoming runtime readiness plus complete current selection defines installation/update success, separate from best-effort predecessor retirement; automatic/manual classification, user state, and active session keepers are preserved, and the then-current generation is protected during cleanup.
 - Clean-room install, update, binstub-repair, and rollback matrix passes on Windows and Linux with zero sibling checkouts; structure guard green in CI.
