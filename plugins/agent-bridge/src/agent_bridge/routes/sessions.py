@@ -812,10 +812,14 @@ async def get_session_transcript(
     session = mgr.get_session(session_id)
     if session is not None:
         status, at_rest, _liveness = session.public_state()
-        events = _rows_to_events(mgr.db.get_events_range(session.session_id, 0, None))
+        rows = (
+            mgr.db.get_events_before(session.session_id, 2_147_483_647, tail)
+            if tail is not None
+            else mgr.db.get_events_range(session.session_id, 0, None)
+        )
         return {
             "session_id": session.session_id,
-            "events": events[-tail:] if tail is not None else events,
+            "events": _rows_to_events(rows),
             "meta": {
                 "worktree_id": session.target.worktree_id, "status": status.value,
                 "read_only": False, "at_rest": at_rest,

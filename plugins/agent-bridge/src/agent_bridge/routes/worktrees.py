@@ -1064,44 +1064,46 @@ async def handoff_worktree_request(
 # -- Session reading (worktree-scoped) ----------------------------------------
 
 
+async def _run_for_agent_ex(
+    agent_name: str,
+    config: AgentConfig,
+    resolver: AgentResolver,
+    args: list[str],
+) -> tuple[str | None, str]:
+    """Like :func:`_run_for_agent`, also returning stderr for option-support checks."""
+    if not config.project:
+        return None, ""
+    if not config.host:
+        return await _run_local_ex(config.project, args)
+    try:
+        target = resolver.resolve(agent_name)
+    except (KeyError, ValueError) as exc:
+        log.warning("Cannot resolve agent %s for session read: %s", agent_name, exc)
+        return None, str(exc)
+    if _is_local_target(target.host, resolver, target.execution_space_key):
+        return await _run_local_ex(config.project, args)
+    if target.ssh_shell in {"pwsh", "powershell", "cmd"}:
+        return await _run_ssh_ex(
+            host=target.host or config.host, user=target.user or config.ssh_user,
+            project=config.project, args=args, ssh_shell=target.ssh_shell,
+        )
+    return await _run_ssh_ex(
+        host=target.host or config.host,
+        user=target.user or config.ssh_user,
+        project=config.project,
+        args=args,
+    )
+
+
 async def _run_for_agent(
     agent_name: str,
     config: AgentConfig,
     resolver: AgentResolver,
     args: list[str],
 ) -> str | None:
-    """Run ``<project> <args>`` on the host that owns ``agent_name``.
-
-    Mirrors the host dispatch in ``_crawl_agent`` (local vs SSH, resolved
-    through topology), but with an arbitrary subcommand instead of the
-    hardcoded ``list --json``.
-    """
-    if not config.project:
-        return None
-
-    if not config.host:
-        return await _run_local(config.project, args)
-
-    try:
-        target = resolver.resolve(agent_name)
-    except (KeyError, ValueError) as exc:
-        log.warning("Cannot resolve agent %s for session read: %s", agent_name, exc)
-        return None
-
-    if _is_local_target(target.host, resolver, target.execution_space_key):
-        return await _run_local(config.project, args)
-
-    if target.ssh_shell in {"pwsh", "powershell", "cmd"}:
-        return await _run_ssh(
-            host=target.host or config.host, user=target.user or config.ssh_user,
-            project=config.project, args=args, ssh_shell=target.ssh_shell,
-        )
-    return await _run_ssh(
-        host=target.host or config.host,
-        user=target.user or config.ssh_user,
-        project=config.project,
-        args=args,
-    )
+    """Run ``<project> <args>`` on the host that owns ``agent_name``."""
+    stdout, _stderr = await _run_for_agent_ex(agent_name, config, resolver, args)
+    return stdout
 
 
 @router.get("/api/v1/worktrees/{worktree_id}/sessions")
@@ -1242,13 +1244,17 @@ async def get_worktree_session_transcript(
         if owner is not None:
             agent_name, config = owner
             resolver = request.app.state.resolver
-            cmd = (
-                ["session-transcript", session_id, "--tail", str(tail), "--json"]
-                if tail is not None
-                else ["session-transcript", session_id, "--json"]
-            )
-            raw = await _run_for_agent(agent_name, config, resolver, cmd)
-            if raw is None and tail is not None:
+            if tail is not None:
+                raw, stderr = await _run_for_agent_ex(
+                    agent_name, config, resolver,
+                    ["session-transcript", session_id, "--tail", str(tail), "--json"],
+                )
+                if raw is None and is_option_unsupported(stderr, "--tail"):
+                    raw = await _run_for_agent(
+                        agent_name, config, resolver,
+                        ["session-transcript", session_id, "--json"],
+                    )
+            else:
                 raw = await _run_for_agent(
                     agent_name, config, resolver,
                     ["session-transcript", session_id, "--json"],

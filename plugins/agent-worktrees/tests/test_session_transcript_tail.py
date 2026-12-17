@@ -87,3 +87,24 @@ def test_read_session_transcript_tail_and_cli(
         argparse.Namespace(session_id=session_id, tail=0, json=True)
     )
     assert rc_bad != 0
+
+
+def test_read_renderable_transcript_tail_handles_multi_chunk_single_record(
+    tmp_path: Path,
+) -> None:
+    session_id = "22222222-3333-4444-5555-666666666666"
+    huge_payload = "A" * 25_000
+    records = [
+        json.dumps({"type": "user.message", "data": {"content": "first"}}),
+        json.dumps({"type": "assistant.message", "data": {"content": huge_payload}}),
+    ]
+    events_file = _write_events(tmp_path, session_id, records)
+    tail = session_tail.read_renderable_transcript_tail(
+        events_file,
+        sessions._RENDERABLE_EVENT_TYPES,
+        tail=1,
+        chunk_size=1024,
+    )
+    assert len(tail) == 1
+    assert tail[0]["data"]["content"] == huge_payload
+

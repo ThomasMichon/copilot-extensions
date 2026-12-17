@@ -88,19 +88,28 @@ def read_renderable_transcript_tail(
         with open(events_file, "rb") as f:
             f.seek(0, 2)
             pos = f.tell()
-            carry = b""
+            carry_parts: list[bytes] = []
             while pos > 0 and len(collected) < limit:
                 read_size = min(step, pos)
                 pos -= read_size
                 f.seek(pos)
-                block = f.read(read_size) + carry
-                lines = block.split(b"\n")
-                if pos > 0:
-                    carry = lines[0]
-                    complete = lines[1:]
+                chunk = f.read(read_size)
+                if b"\n" not in chunk:
+                    carry_parts.append(chunk)
+                    if pos > 0:
+                        continue
+                    complete = [b"".join(reversed(carry_parts))]
+                    carry_parts.clear()
                 else:
-                    carry = b""
-                    complete = lines
+                    lines = chunk.split(b"\n")
+                    if carry_parts:
+                        lines[-1] = lines[-1] + b"".join(reversed(carry_parts))
+                        carry_parts.clear()
+                    if pos > 0:
+                        carry_parts.append(lines[0])
+                        complete = lines[1:]
+                    else:
+                        complete = lines
                 for raw_line in reversed(complete):
                     text = raw_line.decode("utf-8", errors="replace").strip()
                     if not text:

@@ -102,9 +102,9 @@ def test_worktree_transcript_route_passes_tail_caches_and_falls_back() -> None:
     )
 
     with patch(
-        "agent_bridge.routes.worktrees._run_for_agent",
-        new=AsyncMock(return_value=payload),
-    ) as mock_run:
+        "agent_bridge.routes.worktrees._run_for_agent_ex",
+        new=AsyncMock(return_value=(payload, "")),
+    ) as mock_run_ex:
         r1 = client.get(f"/api/v1/worktrees/{wt_id}/sessions/s1/transcript?tail=2")
         r2 = client.get(f"/api/v1/worktrees/{wt_id}/sessions/s1/transcript?tail=2")
 
@@ -112,8 +112,8 @@ def test_worktree_transcript_route_passes_tail_caches_and_falls_back() -> None:
     assert r2.status_code == 200
     assert [e["id"] for e in r1.json()["events"]] == [2, 3]
     # Bounded tail read was served from short-TTL cache on second request.
-    assert mock_run.await_count == 1
-    assert mock_run.call_args.args[-1] == [
+    assert mock_run_ex.await_count == 1
+    assert mock_run_ex.call_args.args[-1] == [
         "session-transcript",
         "s1",
         "--tail",
@@ -121,24 +121,41 @@ def test_worktree_transcript_route_passes_tail_caches_and_falls_back() -> None:
         "--json",
     ]
 
-    # Legacy remote binary rejecting --tail falls back to plain session-transcript + slice.
-    seen_cmds: list[list[str]] = []
+    # Legacy remote binary explicitly rejecting --tail falls back to unbounded read + slice.
+    fallback_cmds: list[list[str]] = []
 
-    async def _legacy_run(_agent: str, _cfg: Any, _res: Any, cmd: list[str]) -> str | None:
-        seen_cmds.append(list(cmd))
-        if "--tail" in cmd:
-            return None
+    async def _fallback_run(_agent: str, _cfg: Any, _res: Any, cmd: list[str]) -> str | None:
+        fallback_cmds.append(list(cmd))
         return payload
 
-    with patch(
-        "agent_bridge.routes.worktrees._run_for_agent",
-        new=AsyncMock(side_effect=_legacy_run),
+    with (
+        patch(
+            "agent_bridge.routes.worktrees._run_for_agent_ex",
+            new=AsyncMock(return_value=(None, "error: unrecognized arguments: --tail 2")),
+        ),
+        patch(
+            "agent_bridge.routes.worktrees._run_for_agent",
+            new=AsyncMock(side_effect=_fallback_run),
+        ),
     ):
         r3 = client.get(f"/api/v1/worktrees/{wt_id}/sessions/s2/transcript?tail=2")
 
     assert r3.status_code == 200
     assert [e["id"] for e in r3.json()["events"]] == [2, 3]
-    assert seen_cmds == [
-        ["session-transcript", "s2", "--tail", "2", "--json"],
-        ["session-transcript", "s2", "--json"],
-    ]
+    assert fallback_cmds == [["session-transcript", "s2", "--json"]]
+
+    # Non-option failures (e.g. SSH error / timeout) must NOT retry unbounded.
+    with (
+        patch(
+            "agent_bridge.routes.worktrees._run_for_agent_ex",
+            new=AsyncMock(return_value=(None, "ssh: connect to host example timed out")),
+        ),
+        patch(
+            "agent_bridge.routes.worktrees._run_for_agent",
+            new=AsyncMock(return_value=payload),
+        ) as mock_unbounded,
+    ):
+        r4 = client.get(f"/api/v1/worktrees/{wt_id}/sessions/s3/transcript?tail=2")
+
+    assert r4.status_code == 502
+    assert mock_unbounded.await_count == 0
