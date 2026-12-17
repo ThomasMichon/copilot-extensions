@@ -212,6 +212,7 @@ class TestIsolatedPluginPreparation:
         assert "marketplaceOrigins" in seen_scripts[0]
         assert "ISOLATED_PRUNE_PY" in seen_scripts[0]
         assert "((settings_p, data), (receipt_p, rec))" in seen_scripts[0]
+        assert "r_changed" in seen_scripts[0]
         assert "os.O_WRONLY | os.O_CREAT | os.O_EXCL" in seen_scripts[0]
         assert "uuid.uuid4().hex" in seen_scripts[0]
         assert "state.resolve().is_relative_to(git_dir)" in seen_scripts[0]
@@ -958,3 +959,118 @@ class TestCoreV2SubtreeTargeting:
             assert "v2-ended" not in gc_ids
         finally:
             db.close()
+
+    @pytest.mark.asyncio
+    async def test_caller_affinity_reuse_rejects_mismatched_subdir_or_plugin_policy(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from collections.abc import Iterator
+        import contextlib
+        from fastapi import HTTPException
+        from agent_bridge.routes import sessions as sessions_route
+        from agent_bridge.session_start_models import StartSessionRequest
+        from agent_bridge.session_status import SessionStatus
+
+        existing_session = type(
+            "_Existing",
+            (),
+            {
+                "session_id": "sess-root-1",
+                "name": "root-1",
+                "status": SessionStatus.IDLE,
+                "caller_session_id": None,
+                "target": spawn_target.SpawnTarget(type="local", cwd="/tmp/wt"),
+            },
+        )()
+
+        class _FakeMgr:
+            def list_sessions(self) -> list[object]:
+                return []
+
+            @contextlib.contextmanager
+            def start_admission(self) -> Iterator[None]:
+                yield
+
+        fake_state = type("_State", (), {"session_manager": _FakeMgr(), "agent_resolver": None})()
+        fake_req = type("_Req", (), {"app": type("_App", (), {"state": fake_state})()})()
+        req_subdir = StartSessionRequest(agent="box", caller_id="c1", subdir="sub/app")
+        req_iso = StartSessionRequest(agent="box", caller_id="c1", plugin_policy="isolated")
+
+        monkeypatch.setattr(sessions_route, "_find_reusable_session", lambda _m, _a, _c: existing_session)
+        with pytest.raises(HTTPException) as exc1:
+            await sessions_route.start_session(req_subdir, fake_req)
+        assert exc1.value.status_code == 409
+
+        with pytest.raises(HTTPException) as exc2:
+            await sessions_route.start_session(req_iso, fake_req)
+        assert exc2.value.status_code == 409
+
+    def test_retarget_managed_launch_cmd_updates_native_dir_bindings(self, tmp_path: Path) -> None:
+        root = tmp_path / "wt"
+        sub = root / "sub" / "app"
+        sub.mkdir(parents=True)
+        root_s, sub_s = str(root), str(sub.resolve())
+
+        cmd = [
+            "pwsh.exe", "-File", "launch-command.ps1", "--",
+            "-ExecutionDirectory", f"'{root_s}'",
+            "--execution-directory", root_s,
+            f"--execution-directory={root_s}",
+            "-C", root_s,
+            f"-C={root_s}",
+            json.dumps(["-C", root_s]),
+        ]
+        retargeted = subtree_targeting.retarget_managed_launch_cmd(cmd, root_s, sub_s)
+        assert retargeted[5] == f"'{sub_s}'"
+        assert retargeted[7] == sub_s
+        assert retargeted[8] == f"--execution-directory={sub_s}"
+        assert retargeted[10] == sub_s
+        assert retargeted[11] == f"-C={sub_s}"
+        assert json.loads(retargeted[12]) == ["-C", sub_s]
+
+    @pytest.mark.asyncio
+    async def test_isolated_cleanup_relinquishes_ownership_when_operator_changes_setting(
+        self, tmp_path: Path,
+    ) -> None:
+        import subprocess
+
+        repo = tmp_path / "repo"
+        sub = repo / "sub" / "app"
+        sub.mkdir(parents=True)
+        subprocess.run(["git", "init", str(repo)], check=True, capture_output=True)
+        git_dir = Path(
+            subprocess.run(
+                ["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"],
+                check=True, capture_output=True, text=True,
+            ).stdout.strip(),
+        )
+        settings_path = repo / ".github" / "copilot" / "settings.local.json"
+        settings_path.parent.mkdir(parents=True, exist_ok=True)
+        # Operator explicitly changed projected-parent@mp from True -> False.
+        settings_path.write_text(
+            json.dumps({"enabledPlugins": {"projected-parent@mp": False}}),
+            encoding="utf-8",
+        )
+        ownership_path = git_dir / "copilot-venue-plugins" / "ownership.json"
+        ownership_path.parent.mkdir(parents=True, exist_ok=True)
+        ownership_path.write_text(
+            json.dumps({"enabledPlugins": {"projected-parent@mp": True}}),
+            encoding="utf-8",
+        )
+
+        target = spawn_target.SpawnTarget(
+            type="local", cwd=str(repo), subdir="sub/app", plugin_policy="isolated",
+        )
+        # First isolated cleanup must relinquish ownership in ownership.json.
+        await venue_plugins.prepare_local_plugins(target, str(sub), {})
+        updated_receipt = json.loads(ownership_path.read_text(encoding="utf-8"))
+        assert "projected-parent@mp" not in updated_receipt["enabledPlugins"]
+        assert json.loads(settings_path.read_text(encoding="utf-8"))["enabledPlugins"]["projected-parent@mp"] is False
+
+        # Operator later re-enables the plugin explicitly -> second cleanup must preserve it.
+        settings_path.write_text(
+            json.dumps({"enabledPlugins": {"projected-parent@mp": True}}),
+            encoding="utf-8",
+        )
+        await venue_plugins.prepare_local_plugins(target, str(sub), {})
+        assert json.loads(settings_path.read_text(encoding="utf-8"))["enabledPlugins"]["projected-parent@mp"] is True

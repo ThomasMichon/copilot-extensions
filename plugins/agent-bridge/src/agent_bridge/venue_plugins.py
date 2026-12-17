@@ -128,13 +128,19 @@ def _prune_local_projected_plugins(
         prior_marketplaces = dict(receipt.get("extraKnownMarketplaces", {}))
         origins = dict(receipt.get("marketplaceOrigins", {}))
         origin_active = dict(receipt.get("marketplaceOriginActive", {}))
-        changed = False
-        if isinstance(plugins, dict):
-            for source, value in list(prior_plugins.items()):
-                if source in plugins and plugins[source] == value:
-                    plugins.pop(source)
-                    prior_plugins.pop(source)
-                    changed = True
+        settings_changed = False
+        receipt_changed = False
+        for source, value in list(prior_plugins.items()):
+            if isinstance(plugins, dict) and source in plugins and plugins[source] == value:
+                plugins.pop(source)
+                prior_plugins.pop(source)
+                settings_changed = True
+                receipt_changed = True
+            else:
+                # Operator modified or removed this entry; relinquish ownership so a
+                # later explicit re-enable is never deleted by isolated cleanup.
+                prior_plugins.pop(source)
+                receipt_changed = True
         needed_marketplaces: set[str] = set()
         scan_roots = [repo] if ws == repo else [repo, ws]
         for scan_root in scan_roots:
@@ -146,27 +152,33 @@ def _prune_local_projected_plugins(
                 for src, enabled in layer.get("enabledPlugins", {}).items():
                     if enabled and "@" in src:
                         needed_marketplaces.add(src.rsplit("@", 1)[1])
-        if isinstance(marketplaces, dict):
-            for name, value in list(prior_marketplaces.items()):
-                if name not in marketplaces or marketplaces[name] != value:
-                    continue
-                if origin_active.get(name) and name in origins and origins[name] is not None:
-                    marketplaces[name] = origins.pop(name)
-                    origin_active.pop(name, None)
-                    prior_marketplaces.pop(name)
-                    changed = True
-                elif name not in needed_marketplaces:
-                    marketplaces.pop(name)
-                    prior_marketplaces.pop(name)
-                    changed = True
-        if not changed:
+        for name, value in list(prior_marketplaces.items()):
+            if not isinstance(marketplaces, dict) or name not in marketplaces or marketplaces[name] != value:
+                prior_marketplaces.pop(name)
+                origins.pop(name, None)
+                origin_active.pop(name, None)
+                receipt_changed = True
+                continue
+            if origin_active.get(name) and name in origins and origins[name] is not None:
+                marketplaces[name] = origins.pop(name)
+                origin_active.pop(name, None)
+                prior_marketplaces.pop(name)
+                settings_changed = True
+                receipt_changed = True
+            elif name not in needed_marketplaces:
+                marketplaces.pop(name)
+                prior_marketplaces.pop(name)
+                settings_changed = True
+                receipt_changed = True
+        if not settings_changed and not receipt_changed:
             return
         check_cancelled()
         receipt["enabledPlugins"] = prior_plugins
         receipt["extraKnownMarketplaces"] = prior_marketplaces
         receipt["marketplaceOrigins"] = origins
         receipt["marketplaceOriginActive"] = origin_active
-        atomic_json(settings_path, data)
+        if settings_changed:
+            atomic_json(settings_path, data)
         atomic_json(receipt_path, receipt)
 
 
@@ -575,12 +587,13 @@ async def prepare_venue_plugins(
             "    if not receipt_p.is_file() or not settings_p.is_file() or receipt_p.is_symlink() or settings_p.is_symlink(): sys.exit(0)\n"
             "    rec = json.loads(receipt_p.read_text('utf-8'))\n"
             "    data = json.loads(settings_p.read_text('utf-8'))\n"
-            "    changed = False\n"
+            "    s_changed = r_changed = False\n"
             "    owned_p, cur_p = dict(rec.get('enabledPlugins', {})), data.get('enabledPlugins')\n"
-            "    if isinstance(cur_p, dict):\n"
-            "        for k, v in list(owned_p.items()):\n"
-            "            if k in cur_p and cur_p[k] == v:\n"
-            "                cur_p.pop(k); owned_p.pop(k); changed = True\n"
+            "    for k, v in list(owned_p.items()):\n"
+            "        if isinstance(cur_p, dict) and k in cur_p and cur_p[k] == v:\n"
+            "            cur_p.pop(k); owned_p.pop(k); s_changed = r_changed = True\n"
+            "        else:\n"
+            "            owned_p.pop(k); r_changed = True\n"
             "    needed = set()\n"
             "    for root in ([repo] if ws == repo else [repo, ws]):\n"
             "        for rel in (('.github','copilot','settings.json'),('.github','copilot','settings.local.json'),('.claude','settings.json'),('.claude','settings.local.json')):\n"
@@ -590,17 +603,17 @@ async def prepare_venue_plugins(
             "                if en and '@' in src: needed.add(src.rsplit('@', 1)[1])\n"
             "    owned_m, cur_m = dict(rec.get('extraKnownMarketplaces', {})), data.get('extraKnownMarketplaces')\n"
             "    origins, active = dict(rec.get('marketplaceOrigins', {})), dict(rec.get('marketplaceOriginActive', {}))\n"
-            "    if isinstance(cur_m, dict):\n"
-            "        for mp, v in list(owned_m.items()):\n"
-            "            if mp not in cur_m or cur_m[mp] != v: continue\n"
-            "            if active.get(mp) and mp in origins and origins[mp] is not None:\n"
-            "                cur_m[mp] = origins.pop(mp); active.pop(mp, None); owned_m.pop(mp); changed = True\n"
-            "            elif mp not in needed:\n"
-            "                cur_m.pop(mp); owned_m.pop(mp); changed = True\n"
+            "    for mp, v in list(owned_m.items()):\n"
+            "        if not isinstance(cur_m, dict) or mp not in cur_m or cur_m[mp] != v:\n"
+            "            owned_m.pop(mp); origins.pop(mp, None); active.pop(mp, None); r_changed = True; continue\n"
+            "        if active.get(mp) and mp in origins and origins[mp] is not None:\n"
+            "            cur_m[mp] = origins.pop(mp); active.pop(mp, None); owned_m.pop(mp); s_changed = r_changed = True\n"
+            "        elif mp not in needed:\n"
+            "            cur_m.pop(mp); owned_m.pop(mp); s_changed = r_changed = True\n"
             "    rec['enabledPlugins'], rec['extraKnownMarketplaces'] = owned_p, owned_m\n"
             "    rec['marketplaceOrigins'], rec['marketplaceOriginActive'] = origins, active\n"
-            "    if changed:\n"
-            "        for p, obj in ((settings_p, data), (receipt_p, rec)):\n"
+            "    writes = (((settings_p, data), (receipt_p, rec)) if s_changed else (((receipt_p, rec),) if r_changed else ()))\n"
+            "    for p, obj in writes:\n"
             "            tmp = p.parent / f'.{p.name}.{uuid.uuid4().hex}.tmp'\n"
             "            fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\n"
             "            try:\n"

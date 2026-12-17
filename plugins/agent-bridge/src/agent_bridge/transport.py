@@ -569,9 +569,11 @@ async def resolve_local_launch(
         work_dir = target.cwd
 
     if target.subdir and work_dir:
-        from .subtree_targeting import resolve_local_subdir
+        from .subtree_targeting import resolve_local_subdir, retarget_managed_launch_cmd
 
-        work_dir = resolve_local_subdir(work_dir, target.subdir)
+        base_work_dir = work_dir
+        work_dir = resolve_local_subdir(base_work_dir, target.subdir)
+        cmd = retarget_managed_launch_cmd(cmd, base_work_dir, work_dir)
     require_path_hosting(work_dir)
     if before_plugin_preparation is not None:
         import inspect

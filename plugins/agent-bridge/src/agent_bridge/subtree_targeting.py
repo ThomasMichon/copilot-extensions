@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import posixpath
 import re
 import shlex
@@ -235,6 +236,93 @@ def is_genuine_core_v2_venue(venue: Any) -> bool:
         return False
     overrides = venue.get("_agent_bridge_request_overrides")
     return not (isinstance(overrides, Mapping) and isinstance(overrides.get("subtree"), Mapping))
+
+
+def check_reusable_session_boundaries(existing: Any, req: Any) -> str | None:
+    """Return a conflict message if *existing* mismatches explicitly requested subtree/policy."""
+    existing_target = existing.target
+    if getattr(req, "subdir", None) is not None and existing_target.subdir != req.subdir:
+        return (
+            f"Existing session {existing.session_id} for caller '{req.caller_id}' "
+            f"uses subdir={existing_target.subdir!r}, not requested {req.subdir!r}"
+        )
+    if getattr(req, "plugin_policy", None) is not None:
+        stored_policy = existing_target.plugin_policy or "inherit"
+        if stored_policy != req.plugin_policy:
+            return (
+                f"Existing session {existing.session_id} for caller '{req.caller_id}' "
+                f"uses plugin_policy={stored_policy!r}, not requested {req.plugin_policy!r}"
+            )
+    return None
+
+
+def _matches_dir_token(token: str, old_resolved: Path) -> tuple[bool, str]:
+    if len(token) >= 2 and token[0] == token[-1] and token[0] in ("'", '"'):
+        quote = token[0]
+        inner = token[1:-1].replace("''", "'") if quote == "'" else token[1:-1]
+    else:
+        quote = ""
+        inner = token
+    try:
+        if Path(inner).resolve() == old_resolved:
+            return True, quote
+    except OSError:
+        pass
+    return False, ""
+
+
+def _requote_dir_token(new_dir: str, quote: str) -> str:
+    if quote == "'":
+        return "'" + new_dir.replace("'", "''") + "'"
+    if quote == '"':
+        return '"' + new_dir.replace('"', '\\"') + '"'
+    return new_dir
+
+
+_DIR_VALUE_FLAGS = frozenset({"-c", "--execution-directory", "-executiondirectory"})
+_DIR_PREFIX_FLAGS = ("-C=", "--execution-directory=", "-ExecutionDirectory=", "-executiondirectory=")
+
+
+def retarget_managed_launch_cmd(cmd: list[str], old_dir: str, new_dir: str) -> list[str]:
+    """Retarget native ``-C`` / ``--execution-directory`` / ``-ExecutionDirectory`` bindings in *cmd*."""
+    old_resolved = Path(old_dir).resolve()
+    out: list[str] = []
+    i = 0
+    while i < len(cmd):
+        tok = cmd[i]
+        low = tok.lower()
+        if low in _DIR_VALUE_FLAGS and i + 1 < len(cmd):
+            out.append(tok)
+            matched, quote = _matches_dir_token(cmd[i + 1], old_resolved)
+            out.append(_requote_dir_token(new_dir, quote) if matched else cmd[i + 1])
+            i += 2
+            continue
+        replaced_prefix = False
+        for prefix in _DIR_PREFIX_FLAGS:
+            if low.startswith(prefix.lower()):
+                val = tok[len(prefix):]
+                matched, quote = _matches_dir_token(val, old_resolved)
+                if matched:
+                    out.append(tok[:len(prefix)] + _requote_dir_token(new_dir, quote))
+                    replaced_prefix = True
+                    break
+        if replaced_prefix:
+            i += 1
+            continue
+        if tok.startswith("[") and tok.endswith("]"):
+            try:
+                parsed = json.loads(tok)
+                if isinstance(parsed, list) and all(isinstance(x, str) for x in parsed):
+                    retargeted_list = retarget_managed_launch_cmd(parsed, old_dir, new_dir)
+                    if retargeted_list != parsed:
+                        out.append(json.dumps(retargeted_list))
+                        i += 1
+                        continue
+            except Exception:
+                pass
+        out.append(tok)
+        i += 1
+    return out
 
 
 def retarget_guest_shell_argv(argv: list[str], target_cwd: str | None) -> list[str]:
