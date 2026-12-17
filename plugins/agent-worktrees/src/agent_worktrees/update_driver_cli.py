@@ -102,10 +102,16 @@ def _execution_context_keys(values: Mapping[str, str]) -> tuple[str, ...]:
     return _SUPPORTED_CONTEXT_KEYS if feature else _CONTEXT_KEYS
 
 
-def _current_authority(driver: Any, **kwargs: Any) -> Any:
+def _current_authority(driver: Any, *, manual_continuation: bool = False, **kwargs: Any) -> Any:
     inspect = getattr(driver, "current_authority", None)
     if not callable(inspect):
         raise driver.StateError("selected update driver lacks authority support")
+    if (
+        manual_continuation
+        and getattr(driver, "MANUAL_CONTINUATION_CAPABILITY", None)
+        == "update-driver.manual-continuation/v1"
+    ):
+        kwargs["manual_continuation"] = True
     return inspect(**kwargs)
 
 
@@ -346,6 +352,7 @@ def cmd_update_request(args: argparse.Namespace) -> int:
         selected = _current_authority(
             driver,
             context=os.environ.get("COPILOT_EXTENSIONS_CONTEXT", ""), cwd=str(cwd),
+            manual_continuation=not getattr(args, "auto", False),
         )
         project = cfg.active_project()
         request_authority = ""
