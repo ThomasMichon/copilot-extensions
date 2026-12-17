@@ -143,6 +143,36 @@ specifically when reviewing a pull request, not a replacement for them.
   Distinguish a normative guidance or vision amendment from runtime adoption,
   and evaluate follow-up simplification PRs against the updated vision rather
   than re-enforcing retired positive-proof custody mechanisms.
+- **`agent-bridge` and `agent-dispatch` `core_v2` state-machine invariants.**
+  Whenever a PR touches `plugins/agent-bridge/src/agent_bridge/core_v2/`,
+  `plugins/agent-bridge/src/agent_bridge/session_activity.py`,
+  `plugins/agent-bridge/src/agent_bridge/routes/sessions.py`, or
+  `plugins/agent-dispatch/src/agent_dispatch/core_v2/`, review it directly
+  against [`docs/patterns/state-machine-coordination.md`](docs/patterns/state-machine-coordination.md):
+  - **Turn-idle is never quiescence:** flag any code that equates
+    `status == "idle"` with parkability/idle-reaping, bypasses any of the 8
+    async obligation classes (`reattach_pending`, `adopted_turn`,
+    `active_background_tasks`, `active_background_shells`, `active_schedules`,
+    `active_subscriptions`, `pending_queue`, `pending_interaction`), uses
+    `force=true` on a conditional/speculative park path, or drops HTTP `409`
+    (`BridgeSessionBusyError`) restoration back to `STARTED`.
+  - **Single state ownership:** flag direct `._state` mutations outside
+    `core_v2/actor.py` and `core_v2/actor_lifecycle.py`, raw SQL
+    `UPDATE tasks SET ... status = ...` outside `TaskStoreV2` store modules,
+    or startup reattach paths that clobber a durable `RUNNING` session row to
+    `IDLE` before Host confirmation (`turn_in_flight=False` and
+    `turn_tracking_reliable=True`).
+  - **State-gated sends & resume ordering:** flag sending directly into a
+    `stopped`/`stopping` session without explicit resume rejection or racing a
+    resume against an in-flight stop.
+  - **Boundary isolation:** flag cross-plugin internal imports between
+    `agent_bridge` and `agent_dispatch` `core_v2` or any re-introduction of
+    retired custody/fencing modules (`spawn_reservation_machine`,
+    `supervisor_startup_fence`, `bridge_native_settlement`,
+    `acquisition_receipts`).
+  - **Release-gate coverage:** when a state transition, quiescence obligation,
+    or coupling rule changes, require matching updates to the promotion-gated
+    invariant tests in `tools/promotion_unit_tests/`.
 - **CLI surface discipline, retired paradigms, and KillSwitch GUID revertibility.**
   Apply [`docs/INVARIANTS.md`](docs/INVARIANTS.md) and
   [`docs/COMPATIBILITY.md`](docs/COMPATIBILITY.md):

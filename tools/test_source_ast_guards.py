@@ -22,6 +22,7 @@ GUARDS = (
     "check-daemon-coverage.py",
     "check-asyncio-timeout-handlers.py",
     "check-lifecycle-receivers.py",
+    "check-state-machine-boundaries.py",
 )
 
 
