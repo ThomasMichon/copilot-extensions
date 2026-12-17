@@ -771,3 +771,61 @@ def test_http_heartbeat_sse_envelope_gap_detection_and_same_epoch_replace() -> N
                 assert json.loads(ws_rep.receive_text())["type"] == "hello_ack"
                 t2.join(timeout=5.0)
                 assert rpc_res["status"] == 503
+
+                # Controlled stream enforces transient args, invalidation, cursor_mismatch, and head_id
+                assert (
+                    client.get(
+                        "/api/v1/sessions/sess-1/events?caller_id=nf&controlled=true&transient=true",
+                        headers=caller_hdrs,
+                    ).status_code
+                    == 422
+                )
+                ctrl_results: list[tuple[int, Any]] = []
+
+                def _run_controlled_checks() -> None:
+                    r1 = client.get(
+                        "/api/v1/sessions/sess-1/events?caller_id=nf&controlled=true&after=102",
+                        headers=caller_hdrs,
+                    )
+                    ctrl_results.append((r1.status_code, r1.json()))
+                    r2 = client.get(
+                        "/api/v1/sessions/sess-1/events?caller_id=nf&controlled=true&after=103",
+                        headers=caller_hdrs,
+                    )
+                    ctrl_results.append((r2.status_code, r2.json()))
+
+                t3 = threading.Thread(target=_run_controlled_checks)
+                t3.start()
+                req1 = json.loads(ws_rep.receive_text())
+                ws_rep.send_text(
+                    RpcResponseFrame(
+                        rpc_id=req1["rpc_id"],
+                        status_code=200,
+                        body={
+                            "last_acked_id": 100,
+                            "head_id": 103,
+                            "continuity_id": "log-1",
+                            "cursor_registered": True,
+                            "invalidation": {"reason": "rebuilt"},
+                        },
+                    ).model_dump_json()
+                )
+                req2 = json.loads(ws_rep.receive_text())
+                ws_rep.send_text(
+                    RpcResponseFrame(
+                        rpc_id=req2["rpc_id"],
+                        status_code=200,
+                        body={
+                            "last_acked_id": 101,
+                            "head_id": 103,
+                            "continuity_id": "log-1",
+                            "cursor_registered": True,
+                            "invalidation": None,
+                        },
+                    ).model_dump_json()
+                )
+                t3.join(timeout=5.0)
+                assert ctrl_results[0][0] == 409
+                assert ctrl_results[0][1]["detail"]["code"] == "cursor_invalidated"
+                assert ctrl_results[1][0] == 409
+                assert ctrl_results[1][1]["detail"]["code"] == "cursor_mismatch"

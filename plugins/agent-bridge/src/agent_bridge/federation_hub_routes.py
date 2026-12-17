@@ -5,19 +5,23 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
-from collections.abc import AsyncIterator, Callable
 from typing import Any, cast
 
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from . import __version__
-from .events import EventLog, SseEvent
+from .events import SseEvent
 from .federation_config import FederationHubConfig, extract_federation_token
 from .federation_hub_rpc import (
     FederationRpcRouter,
     FederationRpcTimeoutError,
     SpokeDisconnectedError,
+)
+from .federation_hub_sse import (
+    is_shutting_down as _is_shutting_down,
+    parse_after as _parse_after,
+    sse_from_log as _sse_from_log,
 )
 from .federation_store import AmbiguousTargetError, FederationHubStore
 from .federation_wire import (
@@ -59,160 +63,6 @@ def _require_caller_auth(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
     if not cfg.authorize_caller(token):
         raise HTTPException(status_code=403, detail="Invalid caller token")
-
-
-def _format_sse(
-    evt: SseEvent,
-    *,
-    use_spoke_seq: bool = False,
-    continuity_id: str | None = None,
-) -> str:
-    envelope: dict[str, Any] = {
-        "event": evt.event,
-        "data": evt.data,
-        "timestamp": evt.timestamp,
-    }
-    if continuity_id:
-        envelope["continuity_id"] = continuity_id
-    payload = json.dumps(envelope, separators=(",", ":"), default=str)
-    wire_id = evt.data.get("spoke_seq") if use_spoke_seq else None
-    event_id = wire_id if isinstance(wire_id, int) and wire_id > 0 else evt.id
-    return f"id: {event_id}\nevent: {evt.event}\ndata: {payload}\n\n"
-
-
-def _parse_after(request: Request, after: int | None) -> int:
-    if after is not None and after >= 0:
-        return after
-    raw = request.headers.get("Last-Event-ID", "").strip()
-    if raw.isdigit():
-        return int(raw)
-    return 0
-
-
-def _is_shutting_down(app: Any) -> bool:
-    if getattr(app.state, "shutting_down", False):
-        return True
-    server = getattr(app.state, "uvicorn_server", None)
-    return bool(server is not None and getattr(server, "should_exit", False))
-
-
-def _control_sse(code: str, message: str, **extra: Any) -> str:
-    payload: dict[str, Any] = {"code": code, "message": message, "action": "full_reconcile"}
-    payload.update(extra)
-    return f"event: bridge_control\ndata: {json.dumps(payload, separators=(',', ':'))}\n\n"
-
-
-async def _sse_from_log(
-    app: Any,
-    get_log: Callable[[], EventLog | None],
-    start: int,
-    *,
-    is_disconnected: Callable[[], Any],
-    heartbeat_interval: float = 15.0,
-    filter_fn: Callable[[SseEvent], bool] | None = None,
-    stop_on_event: str | None = None,
-    use_spoke_seq: bool = False,
-    signal_gaps: bool = False,
-    expected_continuity_id: str | None = None,
-    get_continuity_id: Callable[[], str | None] | None = None,
-) -> AsyncIterator[str]:
-    if expected_continuity_id is not None and get_continuity_id is not None:
-        live_continuity = get_continuity_id()
-        if live_continuity is not None and live_continuity != expected_continuity_id:
-            yield _control_sse(
-                "cursor_invalidated",
-                "federated spoke epoch changed before stream attachment",
-                prior_continuity_id=expected_continuity_id,
-                continuity_id=live_continuity,
-            )
-            return
-
-    # Track internal EventLog ID separately from wire cursor (spoke_seq) when
-    # streaming spoke-authored session/live logs so reconnects use authoritative
-    # spoke sequence numbers while wait_for_events wakes on hub-local IDs.
-    internal_cursor = 0 if use_spoke_seq else start
-    wire_cursor = start
-    current_log: EventLog | None = None
-    wait_without_log = 0.0
-    gap_checked = False
-    while not _is_shutting_down(app):
-        if await is_disconnected():
-            return
-        event_log = get_log()
-        if event_log is None:
-            step = min(0.1, heartbeat_interval)
-            await asyncio.sleep(step)
-            wait_without_log += step
-            if wait_without_log >= heartbeat_interval:
-                wait_without_log = 0.0
-                yield ": heartbeat\n\n"
-            continue
-        wait_without_log = 0.0
-        if current_log is not None and event_log is not current_log:
-            # Spoke restarted under a new epoch and replaced the EventLog;
-            # notify viewers and reset cursor so replacement events are not skipped.
-            yield _control_sse(
-                "cursor_invalidated",
-                "federated event log replaced after spoke epoch change",
-                continuity_id=get_continuity_id() if get_continuity_id is not None else None,
-            )
-            internal_cursor = 0
-            wire_cursor = 0
-            gap_checked = False
-        current_log = event_log
-        events = event_log.get_events(after=internal_cursor)
-        if events:
-            live_cid = get_continuity_id() if get_continuity_id is not None else None
-            if use_spoke_seq and not gap_checked and (wire_cursor > 0 or signal_gaps):
-                first_seq = events[0].data.get("spoke_seq")
-                if isinstance(first_seq, int) and first_seq > wire_cursor + 1:
-                    yield _control_sse(
-                        "replay_gap",
-                        "requested cursor predates bounded hub event cache",
-                        after=wire_cursor,
-                        next_event_id=first_seq,
-                        continuity_id=live_cid,
-                    )
-                    return
-                gap_checked = True
-            for evt in events:
-                internal_cursor = evt.id
-                if use_spoke_seq:
-                    seq = evt.data.get("spoke_seq")
-                    if isinstance(seq, int):
-                        if seq <= wire_cursor:
-                            continue
-                        if (wire_cursor > 0 or signal_gaps) and seq > wire_cursor + 1:
-                            yield _control_sse(
-                                "replay_gap",
-                                "federated event sequence gap detected",
-                                after=wire_cursor,
-                                next_event_id=seq,
-                                continuity_id=live_cid,
-                            )
-                            return
-                        wire_cursor = seq
-                if filter_fn is not None and not filter_fn(evt):
-                    continue
-                yield _format_sse(evt, use_spoke_seq=use_spoke_seq, continuity_id=live_cid)
-                if stop_on_event is not None and evt.event == stop_on_event:
-                    return
-            continue
-        remaining = heartbeat_interval
-        woke = False
-        while remaining > 0 and not _is_shutting_down(app):
-            if await is_disconnected():
-                return
-            if get_log() is not current_log:
-                woke = True
-                break
-            step = min(remaining, 0.5)
-            if await event_log.wait_for_events(after=internal_cursor, timeout=step):
-                woke = True
-                break
-            remaining -= step
-        if not woke and not _is_shutting_down(app):
-            yield ": heartbeat\n\n"
 
 
 async def _json_body_optional(request: Request) -> Any:
@@ -543,6 +393,35 @@ def _session_continuity_id(
     return _spoke_epoch(store, owner)
 
 
+async def _dispatch_cursor_rpc(
+    request: Request,
+    owner: str,
+    method: str,
+    session_id: str,
+    *,
+    query: dict[str, Any] | None = None,
+    body: Any = None,
+) -> Any:
+    try:
+        return await _hub_rpc(request.app).dispatch_rpc(
+            owner,
+            method,
+            f"/api/v1/sessions/{session_id}/cursor",
+            query=query,
+            body=body,
+        )
+    except SpokeDisconnectedError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail={"reason": "spoke_disconnected", "spoke_id": owner, "detail": str(exc)},
+        ) from exc
+    except FederationRpcTimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail={"reason": "spoke_rpc_timeout", "spoke_id": owner, "detail": str(exc)},
+        ) from exc
+
+
 @router.get("/api/v1/sessions/{session_id}/events")
 async def session_events(
     session_id: str,
@@ -572,8 +451,14 @@ async def session_events(
         return await _forward_rpc(
             request, owner, "GET", f"/api/v1/sessions/{session_id}/events", query=query
         )
-    if controlled and not caller_id:
-        raise HTTPException(status_code=400, detail="controlled stream requires caller_id")
+    if controlled:
+        if not caller_id:
+            raise HTTPException(status_code=400, detail="controlled stream requires caller_id")
+        if transient and (after is None or continuity_id is None):
+            raise HTTPException(
+                status_code=422,
+                detail="transient controlled resume requires after and continuity_id",
+            )
     if (
         owner is None
         or (
@@ -582,33 +467,86 @@ async def session_events(
         )
     ):
         raise HTTPException(status_code=404, detail="Session not found")
-    explicit_last_event_id = request.headers.get("Last-Event-ID", "").strip()
+    raw_last_id = request.headers.get("Last-Event-ID", "").strip()
+    requested_after = after if after is not None else (int(raw_last_id) if raw_last_id.isdigit() else None)
     effective_continuity = continuity_id
-    if caller_id and not transient and after is None and not explicit_last_event_id:
-        rpc = _hub_rpc(request.app)
-        try:
-            cursor_resp = await rpc.dispatch_rpc(
-                owner,
-                "GET",
-                f"/api/v1/sessions/{session_id}/cursor",
-                query={"caller_id": caller_id},
+    if controlled:
+        cursor_resp = await _dispatch_cursor_rpc(
+            request, owner, "GET", session_id, query={"caller_id": caller_id}
+        )
+        if cursor_resp.status_code != 200 or not isinstance(cursor_resp.body, dict):
+            return JSONResponse(status_code=cursor_resp.status_code, content=cursor_resp.body)
+        cstate = cursor_resp.body
+        invalidation = cstate.get("invalidation")
+        if invalidation:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "cursor_invalidated",
+                    "message": "the caller cursor was invalidated by an event-log rebuild",
+                    "action": "full_reconcile",
+                    **(invalidation if isinstance(invalidation, dict) else {}),
+                },
             )
-        except SpokeDisconnectedError as exc:
+        current_cid = cstate.get("continuity_id")
+        if continuity_id is not None and continuity_id != current_cid:
             raise HTTPException(
-                status_code=503,
-                detail={"reason": "spoke_disconnected", "spoke_id": owner, "detail": str(exc)},
-            ) from exc
-        except FederationRpcTimeoutError as exc:
+                status_code=409,
+                detail={
+                    "code": "cursor_invalidated",
+                    "message": "the authoritative event log continuity changed",
+                    "action": "full_reconcile",
+                    "prior_continuity_id": continuity_id,
+                    "continuity_id": current_cid,
+                },
+            )
+        durable_cursor = int(cstate.get("last_acked_id") or 0)
+        start = durable_cursor if requested_after is None else requested_after
+        transient_resume = (
+            transient
+            and requested_after is not None
+            and requested_after >= durable_cursor
+            and continuity_id == current_cid
+        )
+        if requested_after is not None and requested_after != durable_cursor and not transient_resume:
             raise HTTPException(
-                status_code=504,
-                detail={"reason": "spoke_rpc_timeout", "spoke_id": owner, "detail": str(exc)},
-            ) from exc
+                status_code=409,
+                detail={
+                    "code": "cursor_mismatch",
+                    "message": "the requested start does not match the durable caller cursor",
+                    "action": "full_reconcile",
+                    "requested_after": requested_after,
+                    "last_acked_id": durable_cursor,
+                },
+            )
+        head_id = cstate.get("head_id")
+        if isinstance(head_id, int) and start > head_id:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "replay_gap",
+                    "message": "the durable caller cursor is beyond the authoritative event head",
+                    "action": "full_reconcile",
+                    "last_acked_id": start,
+                    "head_id": head_id,
+                },
+            )
+        if not cstate.get("cursor_registered"):
+            reg_body: dict[str, Any] = {"caller_id": caller_id, "last_id": durable_cursor}
+            if isinstance(current_cid, str) and current_cid:
+                reg_body["continuity_id"] = current_cid
+            reg_resp = await _dispatch_cursor_rpc(request, owner, "POST", session_id, body=reg_body)
+            if reg_resp.status_code >= 400:
+                return JSONResponse(status_code=reg_resp.status_code, content=reg_resp.body)
+        if effective_continuity is None and isinstance(current_cid, str) and current_cid:
+            effective_continuity = current_cid
+    elif caller_id and not transient and requested_after is None:
+        cursor_resp = await _dispatch_cursor_rpc(
+            request, owner, "GET", session_id, query={"caller_id": caller_id}
+        )
         if cursor_resp.status_code == 200 and isinstance(cursor_resp.body, dict):
             acked = cursor_resp.body.get("last_acked_id")
-            if isinstance(acked, int) and acked >= 0:
-                start = acked
-            else:
-                start = 0
+            start = acked if isinstance(acked, int) and acked >= 0 else 0
             if effective_continuity is None:
                 c_cid = cursor_resp.body.get("continuity_id")
                 if isinstance(c_cid, str) and c_cid:
