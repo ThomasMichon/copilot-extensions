@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import argparse
+from collections.abc import Mapping
 import importlib.util
 import json
+import math
+import os
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, cast
 
@@ -14,7 +18,11 @@ from agent_procutil.owned_process import OwnedCleanupError
 
 from . import _worktrees, driver, host_restore, mesh
 
-def selected_dependencies(cwd: Path, machines: Path | None = None) -> tuple[str, ...]:
+_default_find_module = driver.find_module
+
+def selected_dependencies(
+    cwd: Path, machines: Path | None = None, *, deadline: float | None = None,
+) -> tuple[str, ...]:
     """Resolve only drivers selected by the fleet, through normal activation."""
     if machines is not None:
         topology = driver.resolve_machines_file(cwd, machines)
@@ -23,9 +31,27 @@ def selected_dependencies(cwd: Path, machines: Path | None = None) -> tuple[str,
             own = _worktrees.validate_context()
             selected_path = mesh.find_machines_file(cwd)
             if selected_path is None:
-                external, status = _worktrees.state_root(cwd, own)
+                if deadline is not None:
+                    lookup_timeout = min(5.0, _remaining_budget(deadline, "selection"))
+                    try:
+                        external, status = _worktrees.state_root(cwd, own, timeout=lookup_timeout)
+                    except subprocess.TimeoutExpired as error:
+                        if time.monotonic() >= deadline:
+                            raise _BudgetExhausted(
+                                "selection",
+                                f"budget-exhausted during selection after {lookup_timeout:g}s: "
+                                "installed SSH runtime selection is preserved; "
+                                "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+                            ) from error
+                        raise driver.DriverError(
+                            "external topology lookup timed out; no empty fleet was assumed. "
+                            "A standalone caller can supply --machines."
+                        ) from error
+                else:
+                    external, status = _worktrees.state_root(cwd, own)
                 if external is None:
                     if status == "not-required":
+                        _remaining_budget(deadline, "selection")
                         return ()
                     raise driver.DriverError(
                         f"external topology lookup is {status}; no empty fleet was assumed. "
@@ -35,19 +61,37 @@ def selected_dependencies(cwd: Path, machines: Path | None = None) -> tuple[str,
             if selected_path is None:
                 raise driver.DriverError("no machines.yaml in the selected topology source")
             topology = selected_path.resolve()
+        except _BudgetExhausted:
+            raise
         except (OSError, ValueError) as error:
             raise driver.DriverError(f"cannot resolve selected topology: {error}") from error
     requested: set[str] = set()
     modules: dict[driver.Driver, dict[str, Any]] = {}
 
     def include(selected: driver.Driver, key: str, entry: Any, stack: set[driver.Driver]) -> None:
+        _remaining_budget(deadline, "selection")
         if selected in stack:
             raise driver.DriverError("selected driver composition contains a cycle")
         if selected not in modules:
             if len(modules) >= 256:
                 raise driver.DriverError("selected driver composition exceeds its bound")
-            path = driver.find_module(selected, cwd)
+            try:
+                if deadline is not None and driver.find_module is _default_find_module:
+                    path = _default_find_module(selected, cwd, deadline=deadline)
+                else:
+                    path = driver.find_module(selected, cwd)
+            except subprocess.TimeoutExpired as error:
+                if deadline is not None and time.monotonic() >= deadline:
+                    raise _BudgetExhausted(
+                        "selection",
+                        "budget-exhausted during selection: installed SSH runtime selection is preserved; "
+                        "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+                    ) from error
+                raise driver.DriverError(
+                    f"driver {selected.label} module discovery timed out"
+                ) from error
             modules[selected] = driver.load_module(path, selected)
+            _remaining_budget(deadline, "selection")
         module = modules[selected]
         declaration = module.get("runtimeDependencies", [])
         if (
@@ -77,7 +121,11 @@ def selected_dependencies(cwd: Path, machines: Path | None = None) -> tuple[str,
             include(selected, key, entry, set())
     if len(requested) > 256:
         raise driver.DriverError("selected driver runtime dependencies exceed their bound")
+    _remaining_budget(deadline, "selection")
     return tuple(sorted(requested))
+
+
+_selected_dependencies = selected_dependencies
 
 
 def repair_command() -> tuple[list[str], dict[str, str]]:
@@ -206,11 +254,80 @@ def _optional_incomplete_warning(report: dict[str, Any]) -> str:
     return prefix + ", ".join(kept)
 
 
-def _request(command: list[str], environment: dict[str, str], cwd: Path, arguments: list[str]) -> dict[str, Any]:
-    result = _worktrees.run_caller_owned(
-        [*command, *arguments], cwd=cwd, env=environment, timeout=900,
-        max_stdout_bytes=1024 * 1024, max_stderr_bytes=65536,
-    )
+BUDGET_ENV = "AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC"
+DEFAULT_CALL_TIMEOUT_SECONDS = 900.0
+MAX_BUDGET_SECONDS = 7200.0
+
+
+class _BudgetExhausted(driver.DriverError):
+    """Classified end-to-end maintenance budget exhaustion identifying the unfinished stage."""
+
+    def __init__(self, stage: str, detail: str) -> None:
+        self.stage = stage
+        super().__init__(detail)
+
+
+def resolve_budget(
+    explicit: float | None = None,
+    environment: Mapping[str, str] | None = None,
+) -> float | None:
+    """Resolve and validate an optional total run budget in seconds."""
+    raw: float | str | None = explicit
+    if raw is None:
+        env = os.environ if environment is None else environment
+        text = env.get(BUDGET_ENV)
+        if text is None or not text.strip():
+            return None
+        raw = text.strip()
+    message = f"{BUDGET_ENV} / --budget-seconds must be a positive finite number no greater than {int(MAX_BUDGET_SECONDS)}"
+    try:
+        budget = float(raw)
+    except (TypeError, ValueError):
+        raise driver.DriverError(message) from None
+    if not math.isfinite(budget) or not 0 < budget <= MAX_BUDGET_SECONDS:
+        raise driver.DriverError(message)
+    return budget
+
+
+def _remaining_budget(deadline: float | None, stage: str) -> float:
+    if deadline is None:
+        return DEFAULT_CALL_TIMEOUT_SECONDS
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _BudgetExhausted(
+            stage,
+            f"budget-exhausted before {stage}: installed SSH runtime selection is preserved; "
+            "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+        )
+    return min(DEFAULT_CALL_TIMEOUT_SECONDS, remaining)
+
+
+def _default_request(
+    command: list[str],
+    environment: dict[str, str],
+    cwd: Path,
+    arguments: list[str],
+    *,
+    timeout: float = DEFAULT_CALL_TIMEOUT_SECONDS,
+    stage: str = "maintenance",
+    deadline: float | None = None,
+) -> dict[str, Any]:
+    try:
+        result = _worktrees.run_caller_owned(
+            [*command, *arguments], cwd=cwd, env=environment, timeout=timeout,
+            max_stdout_bytes=1024 * 1024, max_stderr_bytes=65536,
+        )
+    except subprocess.TimeoutExpired as error:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise _BudgetExhausted(
+                stage,
+                f"budget-exhausted during {stage} after {timeout:g}s: installed SSH runtime selection is preserved; "
+                "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+            ) from error
+        raise driver.DriverError(
+            f"installation owner timed out during {stage} after {timeout:g}s; "
+            "installed SSH runtime selection is preserved"
+        ) from error
     try:
         report = json.loads(result.stdout)
     except (ValueError, UnicodeError) as error:
@@ -235,39 +352,82 @@ def _request(command: list[str], environment: dict[str, str], cwd: Path, argumen
     return report
 
 
-def _maintain(
-    cwd: Path, *, machines: Path | None = None, apply: bool = False,
+_request = _default_request
+
+
+def _call_request(
+    command: list[str],
+    environment: dict[str, str],
+    cwd: Path,
+    arguments: list[str],
+    *,
+    deadline: float | None,
+    stage: str,
+) -> dict[str, Any]:
+    timeout = _remaining_budget(deadline, stage)
+    if _request is _default_request:
+        return _default_request(
+            command, environment, cwd, arguments,
+            timeout=timeout, stage=stage, deadline=deadline,
+        )
+    return _request(command, environment, cwd, arguments)
+
+
+def _default_maintain(
+    cwd: Path,
+    *,
+    machines: Path | None = None,
+    apply: bool = False,
+    deadline: float | None = None,
+    verified_capabilities: set[tuple[str, ...]] | None = None,
 ) -> tuple[dict[str, Any], bool]:
     attempted = False
     try:
-        requested = selected_dependencies(cwd, machines)
+        _remaining_budget(deadline, "selection")
+        if selected_dependencies is _selected_dependencies:
+            requested = _selected_dependencies(cwd, machines, deadline=deadline)
+        else:
+            requested = selected_dependencies(cwd, machines)
+        _remaining_budget(deadline, "selection")
         if not requested:
             return driver.make_result("ready", "no selected driver runtime dependencies"), attempted
         command, environment = repair_command()
         environment = dict(environment)
         environment["AGENT_MACHINES_NO_SELFPROVISION"] = "1"
         environment["COPILOT_PROJECT_DIR"] = str(cwd)
-        try:
-            capability = _request(
-                command[:-2], environment, cwd,
-                ["-c", "import importlib.resources,json\n"
-                 "try:\n"
-                 " value=importlib.resources.files('agent_machines').joinpath("
-                 "'installation-repair-v1.json').read_text(encoding='utf-8')\n"
-                 "except (FileNotFoundError,OSError):\n value='{}'\n"
-                 "print(value)\n"],
-            )
-        except driver.DriverError as error:
-            raise driver.DriverError(
-                "installation owner lacks explicit refresh support; update its owning installation"
-            ) from error
-        if (
-            capability.get("schema") != "copilot-extensions.installation-repair"
-            or capability.get("version") != 1 or capability.get("refresh") != 1
-        ):
-            raise driver.DriverError("installation owner lacks explicit refresh support; update its owning installation")
+        capability_key = tuple(command)
+        if verified_capabilities is None or capability_key not in verified_capabilities:
+            try:
+                capability = _call_request(
+                    command[:-2], environment, cwd,
+                    ["-c", "import importlib.resources,json\n"
+                     "try:\n"
+                     " value=importlib.resources.files('agent_machines').joinpath("
+                     "'installation-repair-v1.json').read_text(encoding='utf-8')\n"
+                     "except (FileNotFoundError,OSError):\n value='{}'\n"
+                     "print(value)\n"],
+                    deadline=deadline,
+                    stage="capability",
+                )
+            except _BudgetExhausted:
+                raise
+            except driver.DriverError as error:
+                raise driver.DriverError(
+                    "installation owner lacks explicit refresh support; update its owning installation"
+                ) from error
+            if (
+                capability.get("schema") != "copilot-extensions.installation-repair"
+                or capability.get("version") != 1 or capability.get("refresh") != 1
+            ):
+                raise driver.DriverError("installation owner lacks explicit refresh support; update its owning installation")
+            if verified_capabilities is not None:
+                verified_capabilities.add(capability_key)
         base = ["installation-repair", "--project-root", str(cwd), "--json"]
-        discovered = _request(command, environment, cwd, base)
+        discovered = _call_request(
+            command, environment, cwd, base,
+            deadline=deadline,
+            stage="discovery",
+        )
         available = discovered.get("available")
         if not isinstance(available, list) or any(not isinstance(item, str) for item in available):
             raise driver.DriverError("installation owner returned an invalid module inventory")
@@ -277,7 +437,11 @@ def _maintain(
             if len(matches) != 1:
                 raise driver.DriverError(f"dependency {dependency} has no unique active installation owner")
             selection.extend(["--module", matches[0]])
-        plan = _request(command, environment, cwd, [*base, *selection])
+        plan = _call_request(
+            command, environment, cwd, [*base, *selection],
+            deadline=deadline,
+            stage="planning",
+        )
         if (
             plan.get("schema") != "copilot-extensions.installation-repair"
             or plan.get("version") != 1 or not isinstance(plan.get("planDigest"), str)
@@ -295,10 +459,13 @@ def _maintain(
                 "use the installation owner's explicit refresh, restart confirmation and "
                 "non-refresh continuation. No dependency installer was invoked."
             )
+        _remaining_budget(deadline, "refresh")
         attempted = True
-        completed = _request(
+        completed = _call_request(
             command, environment, cwd,
             [*base, *selection, "--apply", "--refresh", "--expected-plan-digest", plan["planDigest"]],
+            deadline=deadline,
+            stage="refresh",
         )
         if (
             completed.get("status") == "ready"
@@ -322,10 +489,24 @@ def _maintain(
         return driver.make_result("failed", str(error)[:driver.MAX_TEXT]), attempted
 
 
+_maintain = _default_maintain
+
+
 def maintain(
-    cwd: Path, *, machines: Path | None = None, apply: bool = False,
+    cwd: Path,
+    *,
+    machines: Path | None = None,
+    apply: bool = False,
+    budget_seconds: float | None = None,
 ) -> dict[str, Any]:
     """Converge selected prerequisites only through the canonical repair owner."""
+    try:
+        budget = resolve_budget(budget_seconds)
+    except driver.DriverError as error:
+        return driver.make_result("failed", str(error)[:driver.MAX_TEXT])
+    deadline = (time.monotonic() + budget) if budget is not None else None
+    if _maintain is _default_maintain:
+        return _default_maintain(cwd, machines=machines, apply=apply, deadline=deadline)[0]
     return _maintain(cwd, machines=machines, apply=apply)[0]
 
 
@@ -335,11 +516,40 @@ def command(args: argparse.Namespace) -> int:
         [Path.cwd()] if args.project_root is None else
         args.project_root if isinstance(args.project_root, list) else [args.project_root]
     )
+    try:
+        budget = resolve_budget(getattr(args, "budget_seconds", None))
+    except driver.DriverError as error:
+        result = driver.make_result("failed", str(error)[:driver.MAX_TEXT])
+        print(json.dumps(result) if args.json else driver.render_human(result, "driver-dependencies"))
+        return driver.exit_code(result)
+    deadline = (time.monotonic() + budget) if budget is not None else None
+    verified_capabilities: set[tuple[str, ...]] = set()
     results: list[dict[str, Any]] = []
-    for root in tuple(dict.fromkeys(path.resolve() for path in roots)):
-        result, attempted = _maintain(root, machines=args.machines, apply=args.apply)
+    unique_roots = tuple(dict.fromkeys(path.resolve() for path in roots))
+    for index, root in enumerate(unique_roots):
+        if deadline is not None and time.monotonic() >= deadline:
+            remaining_count = len(unique_roots) - index
+            results.append(driver.make_result(
+                "failed",
+                f"budget-exhausted before context {index + 1}/{len(unique_roots)} "
+                f"({remaining_count} repository context(s) unfinished): installed SSH runtime selection is preserved; "
+                "rerun 'agent-ssh driver-dependencies --apply' to complete dependency maintenance",
+            ))
+            break
+        if _maintain is _default_maintain:
+            result, attempted = _default_maintain(
+                root,
+                machines=args.machines,
+                apply=args.apply,
+                deadline=deadline,
+                verified_capabilities=verified_capabilities,
+            )
+        else:
+            result, attempted = _maintain(root, machines=args.machines, apply=args.apply)
         results.append(result)
-        if result["state"] == "failed" and attempted:
+        if result["state"] == "failed" and (
+            attempted or result.get("detail", "").startswith("budget-exhausted ")
+        ):
             break
     failures = [result["detail"] for result in results if result["state"] == "failed"]
     if failures:

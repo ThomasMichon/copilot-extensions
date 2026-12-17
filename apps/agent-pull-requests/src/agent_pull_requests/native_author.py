@@ -45,6 +45,7 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
     from .native_cli import validate_selector
     from .native_source_complete import add_parser as add_complete_parser
     from .native_thread_resolution import parse_thread_id
+    from .worktree_author_parsers import add_binding_arguments
 
     add_complete_parser(subparsers, repo_type, handler)
 
@@ -53,19 +54,18 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
         "resolve-thread", "reopen-thread", "comment", "review", "close",
     ):
         author = subparsers.add_parser(name, help={
-            "author-capabilities": "read target-qualified native author capabilities",
-            "update": "repair existing native PR metadata without pushing",
-            "push": "publish a pinned admitted source workspace through Worktrees",
-            "ready": "move an explicit native draft PR to ready without consent or hold release",
-            "nudge": "request the target's configured automated reviewer without a comment",
-            "resolve-thread": "close one exact native discussion (ADO/GitHub) through the selected Worktrees owner",
-            "reopen-thread": "reopen one exact native discussion (ADO/GitHub) through the selected Worktrees owner",
-            "comment": "post one candidate-fenced PR comment (GitHub/Gitea) with receipt readback",
-            "review": "submit one candidate-fenced PR review (GitHub/Gitea) with receipt readback",
-            "close": "close one explicit open PR (GitHub/Gitea/ADO) with --confirm, candidate fence, and receipt readback",
+            "author-capabilities": "read target-qualified PR author capabilities",
+            "update": "update existing PR metadata (and optionally push commits)",
+            "push": "push local branch or pinned source workspace",
+            "ready": "mark a draft pull request ready for review",
+            "nudge": "request the repository's configured reviewer on a pull request",
+            "resolve-thread": "resolve one review discussion thread",
+            "reopen-thread": "reopen one review discussion thread",
+            "comment": "post a pull-request comment",
+            "review": "submit a pull-request review",
+            "close": "close an open pull request with explicit --confirm",
         }[name], allow_abbrev=False)
-        repo_required = name in ("author-capabilities", "resolve-thread", "reopen-thread", "close")
-        author.add_argument("--repo", required=repo_required, default=None, type=repo_type)
+        author.add_argument("--repo", default=None, type=repo_type)
         author.add_argument("--worktrees-command", default=None, type=validate_selector)
         author.add_argument(
             "--claimant-dir",
@@ -73,6 +73,7 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             help="absolute path to the tracked claimant worktree when running from an arbitrary directory",
         )
         author.add_argument("--config", help="Explicit delivered worker policy (native only)")
+        add_binding_arguments(author)
         author.add_argument("--json", action="store_true")
         author.set_defaults(handler=handler)
         if name == "author-capabilities":
@@ -89,9 +90,9 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
                 help="preserve bare @mentions without inline-code neutralization",
             )
         if name == "close":
-            author.add_argument("--number", required=True, type=int)
-            author.add_argument("--expected-head", required=True)
-            author.add_argument("--operation-id", required=True)
+            author.add_argument("--number", default=None, type=int)
+            author.add_argument("--expected-head", default=None)
+            author.add_argument("--operation-id", default=None)
             author.add_argument("--confirm", action="store_true", default=False)
             close_comment = author.add_mutually_exclusive_group()
             close_comment.add_argument("--comment")
@@ -112,11 +113,11 @@ def add_parsers(subparsers: Any, *, repo_type: Any, handler: Any) -> None:
             feedback_body.add_argument("--body-file")
             continue
         if name in ("resolve-thread", "reopen-thread"):
-            author.add_argument("--number", required=True, type=int)
+            author.add_argument("--number", default=None, type=int)
             author.add_argument("--thread", required=True, type=parse_thread_id)
-            author.add_argument("--expected-candidate", required=True)
-            author.add_argument("--expected-thread", required=True)
-            author.add_argument("--operation-id", required=True)
+            author.add_argument("--expected-candidate", default=None)
+            author.add_argument("--expected-thread", default=None)
+            author.add_argument("--operation-id", default=None)
             continue
         if name in ("ready", "nudge"):
             author.add_argument("--number", default=None, type=int)

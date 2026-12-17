@@ -503,7 +503,12 @@ def write_selector_temp(output: Path, manifest: dict[str, Any]) -> Path:
     temp_path = output.parent / f".{output.name}.{MANIFEST_NAME}.{uuid.uuid4().hex[:12]}.tmp"
     encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode("utf-8")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(temp_path, flags, 0o600)
+    if os.name == "nt":
+        from source_preparation_process import procutil_module
+
+        fd = procutil_module("_daemon_instance_owner").open_private(temp_path, flags, 0o600)
+    else:
+        fd = os.open(temp_path, flags, 0o600)
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(encoded)

@@ -6,9 +6,10 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, model_validator
 
 from .acquisition_contract import WorktreeWriterRequirement
+from .federation_config import FederationHubConfig, FederationSpokeConfig
 
 from .cli_mode_models import (  # noqa: F401 -- re-exported public models
     CliModeReservationInfo as CliModeReservationInfo,
@@ -929,3 +930,34 @@ class ServiceConfig(ExecutionSpaceConfigFields):
         "acceptable. Set conservatively; 0 disables the live-stall interrupt "
         "entirely (the runner-less resync path is unaffected).",
     )
+    federated_endpoint: str | None = Field(
+        default=None,
+        description="Optional shorthand URL pointing this daemon at a federated hub.",
+    )
+    federation: FederationSpokeConfig | None = Field(
+        default=None,
+        description="Optional spoke-side federation settings (inactive when unset).",
+    )
+    hub: FederationHubConfig | None = Field(
+        default=None,
+        description="Optional zero-agent federated hub mode configuration.",
+    )
+
+    @model_validator(mode="after")
+    def _normalize_federation_shorthand(self) -> ServiceConfig:
+        if self.federated_endpoint:
+            shorthand_cfg = FederationSpokeConfig(endpoint=self.federated_endpoint)
+            if self.federation is None:
+                self.federation = shorthand_cfg
+            elif not self.federation.endpoint:
+                self.federation = FederationSpokeConfig.model_validate(
+                    {**self.federation.model_dump(), "endpoint": shorthand_cfg.endpoint}
+                )
+            elif self.federation.endpoint != shorthand_cfg.endpoint:
+                raise ValueError(
+                    "Conflicting federated_endpoint and federation.endpoint values"
+                )
+            # Keep federation.endpoint as the sole persisted source so saving
+            # and reloading never leaves a stale duplicate shorthand behind.
+            self.federated_endpoint = None
+        return self

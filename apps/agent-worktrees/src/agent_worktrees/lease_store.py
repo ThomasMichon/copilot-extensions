@@ -175,12 +175,9 @@ class GitLeaseStore:
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._sleep = sleep
         self._jitter = jitter
-        # Account-scoped auth for the network git ops (ls-remote/fetch/push)
-        # against the shared origin -- reuse agent-worktrees' cross-account
-        # ``http.extraheader`` injection so the push authenticates as the store
-        # repo's owner, not the ambient active gh account (the multi-account
-        # rule). Empty when the owner *is* the active account (the credential
-        # helper already authenticates) or auth context is unset (e.g. tests).
+        self._deadline: float | None = None
+        # Account-scoped auth for network git ops (ls-remote/fetch/push) against
+        # the shared origin; empty when auth context is unset.
         self._auth_args: list[str] = []
         if settings.auth_remote and settings.auth_cwd:
             try:
@@ -532,9 +529,15 @@ class GitLeaseStore:
                 raise _CASConflict()
             return oid
 
-    def inspect(self, kind: str, key: str) -> LeaseSnapshot | None:
+    def inspect(
+        self, kind: str, key: str, *, deadline: float | None = None,
+    ) -> LeaseSnapshot | None:
         """Read a task lease; service custody is an explicit protected conflict."""
-        snapshot = self.inspect_resource(kind, key)
+        prev, self._deadline = self._deadline, deadline
+        try:
+            snapshot = self.inspect_resource(kind, key)
+        finally:
+            self._deadline = prev
         if isinstance(snapshot, ServiceCustodySnapshot):
             raise ServiceCustodyConflict(snapshot)
         if isinstance(snapshot, ProviderEffectSnapshot):
@@ -952,33 +955,28 @@ class GitLeaseStore:
     _NETWORK_SUBCOMMANDS = frozenset({"ls-remote", "fetch", "push"})
 
     def _git(
-        self,
-        args: builtins.list[str],
-        *,
-        input_text: str | None = None,
-        check: bool = True,
-        extra_env: dict[str, str] | None = None,
+        self, args: builtins.list[str], *, input_text: str | None = None,
+        check: bool = True, extra_env: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = git_ops.repository_identity_env()
-        env.update({"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"})
-        if extra_env:
-            env.update(extra_env)
-        call_args = args
-        if self._auth_args and any(a in self._NETWORK_SUBCOMMANDS for a in args):
-            call_args = [*self._auth_args, *args]
+        env.update({"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", **(extra_env or {})})
+        call_args = (
+            [*self._auth_args, *args]
+            if self._auth_args and any(a in self._NETWORK_SUBCOMMANDS for a in args)
+            else args
+        )
+        timeout_s: float = 45.0
+        if self._deadline is not None:
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                raise GitError("git command timed out")
+            timeout_s = min(45.0, max(0.1, remaining))
         try:
             with tempfile.TemporaryDirectory(prefix="agent-lease-git-") as cwd:
                 env["GIT_CEILING_DIRECTORIES"] = str(Path(cwd).parent)
                 result = subprocess.run(
-                    ["git", *call_args],
-                    cwd=cwd,
-                    input=input_text,
-                    capture_output=True,
-                    text=True,
-                    env=env,
-                    timeout=45,
-                    check=False,
-                    **no_window_kwargs(),
+                    ["git", *call_args], cwd=cwd, input=input_text, capture_output=True,
+                    text=True, env=env, timeout=timeout_s, check=False, **no_window_kwargs(),
                 )
         except FileNotFoundError as exc:
             raise GitError("git executable was not found") from exc

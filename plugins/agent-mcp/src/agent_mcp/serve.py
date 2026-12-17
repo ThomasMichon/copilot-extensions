@@ -274,6 +274,7 @@ class Server:
         if op == "ping":
             return {
                 **incoming.ping_reply(self), "configuration_context": CONTEXT_VERSION,
+                "caller_path": True,
                 **backend.capability(self),  # type: ignore[no-untyped-call]
             }
         if op == "shutdown":
@@ -284,11 +285,32 @@ class Server:
                 return {"ok": False, "error": "missing 'bridge'"}
             try:
                 root = request_root(req)
-                cfg = execution_context.load_config(  # type: ignore[no-untyped-call]
+                cfg = execution_context.load_config(
                     bridge, req, load_config, repository_root=root)
             except Exception as exc:
                 return execution_context.config_failure(exc)
-            key = json.dumps([str(root), str(cfg.source_path)])
+            raw_caller_path = req.get("caller_path")
+            if isinstance(raw_caller_path, str) and raw_caller_path:
+                from .path_env import sanitize_inherited_path
+
+                ws: list[Path] = [root]
+                if cfg.owner_repo_root is not None:
+                    ws.append(cfg.owner_repo_root)
+                sanitized = sanitize_inherited_path(raw_caller_path, workspace_roots=ws)
+                if sanitized:
+                    cfg.inherited_path = sanitized
+                    if cfg.routing is not None:
+                        for target_cfg in cfg.routing.targets.values():
+                            target_cfg.inherited_path = sanitized
+            if cfg.owner_repo is not None or cfg.inherited_path is not None:
+                key = json.dumps([
+                    str(cfg.owner_repo_root or root),
+                    str(cfg.source_path),
+                    cfg.owner_repo or "",
+                    cfg.inherited_path or "",
+                ])
+            else:
+                key = json.dumps([str(root), str(cfg.source_path)])
             try:
                 if op == "list":
                     tools = await self.pool.list(key, cfg)
@@ -340,11 +362,25 @@ class Server:
             await self._send(writer, {"ok": False, "error": "missing 'bridge'"})
             return
         try:
-            cfg = execution_context.load_config(  # type: ignore[no-untyped-call]
-                bridge, req, load_config, repository_root=request_root(req))
+            root = request_root(req)
+            cfg = execution_context.load_config(
+                bridge, req, load_config, repository_root=root)
         except Exception as exc:
             await self._send(writer, execution_context.config_failure(exc))
             return
+        raw_caller_path = req.get("caller_path")
+        if isinstance(raw_caller_path, str) and raw_caller_path:
+            from .path_env import sanitize_inherited_path
+
+            ws: list[Path] = [root]
+            if cfg.owner_repo_root is not None:
+                ws.append(cfg.owner_repo_root)
+            sanitized = sanitize_inherited_path(raw_caller_path, workspace_roots=ws)
+            if sanitized:
+                cfg.inherited_path = sanitized
+                if cfg.routing is not None:
+                    for target_cfg in cfg.routing.targets.values():
+                        target_cfg.inherited_path = sanitized
 
         # Client-bound sink: write one complete JSON-RPC line per message and
         # await the drain so an idle client that stops reading applies real

@@ -165,8 +165,18 @@ def select_local_machine(
 # --- module discovery -------------------------------------------------------
 
 
-def _git_toplevel(cwd: Path) -> Path | None:
+def _git_toplevel(cwd: Path, *, deadline: float | None = None) -> Path | None:
     """Resolve a checkout or its materialized bare anchor without foreign selectors."""
+    import time
+
+    def _git_timeout() -> float:
+        if deadline is None:
+            return 10.0
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(["git"], 0.0)
+        return min(10.0, remaining)
+
     environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     try:
         from agent_procutil import no_window_kwargs
@@ -176,7 +186,7 @@ def _git_toplevel(cwd: Path) -> Path | None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=10,
+            timeout=_git_timeout(),
             stdin=subprocess.DEVNULL,
             # Inherited GIT_DIR/GIT_WORK_TREE would override -C and select
             # another repository's marketplaces.
@@ -192,12 +202,16 @@ def _git_toplevel(cwd: Path) -> Path | None:
             capture_output=True,
             text=True,
             check=False,
-            timeout=10,
+            timeout=_git_timeout(),
             stdin=subprocess.DEVNULL,
             env=environment,
             **no_window_kwargs(),
         )
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise
+        return None
+    except OSError:
         return None
     fields = bare.stdout.strip().splitlines()
     if bare.returncode != 0 or len(fields) != 2 or fields[0] != "true":
@@ -394,6 +408,7 @@ def find_module(
     *,
     home: Path | None = None,
     payload_root: Callable[[], Path | None] = _payload_root,
+    deadline: float | None = None,
 ) -> Path:
     """Locate ``<plugin-root>/transports/<module>/module.yaml``.
 
@@ -415,7 +430,7 @@ def find_module(
         packaged = _fleet_manager_module_path(driver)
         if packaged is not None:
             tiers.append([packaged.parents[2]])
-    repo_root = _git_toplevel(cwd)
+    repo_root = _git_toplevel(cwd, deadline=deadline) if deadline is not None else _git_toplevel(cwd)
     trusted = repo_root is not None and repository_trusted(repo_root, home)
     untrusted_repo = bool(repo_root) and not trusted
     activation = _Activation(home, _repo_settings(repo_root) if trusted and repo_root is not None else (None, None))

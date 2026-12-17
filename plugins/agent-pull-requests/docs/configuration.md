@@ -22,6 +22,7 @@ Reading a profile never creates configuration or adopts a service.
 | Read/review request | Versioned request/envelope schema, target, evidence/source references, workspace and review-intent fields | [Owner-read API](../src/agent_pull_requests/owner_read.py), [review intent](../src/agent_pull_requests/review_intent.py), and [review workspace](../src/agent_pull_requests/review_workspace.py); not human preference files. |
 | Watch subscription and replay | Subscription IDs, selection, cursor, lifetime/custody, withdrawal, replay and delivery records | [Watch contract](../src/agent_pull_requests/watch_contract.py); durable state, **not** preferences and never a knowledge graft. |
 | Workspace client connection | Strict v1 `workspace-client-profiles.json`, selected only by `workspace --client-profile NAME` | Existing application configuration root, or validated installation-cell state root; external credential references and exact service/replay/workspace expectations, not authority. |
+| Declarative webhook relay | Optional `agent-pull-requests.webhook-relay/v1` rules (`--webhook-relay-config`) | [Webhook relay](webhook-relay.md); opt-in HMAC-verified webhook-to-action dispatch with separate per-rule `credential_command`, never inheriting observation credentials. |
 
 Ordinary Worktrees preferences use defaults → repository base + bound
 knowledge → machine → exact repository+machine. The Pull Requests adapter

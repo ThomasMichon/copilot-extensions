@@ -26,12 +26,10 @@ from dropin_registry import (
 from plugin_activation import ActivationReport, ActivePlugin, resolve_active_plugins
 
 from ._registrar_plugin_cache import (
-    RegistrarDiscoveryCache,
-    RegistrarPluginSweep,
-    merge_active_plugin_registrars,
-    quarantine_plugin_duplicates,
-    quarantine_source_duplicates,
-    retention_rejection,
+    RegistrarDiscoveryCache, RegistrarPluginSweep,
+    filter_superseded_stale_dropin_findings, merge_active_plugin_registrars,
+    quarantine_plugin_duplicates, quarantine_source_duplicates,
+    reconcile_stale_dropins as reconcile_stale_dropins, retention_rejection,
 )
 from .install_paths import install_dir, normalized_path
 from .registrar import ProfileDeclaration, RegistrarError
@@ -921,10 +919,9 @@ def scan_registrar_registry(
     declarations, duplicate_findings = _quarantine_plugin_duplicates(
         active_entries
     )
-    scan_findings = tuple(
-        _ensure_indeterminate_remedy(finding)
-        for finding in snapshot.findings
-    )
+    scan_findings = tuple(_ensure_indeterminate_remedy(f) for f in snapshot.findings)
+    if walk_plugins:
+        scan_findings = filter_superseded_stale_dropin_findings(scan_findings, snapshot.decisions, active_entries)
     activation_findings: list[Finding] = []
     if resolved_activation is not None:
         if resolved_activation.authority is ScanAuthority.INDETERMINATE:

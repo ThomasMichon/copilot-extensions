@@ -55,6 +55,7 @@ class ScheduledTaskSnapshot:
     trigger_count: int | None = None
     run_level: str | None = None
     observed_user: str | None = None
+    observed_computer: str | None = None
     user_id: str | None = None
     start_boundary: str | None = None
     end_boundary: str | None = None

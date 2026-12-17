@@ -474,15 +474,25 @@ def main(argv: list[str]) -> int:
             return 2
         try:
             out_path = Path(args.out).expanduser() if args.out else None
-            res = terminal_bridge_cache.watch_title_cache(
-                args.project,
-                out_path=out_path,
-                interval_s=args.interval,
-                once=bool(args.once),
-                auto_open=bool(args.auto_open),
-                include_remote=bool(args.include_remote),
-                close_cooldown_s=float(args.close_cooldown),
-            )
+            if bool(args.once):
+                res = terminal_bridge_cache.watch_title_cache(
+                    args.project,
+                    out_path=out_path,
+                    interval_s=args.interval,
+                    once=True,
+                    auto_open=bool(args.auto_open),
+                    include_remote=bool(args.include_remote),
+                    close_cooldown_s=float(args.close_cooldown),
+                )
+            else:
+                res = terminal_bridge_cache.run_watch_cache_resident(
+                    args.project,
+                    out_path=out_path,
+                    interval_s=args.interval,
+                    auto_open=bool(args.auto_open),
+                    include_remote=bool(args.include_remote),
+                    close_cooldown_s=float(args.close_cooldown),
+                )
         except ValueError as exc:
             _emit({"ok": False, "error": {"code": "invalid-request", "message": str(exc)}}, as_json=as_json)
             return 2

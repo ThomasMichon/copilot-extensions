@@ -11,8 +11,7 @@ import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from time import monotonic, sleep
-from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 from agent_procutil import no_window_kwargs, spawn_sync_in_kill_on_close_job
 from agent_procutil.owned_process import OwnedCleanupError, _run_owned, run_caller_owned
@@ -30,12 +29,14 @@ from plugin_resolve.preparation import _failure
 from plugin_resolve.reflection import identity
 from plugin_resolve.registration import _settings_document, strict_json
 
-from .engine_acquisition_budget import DEFAULT_TIMEOUT_S, acquisition_timeout
+from .engine_acquisition_budget import DEFAULT_TIMEOUT_S, TIMEOUT_ENV, acquisition_timeout
 
 _WINDOWS = os.name == "nt"
 _ACQUISITION_TIMEOUT_S = DEFAULT_TIMEOUT_S
 _SHARING_ATTEMPTS = 3
 _SHARING_BACKOFF_S = 1.0
+_SCRATCH_CLEANUP_ATTEMPTS = 5
+_SCRATCH_CLEANUP_BACKOFF_S = 0.2
 _SHARING_ERROR = re.compile(r"\b(?:WinError\s+|os\s+error\s+)(?:32|33)\b", re.IGNORECASE)
 _REFUSAL = re.compile(
     r"\b(?:401|403|EACCES|EPERM|EINTEGRITY|unauthori[sz]ed|authentication|authorization|"
@@ -55,8 +56,8 @@ class RegisteredOrigin:
     source: str
     copilot_home: Path
     payload: Path
-    definition: dict
-    provenance: dict
+    definition: dict[str, Any]
+    provenance: dict[str, Any]
 
 
 def _plain(path: Path) -> None:
@@ -64,15 +65,45 @@ def _plain(path: Path) -> None:
         raise ValueError("Registered origin path must be absolute and ordinary")
 
 
+def _is_transient_cleanup_error(error: OSError) -> bool:
+    if isinstance(error, PermissionError):
+        return True
+    return _WINDOWS and getattr(error, "winerror", None) in {5, 32, 33}
+
+
+def _detach_scratch_finalizer(scratch: tempfile.TemporaryDirectory[str]) -> None:
+    finalizer = getattr(scratch, "_finalizer", None)
+    detach = getattr(finalizer, "detach", None)
+    if callable(detach):
+        detach()
+
+
+def _cleanup_scratch(
+    scratch: tempfile.TemporaryDirectory[str], *, active_error: bool,
+) -> None:
+    """Retry transient Windows sharing locks on temp cleanup without masking in-flight errors."""
+    for attempt in range(_SCRATCH_CLEANUP_ATTEMPTS):
+        try:
+            scratch.cleanup()
+            return
+        except OSError as error:
+            if not _is_transient_cleanup_error(error) or attempt == _SCRATCH_CLEANUP_ATTEMPTS - 1:
+                if active_error:
+                    _detach_scratch_finalizer(scratch)
+                    return
+                raise
+            sleep(_SCRATCH_CLEANUP_BACKOFF_S)
+
+
 def _error(operation: str, source: str, detail: str) -> RuntimeError:
     return _failure(
-        operation, source, SimpleNamespace(returncode=1, stderr=detail, stdout=""),
+        operation, source, subprocess.CompletedProcess([], 1, "", detail),
     )
 
 
-def _registrations(home: Path) -> dict:
+def _registrations(home: Path) -> dict[str, Any]:
     _plain(home)
-    registrations = {}
+    registrations: dict[str, Any] = {}
     for name in ("settings.json", "settings.local.json"):
         path = home / name
         _plain(path)
@@ -82,7 +113,9 @@ def _registrations(home: Path) -> dict:
     return registrations
 
 
-def _provenance(primitive: Any, home: Path, plugin: str, marketplace: str, definition: Any) -> dict:
+def _provenance(
+    primitive: Any, home: Path, plugin: str, marketplace: str, definition: Any,
+) -> dict[str, Any]:
     identity(f"{plugin}@{marketplace}")
     if not isinstance(definition, dict) or not isinstance(definition.get("source"), dict):
         raise ValueError("Registered source has no acquisition definition")
@@ -107,7 +140,7 @@ def _provenance(primitive: Any, home: Path, plugin: str, marketplace: str, defin
     }
 
 
-def _ledger(home: Path, source: str, payload: Path) -> dict | None:
+def _ledger(home: Path, source: str, payload: Path) -> dict[str, Any] | None:
     _plain(home / "config.json")
     entries = strict_json(home / "config.json", jsonc_header=True).get("installedPlugins", [])
     if not isinstance(entries, list):
@@ -134,7 +167,9 @@ def _ledger(home: Path, source: str, payload: Path) -> dict | None:
     return matches[0] if matches else None
 
 
-def _potential_identity(primitive: Any, home: Path, marketplace: str, definition: Any) -> dict | None:
+def _potential_identity(
+    primitive: Any, home: Path, marketplace: str, definition: Any,
+) -> dict[str, Any] | None:
     """Identify candidates only; this never admits incomplete native authority."""
     descriptor = definition.get("source") if isinstance(definition, dict) else None
     if not isinstance(descriptor, dict):
@@ -157,7 +192,7 @@ def _potential_identity(primitive: Any, home: Path, marketplace: str, definition
         normalized = primitive.normalize_source(descriptor, from_receipt=True)
     else:
         normalized = primitive.normalize_source(descriptor, home)
-    return primitive.source_identity(normalized, marketplace)
+    return cast(dict[str, Any] | None, primitive.source_identity(normalized, marketplace))
 
 
 def select_registered_origin(
@@ -282,7 +317,8 @@ def _native_acquisition(
                 raise timeout_error
             raise
         if timeout_error is not None:
-            timeout_error.output, timeout_error.stderr = captured
+            timeout_error.output = cast(Any, captured[0])
+            timeout_error.stderr = cast(Any, captured[1])
             raise timeout_error
         return subprocess.CompletedProcess(argv, rc, *captured)
 
@@ -302,7 +338,7 @@ def _sharing_failure(result: subprocess.CompletedProcess[str]) -> bool:
 def refresh_registered_origin(
     primitive: Any, origin: RegisteredOrigin, *, environment: dict[str, str],
     copilot_command: tuple[str, ...] = ("copilot",),
-) -> dict:
+) -> dict[str, Any]:
     """Rehydrate at the unchanged registered path, then verify actual provenance."""
     plugin, marketplace = identity(origin.source)
 
@@ -349,6 +385,7 @@ def refresh_registered_origin(
         argv.extend(["plugin", verb, origin.source])
         scratch = tempfile.TemporaryDirectory(prefix="engine-origin-")
         retained = False
+        failed = False
         try:
             for attempt in range(_SHARING_ATTEMPTS):
                 if attempt:
@@ -366,8 +403,8 @@ def refresh_registered_origin(
                     )
                 except OwnedCleanupError as error:
                     retained = True
-                    scratch._finalizer.detach()
-                    error.neutral_directory = Path(scratch.name)
+                    _detach_scratch_finalizer(scratch)
+                    setattr(error, "neutral_directory", Path(scratch.name))
                     raise
                 except RuntimeError as error:
                     raise _error(
@@ -390,9 +427,12 @@ def refresh_registered_origin(
                 else:
                     print(message, file=sys.stderr)
                 sleep(_SHARING_BACKOFF_S)
+        except BaseException:
+            failed = True
+            raise
         finally:
             if not retained:
-                scratch.cleanup()
+                _cleanup_scratch(scratch, active_error=failed)
         if result.returncode:
             raise _failure("Native origin acquisition", origin.source, result, environment=child)
         revalidate()
@@ -423,21 +463,28 @@ def refresh_registered_origin(
         )
         if any(actual[key] != origin.provenance[key] for key in _IDENTITY_FIELDS):
             raise ValueError("Acquired payload provenance differs from selected origin")
-        return actual
+        return cast(dict[str, Any], actual)
     except subprocess.TimeoutExpired as error:
         if isinstance(error.output, (str, bytes)):
-            error.output = redact_plugin_credentials(error.output, child)
+            error.output = cast(Any, redact_plugin_credentials(error.output, child))
         if isinstance(error.stderr, (str, bytes)):
-            error.stderr = redact_plugin_credentials(error.stderr, child)
-        detail = f"Native acquisition timed out after {error.timeout:g} seconds"
+            error.stderr = cast(Any, redact_plugin_credentials(error.stderr, child))
+        detail = (
+            f"Native acquisition timed out after {error.timeout:g} seconds "
+            f"(set {TIMEOUT_ENV} up to 3600 to extend the budget)"
+        )
         diagnostics = [str(_error("Registered origin refresh", origin.source, detail))]
         for channel, value in (("stdout", error.stdout), ("stderr", error.stderr)):
             if isinstance(value, bytes):
-                value = value.decode("utf-8", "replace")
-            if isinstance(value, str) and value:
+                text = value.decode("utf-8", "replace")
+            elif isinstance(value, str):
+                text = value
+            else:
+                text = ""
+            if text:
                 diagnostic = _failure(
                     channel, origin.source,
-                    SimpleNamespace(returncode=1, stdout="", stderr=value),
+                    subprocess.CompletedProcess([], 1, "", text),
                     environment=child,
                 )
                 diagnostics.append(str(diagnostic)[:190])

@@ -121,7 +121,13 @@ def _invocation_cwd() -> Path:
     return (core._INVOCATION_CWD or Path.cwd()).resolve()
 
 
-def _request_context(*, controller: bool = False, cwd: Path | None = None) -> tuple[tuple[str, str], ...]:
+def _request_context(
+    *,
+    controller: bool = False,
+    cwd: Path | None = None,
+    infer_manager_root: bool = False,
+    automatic: bool = False,
+) -> tuple[tuple[str, str], ...]:
     context = dict(_context())
     if os.environ.get(_TOOLCHAIN_REQUEST_KEY):
         context.update(
@@ -155,12 +161,52 @@ def _request_context(*, controller: bool = False, cwd: Path | None = None) -> tu
                 raise ValueError("Registered Manager root must be absolute")
             if root is not None and registered is not None and root.resolve() != registered.resolve():
                 raise ValueError("Manager root disagrees with its registration")
-            root = root or registered or Path.home() / ".worktree-manager"
+            if root is None and registered is None:
+                profile_home = Path.home()
+                if context.get("COPILOT_EXTENSIONS_CONTEXT"):
+                    root = profile_home / ".worktree-manager"
+                elif not automatic:
+                    from .reconcile_application_footprint import (
+                        application_runtime_dir,
+                        install_footprint,
+                    )
+
+                    if install_footprint(profile_home) == "new":
+                        root = application_runtime_dir("worktree-manager", profile_home)
+                    else:
+                        root = profile_home / ".worktree-manager"
+            else:
+                root = root or registered
         if root is not None:
             if not root.is_absolute():
                 raise ValueError("Manager root requires an absolute invocation directory")
             context["WORKTREE_MANAGER_ROOT"] = str(root.resolve())
+    elif infer_manager_root and not automatic and not context.get("COPILOT_EXTENSIONS_CONTEXT"):
+        return _with_inferred_manager_root(tuple(context.items()))
     return tuple(context.items())
+
+
+def _with_inferred_manager_root(
+    raw_context: tuple[tuple[str, str], ...],
+) -> tuple[tuple[str, str], ...]:
+    """Pin the active completed app Manager root on requests that consult Manager policy."""
+    context = dict(raw_context)
+    if context.get("WORKTREE_MANAGER_ROOT") or context.get("COPILOT_EXTENSIONS_CONTEXT"):
+        return raw_context
+    from update_driver.pending_updates import staged_app_manager_ready
+
+    from .reconcile_application_footprint import (
+        application_runtime_dir,
+        install_footprint,
+    )
+
+    profile_home = Path.home()
+    if install_footprint(profile_home) == "new":
+        app_root = application_runtime_dir("worktree-manager", profile_home)
+        if staged_app_manager_ready(app_root):
+            context["WORKTREE_MANAGER_ROOT"] = str(app_root.resolve())
+            return tuple(context.items())
+    return raw_context
 
 
 @contextmanager
@@ -386,7 +432,13 @@ def cmd_update_request(args: argparse.Namespace) -> int:
         bypass = ["--no-manager"] if getattr(args, "no_manager", False) else []
         spec = driver.RequestSpec(
             backend="engine", argv=tuple([*bypass, *flags]), project=project or "", cwd=str(cwd),
-            source=str(cfg.install_dir().resolve()), context=_request_context(controller=controller, cwd=cwd),
+            source=str(cfg.install_dir().resolve()),
+            context=_request_context(
+                controller=controller,
+                cwd=cwd,
+                infer_manager_root=True,
+                automatic=getattr(args, "auto", False),
+            ),
             repair=not getattr(args, "auto", False),
             authority=request_authority,
         )

@@ -7,6 +7,8 @@ delegating PR operations to ``agent-worktrees``.
 
 from __future__ import annotations
 
+import hashlib
+import json
 from typing import Any
 from urllib.parse import quote, urlsplit
 
@@ -210,6 +212,20 @@ class GitHubProtocolDriver:
         raw_state = str(pr.get("state") or "OPEN").upper()
         merged = bool(pr.get("merged", False)) or raw_state == "MERGED"
         pr_state = "closed" if merged or raw_state == "CLOSED" else "open"
+        observation: dict[str, Any] | None = None
+        raw_reviews = pr.get("reviews")
+        if isinstance(raw_reviews, dict) and isinstance(raw_reviews.get("nodes"), list):
+            nodes_list = [r for r in raw_reviews["nodes"] if isinstance(r, dict)]
+            digest = hashlib.sha256(json.dumps(nodes_list, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            commented = [r for r in nodes_list if str(r.get("state") or "").upper() == "COMMENTED"]
+            comment_digest = hashlib.sha256(json.dumps(commented, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+            approved_ids = sorted(str(r["id"]) for r in nodes_list if str(r.get("state") or "").upper() == "APPROVED" and r.get("id"))
+            changes_ids = sorted(str(r["id"]) for r in nodes_list if str(r.get("state") or "").upper() == "CHANGES_REQUESTED" and r.get("id"))
+            observation = {
+                "fingerprints": {"approvals": digest, "comments": comment_digest},
+                "approved_review_ids": approved_ids,
+                "changes_requested_review_ids": changes_ids,
+            }
         return PRSnapshot(
             pr_state=pr_state,
             merged=merged,
@@ -219,6 +235,7 @@ class GitHubProtocolDriver:
             checks_state=checks_state,
             updated_at=str(pr.get("updatedAt") or ""),
             provider="github",
+            observation=observation,
         )
 
     def get_status(
@@ -251,6 +268,7 @@ class GitHubProtocolDriver:
             "number": int(pr.get("number", number)),
             "node_id": str(pr.get("id") or ""),
             "title": str(pr.get("title") or ""),
+            "body": str(pr.get("body") or ""),
             "url": str(pr.get("url") or ""),
             "state": str(pr.get("state") or ""),
             "isDraft": bool(pr.get("isDraft", False)),

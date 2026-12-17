@@ -32,12 +32,18 @@ def require_local(target: SpawnTarget) -> None:
 
 
 class LocalLaunchFrontend(Protocol):
-    manager: SessionManager
-    db: Database
-    installation: RuntimeInstallation
-    admission: RuntimeAdmission
-    producer: RuntimeProducer
-    database_identity: tuple[int, int]
+    @property
+    def manager(self) -> SessionManager: ...
+    @property
+    def db(self) -> Database: ...
+    @property
+    def installation(self) -> RuntimeInstallation: ...
+    @property
+    def admission(self) -> RuntimeAdmission: ...
+    @property
+    def producer(self) -> RuntimeProducer: ...
+    @property
+    def database_identity(self) -> tuple[int, int]: ...
 
     def require_current(self) -> None: ...
 
@@ -47,10 +53,14 @@ class LocalLaunchOwner(ABC):
     """One operation's retained handoff and its original live object references."""
 
     if TYPE_CHECKING:
-        frontend: LocalLaunchFrontend
-        session_id: str
-        native_session_id: str | None
-        handoff_id: str
+        @property
+        def frontend(self) -> LocalLaunchFrontend: ...
+        @property
+        def session_id(self) -> str: ...
+        @property
+        def native_session_id(self) -> str | None: ...
+        @property
+        def handoff_id(self) -> str: ...
 
     _session: Session | None = field(default=None, init=False)
     _target: SpawnTarget | None = field(default=None, init=False)
@@ -253,13 +263,15 @@ class LocalLaunchOwner(ABC):
         self, client: AcpClient, mode: str, method: Callable[..., Awaitable[Any]],
     ) -> Callable[..., Awaitable[Any]]:
         async def invoke(**kwargs: Any) -> Any:
+            from .subtree_targeting import effective_session_cwd
+
             self.require_current()
             self._require_transport(client)
             if (
                 self._native_started
                 or mode != ("load" if self.native_session_id is not None else "new")
                 or self._target is None
-                or kwargs.get("cwd") != self._target.cwd
+                or kwargs.get("cwd") != effective_session_cwd(self._target, self._target.cwd)
                 or mode == "load" and kwargs.get("session_id") != self.native_session_id
             ):
                 raise RuntimeCustodyError("Original local launch native effect changed or remains held")

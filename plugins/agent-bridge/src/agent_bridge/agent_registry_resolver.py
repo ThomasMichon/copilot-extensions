@@ -871,6 +871,7 @@ class AgentResolver(_ProviderDiscoveryMixin, _LocalTransportMixin):
             "auto_discovered": config.auto_discovered,
             "derived": config.derived,
             "provider": config.provider,
+            "worktree_discovery": bool(config.worktree_discovery),
             "supports_worktrees": parse_worktree_capability(config.supports_worktrees),
         }
 

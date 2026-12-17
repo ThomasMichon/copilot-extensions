@@ -620,7 +620,7 @@ def windows_task_snapshot(
         for name in (
             "state", "logon_type", "description", "execute", "arguments",
             "working_directory", "trigger_kind", "task_path", "run_level", "user_id",
-            "start_boundary", "end_boundary",
+            "observed_computer", "start_boundary", "end_boundary",
         )
     }
     numbers = {
@@ -674,7 +674,8 @@ def _windows_selector(token: str) -> str | None:
 def _windows_start_matches(boundary: str | None, kind: str, *, hourly: bool) -> bool:
     """Match the renderer's local clock phase, not its registration date."""
     if not isinstance(boundary, str) or re.fullmatch(
-        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.0{1,7})?",
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.0{1,7})?"
+        r"(?:[+-](?:0[0-9]|1[0-4]):[0-5][0-9])?",
         boundary,
     ) is None:
         return False
@@ -682,8 +683,53 @@ def _windows_start_matches(boundary: str | None, kind: str, *, hourly: bool) -> 
         start = datetime.fromisoformat(boundary)
     except ValueError:
         return False
+    offset = start.utcoffset()
+    if offset is not None and abs(offset.total_seconds()) > 14 * 3600:
+        return False
     hour, minute = (0, 5) if hourly else (3 if kind == "self" else 4, 0)
     return (start.hour, start.minute, start.second) == (hour, minute, 0)
+
+
+_WINDOWS_SID_RE = re.compile(r"^S-[0-9]+-[0-9]+(?:-[0-9]+)*$", re.IGNORECASE)
+
+
+def _windows_principal_matches(
+    user_id: str | None,
+    expected_user: str | None,
+    *,
+    observed_computer: str | None = None,
+) -> bool:
+    """Match Windows task principal identity across verified local authority and bare user forms."""
+    if not isinstance(user_id, str) or not isinstance(expected_user, str):
+        return False
+    if (
+        not user_id
+        or not expected_user
+        or user_id != user_id.strip()
+        or expected_user != expected_user.strip()
+    ):
+        return False
+    if user_id.casefold() == expected_user.casefold():
+        return True
+    if (
+        isinstance(observed_computer, str)
+        and observed_computer
+        and observed_computer == observed_computer.strip()
+        and "\\" in expected_user
+        and "\\" not in user_id
+        and "@" not in user_id
+        and _WINDOWS_SID_RE.fullmatch(user_id) is None
+    ):
+        authority, sep, account = expected_user.partition("\\")
+        if (
+            sep
+            and authority
+            and account
+            and "\\" not in account
+            and authority.casefold() == observed_computer.casefold()
+        ):
+            return user_id.casefold() == account.casefold()
+    return False
 
 
 def windows_definition_owned(
@@ -721,8 +767,11 @@ def windows_definition_owned(
         and (snapshot.execute or "").casefold() == "conhost.exe"
         and snapshot.logon_type in ("Interactive", "S4U")
         and snapshot.run_level == "Limited"
-        and bool(expected_user)
-        and (snapshot.user_id or "").casefold() == (expected_user or "").casefold()
+        and _windows_principal_matches(
+            snapshot.user_id,
+            expected_user,
+            observed_computer=getattr(snapshot, "observed_computer", None),
+        )
         and snapshot.description == tasks.task_description(tier)
         and arguments in {
             windows_action_key(item)

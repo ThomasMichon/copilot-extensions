@@ -14,7 +14,7 @@
     "versioned_runtime.py", "versioned_runtime_leases.py", "versioned_runtime_construction.py",
     "versioned_runtime_source.py", "versioned_runtime_readiness.py", "versioned_runtime_publication.py",
     "killswitch_mutation.py",
-    "resolve-runtime.ps1", "resolve-runtime.sh", "psmux-path.ps1",
+    "resolve-runtime.ps1", "resolve-runtime.sh", "psmux-path.ps1", "terminal-launch.ps1",
     "session-conduct.ps1", "session-conduct.sh", "session-machine.ps1", "session-machine.sh",
     "bootstrap-check.ps1", "bootstrap-check.sh",
     "bootstrap-killswitch-guard.ps1", "bootstrap-killswitch-guard.sh",
@@ -45,6 +45,7 @@
     "native-seed-boundary.sh",
     "native-seed-setup.sh",
     "reconcile-machine-settings.ps1", "reconcile-machine-settings.sh",
+    "daemon_instances.ps1", "daemon_instance_runtime.pyz",
     "versioned_runtime.py", "versioned_runtime_leases.py",
     "versioned_runtime_construction.py", "versioned_runtime_source.py",
     "versioned_runtime_publication.py"

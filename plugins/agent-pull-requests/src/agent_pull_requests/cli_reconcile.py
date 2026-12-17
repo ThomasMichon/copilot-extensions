@@ -44,29 +44,43 @@ def capture_github_create_attempt_meta(
     preexisting: list[int] = []
     baseline_captured = False
     with contextlib.suppress(Exception):
-        owner, name = parse_repo_slug(repo)
-        gh_args = [
-            "api",
-            "graphql",
-            "-F",
-            f"owner={owner}",
-            "-F",
-            f"name={name}",
-            "-F",
-            f"head={head}",
-            "-f",
-            f"query={_RECONCILE_CREATE_QUERY}",
-        ]
-        payload = main_mod._run_agent_worktrees_gh(repo, gh_args, timeout=15.0)
-        data = payload.get("data")
-        repo_node = data.get("repository") if isinstance(data, Mapping) else None
-        prs = repo_node.get("pullRequests") if isinstance(repo_node, Mapping) else None
-        nodes = prs.get("nodes") if isinstance(prs, Mapping) else None
-        if isinstance(nodes, list):
+        if main_mod._run_agent_worktrees_gh is not main_mod._DEFAULT_RUN_AGENT_WORKTREES_GH:
+            owner, name = parse_repo_slug(repo)
+            gh_args = [
+                "api",
+                "graphql",
+                "-F",
+                f"owner={owner}",
+                "-F",
+                f"name={name}",
+                "-F",
+                f"head={head}",
+                "-f",
+                f"query={_RECONCILE_CREATE_QUERY}",
+            ]
+            payload = main_mod._run_agent_worktrees_gh(repo, gh_args, timeout=15.0)
+            data = payload.get("data")
+            repo_node = data.get("repository") if isinstance(data, Mapping) else None
+            prs = repo_node.get("pullRequests") if isinstance(repo_node, Mapping) else None
+            nodes = prs.get("nodes") if isinstance(prs, Mapping) else None
+            if isinstance(nodes, list):
+                preexisting = [
+                    int(n["number"])
+                    for n in nodes
+                    if isinstance(n, Mapping) and int(n.get("number") or 0) > 0
+                ]
+                baseline_captured = True
+        else:
+            from .protocol_drivers import resolve_driver_and_config
+
+            driver, config = resolve_driver_and_config(repo=repo, verb="create")
+            pulls = driver.list_pulls(repo, state="all", limit=25, config=config)
             preexisting = [
                 int(n["number"])
-                for n in nodes
-                if isinstance(n, Mapping) and int(n.get("number") or 0) > 0
+                for n in pulls
+                if isinstance(n, Mapping)
+                and str(n.get("headRefName") or n.get("head_branch") or "") == head
+                and int(n.get("number") or 0) > 0
             ]
             baseline_captured = True
     return {
@@ -108,27 +122,38 @@ def reconcile_github_create(
     expected_title = meta.get("title")
     expected_body = meta.get("body")
 
-    owner, name = parse_repo_slug(repo)
-    gh_args = [
-        "api",
-        "graphql",
-        "-F",
-        f"owner={owner}",
-        "-F",
-        f"name={name}",
-        "-F",
-        f"head={head}",
-        "-f",
-        f"query={_RECONCILE_CREATE_QUERY}",
-    ]
     try:
-        payload = main_mod._run_agent_worktrees_gh(repo, gh_args, timeout=20.0)
-        data = payload.get("data")
-        repo_node = data.get("repository") if isinstance(data, Mapping) else None
-        prs = repo_node.get("pullRequests") if isinstance(repo_node, Mapping) else None
-        nodes = prs.get("nodes") if isinstance(prs, Mapping) else None
-        if not isinstance(nodes, list):
-            raise RuntimeError("missing pullRequests.nodes in reconciliation response")
+        if main_mod._run_agent_worktrees_gh is not main_mod._DEFAULT_RUN_AGENT_WORKTREES_GH:
+            owner, name = parse_repo_slug(repo)
+            gh_args = [
+                "api",
+                "graphql",
+                "-F",
+                f"owner={owner}",
+                "-F",
+                f"name={name}",
+                "-F",
+                f"head={head}",
+                "-f",
+                f"query={_RECONCILE_CREATE_QUERY}",
+            ]
+            payload = main_mod._run_agent_worktrees_gh(repo, gh_args, timeout=20.0)
+            data = payload.get("data")
+            repo_node = data.get("repository") if isinstance(data, Mapping) else None
+            prs = repo_node.get("pullRequests") if isinstance(repo_node, Mapping) else None
+            nodes = prs.get("nodes") if isinstance(prs, Mapping) else None
+            if not isinstance(nodes, list):
+                raise RuntimeError("missing pullRequests.nodes in reconciliation response")
+        else:
+            from .protocol_drivers import resolve_driver_and_config
+
+            driver, config = resolve_driver_and_config(repo=repo, verb="create")
+            pulls = driver.list_pulls(repo, state="all", limit=25, config=config)
+            nodes = [
+                n for n in pulls
+                if isinstance(n, Mapping)
+                and str(n.get("headRefName") or n.get("head_branch") or "") == head
+            ]
     except Exception as exc:
         return (
             "uncertain",

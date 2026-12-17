@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 
 from .acquisition_contract import AcquisitionRefused
 from .acquisition_executor import executor
-from .discovery_sources import incomplete_owner_sources
+from .discovery_sources import incomplete_owner_sources, named_sources
 
 CAPABILITY = "worktree_metadata_hydration"
 
@@ -23,10 +23,60 @@ def _refuse(reason: str, detail: str, *, status: int = 409, **evidence: Any) -> 
     return HTTPException(status, detail={"reason": reason, "detail": detail, **evidence})
 
 
-async def hydrate(worktree_id: str, request: Any) -> JSONResponse:
+def _owner_project(owner: str, observation: Any, configured: dict[str, Any]) -> str | None:
+    config = configured.get(owner)
+    project = getattr(config, "project", None)
+    if isinstance(project, str) and project:
+        return project
+    if isinstance(observation, dict):
+        observed_project = observation.get("project")
+        if isinstance(observed_project, str) and observed_project:
+            return observed_project
+    return None
+
+
+def _discovery_complete(
+    discovery: Any, resolver: Any, *, project: str | None = None,
+) -> tuple[bool, dict[str, Any]]:
+    from .routes.worktree_refresh import worktree_sources
+
+    if not isinstance(discovery, dict):
+        return False, incomplete_owner_sources(discovery)
+    if discovery.get("completeness") == "complete":
+        return True, {}
+    if project is None:
+        return False, incomplete_owner_sources(discovery)
+    if (
+        (discovery.get("repository_inventory") or {}).get("availability") == "unavailable"
+        or (discovery.get("bridge_sessions") or {}).get("availability") == "unavailable"
+    ):
+        return False, incomplete_owner_sources(discovery)
+    per_owner = discovery.get("sources")
+    if not isinstance(per_owner, dict) or not per_owner:
+        return False, incomplete_owner_sources(discovery)
+    configured = worktree_sources(resolver)
+    matched = False
+    incomplete: list[tuple[str, Any]] = []
+    for name, obs in per_owner.items():
+        source_project = _owner_project(name, obs, configured)
+        if source_project == project:
+            matched = True
+        elif source_project is not None:
+            continue
+        if not isinstance(obs, dict) or obs.get("completeness") != "complete":
+            incomplete.append((name, obs))
+    if incomplete:
+        return False, named_sources(incomplete)
+    if not matched:
+        return False, incomplete_owner_sources(discovery)
+    return True, {}
+
+
+async def hydrate(worktree_id: str, request: Any, *, project: str | None = None) -> JSONResponse:
     """Resolve the current owner and persist metadata only, never native effects."""
     from . import retained_worktree_resume
     from .routes import worktrees
+    from .routes.worktree_refresh import worktree_sources
     from .session_manager import DaemonDrainingError
 
     if (
@@ -38,28 +88,35 @@ async def hydrate(worktree_id: str, request: Any) -> JSONResponse:
     if manager.is_draining or not getattr(request.app.state, "ready", False):
         raise _refuse("owner_unavailable", "Metadata hydration requires a ready owner", status=503)
     discovered = await worktrees.list_worktrees(request, render=False, refresh=False)
-    if discovered["discovery"].get("completeness") != "complete":
+    resolver = request.app.state.resolver
+    complete, evidence = _discovery_complete(discovered["discovery"], resolver, project=project)
+    if not complete:
         raise _refuse(
             "target_inventory_incomplete", "Discovery cannot exclude another workspace owner", status=503,
-            **incomplete_owner_sources(discovered["discovery"]),
+            **evidence,
         )
+    configured = worktree_sources(resolver) if project is not None else {}
     candidates = [
-        (owner, entry.path)
+        (owner, entry)
         for owner, entries in worktrees.cache_for_app(request.app).get_all().items()
+        if project is None or _owner_project(owner, None, configured) in {project, None}
         for entry in entries if entry.id == worktree_id
     ]
-    if len(set(candidates)) > 1:
+    if len({(owner, entry.path) for owner, entry in candidates}) > 1:
         raise _refuse("ambiguous_workspace", "Several workspace owners publish this handle")
+    scoped_candidate = candidates[0] if project is not None and len(candidates) == 1 else None
     async with worktrees._fresh_start_locks.setdefault(worktree_id, asyncio.Lock()):
         manager._active_acquisitions = getattr(manager, "_active_acquisitions", 0) + 1
         try:
             retained = await retained_worktree_resume.resume(
-                request, worktree_id, "acp", metadata_only=True,
+                request, worktree_id, "acp", metadata_only=True, project=project,
             )
             if retained is not None:
                 return retained
             with executor(manager.db, worktree_id):
-                return await _hydrate(worktree_id, request)
+                return await _hydrate(
+                    worktree_id, request, project=project, scoped_candidate=scoped_candidate,
+                )
         except AcquisitionRefused as exc:
             raise _refuse(exc.code, str(exc)) from exc
         except DaemonDrainingError as exc:
@@ -70,21 +127,41 @@ async def hydrate(worktree_id: str, request: Any) -> JSONResponse:
             manager._active_acquisitions -= 1
 
 
-async def _hydrate(worktree_id: str, request: Any) -> JSONResponse:
+async def _hydrate(
+    worktree_id: str, request: Any, *, project: str | None = None,
+    scoped_candidate: tuple[str, Any] | None = None,
+) -> JSONResponse:
     from .acquisition_authority import read_worktree_record
     from .routes import worktrees
     from .routes.sessions import _session_info
+    from .routes.worktree_refresh import worktree_sources
     from .worktree_charter import _apply_bound_charter
 
     manager, resolver = request.app.state.session_manager, request.app.state.resolver
-    owner, entry = await getattr(worktrees, "_find_cached_worktree_entry")(
-        worktree_id, resolver, cache=worktrees.cache_for_app(request.app),
-    )
+    owner: str | None
+    entry: Any
+    if scoped_candidate is not None:
+        owner, entry = scoped_candidate
+    elif project is not None:
+        configured = worktree_sources(resolver)
+        matched = [
+            (candidate_owner, candidate_entry)
+            for candidate_owner, entries in worktrees.cache_for_app(request.app).get_all().items()
+            if _owner_project(candidate_owner, None, configured) == project
+            for candidate_entry in entries if candidate_entry.id == worktree_id
+        ]
+        owner, entry = matched[0] if len(matched) == 1 else (None, None)
+    else:
+        owner, entry = await getattr(worktrees, "_find_cached_worktree_entry")(
+            worktree_id, resolver, cache=worktrees.cache_for_app(request.app),
+        )
     if owner is None or entry is None:
         raise _refuse("worktree_unknown", "No discovered workspace has this ID", status=404)
     config = resolver.agents.get(owner)
     if config is None:
         raise _refuse("owner_unavailable", "The discovered workspace owner is unavailable", status=503)
+    if project is not None and config.project != project:
+        raise _refuse("worktree_unknown", "No discovered workspace for this project has this ID", status=404)
 
     async def command(args: list[str], _project: str | None) -> dict[str, Any]:
         raw = await worktrees._run_for_agent(owner, config, resolver, args)

@@ -167,10 +167,12 @@ class RetainedRecovery:
         self, client: Any, session_id: str, method: Callable[..., Awaitable[Any]],
     ) -> Callable[..., Awaitable[Any]]:
         async def invoke(**kwargs: Any) -> Any:
+            from .subtree_targeting import effective_session_cwd
+
             self.require_native(client, session_id)
             if (
                 self.native_rpc_started or kwargs.get("session_id") != session_id
-                or kwargs.get("cwd") != self.session.target.cwd
+                or kwargs.get("cwd") != effective_session_cwd(self.session.target, self.session.target.cwd)
             ):
                 raise _refuse("Original retained recovery native request changed")
             from .retained_load_acceptance import prepare, record

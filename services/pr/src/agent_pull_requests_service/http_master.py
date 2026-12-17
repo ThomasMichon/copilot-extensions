@@ -24,20 +24,26 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlsplit
 
 from agent_procutil.daemon_instances import daemon_entrypoint
+from agent_pull_requests.dynamic_subscriptions import DynamicSubscriptionStore
 
+if TYPE_CHECKING:
+    from agent_pull_requests.webhook_relay import (
+        WebhookRelayConfig,
+        WebhookRelayDispatcher,
+    )
+
+from .http_master_subscriptions import (
+    MasterSubscriptionsHandler,
+    SubscriptionChangeCallback,
+)
+from .http_master_webhook import load_webhook_relay_module, process_verified_webhook
 from .local_client import PROTOCOL as REPOSITORY_PROTOCOL
 from .local_client import LocalClient, LocalRefreshHintUnsupported, LocalWebhookUnsupported
-from .webhook_verify import (
-    MAX_WEBHOOK_BYTES,
-    WEBHOOK_PROTOCOL,
-    classify_webhook_event,
-    extract_webhook_event,
-    verify_webhook_signature,
-)
+from .webhook_verify import MAX_WEBHOOK_BYTES
 
 MAX_REQUEST_BYTES = 16_384
 MAX_RESPONSE_BYTES = 1_048_576
@@ -158,6 +164,8 @@ class HttpMasterConfig:
     max_concurrency: int = 4
     read_deadline_seconds: float = DEFAULT_READ_DEADLINE_SECONDS
     webhook_secret: str | None = None
+    webhook_relay_config: WebhookRelayConfig | None = None
+    subscriptions_state_root: Path | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.namespace, str) or not 1 <= len(self.namespace) <= 128:
@@ -182,12 +190,23 @@ class HttpMasterConfig:
             _validate_capability(self.capability)
         if self.webhook_secret is not None:
             _validate_capability(self.webhook_secret)
+        if self.webhook_relay_config is not None:
+            relay_mod = load_webhook_relay_module()
+            if not isinstance(self.webhook_relay_config, relay_mod.WebhookRelayConfig):
+                raise ValueError("invalid master webhook_relay_config")
         if not isinstance(self.auth_header, str) or not re.fullmatch(
             r"[A-Za-z0-9-]+", self.auth_header
         ):
             raise ValueError("invalid master auth header name")
         if type(self.max_concurrency) is not int or not 1 <= self.max_concurrency <= 32:
             raise ValueError("invalid master max_concurrency")
+        if self.subscriptions_state_root is not None:
+            if (
+                not isinstance(self.subscriptions_state_root, Path)
+                or not self.subscriptions_state_root.is_absolute()
+                or ".." in self.subscriptions_state_root.parts
+            ):
+                raise ValueError("subscriptions_state_root must be a canonical absolute path")
 
 
 def _derive_capabilities(
@@ -328,9 +347,37 @@ class HttpMasterServer:
         self,
         config: HttpMasterConfig,
         reader_factory: Callable[[str], MasterReader],
+        *,
+        subscription_store: DynamicSubscriptionStore | None = None,
+        on_subscription_change: SubscriptionChangeCallback | None = None,
+        webhook_relay: WebhookRelayDispatcher | None = None,
     ) -> None:
         self.config = config
         self._reader_factory = reader_factory
+        self._owns_webhook_relay = (
+            webhook_relay is None and config.webhook_relay_config is not None
+        )
+        self._webhook_relay: WebhookRelayDispatcher | None = (
+            webhook_relay
+            if webhook_relay is not None
+            else (
+                load_webhook_relay_module().WebhookRelayDispatcher(config.webhook_relay_config)
+                if config.webhook_relay_config is not None
+                else None
+            )
+        )
+        effective_store = subscription_store
+        if effective_store is None and config.subscriptions_state_root is not None:
+            effective_store = DynamicSubscriptionStore(
+                state_root=config.subscriptions_state_root, persist=True,
+            )
+        self._subscriptions: MasterSubscriptionsHandler | None = (
+            MasterSubscriptionsHandler(
+                config.namespace, effective_store, on_change=on_subscription_change,
+            )
+            if effective_store is not None
+            else None
+        )
         self._slots = threading.BoundedSemaphore(config.max_concurrency)
         self._stopping = threading.Event()
         self._httpd = _BoundedHTTPServer(
@@ -348,6 +395,16 @@ class HttpMasterServer:
     @property
     def url(self) -> str:
         return f"http://{self.config.host}:{self.port}"
+
+    def _submit_webhook_relay(
+        self, target: str, event_name: str, delivery_id: str | None, raw_body: bytes,
+    ) -> list[dict[str, Any]]:
+        if self._webhook_relay is None:
+            return []
+        return [
+            item.to_public_dict()
+            for item in self._webhook_relay.submit(target, event_name, delivery_id, raw_body)
+        ]
 
     def _authorized(self, headers: Any) -> bool:
         if headers.get("Origin") is not None:
@@ -389,11 +446,14 @@ class HttpMasterServer:
                     for item in raw_repos
                     if isinstance(item, dict) and item.get("target") in allowed
                 ]
-                return {
+                out: dict[str, Any] = {
                     "protocol": REPOSITORY_PROTOCOL,
                     "namespace": self.config.namespace,
                     "repositories": filtered,
                 }
+                if self._subscriptions is not None:
+                    out["dynamic_subscriptions"] = self._subscriptions.capability()
+                return out
         repos: list[dict[str, Any]] = []
         for target in self.config.targets:
             reader = self._reader_factory(target)
@@ -425,11 +485,14 @@ class HttpMasterServer:
                     "known_members": member_count,
                 }
             )
-        return {
+        out_fallback: dict[str, Any] = {
             "protocol": REPOSITORY_PROTOCOL,
             "namespace": self.config.namespace,
             "repositories": repos,
         }
+        if self._subscriptions is not None:
+            out_fallback["dynamic_subscriptions"] = self._subscriptions.capability()
+        return out_fallback
 
     def _make_handler(self) -> type[BaseHTTPRequestHandler]:
         owner = self
@@ -473,6 +536,14 @@ class HttpMasterServer:
                         self._send_json(200, owner._list_repositories())
                     except (OSError, ValueError, TypeError, KeyError, AttributeError):
                         self._send_json(503, {"error": "pr_master_read_unavailable"})
+                    return
+                if path == "/v1/subscriptions":
+                    if owner._subscriptions is None:
+                        self._send_json(404, {"error": "dynamic_subscriptions_unsupported"})
+                        return
+                    sub_deadline = time.monotonic() + owner.config.read_deadline_seconds
+                    status, payload = owner._subscriptions.handle_get_list(deadline=sub_deadline)
+                    self._send_json(status, payload)
                     return
                 parts = [p for p in path.split("/") if p]
                 if (
@@ -533,51 +604,16 @@ class HttpMasterServer:
                     self._send_json(400, {"error": "invalid_webhook_request"})
                     return
                 hdr_map = {k: v for k, v in self.headers.items()}
-                if not verify_webhook_signature(raw_body, hdr_map, secret):
-                    self._send_json(401, {"error": "invalid_webhook_signature"})
-                    return
-                event_name, delivery_id = extract_webhook_event(hdr_map)
-                kind = classify_webhook_event(event_name)
-                if kind == "ping":
-                    self._send_json(
-                        200,
-                        {"protocol": WEBHOOK_PROTOCOL, "target": target, "pong": True},
-                    )
-                    return
-                if kind == "ignore":
-                    self._send_json(
-                        202,
-                        {
-                            "protocol": WEBHOOK_PROTOCOL,
-                            "target": target,
-                            "accepted": False,
-                            "ignored": True,
-                            "event": event_name,
-                        },
-                    )
-                    return
-                try:
-                    reader = owner._reader_factory(target)
-                    reader.deadline = deadline
-                    ping_fn = getattr(reader, "webhook_ping", None)
-                    if not callable(ping_fn):
-                        self._send_json(503, {"error": "webhook_ping_unavailable"})
-                        return
-                    result = ping_fn(event=event_name, delivery_id=delivery_id)
-                    self._send_json(
-                        202,
-                        {
-                            "protocol": WEBHOOK_PROTOCOL,
-                            "target": target,
-                            "accepted": True,
-                            "event": event_name,
-                            "result": result,
-                        },
-                    )
-                except LocalWebhookUnsupported:
-                    self._send_json(501, {"error": "webhook_ping_unsupported"})
-                except (OSError, ValueError, TypeError, KeyError, AttributeError):
-                    self._send_json(503, {"error": "pr_master_read_unavailable"})
+                status, payload = process_verified_webhook(
+                    target=target,
+                    raw_body=raw_body,
+                    headers=hdr_map,
+                    secret=secret,
+                    deadline=deadline,
+                    reader_factory=owner._reader_factory,
+                    submit_relay=owner._submit_webhook_relay,
+                )
+                self._send_json(status, payload)
 
             def do_POST(self) -> None:
                 path = urlsplit(self.path).path
@@ -587,6 +623,49 @@ class HttpMasterServer:
                     return
                 if not owner._authorized(self.headers):
                     self._send_json(403, {"error": "pr_master_not_authorized"})
+                    return
+                if len(parts) == 3 and parts[:2] == ["v1", "subscriptions"]:
+                    if owner._subscriptions is None:
+                        self._send_json(404, {"error": "dynamic_subscriptions_unsupported"})
+                        return
+                    ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                    if ctype != "application/json":
+                        self._send_json(415, {"error": "subscription_json_required"})
+                        return
+                    try:
+                        raw_len = int(self.headers.get("Content-Length", "-1"))
+                    except ValueError:
+                        self._send_json(400, {"error": "invalid_subscription_request"})
+                        return
+                    if raw_len < 0:
+                        self._send_json(400, {"error": "invalid_subscription_request"})
+                        return
+                    if raw_len > MAX_REQUEST_BYTES:
+                        self._send_json(413, {"error": "subscription_request_limit"})
+                        return
+                    deadline = time.monotonic() + owner.config.read_deadline_seconds
+                    body_deadline = min(deadline, time.monotonic() + 5.0)
+                    if isinstance(self.rfile, _DeadlineReader):
+                        self.rfile.deadline = body_deadline
+                    else:
+                        self.connection.settimeout(min(5.0, owner.config.read_deadline_seconds))
+                    try:
+                        raw_body = self.rfile.read(raw_len)
+                    except TimeoutError:
+                        self._send_json(408, {"error": "request_timeout"})
+                        return
+                    if len(raw_body) != raw_len:
+                        self._send_json(400, {"error": "invalid_subscription_request"})
+                        return
+                    try:
+                        sub_body = json.loads(raw_body.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        self._send_json(400, {"error": "invalid_subscription_request"})
+                        return
+                    status, payload = owner._subscriptions.handle_post(
+                        parts[2], sub_body, deadline=deadline,
+                    )
+                    self._send_json(status, payload)
                     return
                 if len(parts) != 4 or parts[:2] != ["v1", "repositories"]:
                     self._send_json(404, {"error": "not_found"})
@@ -752,10 +831,30 @@ class HttpMasterServer:
     def serve_forever(self) -> None:
         self._httpd.serve_forever()
 
-    def close(self) -> None:
+    def close(self, *, relay_timeout: float | None = None) -> bool:
         self._stopping.set()
         self._httpd.shutdown()
         self._httpd.server_close()
+        if self._owns_webhook_relay and self._webhook_relay is not None:
+            if relay_timeout is not None:
+                effective_timeout = relay_timeout
+            elif self.config.webhook_relay_config is not None:
+                max_rule = max(
+                    (r.dispatch.timeout_seconds for r in self.config.webhook_relay_config.rules),
+                    default=5.0,
+                )
+                effective_timeout = max(5.0, max_rule + 5.0)
+            else:
+                effective_timeout = 5.0
+            settled = bool(self._webhook_relay.close(timeout=effective_timeout))
+            if not settled:
+                print(
+                    "agent-pull-requests-service: serve-master webhook relay did not "
+                    "settle before shutdown timeout",
+                    file=sys.stderr,
+                )
+            return settled
+        return True
 
 
 COMMAND = "serve-master"
@@ -779,6 +878,18 @@ def add_command(commands: Any) -> None:
     wh = parser.add_mutually_exclusive_group()
     wh.add_argument("--webhook-secret-file", type=Path)
     wh.add_argument("--webhook-secret-command-arg", action="append", default=[])
+    parser.add_argument(
+        "--webhook-relay-config",
+        type=Path,
+        default=None,
+        help="Optional absolute JSON/YAML file declaring per-target webhook-to-action relay rules",
+    )
+    parser.add_argument(
+        "--subscriptions-state-root",
+        type=Path,
+        default=None,
+        help="Optional absolute directory enabling /v1/subscriptions dynamic subscription persistence",
+    )
 
 
 @daemon_entrypoint(
@@ -796,6 +907,11 @@ def run_command(args: argparse.Namespace) -> int:
         webhook_secret = read_capability_file(args.webhook_secret_file)
     elif args.webhook_secret_command_arg:
         webhook_secret = read_capability_command(args.webhook_secret_command_arg)
+    webhook_relay_config: WebhookRelayConfig | None = None
+    if args.webhook_relay_config is not None:
+        webhook_relay_config = load_webhook_relay_module().load_webhook_relay_config(
+            args.webhook_relay_config
+        )
     config = HttpMasterConfig(
         namespace=args.namespace,
         targets=tuple(args.target),
@@ -805,6 +921,8 @@ def run_command(args: argparse.Namespace) -> int:
         require_capability=require_capability,
         auth_header=args.auth_header,
         webhook_secret=webhook_secret,
+        webhook_relay_config=webhook_relay_config,
+        subscriptions_state_root=args.subscriptions_state_root,
     )
     server = HttpMasterServer(
         config,
@@ -816,8 +934,9 @@ def run_command(args: argparse.Namespace) -> int:
 
     signal.signal(signal.SIGINT, _shutdown)
     signal.signal(signal.SIGTERM, _shutdown)
+    settled = True
     try:
         server.serve_forever()
     finally:
-        server.close()
-    return 0
+        settled = server.close()
+    return 0 if settled else 1

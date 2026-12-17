@@ -469,16 +469,30 @@ async def inventory(
     # This is the ordinary app-owned discovery cache, with its existing freshness
     # and incomplete-source evidence; listing never hydrates or launches targets.
     if local_only:
-        from .bridge_observations import cached_local_worktrees
-        workspaces = cached_local_worktrees(request)
+        from .bridge_observations import local_worktrees
+        workspaces = await local_worktrees(request)
     else:
         workspaces = await worktrees.list_worktrees(request, render=False, refresh=refresh)
-    sources["worktrees"] = workspaces["discovery"]
-    if include_archived:
-        sources["worktrees"] = _expiring_discovery(request, sources["worktrees"])
     resolver = request.app.state.resolver
     from .routes.worktree_refresh import worktree_sources
     configured_sources = worktree_sources(resolver)
+    discovery = workspaces["discovery"]
+    if isinstance(discovery, dict) and isinstance(discovery.get("sources"), dict):
+        annotated = {
+            name: (
+                {**obs, "project": configured_sources[name].project}
+                if isinstance(obs, dict) and "project" not in obs
+                and name in configured_sources
+                and isinstance(configured_sources[name].project, str)
+                and configured_sources[name].project
+                else obs
+            )
+            for name, obs in discovery["sources"].items()
+        }
+        discovery = {**discovery, "sources": annotated}
+    sources["worktrees"] = discovery
+    if include_archived:
+        sources["worktrees"] = _expiring_discovery(request, sources["worktrees"])
     for owner, entries in workspaces["groups"].items():
         config = configured_sources.get(owner)
         for entry in entries:

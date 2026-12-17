@@ -8,7 +8,13 @@ from pathlib import Path
 from typing import Any
 
 from agent_procutil.owned_process import run_caller_owned
-from configuration_context import context_from_owner, delivered_context, read_owner_context, ready_owner_prefix
+from configuration_context import (
+    RepositoryContextRequired,
+    context_from_owner,
+    delivered_context,
+    read_owner_context,
+    ready_owner_prefix,
+)
 from configuration_context.footprint import (
     application_root, retained_runtime_sdk, same_owner, worktrees_runtime_root,
 )
@@ -144,12 +150,17 @@ def eligible_values(
 def prepare_defaults(
     packages: list[RequirementPackage], machine: str,
     accepted_machines: tuple[str, ...] | None = None,
+    *,
+    repository_root: Path | None = None,
 ) -> list[RequirementPackage]:
     """Read native packages, compose default selection, leave package union intact."""
     from . import discover
 
     packages = [replace(package, ordinary_defaults=None) for package in packages]
-    report = owner_report(Path.cwd())
+    try:
+        report = owner_report(Path.cwd() if repository_root is None else repository_root)
+    except RepositoryContextRequired:
+        return packages
     if report is None or not packages:
         return packages
     context = context_from_owner(report)

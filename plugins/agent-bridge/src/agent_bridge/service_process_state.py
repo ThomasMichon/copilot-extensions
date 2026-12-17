@@ -115,10 +115,11 @@ def _service_health_on_port(
     import urllib.request
 
     from zdd.routing import format_authority
+    from .client_read_budget import open_response
 
     url = f"http://{format_authority(host, port)}/health"
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
+        with open_response(urllib.request.Request(url), timeout=timeout) as resp:
             if resp.status != 200:
                 return None
             body = json.loads(resp.read().decode("utf-8"))
@@ -443,3 +444,75 @@ def _wait_for_service_start(
             time.sleep(min(1.0, rem))
     budget_remaining()
     return bool(core._service_is_running())
+
+
+_REAP_LOCK_TIMEOUT_S = 5.0
+
+
+def _reap_stale_active_route(core: Any) -> bool:
+    """Reap an advertised-but-dead active route before spawning a replacement.
+
+    Serializes recovery with ``CutoverLock`` (bounded by the active command
+    deadline), keeps HTTP probes/undrain calls outside the routing file lock,
+    and revalidates the active route before undraining so a concurrently
+    replaced retiring predecessor is never reopened.
+    """
+    import time
+    from .client_read_budget import ReadDeadlineExpired, remaining
+    from zdd.cutover_lock import CutoverLock, CutoverLockedError
+
+    left = remaining()
+    budget = min(_REAP_LOCK_TIMEOUT_S, left) if left is not None else _REAP_LOCK_TIMEOUT_S
+    deadline = time.monotonic() + max(0.0, budget)
+    poll = min(0.05, max(0.005, budget / 4.0)) if budget > 0 else 0.01
+    cutover_lock = CutoverLock(core._INSTALL_DIR)
+    try:
+        cutover_lock.acquire(timeout=max(0.0, deadline - time.monotonic()), poll=poll)
+    except CutoverLockedError:
+        remaining()
+        return False
+    except ReadDeadlineExpired:
+        raise
+    except Exception:
+        remaining()
+        return False
+    try:
+        remaining()
+        try:
+            from zdd import routing
+
+            healing = routing.reap_stale_active(
+                core._INSTALL_DIR,
+                service="agent-bridge",
+                lock_deadline=deadline,
+            )
+        except ReadDeadlineExpired:
+            raise
+        except Exception:
+            remaining()
+            return False
+        remaining()
+        promoted = healing.get("promoted_port")
+        if not isinstance(promoted, int) or isinstance(promoted, bool) or promoted <= 0:
+            return False
+        active_before = routing.read_active_endpoint(core._INSTALL_DIR, verify_listener=False)
+        if active_before is None or active_before.port != promoted:
+            return False
+        health = core._service_health_on_port(promoted)
+        remaining()
+        if health is None:
+            return False
+        if health.get("draining") is True:
+            active_now = routing.read_active_endpoint(core._INSTALL_DIR, verify_listener=False)
+            if active_now is None or not core._same_endpoint(active_now, active_before):
+                return False
+            if not core._undrain_service_at(promoted):
+                return False
+            remaining()
+            health = core._service_health_on_port(promoted)
+            remaining()
+            if health is None or health.get("draining") is True:
+                return False
+        return bool(core._service_is_running())
+    finally:
+        cutover_lock.release()

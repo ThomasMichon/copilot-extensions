@@ -231,7 +231,8 @@ class InventoryClientMixin:
         return result
 
     def hydrate_worktree(
-        self: InventoryClient, worktree_id: str, *, request_timeout: float | None = None,
+        self: InventoryClient, worktree_id: str, *, project: str | None = None,
+        request_timeout: float | None = None,
     ) -> dict[str, Any]:
         """Hydrate its current native head without a load, prompt or retry."""
         from urllib.parse import quote
@@ -241,10 +242,12 @@ class InventoryClientMixin:
         from .protocol import PLUGIN_READINESS_PROTOCOL_VERSION
 
         send = protocol_floored_request(
-            self, PLUGIN_READINESS_PROTOCOL_VERSION, capabilities={"worktree_metadata_hydration": 1},
+            self, PLUGIN_READINESS_PROTOCOL_VERSION,
+            capabilities={"worktree_metadata_hydration": 2 if project is not None else 1},
         )
         result = send(
             "POST", f"/api/v1/worktrees/{quote(worktree_id, safe='')}/metadata",
+            params={"project": project} if project is not None else None,
             request_timeout=request_timeout, allow_retry=False,
         )
         try:
@@ -255,6 +258,7 @@ class InventoryClientMixin:
             if not (
                 info.worktree_id == worktree_id and info.acp_session_id
                 and info.durable_session_id == info.acp_session_id
+                and (project is None or info.project == project)
                 and isinstance(marker, dict) and type(marker.get("version")) is int
                 and marker["version"] == 1 and marker.get("native_execution") is False
             ):

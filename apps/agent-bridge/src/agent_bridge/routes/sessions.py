@@ -611,6 +611,10 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
     if req.caller_id and not req.force_new and req.creation_key is None:
         existing = _find_reusable_session(mgr, agent_name, req.caller_id)
         if existing is not None:
+            from ..subtree_targeting import check_reusable_session_boundaries
+            conflict = check_reusable_session_boundaries(existing, req)
+            if conflict is not None:
+                raise HTTPException(409, conflict)
             existing_source = reused_preference_source(req, existing)
             return StartSessionResponse(
                 session_id=existing.session_id,
@@ -677,6 +681,15 @@ async def _start_session_admitted(req: StartSessionRequest, request: Request) ->
             cwd=req.target_dir or ".",
             explicit_cwd=bool(req.target_dir),
         )
+    if req.subdir is not None or req.plugin_policy is not None:
+        from .. import subtree_targeting
+
+        try:
+            subtree_targeting.apply_to_spawn_target(
+                target, subdir=req.subdir, plugin_policy=req.plugin_policy,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if req.parity_fault:
         is_remote = (

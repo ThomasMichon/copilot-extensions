@@ -2,8 +2,9 @@
 
 Supports both GitHub (`X-Hub-Signature-256: sha256=<hex>`, `X-GitHub-Event`) and
 Gitea (`X-Gitea-Signature: <hex>` and/or `X-Hub-Signature-256`, `X-Gitea-Event`).
-Webhook payloads are strictly treated as authenticated refresh hints ("pings") —
-never as authoritative PR facts and never as forge-write triggers.
+Webhook payloads are treated as authenticated refresh hints ("pings") and never as
+authoritative PR facts; outbound action dispatches run only through explicitly
+configured opt-in ``webhook-relay/v1`` rules using separate credentials.
 """
 
 from __future__ import annotations

@@ -3630,6 +3630,19 @@ function Deploy-RuntimeResolvers {
         Publish-RuntimeFile $src $dst
         Write-ServiceOk "Runtime resolver: $resolver"
     }
+    $terminalHostSrc = Join-Path $PluginDir 'bin\terminal-launch.ps1'
+    if (Test-Path -LiteralPath $terminalHostSrc -PathType Leaf) {
+        Publish-RuntimeFile $terminalHostSrc (Join-Path $BinDir 'terminal-launch.ps1')
+        $scriptsDest = Join-Path $InstallDir 'scripts'
+        Ensure-InstallDir $scriptsDest
+        foreach ($dep in @('daemon_instances.ps1', 'daemon_instance_runtime.pyz')) {
+            $depSrc = Join-Path $ScriptDir $dep
+            if (Test-Path -LiteralPath $depSrc -PathType Leaf) {
+                Publish-RuntimeFile $depSrc (Join-Path $scriptsDest $dep)
+            }
+        }
+        Write-ServiceOk 'Runtime terminal host: terminal-launch.ps1'
+    }
     return $true
 }
 

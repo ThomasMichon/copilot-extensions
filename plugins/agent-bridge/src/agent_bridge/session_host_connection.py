@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 from agent_remote_driver.session_preferences import client_preferences
 from .acp_call_log import launch_stall_details
-from .acp_diagnostics import capture_acp_parse_errors, describe_truncated_child
+from .acp_diagnostics import AcpConnectionClosedError, capture_acp_parse_errors, describe_truncated_child
 from .committed_cleanup import finish_committed
 from .connect import ConnectError, ConnectStage
 from .hosted_transport_prepare import HostedLaunch, _HostedTransportMixin, child_exit_handler, spawner_stderr_tail
@@ -421,7 +421,12 @@ class _SessionHostConnectionMixin(
                         from .privileged_plugins import bind_privileged_context
 
                         await bind_privileged_context(client, privileged_session)
-                    session_cwd = session_cwd or remote_cwd or target.cwd or _default_cwd(target)
+                    if session_cwd is None and remote_cwd is None:
+                        from .subtree_targeting import effective_session_cwd
+
+                        session_cwd = effective_session_cwd(target, target.cwd or _default_cwd(target))
+                    else:
+                        session_cwd = session_cwd or remote_cwd or target.cwd or _default_cwd(target)
                     if acquisition_launch is not None:
                         acquisition_launch.attach_transport(client, spawned)
                     if load_session_id:
@@ -503,21 +508,38 @@ class _SessionHostConnectionMixin(
                         type(exc).__name__,
                         timing.summary(),
                     )
+                    exit_code = (
+                        streams.child_exit_code
+                        if streams.child_exit_code is not None
+                        else client.host_child_exit_code
+                    )
+                    truncation_note = describe_truncated_child(parse_errors)
                     if acquisition_launch is not None or recovery_operation is not None:
                         if acquisition_launch is not None:
                             acquisition_launch.retain_failed_start()
+                        if isinstance(exc, ConnectionError):
+                            tail = (await asyncio.to_thread(spawner_stderr_tail, spawner)) or client.stderr_tail()
+                            raise AcpConnectionClosedError(
+                                str(exc) or "Connection closed",
+                                exit_code=exit_code,
+                                stderr_tail=tail,
+                                truncation_note=truncation_note,
+                            ) from exc
                         raise
                     await roll_back(exc)
-                    truncation_note = describe_truncated_child(parse_errors)
                     if truncation_note:
                         log.error(
                             "connect[%s] stage 7/LAUNCH_ACP: %s",
                             session_id, truncation_note,
                         )
-                        raise ConnectionError(f"{exc} -- {truncation_note}") from exc
-                    tail = await asyncio.to_thread(spawner_stderr_tail, spawner)
-                    if tail and isinstance(exc, ConnectionError):
-                        raise ConnectionError(f"{exc}\n{tail}") from exc
+                    tail = (await asyncio.to_thread(spawner_stderr_tail, spawner)) or client.stderr_tail()
+                    if isinstance(exc, ConnectionError) or truncation_note:
+                        raise AcpConnectionClosedError(
+                            str(exc) or "Connection closed",
+                            exit_code=exit_code,
+                            stderr_tail=tail,
+                            truncation_note=truncation_note,
+                        ) from exc
                     raise
 
         if acquisition_launch is not None:

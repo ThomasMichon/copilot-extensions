@@ -116,12 +116,14 @@ def create(
     inventory = _read_agent_inventory(client)
     preference = _prepare_sender_preference(client, args.target, agent_inventory=inventory)
     prompt = _companion_seed_prompt(_resolve_prompt(args, required=False))
+    from . import subtree_targeting
     result = client.start_session(
         agent=args.target, caller_id=caller_id,
         caller_session_id=core._get_caller_session_id(),
         sender_repo=preference.project, caller_owner_ref=core._worktrees_get("owner-ref"),
         worktree_id=getattr(args, "worktree_id", None),
         target_dir=getattr(args, "target_dir", None),
+        **subtree_targeting.cli_kwargs(args),
         charter=getattr(args, "charter", None), model=getattr(args, "model", None),
         effort=getattr(args, "effort", None), force_new=True,
         creation_key=args.creation_key, creation_prompt=prompt,

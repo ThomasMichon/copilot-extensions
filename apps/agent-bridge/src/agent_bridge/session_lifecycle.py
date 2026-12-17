@@ -135,6 +135,9 @@ class _SessionLifecycleMixin:
             if not busy and (busy := found_work()):  # work reported during the DETACH
                 await self._persist_unreapable(session.session_id, launch_rec)
         require_exact_client()
+        if getattr(session, "_pending_teardown", None) is not None:
+            from .acp_diagnostics import settle_pending_resume_teardown
+            await settle_pending_resume_teardown(session, self._db)
         if session.client:
             from .remote_relationships import client_quiescent, owned
             client = session.client
@@ -964,15 +967,10 @@ class _SessionLifecycleMixin:
                 self._sessions.pop(session_id, None)
                 return
             publish(session, status=SessionStatus.ENDED)
-            # Same-machine mirror of the container lock release above (claim-
-            # consistency sweep, agent-bridge-cli-mode-sessions Phase 4
-            # follow-up): idempotent no-op if this session never held one.
             with contextlib.suppress(Exception):
                 self._release_codespace_lock(session_id)
             with contextlib.suppress(Exception):
-                self._db.update_session_status(
-                    session_id, SessionStatus.ENDED.value, time.time()
-                )
+                self._db.update_session_status(session_id, SessionStatus.ENDED.value, time.time())
             with contextlib.suppress(Exception):
                 self._db.release_worktree_ownership(session_id=session_id)
             with contextlib.suppress(Exception):

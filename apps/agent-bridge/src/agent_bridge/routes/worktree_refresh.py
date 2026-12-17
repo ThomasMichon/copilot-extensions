@@ -7,7 +7,7 @@ import json
 import logging
 import math
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Collection, Coroutine
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
@@ -211,10 +211,13 @@ class WorktreeRefreshOwner:
         self._queued_epoch = 0
         self._queued_live = False
         self._holder_live = False
+        self._holder_scope: frozenset[str] | None = None
+        self._queued_scope: frozenset[str] | None = None
         self.closed = False
         self.available = False
         self.initialized = False
         self.last_attempt: float | None = None
+        self._last_local_attempt: float | None = None
         self.last_duration: float | None = None
         self.last_outcome: str | None = None
         self._warm_holder: asyncio.Task[None] | None = None
@@ -266,6 +269,7 @@ class WorktreeRefreshOwner:
         self.available = available
         self.initialized = False
         self.last_attempt = None
+        self._last_local_attempt = None
         self.last_duration = None
         self.last_outcome = None
         return True
@@ -336,20 +340,50 @@ class WorktreeRefreshOwner:
             )
         )
 
+    @staticmethod
+    def _scope_covers(
+        existing: frozenset[str] | None, requested: frozenset[str] | None,
+    ) -> bool:
+        if existing is None:
+            return True
+        if requested is None:
+            return False
+        return requested <= existing
+
+    def _active_scope_covers(self, requested: frozenset[str] | None) -> bool:
+        return any(
+            task is not None and not task.done() and epoch == self.epoch
+            and self._scope_covers(scope, requested)
+            for task, epoch, scope in (
+                (self.task, self._holder_epoch, self._holder_scope),
+                (self._live_task, self._queued_epoch, self._queued_scope),
+            )
+        )
+
     def ensure(
-        self, operation: Callable[[int], Coroutine[Any, Any, None]], *, live: bool = False,
+        self,
+        operation: Callable[[int], Coroutine[Any, Any, None]],
+        *,
+        live: bool = False,
+        scope: frozenset[str] | None = None,
     ) -> asyncio.Task[None] | None:
         if self.closed or not self.available:
             return None
         previous: asyncio.Task[None] | None
         if self._live_task is not None and not self._live_task.done():
-            previous, epoch, requested_live = (
-                self._live_task, self._queued_epoch, self._queued_live,
+            previous, epoch, requested_live, requested_scope = (
+                self._live_task, self._queued_epoch, self._queued_live, self._queued_scope,
             )
         else:
-            previous, epoch, requested_live = self.task, self._holder_epoch, self._holder_live
+            previous, epoch, requested_live, requested_scope = (
+                self.task, self._holder_epoch, self._holder_live, self._holder_scope,
+            )
         if previous is not None and not previous.done():
-            if epoch != self.epoch or (live and not requested_live):
+            if (
+                epoch != self.epoch
+                or (live and not requested_live)
+                or not self._scope_covers(requested_scope, scope)
+            ):
                 epoch = self.epoch
                 started = time.monotonic()
 
@@ -361,7 +395,9 @@ class WorktreeRefreshOwner:
                         # still has to establish current source evidence.
                         pass
                     if self.current(epoch):
-                        holder = self._admit(operation, epoch=epoch, live=live)
+                        holder = self._admit(
+                            operation, epoch=epoch, live=live, scope=scope,
+                        )
                         await asyncio.shield(holder)
 
                 queued = asyncio.create_task(
@@ -370,13 +406,19 @@ class WorktreeRefreshOwner:
                 self._live_task = queued
                 self._queued_epoch = epoch
                 self._queued_live = live
+                self._queued_scope = scope
                 self._observe(queued, epoch=epoch, started=started)
                 return queued
             return previous
-        return self._admit(operation, epoch=self.epoch, live=live)
+        return self._admit(operation, epoch=self.epoch, live=live, scope=scope)
 
     def _admit(
-        self, operation: Callable[[int], Coroutine[Any, Any, None]], *, epoch: int, live: bool,
+        self,
+        operation: Callable[[int], Coroutine[Any, Any, None]],
+        *,
+        epoch: int,
+        live: bool,
+        scope: frozenset[str] | None = None,
     ) -> asyncio.Task[None]:
         started = time.monotonic()
         self.last_attempt = started
@@ -384,6 +426,7 @@ class WorktreeRefreshOwner:
         self.task = task
         self._holder_epoch = epoch
         self._holder_live = live
+        self._holder_scope = scope
         self._observe(task, epoch=epoch, started=started)
         return task
 
@@ -415,10 +458,14 @@ class WorktreeRefreshOwner:
         task.add_done_callback(finished)
 
     def needs_refresh(self, *, max_age: float = FRESH_SECONDS) -> bool:
-        if self.current_pending or self.closed or not self.available:
+        if self._active_scope_covers(None) or self.closed or not self.available:
             return False
         now = time.monotonic()
-        if self.last_attempt is not None and now - self.last_attempt < RETRY_SECONDS:
+        if (
+            self.last_attempt is not None
+            and not self.current_pending
+            and now - self.last_attempt < RETRY_SECONDS
+        ):
             return False
         if not self.initialized:
             return True
@@ -434,11 +481,47 @@ class WorktreeRefreshOwner:
             for name, source in self.sources.items()
         )
 
+    def needs_local_refresh(
+        self, names: Collection[str], *, max_age: float = FRESH_SECONDS,
+    ) -> bool:
+        """Whether any local-only source is cold, failed, or due for proactive refresh."""
+        scoped = frozenset(names)
+        if not scoped or self._active_scope_covers(scoped) or self.closed or not self.available:
+            return False
+        now = time.monotonic()
+        if self._last_local_attempt is not None and now - self._last_local_attempt < RETRY_SECONDS:
+            return False
+        for name in scoped:
+            source = self.sources.get(name)
+            if source is None or self.source_suppressed(name, now=now):
+                continue
+            if (
+                self.source_probe_due(name, now=now)
+                or source.updated is None
+                or source.diagnostic is not None
+                or (source.valid_until is not None and now >= source.valid_until)
+                or now - source.updated >= max_age
+            ):
+                return True
+        return False
+
+    def ensure_local(
+        self,
+        operation: Callable[[int], Coroutine[Any, Any, None]],
+        *,
+        scope: frozenset[str],
+    ) -> asyncio.Task[None] | None:
+        if self.closed or not self.available:
+            return None
+        if not self._active_scope_covers(scope):
+            self._last_local_attempt = time.monotonic()
+        return self.ensure(operation, scope=scope)
+
     def warm(
         self, operation: Callable[[int], Coroutine[Any, Any, None]],
         backfill: Callable[[], Coroutine[Any, Any, None]], wrappers: set[asyncio.Task[None]],
     ) -> asyncio.Task[None] | None:
-        joined = self.current_pending
+        joined = self._active_scope_covers(None)
         task = self.ensure(operation)
         if task is not None and not joined and task is not self._warm_holder:
             self._warm_holder = task

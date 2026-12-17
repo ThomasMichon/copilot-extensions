@@ -113,9 +113,12 @@ def run(args: Namespace, prefix: list[str]) -> tuple[int, dict[str, Any]]:
     if not valid_number or not (valid_int_thread or valid_gh_thread):
         raise ValueError("Native PR/thread IDs must be valid positive or opaque native identifiers")
     if (
-        re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", args.operation_id) is None
-        or any(re.fullmatch(r"sha256:[0-9a-f]{64}", value) is None
-               for value in (args.expected_candidate, args.expected_thread))
+        not isinstance(args.operation_id, str)
+        or re.fullmatch(r"[A-Za-z0-9_.:-]{1,128}", args.operation_id) is None
+        or any(
+            not isinstance(value, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", value) is None
+            for value in (args.expected_candidate, args.expected_thread)
+        )
     ):
         raise ValueError("Exact candidate/thread fingerprints and a bounded operation ID are required")
     run_kwargs = claimant_run_kwargs(args)

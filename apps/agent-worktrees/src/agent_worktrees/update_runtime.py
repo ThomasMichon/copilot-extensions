@@ -614,26 +614,29 @@ def _execute_runtime_step(step: update_runtime_plan.RuntimeUpdateStep) -> str:
     ):
         return status
     script = step.artifact / "scripts" / "maintain-driver-dependencies.py"
-    if not script.is_file():
-        return status
-    if step.repository_contexts == ():
+    if not script.is_file() or step.repository_contexts == ():
         return status
     from agent_procutil.owned_process import OwnedCleanupError, run_caller_owned
     import sys
 
-    project = step.project_root or Path(
-        step.environment.get("COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT") or Path.cwd()
-    )
+    project = step.project_root or Path(step.environment.get("COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT") or Path.cwd())
     contexts = tuple(dict.fromkeys(step.repository_contexts or (project,)))
-    argv = [sys.executable, "-I", "-B", str(script)]
-    for selected in contexts:
-        argv.extend(("--project-root", str(selected)))
-    environment = dict(step.environment)
-    environment["COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT"] = str(contexts[0])
-    environment["COPILOT_PROJECT_DIR"] = str(contexts[0])
+    argv = [sys.executable, "-I", "-B", str(script), *(item for s in contexts for item in ("--project-root", str(s)))]
+    environment = {**step.environment, "COPILOT_EXTENSIONS_INSTALL_PROJECT_ROOT": str(contexts[0]), "COPILOT_PROJECT_DIR": str(contexts[0])}
+    maintenance_timeout = 3600.0
+    raw_budget = environment.get("AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC", "").strip()
+    if raw_budget:
+        if "AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC" not in script.read_text(encoding="utf-8", errors="ignore"):
+            return "SSH driver dependency maintenance failed: selected agent-ssh runtime does not support AGENT_SSH_DRIVER_DEPENDENCIES_BUDGET_SEC; update agent-ssh or unset the budget override"
+        try:
+            parsed_budget = float(raw_budget)
+        except ValueError:
+            parsed_budget = None
+        if parsed_budget is not None and 0 < parsed_budget <= 7200:
+            maintenance_timeout = parsed_budget + 30.0
     try:
         result = run_caller_owned(
-            argv, cwd=contexts[0], env=environment, timeout=3600,
+            argv, cwd=contexts[0], env=environment, timeout=maintenance_timeout,
             max_stdout_bytes=65536, max_stderr_bytes=65536,
         )
         report = json.loads(result.stdout)

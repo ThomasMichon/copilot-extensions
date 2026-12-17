@@ -60,7 +60,9 @@ from .rendezvous import (
 )
 from .rendezvous import write_endpoint as write_endpoint
 from .service_endpoints import advertised_endpoint as advertised_endpoint
-from .service_connections import Closable as PipeServer, VaultConnections, settle_owned
+from .service_connections import (
+    Closable as PipeServer, VaultConnections, close_client, drain_client, settle_owned,
+)
 from .service_diagnostics import ServiceDiagnostics
 from .service_runtime import serve as _serve
 from . import cache_maintenance, service_cache, service_copy
@@ -1034,7 +1036,7 @@ async def handle_client(
         except json.JSONDecodeError:
             response = {"ok": False, "error": "Invalid JSON"}
             writer.write((json.dumps(response) + "\n").encode())
-            await writer.drain()
+            await drain_client(writer)
             return
 
         action = request.get("action", "?")
@@ -1061,15 +1063,13 @@ async def handle_client(
         )
 
         writer.write((json.dumps(response) + "\n").encode())
-        await writer.drain()
+        await drain_client(writer)
     except TimeoutError:
-        log.debug("Client %s timed out waiting for request", peer)
+        log.debug("Client %s timed out during request/response", peer)
     except Exception as exc:
         log.debug("Client %s error: %s", peer, exc)
     finally:
-        writer.close()
-        with contextlib.suppress(Exception):
-            await settle_owned(writer.wait_closed())
+        await close_client(writer)
 
 
 async def run_server(service: VaultService, tcp_port: int | None = None) -> None:

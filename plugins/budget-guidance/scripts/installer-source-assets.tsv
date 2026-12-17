@@ -235,6 +235,7 @@ copy	libs/agent-procutil/tests/test_startup.py	libs/agent-procutil/tests/test_st
 copy	libs/agent-procutil/tests/test_stream_activity.py	libs/agent-procutil/tests/test_stream_activity.py
 copy	libs/agent-procutil/tests/test_strict_job_spawn.py	libs/agent-procutil/tests/test_strict_job_spawn.py
 copy	libs/agent-procutil/tests/test_venv_bootstrap_custody.py	libs/agent-procutil/tests/test_venv_bootstrap_custody.py
+copy	libs/agent-procutil/tests/test_windows_birth_identity.py	libs/agent-procutil/tests/test_windows_birth_identity.py
 copy	libs/agent-procutil/tests/test_windows_broker_installation.py	libs/agent-procutil/tests/test_windows_broker_installation.py
 copy	libs/agent-procutil/tests/test_windows_broker_protocol.py	libs/agent-procutil/tests/test_windows_broker_protocol.py
 copy	libs/agent-procutil/tests/test_windows_broker_retention.py	libs/agent-procutil/tests/test_windows_broker_retention.py

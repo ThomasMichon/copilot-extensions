@@ -44,6 +44,7 @@ def renew_owner_singleton(
     active: Iterable[str] | None = None,
     bridge_forwards: Iterable[str] | None = None,
     *,
+    active_relay_ports: dict[str, int] | None = None,
     state: str = "active",
 ) -> bool:
     """Refresh this daemon's beacon -- or report that another Owner holds the machine.
@@ -70,7 +71,13 @@ def renew_owner_singleton(
 
         if stop_requested():
             return False
-        _write_liveness(interval, active=active, bridge_forwards=bridge_forwards, state=state)
+        _write_liveness(
+            interval,
+            active=active,
+            bridge_forwards=bridge_forwards,
+            active_relay_ports=active_relay_ports,
+            state=state,
+        )
         return True
 
 
@@ -97,18 +104,27 @@ class BeaconKeeper:
         self.active = False
         self._thread = threading.Thread(target=self._run, name="owner-beacon", daemon=True)
 
-    def _snapshot(self) -> tuple[set[str], dict[str, int]]:
+    def _snapshot(self) -> tuple[set[str], dict[str, int], dict[str, int]]:
         for _ in range(3):  # the loop may be changing these dicts right now
             try:
-                return set(self._owner.active_codespaces()), dict(_bridge_forwards_of(self._owner))
+                ports_fn = getattr(self._owner, "active_relay_ports", None)
+                relay_ports = dict(ports_fn()) if callable(ports_fn) else {}
+                return (
+                    set(self._owner.active_codespaces()),
+                    dict(_bridge_forwards_of(self._owner)),
+                    relay_ports,
+                )
             except RuntimeError:
                 continue
-        return set(), {}
+        return set(), {}, {}
 
     def beat(self) -> bool:
-        active, bridges = self._snapshot()
+        active, bridges, relay_ports = self._snapshot()
         if renew_owner_singleton(
-            self._interval, active=active, bridge_forwards=bridges,
+            self._interval,
+            active=active,
+            bridge_forwards=bridges,
+            active_relay_ports=relay_ports,
             state="active" if self.active else "passive",
         ):
             return True

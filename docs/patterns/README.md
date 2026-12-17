@@ -213,6 +213,27 @@ core of the principles above; a reviewer checks a change against these.
   *Vision plugin-services* `crash-tolerant-service-recovery`, *Vision
   session-hosting*, and *Vision agent-bridge*.)
 
+- **Coordination state machines have single state owners, explicit quiescence,
+  and non-forced conditional parking.** In `agent-bridge/core_v2`, only
+  `SessionActor` (`actor.py` / `actor_lifecycle.py`) mutates `_state`, and
+  foreground turn-idle (`status == "idle"`) is never equivalent to parkability:
+  `quiescent` requires `status == "idle"`, not stopping, connected liveness, no
+  in-flight prompt/tool/continuation, and all eight async obligation classes
+  (`reattach_pending`, `adopted_turn`, `active_background_tasks`,
+  `active_background_shells`, `active_schedules`, `active_subscriptions`,
+  `pending_queue`, `pending_interaction`) absent, with startup reattach never
+  clobbering durable `RUNNING` to `IDLE` before Host confirmation. In
+  `agent-dispatch/core_v2`, only the `TaskStoreV2` store layer mutates
+  `tasks.status`, `auto_suspend_on_idle` gates on quiescence with non-forced
+  `if_quiescent=true` parking and restores `STARTED` on HTTP `409`, and neither
+  `core_v2` package imports sibling internals or retired custody/fencing
+  modules. Structural boundaries are enforced by
+  `tools/check-state-machine-boundaries.py` and
+  `tools/promotion_unit_tests/test_state_machine_boundaries.py`; see
+  [`state-machine-coordination.md`](state-machine-coordination.md).
+  (Serves *Vision agent-bridge*, *Vision agent-dispatch*, and *Vision
+  agent-fabric*.)
+
 - **Communication silence and process lifetime are separate clocks.** Services,
   CLIs and tools use a short communication deadline renewed by every received
   target update, including events a consumer does not semantically handle, and
@@ -526,8 +547,10 @@ the exemplars, and the vision it serves):
 | [install-vs-adopt-boundary](install-vs-adopt-boundary.md) | Which lifecycle verb may mutate what — `install`/`update` is machine-local (schema-migrate + warn), while each explicit `register`/`adopt` command owns only its documented repo and/or user-state integration scope |
 | [config-schema-migration](config-schema-migration.md) | How a machine-local YAML config gains an explicit `schema_version` + scripted `vN -> vN+1` migrate-by-rewrite (the vendored `config-migrate` primitive), applied lazily on read + eagerly on install/update, with a fixture-guarded backward-compat window |
 | [a-la-carte-independence](a-la-carte-independence.md) | Standalone-first plugins that compose gracefully, incl. the provider-manifest registry pattern |
-| [standalone-service-layout](standalone-service-layout.md) | Reserving `agent-<topic>` for plugins, placing new out-of-plugin standalone service packages at `services/<topic>` instead, and decoupling the durable public install command from internal repo layout via a proxy/dispatcher indirection |
+| [standalone-service-layout](standalone-service-layout.md) | Four-tier repo layout (`libs/`, `apps/<domain>/`, `services/<domain>/`, prose-only `plugins/<domain>/`) with consistent domain naming between host apps and containerized services, dual-layout migration rules, and decoupled `install/` entrypoints |
+| [declarative-fleet-containers](declarative-fleet-containers.md) | Kubernetes-style `<knowledge-repo>/.copilot-extensions/fleet.yaml` manifest, rootless Podman + Compose v2 + Komodo/Periphery across Linux CDEs and Windows `<host>-wsl` MDBs, user-interactive vs. non-interactive auth with per-container `agent-vault` Gateway clients, uniform container-to-Gateway reachability, and the `service-federation/v1` envelope |
 | [entity-relationship-model](entity-relationship-model.md) | The suite's ten tracked entity types (worktree, session, task, machine, agent, repo, project, bridge, container, codespace — nine durable, one transient), their owning plugin tier, and a diagnostic playbook mapping each cross-entity traversal question to its current CLI command — or its tracked gap |
+| [state-machine-coordination](state-machine-coordination.md) | Single-owner `core_v2` state machines across `agent-bridge` and `agent-dispatch`: 4-state `SessionActor`, turn-idle vs. 8-class quiescence (`quiescent` / `if_quiescent=true`), state-gated sends & queued resume-while-stopping, `TaskStoreV2` single-owner transitions, conditional park `409` recovery, and AST/release-gate enforcement |
 | [state-root-coordination](state-root-coordination.md) | How claim/lease/resource producers resolve a qualified owner's versioned durable coordination identity before side effects, while teardown stays available and optional peers degrade by compatible contract |
 | [drop-in-registry-hygiene](drop-in-registry-hygiene.md) | How cross-plugin `*.d` registries keep routine sweeps non-blocking while making malformed, missing, disabled, ambiguous, duplicate, and stale contributions visible and safely cleanable through consumer-owned doctor commands |
 | [historical-installation-cleanup](historical-installation-cleanup.md) | Explicit report-first historical detectors independent of incremental installation, with selected apply through existing resource-owner custody and no update prerequisite |

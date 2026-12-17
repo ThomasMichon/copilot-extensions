@@ -82,10 +82,13 @@ def configured(cwd: str | None = None) -> dict[str, Any]:
         has_native_selection,
     )
 
+    bypass_cwd = config._bypass_ambient_cwd(cwd)
     machine = config.load_global_config(strict=True)
-    path, repository = config._discover_repo_config(cwd, strict=True)
+    path, repository = (None, {}) if bypass_cwd else config._discover_repo_config(cwd, strict=True)
     root = Path(config.configuration_root(cwd)).resolve()
-    extension = get_registry().collect_config(config.configuration_source(cwd), strict=True)
+    extension = {} if bypass_cwd else get_registry().collect_config(
+        config.configuration_source(cwd), strict=True,
+    )
     for label, data in (
         ("global", machine), ("repository", repository), ("extension", extension),
     ):
@@ -94,6 +97,11 @@ def configured(cwd: str | None = None) -> dict[str, Any]:
         )
     directory = path.parent if path is not None else root
     composed: Any = None
+    if bypass_cwd:
+        return {
+            "cache_entries": [], "cache_manifests": [], CACHE_MAINTENANCE_FIELD: "local",
+            **preferences(machine, config._global_config_path().parent),
+        }
 
     def _apply_discovered(discovered_path: Path, discovered_values: dict[str, Any]) -> None:
         nonlocal composed, repository, directory
@@ -155,6 +163,8 @@ def manifest_path(value: str, cwd: str | None = None) -> Path:
     path = Path(value)
     if path.is_absolute():
         return path
+    if config._bypass_ambient_cwd(cwd):
+        return Path(os.getcwd()) / path
     owner, _data = config._discover_repo_config(cwd, strict=True)
     if owner is not None:
         base = owner.parent
@@ -212,6 +222,9 @@ def configured_source(
 
 def command_plan(args: Any) -> CommandTargets | None:
     """Snapshot targets and their access policy through the same configuration owner."""
+    preplanned = getattr(args, "_preplanned_targets", None)
+    if isinstance(preplanned, CommandTargets):
+        return preplanned
     from configuration_context import RepositoryContextRequired
 
     from .extensions import get_registry
@@ -249,6 +262,10 @@ def command_entries(args: Any) -> list[tuple[str, str]] | None:
 
 def status_command(args: Any) -> int:
     """Augment the native cache owner's status with declared-policy metadata."""
+    from .multi_repo import run_scoped_aggregate, should_use_multi_repo_dispatch
+
+    if should_use_multi_repo_dispatch():
+        return run_scoped_aggregate(args, status_command, include_entries=True)
     plan = command_plan(args)
     if plan is None:
         return 1

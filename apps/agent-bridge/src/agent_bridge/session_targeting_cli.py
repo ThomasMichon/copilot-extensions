@@ -609,12 +609,11 @@ def _resolve_target(
     force: bool = False,
     model: str | None = None,
     effort: str | None = None,
-    charter: str | None = None,
-    target_dir: str | None = None,
-    worktree_id: str | None = None,
+    charter: str | None = None, target_dir: str | None = None,
+    subdir: str | None = None, plugin_policy: str | None = None,
+    worktree_id: str | None = None, project: str | None = None,
     caller_id: str | None = None,
-    anchor_direct: bool = False,
-    anchor_break_glass: str | None = None,
+    anchor_direct: bool = False, anchor_break_glass: str | None = None,
 ) -> str:
     core = _core()
     from .client import BridgeClientError
@@ -630,23 +629,16 @@ def _resolve_target(
     from .startup_observation import refuse_missing
     refuse_missing(target)
 
-    # `target` may be a *worktree handle*, not a session id -- the case a
-    # bridge-managed session created via `agent-bridge create --worktree-id`
-    # (or resumed via `agent-bridge resume <worktree-id>`, which can mint a
-    # session id that differs from the worktree handle) falls into: it is
-    # never registered in the interactive `live-sessions` registry
-    # `resolve_live_session` above already checked, and it isn't its own
-    # session id either, so the direct `get_session(target)` lookup above
-    # 404s. Resolve it the same way `read`/`wait` already do (by worktree id
-    # against the bridge's own session registry) before falling through to
-    # agent-name matching -- otherwise a perfectly valid, just-created or
-    # just-resumed worktree session is misread as an unknown agent name to
-    # spawn fresh (copilot-extensions#2247). `resume_worktree` is a
-    # synchronous server call, so an instant lookup (no retry/grace wait) is
-    # correct here and keeps an ordinary agent-name `send` exactly as fast as
-    # before -- unlike `read`'s streaming-reconnect race, there is no
-    # eventual-consistency window to wait out in this call chain.
-    worktree_session_id = core._resolve_read_worktree_session(client, target)
+    # Resolve worktree handles before agent-name matching (copilot-extensions#2247),
+    # scoping completeness checks when the caller targets a specific project/agent.
+    scope, preloaded_agents = session_start_cli._resolve_target_scope(
+        client, target, force_new=force_new, project=project,
+        target_dir=target_dir, worktree_id=worktree_id,
+    )
+    worktree_session_id = (
+        core._resolve_read_worktree_session(client, target, **scope)
+        if scope else core._resolve_read_worktree_session(client, target)
+    )
     if worktree_session_id:
         try:
             session = client.get_session(worktree_session_id)
@@ -659,9 +651,7 @@ def _resolve_target(
                 client, worktree_session_id, session, force=force, caller_id=caller_id,
             )
 
-    from .session_start_cli import _read_agent_inventory
-
-    agents = _read_agent_inventory(client)
+    agents = preloaded_agents if preloaded_agents is not None else session_start_cli._read_agent_inventory(client)
 
     matches = _match_agents(target, agents)
     if len(matches) > 1:
@@ -673,38 +663,24 @@ def _resolve_target(
             file=sys.stderr,
         )
         sys.exit(1)
+    from . import subtree_targeting
+    subtree_kw = subtree_targeting.subtree_kwargs(subdir, plugin_policy)
     if len(matches) == 1:
         return cast(str, core._start_agent_session(
-            client,
-            matches[0],
-            force_new=force_new,
-            refuse_on_conflict=refuse_on_conflict,
-            force=force,
-            model=model,
-            effort=effort,
-            charter=charter,
-            target_dir=target_dir,
-            worktree_id=worktree_id,
-            agent_inventory=agents,
-            caller_id=caller_id,
+            client, matches[0], force_new=force_new, refuse_on_conflict=refuse_on_conflict,
+            force=force, model=model, effort=effort, charter=charter,
+            target_dir=target_dir, worktree_id=worktree_id, agent_inventory=agents,
+            caller_id=caller_id, **subtree_kw,
             **({"anchor_direct": anchor_direct, "anchor_break_glass": anchor_break_glass}
                if anchor_direct or anchor_break_glass is not None else {}),
         ))
 
     try:
         return cast(str, core._start_agent_session(
-            client,
-            target,
-            force_new=force_new,
-            refuse_on_conflict=refuse_on_conflict,
-            force=force,
-            model=model,
-            effort=effort,
-            charter=charter,
-            target_dir=target_dir,
-            worktree_id=worktree_id,
-            agent_inventory=agents,
-            caller_id=caller_id,
+            client, target, force_new=force_new, refuse_on_conflict=refuse_on_conflict,
+            force=force, model=model, effort=effort, charter=charter,
+            target_dir=target_dir, worktree_id=worktree_id, agent_inventory=agents,
+            caller_id=caller_id, **subtree_kw,
             **({"anchor_direct": anchor_direct, "anchor_break_glass": anchor_break_glass}
                if anchor_direct or anchor_break_glass is not None else {}),
         ))
@@ -752,6 +728,9 @@ def _cmd_create(args: argparse.Namespace) -> None:
     if getattr(args, "cli", False):
         if getattr(args, "require_agent_hosting", False):
             print("[FAIL] --require-agent-hosting is not supported with --cli", file=sys.stderr)
+            sys.exit(2)
+        if getattr(args, "subdir", None) or getattr(args, "plugin_policy", None):
+            print("[FAIL] --subdir and --plugin-policy are not supported with --cli", file=sys.stderr)
             sys.exit(2)
         if getattr(args, "charter", None):
             print(
@@ -805,6 +784,7 @@ def _cmd_create(args: argparse.Namespace) -> None:
 
         reject_singleton_create(client=client, target=target, match_agents=core._match_agents)
 
+    from . import subtree_targeting
     try:
         session_id = core._resolve_target(
             client,
@@ -815,7 +795,9 @@ def _cmd_create(args: argparse.Namespace) -> None:
             effort=getattr(args, "effort", None),
             charter=getattr(args, "charter", None),
             target_dir=getattr(args, "target_dir", None),
+            **subtree_targeting.cli_kwargs(args),
             worktree_id=getattr(args, "worktree_id", None),
+            project=getattr(args, "project", None),
             caller_id=caller_id,
             **({"anchor_direct": True, "anchor_break_glass": anchor_break_glass}
                if anchor_direct else {}),
@@ -987,6 +969,8 @@ def register_session_targeting_commands(sub: argparse._SubParsersAction[Any]) ->
     create_p.add_argument("--effort", dest="effort", default=None, metavar="EFFORT", help="Reasoning-effort override for THIS session (e.g. low|medium|high), applied the same per-session way as --model.")
     create_p.add_argument("--charter", dest="charter", default=None, metavar="AGENT", help="Optional .github/agents/<charter>.agent.md behavior overlay -- passed as Copilot's own --agent flag on the launched session, independent of TARGET (the venue this session spawns onto).")
     create_p.add_argument("--target-dir", dest="target_dir", default=None, metavar="PATH", help="Run this agent session in an existing checkout directory.")
+    from . import subtree_targeting
+    subtree_targeting.add_subtree_args(create_p)
     create_p.add_argument("--worktree-id", dest="worktree_id", default=None, metavar="ID", help="Bind the created session to an existing agent-worktrees worktree id.")
     create_p.add_argument("--anchor", dest="anchor_direct", action="store_true", default=False, help="Explicitly target a repository anchor root instead of allocating a managed worktree (requires --break-glass).")
     create_p.add_argument("--break-glass", dest="anchor_break_glass", choices=["direct-anchor", "additional-anchor"], default=None, help="Scoped break-glass for direct or additional anchor creation (requires --anchor).")

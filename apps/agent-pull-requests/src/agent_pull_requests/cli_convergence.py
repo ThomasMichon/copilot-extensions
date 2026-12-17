@@ -870,7 +870,7 @@ def register_parsers(
         "list",
         help="list pull requests on owner/repo as table, JSON, or composable NDJSON",
     )
-    pr_list.add_argument("--repo", required=True, type=validate_repo_slug, help="owner/name")
+    pr_list.add_argument("--repo", default=None, type=validate_repo_slug, help="owner/name (default: active repo)")
     pr_list.add_argument(
         "--state",
         default="open",
@@ -890,6 +890,10 @@ def register_parsers(
         default=None,
         help="output format (table, json, or jsonl)",
     )
+    pr_list.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
+    from .worktree_author_parsers import add_binding_arguments
+
+    add_binding_arguments(pr_list)
     pr_list.add_argument("--json", action="store_true", help="emit machine-readable JSON")
     pr_list.set_defaults(handler=list_handler)
 
@@ -898,6 +902,7 @@ def register_parsers(
         help="list commit status and check-run rollups on a pull request",
     )
     pr_checks.add_argument("--repo", default=None, type=validate_repo_slug, help="owner/name (default: active worktree PR)")
+    add_binding_arguments(pr_checks)
     pr_checks.add_argument("--number", default=None, type=int, help="pull request number (default: active worktree PR)")
     pr_checks.add_argument("--claimant-dir", default=None, help="absolute path to tracked claimant worktree")
     pr_checks.add_argument("--worktrees-command", default=None, help="attributable Worktrees command")

@@ -379,6 +379,11 @@ class _HostedTransportMixin:
                     target, tracker=tracker, session_id=session.session_id,
                 )
             custody.capture_stderr = True
+            from .subtree_targeting import effective_session_cwd
+
+            resolved_session_cwd = session_cwd or effective_session_cwd(
+                target, _venue_workspace_cwd(target) or target.cwd or _default_cwd(target),
+            )
             return await manager._connect_via_session_host(
                 target, tracker=tracker, session_id=session.session_id,
                 on_acp_event=on_acp_event, permission_callback=permission_callback,
@@ -388,9 +393,7 @@ class _HostedTransportMixin:
                 model=model if model is not None else session.model_override,
                 effort=effort if effort is not None else session.effort_override,
                 suppress_replay=suppress_replay, keep_auto_approve=keep_auto_approve,
-                session_cwd=(
-                    session_cwd or _venue_workspace_cwd(target) or target.cwd or _default_cwd(target)
-                ),
+                session_cwd=resolved_session_cwd,
             )
         except BaseException:
             try:

@@ -235,7 +235,7 @@ class TokenInjector(AuthInjector, abc.ABC):
             return self._cached
         shared = cache if cache is not None and scope == "shared" else None
         if shared is not None:
-            key = shared.key or self._cache_key()
+            key = self._shared_cache_key(shared.key)
             hit = token_cache.read(key, skew=shared.skew)
             if hit:
                 self._cached = hit
@@ -244,13 +244,16 @@ class TokenInjector(AuthInjector, abc.ABC):
             return None  # recent failure: don't re-run a failing source per request
         self._cached = (await self._acquire_tracked()) or None
         if self._cached and shared is not None:
-            token_cache.write(shared.key or self._cache_key(), self._cached, ttl=shared.ttl)
+            token_cache.write(self._shared_cache_key(shared.key), self._cached, ttl=shared.ttl)
         return self._cached
 
     def _cooling_down(self) -> bool:
         """Whether a recent failed acquisition is still negatively cached."""
         return (self._failed_at is not None
                 and time.monotonic() - self._failed_at < NEGATIVE_CACHE_SECONDS)
+
+    def _shared_cache_key(self, explicit_key: str | None) -> str:
+        return explicit_key or self._cache_key()
 
     def _cache_key(self) -> str:
         s = self.spec
@@ -281,7 +284,7 @@ class TokenInjector(AuthInjector, abc.ABC):
         self._failed_at = None
         cache = getattr(self.spec, "cache", None)
         if cache and cache.scope == "shared":
-            token_cache.invalidate(cache.key or self._cache_key())
+            token_cache.invalidate(self._shared_cache_key(cache.key))
 
     async def headers(self) -> dict[str, str]:
         token = await self._get()

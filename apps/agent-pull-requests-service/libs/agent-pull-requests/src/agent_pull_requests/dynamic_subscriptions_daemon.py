@@ -152,6 +152,9 @@ def handle_dynamic_request(
             subscriber_id = payload.get("subscriber_id", "")
             if not isinstance(subscriber_id, str):
                 raise ValueError("subscriber_id must be a string")
+            raw_sub_id = payload.get("subscription_id")
+            if raw_sub_id is not None and not isinstance(raw_sub_id, str):
+                raise ValueError("subscription_id must be a string")
             result = store.ensure(
                 scope=scope,
                 repo=repo.strip(),
@@ -166,6 +169,7 @@ def handle_dynamic_request(
                     "max_staleness_seconds", DEFAULT_PR_MAX_STALENESS_SECONDS,
                 ),
                 ttl_seconds=payload.get("ttl_seconds", DEFAULT_REPO_TTL_SECONDS),
+                subscription_id=raw_sub_id,
             )
             sub = result["subscription"]
             if sub["number"] is not None:

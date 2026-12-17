@@ -90,11 +90,13 @@ async def list_bridges(
 
 
 @router.post("/api/v1/worktrees/{worktree_id}/metadata", response_model=SessionInfo)
-async def hydrate_worktree(worktree_id: str, request: Request) -> JSONResponse:
+async def hydrate_worktree(
+    worktree_id: str, request: Request, project: str | None = None,
+) -> JSONResponse:
     """Resolve and hydrate the authoritative head without resuming it."""
     from .worktree_metadata import hydrate
 
-    return await hydrate(worktree_id, request)
+    return await hydrate(worktree_id, request, project=project)
 
 
 @router.post("/api/v1/worktrees/{worktree_id}/resume/{mode}", response_model=SessionInfo)
@@ -163,7 +165,18 @@ async def _resume_native_worktree(
             raise _refuse("launch_gate_held", str(exc)) from exc
         except (KeyError, ValueError) as exc:
             raise _refuse("native_resume_refused", str(exc)) from exc
-        except RuntimeError as exc:
+        except (ConnectionError, TimeoutError, asyncio.TimeoutError, RuntimeError) as exc:
+            from .acp_diagnostics import connection_error_detail, unwrap_resume_error
+
+            unwrapped = unwrap_resume_error(exc)
+            if isinstance(unwrapped, ConnectionError):
+                detail = connection_error_detail(unwrapped)
+                log.warning("Native worktree resume connection closed: %s", detail["detail"])
+                raise HTTPException(502, detail=detail) from exc
+            if isinstance(unwrapped, (TimeoutError, asyncio.TimeoutError)):
+                raise _refuse(
+                    "acp_resume_timeout", str(exc) or "ACP resume timed out", status=504,
+                ) from exc
             raise _refuse("native_resume_failed", str(exc), status=502) from exc
 
 
@@ -464,9 +477,21 @@ async def _load_acp(
         if attached:
             await _complete_attached_acp(manager, db, session, worktree_id, native, head)
         else:
-            session = await manager.resume_session(
-                session.session_id, drain=False, allow_recreate=False, owner_native_resume=True,
-            )
+            try:
+                session = await manager.resume_session(
+                    session.session_id, drain=False, allow_recreate=False, owner_native_resume=True,
+                )
+            except Exception as exc:
+                from .acp_diagnostics import unwrap_resume_error
+
+                if (
+                    unwrap_resume_error(exc) is not None
+                    and session.status == SessionStatus.STOPPED
+                    and session.client is None
+                ):
+                    db.release_worktree_ownership(session_id=session.session_id)
+                    store.release_workspace_gate(worktree_id, delivery)
+                raise
             if session.acp_session_id != native or session.status not in {SessionStatus.IDLE, SessionStatus.RUNNING}:
                 raise _refuse("native_identity_changed", "ACP resume did not preserve the exact native head")
             actual = await head()

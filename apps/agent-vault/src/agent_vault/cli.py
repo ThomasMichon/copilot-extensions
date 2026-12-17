@@ -997,6 +997,10 @@ def cmd_cache_populate(args: Any) -> int:
     ``--manifest`` file, declared targets, and registered cache-source extensions.
     Each entry is fetched so the daemon caches it (and missing entries surface early).
     """
+    from .multi_repo import run_scoped_aggregate, should_use_multi_repo_dispatch
+
+    if should_use_multi_repo_dispatch():
+        return run_scoped_aggregate(args, cmd_cache_populate, include_entries=True)
     plan = command_plan(args)
     if plan is None:
         return 1
@@ -1108,6 +1112,10 @@ def cmd_cache_clear(args: Any) -> int:
 
 
 def cmd_which(args: Any) -> int:
+    from .multi_repo import run_scoped_which, should_use_multi_repo_dispatch
+
+    if should_use_multi_repo_dispatch():
+        return run_scoped_which(args)
     context = config.resolve_context()
     payload = {
         "vault_name": context.vault_name,
@@ -1429,11 +1437,9 @@ def _main(argv: list[str] | None = None) -> int | None:
     try:
         return cast("int | None", args.func(args))
     except RepositoryContextRequired:
-        print(
-            "Error: Agent Vault repository context is missing. Run from an adopted "
-            "repository or use '<repo> vault unlock' from any directory.",
-            file=sys.stderr,
-        )
+        from .multi_repo import missing_context_message
+
+        print(missing_context_message(), file=sys.stderr)
         return 3
 
 

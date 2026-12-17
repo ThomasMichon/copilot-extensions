@@ -179,7 +179,7 @@ def _dispatch_follow_up(verb: str, verb_args: dict[str, Any]) -> dict[str, Any]:
         verb_args,
         read_lock_data=lambda: _locks.read_lock(_smr._monitor_lock_path()),
         ensure_monitor=_smr._ensure_status_monitor if _smr._status_monitor_enabled() else None,
-        min_version=2 if verb_args.get("follow_up_id") == "legacy" else 1,
+        min_version=2 if (verb == "follow_up_add" or verb_args.get("follow_up_id") == "legacy") else 1,
     )
 
 

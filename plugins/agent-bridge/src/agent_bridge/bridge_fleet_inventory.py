@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
+import time
 from typing import Any
 
 from .bridge_inventory import _scope_path, inventory
@@ -10,8 +12,90 @@ from .bridge_merge import merge_rows
 from .remote_errors import RemoteBridgeError
 
 MAX_HOSTS = 16
+HOST_CONCURRENCY = MAX_HOSTS
 HOST_TIMEOUT = 15.0
 FLEET_TIMEOUT = 60.0
+HOST_FAILURE_COOLDOWN_INITIAL = 30.0
+HOST_FAILURE_COOLDOWN_MAX = 120.0
+_MAX_ADMISSION_ENTRIES = 256
+_UNREACHABLE_ERROR_CODES = frozenset({
+    "carrier_unavailable",
+    "remote_operation_timeout",
+    "remote_bridge_unavailable",
+})
+
+
+@dataclass
+class _HostAdmission:
+    """Bounded unreachable-host cooldown for multi-host fleet inventory reads."""
+
+    consecutive_failures: int = 0
+    retry_at: float | None = None
+    probing: bool = False
+    last_reason: str = "carrier_unavailable"
+
+    def is_suppressed(self, now: float) -> bool:
+        return self.retry_at is not None and (now < self.retry_at or self.probing)
+
+    def admit(self, now: float) -> bool:
+        if self.retry_at is None:
+            return True
+        if now < self.retry_at or self.probing:
+            return False
+        self.probing = True
+        return True
+
+    def record_success(self) -> None:
+        self.consecutive_failures = 0
+        self.retry_at = None
+        self.probing = False
+
+    def record_unreachable(self, now: float, reason: str) -> None:
+        self.consecutive_failures += 1
+        self.last_reason = reason
+        # Saturate the exponent before multiplying so persistently offline hosts never overflow.
+        shift = min(self.consecutive_failures - 1, 10)
+        cooldown = min(
+            HOST_FAILURE_COOLDOWN_INITIAL * (1 << shift),
+            HOST_FAILURE_COOLDOWN_MAX,
+        )
+        self.retry_at = now + cooldown
+        self.probing = False
+
+    def cancel_probe(self) -> None:
+        self.probing = False
+
+
+def _host_admissions(state: Any) -> dict[str, _HostAdmission] | None:
+    admissions = getattr(state, "_fleet_host_admissions", None)
+    if isinstance(admissions, dict):
+        return admissions
+    created: dict[str, _HostAdmission] = {}
+    try:
+        setattr(state, "_fleet_host_admissions", created)
+    except (AttributeError, TypeError):
+        return None
+    return created
+
+
+def _is_unreachable_error(error: Exception) -> bool:
+    if isinstance(error, (TimeoutError, asyncio.TimeoutError, OSError)):
+        return True
+    return isinstance(error, RemoteBridgeError) and error.code in _UNREACHABLE_ERROR_CODES
+
+
+def _record_host_unreachable(
+    admissions: dict[str, _HostAdmission], host: str, reason: str,
+) -> None:
+    entry = admissions.get(host)
+    if entry is None:
+        if len(admissions) >= _MAX_ADMISSION_ENTRIES:
+            victim = next((key for key, item in admissions.items() if not item.probing), None)
+            if victim is not None:
+                del admissions[victim]
+        entry = _HostAdmission()
+        admissions[host] = entry
+    entry.record_unreachable(time.monotonic(), reason)
 
 
 def validate_report(value: Any) -> dict[str, Any]:
@@ -61,20 +145,47 @@ async def _observe_hosts(
     resolver = request.app.state.resolver
     service = getattr(request.app.state, "remote_operations", None)
     service = service or RemoteOperationService(resolver)
-    limit = asyncio.Semaphore(4)
+    admissions = _host_admissions(request.app.state)
+    use_cooldown = admissions is not None and len(selected) > 1
+    limit = asyncio.Semaphore(HOST_CONCURRENCY)
 
     async def read(host: str) -> tuple[str, dict[str, Any]]:
+        local_route = is_local_route(resolver, host)
+        if not local_route and use_cooldown and admissions is not None:
+            entry = admissions.get(host)
+            if entry is not None and entry.is_suppressed(time.monotonic()):
+                return host, {
+                    "availability": "unavailable",
+                    "reason": entry.last_reason,
+                    "complete": False,
+                }
         async with limit:
+            claimed_probe = False
             try:
-                if is_local_route(resolver, host):
+                if not local_route and use_cooldown and admissions is not None:
+                    entry = admissions.get(host)
+                    if entry is not None:
+                        if not entry.admit(time.monotonic()):
+                            return host, {
+                                "availability": "unavailable",
+                                "reason": entry.last_reason,
+                                "complete": False,
+                            }
+                        claimed_probe = entry.probing
+                if local_route:
                     result = await asyncio.wait_for(
                         inventory(request, local_only=True), HOST_TIMEOUT
                     )
                 else:
                     result = await asyncio.wait_for(service.bridge_inventory(host), HOST_TIMEOUT)
+                validated = validate_report(result)
+                if not local_route and admissions is not None:
+                    existing = admissions.pop(host, None)
+                    if existing is not None:
+                        existing.record_success()
                 return host, {
                     "availability": "available",
-                    **validate_report(result),
+                    **validated,
                     "identity_complete": type(result.get("identity_version")) is int
                     and result["identity_version"] >= 2,
                     "activity_complete": result.get("activity_version") == 1
@@ -82,6 +193,10 @@ async def _observe_hosts(
                     **({"activity_reason": "native_activity_unsupported"}
                        if result.get("activity_version") != 1 else {}),
                 }
+            except asyncio.CancelledError:
+                if claimed_probe and admissions is not None and host in admissions:
+                    admissions[host].cancel_probe()
+                raise
             except (
                 RemoteBridgeError,
                 OSError,
@@ -89,11 +204,19 @@ async def _observe_hosts(
                 TimeoutError,
                 asyncio.TimeoutError,
             ) as error:
+                reason = (
+                    error.code
+                    if isinstance(error, RemoteBridgeError)
+                    else type(error).__name__
+                )
+                if not local_route and admissions is not None:
+                    if _is_unreachable_error(error):
+                        _record_host_unreachable(admissions, host, reason)
+                    elif claimed_probe and host in admissions:
+                        admissions[host].cancel_probe()
                 return host, {
                     "availability": "unavailable",
-                    "reason": error.code
-                    if isinstance(error, RemoteBridgeError)
-                    else type(error).__name__,
+                    "reason": reason,
                     "complete": False,
                 }
 

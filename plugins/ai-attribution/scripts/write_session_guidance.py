@@ -192,18 +192,26 @@ def _repo_cache_key(cwd: str, *, root: str | None = None) -> str:
 
 def _copilot_root(home: Path, *, explicit_home: bool = False) -> Path | None:
     if not explicit_home:
-        override = os.environ.get("COPILOT_HOME", "").strip()
+        raw_override = os.environ.get("COPILOT_HOME", "")
+        override = raw_override if raw_override.strip() else ""
         if override:
-            if not os.path.isabs(override):
-                return None
             copilot_root = Path(override)
-            cursor = copilot_root
-            while True:
-                if cursor.exists() and _is_link_or_reparse(cursor):
+            if not copilot_root.is_absolute():
+                return None
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 1024)
+            for cursor in (*reversed(copilot_root.parents), copilot_root):
+                try:
+                    metadata = cursor.lstat()
+                except FileNotFoundError:
+                    continue
+                except OSError:
                     return None
-                if cursor.parent == cursor:
-                    break
-                cursor = cursor.parent
+                if (
+                    stat.S_ISLNK(metadata.st_mode)
+                    or (getattr(metadata, "st_file_attributes", 0) & reparse_flag)
+                    or not stat.S_ISDIR(metadata.st_mode)
+                ):
+                    return None
             return copilot_root
     return home / ".copilot"
 
@@ -269,7 +277,8 @@ def _cache_profile(
             profile_inputs=profile["_inputs"], profile_probes=profile["_probes"],
             profile_guidance=guidance, profile_header=header,
             profile_environment={
-                "version": 1, "home": str(home), "repo": repo, "cwd": os.getcwd(),
+                "version": 2, "home": str(home), "repo": repo, "cwd": os.getcwd(),
+                "copilot_home": os.environ.get("COPILOT_HOME", ""),
                 "home_environment": (
                     (os.environ.get("USERPROFILE") or os.environ.get("HOME", ""))
                     if os.name == "nt" else os.environ.get("HOME", "")

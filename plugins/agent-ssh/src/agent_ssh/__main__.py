@@ -573,6 +573,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dependencies.add_argument("--machines", type=Path)
     dependencies.add_argument("--apply", action="store_true")
+    dependencies.add_argument("--budget-seconds", type=float, default=None,
+                              help="Total end-to-end maintenance budget in seconds (1..7200).")
     dependencies.add_argument("--json", action="store_true")
     dependencies.set_defaults(func=driver_dependencies.command)
 
