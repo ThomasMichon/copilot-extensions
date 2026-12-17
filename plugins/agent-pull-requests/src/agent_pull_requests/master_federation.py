@@ -41,6 +41,7 @@ from .dynamic_subscriptions_federation import (
 from .master_harness import (
     HarnessDeclaration,
     format_credential_diagnostic,
+    harness_subprocess_cwd,
     harness_subprocess_env,
     merge_harness_config,
     parse_harnesses,
@@ -543,8 +544,7 @@ class MasterClient:
                 if self._credential_runner is not None:
                     proc = self._credential_runner(eff.credential_command, budget)
                 else:
-                    vault = harness.vault if harness is not None else None
-                    sub_cwd = str(vault.cwd) if vault is not None and vault.cwd is not None else None
+                    sub_cwd = harness_subprocess_cwd(harness)
                     sub_env = harness_subprocess_env(harness) if harness is not None else None
                     proc = subprocess.run(  # noqa: S603 - explicit validated absolute argv
                         list(eff.credential_command), capture_output=True, text=True,

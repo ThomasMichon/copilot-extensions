@@ -406,16 +406,23 @@ def _cmd_cancel(
     try:
         client = _resolve_master_client(args, root)
         if client is not None:
+            store = DynamicSubscriptionStore(state_root=root, persist=True)
+            local_active = next(
+                (
+                    s for s in store.list_subscriptions(include_retired=False)
+                    if s.get("subscription_id") == args.subscription_id
+                    or s.get("master_subscription_id") == args.subscription_id
+                ),
+                None,
+            )
+            local_repo = (
+                str(local_active.get("repo") or "").strip()
+                if isinstance(local_active, dict)
+                else ""
+            )
+            if local_repo and hasattr(client, "for_repo"):
+                client = client.for_repo(local_repo)
             if client.supports_dynamic_subscriptions():
-                store = DynamicSubscriptionStore(state_root=root, persist=True)
-                local_active = next(
-                    (
-                        s for s in store.list_subscriptions(include_retired=False)
-                        if s.get("subscription_id") == args.subscription_id
-                        or s.get("master_subscription_id") == args.subscription_id
-                    ),
-                    None,
-                )
                 local_id = (
                     str(local_active["subscription_id"])
                     if isinstance(local_active, dict) and local_active.get("subscription_id")

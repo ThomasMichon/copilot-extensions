@@ -27,7 +27,8 @@ _AUTH_BASIC = "Bas" + "ic"
 _STDERR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (
         re.compile(
-            rf"(?i)\b(?:{_AUTH_BEARER}|{_AUTH_TOKEN}|{_AUTH_BASIC})\s+[A-Za-z0-9._~+/=-]{{6,}}"
+            rf"""(?i)\b(?:{_AUTH_BEARER}|{_AUTH_TOKEN}|{_AUTH_BASIC})\s+"""
+            r"""(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;}"'&]+)"""
         ),
         "[REDACTED_AUTH]",
     ),
@@ -332,6 +333,21 @@ _HARNESS_CLEARED_ENV: tuple[str, ...] = (
     "KPDB",
     "VAULT_GROUP",
 )
+
+
+def harness_subprocess_cwd(harness: HarnessDeclaration | None) -> str | None:
+    """Return a repository-isolated working directory for a harness credential helper."""
+    if harness is None or harness.vault is None:
+        return None
+    if harness.vault.cwd is not None:
+        return str(harness.vault.cwd)
+    if harness.vault.config_path is not None:
+        return str(harness.vault.config_path.parent)
+    if harness.vault.name:
+        import tempfile
+
+        return tempfile.gettempdir()
+    return None
 
 
 def harness_subprocess_env(

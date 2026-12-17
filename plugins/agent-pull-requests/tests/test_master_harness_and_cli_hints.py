@@ -187,11 +187,20 @@ def test_credential_env_rejects_secret_shaped_variable_names(tmp_path: Path) -> 
 
 def test_format_credential_diagnostic_handles_stdout_errors_without_echoing_secret() -> None:
     scheme = "Bear" + "er "
+    basic = "Bas" + "ic "
+    tok = "Tok" + "en "
     redacted = redact_credential_stderr(
-        f'failed with {scheme}gho_LeakedToken1234567890 {{"password":"opaqueValue123"}} '
-        "password='opaqueSingle456' Cookie: a=c1; b=c2"
+        f'failed with {scheme}gho_LeakedToken1234567890 {basic}YTpi {tok}\'opaqueQuoted789\' '
+        '{"password":"opaqueValue123"} password=\'opaqueSingle456\' Cookie: a=c1; b=c2'
     )
-    for leaked in ("gho_LeakedToken1234567890", "opaqueValue123", "opaqueSingle456", "b=c2"):
+    for leaked in (
+        "gho_LeakedToken1234567890",
+        "YTpi",
+        "opaqueQuoted789",
+        "opaqueValue123",
+        "opaqueSingle456",
+        "b=c2",
+    ):
         assert leaked not in redacted
     bad_val = "bad value with space"
     msg = format_credential_diagnostic(
@@ -371,6 +380,11 @@ def test_fetch_pr_routes_out_of_repo_call_through_repo_bound_harness(
     (
         ["wait", "--timeout", "42", "42"],
         ["agent-pull-requests wait --number 42 --timeout 42"],
+        [],
+    ),
+    (
+        ["review", "--comment", "owner/repo", "42", "--body", "text"],
+        ["agent-pull-requests review --repo owner/repo --number 42 --comment --body text"],
         [],
     ),
 ])
@@ -659,6 +673,199 @@ def test_cli_status_keeps_binding_and_subscriptions_on_repo_scoped_harness(
             assert "/v1/subscriptions/ensure" in paths
             assert "/v1/subscriptions/observe" in paths
             assert all(hdr.endswith("tok_alpha_only") for _, hdr in alpha_hits)
+    finally:
+        srv_a.shutdown()
+        srv_a.server_close()
+        srv_b.shutdown()
+        srv_b.server_close()
+        t_a.join(timeout=2.0)
+        t_b.join(timeout=2.0)
+
+
+def test_vault_name_without_cwd_runs_helper_outside_other_repo_checkout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    beta_repo = tmp_path / "beta-repo"
+    beta_repo.mkdir()
+    helper = tmp_path / "check_cwd.py"
+    helper.write_text(
+        "import os, sys\n"
+        "assert not os.path.samefile(os.getcwd(), os.environ['FORBIDDEN_CWD'])\n"
+        "sys.stdout.write('alpha_isolated_tok\\n')\n",
+        encoding="utf-8",
+    )
+    cfg_path = _write_config(tmp_path, {
+        "schema": master_federation.SCHEMA,
+        "version": 1,
+        "url": "https://master.example",
+        "default_harness": "alpha",
+        "harnesses": {
+            "alpha": {
+                "vault": {"name": "vault-alpha"},
+                "credential_command": [sys.executable, str(helper)],
+                "credential_env": {"FORBIDDEN_CWD": str(beta_repo)},
+            },
+        },
+    })
+    monkeypatch.chdir(beta_repo)
+    monkeypatch.delenv(HARNESS_ENV, raising=False)
+    client = master_federation.MasterClient(master_federation.load_master_config(cfg_path))
+    hdr = client._authorize()
+    assert hdr is not None and hdr.endswith("alpha_isolated_tok")
+
+
+def test_two_harness_subscribe_then_cancel_targets_owning_harness_not_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    import threading
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from agent_pull_requests.dynamic_subscriptions_cli import _cmd_cancel, _cmd_subscribe
+    from agent_pull_requests.dynamic_subscriptions_federation import (
+        DYNAMIC_SUBSCRIPTIONS_PROTOCOL as sub_proto,
+    )
+    from agent_pull_requests.dynamic_subscriptions_federation import capability_advertisement
+    from agent_pull_requests.repository_contract import PROTOCOL as REPO_PROTO
+
+    alpha_ops: list[str] = []
+    beta_ops: list[str] = []
+
+    def _make_handler(
+        ops: list[str], ns: str, repo: str, target: str,
+    ) -> type[BaseHTTPRequestHandler]:
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def _send(self, code: int, body: dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                ops.append(self.path)
+                if self.path == "/v1/repositories":
+                    self._send(200, {
+                        "protocol": REPO_PROTO,
+                        "namespace": ns,
+                        "dynamic_subscriptions": capability_advertisement(),
+                        "repositories": [{
+                            "target": target,
+                            "identity": {
+                                "provider": "github",
+                                "endpoint": "https://api.github.com",
+                                "repo": repo,
+                            },
+                        }],
+                    })
+                    return
+                if self.path == f"/v1/repositories/{target}/capabilities":
+                    self._send(200, {
+                        "protocol": REPO_PROTO,
+                        "namespace": ns,
+                        "repository_key": "a" * 64,
+                        "target": target,
+                        "identity": {
+                            "provider": "github",
+                            "endpoint": "https://api.github.com",
+                            "repo": repo,
+                        },
+                    })
+                    return
+                self._send(404, {"error": "not_found"})
+
+            def do_POST(self) -> None:
+                ops.append(self.path)
+                n = int(self.headers.get("Content-Length", "0"))
+                if n:
+                    self.rfile.read(n)
+                if self.path == "/v1/subscriptions/ensure":
+                    self._send(200, {
+                        "protocol": sub_proto,
+                        "namespace": ns,
+                        "result": {
+                            "created": True,
+                            "subscription": {
+                                "subscription_id": "sub-alpha-99",
+                                "scope": "pr",
+                                "repo": repo,
+                                "number": 42,
+                                "protocol": "github",
+                                "perspective": "author",
+                                "api_base": "",
+                                "state": "active",
+                            },
+                        },
+                    })
+                    return
+                if self.path == "/v1/subscriptions/retire":
+                    self._send(200, {
+                        "protocol": sub_proto,
+                        "namespace": ns,
+                        "result": {"retired": [{"subscription_id": "sub-alpha-99"}]},
+                    })
+                    return
+                self._send(404, {"error": "not_found"})
+
+        return _H
+
+    srv_a = ThreadingHTTPServer(
+        ("127.0.0.1", 0), _make_handler(alpha_ops, "ns-a", "org/alpha", "alpha-t"),
+    )
+    srv_b = ThreadingHTTPServer(
+        ("127.0.0.1", 0), _make_handler(beta_ops, "ns-b", "org/beta", "beta-t"),
+    )
+    t_a = threading.Thread(target=srv_a.serve_forever, daemon=True)
+    t_b = threading.Thread(target=srv_b.serve_forever, daemon=True)
+    t_a.start()
+    t_b.start()
+    try:
+        ha, pa = srv_a.server_address[:2]
+        hb, pb = srv_b.server_address[:2]
+        url_a = f"http://{ha.decode('ascii') if isinstance(ha, bytes) else ha}:{int(pa)}"
+        url_b = f"http://{hb.decode('ascii') if isinstance(hb, bytes) else hb}:{int(pb)}"
+        cfg_path = _write_config(tmp_path, {
+            "schema": master_federation.SCHEMA,
+            "version": 1,
+            "url": url_b,
+            "default_harness": "beta",
+            "harnesses": {
+                "alpha": {
+                    "url": url_a, "repos": ["org/alpha"], "targets": {"org/alpha": "alpha-t"},
+                },
+                "beta": {
+                    "url": url_b, "repos": ["org/beta"], "targets": {"org/beta": "beta-t"},
+                },
+            },
+        })
+        state_dir = tmp_path / "sub_state"
+        state_dir.mkdir()
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        monkeypatch.chdir(outside)
+        monkeypatch.delenv(HARNESS_ENV, raising=False)
+        parser = build_parser()
+        no_daemon = lambda *_a, **_kw: {"error": "no daemon"}  # noqa: E731
+
+        sub_args = parser.parse_args([
+            "subscribe", "--repo", "org/alpha", "--number", "42",
+            "--master-config", str(cfg_path), "--json",
+        ])
+        assert _cmd_subscribe(sub_args, no_daemon, lambda: state_dir) == 0
+        capsys.readouterr()
+
+        cancel_args = parser.parse_args([
+            "subscriptions", "cancel", "sub-alpha-99",
+            "--master-config", str(cfg_path), "--json",
+        ])
+        assert _cmd_cancel(cancel_args, no_daemon, lambda: state_dir) == 0
+        out = json.loads(capsys.readouterr().out)
+        assert out["ok"] is True
+        assert "/v1/subscriptions/retire" in alpha_ops
+        assert beta_ops == []
     finally:
         srv_a.shutdown()
         srv_a.server_close()

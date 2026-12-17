@@ -89,15 +89,31 @@ def _format_extra_options(tokens: Sequence[str], drop_indices: Collection[int]) 
     return (" " + " ".join(kept)) if kept else ""
 
 
-def _parser_value_options(parser: argparse.ArgumentParser | None) -> frozenset[str]:
+def _resolve_subparser(
+    parser: argparse.ArgumentParser | None, verb: str,
+) -> argparse.ArgumentParser | None:
     if parser is None:
+        return None
+    lookup = "wait" if verb == "watch" else verb
+    for act in getattr(parser, "_actions", ()):
+        choices = getattr(act, "choices", None)
+        if isinstance(choices, dict) and lookup in choices:
+            sub = choices[lookup]
+            if isinstance(sub, argparse.ArgumentParser):
+                return sub
+    return parser
+
+
+def _parser_value_options(
+    parser: argparse.ArgumentParser | None, *, verb: str = "",
+) -> frozenset[str]:
+    target = _resolve_subparser(parser, verb) if verb else parser
+    if target is None:
         return _VALUE_OPTIONS
-    extra = {
-        opt
-        for opt, action in getattr(parser, "_option_string_actions", {}).items()
-        if getattr(action, "nargs", None) != 0
-    }
-    return _VALUE_OPTIONS | extra
+    actions = getattr(target, "_option_string_actions", {})
+    takes_value = {opt for opt, act in actions.items() if getattr(act, "nargs", None) != 0}
+    zero_arg = {opt for opt, act in actions.items() if getattr(act, "nargs", None) == 0}
+    return (_VALUE_OPTIONS - zero_arg) | takes_value
 
 
 def build_migration_hint(
@@ -113,7 +129,7 @@ def build_migration_hint(
     cmd_prefix = _format_cmd_prefix(global_prefix)
     verb = tokens[0]
     tail_tokens = tokens[1:]
-    value_options = _parser_value_options(parser)
+    value_options = _parser_value_options(parser, verb=verb)
     positionals, seen_options = _extract_positionals(tail_tokens, value_options)
 
     # 1. `watch <number>` or `watch <owner/repo> <number>` -> `wait`
