@@ -485,23 +485,24 @@ def _observed_master_pids(
     from .single_instance import is_locked, read_holder_pid
     from .source_start import _path_name
 
+    active_run_dir = run_dir()
     directories: list[Path] = []
     seen_dirs: set[Path] = set()
-    for candidate in (run_dir(), root / "run"):
+    for candidate in (active_run_dir, root / "run"):
         key = _path_name(candidate.absolute())
         if key not in seen_dirs and candidate.is_dir():
             seen_dirs.add(key)
             directories.append(candidate)
 
     target_profile = _path_name(profile.absolute()) if profile is not None else None
+    target_status_path = (
+        _path_name(runtime_status_path(target_scope, directory=active_run_dir).absolute())
+        if target_scope is not None
+        else None
+    )
     instances: list[dict[str, str]] | None = None
     known: set[int] = set()
     for directory in directories:
-        target_name = (
-            runtime_status_path(target_scope, directory=directory).name
-            if target_scope is not None
-            else None
-        )
         for path in directory.glob("supervisor-*.status.json"):
             payload, error = read_status(path)
             if error or payload is None:
@@ -549,7 +550,7 @@ def _observed_master_pids(
                         isinstance(binding_path, str)
                         and Path(binding_path).is_absolute()
                         and _path_name(Path(binding_path).absolute()) == target_profile
-                        and (target_name is None or path.name != target_name)
+                        and (target_status_path is None or _path_name(path.absolute()) != target_status_path)
                     ):
                         raise RuntimeError(
                             "incumbent master supervisor already owns this profile on another scope; "
