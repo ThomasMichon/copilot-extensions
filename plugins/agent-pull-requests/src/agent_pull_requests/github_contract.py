@@ -24,6 +24,75 @@ WATCH_QUERY = (
     "} } }"
 )
 
+RICH_STATUS_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!) { "
+    "repository(owner: $owner, name: $name) { "
+    "pullRequest(number: $number) { "
+    "id number title url state isDraft isCrossRepository mergeable reviewDecision "
+    "headRefName baseRefName headRefOid updatedAt "
+    "headRepository { nameWithOwner } "
+    "author { login } "
+    "labels(first: 50) { nodes { name } } "
+    "} } }"
+)
+
+THREADS_QUERY = (
+    "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { "
+    "repository(owner: $owner, name: $name) { "
+    "pullRequest(number: $number) { "
+    "reviewThreads(first: 100, after: $cursor) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { "
+    "id isResolved isOutdated path line originalLine "
+    "comments(first: 50) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { id body createdAt updatedAt author { login } } "
+    "} } } } } }"
+)
+
+THREAD_COMMENTS_QUERY = (
+    "query($threadId: ID!, $cursor: String) { "
+    "node(id: $threadId) { "
+    "... on PullRequestReviewThread { "
+    "comments(first: 100, after: $cursor) { "
+    "pageInfo { hasNextPage endCursor } "
+    "nodes { id body createdAt updatedAt author { login } } "
+    "} } } }"
+)
+
+ENABLE_AUTO_MERGE_MUTATION = (
+    "mutation($prId: ID!, $method: PullRequestMergeMethod!, $expectedHeadOid: GitObjectID) { "
+    "enablePullRequestAutoMerge(input: {"
+    "pullRequestId: $prId, mergeMethod: $method, expectedHeadOid: $expectedHeadOid"
+    "}) { pullRequest { number autoMergeRequest { enabledAt mergeMethod } } } }"
+)
+
+MARK_READY_MUTATION = (
+    "mutation($prId: ID!) { "
+    "markPullRequestReadyForReview(input: {pullRequestId: $prId}) { "
+    "pullRequest { number isDraft } } }"
+)
+
+THREAD_OWNER_QUERY = (
+    "query($threadId: ID!) { "
+    "node(id: $threadId) { "
+    "... on PullRequestReviewThread { "
+    "id pullRequest { number repository { nameWithOwner } } "
+    "} } }"
+)
+
+RESOLVE_THREAD_MUTATION = (
+    "mutation($threadId: ID!) { "
+    "resolveReviewThread(input: {threadId: $threadId}) { "
+    "thread { id isResolved } } }"
+)
+
+UNRESOLVE_THREAD_MUTATION = (
+    "mutation($threadId: ID!) { "
+    "unresolveReviewThread(input: {threadId: $threadId}) { "
+    "thread { id isResolved } } }"
+)
+
 
 def parse_repo_slug(value: str) -> tuple[str, str]:
     owner, sep, name = value.partition("/")

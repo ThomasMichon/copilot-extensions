@@ -2366,18 +2366,47 @@ function Test-AccessDenied {
 
 function New-TaskSpec {
     # Single source of truth for the user-mode daemon task shape (both service
-    # and engine). AtLogon auto-run as the current user, no elevation, unlimited
-    # runtime, battery-safe, auto-restart, and start-when-available so a missed
-    # logon trigger still recovers.
+    # and engine). Defaults to AtLogon Interactive (no elevation); honors
+    # per-machine ~/.copilot-extensions/windows-task-policy.json when s4u is opted in.
     param([string]$LauncherPath)
+    $logonType = 'Interactive'
+    $idxPolicyPath = if ($env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY) {
+        $env:COPILOT_EXTENSIONS_WINDOWS_TASK_POLICY.Trim()
+    } elseif ($env:USERPROFILE) {
+        Join-Path (Join-Path $env:USERPROFILE '.copilot-extensions') 'windows-task-policy.json'
+    } else { '' }
+    if ($idxPolicyPath -and (Test-Path -LiteralPath $idxPolicyPath)) {
+        $ipItem = Get-Item -LiteralPath $idxPolicyPath -Force -ErrorAction Stop
+        if ($ipItem.PSIsContainer -or ($ipItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $ipItem.Length -gt 16384) {
+            throw 'Windows task policy must be a bounded ordinary file'
+        }
+        $ipDoc = [IO.File]::ReadAllText($ipItem.FullName) | ConvertFrom-Json -ErrorAction Stop
+        if ($ipDoc.schema -cne 'copilot-extensions.windows-task-policy' -or
+            $ipDoc.version -ne 1 -or
+            ($ipDoc.version -isnot [int] -and $ipDoc.version -isnot [long])) {
+            throw 'Unsupported windows-task-policy document'
+        }
+        $ipVal = ([string]$ipDoc.logon_type).Trim().ToLowerInvariant()
+        if ($ipVal -ceq 's4u') { $logonType = 'S4U' }
+        elseif ($ipVal -ceq 'interactive') { $logonType = 'Interactive' }
+        else { throw "Unsupported windows-task-policy logon_type: $($ipDoc.logon_type)" }
+    }
+    $user = [System.Security.Principal.WindowsIdentity]::GetCurrent().Name
+    if ($logonType -ceq 'S4U') {
+        $trigger = @((New-ScheduledTaskTrigger -AtStartup), (New-ScheduledTaskTrigger -AtLogOn))
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
+    } else {
+        $trigger = New-ScheduledTaskTrigger -AtLogOn
+        $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    }
     @{
         # Launch through conhost --headless so Windows Terminal / the DefTerm
         # handoff cannot surface the daemon as a visible window -- -WindowStyle
         # Hidden alone is ignored by DefTerm (proven pattern; see agent-bridge).
         Action    = New-ScheduledTaskAction -Execute 'conhost.exe' -Argument "--headless powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$LauncherPath`""
-        Trigger   = New-ScheduledTaskTrigger -AtLogOn
+        Trigger   = $trigger
         Settings  = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-        Principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Limited
+        Principal = $principal
     }
 }
 
