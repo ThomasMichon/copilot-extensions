@@ -167,9 +167,14 @@ rather than retired legacy roots, and scopes commands cleanly by command class:
   targets against its own root and group execution by backing vault so each
   distinct store unlocks at most once.
 - **Single-entry commands** (entry reads and mutations, excluding the aggregate
-  fleet/cache operations above) require one unambiguous vault context and fail
-  closed when invoked outside a repository with multiple opted-in repositories
-  unless an explicit project, wrapper, or vault selector disambiguates it.
+  fleet/cache operations above) require one unambiguous vault context: explicit
+  project, wrapper, or vault selector first; then current repository context;
+  then a unique opted-in registered repository; then a configured machine
+  default vault (allowing machine-hoisted MCP definitions and other
+  repository-independent callers to invoke bare `agent-vault` against the
+  machine's default store). When none of those uniquely resolves a backing
+  vault across multiple opted-in repositories, single-entry commands fail
+  closed rather than guessing.
 
 ## Behaviors
 
