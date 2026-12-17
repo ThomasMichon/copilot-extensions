@@ -105,6 +105,17 @@ the Manager replaces its process with the interactive SSH client rather than
 retaining a Python parent for the session's lifetime. Windows retains its
 foreground child/wait behavior. Target-side launch admission remains unchanged.
 
+## Worktree steering cards
+
+When the configured Agent Dispatch coordinator supports worktree steering,
+the Picker marks pending cards with `[STEER]`. Press **Shift+S** on a marked
+row (or select **Steer card** in its Actions menu), and use **Shift+F** to
+filter the list to pending cards. **Ctrl+S** submits the answer; **Save
+Draft** shares a draft with the coordinator, and **Esc** defers with a
+draft kept in the current Picker session. If a card changes or its status
+can't be verified, reopen it before sending. A recorded reply does not by
+itself confirm that the agent woke or consumed it.
+
 ## Prepared application installation
 
 To see why a target does or does not need Fleet Manager, run this with
