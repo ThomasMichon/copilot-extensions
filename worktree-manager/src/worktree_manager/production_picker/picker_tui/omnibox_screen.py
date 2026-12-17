@@ -18,13 +18,14 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from rich.text import Text
-from textual.app import ComposeResult
-from textual.binding import Binding
-from textual.containers import Horizontal, Vertical
-from textual.events import Key
-from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Select, Static
+from textual.app import ComposeResult  # type: ignore[import-not-found]
+from textual.binding import Binding  # type: ignore[import-not-found]
+from textual.containers import Horizontal, Vertical  # type: ignore[import-not-found]
+from textual.events import Key  # type: ignore[import-not-found]
+from textual.screen import ModalScreen  # type: ignore[import-not-found]
+from textual.widgets import Button, Input, Select, Static  # type: ignore[import-not-found]
 
+from .inbox import Inbox, InboxUpdated
 from .omnibox_client import (
     OmniboxOutcome,
     OmniboxResult,
@@ -95,6 +96,10 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
         self._selected_outcome: OmniboxOutcome = "steward-answer"
         self._selected_target_id: str | None = None
         self._disambiguation_resolved = True
+        self.inbox: Inbox = Inbox(self)
+
+    def on_inbox_updated(self, _event: InboxUpdated) -> None:
+        self.inbox.drain_apply()
 
     def compose(self) -> ComposeResult:
         with Vertical(id="omnibox-frame"):
@@ -260,13 +265,10 @@ class OmniboxScreen(ModalScreen[OmniboxResult | None]):  # type: ignore[misc]
                     stale = job_seq != self._request_seq
                 if stale or not self.is_mounted or not app.is_running:
                     continue
-                try:
-                    app.call_from_thread(self._apply_verdict, job_seq, job_prompt, verdict)
-                except RuntimeError:
-                    with self._worker_lock:
-                        self._worker_active = False
-                        self._pending_job = None
-                    return
+                self.inbox.post(
+                    "omnibox_verdict",
+                    lambda s=job_seq, p=job_prompt, v=verdict: self._apply_verdict(s, p, v),
+                )
 
         thread = threading.Thread(target=_worker, name="wm-omnibox-route", daemon=True)
         thread.start()

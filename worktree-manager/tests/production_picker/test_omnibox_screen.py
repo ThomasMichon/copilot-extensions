@@ -14,8 +14,8 @@ import pytest
 
 pytest.importorskip("textual", reason="textual not installed (optional TUI dep)")
 
-from textual.app import App  # noqa: E402
-from textual.widgets import Button, Input, Select, Static  # noqa: E402
+from textual.app import App  # type: ignore[import-not-found]  # noqa: E402
+from textual.widgets import Button, Input, Select, Static  # type: ignore[import-not-found]  # noqa: E402
 
 from worktree_manager.production_picker.picker_tui import omnibox_client as oc  # noqa: E402
 from worktree_manager.production_picker.picker_tui.engine import (  # noqa: E402
@@ -444,7 +444,7 @@ def test_omnibox_invalidation_disambig_guard_offline_route_coalescing_and_picker
             def is_local(self, _m: str, _e: str) -> bool:
                 return True
 
-        app = PickerApp(_FakeSource(), live=False, mock_mode=True)  # type: ignore[no-untyped-call]
+        app = PickerApp(_FakeSource(), live=False, mock_mode=True)
         async with app.run_test() as pilot:
             await pilot.pause()
             picker = app.query_one(PickerScreen)
@@ -467,30 +467,196 @@ def test_omnibox_invalidation_disambig_guard_offline_route_coalescing_and_picker
         assert app.result["worktree_id"] == "demo-wt-1234"
         assert app.result["options"]["seed_prompt"] == "Check demo"
 
-        # 5b. PickerApp create-worktree + queue-task dispatch callbacks
-        queued: list[str] = []
+        # 5b. PickerApp create-worktree (with is_local), queue-task (bg + dedup_key),
+        #     admission checks, review-mode refusal, and steward fallback without exit.
+        queued_calls: list[tuple[str, str, str]] = []
+        queue_entered = threading.Event()
+        queue_release = threading.Event()
+        should_fail = [True]
 
-        def _fake_queue(prompt_text: str) -> dict[str, str]:
-            queued.append(prompt_text)
+        def _fake_queue(
+            prompt_text: str, *, repo: str, dedup_key: str | None = None
+        ) -> dict[str, str]:
+            queued_calls.append((prompt_text, repo, dedup_key or ""))
+            queue_entered.set()
+            queue_release.wait(timeout=2.0)
+            if should_fail[0]:
+                raise TimeoutError("coordinator timed out")
             return {"id": "task-99"}
 
-        app_create = PickerApp(  # type: ignore[no-untyped-call]
-            _FakeSource(), live=False, mock_mode=True
-        )
-        async with app_create.run_test() as pilot:
+        app_ops = PickerApp(_FakeSource(), live=False, mock_mode=True)
+        async with app_ops.run_test() as pilot:
             await pilot.pause()
-            picker = app_create.query_one(PickerScreen)
+            picker = app_ops.query_one(PickerScreen)
+            picker._omnibox_repo = "demo-repo"
+            picker.data = [
+                *_FakeSource().load(),
+                {
+                    "raw": {"id": "ro-wt-7777", "status": "active", "title": "ReadOnly"},
+                    "id4": "7777",
+                    "machine": "Local",
+                    "env": "WSL",
+                    "title": "ReadOnly",
+                    "mux_live": False,
+                    "source_kind": "provider-readonly",
+                },
+                {
+                    "raw": {"id": "child-wt-8888", "status": "active", "title": "ManagedChild"},
+                    "id4": "8888",
+                    "machine": "Local",
+                    "env": "WSL",
+                    "title": "ManagedChild",
+                    "mux_live": False,
+                    "managed_child": True,
+                    "source_kind": "machine-ssh",
+                },
+            ]
+
+            # Admission checks refuse read-only and stopped managed-child rows
+            picker._handle_omnibox_result(
+                OmniboxResult("route-existing", "Hi", "ro-wt-7777", None)
+            )
+            picker._handle_omnibox_result(
+                OmniboxResult("route-existing", "Hi", "child-wt-8888", None)
+            )
+            assert app_ops.result is None
+
+            # Steward without loaded steward retains prompt and does NOT exit
+            picker._handle_omnibox_result(
+                OmniboxResult("steward-answer", "What is the fleet status?", None, None)
+            )
+            assert app_ops.result is None
+            assert getattr(picker, "_omnibox_last_prompt", "") == "What is the fleet status?"
+
+            # Queue runs in background (UI remains responsive) and retains dedup_key on retry
             picker._handle_omnibox_result(
                 OmniboxResult("queue-task", "Nightly audit", None, None),
                 queue_fn=_fake_queue,
             )
-            assert queued == ["Nightly audit"]
+            assert await asyncio.to_thread(queue_entered.wait, 2.0)
+            await pilot.pause()  # proves event loop is responsive while blocked
+            queue_release.set()
+            for _ in range(30):
+                if getattr(picker, "_omnibox_last_prompt", "") == "Nightly audit":
+                    break
+                await asyncio.sleep(0.02)
+            assert len(queued_calls) == 1
+            first_dedup = queued_calls[0][2]
+            assert first_dedup != ""
+            assert queued_calls[0][1] == "demo-repo"
+
+            # Retry reuses the exact same dedup_key and clears it on success
+            should_fail[0] = False
             picker._handle_omnibox_result(
-                OmniboxResult("create-worktree", "Spin up telemetry worker", None, None)
+                OmniboxResult("queue-task", "Nightly audit", None, None),
+                queue_fn=_fake_queue,
+            )
+            for _ in range(30):
+                if len(queued_calls) >= 2 and getattr(picker, "_omnibox_last_prompt", "") == "":
+                    break
+                await asyncio.sleep(0.02)
+            assert len(queued_calls) == 2
+            assert queued_calls[1][2] == first_dedup
+
+            # Create-worktree resolves is_local=False for a remote machine target
+            picker.src.is_local = lambda _m, _e: False
+            picker._handle_omnibox_result(
+                OmniboxResult("create-worktree", "Spin up remote worker", None, None)
             )
             await pilot.pause()
-        assert isinstance(app_create.result, dict)
-        assert app_create.result["action"] == "new"
-        assert app_create.result["options"]["seed_prompt"] == "Spin up telemetry worker"
+        assert isinstance(app_ops.result, dict)
+        assert app_ops.result["action"] == "new"
+        assert app_ops.result["is_local"] is False
+        assert app_ops.result["options"]["seed_prompt"] == "Spin up remote worker"
 
     asyncio.run(_run())
+
+
+def test_dispatch_endpoint_discovery_repo_lane_and_review_mode_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from worktree_manager import picker_review
+
+    monkeypatch.delenv("AGENT_DISPATCH_URL", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_TOKEN", raising=False)
+    monkeypatch.delenv("AGENT_DISPATCH_ENDPOINT", raising=False)
+
+    # 1. Dispatch active.json (active.port) + auth.yaml discovery
+    disp_dir = tmp_path / "dispatch-active"
+    disp_dir.mkdir()
+    (disp_dir / "active.json").write_text(
+        json.dumps({"active": {"port": 19847}}), encoding="utf-8"
+    )
+    (disp_dir / "auth.yaml").write_text("token: 'disp-tok'\n", encoding="utf-8")
+    durl, dtok = oc.resolve_dispatch_endpoint(config_dir=disp_dir)
+    assert durl == "http://127.0.0.1:19847"
+    assert dtok == "disp-tok"
+
+    # 2. Dispatch endpoint.json fallback
+    ep_dir = tmp_path / "dispatch-ep"
+    ep_dir.mkdir()
+    (ep_dir / "endpoint.json").write_text(
+        json.dumps({"host": "127.0.0.1", "port": 19848}), encoding="utf-8"
+    )
+    (ep_dir / "token").write_text("file-tok\n", encoding="utf-8")
+    durl2, dtok2 = oc.resolve_dispatch_endpoint(config_dir=ep_dir)
+    assert durl2 == "http://127.0.0.1:19848"
+    assert dtok2 == "file-tok"
+
+    # 3. queue_dispatch_task rejects missing repo lane and sends repo + dedup_key
+    with pytest.raises(ValueError, match="repo"):
+        oc.queue_dispatch_task("Need repo", repo="", dispatch_url=durl, dispatch_token=dtok)
+
+    posted: list[dict[str, Any]] = []
+
+    class _FakeDispResp:
+        def __enter__(self) -> _FakeDispResp:
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def read(self) -> bytes:
+            return json.dumps({"id": "task-77", "status": "queued"}).encode("utf-8")
+
+    def _capture_post(req: urllib.request.Request, **_kw: Any) -> _FakeDispResp:
+        raw = req.data or b"{}"
+        assert isinstance(raw, bytes)
+        posted.append(json.loads(raw.decode("utf-8")))
+        return _FakeDispResp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _capture_post)
+    res = oc.queue_dispatch_task(
+        "Check logs",
+        repo="my-repo",
+        dedup_key="dk-123",
+        dispatch_url=durl,
+        dispatch_token=dtok,
+    )
+    assert res["id"] == "task-77"
+    assert posted[0]["repo"] == "my-repo"
+    assert posted[0]["dedup_key"] == "dk-123"
+
+    # 4. Read-only review mode refuses Queue before queue_fn is ever invoked
+    from worktree_manager.production_picker.picker_tui.omnibox_dispatch import (
+        PickerScreenOmniboxMixin,
+    )
+
+    called: list[bool] = []
+    notices: list[str] = []
+
+    class _DummyPicker(PickerScreenOmniboxMixin):
+        _omnibox_repo = "my-repo"
+
+        def notify(self, msg: str, **_kw: Any) -> None:
+            notices.append(msg)
+
+    monkeypatch.setattr(picker_review, "refuse", lambda _p: True)
+    dummy = _DummyPicker()
+    dummy._handle_omnibox_result(
+        OmniboxResult("queue-task", "Should not run", None, None),
+        queue_fn=lambda *_a, **_kw: (called.append(True) or {"id": "nope"}),  # type: ignore[func-returns-value]
+    )
+    assert called == []
+    assert len(notices) == 1

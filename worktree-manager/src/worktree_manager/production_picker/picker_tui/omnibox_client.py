@@ -254,36 +254,120 @@ def route_prompt(
     return parse_verdict(parsed)
 
 
+def resolve_dispatch_endpoint(config_dir: Path | None = None) -> tuple[str, str]:
+    """Resolve ``(dispatch_url, bearer_token)`` via env, active.json, or endpoint.json.
+
+    Mirrors ``agent_dispatch.config.client_url()`` discovery order without
+    importing the sibling plugin:
+      1. ``AGENT_DISPATCH_URL`` env override
+      2. Active zdd routing table (``active.json`` -> ``active.port``)
+      3. ``AGENT_DISPATCH_ENDPOINT`` / ``endpoint.json`` rendezvous file
+      4. Legacy fallback ``http://127.0.0.1:9847``
+    """
+    env_url = (os.environ.get("AGENT_DISPATCH_URL") or "").strip().rstrip("/")
+    env_token = (os.environ.get("AGENT_DISPATCH_TOKEN") or "").strip()
+
+    base_dir = config_dir or (Path.home() / ".agent-dispatch")
+    url = env_url
+    token = env_token
+
+    if not url:
+        active_file = base_dir / "active.json"
+        try:
+            active_doc = json.loads(active_file.read_text(encoding="utf-8"))
+            if isinstance(active_doc, Mapping):
+                active_node = active_doc.get("active")
+                port = active_node.get("port") if isinstance(active_node, Mapping) else None
+                if isinstance(port, int) and 1 <= port <= 65535:
+                    url = f"http://127.0.0.1:{port}"
+        except (OSError, ValueError):
+            pass
+
+    if not url:
+        ep_env = (os.environ.get("AGENT_DISPATCH_ENDPOINT") or "").strip()
+        ep_file = Path(ep_env) if ep_env else (base_dir / "endpoint.json")
+        try:
+            ep_doc = json.loads(ep_file.read_text(encoding="utf-8"))
+            if isinstance(ep_doc, Mapping):
+                raw_url = ep_doc.get("url")
+                port = ep_doc.get("port")
+                host = str(ep_doc.get("host") or "127.0.0.1")
+                if isinstance(raw_url, str) and raw_url.strip():
+                    url = raw_url.strip().rstrip("/")
+                elif isinstance(port, int) and 1 <= port <= 65535:
+                    url = f"http://{host}:{port}"
+        except (OSError, ValueError):
+            pass
+
+    if not url:
+        url = "http://127.0.0.1:9847"
+
+    if not token:
+        for fname in ("token", "auth.yaml"):
+            fpath = base_dir / fname
+            try:
+                text = fpath.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            if fname == "token":
+                val = text.strip()
+                if val:
+                    token = val
+                    break
+            else:
+                for line in text.splitlines():
+                    stripped = line.strip()
+                    if stripped.startswith("token:"):
+                        val = stripped.split(":", 1)[1].strip().strip("'\"")
+                        if val:
+                            token = val
+                            break
+                if token:
+                    break
+
+    return url, token
+
+
 def queue_dispatch_task(
     prompt: str,
     *,
+    repo: str,
     title: str | None = None,
+    dedup_key: str | None = None,
     dispatch_url: str | None = None,
     dispatch_token: str | None = None,
     timeout_s: float = 10.0,
 ) -> dict[str, Any]:
-    """Queue a durable task on the local agent-dispatch coordinator (Outcome 4)."""
-    url = (
-        dispatch_url
-        if dispatch_url is not None
-        else (os.environ.get("AGENT_DISPATCH_URL") or "http://127.0.0.1:9847")
-    ).strip().rstrip("/")
-    token = (
-        dispatch_token
-        if dispatch_token is not None
-        else (os.environ.get("AGENT_DISPATCH_TOKEN") or "")
-    ).strip()
+    """Queue a durable task on the local agent-dispatch coordinator (Outcome 4).
+
+    Requires a non-empty ``repo`` lane matching ``QueueStorageMixin.create()``
+    and supports ``dedup_key`` so retries after uncertain timeouts do not create
+    duplicate tasks.
+    """
+    clean_repo = repo.strip()
+    if not clean_repo:
+        raise ValueError("repository lane (repo) is required to queue a dispatch task")
+
+    if dispatch_url is None or dispatch_token is None:
+        resolved_url, resolved_token = resolve_dispatch_endpoint()
+        url = (dispatch_url if dispatch_url is not None else resolved_url).strip().rstrip("/")
+        token = (dispatch_token if dispatch_token is not None else resolved_token).strip()
+    else:
+        url = dispatch_url.strip().rstrip("/")
+        token = dispatch_token.strip()
     if not url:
         raise RuntimeError("agent-dispatch coordinator URL is not configured")
 
     clean_title = (title or prompt.splitlines()[0]).strip()[:200]
-    body = json.dumps(
-        {
-            "title": clean_title,
-            "prompt": prompt,
-            "source": "worktree-manager:omnibox",
-        }
-    ).encode("utf-8")
+    payload: dict[str, Any] = {
+        "title": clean_title,
+        "repo": clean_repo,
+        "prompt": prompt,
+        "source": "worktree-manager:omnibox",
+    }
+    if dedup_key and dedup_key.strip():
+        payload["dedup_key"] = dedup_key.strip()
+    body = json.dumps(payload).encode("utf-8")
     headers: dict[str, str] = {"Content-Type": "application/json"}
     if token:
         scheme = "Bear" + "er "
