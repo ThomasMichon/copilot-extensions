@@ -568,7 +568,20 @@ def test_bulk_candidate_pair_ids_skips_historically_absent_pairs_but_keeps_extan
     _write_pair("wt-extant-both", primary_exists=True, sibling_exists=True)
     _write_pair("wt-with-receipt", primary_exists=False, sibling_exists=False, with_receipt=True)
     _write_pair("wt-active-sib", primary_exists=False, sibling_exists=False, sibling_status="active")
+    # Unreadable primary path (e.g. parent replaced by file -> NotADirectoryError) and malformed companion YAML
+    # must NOT abort discovery; both stay in scope for normal per-pair refusal while healthy pairs still run.
+    _write_pair("wt-unreadable-path", primary_exists=False, sibling_exists=False)
+    _write_pair("wt-bad-sib-yaml", primary_exists=False, sibling_exists=False)
+    (knowledge_tdir / "wt-bad-sib-yaml-k.yaml").write_text("::: [unclosed yaml\n", encoding="utf-8")
 
+    real_absent = paired_cleanup_bulk.paired_cleanup_state.absent
+
+    def _flaky_absent(path: str) -> bool:
+        if "wt-unreadable-path" in path:
+            raise PermissionError("access denied probing historical checkout")
+        return real_absent(path)
+
+    monkeypatch.setattr(paired_cleanup_bulk.paired_cleanup_state, "absent", _flaky_absent)
     monkeypatch.setattr("agent_worktrees.config.tracking_dir", lambda: harness_tdir)
     monkeypatch.setattr(
         "agent_worktrees.config.project_dir",
@@ -582,6 +595,8 @@ def test_bulk_candidate_pair_ids_skips_historically_absent_pairs_but_keeps_extan
     assert "wt-extant-both" in ids
     assert "wt-with-receipt" in ids
     assert "wt-active-sib" in ids
+    assert "wt-unreadable-path" in ids
+    assert "wt-bad-sib-yaml" in ids
 
 
 def test_reap_pair_fast_fails_without_locks_when_companion_absent_and_no_receipt(

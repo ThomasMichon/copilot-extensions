@@ -41,38 +41,40 @@ def _is_historically_absent_pair(
     Bulk ``cleanup --clean --paired`` should not re-scan hundreds of already-gone
     pre-receipt finalized records on every pass. Any pair with an extant harness
     checkout, an extant (orphaned) companion checkout, a journal/completed receipt,
-    an unfinalized companion, or a missing companion registry stays in scope.
+    an unfinalized companion, a missing companion registry, or an unreadable
+    path/record stays in scope so ``reap_pair`` reports its per-pair refusal
+    without aborting healthy pairs.
     """
     if rec.status != "finalized":
         return False
-    if not rec.worktree_path or not paired_cleanup_state.absent(rec.worktree_path):
-        return False
-    receipt = tdir / f"{rec.worktree_id}.paired-cleanup.json"
-    if receipt.exists() or receipt.is_symlink():
-        return False
-    ref = rec.pair_claim_ref
-    if ref is None or not ref.is_qualified or not ref.project:
-        return False
-    comp_dir = companion_dirs.get(ref.project)
-    if comp_dir is None:
-        comp_dir = cfg.project_dir(ref.project) / "worktrees"
-        companion_dirs[ref.project] = comp_dir
-    if not comp_dir.is_dir():
-        return False
-    sibling_yaml = comp_dir / f"{ref.worktree_id}.yaml"
-    if sibling_yaml.is_symlink():
-        return False
-    if not sibling_yaml.exists():
-        return True
     try:
+        if not rec.worktree_path or not paired_cleanup_state.absent(rec.worktree_path):
+            return False
+        receipt = tdir / f"{rec.worktree_id}.paired-cleanup.json"
+        if receipt.exists() or receipt.is_symlink():
+            return False
+        ref = rec.pair_claim_ref
+        if ref is None or not ref.is_qualified or not ref.project:
+            return False
+        comp_dir = companion_dirs.get(ref.project)
+        if comp_dir is None:
+            comp_dir = cfg.project_dir(ref.project) / "worktrees"
+            companion_dirs[ref.project] = comp_dir
+        if not comp_dir.is_dir():
+            return False
+        sibling_yaml = comp_dir / f"{ref.worktree_id}.yaml"
+        if sibling_yaml.is_symlink():
+            return False
+        if not sibling_yaml.exists():
+            return True
         sibling = tracking.load_record(sibling_yaml)
-    except (OSError, ValueError):
+        return (
+            sibling.status in {"finalized", "archived"}
+            and bool(sibling.worktree_path)
+            and paired_cleanup_state.absent(sibling.worktree_path)
+        )
+    except (OSError, ValueError, TypeError, AttributeError):
         return False
-    return (
-        sibling.status in {"finalized", "archived"}
-        and bool(sibling.worktree_path)
-        and paired_cleanup_state.absent(sibling.worktree_path)
-    )
 
 
 def _candidate_pair_ids() -> list[str]:
