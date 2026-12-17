@@ -70,10 +70,10 @@ def test_read_session_transcript_tail_and_cli(
     tailed = sessions.read_session_transcript(session_id, tail=3)
     assert tailed == full[-3:]
 
-    from types import SimpleNamespace
+    import argparse
 
     rc = session_tracking_cli.cmd_session_transcript(
-        SimpleNamespace(session_id=session_id, tail=2, json=True)
+        argparse.Namespace(session_id=session_id, tail=2, json=True)
     )
     assert rc == 0
     payload = json.loads(capfd.readouterr().out)
@@ -84,6 +84,6 @@ def test_read_session_transcript_tail_and_cli(
     ]
 
     rc_bad = session_tracking_cli.cmd_session_transcript(
-        SimpleNamespace(session_id=session_id, tail=0, json=True)
+        argparse.Namespace(session_id=session_id, tail=0, json=True)
     )
     assert rc_bad != 0

@@ -63,7 +63,6 @@ def _build_worktree_transcript_app(wt_id: str) -> FastAPI:
             )
         ]
     }
-    cache._last_crawl = 1e18
 
     class _FakeResolver:
         def __init__(self) -> None:

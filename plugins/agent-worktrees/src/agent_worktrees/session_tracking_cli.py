@@ -7,32 +7,33 @@ import dataclasses
 import re
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import config as cfg, output, sessions, tracking, worktree_identity, retained_record_writer
 
 
-def _core():
+def _core() -> Any:
     """Lazily resolve ``agent_worktrees.__main__`` -- see ``pr_cli._core``."""
     from . import __main__ as core
 
     return core
 
 
-def _core_helper(name: str, local):
+def _core_helper(name: str, local: Any) -> Any:
     candidate = vars(_core()).get(name)
     if callable(candidate) and candidate is not local:
         return candidate
     return local
 
 
-def add_head_parser(sub) -> None:
+def add_head_parser(sub: Any) -> None:
     sp = sub.add_parser("head-session", help="Show a worktree's asserted head (current) session + state (JSON)")
     sp.add_argument("--worktree", "--worktree-id", dest="worktree_id", required=True,
                     help="Worktree ID (full or 4-char suffix)")
     sp.add_argument("--json", action="store_true", help="Emit JSON (default; accepted for caller compatibility)")
 
 
-def add_parsers(sub) -> None:
+def add_parsers(sub: Any) -> None:
     """Register parser wiring for cross-project session-tracking commands."""
     from . import terminal_conclusion
 
@@ -181,7 +182,7 @@ def add_parsers(sub) -> None:
     )
     sp.add_argument(
         "--policy",
-        choices=terminal_conclusion.CONCLUSION_POLICIES,
+        choices=getattr(terminal_conclusion, "CONCLUSION_POLICIES"),
         required=True,
         help="Explicit discard policy authorizing generated checkout reconciliation",
     )
@@ -313,10 +314,10 @@ def cmd_list_sessions(args: argparse.Namespace) -> int:
         if not records:
             return output._json_error(f"No worktree found: {wt_id}")
 
-    by_session: dict[str, dict] = {}
+    by_session: dict[str, dict[str, Any]] = {}
     head_session: str | None = None
     head_revision = 0
-    handoffs: list[dict] = []
+    handoffs: list[dict[str, Any]] = []
     controller_revision = 0
     controllers: list[dict[str, object]] = []
     controller_findings: list[dict[str, object]] = []
@@ -613,7 +614,7 @@ def cmd_worktree_status_bundle(args: argparse.Namespace) -> int:
     # escape the selected project's tracking directory either.
     fallback = worktree_status_daemon.validated_refresh(core._worktree_status_compute)
 
-    def _fallback() -> dict:
+    def _fallback() -> dict[str, Any]:
         return fallback(project, worktree_id)
 
     from . import status_monitor_runtime
@@ -646,7 +647,7 @@ def cmd_worktree_status_bundle(args: argparse.Namespace) -> int:
     return 0
 
 
-def _dispatch_session_lifecycle(verb: str, verb_args: dict):
+def _dispatch_session_lifecycle(verb: str, verb_args: dict[str, Any]) -> Any:
     """Dispatch one of the session-lifecycle verbs (``session_conclude``/
     ``session_link_succession``, see ``tracking_session_lifecycle_write.py``)
     through the daemon's write path when reachable, falling back to the
