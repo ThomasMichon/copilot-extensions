@@ -1,0 +1,70 @@
+# Podman/Buildah OCI Containerfile for agent-dispatch-service.
+# Build from repository root:
+#   podman build --format oci -f services/dispatch/Containerfile \
+#       --build-arg PYTHON_BASE=<immutable-image@sha256:...> .
+
+ARG PYTHON_BASE
+ARG UV_BASE=ghcr.io/astral-sh/uv:0.11.7
+FROM ${UV_BASE} AS uv
+
+FROM ${PYTHON_BASE} AS builder
+ARG PYTHON_BASE
+ARG PYTHON_INDEX_URL=https://pypi.org/simple/
+ENV PIP_INDEX_URL=${PYTHON_INDEX_URL} \
+    UV_DEFAULT_INDEX=${PYTHON_INDEX_URL}
+
+RUN python -I -c "import os,re; v=os.environ['PYTHON_BASE']; assert re.fullmatch(r'[^@]+@sha256:[0-9a-f]{64}', v) and not v.endswith(':' + '0'*64)"
+COPY --from=uv /uv /usr/local/bin/uv
+RUN ! command -v cc && ! command -v gcc
+
+WORKDIR /src
+COPY libs/zdd libs/zdd
+COPY libs/agent-procutil libs/agent-procutil
+COPY libs/dropin-registry libs/dropin-registry
+COPY libs/plugin-activation libs/plugin-activation
+COPY libs/plugin-resolve libs/plugin-resolve
+COPY libs/single-instance-lease libs/single-instance-lease
+COPY plugins/agent-dispatch plugins/agent-dispatch
+COPY services/dispatch services/dispatch
+
+RUN uv build --no-cache --exclude-newer "7 days" --wheel --out-dir /wheels /src/libs/agent-procutil \
+    && uv venv /opt/venv \
+    && uv pip install --no-editable --python /opt/venv/bin/python \
+         /wheels/agent_procutil-*.whl /src/plugins/agent-dispatch /src/services/dispatch
+
+FROM ${PYTHON_BASE}
+ARG SOURCE_COMMIT=unknown
+
+LABEL org.opencontainers.image.title="agent-dispatch-service" \
+      org.opencontainers.image.revision="${SOURCE_COMMIT}" \
+      dev.copilot-extensions.service.id="agent-dispatch-service" \
+      dev.copilot-extensions.service.contract="copilot-extensions.service-contract/v1"
+
+COPY --from=builder /opt/venv /opt/venv
+
+RUN set -eu; \
+    groupadd --gid 65532 dispatch; \
+    useradd --uid 65532 --gid 65532 --home-dir /state \
+        --no-create-home --shell /usr/sbin/nologin dispatch; \
+    mkdir -p /config; \
+    install -d -m 700 -o 65532 -g 65532 /state
+
+ENV PATH="/opt/venv/bin:${PATH}" \
+    HOME=/state \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    AGENT_DISPATCH_PORT=8788 \
+    AGENT_DISPATCH_INSTALL_DIR=/state \
+    AGENT_DISPATCH_SELF_UPDATE=0
+
+USER 65532:65532
+WORKDIR /state
+VOLUME ["/state"]
+EXPOSE 8788
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["python", "-I", "-c", "import os,urllib.request; r=urllib.request.urlopen(f'http://127.0.0.1:{os.environ.get(\"AGENT_DISPATCH_PORT\", \"8788\")}/health', timeout=2); assert r.status == 200"]
+
+ENTRYPOINT ["python", "-I", "-m", "agent_dispatch"]
+CMD ["serve", "--port", "8788"]

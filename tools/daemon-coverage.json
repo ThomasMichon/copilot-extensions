@@ -318,13 +318,28 @@
     "r:fleet-manager/containers/gateway/Dockerfile": [
       "fm:gateway_service_server.py::serve"
     ],
+    "r:fleet-manager/containers/gateway/Containerfile": [
+      "fm:gateway_service_server.py::serve"
+    ],
     "r:services/dispatch/Dockerfile": [
+      "d:coordinator_cli.py::_cmd_serve"
+    ],
+    "r:services/dispatch/Containerfile": [
       "d:coordinator_cli.py::_cmd_serve"
     ],
     "r:services/pr/container/Dockerfile": [
       "sp:hosting.py::_run_service"
     ],
+    "r:services/pr/Containerfile": [
+      "sp:hosting.py::_run_service"
+    ],
+    "r:services/index/Containerfile": [
+      "si:__main__.py::_serve"
+    ],
     "r:services/chat/container/Dockerfile": [
+      "sc:hosting.py::_run"
+    ],
+    "r:services/chat/Containerfile": [
       "sc:hosting.py::_run"
     ],
     "r:plugins/agent-bridge/Dockerfile.hub": [
@@ -334,6 +349,9 @@
       "b:federation_hub_app.py::run_hub_server"
     ],
     "r:services/ssh/container/Dockerfile": [
+      "ss:__main__.py::_foreground"
+    ],
+    "r:services/ssh/Containerfile": [
       "ss:__main__.py::_foreground"
     ],
     "sp:http_master.py": [
@@ -457,11 +475,23 @@
       "fm:gateway_service_server.py::serve::run_app": 1,
       "r:fleet-manager/containers/gateway/Dockerfile::<script>::ENTRYPOINT": 1,
       "r:fleet-manager/containers/gateway/Dockerfile::<script>::CMD": 1,
+      "r:fleet-manager/containers/gateway/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:fleet-manager/containers/gateway/Containerfile::<script>::CMD": 1,
       "r:services/dispatch/Dockerfile::<script>::ENTRYPOINT": 1,
+      "r:services/dispatch/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:services/dispatch/Containerfile::<script>::CMD": 1,
       "r:services/pr/container/Dockerfile::<script>::ENTRYPOINT": 1,
       "r:services/pr/container/Dockerfile::<script>::CMD": 1,
+      "r:services/pr/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:services/pr/Containerfile::<script>::CMD": 1,
+      "r:services/index/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:services/index/Containerfile::<script>::CMD": 1,
       "r:services/chat/container/Dockerfile::<script>::ENTRYPOINT": 1,
       "r:services/chat/container/Dockerfile::<script>::CMD": 1,
+      "r:services/chat/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:services/chat/Containerfile::<script>::CMD": 1,
+      "r:services/ssh/Containerfile::<script>::ENTRYPOINT": 1,
+      "r:services/ssh/Containerfile::<script>::CMD": 1,
       "r:plugins/agent-bridge/Dockerfile.hub::<script>::ENTRYPOINT": 1,
       "sp:http_master.py::HttpMasterServer.serve_forever::serve_forever": 1,
       "sp:http_master.py::run_command::serve_forever": 1
@@ -565,6 +595,12 @@
       "r:worktree-manager/bin/pane-wrapper.ps1::<script>::Start-Process": 1,
       "r:services/pr/container/Dockerfile::<script>::HEALTHCHECK": 1,
       "r:services/chat/container/Dockerfile::<script>::HEALTHCHECK": 1,
+      "r:fleet-manager/containers/gateway/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:services/dispatch/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:services/pr/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:services/index/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:services/chat/Containerfile::<script>::HEALTHCHECK": 1,
+      "r:services/ssh/Containerfile::<script>::HEALTHCHECK": 1,
       "r:plugins/agent-bridge/Dockerfile.hub::<script>::HEALTHCHECK": 1,
       "r:plugins/agent-conduct-guidance/skills/requesting-windows-elevation/scripts/elevation-worker.ps1::<script>::Start-Process": 1,
       "t:clean-room/scenarios/plugin-process-hygiene-convergence/fixtures/plugin_process_hygiene_convergence.py::_spawn::Popen": 1

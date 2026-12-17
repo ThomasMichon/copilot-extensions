@@ -1,0 +1,634 @@
+"""Contracts, adapter protocols, durable state/checkpoint models, and admission helpers."""
+
+from __future__ import annotations
+
+import copy
+import json
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Protocol
+
+from .admission_policy import AdmissionDecision, AdmissionItem, evaluate_admission
+from .planning import MAX_BYTES, PlanError, canonical, decode, digest, record
+from .reconciler_approvals import (
+    EXPLICIT_APPROVALS_SCHEMA,
+    EXPLICIT_APPROVALS_VERSION,
+    ROLLBACK_APPROVAL_SCHEMA,
+    ROLLBACK_APPROVAL_VERSION,
+    verify_signed_approval,
+)
+
+RECONCILE_REPORT_SCHEMA = "fleet-manager.reconcile-report"
+RECONCILE_REPORT_VERSION = 1
+RECONCILE_STATE_SCHEMA = "fleet-manager.reconcile-state"
+RECONCILE_STATE_VERSION = 1
+
+CUTOVER_PHASES: tuple[str, ...] = (
+    "staged_candidate",
+    "converged_candidate",
+    "verified_candidate",
+    "flipped_serving",
+    "drained_predecessor",
+    "committed",
+)
+
+
+class KomodoTimeoutError(TimeoutError):
+    """Raised when a Komodo convergence call times out with uncertain outcome."""
+
+
+class KomodoConvergeError(RuntimeError):
+    """Raised when a Komodo convergence call fails deterministically."""
+
+
+@dataclass(frozen=True)
+class CandidateRouteSpec:
+    """Candidate-only Gateway route + scoped Vault grants staged in Step A (AF-06)."""
+
+    service_name: str
+    machine: str
+    slot: str
+    path_prefix: str
+    generation: int
+    image: str
+    vault_grants: tuple[str, ...]
+    candidate_only: bool = True
+    workload_id: str = ""
+
+
+@dataclass(frozen=True)
+class LiveKomodoState:
+    """Readback of live Komodo Stack state for timeout/crash recovery."""
+
+    exists: bool
+    stack_id: str | None = None
+    workload_id: str | None = None
+    operation_id: str | None = None
+    deployment_digest: str | None = None
+    running_image: str | None = None
+    running_image_digest: str | None = None
+    generation: int | None = None
+    auto_update_enabled: bool = False
+    healthy: bool = False
+    state_schema_version: int | None = None
+    in_progress: bool = False
+    readback_authoritative: bool = True
+    definitively_not_mutated: bool = False
+    result_ref: str | None = None
+
+
+@dataclass(frozen=True)
+class KomodoConvergeRequest:
+    """Serialized per-resource Komodo Stack convergence request with distinct candidate identity."""
+
+    service_name: str
+    machine: str
+    resource: str
+    generation: int
+    image: str
+    image_digest: str
+    config: Mapping[str, Any]
+    volumes: tuple[Mapping[str, Any], ...]
+    resources: Mapping[str, Any]
+    operation_id: str
+    deployment_digest: str
+    disable_auto_update: bool = True
+    workload_id: str = ""
+    workload_slot: str = "slot-a"
+    config_mounts: tuple[Mapping[str, Any], ...] = ({"path": "/config", "read_only": True},)
+    state_mount_custody: Mapping[str, Any] = field(default_factory=dict)
+    readiness_probe: Mapping[str, Any] | None = None
+    suite_release_sha256: str = ""
+
+
+@dataclass(frozen=True)
+class KomodoConvergeResult:
+    """Result returned by Komodo convergence after disabling auto-update."""
+
+    stack_id: str
+    container_id: str
+    image: str
+    auto_update_disabled: bool
+    result_ref: str
+    workload_id: str = ""
+
+
+@dataclass(frozen=True)
+class ReadinessCheckResult:
+    """Step C candidate readiness and state-schema compatibility verdict."""
+
+    ready: bool
+    state_compatible: bool
+    observed_state_schema: int | None = None
+    reason: str | None = None
+
+
+class HostProbeAdapter(Protocol):
+    """Reachability probe classifying hosts; unreachable is always unknown, never absent."""
+
+    def is_reachable(self, machine: str) -> bool: ...
+
+
+class GatewayRouteAdapter(Protocol):
+    """Gateway control-plane route staging, promotion, fencing, and unrouting."""
+
+    def stage_candidate_route(self, spec: CandidateRouteSpec) -> str: ...
+
+    def flip_serving_route(
+        self,
+        service_name: str,
+        *,
+        candidate_route_id: str,
+        generation: int,
+        slot: str,
+        path_prefix: str,
+    ) -> str: ...
+
+    def drain_and_fence_predecessor(
+        self,
+        service_name: str,
+        *,
+        predecessor_generation: int | None,
+        active_generation: int,
+    ) -> None: ...
+
+    def remove_candidate_route(self, service_name: str, *, candidate_route_id: str) -> None: ...
+
+    def unroute_service(
+        self,
+        service_name: str,
+        *,
+        slot: str | None,
+        path_prefix: str | None,
+    ) -> None: ...
+
+
+class KomodoConvergenceAdapter(Protocol):
+    """Komodo Stack readback, serialized convergence, readiness checks, and volume-safe stop."""
+
+    def inspect_resource(
+        self,
+        resource: str,
+        *,
+        machine: str,
+        service_name: str,
+        workload_id: str | None = None,
+    ) -> LiveKomodoState: ...
+
+    def converge_stack(self, request: KomodoConvergeRequest) -> KomodoConvergeResult: ...
+
+    def verify_candidate_readiness(
+        self,
+        service_name: str,
+        *,
+        machine: str,
+        resource: str,
+        stack_id: str,
+        expected_image: str,
+        expected_state_schema: int,
+        compatible_from: int,
+    ) -> ReadinessCheckResult: ...
+
+    def stop_service(
+        self,
+        service_name: str,
+        *,
+        machine: str,
+        resource: str,
+        preserve_volumes: bool = True,
+        workload_id: str | None = None,
+        stack_id: str | None = None,
+    ) -> None: ...
+
+
+@dataclass(frozen=True)
+class ReleaseFloor:
+    """Persisted monotonic suite-release floor preventing unapproved downgrades/rollbacks."""
+
+    release_id: str
+    suite_release_sha256: str
+    published_at: int
+    git_commit: str
+    superseded_release_sha256s: tuple[str, ...] = ()
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "release_id": self.release_id,
+            "suite_release_sha256": self.suite_release_sha256,
+            "published_at": self.published_at,
+            "git_commit": self.git_commit,
+            "superseded_release_sha256s": list(self.superseded_release_sha256s),
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> ReleaseFloor:
+        superseded = raw.get("superseded_release_sha256s", [])
+        return cls(
+            release_id=str(raw["release_id"]),
+            suite_release_sha256=str(raw["suite_release_sha256"]),
+            published_at=int(raw["published_at"]),
+            git_commit=str(raw["git_commit"]),
+            superseded_release_sha256s=tuple(str(item) for item in superseded),
+        )
+
+
+@dataclass(frozen=True)
+class LastKnownGood:
+    """Independent per-service last-known-good generation, workload identity, and serving route."""
+
+    service_name: str
+    machine: str
+    generation: int
+    image: str
+    stack_id: str
+    serving_route_id: str | None
+    slot: str | None
+    path_prefix: str | None
+    state_schema_version: int
+    workload_id: str = ""
+    deployment_digest: str = ""
+    suite_release_sha256: str = ""
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "service_name": self.service_name,
+            "machine": self.machine,
+            "generation": self.generation,
+            "image": self.image,
+            "stack_id": self.stack_id,
+            "workload_id": self.workload_id,
+            "serving_route_id": self.serving_route_id,
+            "slot": self.slot,
+            "path_prefix": self.path_prefix,
+            "state_schema_version": self.state_schema_version,
+            "deployment_digest": self.deployment_digest,
+            "suite_release_sha256": self.suite_release_sha256,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> LastKnownGood:
+        return cls(
+            service_name=str(raw["service_name"]),
+            machine=str(raw["machine"]),
+            generation=int(raw["generation"]),
+            image=str(raw["image"]),
+            stack_id=str(raw["stack_id"]),
+            serving_route_id=(
+                str(raw["serving_route_id"]) if raw.get("serving_route_id") is not None else None
+            ),
+            slot=str(raw["slot"]) if raw.get("slot") is not None else None,
+            path_prefix=str(raw["path_prefix"]) if raw.get("path_prefix") is not None else None,
+            state_schema_version=int(raw["state_schema_version"]),
+            workload_id=str(raw.get("workload_id", "")),
+            deployment_digest=str(raw.get("deployment_digest", "")),
+            suite_release_sha256=str(raw.get("suite_release_sha256", "")),
+        )
+
+
+@dataclass(frozen=True)
+class CutoverCheckpoint:
+    """Durable per-service cutover progress enabling crash-after-flip resume."""
+
+    service_name: str
+    phase: str
+    machine: str
+    generation: int
+    candidate_workload_id: str
+    candidate_route_id: str
+    image: str
+    slot: str
+    path_prefix: str
+    state_schema_version: int
+    compatible_from: int
+    desired_digest: str
+    suite_release_sha256: str
+    candidate_stack_id: str | None = None
+    serving_route_id: str | None = None
+    operation_id: str | None = None
+    predecessor_generation: int | None = None
+    predecessor_machine: str | None = None
+    predecessor_workload_id: str | None = None
+    predecessor_stack_id: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.phase not in CUTOVER_PHASES:
+            raise PlanError(f"unsupported cutover phase: {self.phase}")
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "service_name": self.service_name,
+            "phase": self.phase,
+            "machine": self.machine,
+            "generation": self.generation,
+            "candidate_workload_id": self.candidate_workload_id,
+            "candidate_route_id": self.candidate_route_id,
+            "image": self.image,
+            "slot": self.slot,
+            "path_prefix": self.path_prefix,
+            "state_schema_version": self.state_schema_version,
+            "compatible_from": self.compatible_from,
+            "desired_digest": self.desired_digest,
+            "suite_release_sha256": self.suite_release_sha256,
+            "candidate_stack_id": self.candidate_stack_id,
+            "serving_route_id": self.serving_route_id,
+            "operation_id": self.operation_id,
+            "predecessor_generation": self.predecessor_generation,
+            "predecessor_machine": self.predecessor_machine,
+            "predecessor_workload_id": self.predecessor_workload_id,
+            "predecessor_stack_id": self.predecessor_stack_id,
+        }
+
+    @classmethod
+    def from_dict(cls, raw: Mapping[str, Any]) -> CutoverCheckpoint:
+        return cls(
+            service_name=str(raw["service_name"]),
+            phase=str(raw["phase"]),
+            machine=str(raw["machine"]),
+            generation=int(raw["generation"]),
+            candidate_workload_id=str(raw["candidate_workload_id"]),
+            candidate_route_id=str(raw["candidate_route_id"]),
+            image=str(raw["image"]),
+            slot=str(raw["slot"]),
+            path_prefix=str(raw["path_prefix"]),
+            state_schema_version=int(raw["state_schema_version"]),
+            compatible_from=int(raw["compatible_from"]),
+            desired_digest=str(raw["desired_digest"]),
+            suite_release_sha256=str(raw["suite_release_sha256"]),
+            candidate_stack_id=(
+                str(raw["candidate_stack_id"]) if raw.get("candidate_stack_id") is not None else None
+            ),
+            serving_route_id=(
+                str(raw["serving_route_id"]) if raw.get("serving_route_id") is not None else None
+            ),
+            operation_id=str(raw["operation_id"]) if raw.get("operation_id") is not None else None,
+            predecessor_generation=(
+                int(raw["predecessor_generation"])
+                if raw.get("predecessor_generation") is not None
+                else None
+            ),
+            predecessor_machine=(
+                str(raw["predecessor_machine"])
+                if raw.get("predecessor_machine") is not None
+                else None
+            ),
+            predecessor_workload_id=(
+                str(raw["predecessor_workload_id"])
+                if raw.get("predecessor_workload_id") is not None
+                else None
+            ),
+            predecessor_stack_id=(
+                str(raw["predecessor_stack_id"])
+                if raw.get("predecessor_stack_id") is not None
+                else None
+            ),
+        )
+
+
+@dataclass
+class ReconcileState:
+    """Durable controller state preserving last_known_good, active cutovers, and release floor."""
+
+    last_known_good: dict[str, LastKnownGood] = field(default_factory=dict)
+    active_cutovers: dict[str, CutoverCheckpoint] = field(default_factory=dict)
+    release_floor: ReleaseFloor | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            name: record_item.as_dict()
+            for name, record_item in sorted(self.last_known_good.items())
+        }
+
+    def snapshot_dict(self) -> dict[str, Any]:
+        return {
+            "schema": RECONCILE_STATE_SCHEMA,
+            "version": RECONCILE_STATE_VERSION,
+            "release_floor": self.release_floor.as_dict() if self.release_floor is not None else None,
+            "last_known_good": self.as_dict(),
+            "active_cutovers": {
+                name: cp.as_dict() for name, cp in sorted(self.active_cutovers.items())
+            },
+        }
+
+    def save(self, path: Path) -> None:
+        """Atomically persist controller state next to target path."""
+        target = Path(path).resolve()
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.snapshot_dict()
+        canonical(payload, output=True)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(tmp, target)
+
+    @classmethod
+    def load(cls, path: Path) -> ReconcileState:
+        """Load durable controller state from disk; returns empty state if path does not exist."""
+        target = Path(path).resolve()
+        if not target.exists():
+            return cls()
+        try:
+            raw_bytes = target.read_bytes()
+        except OSError as exc:
+            raise PlanError("controller state file could not be read") from exc
+        if len(raw_bytes) > MAX_BYTES:
+            raise PlanError("controller state exceeds byte limit")
+        parsed = decode(raw_bytes)
+        record(
+            parsed,
+            RECONCILE_STATE_SCHEMA,
+            {"release_floor", "last_known_good", "active_cutovers"},
+        )
+        assert isinstance(parsed, dict)
+        raw_floor = parsed["release_floor"]
+        floor = ReleaseFloor.from_dict(raw_floor) if isinstance(raw_floor, Mapping) else None
+        raw_lkg = parsed["last_known_good"]
+        raw_cutovers = parsed["active_cutovers"]
+        if not isinstance(raw_lkg, Mapping) or not isinstance(raw_cutovers, Mapping):
+            raise PlanError("controller state sections must be mappings")
+        return cls(
+            last_known_good={str(k): LastKnownGood.from_dict(v) for k, v in raw_lkg.items()},
+            active_cutovers={str(k): CutoverCheckpoint.from_dict(v) for k, v in raw_cutovers.items()},
+            release_floor=floor,
+        )
+
+
+@dataclass(frozen=True)
+class ServiceReconcileOutcome:
+    """Outcome for one service during a reconcile pass."""
+
+    service_name: str
+    machine: str
+    action: str
+    status: str
+    generation: int | None = None
+    image: str | None = None
+    workload_id: str | None = None
+    candidate_route_id: str | None = None
+    serving_route_id: str | None = None
+    recovered_from_unknown: bool = False
+    resumed_from_phase: str | None = None
+    volumes_preserved: bool = True
+    volumes_deleted: bool = False
+    reason: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "service_name": self.service_name,
+            "machine": self.machine,
+            "action": self.action,
+            "status": self.status,
+            "generation": self.generation,
+            "image": self.image,
+            "workload_id": self.workload_id,
+            "candidate_route_id": self.candidate_route_id,
+            "serving_route_id": self.serving_route_id,
+            "recovered_from_unknown": self.recovered_from_unknown,
+            "resumed_from_phase": self.resumed_from_phase,
+            "volumes_preserved": self.volumes_preserved,
+            "volumes_deleted": self.volumes_deleted,
+            "reason": self.reason,
+        }
+
+
+@dataclass(frozen=True)
+class ReconcileReport:
+    """Structured report emitted by ReconcileEngine.reconcile."""
+
+    status: str
+    fleet_name: str
+    release_id: str
+    source_revision: str
+    candidate_digest: str
+    dry_run: bool
+    admission_status: str
+    host_states: dict[str, str]
+    outcomes: tuple[ServiceReconcileOutcome, ...]
+    last_known_good: dict[str, dict[str, Any]]
+    release_sha256: str = ""
+    release_floor_sha256: str | None = None
+    reason: str | None = None
+
+    def as_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "schema": RECONCILE_REPORT_SCHEMA,
+            "version": RECONCILE_REPORT_VERSION,
+            "status": self.status,
+            "fleet_name": self.fleet_name,
+            "release_id": self.release_id,
+            "release_sha256": self.release_sha256,
+            "release_floor_sha256": self.release_floor_sha256,
+            "source_revision": self.source_revision,
+            "candidate_digest": self.candidate_digest,
+            "dry_run": self.dry_run,
+            "admission_status": self.admission_status,
+            "host_states": dict(sorted(self.host_states.items())),
+            "outcomes": [item.as_dict() for item in self.outcomes],
+            "last_known_good": copy.deepcopy(self.last_known_good),
+            "reason": self.reason,
+        }
+        payload["canonical_digest"] = digest(payload, output=True)
+        canonical(payload, output=True)
+        return payload
+
+
+@dataclass(frozen=True)
+class AdmissionTransitionResult:
+    """Result of standing-policy + Ed25519-signed explicit-approval admission gate."""
+
+    admitted: bool
+    decision: AdmissionDecision
+    approved_explicitly: bool
+    unapproved_items: tuple[AdmissionItem, ...]
+    approver_key_id: str | None = None
+
+
+def admit_manifest_transition(
+    previous: Mapping[str, object] | None,
+    candidate: Mapping[str, object],
+    *,
+    source_revision: str,
+    source_dirty: bool = False,
+    explicit_approvals: Mapping[str, object] | None = None,
+    trusted_approver_keys: Mapping[str, str | bytes] | None = None,
+) -> AdmissionTransitionResult:
+    """Run standing-policy admission; fail closed unless elevated items have Ed25519-signed approval."""
+    decision = evaluate_admission(
+        previous,
+        candidate,
+        source_revision=source_revision,
+        source_dirty=source_dirty,
+    )
+    if decision.standing_admitted:
+        return AdmissionTransitionResult(
+            admitted=True,
+            decision=decision,
+            approved_explicitly=False,
+            unapproved_items=(),
+        )
+    if explicit_approvals is None:
+        return AdmissionTransitionResult(
+            admitted=False,
+            decision=decision,
+            approved_explicitly=False,
+            unapproved_items=decision.requires_explicit_approval,
+        )
+    if not trusted_approver_keys:
+        raise PlanError("trusted_approver_keys are required to verify signed explicit approvals")
+    approver_key_id, approved_keys = verify_signed_approval(
+        explicit_approvals,
+        trusted_approver_keys=trusted_approver_keys,
+        expected_previous_digest=decision.previous_digest,
+        expected_candidate_digest=decision.candidate_digest,
+        expected_source_revision=decision.source_revision,
+    )
+    missing: list[AdmissionItem] = []
+    for item in decision.requires_explicit_approval:
+        key = (item.kind, item.name, item.action, tuple(sorted(item.reasons)))
+        if key not in approved_keys:
+            missing.append(item)
+    if missing:
+        return AdmissionTransitionResult(
+            admitted=False,
+            decision=decision,
+            approved_explicitly=False,
+            unapproved_items=tuple(missing),
+        )
+    return AdmissionTransitionResult(
+        admitted=True,
+        decision=decision,
+        approved_explicitly=True,
+        unapproved_items=(),
+        approver_key_id=approver_key_id,
+    )
+
+
+__all__ = [
+    "CUTOVER_PHASES",
+    "EXPLICIT_APPROVALS_SCHEMA",
+    "EXPLICIT_APPROVALS_VERSION",
+    "RECONCILE_REPORT_SCHEMA",
+    "RECONCILE_REPORT_VERSION",
+    "RECONCILE_STATE_SCHEMA",
+    "RECONCILE_STATE_VERSION",
+    "ROLLBACK_APPROVAL_SCHEMA",
+    "ROLLBACK_APPROVAL_VERSION",
+    "AdmissionTransitionResult",
+    "CandidateRouteSpec",
+    "CutoverCheckpoint",
+    "GatewayRouteAdapter",
+    "HostProbeAdapter",
+    "KomodoConvergeError",
+    "KomodoConvergeRequest",
+    "KomodoConvergeResult",
+    "KomodoConvergenceAdapter",
+    "KomodoTimeoutError",
+    "LastKnownGood",
+    "LiveKomodoState",
+    "ReadinessCheckResult",
+    "ReconcileReport",
+    "ReconcileState",
+    "ReleaseFloor",
+    "ServiceReconcileOutcome",
+    "admit_manifest_transition",
+]

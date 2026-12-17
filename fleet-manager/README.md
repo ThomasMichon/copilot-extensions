@@ -523,3 +523,61 @@ local SQLite adapters, not external workspaces or resources shared across nodes.
 This Python API is not a node service, remote
 executor, authenticated reconnect protocol or distributed fence; no role is
 installed or activated automatically.
+
+## OCI service contracts, signed suite releases, and `fleet-manager reconcile`
+
+Each containerized suite service (`services/dispatch`, `services/pr`,
+`services/index`, `services/chat`, `services/ssh`, and
+`fleet-manager/containers/gateway`) declares a `service-contract.json`
+(`copilot-extensions.service-contract/v1`) paired with a Podman/Buildah OCI
+`Containerfile`:
+
+- Fixed `/config` (read-only) and `/state` (read-write,
+  `retention_policy: "preserve-on-delete"`) mounts, with one aligned non-root
+  UID/GID across passwd setup, `/state` ownership, `USER`, and
+  `non_root_uid`.
+- Explicit runtime `readiness_probe` specification (`http`, `tcp`, or `exec`
+  with `auth_required`, port/path/command, and timing bounds) used by Komodo,
+  Podman Quadlets, and the reconciler because OCI image format drops Docker
+  `HEALTHCHECK` instructions.
+
+`tools/build-suite-oci-release.py` discovers all six contracts, plans
+Podman/Buildah OCI builds against real pinned non-zero `@sha256` base digests,
+and assembles Ed25519-signed `suite-release.json` (`fleet-manager.suite-release`
+v1) and `suite-release.lock.json` (`fleet-manager.suite-release-lock` v1) ONLY
+from verified pushed image digests (`--digests-file` or `--digest-dir` from
+`podman/buildah push --digestfile`). `--dry-run` prints the build plan only
+and strictly forbids signing or writing release/lock files.
+
+`fleet-manager reconcile` verifies a signed `suite-release.json` and
+`suite-release.lock.json` against trusted Ed25519 keys, enforces exact
+`suite_release_sha256` content-digest pinning in `Fleet.spec.releaseLock`
+(display release IDs alone are rejected), enforces a persisted monotonic
+`release_floor` (downgrades require a separate Ed25519-signed rollback approval
+bound to `(from_release_sha256, to_release_sha256)`), requires an explicit
+reviewed knowledge-repo revision (`--manifest-revision` / `--source-revision`,
+or git-anchored `--manifest-repo` + `--manifest-path`; never substituted from
+the release repo's `git_commit`), verifies Ed25519-signed admission approvals
+bound to both `previous_digest` and `candidate_digest`, and preflights every
+desired service and digest-bound override before any deletion or mutation:
+
+```text
+fleet-manager reconcile --manifest fleet.yaml --previous prev.json \
+    --release suite-release.json --lock suite-release.lock.json \
+    --pubkey keys.json --manifest-revision <40-hex-sha> --dry-run --json
+```
+
+`--dry-run` executes planning, admission, release/lock/floor verification, and
+service preflight with zero host mutations. Live CLI execution without
+explicitly wired `GatewayControlPlaneAdapter` and
+`KomodoWorkloadReconcileAdapter` owners (bound via `bind_reconcile_adapters()`)
+fails closed before attempting any partial loop or mutation. Live convergence
+allocates distinct candidate workload identities (`<service>-gen-<N>-slot-{a,b}`)
+with persisted resumable cutover phases (`staged_candidate` ->
+`converged_candidate` -> `verified_candidate` -> `flipped_serving` ->
+`drained_predecessor` -> `committed`), tears down failed candidates while
+leaving serving generations untouched, recovers timed-out `NodeJournal` fences
+strictly on authoritative live readback (keeping `UNKNOWN` on inconclusive
+readback), no-ops idempotently when serving state already matches, and retires
+deleted services from durable observed state under the same `NodeJournal` fence
+with `preserve-on-delete` volume protection.

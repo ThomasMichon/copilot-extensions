@@ -1,0 +1,65 @@
+# Podman/Buildah OCI Containerfile for agent-ssh-service.
+# Build from repository root:
+#   podman build --format oci -f services/ssh/Containerfile \
+#       --build-arg PYTHON_BASE=<immutable-image@sha256:...> .
+
+ARG PYTHON_BASE
+ARG UV_BASE=ghcr.io/astral-sh/uv:0.11.7
+FROM ${UV_BASE} AS uv
+
+FROM ${PYTHON_BASE} AS builder
+ARG PYTHON_BASE
+ARG PYTHON_INDEX_URL=https://pypi.org/simple/
+ENV PIP_INDEX_URL=${PYTHON_INDEX_URL} \
+    UV_DEFAULT_INDEX=${PYTHON_INDEX_URL}
+
+RUN python -I -c "import os,re; v=os.environ['PYTHON_BASE']; assert re.fullmatch(r'[^@]+@sha256:[0-9a-f]{64}', v) and not v.endswith(':' + '0'*64)"
+COPY --from=uv /uv /usr/local/bin/uv
+RUN ! command -v cc && ! command -v gcc
+
+WORKDIR /src
+COPY libs/agent-procutil libs/agent-procutil
+COPY libs/single-instance-lease libs/single-instance-lease
+COPY libs/zdd libs/zdd
+COPY fleet-manager fleet-manager
+COPY services/ssh services/ssh
+
+RUN uv venv /opt/venv \
+    && uv pip install --no-editable --python /opt/venv/bin/python \
+         /src/libs/agent-procutil /src/libs/single-instance-lease /src/libs/zdd \
+         "/src/fleet-manager[service-gateway]" /src/services/ssh
+
+FROM ${PYTHON_BASE}
+ARG SOURCE_COMMIT=unknown
+
+LABEL org.opencontainers.image.title="agent-ssh-service" \
+      org.opencontainers.image.revision="${SOURCE_COMMIT}" \
+      dev.copilot-extensions.service.id="agent-ssh-service" \
+      dev.copilot-extensions.service.contract="copilot-extensions.service-contract/v1"
+
+COPY --from=builder /opt/venv /opt/venv
+
+RUN set -eu; \
+    groupadd --gid 65532 ssh-service; \
+    useradd --uid 65532 --gid 65532 --home-dir /state \
+        --no-create-home --shell /usr/sbin/nologin ssh-service; \
+    mkdir -p /config; \
+    install -d -m 700 -o 65532 -g 65532 /state
+
+ENV PATH="/opt/venv/bin:${PATH}" \
+    HOME=/state \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    AGENT_SSH_PORT=8792
+
+USER 65532:65532
+WORKDIR /state
+VOLUME ["/state"]
+EXPOSE 8792
+STOPSIGNAL SIGTERM
+
+HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
+    CMD ["python", "-I", "-c", "import os,socket; s=socket.create_connection(('127.0.0.1', int(os.environ.get('AGENT_SSH_PORT', '8792'))), timeout=2); s.close()"]
+
+ENTRYPOINT ["python", "-I", "-m", "agent_ssh_service"]
+CMD ["--config", "/config/ssh-service.json"]

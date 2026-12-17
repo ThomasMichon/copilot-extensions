@@ -1,0 +1,681 @@
+"""Tests for controller ReconcileEngine, crash recovery, candidate rollback, and CLI reconcile."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from _reconciler_fakes import (
+    REV_2,
+    FakeGatewayAdapter,
+    FakeHostProbe,
+    FakeKomodoAdapter,
+    fleet_docs as _fleet_docs,
+    journal_factory as _journal_factory,
+    make_release as _make_release,
+    service_doc as _service_doc,
+)
+from fleet_manager.__main__ import main as cli_main
+from fleet_manager.manifest_compiler import compile_manifest_documents
+from fleet_manager.node_journal import NodeJournal
+from fleet_manager.planning import PlanError
+from fleet_manager.reconciler import (
+    LastKnownGood,
+    LiveKomodoState,
+    ReadinessCheckResult,
+    ReconcileEngine,
+    ReconcileState,
+    sign_explicit_approval,
+)
+
+
+def test_canary_stateless_service_rollout_exact_ordering(tmp_path: Path) -> None:
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release(
+        "v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64
+    )
+    prev_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    cand_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v2["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+    )
+
+    report = engine.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=cand_manifest,
+        suite_release=rel_v2,
+        suite_release_lock=lock_v2,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert report.status == "converged"
+    assert report.admission_status == "admitted_standing"
+    assert len(report.outcomes) == 1
+    assert report.outcomes[0].status == "converged"
+    assert report.outcomes[0].generation == 1
+    assert report.outcomes[0].workload_id == "chat-gen-1-slot-a"
+    assert komodo.saw_unknown_journal_before_converge["chat"] is True
+    assert events == [
+        "gateway.stage_candidate:chat:g1",
+        "komodo.converge:chat:g1",
+        "komodo.readiness:chat",
+        "gateway.flip_serving:chat:g1",
+        "gateway.drain_fence:chat:prev=None->g1",
+    ]
+    assert "chat" in engine.state.last_known_good
+    assert engine.state.last_known_good["chat"].image == rel_v2["services"]["services/chat"]["image"]
+    assert rel_v1["release_id"] == "v2026.12.1"
+
+
+def test_fail_closed_before_any_gateway_or_komodo_call(tmp_path: Path) -> None:
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel, lock, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    prev_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    cand_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+    )
+
+    # 1. Tampered signature fails closed before any call
+    tampered = copy.deepcopy(rel)
+    tampered["published_at"] = 9999999999
+    with pytest.raises(PlanError):
+        engine.reconcile(
+            previous_manifest=prev_manifest,
+            candidate_manifest=cand_manifest,
+            suite_release=tampered,
+            suite_release_lock=lock,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+        )
+    assert events == []
+
+    # 2. Lock mismatch fails closed before any call
+    bad_lock = copy.deepcopy(lock)
+    bad_lock["services"]["services/chat"]["image_digest"] = "sha256:" + "e" * 64
+    with pytest.raises(PlanError):
+        engine.reconcile(
+            previous_manifest=prev_manifest,
+            candidate_manifest=cand_manifest,
+            suite_release=rel,
+            suite_release_lock=bad_lock,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+        )
+    assert events == []
+
+    # 3. Unapproved elevated admission delta (new external exposure + secret grant) fails closed
+    elevated_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock["suite_release_sha256"],
+            services=[
+                _service_doc(
+                    "chat",
+                    service_ref="services/chat",
+                    machine="cde-1",
+                    gateway={"slot": "chat-main", "pathPrefix": "/chat", "externalExposure": True},
+                    secrets={"api_token": "vault://fleet/chat/token"},
+                )
+            ],
+        )
+    )
+    blocked = engine.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=elevated_manifest,
+        suite_release=rel,
+        suite_release_lock=lock,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert blocked.status == "blocked_admission"
+    assert "new_external_exposure" in (blocked.reason or "")
+    assert "new_credential_grant" in (blocked.reason or "")
+    assert events == []
+
+    # 4. Unsigned approval JSON is REJECTED fail-closed!
+    unsigned_approvals = {
+        "schema": "fleet-manager.explicit-approvals",
+        "version": 1,
+        "previous_digest": prev_manifest["canonical_digest"],
+        "candidate_digest": elevated_manifest["canonical_digest"],
+        "source_revision": REV_2,
+        "approved_items": [
+            {
+                "kind": "ServiceDeployment",
+                "name": "chat",
+                "action": "added",
+                "reasons": ["new_credential_grant", "new_external_exposure"],
+            }
+        ],
+    }
+    with pytest.raises(PlanError):
+        engine.reconcile(
+            previous_manifest=prev_manifest,
+            candidate_manifest=elevated_manifest,
+            suite_release=rel,
+            suite_release_lock=lock,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+            explicit_approvals=unsigned_approvals,
+        )
+    assert events == []
+
+    # 5. Ed25519-signed approval bound to BOTH previous_digest and candidate_digest unblocks cleanly
+    approvals = sign_explicit_approval(
+        previous_digest=str(prev_manifest["canonical_digest"]),
+        candidate_digest=str(elevated_manifest["canonical_digest"]),
+        source_revision=REV_2,
+        approved_items=[
+            {
+                "kind": "ServiceDeployment",
+                "name": "chat",
+                "action": "added",
+                "reasons": ["new_credential_grant", "new_external_exposure"],
+            }
+        ],
+        approver_key_id="suite-key",
+        private_key_bytes=priv,
+    )
+    admitted = engine.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=elevated_manifest,
+        suite_release=rel,
+        suite_release_lock=lock,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+        explicit_approvals=approvals,
+    )
+    assert admitted.status == "converged"
+    assert admitted.admission_status == "admitted_explicit"
+    assert rel_v1["release_id"] == "v2026.12.1"
+
+
+def test_komodo_timeout_leaves_unknown_and_recovers_via_live_readback_before_retry(
+    tmp_path: Path,
+) -> None:
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel, lock, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    prev_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    cand_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    komodo.timeout_services.add("chat")
+
+    # Pass 1: Komodo times out -> leaves UNKNOWN in NodeJournal, removes candidate route.
+    engine_1 = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+    )
+    report_1 = engine_1.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=cand_manifest,
+        suite_release=rel,
+        suite_release_lock=lock,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert report_1.status == "partial_failure"
+    assert report_1.outcomes[0].status == "komodo_timeout"
+    assert len(gw.removed_candidates) == 1
+    assert "chat" not in gw.serving_routes
+
+    journal = NodeJournal(
+        tmp_path / "cde-1.sqlite3",
+        authority="fleet-controller",
+        installation="controller",
+        target="cde-1",
+        existing_only=True,
+    )
+    unsettled = cast(Any, journal).inspect_named_external(resource="cde-1.chat-stack")
+    assert unsettled is not None
+    assert unsettled.to_dict()["status"] == "unknown"
+
+    # Pass 2: Fresh ReconcileEngine inspects live Komodo state (definitively absent), settles failed,
+    # and advances cleanly to gen 2.
+    events.clear()
+    engine_2 = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+    )
+    report_2 = engine_2.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=cand_manifest,
+        suite_release=rel,
+        suite_release_lock=lock,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert report_2.status == "converged"
+    assert report_2.outcomes[0].recovered_from_unknown is True
+    assert report_2.outcomes[0].generation == 2
+    assert events[0] == "komodo.inspect:chat"
+    assert events[1] == "gateway.stage_candidate:chat:g2"
+    assert events[2] == "komodo.converge:chat:g2"
+    assert rel_v1["release_id"] == "v2026.12.1"
+
+
+def test_failed_candidate_readiness_tears_down_candidate_and_preserves_siblings(
+    tmp_path: Path,
+) -> None:
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel_v2, lock_v2, _, _, _ = _make_release(
+        "v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64
+    )
+    prev_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc("chat", service_ref="services/chat", machine="cde-1"),
+                _service_doc("dispatch", service_ref="services/dispatch", machine="cde-1"),
+            ],
+        )
+    )
+    cand_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v2["suite_release_sha256"],
+            services=[
+                _service_doc("chat", service_ref="services/chat", machine="cde-1"),
+                _service_doc("dispatch", service_ref="services/dispatch", machine="cde-1"),
+            ],
+        )
+    )
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    state = ReconcileState(
+        last_known_good={
+            "chat": LastKnownGood(
+                service_name="chat",
+                machine="cde-1",
+                generation=1,
+                image=rel_v1["services"]["services/chat"]["image"],
+                stack_id="stack-chat-gen-1-slot-a",
+                workload_id="chat-gen-1-slot-a",
+                serving_route_id="serving-chat-g1",
+                slot="chat-slot",
+                path_prefix="/chat",
+                state_schema_version=1,
+            )
+        }
+    )
+    gw.serving_routes["chat"] = ("serving-chat-g1", 1)
+    komodo.readiness_overrides["chat"] = ReadinessCheckResult(
+        ready=False,
+        state_compatible=True,
+        observed_state_schema=1,
+        reason="healthcheck-503",
+    )
+
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        state=state,
+    )
+    report = engine.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=cand_manifest,
+        suite_release=rel_v2,
+        suite_release_lock=lock_v2,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert report.status == "partial_failure"
+    by_service = {o.service_name: o for o in report.outcomes}
+    assert by_service["chat"].status == "rolled_back_candidate"
+    assert by_service["chat"].reason == "healthcheck-503"
+    assert by_service["chat"].workload_id == "chat-gen-2-slot-b"
+    assert by_service["dispatch"].status == "converged"
+    # Failed candidate workload chat-gen-2-slot-b was torn down; serving chat-gen-1-slot-a untouched!
+    assert ("chat", "cde-1", "chat-gen-2-slot-b", True) in komodo.stopped_services
+    assert all(wid != "chat-gen-1-slot-a" for _, _, wid, _ in komodo.stopped_services)
+    assert gw.serving_routes["chat"] == ("serving-chat-g1", 1)
+    assert state.last_known_good["chat"].image == rel_v1["services"]["services/chat"]["image"]
+    assert state.last_known_good["dispatch"].image == rel_v2["services"]["services/dispatch"]["image"]
+    assert any(svc == "chat" for svc, _rid in gw.removed_candidates)
+
+
+def test_unreachable_host_is_unknown_and_deletion_preserves_volumes(tmp_path: Path) -> None:
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel, lock, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    prev_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock_v1["suite_release_sha256"],
+            services=[
+                _service_doc("chat", service_ref="services/chat", machine="cde-1"),
+                _service_doc("index", service_ref="services/index", machine="cde-2"),
+            ],
+        )
+    )
+    cand_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock["suite_release_sha256"], services=[])
+    )
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    state = ReconcileState(
+        last_known_good={
+            "chat": LastKnownGood(
+                service_name="chat",
+                machine="cde-1",
+                generation=1,
+                image=rel["services"]["services/chat"]["image"],
+                stack_id="stack-chat-gen-1-slot-a",
+                workload_id="chat-gen-1-slot-a",
+                serving_route_id="serving-chat-g1",
+                slot="chat-slot",
+                path_prefix="/chat",
+                state_schema_version=1,
+            ),
+            "index": LastKnownGood(
+                service_name="index",
+                machine="cde-2",
+                generation=1,
+                image=rel["services"]["services/index"]["image"],
+                stack_id="stack-index-gen-1-slot-a",
+                workload_id="index-gen-1-slot-a",
+                serving_route_id="serving-index-g1",
+                slot="index-slot",
+                path_prefix="/index",
+                state_schema_version=1,
+            ),
+        }
+    )
+    gw.serving_routes["chat"] = ("serving-chat-g1", 1)
+    gw.serving_routes["index"] = ("serving-index-g1", 1)
+
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+        host_probe=FakeHostProbe(unreachable={"cde-2"}),
+        state=state,
+    )
+    report = engine.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=cand_manifest,
+        suite_release=rel,
+        suite_release_lock=lock,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert report.host_states == {"cde-1": "reachable", "cde-2": "unknown"}
+    by_service = {o.service_name: o for o in report.outcomes}
+
+    assert by_service["chat"].status == "stopped_and_unrouted"
+    assert by_service["chat"].volumes_preserved is True
+    assert by_service["chat"].volumes_deleted is False
+    assert gw.unrouted == ["chat"]
+    assert komodo.stopped_services == [("chat", "cde-1", "chat-gen-1-slot-a", True)]
+
+    assert by_service["index"].status == "unknown"
+    assert "index" in gw.serving_routes
+    assert "index" in state.last_known_good
+    assert rel_v1["release_id"] == "v2026.12.1"
+
+
+def test_cli_reconcile_dry_run_live_guard_and_required_manifest_revision(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel, lock, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    prev_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    cand_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    prev_path = tmp_path / "prev.json"
+    cand_path = tmp_path / "cand.json"
+    rel_path = tmp_path / "suite-release.json"
+    lock_path = tmp_path / "suite-release.lock.json"
+    pub_path = tmp_path / "pubkey.json"
+    prev_path.write_text(json.dumps(prev_manifest), encoding="utf-8")
+    cand_path.write_text(json.dumps(cand_manifest), encoding="utf-8")
+    rel_path.write_text(json.dumps(rel), encoding="utf-8")
+    lock_path.write_text(json.dumps(lock), encoding="utf-8")
+    pub_path.write_text(json.dumps({"keys": trusted}), encoding="utf-8")
+
+    # 1. --dry-run succeeds cleanly with zero mutations
+    rc = cli_main(
+        [
+            "reconcile",
+            "--manifest",
+            str(cand_path),
+            "--previous",
+            str(prev_path),
+            "--release",
+            str(rel_path),
+            "--lock",
+            str(lock_path),
+            "--pubkey",
+            str(pub_path),
+            "--manifest-revision",
+            REV_2,
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["status"] == "dry_run_ok"
+    assert payload["outcomes"][0]["service_name"] == "chat"
+    assert payload["outcomes"][0]["status"] == "planned"
+
+    # 2. Live execution without explicitly wired adapters fails closed immediately (exit 1)!
+    rc_live = cli_main(
+        [
+            "reconcile",
+            "--manifest",
+            str(cand_path),
+            "--previous",
+            str(prev_path),
+            "--release",
+            str(rel_path),
+            "--lock",
+            str(lock_path),
+            "--pubkey",
+            str(pub_path),
+            "--manifest-revision",
+            REV_2,
+            "--json",
+        ]
+    )
+    assert rc_live == 1
+    assert "GatewayControlPlaneAdapter" in capsys.readouterr().err
+
+    # 3. Missing --manifest-revision fails closed (NEVER substitutes release git_commit)!
+    rc_no_rev = cli_main(
+        [
+            "reconcile",
+            "--manifest",
+            str(cand_path),
+            "--previous",
+            str(prev_path),
+            "--release",
+            str(rel_path),
+            "--lock",
+            str(lock_path),
+            "--pubkey",
+            str(pub_path),
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc_no_rev == 1
+    assert "never substitute" in capsys.readouterr().err
+
+    # 4. Without --previous, adding Fleet + Machines requires explicit approval -> exit 2
+    rc_blocked = cli_main(
+        [
+            "reconcile",
+            "--manifest",
+            str(cand_path),
+            "--release",
+            str(rel_path),
+            "--lock",
+            str(lock_path),
+            "--pubkey",
+            str(pub_path),
+            "--manifest-revision",
+            REV_2,
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc_blocked == 2
+    blocked_payload = json.loads(capsys.readouterr().out)
+    assert blocked_payload["status"] == "blocked_admission"
+
+    # 5. Tampered release fails closed with exit code 1
+    tampered_rel = copy.deepcopy(rel)
+    tampered_rel["published_at"] = 9999999999
+    tampered_path = tmp_path / "tampered-release.json"
+    tampered_path.write_text(json.dumps(tampered_rel), encoding="utf-8")
+    rc_tampered = cli_main(
+        [
+            "reconcile",
+            "--manifest",
+            str(cand_path),
+            "--previous",
+            str(prev_path),
+            "--release",
+            str(tampered_path),
+            "--lock",
+            str(lock_path),
+            "--pubkey",
+            str(pub_path),
+            "--manifest-revision",
+            REV_2,
+            "--dry-run",
+            "--json",
+        ]
+    )
+    assert rc_tampered == 1
+    assert rel_v1["release_id"] == "v2026.12.1"
+
+
+def test_state_schema_incompatibility_and_recovery_in_progress_fail_closed(tmp_path: Path) -> None:
+    rel_v1, lock_v1, trusted, priv, pub_b64 = _make_release("v2026.12.1", seed=1)
+    rel, lock, _, _, _ = _make_release("v2026.12.2", seed=2, priv_key=priv, pub_b64=pub_b64)
+    prev_manifest = compile_manifest_documents(
+        _fleet_docs(release_lock=lock_v1["suite_release_sha256"], services=[])
+    )
+    cand_manifest = compile_manifest_documents(
+        _fleet_docs(
+            release_lock=lock["suite_release_sha256"],
+            services=[_service_doc("chat", service_ref="services/chat", machine="cde-1")],
+        )
+    )
+    events: list[str] = []
+    gw = FakeGatewayAdapter(events)
+    komodo = FakeKomodoAdapter(events, journal_dir=tmp_path)
+    komodo.readiness_overrides["chat"] = ReadinessCheckResult(
+        ready=True,
+        state_compatible=False,
+        observed_state_schema=99,
+        reason="state-schema-99-incompatible",
+    )
+    engine = ReconcileEngine(
+        gateway=gw,
+        komodo=komodo,
+        journal_factory=_journal_factory(tmp_path),
+    )
+
+    with pytest.raises(PlanError, match="dirty"):
+        engine.reconcile(
+            previous_manifest=prev_manifest,
+            candidate_manifest=cand_manifest,
+            suite_release=rel,
+            suite_release_lock=lock,
+            trusted_public_keys=trusted,
+            source_revision=REV_2,
+            source_dirty=True,
+        )
+    assert events == []
+
+    report = engine.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=cand_manifest,
+        suite_release=rel,
+        suite_release_lock=lock,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert report.status == "partial_failure"
+    assert report.outcomes[0].status == "rolled_back_candidate"
+    assert report.outcomes[0].reason == "state-schema-99-incompatible"
+    assert "chat" not in gw.serving_routes
+
+    komodo.readiness_overrides.clear()
+    komodo.timeout_services.add("chat")
+    timeout_report = engine.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=cand_manifest,
+        suite_release=rel,
+        suite_release_lock=lock,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert timeout_report.outcomes[0].status == "komodo_timeout"
+
+    komodo.live_state["chat-gen-2-slot-b"] = LiveKomodoState(
+        exists=True,
+        stack_id="stack-chat-gen-2-slot-b",
+        workload_id="chat-gen-2-slot-b",
+        generation=2,
+        in_progress=True,
+    )
+    events.clear()
+    pending_report = engine.reconcile(
+        previous_manifest=prev_manifest,
+        candidate_manifest=cand_manifest,
+        suite_release=rel,
+        suite_release_lock=lock,
+        trusted_public_keys=trusted,
+        source_revision=REV_2,
+    )
+    assert pending_report.outcomes[0].status == "recovery_pending"
+    assert events == ["komodo.inspect:chat"]
+    assert rel_v1["release_id"] == "v2026.12.1"
+
