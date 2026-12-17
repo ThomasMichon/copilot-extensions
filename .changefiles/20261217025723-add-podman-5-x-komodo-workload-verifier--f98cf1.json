@@ -1,0 +1,9 @@
+{
+  "comment": "Add Podman 5.x Komodo workload verifier, multi-container/config-mount support, bootstrap-ring Quadlets, and Windows WSL cold-boot keeper",
+  "changes": [
+    {
+      "plugin": "fleet-manager",
+      "type": "minor"
+    }
+  ]
+}
