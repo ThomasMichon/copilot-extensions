@@ -218,6 +218,18 @@
       "base_interval_s": 3600,
       "min_interval_s": 900,
       "max_interval_s": 21600
+    },
+    {
+      "check_id": "final_worktree_bulk_cleanup",
+      "name": "FINAL worktree bulk cleanup",
+      "description": "Twice daily (12h), run bulk cleanup on eligible clean finalized worktrees across all worktree-managed repositories on this host (agent-worktrees --project <repo> cleanup --clean --paired and cleanup --clean; never --force, preserving execution and content holds) when covered by a charter grant. Report every FINAL worktree that fails cleanup with its exact repo, worktree ID, path, and blocker reason as a tracked action item.",
+      "plugin_gate": "agent-worktrees",
+      "os_gate": "all",
+      "mode": "grant-gated",
+      "tier": 3,
+      "base_interval_s": 43200,
+      "min_interval_s": 3600,
+      "max_interval_s": 86400
     }
   ]
 }

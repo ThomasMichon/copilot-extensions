@@ -1,0 +1,9 @@
+{
+  "comment": "Add twice-daily (12h) final_worktree_bulk_cleanup check and charter duty to maintain-agent-infrastructure",
+  "changes": [
+    {
+      "plugin": "agent-roles",
+      "type": "minor"
+    }
+  ]
+}

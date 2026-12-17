@@ -35,8 +35,14 @@ def test_base_checklist_json_loads_and_syncs_with_overlays(tmp_path: Path) -> No
         "legacy_artifacts_detect",
         "legacy_artifacts_cleanup",
         "session_sync_logs_fresh",
+        "final_worktree_bulk_cleanup",
     ):
         assert required in base_ids
+    final_cleanup = next(c for c in base_data["checks"] if c["check_id"] == "final_worktree_bulk_cleanup")
+    assert final_cleanup["plugin_gate"] == "agent-worktrees"
+    assert final_cleanup["mode"] == "grant-gated"
+    assert final_cleanup["tier"] == 3
+    assert final_cleanup["base_interval_s"] == 43200
 
     harness_overlay = {
         "checks": [
