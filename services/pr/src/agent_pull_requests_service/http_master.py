@@ -24,30 +24,26 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 from urllib.parse import urlsplit
 
 from agent_procutil.daemon_instances import daemon_entrypoint
 from agent_pull_requests.dynamic_subscriptions import DynamicSubscriptionStore
-from agent_pull_requests.webhook_relay import (
-    WebhookRelayConfig,
-    WebhookRelayDispatcher,
-    load_webhook_relay_config,
-)
+
+if TYPE_CHECKING:
+    from agent_pull_requests.webhook_relay import (
+        WebhookRelayConfig,
+        WebhookRelayDispatcher,
+    )
 
 from .http_master_subscriptions import (
     MasterSubscriptionsHandler,
     SubscriptionChangeCallback,
 )
+from .http_master_webhook import load_webhook_relay_module, process_verified_webhook
 from .local_client import PROTOCOL as REPOSITORY_PROTOCOL
 from .local_client import LocalClient, LocalRefreshHintUnsupported, LocalWebhookUnsupported
-from .webhook_verify import (
-    MAX_WEBHOOK_BYTES,
-    WEBHOOK_PROTOCOL,
-    classify_webhook_event,
-    extract_webhook_event,
-    verify_webhook_signature,
-)
+from .webhook_verify import MAX_WEBHOOK_BYTES
 
 MAX_REQUEST_BYTES = 16_384
 MAX_RESPONSE_BYTES = 1_048_576
@@ -194,10 +190,10 @@ class HttpMasterConfig:
             _validate_capability(self.capability)
         if self.webhook_secret is not None:
             _validate_capability(self.webhook_secret)
-        if self.webhook_relay_config is not None and not isinstance(
-            self.webhook_relay_config, WebhookRelayConfig
-        ):
-            raise ValueError("invalid master webhook_relay_config")
+        if self.webhook_relay_config is not None:
+            relay_mod = load_webhook_relay_module()
+            if not isinstance(self.webhook_relay_config, relay_mod.WebhookRelayConfig):
+                raise ValueError("invalid master webhook_relay_config")
         if not isinstance(self.auth_header, str) or not re.fullmatch(
             r"[A-Za-z0-9-]+", self.auth_header
         ):
@@ -365,7 +361,7 @@ class HttpMasterServer:
             webhook_relay
             if webhook_relay is not None
             else (
-                WebhookRelayDispatcher(config.webhook_relay_config)
+                load_webhook_relay_module().WebhookRelayDispatcher(config.webhook_relay_config)
                 if config.webhook_relay_config is not None
                 else None
             )
@@ -608,81 +604,16 @@ class HttpMasterServer:
                     self._send_json(400, {"error": "invalid_webhook_request"})
                     return
                 hdr_map = {k: v for k, v in self.headers.items()}
-                if not verify_webhook_signature(raw_body, hdr_map, secret):
-                    self._send_json(401, {"error": "invalid_webhook_signature"})
-                    return
-                event_name, delivery_id = extract_webhook_event(hdr_map)
-                kind = classify_webhook_event(event_name)
-                if kind == "ping":
-                    self._send_json(
-                        200,
-                        {"protocol": WEBHOOK_PROTOCOL, "target": target, "pong": True},
-                    )
-                    return
-                relays = owner._submit_webhook_relay(target, event_name, delivery_id, raw_body)
-                if kind == "ignore":
-                    if relays:
-                        self._send_json(
-                            202,
-                            {
-                                "protocol": WEBHOOK_PROTOCOL,
-                                "target": target,
-                                "accepted": True,
-                                "ignored": False,
-                                "event": event_name,
-                                "relays": relays,
-                            },
-                        )
-                        return
-                    self._send_json(
-                        202,
-                        {
-                            "protocol": WEBHOOK_PROTOCOL,
-                            "target": target,
-                            "accepted": False,
-                            "ignored": True,
-                            "event": event_name,
-                        },
-                    )
-                    return
-                def _send_relay_or_error(err_status: int, err_code: str) -> None:
-                    if relays:
-                        self._send_json(
-                            202,
-                            {
-                                "protocol": WEBHOOK_PROTOCOL,
-                                "target": target,
-                                "accepted": True,
-                                "event": event_name,
-                                "relays": relays,
-                                "ping_error": err_code,
-                            },
-                        )
-                        return
-                    self._send_json(err_status, {"error": err_code})
-
-                try:
-                    reader = owner._reader_factory(target)
-                    reader.deadline = deadline
-                    ping_fn = getattr(reader, "webhook_ping", None)
-                    if not callable(ping_fn):
-                        _send_relay_or_error(503, "webhook_ping_unavailable")
-                        return
-                    result = ping_fn(event=event_name, delivery_id=delivery_id)
-                    response_doc: dict[str, Any] = {
-                        "protocol": WEBHOOK_PROTOCOL,
-                        "target": target,
-                        "accepted": True,
-                        "event": event_name,
-                        "result": result,
-                    }
-                    if relays:
-                        response_doc["relays"] = relays
-                    self._send_json(202, response_doc)
-                except LocalWebhookUnsupported:
-                    _send_relay_or_error(501, "webhook_ping_unsupported")
-                except (OSError, ValueError, TypeError, KeyError, AttributeError):
-                    _send_relay_or_error(503, "pr_master_read_unavailable")
+                status, payload = process_verified_webhook(
+                    target=target,
+                    raw_body=raw_body,
+                    headers=hdr_map,
+                    secret=secret,
+                    deadline=deadline,
+                    reader_factory=owner._reader_factory,
+                    submit_relay=owner._submit_webhook_relay,
+                )
+                self._send_json(status, payload)
 
             def do_POST(self) -> None:
                 path = urlsplit(self.path).path
@@ -960,7 +891,9 @@ def run_command(args: argparse.Namespace) -> int:
         webhook_secret = read_capability_command(args.webhook_secret_command_arg)
     webhook_relay_config: WebhookRelayConfig | None = None
     if args.webhook_relay_config is not None:
-        webhook_relay_config = load_webhook_relay_config(args.webhook_relay_config)
+        webhook_relay_config = load_webhook_relay_module().load_webhook_relay_config(
+            args.webhook_relay_config
+        )
     config = HttpMasterConfig(
         namespace=args.namespace,
         targets=tuple(args.target),

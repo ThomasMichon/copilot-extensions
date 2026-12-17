@@ -26,6 +26,7 @@ SUPPORTED_PAYLOAD_FIELDS = frozenset(
     {
         "pull_request_number",
         "head_sha",
+        "review_commit_id",
         "base_ref",
         "review_state",
         "review_id",
@@ -184,6 +185,7 @@ class WebhookEventFacts:
     review_id: int | None = None
     pull_request_number: int | None = None
     head_sha: str | None = None
+    review_commit_id: str | None = None
     base_ref: str | None = None
     repository: str | None = None
 
@@ -199,6 +201,12 @@ def _opt_str(value: object, *, max_len: int = 256) -> str | None:
 
 def _opt_pos_int(value: object) -> int | None:
     if type(value) is int and 1 <= value <= 2_147_483_647:
+        return value
+    return None
+
+
+def _opt_pos_int64(value: object) -> int | None:
+    if type(value) is int and 1 <= value <= 9_223_372_036_854_775_807:
         return value
     return None
 
@@ -234,7 +242,7 @@ def extract_webhook_facts(
     review_id: int | None = None
     if review is not None:
         review_state = _opt_str(review.get("state"), max_len=64)
-        review_id = _opt_pos_int(review.get("id"))
+        review_id = _opt_pos_int64(review.get("id"))
     if review_state is None and normalized_event in _GITEA_EVENT_STATE_MAP:
         review_state = _GITEA_EVENT_STATE_MAP[normalized_event]
 
@@ -246,15 +254,19 @@ def extract_webhook_facts(
     if pr_number is None and issue is not None:
         pr_number = _opt_pos_int(issue.get("number"))
 
-    head_sha: str | None = None
+    review_commit_id: str | None = None
     if review is not None:
         candidate = _opt_str(review.get("commit_id"), max_len=40)
         if candidate and _SHA40_RE.fullmatch(candidate):
-            head_sha = candidate.lower()
-    if head_sha is None and pr is not None and isinstance(pr.get("head"), Mapping):
+            review_commit_id = candidate.lower()
+
+    head_sha: str | None = None
+    if pr is not None and isinstance(pr.get("head"), Mapping):
         candidate = _opt_str(pr["head"].get("sha"), max_len=40)
         if candidate and _SHA40_RE.fullmatch(candidate):
             head_sha = candidate.lower()
+    if head_sha is None:
+        head_sha = review_commit_id
 
     base_ref: str | None = None
     if pr is not None and isinstance(pr.get("base"), Mapping):
@@ -277,6 +289,7 @@ def extract_webhook_facts(
         review_id=review_id,
         pull_request_number=pr_number,
         head_sha=head_sha,
+        review_commit_id=review_commit_id,
         base_ref=base_ref,
         repository=repo_full_name,
     )

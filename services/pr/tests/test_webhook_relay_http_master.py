@@ -359,3 +359,141 @@ def test_serve_master_cli_accepts_webhook_relay_config(tmp_path: Path) -> None:
         ]
     )
     assert ns.webhook_relay_config == relay_file
+
+
+def test_http_master_returns_503_on_relay_saturation_and_preserves_partial_dedup() -> None:
+    secret = "wh-sat-secret-123"
+    reader = _StubReader("example")
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def slow_token(_rule: Any, _timeout: float) -> str:
+        entered.set()
+        gate.wait(timeout=5.0)
+        return "gho_sat_tok"
+
+    with _MockGitHubReceiver() as receiver:
+        relay_cfg = WebhookRelayConfig.parse(
+            {
+                "schema": WEBHOOK_RELAY_SCHEMA,
+                "version": 1,
+                "max_concurrent_dispatches": 1,
+                "max_queue_size": 2,
+                "rules": [
+                    {
+                        "id": "rule-a",
+                        "target": "example",
+                        "match": {"event": "pull_request_review"},
+                        "dispatch": {
+                            "provider": "github",
+                            "kind": "repository_dispatch",
+                            "repository": "octocat/example",
+                            "api_base": receiver.url,
+                            "event_type": "event-a",
+                            "cooldown_seconds": 0.0,
+                        },
+                    },
+                    {
+                        "id": "rule-b",
+                        "target": "example",
+                        "match": {"event": "pull_request_review"},
+                        "dispatch": {
+                            "provider": "github",
+                            "kind": "repository_dispatch",
+                            "repository": "octocat/example",
+                            "api_base": receiver.url,
+                            "event_type": "event-b",
+                            "cooldown_seconds": 0.0,
+                        },
+                    },
+                ],
+            },
+            require_credential_command=False,
+            allow_loopback_http=True,
+        )
+        dispatcher = WebhookRelayDispatcher(relay_cfg, token_provider=slow_token)
+        server = HttpMasterServer(
+            HttpMasterConfig(
+                namespace="pr-master-ns",
+                targets=("example",),
+                host="127.0.0.1",
+                port=0,
+                require_capability=False,
+                webhook_secret=secret,
+            ),
+            lambda _t: reader,
+            webhook_relay=dispatcher,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            # First delivery puts rule-a into the single worker and rule-b into queue slot 1/2.
+            body1 = json.dumps({"action": "submitted", "pull_request": {"number": 1}}).encode()
+            req1 = urllib.request.Request(
+                server.url + "/v1/webhooks/example",
+                data=body1,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-GitHub-Event": "pull_request_review",
+                    "X-GitHub-Delivery": "sat-1",
+                    "X-Hub-Signature-256": f"sha256={_hmac_hex(secret, body1)}",
+                },
+            )
+            with urllib.request.urlopen(req1, timeout=5) as resp:
+                assert resp.status == 202
+            assert entered.wait(timeout=5.0)
+
+            # Second delivery hits partial admission: rule-a takes queue slot 2/2 (queued),
+            # rule-b hits queue_full -> HTTP 503 with rule-a dedup preserved.
+            body2 = json.dumps({"action": "submitted", "pull_request": {"number": 2}}).encode()
+            req2 = urllib.request.Request(
+                server.url + "/v1/webhooks/example",
+                data=body2,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-GitHub-Event": "pull_request_review",
+                    "X-GitHub-Delivery": "sat-2",
+                    "X-Hub-Signature-256": f"sha256={_hmac_hex(secret, body2)}",
+                },
+            )
+            with pytest.raises(urllib.error.HTTPError) as exc:
+                urllib.request.urlopen(req2, timeout=5)
+            assert exc.value.code == 503
+            err_doc = json.loads(exc.value.read().decode("utf-8"))
+            assert err_doc["error"] == "webhook_relay_unavailable"
+            assert [(r["rule_id"], r["status"]) for r in err_doc["relays"]] == [
+                ("rule-a", "queued"),
+                ("rule-b", "queue_full"),
+            ]
+
+            # Release worker; redelivering sat-2 deduplicates rule-a and queues rule-b -> 202.
+            gate.set()
+            assert dispatcher.drain(timeout=5.0)
+            req2_retry = urllib.request.Request(
+                server.url + "/v1/webhooks/example",
+                data=body2,
+                method="POST",
+                headers={
+                    "Content-Type": "application/json",
+                    "X-GitHub-Event": "pull_request_review",
+                    "X-GitHub-Delivery": "sat-2",
+                    "X-Hub-Signature-256": f"sha256={_hmac_hex(secret, body2)}",
+                },
+            )
+            with urllib.request.urlopen(req2_retry, timeout=5) as resp:
+                assert resp.status == 202
+                retry_doc = json.loads(resp.read().decode("utf-8"))
+                assert [(r["rule_id"], r["status"]) for r in retry_doc["relays"]] == [
+                    ("rule-a", "duplicate_delivery"),
+                    ("rule-b", "queued"),
+                ]
+            assert dispatcher.drain(timeout=5.0)
+        finally:
+            gate.set()
+            server.close()
+            dispatcher.close()
+            thread.join(timeout=5)
+
+    assert len(receiver.received) == 4

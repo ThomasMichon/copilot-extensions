@@ -83,11 +83,13 @@ via `--webhook-relay-config <path>`, or load it programmatically via
 
 ### Supported `payload_fields`
 
-`pull_request_number`, `head_sha`, `base_ref`, `review_state`, `review_id`,
-`actor`, `event`, `action`, `delivery_id`, `repository`. Combined with
-`static_payload`, top-level properties are capped at 10 to satisfy GitHub's
-`repository_dispatch` `client_payload` limit. For `workflow_dispatch`, values
-are stringified into `inputs`.
+`pull_request_number`, `head_sha`, `review_commit_id`, `base_ref`,
+`review_state`, `review_id`, `actor`, `event`, `action`, `delivery_id`,
+`repository`. Combined with `static_payload`, top-level properties are capped
+at 10 to satisfy GitHub's `repository_dispatch` `client_payload` limit. For
+`workflow_dispatch`, values are stringified into `inputs`. `head_sha` reflects
+`pull_request.head.sha` (falling back to `review.commit_id` only when absent);
+use `review_commit_id` when a receiver specifically needs the reviewed commit.
 
 ### `credential_command` output
 

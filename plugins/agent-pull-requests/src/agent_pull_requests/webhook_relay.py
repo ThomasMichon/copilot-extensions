@@ -119,6 +119,7 @@ def _extract_payload_map(
     extracted: dict[str, Any] = {
         "pull_request_number": facts.pull_request_number,
         "head_sha": facts.head_sha,
+        "review_commit_id": facts.review_commit_id,
         "base_ref": facts.base_ref,
         "review_state": facts.review_state,
         "review_id": facts.review_id,
@@ -256,8 +257,18 @@ class RelayDeliveryOutcome:
     attempts: int
 
 
+@dataclass(frozen=True)
+class _QueuedDispatch:
+    rule: WebhookRelayRule
+    facts: WebhookEventFacts
+    delivery_key: tuple[str, str] | None
+    coalesce_key: tuple[str, str, int | None, str | None]
+    prior_coalesce: float | None
+    admitted_at: float
+
+
 class WebhookRelayDispatcher:
-    """Bounded background dispatcher with delivery dedup, coalescing, and rate limiting."""
+    """Bounded background dispatcher with delivery dedup, coalescing, and egress rate limiting."""
 
     def __init__(
         self,
@@ -276,15 +287,16 @@ class WebhookRelayDispatcher:
         self._lock = threading.Lock()
         self._closed = False
         self._stop = threading.Event()
-        self._queue: queue.Queue[tuple[WebhookRelayRule, WebhookEventFacts] | None] = (
-            queue.Queue(maxsize=config.max_queue_size)
+        self._queue: queue.Queue[_QueuedDispatch | None] = queue.Queue(
+            maxsize=config.max_queue_size
         )
         self._workers: list[threading.Thread] = []
         self._seen_deliveries: OrderedDict[tuple[str, str], float] = OrderedDict()
         self._coalesce_ts: OrderedDict[
             tuple[str, str, int | None, str | None], float
         ] = OrderedDict()
-        self._rate_windows: dict[str, deque[float]] = {}
+        self._egress_windows: dict[str, deque[float]] = {}
+        self._pending_counts: dict[str, int] = {}
 
     def _get_opener(self) -> urllib.request.OpenerDirector:
         if self._opener is not None:
@@ -309,6 +321,13 @@ class WebhookRelayDispatcher:
             worker.start()
             self._workers.append(worker)
 
+    def _prune_egress_window_locked(self, rule_id: str, now: float) -> deque[float]:
+        window = self._egress_windows.setdefault(rule_id, deque())
+        cutoff = now - 60.0
+        while window and window[0] <= cutoff:
+            window.popleft()
+        return window
+
     def _admit_rule_locked(
         self,
         rule: WebhookRelayRule,
@@ -317,6 +336,7 @@ class WebhookRelayDispatcher:
         RelayAdmissionStatus,
         tuple[str, str] | None,
         tuple[str, str, int | None, str | None],
+        float | None,
         float,
     ]:
         now = self._clock()
@@ -324,28 +344,26 @@ class WebhookRelayDispatcher:
             (rule.id, facts.delivery_id) if facts.delivery_id is not None else None
         )
         coalesce_key = (rule.id, facts.target, facts.pull_request_number, facts.head_sha)
+        prior_coalesce = self._coalesce_ts.get(coalesce_key)
 
         if self._closed:
-            return "closed", delivery_key, coalesce_key, now
+            return "closed", delivery_key, coalesce_key, prior_coalesce, now
 
         if delivery_key is not None and delivery_key in self._seen_deliveries:
             self._seen_deliveries.move_to_end(delivery_key)
-            return "duplicate_delivery", delivery_key, coalesce_key, now
+            return "duplicate_delivery", delivery_key, coalesce_key, prior_coalesce, now
 
-        last_ts = self._coalesce_ts.get(coalesce_key)
         if (
             rule.dispatch.cooldown_seconds > 0
-            and last_ts is not None
-            and (now - last_ts) < rule.dispatch.cooldown_seconds
+            and prior_coalesce is not None
+            and (now - prior_coalesce) < rule.dispatch.cooldown_seconds
         ):
-            return "coalesced", delivery_key, coalesce_key, now
+            return "coalesced", delivery_key, coalesce_key, prior_coalesce, now
 
-        window = self._rate_windows.setdefault(rule.id, deque())
-        cutoff = now - 60.0
-        while window and window[0] <= cutoff:
-            window.popleft()
-        if len(window) >= rule.dispatch.max_dispatches_per_minute:
-            return "rate_limited", delivery_key, coalesce_key, now
+        window = self._prune_egress_window_locked(rule.id, now)
+        pending = self._pending_counts.get(rule.id, 0)
+        if len(window) + pending >= rule.dispatch.max_dispatches_per_minute:
+            return "rate_limited", delivery_key, coalesce_key, prior_coalesce, now
 
         if delivery_key is not None:
             self._seen_deliveries[delivery_key] = now
@@ -358,26 +376,34 @@ class WebhookRelayDispatcher:
         while len(self._coalesce_ts) > MAX_DELIVERY_HISTORY:
             self._coalesce_ts.popitem(last=False)
 
-        window.append(now)
-        return ("dry_run" if rule.dispatch.dry_run else "queued"), delivery_key, coalesce_key, now
+        if rule.dispatch.dry_run:
+            window.append(now)
+            return "dry_run", delivery_key, coalesce_key, prior_coalesce, now
 
-    def _rollback_admission_locked(
+        self._pending_counts[rule.id] = pending + 1
+        return "queued", delivery_key, coalesce_key, prior_coalesce, now
+
+    def _release_reservation_locked(
         self,
-        rule_id: str,
         delivery_key: tuple[str, str] | None,
         coalesce_key: tuple[str, str, int | None, str | None],
         prior_coalesce: float | None,
-        recorded_now: float,
+        admitted_at: float,
     ) -> None:
-        if delivery_key is not None:
+        if delivery_key is not None and self._seen_deliveries.get(delivery_key) == admitted_at:
             self._seen_deliveries.pop(delivery_key, None)
-        if prior_coalesce is None:
-            self._coalesce_ts.pop(coalesce_key, None)
+        if self._coalesce_ts.get(coalesce_key) == admitted_at:
+            if prior_coalesce is None:
+                self._coalesce_ts.pop(coalesce_key, None)
+            else:
+                self._coalesce_ts[coalesce_key] = prior_coalesce
+
+    def _decrement_pending_locked(self, rule_id: str) -> None:
+        remaining = self._pending_counts.get(rule_id, 0) - 1
+        if remaining > 0:
+            self._pending_counts[rule_id] = remaining
         else:
-            self._coalesce_ts[coalesce_key] = prior_coalesce
-        window = self._rate_windows.get(rule_id)
-        if window and window[-1] == recorded_now:
-            window.pop()
+            self._pending_counts.pop(rule_id, None)
 
     def submit(
         self,
@@ -402,20 +428,24 @@ class WebhookRelayDispatcher:
             if not rule.match.matches(facts):
                 continue
             with self._lock:
-                coalesce_key = (
-                    rule.id,
-                    facts.target,
-                    facts.pull_request_number,
-                    facts.head_sha,
+                status, delivery_key, coalesce_key, prior_coalesce, admitted_at = (
+                    self._admit_rule_locked(rule, facts)
                 )
-                prior_coalesce = self._coalesce_ts.get(coalesce_key)
-                status, delivery_key, _, recorded_now = self._admit_rule_locked(rule, facts)
                 if status == "queued":
+                    queued = _QueuedDispatch(
+                        rule=rule,
+                        facts=facts,
+                        delivery_key=delivery_key,
+                        coalesce_key=coalesce_key,
+                        prior_coalesce=prior_coalesce,
+                        admitted_at=admitted_at,
+                    )
                     try:
-                        self._queue.put_nowait((rule, facts))
+                        self._queue.put_nowait(queued)
                     except queue.Full:
-                        self._rollback_admission_locked(
-                            rule.id, delivery_key, coalesce_key, prior_coalesce, recorded_now
+                        self._decrement_pending_locked(rule.id)
+                        self._release_reservation_locked(
+                            delivery_key, coalesce_key, prior_coalesce, admitted_at
                         )
                         status = "queue_full"
                     else:
@@ -432,77 +462,144 @@ class WebhookRelayDispatcher:
             )
         return admissions
 
-    def _send_once(self, rule: WebhookRelayRule, facts: WebhookEventFacts) -> int:
-        timeout = rule.dispatch.timeout_seconds
-        token = self._token_provider(rule, timeout)
-        auth_header = build_relay_auth_header(
-            rule.dispatch.provider,
-            token,
-            auth_scheme=rule.dispatch.auth_scheme,
-        )
-        url, body_dict, headers = build_dispatch_request(rule, facts)
-        headers["Authorization"] = auth_header
-        data = json.dumps(body_dict, allow_nan=False, separators=(",", ":")).encode("utf-8")
-        req = urllib.request.Request(  # noqa: S310
-            url, data=data, method="POST", headers=headers
-        )
-        opener = self._get_opener()
-        with opener.open(req, timeout=timeout) as resp:
-            resp.read(MAX_RESPONSE_BYTES)
-            return int(getattr(resp, "status", 204))
+    def _acquire_egress_slot(self, rule: WebhookRelayRule) -> bool:
+        with self._lock:
+            now = self._clock()
+            window = self._prune_egress_window_locked(rule.id, now)
+            if len(window) >= rule.dispatch.max_dispatches_per_minute:
+                return False
+            window.append(now)
+            return True
 
-    def _execute_dispatch(self, rule: WebhookRelayRule, facts: WebhookEventFacts) -> None:
-        attempts = 0
-        http_status: int | None = None
-        error_code: str | None = None
-        ok = False
-        for attempt in (1, 2):
-            attempts = attempt
-            try:
-                http_status = self._send_once(rule, facts)
-                if 200 <= http_status < 300:
-                    ok = True
-                    error_code = None
-                    break
-                error_code = f"http_{http_status}"
-                if http_status < 500 or attempt == 2 or self._stop.is_set():
-                    break
-            except urllib.error.HTTPError as exc:
-                http_status = int(exc.code)
-                error_code = f"http_{http_status}"
-                if http_status < 500 or attempt == 2 or self._stop.is_set():
-                    break
-            except (WebhookRelayError, urllib.error.URLError, OSError, ValueError) as exc:
-                error_code = type(exc).__name__
-                if isinstance(exc, WebhookRelayError) or attempt == 2 or self._stop.is_set():
-                    break
-            backoff = min(1.0, rule.dispatch.timeout_seconds * 0.25)
-            if self._stop.wait(backoff):
-                break
-
-        if not ok:
-            LOG.warning(
-                "webhook relay rule=%s target=%s repo=%s failed (%s after %d attempt(s))",
-                rule.id,
-                facts.target,
-                rule.dispatch.repository,
-                error_code,
-                attempts,
-            )
-        outcome = RelayDeliveryOutcome(
-            rule_id=rule.id,
-            target=facts.target,
-            delivery_id=facts.delivery_id,
-            ok=ok,
-            http_status=http_status,
-            error=error_code,
-            attempts=attempts,
-        )
+    def _emit_outcome(self, outcome: RelayDeliveryOutcome) -> None:
         if self._on_outcome is not None:
             try:
                 self._on_outcome(outcome)
             except Exception:
                 LOG.warning("webhook relay on_outcome callback failed", exc_info=True)
+
+    def _execute_dispatch(self, queued: _QueuedDispatch) -> None:
+        rule = queued.rule
+        facts = queued.facts
+        timeout = rule.dispatch.timeout_seconds
+
+        # Phase 1: pre-send preparation (credential fetch + request construction).
+        # Any failure here is provably unsent, so release dedup/cooldown reservations.
+        try:
+            token = self._token_provider(rule, timeout)
+            auth_header = build_relay_auth_header(
+                rule.dispatch.provider,
+                token,
+                auth_scheme=rule.dispatch.auth_scheme,
+            )
+            url, body_dict, headers = build_dispatch_request(rule, facts)
+            headers["Authorization"] = auth_header
+            data = json.dumps(body_dict, allow_nan=False, separators=(",", ":")).encode("utf-8")
+            req = urllib.request.Request(  # noqa: S310
+                url, data=data, method="POST", headers=headers
+            )
+        except (WebhookRelayError, ValueError, OSError) as exc:
+            with self._lock:
+                self._decrement_pending_locked(rule.id)
+                self._release_reservation_locked(
+                    queued.delivery_key,
+                    queued.coalesce_key,
+                    queued.prior_coalesce,
+                    queued.admitted_at,
+                )
+            err_name = type(exc).__name__
+            LOG.warning(
+                "webhook relay rule=%s target=%s repo=%s pre-send failed (%s); "
+                "reservation released",
+                rule.id,
+                facts.target,
+                rule.dispatch.repository,
+                err_name,
+            )
+            self._emit_outcome(
+                RelayDeliveryOutcome(
+                    rule_id=rule.id,
+                    target=facts.target,
+                    delivery_id=facts.delivery_id,
+                    ok=False,
+                    http_status=None,
+                    error=err_name,
+                    attempts=0,
+                )
+            )
+            return
+
+        # Phase 2: execution-time egress rate-limit gate (never holds lock across I/O).
+        if not self._acquire_egress_slot(rule):
+            with self._lock:
+                self._decrement_pending_locked(rule.id)
+                self._release_reservation_locked(
+                    queued.delivery_key,
+                    queued.coalesce_key,
+                    queued.prior_coalesce,
+                    queued.admitted_at,
+                )
+            LOG.warning(
+                "webhook relay rule=%s target=%s repo=%s egress rate limit exceeded",
+                rule.id,
+                facts.target,
+                rule.dispatch.repository,
+            )
+            self._emit_outcome(
+                RelayDeliveryOutcome(
+                    rule_id=rule.id,
+                    target=facts.target,
+                    delivery_id=facts.delivery_id,
+                    ok=False,
+                    http_status=None,
+                    error="egress_rate_limited",
+                    attempts=0,
+                )
+            )
+            return
+
+        with self._lock:
+            self._decrement_pending_locked(rule.id)
+
+        # Phase 3: single outbound POST attempt. Dispatch endpoints lack an idempotency
+        # key, so ambiguous transport or 5xx errors are reported without blind reposting.
+        http_status: int | None = None
+        error_code: str | None = None
+        ok = False
+        try:
+            opener = self._get_opener()
+            with opener.open(req, timeout=timeout) as resp:
+                resp.read(MAX_RESPONSE_BYTES)
+                http_status = int(getattr(resp, "status", 204))
+            if 200 <= http_status < 300:
+                ok = True
+            else:
+                error_code = f"http_{http_status}"
+        except urllib.error.HTTPError as exc:
+            http_status = int(exc.code)
+            error_code = f"http_{http_status}"
+        except (WebhookRelayError, urllib.error.URLError, OSError, ValueError) as exc:
+            error_code = type(exc).__name__
+
+        if not ok:
+            LOG.warning(
+                "webhook relay rule=%s target=%s repo=%s dispatch failed (%s)",
+                rule.id,
+                facts.target,
+                rule.dispatch.repository,
+                error_code,
+            )
+        self._emit_outcome(
+            RelayDeliveryOutcome(
+                rule_id=rule.id,
+                target=facts.target,
+                delivery_id=facts.delivery_id,
+                ok=ok,
+                http_status=http_status,
+                error=error_code,
+                attempts=1,
+            )
+        )
 
     def _worker_loop(self) -> None:
         while True:
@@ -515,8 +612,7 @@ class WebhookRelayDispatcher:
             try:
                 if item is None:
                     return
-                rule, facts = item
-                self._execute_dispatch(rule, facts)
+                self._execute_dispatch(item)
             except Exception:
                 LOG.warning("webhook relay worker error", exc_info=True)
             finally:
@@ -534,25 +630,57 @@ class WebhookRelayDispatcher:
         return True
 
     def close(self, timeout: float = 5.0) -> None:
-        """Stop accepting new relays, cancel unstarted queued items, and join workers."""
+        """Close admission, drain accepted work within timeout, and report unsettled items."""
         with self._lock:
             if self._closed:
                 return
             self._closed = True
             workers = list(self._workers)
+        deadline = time.monotonic() + max(0.1, timeout)
+        # Drain accepted dispatches before signaling workers to exit so graceful
+        # shutdown never silently discards already-acknowledged 202 work.
+        self.drain(timeout=max(0.0, deadline - time.monotonic()))
         self._stop.set()
+        unsettled: list[_QueuedDispatch] = []
         while True:
             try:
-                self._queue.get_nowait()
-                self._queue.task_done()
+                leftover = self._queue.get_nowait()
             except queue.Empty:
                 break
+            self._queue.task_done()
+            if leftover is not None:
+                unsettled.append(leftover)
+        for item in unsettled:
+            with self._lock:
+                self._decrement_pending_locked(item.rule.id)
+                self._release_reservation_locked(
+                    item.delivery_key,
+                    item.coalesce_key,
+                    item.prior_coalesce,
+                    item.admitted_at,
+                )
+            LOG.warning(
+                "webhook relay rule=%s target=%s delivery=%s unsettled on shutdown",
+                item.rule.id,
+                item.facts.target,
+                item.facts.delivery_id,
+            )
+            self._emit_outcome(
+                RelayDeliveryOutcome(
+                    rule_id=item.rule.id,
+                    target=item.facts.target,
+                    delivery_id=item.facts.delivery_id,
+                    ok=False,
+                    http_status=None,
+                    error="shutdown_unsettled",
+                    attempts=0,
+                )
+            )
         for _ in workers:
             try:
                 self._queue.put_nowait(None)
             except queue.Full:
                 break
-        deadline = time.monotonic() + max(0.1, timeout)
         for worker in workers:
             remaining = max(0.05, deadline - time.monotonic())
             worker.join(timeout=remaining)

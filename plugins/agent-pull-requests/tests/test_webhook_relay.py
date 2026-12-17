@@ -284,11 +284,17 @@ def test_config_validation_and_file_loading(tmp_path: Path) -> None:
 
 
 def test_fact_extraction_and_matchers_github_and_gitea() -> None:
+    review_id_64bit = 4_294_967_301
+    diverged_payload = json.loads(_review_payload().decode("utf-8"))
+    diverged_payload["review"]["id"] = review_id_64bit
+    diverged_payload["review"]["commit_id"] = _SHA_B
+    diverged_payload["pull_request"]["head"]["sha"] = _SHA_A
+
     gh_facts = extract_webhook_facts(
         "example",
         "pull_request_review",
         "gh-d-1",
-        json.loads(_review_payload().decode("utf-8")),
+        diverged_payload,
     )
     assert gh_facts == WebhookEventFacts(
         target="example",
@@ -298,12 +304,39 @@ def test_fact_extraction_and_matchers_github_and_gitea() -> None:
         actor="copilot-pull-request-reviewer[bot]",
         actor_type="Bot",
         review_state="commented",
-        review_id=9001,
+        review_id=review_id_64bit,
         pull_request_number=42,
         head_sha=_SHA_A,
+        review_commit_id=_SHA_B,
         base_ref="dev",
         repository="octocat/example",
     )
+
+    cfg_64 = WebhookRelayConfig.parse(
+        _wrap_config(
+            [
+                _base_rule_dict(
+                    extra_dispatch={
+                        "dry_run": True,
+                        "payload_fields": [
+                            "pull_request_number",
+                            "head_sha",
+                            "review_commit_id",
+                            "review_id",
+                        ],
+                    }
+                )
+            ]
+        ),
+        require_credential_command=False,
+    )
+    _, payload_body, _ = build_dispatch_request(cfg_64.rules[0], gh_facts)
+    assert payload_body["client_payload"] == {
+        "pull_request_number": 42,
+        "head_sha": _SHA_A,
+        "review_commit_id": _SHA_B,
+        "review_id": review_id_64bit,
+    }
 
     matcher = WebhookRelayMatch.parse(
         {
@@ -478,15 +511,17 @@ def test_dispatcher_github_repository_dispatch_and_safeguards() -> None:
         _SHA_A,
         _SHA_B,
     }
-    assert all(req["body"]["client_payload"]["pull_request_number"] == 42 for req in forge.requests)
+    assert all(
+        req["body"]["client_payload"]["pull_request_number"] == 42 for req in forge.requests
+    )
     assert len(outcomes) == 2 and all(o.ok and o.http_status == 204 for o in outcomes)
 
 
-def test_dispatcher_gitea_workflow_dispatch_and_retries_and_redirects() -> None:
+def test_dispatcher_gitea_workflow_dispatch_no_blind_retry_and_redirects() -> None:
     outcomes: list[RelayDeliveryOutcome] = []
     fake_token = "gitea_tok_xyz"  # noqa: S105
 
-    # First delivery gets 502 then 204 (bounded single retry); second gets 302 (refused).
+    # First delivery gets 502 (single attempt; never blindly reposted), second gets 204, third 302.
     with _MockForgeServer(responses=[502, 204, 302]) as forge:
         cfg = WebhookRelayConfig.parse(
             _wrap_config(
@@ -535,35 +570,140 @@ def test_dispatcher_gitea_workflow_dispatch_and_retries_and_redirects() -> None:
                     "sender": {"login": "reviewer-bot"},
                 }
             ).encode("utf-8")
-            assert [
-                a.status
-                for a in dispatcher.submit("internal", "pull_request_approved", "gt-1", body)
-            ] == ["queued"]
-            assert dispatcher.drain(timeout=5.0)
-            assert [
-                a.status
-                for a in dispatcher.submit("internal", "pull_request_approved", "gt-2", body)
-            ] == ["queued"]
-            assert dispatcher.drain(timeout=5.0)
+            for did in ("gt-1", "gt-2", "gt-3"):
+                assert [
+                    a.status
+                    for a in dispatcher.submit("internal", "pull_request_approved", did, body)
+                ] == ["queued"]
+                assert dispatcher.drain(timeout=5.0)
         finally:
             dispatcher.close()
 
     assert len(forge.requests) == 3
     assert (
-        forge.requests[0]["path"]
+        forge.requests[1]["path"]
         == "/repos/org/private/actions/workflows/maintainer-approval.yml/dispatches"
     )
-    assert forge.requests[0]["headers"]["authorization"] == ("tok" + "en ") + fake_token
-    assert forge.requests[0]["body"] == {
+    assert forge.requests[1]["headers"]["authorization"] == ("tok" + "en ") + fake_token
+    assert forge.requests[1]["body"] == {
         "ref": "main",
         "inputs": {"pull_request_number": "77", "head_sha": _SHA_A},
     }
-    assert outcomes[0].ok is True and outcomes[0].attempts == 2 and outcomes[0].http_status == 204
+    assert outcomes[0].ok is False and outcomes[0].attempts == 1 and outcomes[0].http_status == 502
+    assert outcomes[1].ok is True and outcomes[1].attempts == 1 and outcomes[1].http_status == 204
     assert (
-        outcomes[1].ok is False
-        and outcomes[1].attempts == 1
-        and outcomes[1].error == "WebhookRelayError"
+        outcomes[2].ok is False
+        and outcomes[2].attempts == 1
+        and outcomes[2].error == "WebhookRelayError"
     )
+
+
+def test_credential_failure_releases_reservation_and_graceful_shutdown_drains() -> None:
+    outcomes: list[RelayDeliveryOutcome] = []
+    should_fail = [True]
+
+    def flaky_cred(_rule: Any, _timeout: float) -> str:
+        if should_fail[0]:
+            raise WebhookRelayError("vault_temporarily_unavailable")
+        return "gho_recovered_token"
+
+    with _MockForgeServer(responses=[204, 204]) as forge:
+        cfg = WebhookRelayConfig.parse(
+            _wrap_config([_base_rule_dict(api_base=forge.url)]),
+            require_credential_command=False,
+            allow_loopback_http=True,
+        )
+        dispatcher = WebhookRelayDispatcher(
+            cfg,
+            token_provider=flaky_cred,
+            on_outcome=outcomes.append,
+        )
+        try:
+            # Pre-send credential failure releases delivery + cooldown reservation.
+            a1 = dispatcher.submit("example", "pull_request_review", "cred-1", _review_payload())
+            assert a1[0].status == "queued"
+            assert dispatcher.drain(timeout=5.0)
+            assert outcomes[-1].ok is False and outcomes[-1].attempts == 0
+
+            # Once credentials recover, redelivering the SAME delivery_id succeeds.
+            should_fail[0] = False
+            a2 = dispatcher.submit("example", "pull_request_review", "cred-1", _review_payload())
+            assert a2[0].status == "queued"
+            # Graceful close() drains accepted work without silently discarding it.
+            dispatcher.close(timeout=5.0)
+        finally:
+            dispatcher.close()
+
+    assert len(forge.requests) == 1
+    assert outcomes[-1].ok is True and outcomes[-1].http_status == 204
+
+
+def test_egress_rate_limit_enforced_across_backlog_window_boundary() -> None:
+    now = [1000.0]
+    gate = threading.Event()
+    entered = threading.Event()
+    outcomes: list[RelayDeliveryOutcome] = []
+
+    def gated_token(_rule: Any, _timeout: float) -> str:
+        entered.set()
+        gate.wait(timeout=5.0)
+        return "gho_window_tok"
+
+    with _MockForgeServer(responses=[204, 204, 204]) as forge:
+        cfg = WebhookRelayConfig.parse(
+            _wrap_config(
+                [
+                    _base_rule_dict(
+                        api_base=forge.url,
+                        extra_dispatch={
+                            "cooldown_seconds": 0.0,
+                            "max_dispatches_per_minute": 2,
+                        },
+                    )
+                ],
+                max_concurrent=1,
+                max_queue=8,
+            ),
+            require_credential_command=False,
+            allow_loopback_http=True,
+        )
+        dispatcher = WebhookRelayDispatcher(
+            cfg,
+            token_provider=gated_token,
+            clock=lambda: now[0],
+            on_outcome=outcomes.append,
+        )
+        try:
+            assert (
+                dispatcher.submit(
+                    "example", "pull_request_review", "b-1", _review_payload(pr_number=1)
+                )[0].status
+                == "queued"
+            )
+            assert entered.wait(timeout=5.0)
+            assert (
+                dispatcher.submit(
+                    "example", "pull_request_review", "b-2", _review_payload(pr_number=2)
+                )[0].status
+                == "queued"
+            )
+            # Advance clock > 60s while b-1 and b-2 are still pending in-flight/queued:
+            # pending items STILL count toward the rule's 2/min ceiling, blocking b-3!
+            now[0] += 65.0
+            assert (
+                dispatcher.submit(
+                    "example", "pull_request_review", "b-3", _review_payload(pr_number=3)
+                )[0].status
+                == "rate_limited"
+            )
+            gate.set()
+            assert dispatcher.drain(timeout=5.0)
+        finally:
+            gate.set()
+            dispatcher.close()
+
+    assert len(forge.requests) == 2
+    assert all(o.ok for o in outcomes)
 
 
 def test_dispatcher_queue_full_and_dry_run_and_build_request() -> None:
