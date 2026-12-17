@@ -404,6 +404,11 @@ def repair_windows_footprint_acls(target: Path, *, deadline: float) -> bool:
 
     repaired = False
     with _fs.hold_footprint_lease(target, exclusive=True, deadline=deadline):
+        # Invalidate any prior completion receipt before mutating ACLs so an
+        # interruption after repairing directories cannot skip remaining files on retry.
+        if os.path.lexists(receipt_path):
+            _fs.ordinary(receipt_path)
+            _unlink_file_with_retry(receipt_path, deadline=deadline)
         if _ensure_windows_explicit_user_dir_acl(target):
             repaired = True
         for d in top_dirs[1:]:

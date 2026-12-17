@@ -1069,6 +1069,43 @@ def test_windows_same_commit_unchanged_repairs_legacy_dacl_and_rejects_junction_
         _publish._read_windows_sddl(nested / "SKILL.md"), user_sid, directory=False,
     )
 
+    # Interruption/retry regression: with a matching receipt present, corrupt BOTH a
+    # nested directory AND its protected payload file, interrupt after the directory
+    # ACL is repaired (before payload file re-publication), and verify the stale receipt
+    # was deleted so the retry completes the payload file repair.
+    payload_file = nested / "SKILL.md"
+    _apply_legacy_owner_rights_dacl(nested)
+    _apply_legacy_owner_rights_dacl(payload_file)
+    assert _publish._win_acl_receipt_path(output).is_file()
+    real_write_atomic = _publish._write_file_atomic
+
+    def interrupt_on_payload(
+        target_path: Path, data: bytes, *, mode: int = 0o600, deadline: float | None = None,
+    ) -> None:
+        if target_path == payload_file:
+            raise RuntimeError("simulated interruption mid-ACL repair")
+        real_write_atomic(target_path, data, mode=mode, deadline=deadline)
+
+    monkeypatch.setattr(_publish, "_write_file_atomic", interrupt_on_payload)
+    with pytest.raises(RuntimeError, match="simulated interruption mid-ACL repair"):
+        producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    # Directory was repaired before interruption, receipt was invalidated, payload still legacy.
+    assert not _publish._win_acl_receipt_path(output).exists()
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(nested), user_sid, directory=True,
+    )
+    assert not _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(payload_file), user_sid, directory=False,
+    )
+
+    monkeypatch.setattr(_publish, "_write_file_atomic", real_write_atomic)
+    fourth = producer.promote_local(repo, output, commit=dev_commit, apps=("demo-app",), uv="/fake/uv")
+    assert fourth["action"] == "unchanged"
+    assert _publish._win_acl_receipt_path(output).is_file()
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(payload_file), user_sid, directory=False,
+    )
+
     # Part B: Deterministic check that BOTH _write_temp_bytes and write_selector_temp
     # route Windows file creation through _daemon_instance_owner.open_private (never
     # plain os.open), so reverting either writer's S4U fix fails deterministically even
@@ -1081,7 +1118,7 @@ def test_windows_same_commit_unchanged_repairs_legacy_dacl_and_rejects_junction_
 
     def spy_open_private(path: Path, flags: int, mode: int = 0o600) -> int:
         private_calls.append(Path(path))
-        return real_open_private(path, flags, mode)
+        return int(real_open_private(path, flags, mode))
 
     def forbid_plain_os_open(path: str | bytes | os.PathLike[str], flags: int, mode: int = 0o777) -> int:
         if isinstance(path, (str, os.PathLike)) and Path(path).parent == tmp_path:
