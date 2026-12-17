@@ -245,6 +245,7 @@ class WatchService:
                 if self.observer.repositories is None:
                     raise
                 self._check()
+                self.observer.last_cycle_needs_hint_followup = False
                 self._last_cycle = {
                     "status": "observed", "observed": 0, "unavailable": 1, "unbound": 0,
                 }
@@ -256,6 +257,8 @@ class WatchService:
                 raise RuntimeError("watch observation outcome uncertain")
             if (
                 not self._stop.is_set()
+                and self._last_cycle is not None
+                and self._last_cycle.get("unavailable", 0) == 0
                 and self.observer.last_cycle_needs_hint_followup
             ):
                 with self._wake_lock:

@@ -48,6 +48,7 @@ def _snapshot(repo: str, number: int, head_sha: str) -> PRSnapshot:
             "repo": repo,
             "pr": number,
             "provider": "azure-devops",
+            "api_base": "https://dev.azure.com/org",
             "pr_state": "open",
             "merged": False,
             "head_sha": head_sha,
@@ -55,9 +56,13 @@ def _snapshot(repo: str, number: int, head_sha: str) -> PRSnapshot:
             "base_sha": "b" * 40,
             "mergeable": True,
             "checks_state": "SUCCESS",
+            "checks_complete": True,
             "title": f"PR #{number}",
             "draft": False,
+            "author": "alice",
             "reviews": [],
+            "check_failures": [],
+            "reviews_complete": False,
             "updated_at": "2026-12-16T00:00:00Z",
         },
     )
@@ -271,6 +276,91 @@ def test_replay_observer_recurring_overlapping_hints_never_skip_periodic_members
     assert all_visited == set(range(1, 51))
     # Specifically verify #17 and #18 were NOT skipped after cycle 1.
     assert 17 in seen_per_cycle[1] and 18 in seen_per_cycle[1]
+
+
+def test_replay_observer_refresh_hint_refreshes_retained_terminal_pr_and_suppresses_backpressure_followup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests.repository_contract import RepositoryBackpressure
+
+    now = 1_700_000_000
+    store = ReplayStore(
+        tmp_path / "term", "ns-term", clock=lambda: now,
+        repository_cache=True, repository_continuing=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity(
+        "ns-term", "github", "https://github.com", "gh-acct", "owner/repo",
+    )
+    cfg = tmp_path / "inv.json"
+    cfg.write_text("{}", encoding="utf-8")
+    binding = NativeObservationBinding(
+        identity.key,
+        identity.repo,
+        sys.executable,
+        credential_command=(sys.executable,),
+        repository_identity=identity,
+        inventory_config=str(cfg),
+    )
+    observer = ReplayObserver(store, bindings=(binding,), native_read_concurrency=1)
+    open_numbers: list[int] = [10]
+    titles: dict[int, str] = {10: "Initial"}
+    states: dict[int, tuple[str, bool]] = {10: ("open", False)}
+    reads: list[int] = []
+
+    monkeypatch.setattr("agent_pull_requests.watch_observer.qualify_native", lambda *_a, **_k: None)
+    monkeypatch.setattr(
+        "agent_pull_requests.watch_observer.fetch_inventory",
+        lambda *_a, **_k: {"outcome": "complete", "numbers": list(open_numbers), "pages": 1, "error": ""},
+    )
+
+    def fake_fetch(_repo: str, number: int, _command: str, **_kwargs: Any) -> PRSnapshot:
+        reads.append(number)
+        pr_state, merged = states[number]
+        snap = _snapshot(identity.repo, number, "a" * 40)
+        assert snap.native_snapshot is not None
+        snap.native_snapshot["provider"] = "github"
+        snap.native_snapshot["api_base"] = "https://github.com"
+        snap.native_snapshot["pr_state"] = pr_state
+        snap.native_snapshot["merged"] = merged
+        snap.native_snapshot["title"] = titles[number]
+        return PRSnapshot(
+            pr_state=pr_state, merged=merged, head_sha=snap.head_sha,
+            mergeable=snap.mergeable, review_decision=snap.review_decision,
+            checks_state=snap.checks_state, updated_at=snap.updated_at,
+            provider="github", native_snapshot=snap.native_snapshot,
+        )
+
+    monkeypatch.setattr("agent_pull_requests.watch_observer.fetch_snapshot", fake_fetch)
+
+    # Cycle 1: #10 is open; Cycle 2: #10 departs inventory and becomes closed/merged (terminal retained row).
+    observer.cycle(expires_at=now + 600)
+    open_numbers.clear()
+    states[10] = ("closed", True)
+    observer.cycle(expires_at=now + 600)
+
+    # Cycle 3: #10 is no longer in periodic plans(), yet a refresh-hint for #10 refreshes post-close edits!
+    reads.clear()
+    titles[10] = "Post-close edited title"
+    observer.enqueue_refresh_hint(identity.key, 10)
+    observer.cycle(expires_at=now + 600)
+    assert reads == [10]
+    cached_state = store._review_transaction(lambda d: d["repository_cache"], expires_at=now + 600)
+    row_10 = next(p for p in cached_state["repositories"][0]["pulls"] if p["number"] == 10)
+    assert row_10["facts"]["title"] == "Post-close edited title"
+    assert row_10["member"] is False
+
+    # Backpressure during a hinted cycle must NOT leave last_cycle_needs_hint_followup True.
+    observer.enqueue_refresh_hint(identity.key, 10)
+
+    def raise_bp(*_a: Any, **_k: Any) -> Any:
+        raise RepositoryBackpressure("full")
+
+    monkeypatch.setattr(observer, "_consume", raise_bp)
+    with pytest.raises(RepositoryBackpressure):
+        observer.cycle(expires_at=now + 600)
+    assert observer.last_cycle_needs_hint_followup is False
+    assert observer.has_pending_refresh_hints() is True
 
 
 def test_repository_gateway_refresh_hint_capabilities_validation_and_errors(tmp_path: Path) -> None:

@@ -383,11 +383,19 @@ class ReplayObserver:
             scan["outcome"] == "unavailable" for scan in inventories.values()
         )
         repository_targets = self._disk_call(lambda: repositories.plans(inventories, **authority), **authority)
+        cached_keys_fn = getattr(repositories, "cached_keys", None)
+        cached_keys: frozenset[TargetKey] = (
+            self._disk_call(lambda: cached_keys_fn(**authority), **authority)
+            if callable(cached_keys_fn) else frozenset()
+        )
         complete_repo_keys = {
             repo_key for repo_key, scan in inventories.items()
             if scan.get("outcome") == "complete"
         }
-        known_pairs = {(key[0], key[2]) for key in repository_targets}
+        known_pairs = (
+            {(key[0], key[2]) for key in repository_targets}
+            | {(key[0], key[2]) for key in cached_keys}
+        )
         self._refresh_hints.prune_unknown(
             pre_inventory_hints,
             complete_repo_keys=complete_repo_keys,
@@ -413,7 +421,12 @@ class ReplayObserver:
         prepared_ancestry.clear()
         inventoried = True
         keys = sorted(key for key in repository_targets if key not in seen and key[:2] in qualified)
-        if keys:
+        retained_hint_keys = sorted(
+            key for key in cached_keys
+            if key not in seen and key not in repository_targets and key[:2] in qualified
+        )
+        hint_available_keys = keys + retained_hint_keys
+        if hint_available_keys:
             current_keys = self._disk_call(lambda: repositories.members(**authority), **authority)
             # Keep the full un-excluded rings so periodic cursors never skip indices across hinted cycles.
             all_members = [key for key in keys if key in current_keys]
@@ -437,7 +450,7 @@ class ReplayObserver:
             periodic_pool = periodic_pool[:_MAX_REPOSITORY_READS]
 
             hinted_keys, claimed_hints, _has_hint_overflow = self._refresh_hints.select_targets(
-                keys,
+                hint_available_keys,
                 periodic_runnable_count=len(periodic_pool),
                 max_total=_MAX_REPOSITORY_READS,
             )
@@ -503,7 +516,10 @@ class ReplayObserver:
             def progress_batch(reads: list[tuple[ObservationTarget, PRSnapshot | None]]) -> None:
                 capture_batch(reads, on_committed=_record_committed)
 
-            targets = [repository_targets[key] for key in selected]
+            targets = [
+                repository_targets.get(key) or ObservationTarget(key[0], key[1], key[2], frozenset())
+                for key in selected
+            ]
             result = {}
             try:
                 if any(binding.snapshot_batch is not None for binding in self.bindings.values()):
@@ -545,9 +561,9 @@ class ReplayObserver:
                 if deferred_scopes:
                     deferred_scope_ids.update("batch:" + scope_id for scope_id in deferred_scopes)
                 deferred_pairs = {(k[0], k[2]) for k in deferred_keys}
-                available_by_pair = {(k[0], k[2]): k for k in keys}
+                available_by_pair = {(k[0], k[2]): k for k in hint_available_keys}
                 remaining_hints = self._refresh_hints.snapshot()
-                if any(
+                if result.get("status") == "observed" and any(
                     pair in available_by_pair
                     and pair not in deferred_pairs
                     and self._scope_id(available_by_pair[pair]) not in deferred_scope_ids
