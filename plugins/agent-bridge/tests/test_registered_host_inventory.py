@@ -448,3 +448,56 @@ def test_v2_stale_earlier_boot_hint_first_is_rejected_for_current_boot_host(
     targets_loc, source_loc = inventory.registered_hosts()
     assert source_loc["availability"] == "unavailable"
     assert targets_loc[0]["registration"]["session_id"] is None
+
+
+def test_v2_warm_reads_skip_historical_directory_scans_beyond_cache_capacity(
+    host: Any, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    import agent_remote_driver.session_host.registered_inventory as core_inv
+
+    record, _, path, _ = host
+    path.unlink()
+    record["source_member"] = "agent_remote_driver/session_host/launch_v2_host.py"
+    v2_root = tmp_path / "v2-many"
+    # Create more historical session dirs than cache capacity to verify no thrashing.
+    for index in range(10):
+        old_dir = v2_root / f"historical-{index:02d}"
+        old_dir.mkdir(parents=True)
+        (old_dir / (f"{index:032x}.json")).write_text("{}", encoding="utf-8")
+    live_dir = v2_root / "live-host"
+    live_dir.mkdir(parents=True)
+    (live_dir / ("f" * 32 + ".json")).write_text(json.dumps({
+        "contract": "copilot-driver.host-registration",
+        "version": 2,
+        "session_id": "live-indexed-v2",
+        "launch_id": "f" * 32,
+        "port": 4321,
+        "host_pid": 123,
+        "host_start_ticks": 987654,
+        "boot_id": "fixture-boot",
+    }), encoding="utf-8")
+
+    small_cache = core_inv._V2HintCache(max_entries=4)
+    monkeypatch.setattr(core_inv, "_V2_HINTS", small_cache)
+    monkeypatch.setattr(inventory, "process_start_time", lambda _pid: "987654")
+    scan_calls = 0
+
+    def counting_files() -> list[Path]:
+        nonlocal scan_calls
+        scan_calls += 1
+        return small_cache.list_files(v2_root)
+
+    monkeypatch.setattr(core_inv, "_v2_registration_files", counting_files)
+
+    # First cold read scans once and indexes the live PID.
+    targets, source = inventory.registered_hosts()
+    assert source == {"availability": "available", "reason": None}
+    assert [t["handle"] for t in targets] == ["live-indexed-v2"]
+    assert scan_calls == 1
+
+    # Warm repeated reads hit the live-PID index directly with ZERO directory scans.
+    for _ in range(5):
+        targets, source = inventory.registered_hosts()
+        assert source == {"availability": "available", "reason": None}
+        assert [t["handle"] for t in targets] == ["live-indexed-v2"]
+    assert scan_calls == 1

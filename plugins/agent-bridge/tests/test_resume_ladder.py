@@ -377,3 +377,50 @@ async def test_still_live_child_retries_termination_via_retained_process_across_
         assert getattr(session, "_pending_teardown", None) is None
         assert terminate_calls == 2
         assert spawn_mock.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_failed_resume_pending_teardown_blocks_stop_and_end_until_settled(
+    tmp_db: Any, spawn_target: Any, mock_acp_client: MagicMock,
+) -> None:
+    """After a failed classic resume, stop_session and end_session settle
+    _pending_teardown before releasing worktree ownership or deleting the session."""
+    import time
+    from dataclasses import replace
+    from agent_bridge.session_host.spawner import RemoteSpawnCleanupPendingError
+
+    wt_target = replace(spawn_target, worktree_id="wt-pending-teardown")
+    agent_proc = _mock_agent_proc()
+    with patch("agent_bridge.session_manager.spawn", return_value=agent_proc), \
+         patch("agent_bridge.session_manager.AcpClient", return_value=mock_acp_client):
+        sm = SessionManager(tmp_db)
+        session = await _make_stopped_session(sm, wt_target, mock_acp_client)
+        assert tmp_db.reserve_worktree_ownership("wt-pending-teardown", session.session_id, now=time.time())
+        mock_acp_client.start = AsyncMock()
+        mock_acp_client.load_session = AsyncMock(side_effect=ConnectionError("Connection closed"))
+        mock_acp_client.shutdown = AsyncMock(side_effect=OSError("still alive"))
+
+        with pytest.raises(RemoteSpawnCleanupPendingError):
+            await sm.resume_session(session.session_id, drain=False)
+
+        # Both stop_session and end_session refuse while teardown remains unconfirmed,
+        # preserving both the session record and worktree ownership.
+        with pytest.raises(RemoteSpawnCleanupPendingError):
+            await sm.stop_session(session.session_id)
+        with pytest.raises(RemoteSpawnCleanupPendingError):
+            await sm.end_session(session.session_id)
+        assert sm.get_session(session.session_id) is not None
+        owned = tmp_db.execute_read(
+            "SELECT session_id FROM worktree_ownership WHERE worktree_id=?",
+            ("wt-pending-teardown",),
+        )
+        assert len(owned) == 1 and owned[0]["session_id"] == session.session_id
+
+        # Once teardown succeeds, end_session settles cleanly and releases ownership.
+        mock_acp_client.shutdown = AsyncMock(return_value=None)
+        await sm.end_session(session.session_id)
+        assert sm.get_session(session.session_id) is None
+        assert not tmp_db.execute_read(
+            "SELECT * FROM worktree_ownership WHERE worktree_id=?",
+            ("wt-pending-teardown",),
+        )

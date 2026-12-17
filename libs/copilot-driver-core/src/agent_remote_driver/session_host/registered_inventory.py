@@ -41,7 +41,7 @@ def _record_boot_id(record: dict[str, str]) -> str | None:
 
 
 class _V2HintCache:
-    """Bounded stat-keyed cache for v2 registration directory scans and hints."""
+    """Bounded stat-keyed cache and live-PID index for v2 registration hints."""
 
     def __init__(self, *, max_entries: int = _MAX_V2_CACHE_ENTRIES) -> None:
         self._max_entries = max_entries
@@ -52,6 +52,7 @@ class _V2HintCache:
         self._hints: OrderedDict[
             Path, tuple[tuple[int, int, int], _V2ParsedHint | None, bool]
         ] = OrderedDict()
+        self._by_pid: OrderedDict[int, Path] = OrderedDict()
 
     def clear(self) -> None:
         with self._lock:
@@ -59,6 +60,25 @@ class _V2HintCache:
             self._session_dirs = []
             self._dir_files.clear()
             self._hints.clear()
+            self._by_pid.clear()
+
+    def indexed_path(self, pid: int) -> Path | None:
+        with self._lock:
+            path = self._by_pid.get(pid)
+            if path is not None:
+                self._by_pid.move_to_end(pid)
+            return path
+
+    def remember_pid(self, pid: int, path: Path) -> None:
+        with self._lock:
+            self._by_pid[pid] = path
+            self._by_pid.move_to_end(pid)
+            while len(self._by_pid) > self._max_entries:
+                self._by_pid.popitem(last=False)
+
+    def forget_pid(self, pid: int) -> None:
+        with self._lock:
+            self._by_pid.pop(pid, None)
 
     def list_files(self, root: Path) -> list[Path]:
         try:
@@ -282,20 +302,35 @@ def _collect(
     endpoint_expected = 0
     seen: set[int] = set()
     if v2_owners:
-        for path in _v2_registration_files():
+        def _try_v2_path(path: Path) -> None:
             parsed, failed = _V2_HINTS.load_hint(path)
             if failed or parsed is None:
-                continue
+                return
             hint_pid, hint_ticks, hint_sid, hint_boot = parsed
             if hint_pid not in v2_owners or hint_pid in seen:
-                continue
+                return
             expected_boot = record_boots.get(hint_pid)
             if expected_boot is not None and hint_boot != expected_boot:
-                continue
+                return
             if birth_reader(hint_pid) != str(hint_ticks):
-                continue
+                return
             seen.add(hint_pid)
+            _V2_HINTS.remember_pid(hint_pid, path)
             targets.append(_target(hint_pid, v2_owners[hint_pid], hint_sid, str(hint_ticks), None))
+
+        # Fast path: verify already-indexed live v2 hosts directly without scanning
+        # historical session directories.
+        for pid in list(v2_owners):
+            indexed = _V2_HINTS.indexed_path(pid)
+            if indexed is not None:
+                _try_v2_path(indexed)
+                if pid not in seen:
+                    _V2_HINTS.forget_pid(pid)
+        if any(pid not in seen for pid in v2_owners):
+            for path in _v2_registration_files():
+                _try_v2_path(path)
+                if all(pid in seen for pid in v2_owners):
+                    break
     for path, owners in by_file.items():
         try:
             if path.is_symlink():
