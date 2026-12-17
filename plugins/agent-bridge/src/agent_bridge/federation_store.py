@@ -134,7 +134,7 @@ class FederationHubStore:
         self.heartbeat_interval_s = heartbeat_interval_s
 
         self._lock = Lock()
-        self._stream_locks: dict[tuple[str, str, str], Lock] = {}
+        self._spoke_locks: dict[str, Lock] = {}
         self._spokes: dict[str, SpokeRecord] = {}
         # Namespaced by (spoke_id, session_id) so colliding IDs never mix histories.
         self._session_logs: dict[StreamKey, EventLog] = {}
@@ -163,13 +163,12 @@ class FederationHubStore:
     def _emit_fleet(self, event: str, data: dict[str, Any]) -> SseEvent:
         return self.fleet_event_log.append(event, data)
 
-    def _stream_lock(self, kind: str, spoke_id: str, session_id: str) -> Lock:
-        key = (kind, spoke_id, session_id)
+    def _spoke_lock(self, spoke_id: str, *, create: bool = False) -> Lock | None:
         with self._lock:
-            lock = self._stream_locks.get(key)
-            if lock is None:
+            lock = self._spoke_locks.get(spoke_id)
+            if lock is None and create:
                 lock = Lock()
-                self._stream_locks[key] = lock
+                self._spoke_locks[spoke_id] = lock
             return lock
 
     def _rebuild_indexes_locked(self) -> None:
@@ -210,8 +209,6 @@ class FederationHubStore:
         for wm_key in [k for k in self._seen_live_seqs if k[0] == spoke_id]:
             self._seen_live_seqs.pop(wm_key, None)
             self._retired_live_watermarks.pop(wm_key, None)
-        for lock_key in [k for k in self._stream_locks if k[1] == spoke_id]:
-            self._stream_locks.pop(lock_key, None)
 
     def _record_retired_watermark_locked(
         self,
@@ -272,180 +269,197 @@ class FederationHubStore:
     def register_spoke(self, hello: HelloFrame, *, now: float | None = None) -> HelloAckFrame:
         """Register or reconnect a spoke and return ingested cursor watermarks."""
         ts = time.time() if now is None else now
-        with self._lock:
-            existing = self._spokes.get(hello.spoke_id)
-            same_epoch = existing is not None and existing.epoch == hello.epoch
-            if existing is None:
-                spoke = SpokeRecord(
-                    spoke_id=hello.spoke_id,
-                    epoch=hello.epoch,
-                    machine=hello.machine,
-                    environment=hello.environment,
-                    bridge_version=hello.bridge_version,
-                    http_protocol_version=hello.http_protocol_version,
-                    capabilities=dict(hello.capabilities),
-                    status="connected",
-                    connected_at=ts,
-                    last_heartbeat_at=ts,
-                )
-                self._spokes[hello.spoke_id] = spoke
-            else:
-                existing.machine = hello.machine
-                existing.environment = hello.environment
-                existing.bridge_version = hello.bridge_version
-                existing.http_protocol_version = hello.http_protocol_version
-                existing.capabilities = dict(hello.capabilities)
-                existing.status = "connected"
-                existing.connected_at = ts
-                existing.last_heartbeat_at = ts
-                existing.disconnected_at = None
-                if not same_epoch:
-                    existing.epoch = hello.epoch
-                    existing.session_cursors.clear()
-                    existing.live_cursors.clear()
-                    self._purge_spoke_streams_locked(hello.spoke_id)
-                spoke = existing
-            known_cursors = dict(spoke.session_cursors) if same_epoch else {}
-            live_cursors = dict(spoke.live_cursors) if same_epoch else {}
-            self._rebuild_indexes_locked()
-            summary = spoke.to_summary()
+        spoke_lock = self._spoke_lock(hello.spoke_id, create=True)
+        assert spoke_lock is not None
+        with spoke_lock:
+            with self._lock:
+                existing = self._spokes.get(hello.spoke_id)
+                same_epoch = existing is not None and existing.epoch == hello.epoch
+                if existing is None:
+                    spoke = SpokeRecord(
+                        spoke_id=hello.spoke_id,
+                        epoch=hello.epoch,
+                        machine=hello.machine,
+                        environment=hello.environment,
+                        bridge_version=hello.bridge_version,
+                        http_protocol_version=hello.http_protocol_version,
+                        capabilities=dict(hello.capabilities),
+                        status="connected",
+                        connected_at=ts,
+                        last_heartbeat_at=ts,
+                    )
+                    self._spokes[hello.spoke_id] = spoke
+                else:
+                    existing.machine = hello.machine
+                    existing.environment = hello.environment
+                    existing.bridge_version = hello.bridge_version
+                    existing.http_protocol_version = hello.http_protocol_version
+                    existing.capabilities = dict(hello.capabilities)
+                    existing.status = "connected"
+                    existing.connected_at = ts
+                    existing.last_heartbeat_at = ts
+                    existing.disconnected_at = None
+                    if not same_epoch:
+                        existing.epoch = hello.epoch
+                        existing.session_cursors.clear()
+                        existing.live_cursors.clear()
+                        self._purge_spoke_streams_locked(hello.spoke_id)
+                    spoke = existing
+                known_cursors = dict(spoke.session_cursors) if same_epoch else {}
+                live_cursors = dict(spoke.live_cursors) if same_epoch else {}
+                self._rebuild_indexes_locked()
+                summary = spoke.to_summary()
 
-        self._emit_fleet("spoke_connected", {"spoke": summary, "resumed_epoch": same_epoch})
-        return HelloAckFrame(
-            hub_id=self.hub_id,
-            hub_epoch=self.hub_epoch,
-            heartbeat_interval_s=self.heartbeat_interval_s,
-            known_cursors=known_cursors,
-            live_cursors=live_cursors,
-        )
+            self._emit_fleet("spoke_connected", {"spoke": summary, "resumed_epoch": same_epoch})
+            return HelloAckFrame(
+                hub_id=self.hub_id,
+                hub_epoch=self.hub_epoch,
+                heartbeat_interval_s=self.heartbeat_interval_s,
+                known_cursors=known_cursors,
+                live_cursors=live_cursors,
+            )
 
     def apply_snapshot(self, frame: SnapshotFrame, *, now: float | None = None) -> bool:
         """Atomically replace a spoke's cached fleet state for its active epoch."""
         ts = time.time() if now is None else now
-        with self._lock:
-            spoke = self._spokes.get(frame.spoke_id)
-            if spoke is None or spoke.epoch != frame.epoch:
-                return False
-            spoke.status = "connected"
-            spoke.last_heartbeat_at = ts
-            spoke.disconnected_at = None
+        spoke_lock = self._spoke_lock(frame.spoke_id, create=False)
+        if spoke_lock is None:
+            return False
+        with spoke_lock:
+            with self._lock:
+                spoke = self._spokes.get(frame.spoke_id)
+                if spoke is None or spoke.epoch != frame.epoch:
+                    return False
+                spoke.status = "connected"
+                spoke.last_heartbeat_at = ts
+                spoke.disconnected_at = None
 
-            old_sessions = set(spoke.sessions)
-            old_live_sessions = set(spoke.live_sessions)
+                old_sessions = set(spoke.sessions)
+                old_live_sessions = set(spoke.live_sessions)
 
-            spoke.agents = {
-                key: dict(row)
-                for row in frame.agents
-                if (key := _item_key(row, ("name",))) is not None
-            }
-            spoke.worktrees = {
-                key: dict(row)
-                for row in frame.worktrees
-                if (key := _item_key(row, ("id", "worktree_id"))) is not None
-            }
-            spoke.sessions = {
-                key: dict(row)
-                for row in frame.sessions
-                if (key := _item_key(row, ("session_id", "id"))) is not None
-            }
-            spoke.live_sessions = {
-                key: dict(row)
-                for row in frame.live_sessions
-                if (key := _item_key(row, ("session_id", "id"))) is not None
-            }
-            for sid in old_sessions - set(spoke.sessions):
-                self._retire_session_stream_locked(frame.spoke_id, sid)
-            for sid in spoke.sessions:
-                self._retired_session_logs.pop((frame.spoke_id, sid), None)
-                self._retired_session_watermarks.pop((frame.spoke_id, spoke.epoch, sid), None)
-            for sid in old_live_sessions - set(spoke.live_sessions):
-                self._retire_live_stream_locked(frame.spoke_id, sid)
-            for sid in spoke.live_sessions:
-                self._retired_live_logs.pop((frame.spoke_id, sid), None)
-                self._retired_live_watermarks.pop((frame.spoke_id, spoke.epoch, sid), None)
-            spoke.pending_questions = {
-                sid: [dict(q) for q in items]
-                for sid, items in frame.pending_questions.items()
-            }
-            spoke.pending_prompts = {
-                sid: [dict(p) for p in items]
-                for sid, items in frame.pending_prompts.items()
-            }
-            # Intentionally do NOT advance session_cursors/live_cursors from
-            # snapshot watermarks: replay acknowledgements must reflect only
-            # events actually ingested into the hub's event logs.
-            self._rebuild_indexes_locked()
-            summary = spoke.to_summary()
+                spoke.agents = {
+                    key: dict(row)
+                    for row in frame.agents
+                    if (key := _item_key(row, ("name",))) is not None
+                }
+                spoke.worktrees = {
+                    key: dict(row)
+                    for row in frame.worktrees
+                    if (key := _item_key(row, ("id", "worktree_id"))) is not None
+                }
+                spoke.sessions = {
+                    key: dict(row)
+                    for row in frame.sessions
+                    if (key := _item_key(row, ("session_id", "id"))) is not None
+                }
+                spoke.live_sessions = {
+                    key: dict(row)
+                    for row in frame.live_sessions
+                    if (key := _item_key(row, ("session_id", "id"))) is not None
+                }
+                for sid in old_sessions - set(spoke.sessions):
+                    self._retire_session_stream_locked(frame.spoke_id, sid)
+                for sid in spoke.sessions:
+                    self._retired_session_logs.pop((frame.spoke_id, sid), None)
+                    self._retired_session_watermarks.pop((frame.spoke_id, spoke.epoch, sid), None)
+                for sid in old_live_sessions - set(spoke.live_sessions):
+                    self._retire_live_stream_locked(frame.spoke_id, sid)
+                for sid in spoke.live_sessions:
+                    self._retired_live_logs.pop((frame.spoke_id, sid), None)
+                    self._retired_live_watermarks.pop((frame.spoke_id, spoke.epoch, sid), None)
+                spoke.pending_questions = {
+                    sid: [dict(q) for q in items]
+                    for sid, items in frame.pending_questions.items()
+                }
+                spoke.pending_prompts = {
+                    sid: [dict(p) for p in items]
+                    for sid, items in frame.pending_prompts.items()
+                }
+                # Intentionally do NOT advance session_cursors/live_cursors from
+                # snapshot watermarks: replay acknowledgements must reflect only
+                # events actually ingested into the hub's event logs.
+                self._rebuild_indexes_locked()
+                summary = spoke.to_summary()
 
-        self._emit_fleet("spoke_snapshot", {"spoke_id": frame.spoke_id, "counts": summary["counts"]})
-        return True
+            self._emit_fleet(
+                "spoke_snapshot",
+                {"spoke_id": frame.spoke_id, "epoch": frame.epoch, "counts": summary["counts"]},
+            )
+            return True
 
     def apply_delta(self, frame: StateDeltaFrame, *, now: float | None = None) -> bool:
         """Apply an incremental upsert or remove delta for a spoke's active epoch."""
         ts = time.time() if now is None else now
-        with self._lock:
-            spoke = self._spokes.get(frame.spoke_id)
-            if spoke is None or spoke.epoch != frame.epoch:
-                return False
-            spoke.last_heartbeat_at = ts
-            if spoke.status == "stale":
-                spoke.status = "connected"
+        spoke_lock = self._spoke_lock(frame.spoke_id, create=False)
+        if spoke_lock is None:
+            return False
+        with spoke_lock:
+            with self._lock:
+                spoke = self._spokes.get(frame.spoke_id)
+                if spoke is None or spoke.epoch != frame.epoch:
+                    return False
+                spoke.last_heartbeat_at = ts
+                if spoke.status == "stale":
+                    spoke.status = "connected"
 
-            mapping_by_kind: dict[str, dict[str, Any]] = {
-                "agent": spoke.agents,
-                "worktree": spoke.worktrees,
-                "session": spoke.sessions,
-                "live_session": spoke.live_sessions,
-                "pending_questions": spoke.pending_questions,
-                "pending_prompts": spoke.pending_prompts,
-            }
-            bucket = mapping_by_kind[frame.kind]
-            if frame.action == "remove":
-                bucket.pop(frame.key, None)
-                if frame.kind == "session":
-                    self._retire_session_stream_locked(frame.spoke_id, frame.key)
-                elif frame.kind == "live_session":
-                    self._retire_live_stream_locked(frame.spoke_id, frame.key)
-            else:
-                if frame.kind in ("pending_questions", "pending_prompts"):
-                    bucket[frame.key] = (
-                        [dict(x) for x in frame.item] if isinstance(frame.item, list) else []
-                    )
-                elif isinstance(frame.item, dict):
-                    bucket[frame.key] = dict(frame.item)
+                mapping_by_kind: dict[str, dict[str, Any]] = {
+                    "agent": spoke.agents,
+                    "worktree": spoke.worktrees,
+                    "session": spoke.sessions,
+                    "live_session": spoke.live_sessions,
+                    "pending_questions": spoke.pending_questions,
+                    "pending_prompts": spoke.pending_prompts,
+                }
+                bucket = mapping_by_kind[frame.kind]
+                if frame.action == "remove":
+                    bucket.pop(frame.key, None)
                     if frame.kind == "session":
-                        self._retired_session_logs.pop((frame.spoke_id, frame.key), None)
-                        self._retired_session_watermarks.pop(
-                            (frame.spoke_id, spoke.epoch, frame.key), None
-                        )
+                        self._retire_session_stream_locked(frame.spoke_id, frame.key)
                     elif frame.kind == "live_session":
-                        self._retired_live_logs.pop((frame.spoke_id, frame.key), None)
-                        self._retired_live_watermarks.pop(
-                            (frame.spoke_id, spoke.epoch, frame.key), None
+                        self._retire_live_stream_locked(frame.spoke_id, frame.key)
+                else:
+                    if frame.kind in ("pending_questions", "pending_prompts"):
+                        bucket[frame.key] = (
+                            [dict(x) for x in frame.item] if isinstance(frame.item, list) else []
                         )
-            self._rebuild_indexes_locked()
+                    elif isinstance(frame.item, dict):
+                        bucket[frame.key] = dict(frame.item)
+                        if frame.kind == "session":
+                            self._retired_session_logs.pop((frame.spoke_id, frame.key), None)
+                            self._retired_session_watermarks.pop(
+                                (frame.spoke_id, spoke.epoch, frame.key), None
+                            )
+                        elif frame.kind == "live_session":
+                            self._retired_live_logs.pop((frame.spoke_id, frame.key), None)
+                            self._retired_live_watermarks.pop(
+                                (frame.spoke_id, spoke.epoch, frame.key), None
+                            )
+                self._rebuild_indexes_locked()
 
-        self._emit_fleet(
-            "state_delta",
-            {
-                "spoke_id": frame.spoke_id,
-                "kind": frame.kind,
-                "action": frame.action,
-                "key": frame.key,
-                "item": frame.item if frame.action == "upsert" else None,
-            },
-        )
-        return True
+            self._emit_fleet(
+                "state_delta",
+                {
+                    "spoke_id": frame.spoke_id,
+                    "epoch": frame.epoch,
+                    "kind": frame.kind,
+                    "action": frame.action,
+                    "key": frame.key,
+                    "item": frame.item if frame.action == "upsert" else None,
+                },
+            )
+            return True
 
     def ingest_session_event(
         self, frame: SessionEventFrame, *, now: float | None = None
     ) -> SseEvent | None:
-        """Ingest one managed-session event, serialized per (spoke_id, session_id)."""
+        """Ingest one managed-session event, serialized per spoke with epoch coordination."""
         ts = time.time() if now is None else now
+        spoke_lock = self._spoke_lock(frame.spoke_id, create=False)
+        if spoke_lock is None:
+            return None
         stream_key: StreamKey = (frame.spoke_id, frame.session_id)
         dedup_key = (frame.spoke_id, frame.epoch, frame.session_id)
-        stream_lock = self._stream_lock("session", frame.spoke_id, frame.session_id)
-        with stream_lock:
+        with spoke_lock:
             with self._lock:
                 spoke = self._spokes.get(frame.spoke_id)
                 if spoke is None or spoke.epoch != frame.epoch:
@@ -466,24 +480,31 @@ class FederationHubStore:
                     )
                     self._session_logs[stream_key] = event_log
 
-            payload = {**frame.data, "spoke_id": frame.spoke_id, "spoke_seq": frame.seq}
+            payload = {
+                **frame.data,
+                "spoke_id": frame.spoke_id,
+                "epoch": frame.epoch,
+                "spoke_seq": frame.seq,
+            }
             sse_event = event_log.append(frame.event, payload, timestamp=frame.timestamp)
 
             with self._lock:
                 spoke = self._spokes.get(frame.spoke_id)
-                if spoke is not None and spoke.epoch == frame.epoch:
-                    self._seen_session_seqs[dedup_key] = frame.seq
-                    if frame.session_id in spoke.sessions:
-                        spoke.session_cursors[frame.session_id] = max(
-                            spoke.session_cursors.get(frame.session_id, 0), frame.seq
-                        )
-                    else:
-                        self._retire_session_stream_locked(frame.spoke_id, frame.session_id)
+                if spoke is None or spoke.epoch != frame.epoch:
+                    return None
+                self._seen_session_seqs[dedup_key] = frame.seq
+                if frame.session_id in spoke.sessions:
+                    spoke.session_cursors[frame.session_id] = max(
+                        spoke.session_cursors.get(frame.session_id, 0), frame.seq
+                    )
+                else:
+                    self._retire_session_stream_locked(frame.spoke_id, frame.session_id)
 
             self._emit_fleet(
                 "session_event",
                 {
                     "spoke_id": frame.spoke_id,
+                    "epoch": frame.epoch,
                     "session_id": frame.session_id,
                     "hub_event_id": sse_event.id,
                     "event": frame.event,
@@ -495,13 +516,15 @@ class FederationHubStore:
     def ingest_live_event(
         self, frame: LiveSessionEventFrame, *, now: float | None = None
     ) -> SseEvent | None:
-        """Ingest one represented live-session event, serialized per (spoke_id, session_id)."""
+        """Ingest one represented live-session event, serialized per spoke with epoch coordination."""
         ts = time.time() if now is None else now
+        spoke_lock = self._spoke_lock(frame.spoke_id, create=False)
+        if spoke_lock is None:
+            return None
         safe_data = sanitize_represented_event(frame.event, frame.data)
         stream_key: StreamKey = (frame.spoke_id, frame.session_id)
         dedup_key = (frame.spoke_id, frame.epoch, frame.session_id)
-        stream_lock = self._stream_lock("live", frame.spoke_id, frame.session_id)
-        with stream_lock:
+        with spoke_lock:
             with self._lock:
                 spoke = self._spokes.get(frame.spoke_id)
                 if spoke is None or spoke.epoch != frame.epoch:
@@ -526,6 +549,7 @@ class FederationHubStore:
             payload = {
                 **safe_data,
                 "spoke_id": frame.spoke_id,
+                "epoch": frame.epoch,
                 "spoke_seq": frame.seq,
                 **({"worktree_id": frame.worktree_id} if frame.worktree_id else {}),
             }
@@ -533,23 +557,25 @@ class FederationHubStore:
 
             with self._lock:
                 spoke = self._spokes.get(frame.spoke_id)
-                if spoke is not None and spoke.epoch == frame.epoch:
-                    self._seen_live_seqs[dedup_key] = frame.seq
-                    if frame.event == "session_ended":
-                        spoke.live_sessions.pop(frame.session_id, None)
-                        self._rebuild_indexes_locked()
-                        self._retire_live_stream_locked(frame.spoke_id, frame.session_id)
-                    elif frame.session_id in spoke.live_sessions:
-                        spoke.live_cursors[frame.session_id] = max(
-                            spoke.live_cursors.get(frame.session_id, 0), frame.seq
-                        )
-                    else:
-                        self._retire_live_stream_locked(frame.spoke_id, frame.session_id)
+                if spoke is None or spoke.epoch != frame.epoch:
+                    return None
+                self._seen_live_seqs[dedup_key] = frame.seq
+                if frame.event == "session_ended":
+                    spoke.live_sessions.pop(frame.session_id, None)
+                    self._rebuild_indexes_locked()
+                    self._retire_live_stream_locked(frame.spoke_id, frame.session_id)
+                elif frame.session_id in spoke.live_sessions:
+                    spoke.live_cursors[frame.session_id] = max(
+                        spoke.live_cursors.get(frame.session_id, 0), frame.seq
+                    )
+                else:
+                    self._retire_live_stream_locked(frame.spoke_id, frame.session_id)
 
             self._emit_fleet(
                 "live_session_event",
                 {
                     "spoke_id": frame.spoke_id,
+                    "epoch": frame.epoch,
                     "session_id": frame.session_id,
                     "worktree_id": frame.worktree_id,
                     "hub_event_id": sse_event.id,
@@ -615,6 +641,7 @@ class FederationHubStore:
                 ):
                     evicted.append(spoke_id)
                     self._spokes.pop(spoke_id, None)
+                    self._spoke_locks.pop(spoke_id, None)
                     self._purge_spoke_streams_locked(spoke_id)
             if staled or evicted:
                 self._rebuild_indexes_locked()
@@ -776,14 +803,12 @@ class FederationHubStore:
         self, session_id: str, *, spoke_id: str | None = None
     ) -> EventLog | None:
         with self._lock:
-            target_spoke = spoke_id or self._session_owner.get(session_id)
+            target_spoke = spoke_id if spoke_id is not None else self._session_owner.get(session_id)
             if target_spoke is not None:
-                log = self._session_logs.get((target_spoke, session_id))
-                if log is not None:
-                    return log
-            # Fallback to retired logs when the session is no longer in active state.
-            for (s_id, sid), log in reversed(self._session_logs.items()):
-                if sid == session_id and (spoke_id is None or s_id == spoke_id):
+                return self._session_logs.get((target_spoke, session_id))
+            # Only search retired logs when no active owner is known.
+            for (_s_id, sid), log in reversed(self._session_logs.items()):
+                if sid == session_id:
                     return log
             return None
 
@@ -791,13 +816,11 @@ class FederationHubStore:
         self, session_id: str, *, spoke_id: str | None = None
     ) -> EventLog | None:
         with self._lock:
-            target_spoke = spoke_id or self._live_owner.get(session_id)
+            target_spoke = spoke_id if spoke_id is not None else self._live_owner.get(session_id)
             if target_spoke is not None:
-                log = self._live_logs.get((target_spoke, session_id))
-                if log is not None:
-                    return log
-            for (s_id, sid), log in reversed(self._live_logs.items()):
-                if sid == session_id and (spoke_id is None or s_id == spoke_id):
+                return self._live_logs.get((target_spoke, session_id))
+            for (_s_id, sid), log in reversed(self._live_logs.items()):
+                if sid == session_id:
                     return log
             return None
 
@@ -805,14 +828,14 @@ class FederationHubStore:
         self, session_id: str, *, spoke_id: str | None = None
     ) -> bool:
         with self._lock:
-            if spoke_id is None and session_id in self._live_owner:
+            if spoke_id is not None:
+                spoke = self._spokes.get(spoke_id)
+                if spoke is not None and session_id in spoke.live_sessions:
+                    return True
+                return (spoke_id, session_id) in self._live_logs
+            if session_id in self._live_owner:
                 return True
-            if spoke_id is not None and (spoke_id, session_id) in self._live_logs:
-                return True
-            return any(
-                sid == session_id and (spoke_id is None or s_id == spoke_id)
-                for s_id, sid in self._live_logs
-            )
+            return any(sid == session_id for _s_id, sid in self._live_logs)
 
     def resolve_spoke_for_session(self, session_id: str) -> str | None:
         with self._lock:

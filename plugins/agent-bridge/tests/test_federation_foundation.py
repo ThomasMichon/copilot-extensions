@@ -752,3 +752,121 @@ class TestFederationHubStore:
         )
         # Now spoke-b is connected while spoke-c is still stale -> resolves uniquely to spoke-b
         assert store.resolve_spoke_for_agent("demo") == "spoke-b"
+
+    def test_no_cross_spoke_log_fallback_qualified_represented_and_bounded_locks(self) -> None:
+        store = FederationHubStore(max_retired_logs=2)
+        store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-a"), now=100.0)
+        store.register_spoke(HelloFrame(spoke_id="spoke-b", epoch="ep-b"), now=100.0)
+        store.apply_snapshot(
+            SnapshotFrame(
+                spoke_id="spoke-a",
+                epoch="ep-a",
+                sessions=[{"session_id": "dup-s", "status": "idle"}],
+                live_sessions=[{"session_id": "dup-l", "worktree_id": "w-a", "status": "live"}],
+            ),
+            now=101.0,
+        )
+        store.apply_snapshot(
+            SnapshotFrame(
+                spoke_id="spoke-b",
+                epoch="ep-b",
+                sessions=[{"session_id": "dup-s", "status": "idle"}],
+                live_sessions=[{"session_id": "dup-l", "worktree_id": "w-b", "status": "live"}],
+            ),
+            now=101.0,
+        )
+
+        # Spoke-qualified represented check succeeds immediately after snapshot (before any events)
+        assert store.is_represented_live_session("dup-l") is True
+        assert store.is_represented_live_session("dup-l", spoke_id="spoke-a") is True
+        assert store.is_represented_live_session("dup-l", spoke_id="spoke-b") is True
+        assert store.is_represented_live_session("dup-l", spoke_id="spoke-missing") is False
+
+        # Only spoke-b emits events; selected owner spoke-a has no log yet -> MUST return None,
+        # never fall back to spoke-b's transcript!
+        store.ingest_session_event(
+            SessionEventFrame(
+                spoke_id="spoke-b", epoch="ep-b", session_id="dup-s", seq=1, event="agent_message", data={"content": "b-only"}
+            ),
+            now=102.0,
+        )
+        store.ingest_live_event(
+            LiveSessionEventFrame(
+                spoke_id="spoke-b", epoch="ep-b", session_id="dup-l", seq=1, event="user_message", data={"content": "b-only"}
+            ),
+            now=102.0,
+        )
+        assert store.get_session_event_log("dup-s") is None
+        assert store.get_session_event_log("dup-s", spoke_id="spoke-a") is None
+        assert store.get_session_event_log("dup-s", spoke_id="spoke-b") is not None
+        assert store.get_live_event_log("dup-l") is None
+        assert store.get_live_event_log("dup-l", spoke_id="spoke-a") is None
+        assert store.get_live_event_log("dup-l", spoke_id="spoke-b") is not None
+
+        # Session churn and unregistered frames never grow lock table beyond registered spokes
+        for idx in range(50):
+            store.ingest_session_event(
+                SessionEventFrame(
+                    spoke_id="spoke-a", epoch="ep-a", session_id=f"churn-{idx}", seq=1, event="agent_message", data={}
+                ),
+                now=110.0 + idx,
+            )
+            store.ingest_session_event(
+                SessionEventFrame(
+                    spoke_id=f"unregistered-{idx}", epoch="ep-x", session_id=f"u-{idx}", seq=1, event="agent_message", data={}
+                ),
+                now=110.0 + idx,
+            )
+        assert len(store._spoke_locks) == 2
+
+    def test_epoch_replacement_coordinates_with_event_publication(self) -> None:
+        import threading
+
+        store = FederationHubStore()
+        store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-1"), now=100.0)
+        store.apply_snapshot(
+            SnapshotFrame(
+                spoke_id="spoke-a",
+                epoch="ep-1",
+                sessions=[{"session_id": "s1", "status": "idle"}],
+                live_sessions=[{"session_id": "l1", "worktree_id": "w1", "status": "live"}],
+            ),
+            now=100.0,
+        )
+
+        # Interleave epoch-2 registration with old-epoch session and live ingestion
+        def emit_old_session() -> None:
+            for seq in range(1, 20):
+                store.ingest_session_event(
+                    SessionEventFrame(
+                        spoke_id="spoke-a", epoch="ep-1", session_id="s1", seq=seq, event="agent_message", data={"seq": seq}
+                    ),
+                    now=101.0 + seq,
+                )
+
+        def emit_old_live() -> None:
+            for seq in range(1, 20):
+                store.ingest_live_event(
+                    LiveSessionEventFrame(
+                        spoke_id="spoke-a", epoch="ep-1", session_id="l1", seq=seq, event="user_message", data={"seq": seq}
+                    ),
+                    now=101.0 + seq,
+                )
+
+        t1 = threading.Thread(target=emit_old_session)
+        t2 = threading.Thread(target=emit_old_live)
+        t1.start()
+        t2.start()
+        store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-2"), now=150.0)
+        t1.join()
+        t2.join()
+
+        fleet_events = store.fleet_event_log.get_events(after=0)
+        ep2_connect_idx = next(
+            i
+            for i, e in enumerate(fleet_events)
+            if e.event == "spoke_connected" and e.data["spoke"]["epoch"] == "ep-2"
+        )
+        # No ep-1 session_event or live_session_event may ever appear after ep-2 spoke_connected
+        for later in fleet_events[ep2_connect_idx + 1 :]:
+            assert later.data.get("epoch") != "ep-1"
