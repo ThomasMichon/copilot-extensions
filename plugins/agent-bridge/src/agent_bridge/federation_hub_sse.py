@@ -138,6 +138,15 @@ async def sse_from_log(
             wire_cursor = 0
             gap_checked = False
         current_log = event_log
+        if not use_spoke_seq and internal_cursor > event_log.latest_id:
+            yield control_sse(
+                "cursor_invalidated",
+                "requested cursor is ahead of current log generation",
+                after=internal_cursor,
+                head_id=event_log.latest_id,
+                continuity_id=get_continuity_id() if get_continuity_id is not None else None,
+            )
+            return
         events = event_log.get_events(after=internal_cursor)
         if events:
             live_cid = get_continuity_id() if get_continuity_id is not None else None
@@ -153,7 +162,26 @@ async def sse_from_log(
                     )
                     return
                 gap_checked = True
+            elif not use_spoke_seq and (internal_cursor > 0 or signal_gaps):
+                if events[0].id > internal_cursor + 1:
+                    yield control_sse(
+                        "replay_gap",
+                        "requested cursor predates bounded hub event cache",
+                        after=internal_cursor,
+                        next_event_id=events[0].id,
+                        continuity_id=live_cid,
+                    )
+                    return
             for evt in events:
+                if not use_spoke_seq and (internal_cursor > 0 or signal_gaps) and evt.id > internal_cursor + 1:
+                    yield control_sse(
+                        "replay_gap",
+                        "hub event sequence gap detected",
+                        after=internal_cursor,
+                        next_event_id=evt.id,
+                        continuity_id=live_cid,
+                    )
+                    return
                 internal_cursor = evt.id
                 if use_spoke_seq:
                     seq = evt.data.get("spoke_seq")

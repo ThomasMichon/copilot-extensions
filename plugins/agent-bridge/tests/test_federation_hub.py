@@ -915,3 +915,60 @@ def test_keyed_creation_repeated_query_worktree_ref_and_filtered_fleet_session_e
                 },
             )
             assert rpc_out[2] == (200, {"path": "/api/v1/sessions/wt-9/result", "query": {}})
+
+
+def test_fleet_sse_and_ws_validate_hub_epoch_and_evicted_history() -> None:
+    """Fleet SSE and WS emit bridge_control reconciliation notices on stale hub_epoch, ahead cursor, or cache eviction."""
+    app = create_hub_app(_make_hub_config(max_fleet_events=2))
+    caller_hdrs = build_federation_auth_headers("caller-tok-123")
+    spoke_hdrs = build_federation_auth_headers("spoke-a-tok")
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/v1/federation/ws", headers=spoke_hdrs) as ws:
+            ws.send_text(HelloFrame(spoke_id="spoke-a", epoch="ep-1").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "hello_ack"
+            for i in range(1, 5):
+                ws.send_text(
+                    StateDeltaFrame(
+                        spoke_id="spoke-a",
+                        epoch="ep-1",
+                        kind="agent",
+                        action="upsert",
+                        key=f"a-{i}",
+                        item={"name": f"a-{i}"},
+                    ).model_dump_json()
+                )
+            ws.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "pong"
+
+            # Stale hub_epoch on fleet SSE -> cursor_invalidated
+            with client.stream(
+                "GET", "/api/v1/federation/events?hub_epoch=old-hub", headers=caller_hdrs
+            ) as s1:
+                assert s1.status_code == 200
+                t1 = "".join(s1.iter_text())
+            assert '"code":"cursor_invalidated"' in t1
+
+            # Evicted cursor (after=1 when max_fleet_events=2 retained only 4..5) -> replay_gap
+            with client.stream(
+                "GET", "/api/v1/federation/events?after=1", headers=caller_hdrs
+            ) as s2:
+                assert s2.status_code == 200
+                t2 = "".join(s2.iter_text())
+            assert '"code":"replay_gap"' in t2
+
+            # Ahead-of-head cursor on fleet WS -> cursor_invalidated
+            with client.websocket_connect(
+                "/api/v1/federation/stream?after=999", headers=caller_hdrs
+            ) as fws1:
+                msg = json.loads(fws1.receive_text())
+                assert msg["event"] == "bridge_control"
+                assert msg["data"]["code"] == "cursor_invalidated"
+
+            # Evicted cursor on fleet WS -> replay_gap
+            with client.websocket_connect(
+                "/api/v1/federation/stream?after=1", headers=caller_hdrs
+            ) as fws2:
+                msg = json.loads(fws2.receive_text())
+                assert msg["event"] == "bridge_control"
+                assert msg["data"]["code"] == "replay_gap"

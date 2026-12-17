@@ -186,6 +186,8 @@ async def list_spokes(request: Request) -> dict[str, Any]:
 async def stream_fleet_events(
     request: Request,
     after: int | None = None,
+    hub_epoch: str | None = None,
+    continuity_id: str | None = None,
     spoke_id: str | None = None,
     session_id: str | None = None,
     worktree_id: str | None = None,
@@ -193,6 +195,7 @@ async def stream_fleet_events(
     _require_caller_auth(request)
     store = _hub_store(request.app)
     start = _parse_after(request, after)
+    expected_epoch = hub_epoch or continuity_id
 
     def _matches(evt: SseEvent) -> bool:
         data = evt.data
@@ -215,9 +218,17 @@ async def stream_fleet_events(
             start,
             is_disconnected=request.is_disconnected,
             filter_fn=_matches,
+            signal_gaps=start > 0,
+            expected_continuity_id=expected_epoch,
+            get_continuity_id=lambda: store.hub_epoch,
         ),
         media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "X-Agent-Bridge-Hub-Epoch": store.hub_epoch,
+            "X-Agent-Bridge-Continuity": store.hub_epoch,
+        },
     )
 
 
@@ -225,6 +236,8 @@ async def stream_fleet_events(
 async def stream_fleet_ws(
     ws: WebSocket,
     after: int = 0,
+    hub_epoch: str | None = None,
+    continuity_id: str | None = None,
     spoke_id: str | None = None,
     session_id: str | None = None,
     worktree_id: str | None = None,
@@ -241,6 +254,37 @@ async def stream_fleet_ws(
     await ws.accept()
     store = _hub_store(ws.app)
     cursor = max(0, after)
+    expected_epoch = hub_epoch or continuity_id
+
+    async def _send_ws_control(code: str, message: str, **extra: Any) -> None:
+        payload: dict[str, Any] = {
+            "event": "bridge_control",
+            "data": {
+                "code": code,
+                "message": message,
+                "action": "full_reconcile",
+                "hub_epoch": store.hub_epoch,
+                **extra,
+            },
+        }
+        await ws.send_text(json.dumps(payload, separators=(",", ":"), default=str))
+        await ws.close(code=1000)
+
+    if expected_epoch is not None and expected_epoch != store.hub_epoch:
+        await _send_ws_control(
+            "cursor_invalidated",
+            "federation hub generation changed before stream attachment",
+            prior_hub_epoch=expected_epoch,
+        )
+        return
+    if cursor > store.fleet_event_log.latest_id:
+        await _send_ws_control(
+            "cursor_invalidated",
+            "requested cursor is ahead of current fleet log generation",
+            after=cursor,
+            head_id=store.fleet_event_log.latest_id,
+        )
+        return
 
     async def _watch_disconnect() -> None:
         try:
@@ -256,8 +300,24 @@ async def stream_fleet_ws(
         while not _is_shutting_down(ws.app) and not disconnect_task.done():
             events = store.fleet_event_log.get_events(after=cursor)
             if events:
+                if cursor > 0 and events[0].id > cursor + 1:
+                    await _send_ws_control(
+                        "replay_gap",
+                        "requested cursor predates bounded hub fleet cache",
+                        after=cursor,
+                        next_event_id=events[0].id,
+                    )
+                    return
                 for evt in events:
                     if disconnect_task.done():
+                        return
+                    if cursor > 0 and evt.id > cursor + 1:
+                        await _send_ws_control(
+                            "replay_gap",
+                            "hub fleet event sequence gap detected",
+                            after=cursor,
+                            next_event_id=evt.id,
+                        )
                         return
                     cursor = evt.id
                     data = evt.data
@@ -280,6 +340,7 @@ async def stream_fleet_ws(
                                 "event": evt.event,
                                 "data": evt.data,
                                 "timestamp": evt.timestamp,
+                                "hub_epoch": store.hub_epoch,
                             },
                             separators=(",", ":"),
                             default=str,
