@@ -258,7 +258,6 @@ class WatchService:
             if (
                 not self._stop.is_set()
                 and self._last_cycle is not None
-                and self._last_cycle.get("unavailable", 0) == 0
                 and self.observer.last_cycle_needs_hint_followup
             ):
                 with self._wake_lock:

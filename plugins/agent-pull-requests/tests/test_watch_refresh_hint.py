@@ -41,14 +41,14 @@ def _snapshot(repo: str, number: int, head_sha: str) -> PRSnapshot:
         review_decision="",
         checks_state="SUCCESS",
         updated_at="2026-12-16T00:00:00Z",
-        provider="azure-devops",
+        provider="github",
         native_snapshot={
             "schema": "agent-worktrees.pr-snapshot",
             "version": 1,
             "repo": repo,
             "pr": number,
-            "provider": "azure-devops",
-            "api_base": "https://dev.azure.com/org",
+            "provider": "github",
+            "api_base": "https://github.com",
             "pr_state": "open",
             "merged": False,
             "head_sha": head_sha,
@@ -147,7 +147,7 @@ def test_replay_observer_refresh_hint_priority_midread_retention_and_no_fabricat
     )
     store.provision()
     identity = RepositoryIdentity(
-        "ns-hint", "azure-devops", "https://dev.azure.com/org", "ado-acct", "Proj/Repo",
+        "ns-hint", "github", "https://github.com", "gh-acct", "owner/repo",
     )
     cfg = tmp_path / "inv.json"
     cfg.write_text("{}", encoding="utf-8")
@@ -234,7 +234,7 @@ def test_replay_observer_recurring_overlapping_hints_never_skip_periodic_members
     )
     store.provision()
     identity = RepositoryIdentity(
-        "ns-ring", "azure-devops", "https://dev.azure.com/org", "ado-acct", "Proj/Repo",
+        "ns-ring", "github", "https://github.com", "gh-acct", "owner/repo",
     )
     cfg = tmp_path / "inv.json"
     cfg.write_text("{}", encoding="utf-8")
@@ -349,6 +349,17 @@ def test_replay_observer_refresh_hint_refreshes_retained_terminal_pr_and_suppres
     row_10 = next(p for p in cached_state["repositories"][0]["pulls"] if p["number"] == 10)
     assert row_10["facts"]["title"] == "Post-close edited title"
     assert row_10["member"] is False
+
+    # Failed/unavailable snapshot for a retained terminal PR retains the hint for later retry
+    # WITHOUT triggering an immediate failure-driven early follow-up wake.
+    observer.enqueue_refresh_hint(identity.key, 10)
+    monkeypatch.setattr(
+        "agent_pull_requests.watch_observer.fetch_snapshot",
+        lambda *_a, **_k: None,
+    )
+    observer.cycle(expires_at=now + 600)
+    assert observer.has_pending_refresh_hints() is True
+    assert observer.last_cycle_needs_hint_followup is False
 
     # Backpressure during a hinted cycle must NOT leave last_cycle_needs_hint_followup True.
     observer.enqueue_refresh_hint(identity.key, 10)

@@ -314,15 +314,21 @@ class ReplayObserver:
         self.last_cycle_hints_completed = 0
         self.last_cycle_needs_hint_followup = False
         pre_waiting_hints = self._refresh_hints.snapshot()
+        failed_hint_pairs: set[tuple[str, int]] = set()
 
         def _complete_waiting_hints(committed_keys: list[TargetKey]) -> None:
             for key in committed_keys:
-                pre_gen = pre_waiting_hints.get((key[0], key[2]))
-                if pre_gen is not None:
-                    if self._refresh_hints.complete(key[0], key[2], pre_gen):
-                        self.last_cycle_hints_completed += 1
-                    elif (key[0], key[2]) in self._refresh_hints.snapshot():
-                        self.last_cycle_needs_hint_followup = True
+                pair = (key[0], key[2])
+                pre_gen = pre_waiting_hints.get(pair)
+                if pre_gen is None:
+                    continue
+                if prepared.get(key) is None:
+                    failed_hint_pairs.add(pair)
+                    continue
+                if self._refresh_hints.complete(key[0], key[2], pre_gen):
+                    self.last_cycle_hints_completed += 1
+                elif pair in self._refresh_hints.snapshot():
+                    self.last_cycle_needs_hint_followup = True
 
         def capture_waiting(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
             capture_batch([(target, snapshot)], on_committed=_complete_waiting_hints)
@@ -504,11 +510,13 @@ class ReplayObserver:
                             completed[0] += 1
                         elif key in selected_reconcile_set:
                             completed[1] += 1
-                        claimed_gen = claimed_hints.get((key[0], key[2]))
-                        if claimed_gen is not None and self._refresh_hints.complete(
-                            key[0], key[2], claimed_gen,
-                        ):
-                            self.last_cycle_hints_completed += 1
+                        pair = (key[0], key[2])
+                        claimed_gen = claimed_hints.get(pair)
+                        if claimed_gen is not None:
+                            if prepared.get(key) is None:
+                                failed_hint_pairs.add(pair)
+                            elif self._refresh_hints.complete(key[0], key[2], claimed_gen):
+                                self.last_cycle_hints_completed += 1
 
             def progress(target: ObservationTarget, snapshot: PRSnapshot | None) -> None:
                 capture_batch([(target, snapshot)], on_committed=_record_committed)
@@ -566,6 +574,7 @@ class ReplayObserver:
                 if result.get("status") == "observed" and any(
                     pair in available_by_pair
                     and pair not in deferred_pairs
+                    and pair not in failed_hint_pairs
                     and self._scope_id(available_by_pair[pair]) not in deferred_scope_ids
                     for pair in remaining_hints
                 ):
