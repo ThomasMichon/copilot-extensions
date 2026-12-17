@@ -469,8 +469,8 @@ async def inventory(
     # This is the ordinary app-owned discovery cache, with its existing freshness
     # and incomplete-source evidence; listing never hydrates or launches targets.
     if local_only:
-        from .bridge_observations import cached_local_worktrees
-        workspaces = cached_local_worktrees(request)
+        from .bridge_observations import local_worktrees
+        workspaces = await local_worktrees(request)
     else:
         workspaces = await worktrees.list_worktrees(request, render=False, refresh=refresh)
     resolver = request.app.state.resolver
