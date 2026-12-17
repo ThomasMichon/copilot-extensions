@@ -17,9 +17,10 @@ Subcommands:
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
 import json
 import sys
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import cast
 
@@ -108,21 +109,40 @@ def _cmd_emit_profile(args: argparse.Namespace) -> int:
     return 0
 
 
+_VERIFY_MAX_WORKERS = 16
+
+
 def _cmd_verify(args: argparse.Namespace) -> int:
     if not args.names:
         print("agent-ssh verify: at least one host name is required", file=sys.stderr)
         return 2
     report = fragment_registry.FragmentRegistry(args.config_d).refresh()
+    names: list[str] = list(args.names)
+    permitted: list[bool] = [report.permits_probe(name) for name in names]
+    probe_indices = [idx for idx, ok in enumerate(permitted) if ok]
+    probe_results: dict[int, bool] = {}
+    if len(probe_indices) == 1:
+        idx = probe_indices[0]
+        probe_results[idx] = bool(probe_alias(names[idx], args.timeout))
+    elif len(probe_indices) > 1:
+        worker_count = min(len(probe_indices), _VERIFY_MAX_WORKERS)
+        with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="ssh-verify") as pool:
+            futures = [
+                (idx, pool.submit(probe_alias, names[idx], args.timeout))
+                for idx in probe_indices
+            ]
+            for idx, future in futures:
+                probe_results[idx] = bool(future.result())
     rc = 0
-    for name in args.names:
-        if not report.permits_probe(name):
+    for idx, name in enumerate(names):
+        if not permitted[idx]:
             print(
                 f"[FAIL] {name} is not permitted by current managed-profile evidence; "
                 "run `agent-ssh doctor`"
             )
             rc = 1
             continue
-        if probe_alias(name, args.timeout):
+        if probe_results[idx]:
             print(f"[OK]   {name} reachable")
         else:
             print(f"[FAIL] {name} unreachable")

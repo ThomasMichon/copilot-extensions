@@ -2,40 +2,172 @@
 
 from __future__ import annotations
 
+import subprocess
+import threading
+import time
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
-from agent_ssh import probe
+from agent_ssh import __main__ as ssh_main
+from agent_ssh import fragment_registry, probe
 
 
 @pytest.fixture(autouse=True)
-def posix_probe_contract(monkeypatch) -> None:
+def posix_probe_contract(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(probe, "IS_WINDOWS", False)
 
 
-def test_probe_alias_reachable(monkeypatch) -> None:
+def test_probe_alias_reachable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        probe.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0)
+        subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=0)
     )
     assert probe.probe_alias("host-a", 8) is True
 
 
-def test_probe_alias_unreachable(monkeypatch) -> None:
+def test_probe_alias_unreachable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        probe.subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=255)
+        subprocess, "run", lambda *a, **k: SimpleNamespace(returncode=255)
     )
     assert probe.probe_alias("host-a", 8) is False
 
 
-def test_probe_alias_uses_shell_agnostic_noop(monkeypatch) -> None:
-    captured = {}
+def test_probe_alias_uses_shell_agnostic_noop(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, list[str]] = {}
 
-    def fake_run(argv, **kwargs):
+    def fake_run(argv: list[str], **kwargs: Any) -> SimpleNamespace:
         captured["argv"] = argv
         return SimpleNamespace(returncode=0)
 
-    monkeypatch.setattr(probe.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     probe.probe_alias("host-a", 5)
     assert captured["argv"][-2:] == ["host-a", "exit 0"]
     assert "ConnectTimeout=5" in captured["argv"]
+
+
+class _FakeReport:
+    def __init__(self, allowed: set[str]) -> None:
+        self._allowed = allowed
+
+    def permits_probe(self, name: str) -> bool:
+        return name in self._allowed
+
+
+def _patch_registry(monkeypatch: pytest.MonkeyPatch, allowed: set[str]) -> None:
+    report = _FakeReport(allowed)
+    monkeypatch.setattr(
+        fragment_registry,
+        "FragmentRegistry",
+        lambda _config_d: SimpleNamespace(refresh=lambda: report),
+    )
+
+
+def test_verify_probes_permitted_hosts_in_parallel_and_preserves_order(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    names = ["host-a", "host-b", "host-c", "host-d"]
+    _patch_registry(monkeypatch, set(names))
+    barrier = threading.Barrier(len(names), timeout=3.0)
+    delays = {"host-a": 0.06, "host-b": 0.04, "host-c": 0.02, "host-d": 0.0}
+
+    def fake_probe(name: str, timeout: int) -> bool:
+        assert timeout == 7
+        barrier.wait()
+        time.sleep(delays[name])
+        return True
+
+    monkeypatch.setattr(ssh_main, "probe_alias", fake_probe)
+    rc = ssh_main.main(["verify", "--timeout", "7", *names])
+    assert rc == 0
+    assert capsys.readouterr().out.splitlines() == [
+        "[OK]   host-a reachable",
+        "[OK]   host-b reachable",
+        "[OK]   host-c reachable",
+        "[OK]   host-d reachable",
+    ]
+
+
+def test_verify_mixed_permitted_unpermitted_and_unreachable_preserves_order_and_exit_code(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _patch_registry(monkeypatch, {"ok-1", "fail-1", "ok-2"})
+    probed: list[str] = []
+    lock = threading.Lock()
+
+    def fake_probe(name: str, timeout: int) -> bool:
+        with lock:
+            probed.append(name)
+        if name == "ok-1":
+            time.sleep(0.03)
+        return name != "fail-1"
+
+    monkeypatch.setattr(ssh_main, "probe_alias", fake_probe)
+    rc = ssh_main.main(["verify", "ok-1", "blocked-a", "fail-1", "ok-2", "blocked-b", "ok-1"])
+    assert rc == 1
+    assert sorted(probed) == ["fail-1", "ok-1", "ok-1", "ok-2"]
+    assert capsys.readouterr().out.splitlines() == [
+        "[OK]   ok-1 reachable",
+        "[FAIL] blocked-a is not permitted by current managed-profile evidence; "
+        "run `agent-ssh doctor`",
+        "[FAIL] fail-1 unreachable",
+        "[OK]   ok-2 reachable",
+        "[FAIL] blocked-b is not permitted by current managed-profile evidence; "
+        "run `agent-ssh doctor`",
+        "[OK]   ok-1 reachable",
+    ]
+
+
+def test_verify_all_unpermitted_skips_probes_and_returns_one(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _patch_registry(monkeypatch, set())
+
+    def must_not_probe(*_args: object, **_kwargs: object) -> bool:
+        raise AssertionError("probe_alias must not run for unpermitted hosts")
+
+    monkeypatch.setattr(ssh_main, "probe_alias", must_not_probe)
+    rc = ssh_main.main(["verify", "denied-a", "denied-b"])
+    assert rc == 1
+    assert capsys.readouterr().out.splitlines() == [
+        "[FAIL] denied-a is not permitted by current managed-profile evidence; "
+        "run `agent-ssh doctor`",
+        "[FAIL] denied-b is not permitted by current managed-profile evidence; "
+        "run `agent-ssh doctor`",
+    ]
+
+
+def test_verify_bounds_concurrency_to_max_workers(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    cap = 3
+    names = [f"host-{idx}" for idx in range(9)]
+    _patch_registry(monkeypatch, set(names))
+    monkeypatch.setattr(ssh_main, "_VERIFY_MAX_WORKERS", cap)
+    lock = threading.Lock()
+    active = 0
+    peak = 0
+
+    def fake_probe(_name: str, _timeout: int) -> bool:
+        nonlocal active, peak
+        with lock:
+            active += 1
+            peak = max(peak, active)
+        try:
+            time.sleep(0.02)
+            return True
+        finally:
+            with lock:
+                active -= 1
+
+    monkeypatch.setattr(ssh_main, "probe_alias", fake_probe)
+    rc = ssh_main.main(["verify", *names])
+    assert rc == 0
+    assert 1 < peak <= cap
+    assert capsys.readouterr().out.splitlines() == [
+        f"[OK]   {name} reachable" for name in names
+    ]
