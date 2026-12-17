@@ -265,3 +265,36 @@ def session_message_tail(session_id: str, *, limit: int = 3) -> dict[str, Any]:
             "last_event_timestamp": last_event_timestamp,
         },
     }
+
+
+def add_transcript_parser(sub: Any) -> None:
+    """Register the ``session-transcript`` CLI subparser."""
+    sp = sub.add_parser(
+        "session-transcript",
+        help="Emit a Copilot session's renderable transcript events (JSON)",
+    )
+    sp.add_argument("session_id", help="Copilot session ID")
+    sp.add_argument(
+        "--tail",
+        type=int,
+        default=None,
+        help="Return at most the newest N renderable events (reads from EOF)",
+    )
+    sp.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit JSON (default; accepted for caller compatibility)",
+    )
+
+
+def run_session_transcript(args: Any) -> int:
+    """Execute ``session-transcript`` and emit JSON to stdout."""
+    from . import output
+
+    session_id = args.session_id
+    tail = getattr(args, "tail", None)
+    if tail is not None and tail <= 0:
+        return output._json_error("--tail must be a positive integer")
+    events = sessions.read_session_transcript(session_id, tail=tail)
+    output._json_output({"session_id": session_id, "events": events})
+    return 0

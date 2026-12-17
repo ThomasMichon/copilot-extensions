@@ -242,23 +242,9 @@ def add_parsers(sub: Any) -> None:
         help="Emit JSON (default; accepted for caller compatibility)",
     )
 
-    # session-transcript -- emit a session's renderable events as JSON
-    sp = sub.add_parser(
-        "session-transcript",
-        help="Emit a Copilot session's renderable transcript events (JSON)",
-    )
-    sp.add_argument("session_id", help="Copilot session ID")
-    sp.add_argument(
-        "--tail",
-        type=int,
-        default=None,
-        help="Return at most the newest N renderable events (reads from EOF)",
-    )
-    sp.add_argument(
-        "--json",
-        action="store_true",
-        help="Emit JSON (default; accepted for caller compatibility)",
-    )
+    from . import session_tail
+
+    session_tail.add_transcript_parser(sub)
 
     # recent-messages -- a worktree's latest session's last N conversation turns
     sp = sub.add_parser(
@@ -962,20 +948,10 @@ def cmd_link_succession(args: argparse.Namespace) -> int:
 
 
 def cmd_session_transcript(args: argparse.Namespace) -> int:
-    """Emit a single session's renderable transcript events as JSON.
+    """Emit a single session's renderable transcript events as JSON."""
+    from . import session_tail
 
-    Reads the session's ``events.jsonl`` from local session-state and
-    returns the renderable event subset.  An absent/empty session yields
-    an empty ``events`` list (not an error) so callers can treat "no
-    transcript" uniformly.
-    """
-    session_id = args.session_id
-    tail = getattr(args, "tail", None)
-    if tail is not None and tail <= 0:
-        return output._json_error("--tail must be a positive integer")
-    events = sessions.read_session_transcript(session_id, tail=tail)
-    output._json_output({"session_id": session_id, "events": events})
-    return 0
+    return session_tail.run_session_transcript(args)
 
 
 def cmd_session_tail(args: argparse.Namespace) -> int:
