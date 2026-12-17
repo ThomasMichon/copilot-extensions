@@ -225,7 +225,7 @@ def _attach_or_spawn(bridge: str, socket_path: str | None) -> Any:
     """
     bref = _abs_bridge_ref(bridge)
     from . import incoming
-    handle = sockio.serve_socket_if_available(socket_path)
+    handle: Path | str | None = sockio.serve_socket_if_available(socket_path)
     if handle is not None:
         try:
             return incoming.attach(handle, bref)  # type: ignore[no-untyped-call]
