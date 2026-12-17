@@ -38,6 +38,7 @@ class SpokeConnection:
     spoke_id: str
     epoch: str
     send_frame: Callable[[dict[str, Any]], Awaitable[None]]
+    on_drop: Callable[[], None] | None = None
 
 
 class FederationRpcRouter:
@@ -54,9 +55,13 @@ class FederationRpcRouter:
         spoke_id: str,
         epoch: str,
         send_frame: Callable[[dict[str, Any]], Awaitable[None]],
+        *,
+        on_drop: Callable[[], None] | None = None,
     ) -> SpokeConnection:
         """Bind the active link for *spoke_id*, superseding any older link."""
-        conn = SpokeConnection(spoke_id=spoke_id, epoch=epoch, send_frame=send_frame)
+        conn = SpokeConnection(
+            spoke_id=spoke_id, epoch=epoch, send_frame=send_frame, on_drop=on_drop
+        )
         previous = self._connections.get(spoke_id)
         self._connections[spoke_id] = conn
         if previous is not None and previous.epoch != epoch:
@@ -72,6 +77,8 @@ class FederationRpcRouter:
             return False
         self._connections.pop(spoke_id, None)
         self._fail_pending_for_spoke(spoke_id, f"Spoke {spoke_id!r} disconnected")
+        if connection.on_drop is not None:
+            connection.on_drop()
         return True
 
     def invalidate_stale_epoch(self, spoke_id: str, new_epoch: str) -> bool:

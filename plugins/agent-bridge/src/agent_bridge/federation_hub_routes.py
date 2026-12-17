@@ -449,7 +449,7 @@ async def get_session(
 
 
 def _translate_hub_before_cursor(event_log: EventLog | None, hub_before: int) -> int:
-    """Translate a hub SSE event ID into the spoke's authoritative spoke_seq cursor."""
+    """Translate a hub SSE event ID into its spoke_seq; pass spoke IDs through."""
     if event_log is None:
         return hub_before
     cached = event_log.get_events(after=0)
@@ -461,13 +461,8 @@ def _translate_hub_before_cursor(event_log: EventLog | None, hub_before: int) ->
             if isinstance(spoke_seq, int) and spoke_seq > 0:
                 return spoke_seq
             return hub_before
-    if hub_before < cached[0].id:
-        first_seq = cached[0].data.get("spoke_seq")
-        if isinstance(first_seq, int) and first_seq > 0:
-            return first_seq
-    last_seq = cached[-1].data.get("spoke_seq")
-    if isinstance(last_seq, int) and last_seq > 0:
-        return last_seq + 1
+    # Cursor is outside the hub's cached SSE ID range (e.g. an older spoke ID
+    # returned by an earlier backward page) -- forward unchanged.
     return hub_before
 
 

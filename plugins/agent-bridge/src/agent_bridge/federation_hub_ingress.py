@@ -113,7 +113,13 @@ async def spoke_ws_ingress(ws: WebSocket) -> None:
         spoke_id = hello_frame.spoke_id
         epoch = hello_frame.epoch
         ack = store.register_spoke(hello_frame)
-        conn = rpc.register_connection(spoke_id, epoch, _send_json)
+        bound_spoke_id = spoke_id
+        bound_epoch = epoch
+
+        def _on_drop() -> None:
+            store.mark_disconnected(bound_spoke_id, epoch=bound_epoch)
+
+        conn = rpc.register_connection(spoke_id, epoch, _send_json, on_drop=_on_drop)
         await _send_json(ack.model_dump(mode="json"))
 
         while True:
