@@ -49,6 +49,8 @@ def ensure_worktree_steer_schema(conn: sqlite3.Connection) -> None:
         "  status TEXT NOT NULL,"
         "  card_json TEXT NOT NULL,"
         "  steering_revision TEXT NOT NULL,"
+        "  post_request_id TEXT,"
+        "  post_fingerprint TEXT,"
         "  draft_json TEXT,"
         "  draft_revision INTEGER NOT NULL DEFAULT 0,"
         "  draft_updated_at REAL,"
@@ -56,23 +58,46 @@ def ensure_worktree_steer_schema(conn: sqlite3.Connection) -> None:
         "  answer_sender TEXT,"
         "  answer_request_id TEXT,"
         "  answer_fingerprint TEXT,"
+        "  answer_wake_requested INTEGER,"
         "  answered_at REAL,"
         "  consumed_at REAL,"
         "  consumed_by TEXT,"
+        "  consume_request_id TEXT,"
+        "  consume_fingerprint TEXT,"
         "  withdraw_reason TEXT,"
         "  created_at REAL NOT NULL,"
         "  updated_at REAL NOT NULL"
         ")"
     )
+    existing_cols = {r["name"] for r in conn.execute("PRAGMA table_info(worktree_steers)")}
+    for col, decl in (
+        ("post_request_id", "TEXT"),
+        ("post_fingerprint", "TEXT"),
+        ("answer_wake_requested", "INTEGER"),
+        ("consume_request_id", "TEXT"),
+        ("consume_fingerprint", "TEXT"),
+    ):
+        if col not in existing_cols:
+            conn.execute(f"ALTER TABLE worktree_steers ADD COLUMN {col} {decl}")
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_worktree_steers_active "
         "ON worktree_steers(machine, worktree_id) "
         "WHERE status = 'awaiting_steer'"
     )
     conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_worktree_steers_post_request "
+        "ON worktree_steers(machine, worktree_id, post_request_id) "
+        "WHERE post_request_id IS NOT NULL"
+    )
+    conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_worktree_steers_request "
         "ON worktree_steers(machine, worktree_id, answer_request_id) "
         "WHERE answer_request_id IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_worktree_steers_consume_request "
+        "ON worktree_steers(machine, worktree_id, consume_request_id) "
+        "WHERE consume_request_id IS NOT NULL"
     )
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_worktree_steers_status_updated "
@@ -147,10 +172,51 @@ def _submit_fingerprint(
     return hashlib.sha256(material).hexdigest()
 
 
+def _post_fingerprint(
+    *,
+    normalized_card: dict[str, Any],
+    posture: str,
+    repo: str,
+    task_id: str | None,
+    sender: str,
+    supersede: bool,
+) -> str:
+    card_without_ts = {k: v for k, v in normalized_card.items() if k != "ts"}
+    material = json.dumps(
+        {
+            "card": card_without_ts,
+            "posture": posture,
+            "repo": repo,
+            "task_id": task_id,
+            "sender": sender,
+            "supersede": bool(supersede),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+def _take_fingerprint(*, consumer: str) -> str:
+    material = json.dumps(
+        {"consumer": consumer},
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     card = json.loads(row["card_json"])
     draft = json.loads(row["draft_json"]) if row["draft_json"] is not None else None
     answer = json.loads(row["answer_json"]) if row["answer_json"] is not None else None
+    wake_raw = row["answer_wake_requested"]
+    wake_requested = bool(wake_raw) if wake_raw is not None else None
+    wake_status: str | None = None
+    if wake_requested is not None:
+        wake_status = "unsupported" if wake_requested else "skipped"
     return {
         "id": row["id"],
         "worktree_id": row["worktree_id"],
@@ -162,6 +228,7 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "status": row["status"],
         "card": card,
         "steering_revision": row["steering_revision"],
+        "post_request_id": row["post_request_id"],
         "card_draft": draft,
         "card_draft_revision": int(row["draft_revision"]),
         "draft_updated_at": row["draft_updated_at"],
@@ -169,8 +236,12 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         "answer_sender": row["answer_sender"],
         "answer_request_id": row["answer_request_id"],
         "answered_at": row["answered_at"],
+        "wake_requested": wake_requested,
+        "woken": False if wake_requested is not None else None,
+        "wake_status": wake_status,
         "consumed_at": row["consumed_at"],
         "consumed_by": row["consumed_by"],
+        "consume_request_id": row["consume_request_id"],
         "withdraw_reason": row["withdraw_reason"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
@@ -250,6 +321,7 @@ class WorktreeSteerStore:
         task_id: str | None = None,
         sender: str = "",
         supersede: bool = False,
+        request_id: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
         """Post an active steering request to ``(machine, worktree_id)``.
@@ -257,7 +329,10 @@ class WorktreeSteerStore:
         Enforces at most one active ``awaiting_steer`` request per worktree.
         When an active request already exists, raises :class:`TaskError` unless
         ``supersede=True``, in which case the previous request is atomically
-        marked ``superseded`` in the same transaction.
+        marked ``superseded`` in the same transaction. Passing a stable
+        ``request_id`` makes retries after lost HTTP responses idempotent
+        before any supersession occurs so intervening operator drafts are never
+        stranded on a superseded card.
         """
         wid = _clean_worktree_id(worktree_id)
         mach = _clean_machine(machine)
@@ -273,15 +348,41 @@ class WorktreeSteerStore:
                 raise TaskError("repo must be a valid repository lane when provided")
             canon_repo = canon
         clean_task_id = task_id.strip() if isinstance(task_id, str) and task_id.strip() else None
+        clean_req_id = (
+            request_id.strip() if isinstance(request_id, str) and request_id.strip() else None
+        )
 
         ts = self._now(now)
         normalized_card = _validate_card(card, ts)
         card_json = json.dumps(normalized_card, separators=(",", ":"), allow_nan=False)
+        post_fp = _post_fingerprint(
+            normalized_card=normalized_card,
+            posture=posture,
+            repo=canon_repo,
+            task_id=clean_task_id,
+            sender=snd,
+            supersede=supersede,
+        )
         steer_id = f"wsteer-{uuid.uuid4().hex[:16]}"
         rev = uuid.uuid4().hex
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if clean_req_id is not None:
+                prior = conn.execute(
+                    "SELECT * FROM worktree_steers "
+                    "WHERE machine = ? AND worktree_id = ? AND post_request_id = ?",
+                    (mach, wid, clean_req_id),
+                ).fetchone()
+                if prior is not None:
+                    if prior["post_fingerprint"] != post_fp:
+                        raise TaskError(
+                            f"request_id {clean_req_id!r} already used for a different post"
+                        )
+                    out = _row_to_dict(prior)
+                    out["idempotent_replay"] = True
+                    return out
+
             existing = conn.execute(
                 "SELECT id FROM worktree_steers "
                 "WHERE machine = ? AND worktree_id = ? AND status = 'awaiting_steer'",
@@ -302,8 +403,9 @@ class WorktreeSteerStore:
             conn.execute(
                 "INSERT INTO worktree_steers ("
                 "  id, worktree_id, machine, repo, task_id, sender, posture, status,"
-                "  card_json, steering_revision, draft_revision, created_at, updated_at"
-                ") VALUES (?, ?, ?, ?, ?, ?, ?, 'awaiting_steer', ?, ?, 0, ?, ?)",
+                "  card_json, steering_revision, post_request_id, post_fingerprint,"
+                "  draft_revision, created_at, updated_at"
+                ") VALUES (?, ?, ?, ?, ?, ?, ?, 'awaiting_steer', ?, ?, ?, ?, 0, ?, ?)",
                 (
                     steer_id,
                     wid,
@@ -314,6 +416,8 @@ class WorktreeSteerStore:
                     posture,
                     card_json,
                     rev,
+                    clean_req_id,
+                    post_fp,
                     ts,
                     ts,
                 ),
@@ -321,7 +425,9 @@ class WorktreeSteerStore:
             row = conn.execute(
                 "SELECT * FROM worktree_steers WHERE id = ?", (steer_id,)
             ).fetchone()
-            return _row_to_dict(row)
+            out = _row_to_dict(row)
+            out["idempotent_replay"] = False
+            return out
 
     def get_worktree_steer(
         self,
@@ -573,16 +679,16 @@ class WorktreeSteerStore:
                 "SET status = 'answered', steering_revision = ?, "
                 "    draft_json = NULL, draft_updated_at = NULL, "
                 "    answer_json = ?, answer_sender = ?, answer_request_id = ?, "
-                "    answer_fingerprint = ?, answered_at = ?, updated_at = ? "
+                "    answer_fingerprint = ?, answer_wake_requested = ?, "
+                "    answered_at = ?, updated_at = ? "
                 "WHERE id = ?",
-                (new_rev, encoded, snd, clean_req_id, fp, ts, ts, row["id"]),
+                (new_rev, encoded, snd, clean_req_id, fp, int(bool(wake)), ts, ts, row["id"]),
             )
             updated = conn.execute(
                 "SELECT * FROM worktree_steers WHERE id = ?", (row["id"],)
             ).fetchone()
             out = _row_to_dict(updated)
             out["idempotent_replay"] = False
-            out["wake_requested"] = bool(wake)
             return out
 
     def take_worktree_steer(
@@ -591,16 +697,41 @@ class WorktreeSteerStore:
         *,
         machine: str = "",
         consumer: str = "",
+        request_id: str | None = None,
         now: float | None = None,
     ) -> dict[str, Any]:
-        """Consume the latest answered steering response for ``(machine, worktree_id)``."""
+        """Consume the latest answered steering response for ``(machine, worktree_id)``.
+
+        Passing a stable ``request_id`` makes retries after lost HTTP responses
+        idempotent: a matching retry returns the originally consumed answer
+        instead of consuming a different answered card or returning 404.
+        """
         wid = _clean_worktree_id(worktree_id)
         mach = _clean_machine(machine)
         cons = _clean_sender(consumer)
+        clean_req_id = (
+            request_id.strip() if isinstance(request_id, str) and request_id.strip() else None
+        )
+        take_fp = _take_fingerprint(consumer=cons)
         ts = self._now(now)
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            if clean_req_id is not None:
+                prior = conn.execute(
+                    "SELECT * FROM worktree_steers "
+                    "WHERE machine = ? AND worktree_id = ? AND consume_request_id = ?",
+                    (mach, wid, clean_req_id),
+                ).fetchone()
+                if prior is not None:
+                    if prior["consume_fingerprint"] != take_fp:
+                        raise TaskError(
+                            f"request_id {clean_req_id!r} already used for a different take"
+                        )
+                    out = _row_to_dict(prior)
+                    out["idempotent_replay"] = True
+                    return out
+
             row = conn.execute(
                 "SELECT * FROM worktree_steers "
                 "WHERE machine = ? AND worktree_id = ? AND status = 'answered' "
@@ -613,14 +744,17 @@ class WorktreeSteerStore:
             conn.execute(
                 "UPDATE worktree_steers "
                 "SET status = 'consumed', steering_revision = ?, "
-                "    consumed_at = ?, consumed_by = ?, updated_at = ? "
+                "    consumed_at = ?, consumed_by = ?, "
+                "    consume_request_id = ?, consume_fingerprint = ?, updated_at = ? "
                 "WHERE id = ?",
-                (new_rev, ts, cons, ts, row["id"]),
+                (new_rev, ts, cons, clean_req_id, take_fp, ts, row["id"]),
             )
             updated = conn.execute(
                 "SELECT * FROM worktree_steers WHERE id = ?", (row["id"],)
             ).fetchone()
-            return _row_to_dict(updated)
+            out = _row_to_dict(updated)
+            out["idempotent_replay"] = False
+            return out
 
     def withdraw_worktree_steer(
         self,

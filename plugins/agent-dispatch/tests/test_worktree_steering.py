@@ -12,7 +12,7 @@ from fastapi.testclient import TestClient
 
 from agent_dispatch import __main__ as cli_main
 from agent_dispatch import steering
-from agent_dispatch.client import DispatchClient, DispatchError
+from agent_dispatch.client import DispatchClient, DispatchError, DispatchUpgradeRequired
 from agent_dispatch.coordinator import create_app
 from agent_dispatch.queue import TaskQueue
 from agent_dispatch.queue_records import TaskError
@@ -447,3 +447,200 @@ def test_worktree_steer_cli_subcommands_roundtrip(
         taken = json.loads(capsys.readouterr().out)
         assert taken["status"] == "consumed"
         assert taken["answer"] == {"choice_a": "yes"}
+
+
+def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dry_run(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    store = WorktreeSteerStore(tmp_path / "worktree-steers.sqlite3")
+    card = _sample_card()
+
+    # 1. Retry-safe post(..., supersede=True, request_id=...) preserves intervening draft
+    first = store.post_worktree_steer(
+        "wt-retry",
+        card=card,
+        posture="suspended_idle",
+        machine="m1",
+        supersede=True,
+        request_id="post-req-1",
+    )
+    assert first["idempotent_replay"] is False
+    drafted = store.save_worktree_steer_draft(
+        "wt-retry",
+        machine="m1",
+        fields={"scope": "web-only"},
+        expected_revision=first["steering_revision"],
+        expected_draft_revision=0,
+    )
+    assert drafted["card_draft"] == {"scope": "web-only"}
+
+    # Simulated retry after lost HTTP response does NOT supersede or strand the draft
+    replayed_post = store.post_worktree_steer(
+        "wt-retry",
+        card=card,
+        posture="suspended_idle",
+        machine="m1",
+        supersede=True,
+        request_id="post-req-1",
+    )
+    assert replayed_post["idempotent_replay"] is True
+    assert replayed_post["id"] == first["id"]
+    assert replayed_post["status"] == "awaiting_steer"
+    assert replayed_post["card_draft"] == {"scope": "web-only"}
+    assert replayed_post["card_draft_revision"] == 1
+
+    # Conflicting payload with same post request_id is rejected
+    with pytest.raises(TaskError, match="already used for a different post"):
+        store.post_worktree_steer(
+            "wt-retry",
+            card={**card, "title": "Different title"},
+            posture="suspended_idle",
+            machine="m1",
+            supersede=True,
+            request_id="post-req-1",
+        )
+
+    # 2. Honest wake_status reporting (wake=True -> unsupported; wake=False -> skipped)
+    ans1 = store.submit_worktree_steer(
+        "wt-retry",
+        machine="m1",
+        fields={"scope": "full"},
+        expected_revision=first["steering_revision"],
+        sender="op",
+        request_id="sub-1",
+        wake=True,
+    )
+    assert ans1["woken"] is False
+    assert ans1["wake_status"] == "unsupported"
+    assert ans1["wake_requested"] is True
+
+    # Post and answer a second card so two answered cards exist on (m1, wt-retry)
+    second = store.post_worktree_steer(
+        "wt-retry",
+        card={**card, "title": "Second question"},
+        posture="background_working",
+        machine="m1",
+        request_id="post-req-2",
+    )
+    ans2 = store.submit_worktree_steer(
+        "wt-retry",
+        machine="m1",
+        fields={"scope": "web-only", "rationale": "second"},
+        expected_revision=second["steering_revision"],
+        sender="op",
+        request_id="sub-2",
+        wake=False,
+    )
+    assert ans2["woken"] is False
+    assert ans2["wake_status"] == "skipped"
+    assert ans2["wake_requested"] is False
+
+    # 3. Retry-safe take with request_id returns exact first consumed card without
+    #    consuming the other answered card or returning 404
+    t1 = store.take_worktree_steer(
+        "wt-retry", machine="m1", consumer="agent-1", request_id="take-req-1"
+    )
+    assert t1["idempotent_replay"] is False
+    assert t1["status"] == "consumed"
+
+    t1_retry = store.take_worktree_steer(
+        "wt-retry", machine="m1", consumer="agent-1", request_id="take-req-1"
+    )
+    assert t1_retry["idempotent_replay"] is True
+    assert t1_retry["id"] == t1["id"]
+
+    # The other answered card is still unconsumed and available for a fresh request_id
+    remaining = store.list_worktree_steers(status="answered", machine="m1", worktree_id="wt-retry")
+    assert len(remaining) == 1
+    assert remaining[0]["id"] != t1["id"]
+
+    with pytest.raises(TaskError, match="already used for a different take"):
+        store.take_worktree_steer(
+            "wt-retry", machine="m1", consumer="other-agent", request_id="take-req-1"
+        )
+
+    # 4. Client list_worktree_steers(status=None) sends status=all (returns history)
+    queue = TaskQueue(tmp_path / "tasks.db")
+    app = create_app(queue)
+    with TestClient(app) as tc:
+        class _TcTransport(httpx.BaseTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                r = tc.request(
+                    request.method,
+                    str(request.url.copy_with(scheme="", netloc=b"")),
+                    headers=dict(request.headers),
+                    content=request.content,
+                )
+                return httpx.Response(
+                    status_code=r.status_code,
+                    headers=dict(r.headers),
+                    content=r.content,
+                    request=request,
+                )
+
+        with DispatchClient("http://testserver", transport=_TcTransport()) as client:
+            c1 = client.post_worktree_steer("wt-hist", card=card, machine="m2")
+            client.withdraw_worktree_steer(
+                "wt-hist", machine="m2", expected_revision=c1["steering_revision"]
+            )
+            c2 = client.post_worktree_steer("wt-hist", card=card, machine="m2")
+            assert len(client.list_worktree_steers(machine="m2")) == 1
+            all_rows = client.list_worktree_steers(status=None, machine="m2")
+            assert {r["id"] for r in all_rows} == {c1["id"], c2["id"]}
+
+    # 5. Mixed-version upgrade check: older coordinator lacking health.worktree_steering
+    #    raises DispatchUpgradeRequired before invoking /worktree-steers*
+    seen_paths: list[str] = []
+
+    class _OldCoordinatorTransport(httpx.BaseTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            seen_paths.append(request.url.path)
+            if request.url.path == "/health":
+                return httpx.Response(
+                    200,
+                    json={"ok": True, "steering_request_context": 1},
+                    request=request,
+                )
+            return httpx.Response(404, json={"detail": "Not Found"}, request=request)
+
+    with DispatchClient("http://old-coord", transport=_OldCoordinatorTransport()) as old_client:
+        with pytest.raises(DispatchUpgradeRequired, match="worktree_steering"):
+            old_client.post_worktree_steer("wt-old", card=card)
+        with pytest.raises(DispatchUpgradeRequired, match="worktree_steering"):
+            old_client.list_worktree_steers()
+    assert seen_paths == ["/health", "/health"]
+
+    # 6. CLI --dry-run / -n previews never open _client or autostart a coordinator
+    def _forbid_client(_args: Any) -> Any:
+        raise AssertionError("dry-run must not open a client or autostart a coordinator")
+
+    monkeypatch.setattr(cli_main, "_client", _forbid_client)
+    dry_run_invocations = [
+        [
+            "worktree-steer", "post", "wt-dry", "--title", "Dry",
+            "--supersede", "--request-id", "p1", "--dry-run",
+        ],
+        [
+            "worktree-steer", "draft-save", "wt-dry", "--expected-revision", "r1",
+            "--expected-draft-revision", "0", "--field", "k=v", "-n",
+        ],
+        [
+            "worktree-steer", "draft-clear", "wt-dry", "--expected-revision", "r1",
+            "--expected-draft-revision", "1", "--dry-run",
+        ],
+        [
+            "worktree-steer", "submit", "wt-dry", "--expected-revision", "r1",
+            "--field", "k=v", "--dry-run",
+        ],
+        ["worktree-steer", "take", "wt-dry", "--request-id", "t1", "-n"],
+        ["worktree-steer", "withdraw", "wt-dry", "--expected-revision", "r1", "--dry-run"],
+    ]
+    for argv in dry_run_invocations:
+        rc = cli_main.main(argv)
+        assert rc == 0
+        preview = json.loads(capsys.readouterr().out)
+        assert preview["dry_run"] is True
+        assert preview["worktree_id"] == "wt-dry"
+

@@ -22,6 +22,7 @@ class PostWorktreeSteerBody(BaseModel):
     task_id: str | None = None
     sender: str = ""
     supersede: bool = False
+    request_id: str | None = None
 
 
 class WorktreeSteerDraftBody(BaseModel):
@@ -57,6 +58,7 @@ class TakeWorktreeSteerBody(BaseModel):
 
     machine: str = ""
     consumer: str = ""
+    request_id: str | None = None
 
 
 class WithdrawWorktreeSteerBody(BaseModel):
@@ -74,7 +76,7 @@ def _http_error(exc: TaskError) -> HTTPException:
     if (
         "already has an active steering request" in msg
         or "changed;" in msg
-        or "already used for a different submission" in msg
+        or "already used for a different" in msg
     ):
         return HTTPException(status_code=409, detail=msg)
     return HTTPException(status_code=400, detail=msg)
@@ -155,10 +157,12 @@ def register_worktree_steering_routes(
                 task_id=body.task_id,
                 sender=body.sender,
                 supersede=body.supersede,
+                request_id=body.request_id,
             )
         except TaskError as exc:
             raise _http_error(exc) from exc
-        _emit("worktree_steer.posted", rec)
+        if not rec.get("idempotent_replay"):
+            _emit("worktree_steer.posted", rec)
         return rec
 
     @app.put("/worktree-steers/{worktree_id}/draft")
@@ -227,10 +231,12 @@ def register_worktree_steering_routes(
                 worktree_id,
                 machine=body.machine,
                 consumer=body.consumer,
+                request_id=body.request_id,
             )
         except TaskError as exc:
             raise _http_error(exc) from exc
-        _emit("worktree_steer.consumed", rec)
+        if not rec.get("idempotent_replay"):
+            _emit("worktree_steer.consumed", rec)
         return rec
 
     @app.post("/worktree-steers/{worktree_id}/withdraw")

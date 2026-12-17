@@ -5,6 +5,8 @@ from __future__ import annotations
 import urllib.parse
 from typing import Any, cast
 
+from .client_errors import DispatchUpgradeRequired
+
 
 class WorktreeSteeringClientMixin:
     """Client methods mapping 1:1 to ``/worktree-steers*`` coordinator routes."""
@@ -15,6 +17,18 @@ class WorktreeSteeringClientMixin:
     def _ws_unwrap(self, resp: Any) -> Any:
         return cast(Any, self)._unwrap(resp)
 
+    def _require_worktree_steering(self) -> None:
+        if getattr(self, "_ws_capability_verified", False):
+            return
+        health = cast(dict[str, Any], cast(Any, self).health())
+        version = health.get("worktree_steering")
+        if type(version) is not int or version < 1:
+            raise DispatchUpgradeRequired(
+                "coordinator lacks worktree-level steering support "
+                "(requires health.worktree_steering >= 1); upgrade and restart the coordinator"
+            )
+        cast(Any, self)._ws_capability_verified = True
+
     def list_worktree_steers(
         self,
         *,
@@ -24,9 +38,11 @@ class WorktreeSteeringClientMixin:
         worktree_id: str | None = None,
         limit: int = 200,
     ) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {"limit": limit}
-        if status is not None:
-            params["status"] = status
+        self._require_worktree_steering()
+        params: dict[str, Any] = {
+            "status": "all" if status is None else status,
+            "limit": limit,
+        }
         if machine is not None:
             params["machine"] = machine
         if repo is not None:
@@ -45,6 +61,7 @@ class WorktreeSteeringClientMixin:
         machine: str = "",
         steer_id: str | None = None,
     ) -> dict[str, Any]:
+        self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
         params: dict[str, Any] = {}
         if machine:
@@ -67,7 +84,9 @@ class WorktreeSteeringClientMixin:
         task_id: str | None = None,
         sender: str = "",
         supersede: bool = False,
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
         body: dict[str, Any] = {
             "card": card,
@@ -79,6 +98,8 @@ class WorktreeSteeringClientMixin:
         }
         if task_id is not None:
             body["task_id"] = task_id
+        if request_id is not None:
+            body["request_id"] = request_id
         return cast(
             dict[str, Any],
             self._ws_unwrap(self._ws_http().post(f"/worktree-steers/{encoded}", json=body)),
@@ -93,6 +114,7 @@ class WorktreeSteeringClientMixin:
         expected_draft_revision: int,
         machine: str = "",
     ) -> dict[str, Any]:
+        self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
         return cast(
             dict[str, Any],
@@ -117,6 +139,7 @@ class WorktreeSteeringClientMixin:
         expected_draft_revision: int,
         machine: str = "",
     ) -> dict[str, Any]:
+        self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
         return cast(
             dict[str, Any],
@@ -143,6 +166,7 @@ class WorktreeSteeringClientMixin:
         request_id: str | None = None,
         wake: bool = True,
     ) -> dict[str, Any]:
+        self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
         body: dict[str, Any] = {
             "fields": fields,
@@ -166,14 +190,19 @@ class WorktreeSteeringClientMixin:
         *,
         machine: str = "",
         consumer: str = "",
+        request_id: str | None = None,
     ) -> dict[str, Any]:
+        self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
+        body: dict[str, Any] = {"machine": machine, "consumer": consumer}
+        if request_id is not None:
+            body["request_id"] = request_id
         return cast(
             dict[str, Any],
             self._ws_unwrap(
                 self._ws_http().post(
                     f"/worktree-steers/{encoded}/take",
-                    json={"machine": machine, "consumer": consumer},
+                    json=body,
                 )
             ),
         )
@@ -186,6 +215,7 @@ class WorktreeSteeringClientMixin:
         expected_revision: str | None = None,
         reason: str = "",
     ) -> dict[str, Any]:
+        self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
         body: dict[str, Any] = {"machine": machine, "reason": reason}
         if expected_revision is not None:

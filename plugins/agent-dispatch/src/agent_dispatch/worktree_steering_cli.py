@@ -28,6 +28,20 @@ def _parse_kv_fields(raw_fields: list[str] | None) -> dict[str, str] | None:
     return parsed
 
 
+def _emit_dry_run(action: str, worktree_id: str, machine: str, payload: dict[str, Any]) -> int:
+    return int(
+        _core()._emit(
+            {
+                "dry_run": True,
+                "action": action,
+                "worktree_id": worktree_id,
+                "machine": machine,
+                "payload": payload,
+            }
+        )
+    )
+
+
 def _cmd_worktree_steer_post(args: argparse.Namespace) -> int:
     from . import steering
 
@@ -46,6 +60,21 @@ def _cmd_worktree_steer_post(args: argparse.Namespace) -> int:
         body=body,
         request_input=fields,
     )
+    if getattr(args, "dry_run", False):
+        return _emit_dry_run(
+            "worktree-steer post",
+            args.worktree_id,
+            args.machine or "",
+            {
+                "card": card,
+                "posture": args.posture,
+                "repo": args.repo or "",
+                "task_id": args.task_id,
+                "sender": args.sender or "",
+                "supersede": bool(args.supersede),
+                "request_id": args.request_id,
+            },
+        )
     with _core()._client(args) as c:
         return int(
             _core()._emit(
@@ -58,6 +87,7 @@ def _cmd_worktree_steer_post(args: argparse.Namespace) -> int:
                     task_id=args.task_id,
                     sender=args.sender or "",
                     supersede=bool(args.supersede),
+                    request_id=args.request_id,
                 )
             )
         )
@@ -95,6 +125,17 @@ def _cmd_worktree_steer_draft_save(args: argparse.Namespace) -> int:
     fields = _parse_kv_fields(args.field)
     if fields is None:
         return 2
+    if getattr(args, "dry_run", False):
+        return _emit_dry_run(
+            "worktree-steer draft-save",
+            args.worktree_id,
+            args.machine or "",
+            {
+                "fields": fields,
+                "expected_revision": args.expected_revision,
+                "expected_draft_revision": args.expected_draft_revision,
+            },
+        )
     with _core()._client(args) as c:
         return int(
             _core()._emit(
@@ -110,6 +151,16 @@ def _cmd_worktree_steer_draft_save(args: argparse.Namespace) -> int:
 
 
 def _cmd_worktree_steer_draft_clear(args: argparse.Namespace) -> int:
+    if getattr(args, "dry_run", False):
+        return _emit_dry_run(
+            "worktree-steer draft-clear",
+            args.worktree_id,
+            args.machine or "",
+            {
+                "expected_revision": args.expected_revision,
+                "expected_draft_revision": args.expected_draft_revision,
+            },
+        )
     with _core()._client(args) as c:
         return int(
             _core()._emit(
@@ -127,6 +178,19 @@ def _cmd_worktree_steer_submit(args: argparse.Namespace) -> int:
     fields = _parse_kv_fields(args.field)
     if fields is None:
         return 2
+    if getattr(args, "dry_run", False):
+        return _emit_dry_run(
+            "worktree-steer submit",
+            args.worktree_id,
+            args.machine or "",
+            {
+                "fields": fields,
+                "expected_revision": args.expected_revision,
+                "sender": args.sender or "",
+                "request_id": args.request_id,
+                "wake": bool(args.wake),
+            },
+        )
     with _core()._client(args) as c:
         return int(
             _core()._emit(
@@ -144,6 +208,16 @@ def _cmd_worktree_steer_submit(args: argparse.Namespace) -> int:
 
 
 def _cmd_worktree_steer_take(args: argparse.Namespace) -> int:
+    if getattr(args, "dry_run", False):
+        return _emit_dry_run(
+            "worktree-steer take",
+            args.worktree_id,
+            args.machine or "",
+            {
+                "consumer": args.consumer or "",
+                "request_id": args.request_id,
+            },
+        )
     with _core()._client(args) as c:
         return int(
             _core()._emit(
@@ -151,12 +225,23 @@ def _cmd_worktree_steer_take(args: argparse.Namespace) -> int:
                     args.worktree_id,
                     machine=args.machine or "",
                     consumer=args.consumer or "",
+                    request_id=args.request_id,
                 )
             )
         )
 
 
 def _cmd_worktree_steer_withdraw(args: argparse.Namespace) -> int:
+    if getattr(args, "dry_run", False):
+        return _emit_dry_run(
+            "worktree-steer withdraw",
+            args.worktree_id,
+            args.machine or "",
+            {
+                "expected_revision": args.expected_revision,
+                "reason": args.reason or "",
+            },
+        )
     with _core()._client(args) as c:
         return int(
             _core()._emit(
@@ -168,6 +253,16 @@ def _cmd_worktree_steer_withdraw(args: argparse.Namespace) -> int:
                 )
             )
         )
+
+
+def _add_dry_run_flag(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "-n",
+        "--dry-run",
+        dest="dry_run",
+        action="store_true",
+        help="preview the mutation payload without contacting or starting a coordinator",
+    )
 
 
 def register_worktree_steering_subcommands(sub: Any) -> None:
@@ -195,6 +290,8 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
     p.add_argument("--task-id", dest="task_id")
     p.add_argument("--sender", default="")
     p.add_argument("--supersede", action="store_true")
+    p.add_argument("--request-id", dest="request_id", help="stable idempotency key for retries")
+    _add_dry_run_flag(p)
     p.set_defaults(func=_cmd_worktree_steer_post)
 
     ls = wsub.add_parser("list", help="list worktree steering cards")
@@ -217,6 +314,7 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
     ds.add_argument("--expected-revision", required=True)
     ds.add_argument("--expected-draft-revision", type=int, required=True)
     ds.add_argument("--machine", default="")
+    _add_dry_run_flag(ds)
     ds.set_defaults(func=_cmd_worktree_steer_draft_save)
 
     dc = wsub.add_parser("draft-clear", help="clear a CAS-fenced operator draft")
@@ -224,6 +322,7 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
     dc.add_argument("--expected-revision", required=True)
     dc.add_argument("--expected-draft-revision", type=int, required=True)
     dc.add_argument("--machine", default="")
+    _add_dry_run_flag(dc)
     dc.set_defaults(func=_cmd_worktree_steer_draft_clear)
 
     sm = wsub.add_parser("submit", help="submit a CAS-fenced operator answer")
@@ -234,6 +333,7 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
     sm.add_argument("--sender", default="")
     sm.add_argument("--request-id", dest="request_id")
     sm.add_argument("--no-wake", dest="wake", action="store_false")
+    _add_dry_run_flag(sm)
     sm.set_defaults(func=_cmd_worktree_steer_submit, wake=True)
 
     tk = wsub.add_parser(
@@ -242,6 +342,8 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
     tk.add_argument("worktree_id")
     tk.add_argument("--machine", default="")
     tk.add_argument("--consumer", default="")
+    tk.add_argument("--request-id", dest="request_id", help="stable idempotency key for retries")
+    _add_dry_run_flag(tk)
     tk.set_defaults(func=_cmd_worktree_steer_take)
 
     wd = wsub.add_parser("withdraw", help="withdraw an active worktree steering card")
@@ -249,4 +351,5 @@ def register_worktree_steering_subcommands(sub: Any) -> None:
     wd.add_argument("--machine", default="")
     wd.add_argument("--expected-revision")
     wd.add_argument("--reason", default="")
+    _add_dry_run_flag(wd)
     wd.set_defaults(func=_cmd_worktree_steer_withdraw)
