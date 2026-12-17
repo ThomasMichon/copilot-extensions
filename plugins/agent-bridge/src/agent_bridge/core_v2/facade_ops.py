@@ -22,19 +22,6 @@ _monotonic = time.monotonic
 class _FacadeOpsMixin:
     """ACP event reduction, background/adopted busy checks, and interactive/resync/handoff ops."""
 
-    def iter_event_logs(self) -> list[tuple[str, Any]]:
-        """Return in-memory ``(session_id, EventLog)`` pairs with zero SQLite queries."""
-        facade = cast("CoreV2SessionFacade", self)
-        pairs: list[tuple[str, Any]] = list(facade._event_logs.items())
-        seen = set(facade._event_logs)
-        for sess in facade._legacy.list_sessions():
-            sid = getattr(sess, "session_id", None)
-            ev_log = getattr(sess, "event_log", None)
-            if isinstance(sid, str) and sid not in seen and ev_log is not None:
-                pairs.append((sid, ev_log))
-                seen.add(sid)
-        return pairs
-
     def _detach_meta_patches(self) -> dict[str, dict[str, Any]]:
         """Atomically detach a deep copy of pending metadata patches on the owner loop."""
         facade = cast("CoreV2SessionFacade", self)

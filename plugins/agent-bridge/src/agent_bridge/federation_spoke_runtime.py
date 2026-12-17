@@ -150,6 +150,7 @@ class FederationSpokeRuntime:
         self._session_continuities: dict[str, str | None] = {}
         self._live_continuities: dict[str, str | None] = {}
         self._ending_live_sessions: dict[str, dict[str, Any]] = {}
+        self._retiring_session_logs: dict[str, Any] = {}
 
         self.client = FederationSpokeClient(
             config,
@@ -220,8 +221,20 @@ class FederationSpokeRuntime:
             )
         return self._asgi_client
 
+    def _on_managed_event_log_retired(self, session_id: str, ev_log: Any) -> None:
+        """Retain a retiring managed session's EventLog until final events are delivered and reconciled."""
+        if len(self._retiring_session_logs) >= 256 and session_id not in self._retiring_session_logs:
+            oldest = next(iter(self._retiring_session_logs))
+            self._retiring_session_logs.pop(oldest, None)
+        self._retiring_session_logs[session_id] = ev_log
+        self._event_wake.set()
+
     def start(self) -> None:
         self._stop_event.clear()
+        mgr = getattr(self._app.state, "session_manager", None)
+        add_cb = getattr(mgr, "add_event_log_retired_callback", None)
+        if callable(add_cb):
+            add_cb(self._on_managed_event_log_retired)
         self.client.start()
         if self._sync_task is None or self._sync_task.done():
             self._sync_task = asyncio.create_task(
@@ -236,6 +249,10 @@ class FederationSpokeRuntime:
         self._stop_event.set()
         self._sync_wake.set()
         self._event_wake.set()
+        mgr = getattr(self._app.state, "session_manager", None)
+        rem_cb = getattr(mgr, "remove_event_log_retired_callback", None)
+        if callable(rem_cb):
+            rem_cb(self._on_managed_event_log_retired)
         for attr in ("_sync_task", "_event_task"):
             task = getattr(self, attr)
             setattr(self, attr, None)
@@ -631,6 +648,11 @@ class FederationSpokeRuntime:
         self._live_cursors = {
             sid: int(seq) for sid, seq in ack.live_cursors.items() if isinstance(seq, int)
         }
+        # Reconcile retained retiring managed session logs against hub known_cursors.
+        for sid, ev_log in list(self._retiring_session_logs.items()):
+            latest = getattr(ev_log, "latest_id", 0)
+            if isinstance(latest, int) and self._session_cursors.get(sid, 0) >= latest:
+                self._retiring_session_logs.pop(sid, None)
         # Reconcile retained ending live sessions against the hub's known cursors
         # rather than discarding them so outage/interrupted drains replay cleanly.
         for sid, pending in list(self._ending_live_sessions.items()):
@@ -759,48 +781,58 @@ class FederationSpokeRuntime:
         more_pending = False
 
         mgr = getattr(self._app.state, "session_manager", None)
+        session_log_pairs: list[tuple[str, Any]] = []
+        seen_sids: set[str] = set()
         if mgr is not None:
             iter_logs = getattr(mgr, "iter_event_logs", None)
             if callable(iter_logs):
-                session_log_pairs: list[tuple[str, Any]] = list(iter_logs())
+                for sid, ev_log in iter_logs():
+                    if ev_log is not None and sid not in seen_sids:
+                        session_log_pairs.append((sid, ev_log))
+                        seen_sids.add(sid)
             else:
-                session_log_pairs = [
-                    (session.session_id, getattr(session, "event_log", None))
-                    for session in mgr.list_sessions()
-                ]
-            for sid, ev_log in session_log_pairs:
-                if ev_log is None:
-                    continue
-                cid = getattr(ev_log, "continuity_id", None)
-                prev_cid = self._session_continuities.get(sid)
-                if prev_cid is not None and cid is not None and prev_cid != cid:
-                    self._rotate_epoch_on_continuity_change("session", sid)
-                    return False
-                if cid is not None:
-                    self._session_continuities[sid] = cid
-                after = self._session_cursors.get(sid, 0)
-                batch = self._read_bounded_events(ev_log, after)
-                if not batch:
-                    continue
-                for evt in batch:
-                    enqueued = self.client.enqueue_frame(
-                        SessionEventFrame(
-                            spoke_id=self.spoke_id,
-                            epoch=self.epoch,
-                            session_id=sid,
-                            seq=evt.id,
-                            event=evt.event,
-                            data=dict(evt.data),
-                            timestamp=evt.timestamp,
-                        )
+                for session in mgr.list_sessions():
+                    ev_log = getattr(session, "event_log", None)
+                    if ev_log is not None and session.session_id not in seen_sids:
+                        session_log_pairs.append((session.session_id, ev_log))
+                        seen_sids.add(session.session_id)
+        for sid, ev_log in list(self._retiring_session_logs.items()):
+            if ev_log is not None and sid not in seen_sids:
+                session_log_pairs.append((sid, ev_log))
+                seen_sids.add(sid)
+        for sid, ev_log in session_log_pairs:
+            if ev_log is None:
+                continue
+            cid = getattr(ev_log, "continuity_id", None)
+            prev_cid = self._session_continuities.get(sid)
+            if prev_cid is not None and cid is not None and prev_cid != cid:
+                self._rotate_epoch_on_continuity_change("session", sid)
+                return False
+            if cid is not None:
+                self._session_continuities[sid] = cid
+            after = self._session_cursors.get(sid, 0)
+            batch = self._read_bounded_events(ev_log, after)
+            if not batch:
+                continue
+            for evt in batch:
+                enqueued = self.client.enqueue_frame(
+                    SessionEventFrame(
+                        spoke_id=self.spoke_id,
+                        epoch=self.epoch,
+                        session_id=sid,
+                        seq=evt.id,
+                        event=evt.event,
+                        data=dict(evt.data),
+                        timestamp=evt.timestamp,
                     )
-                    if not enqueued:
-                        more_pending = True
-                        break
-                    self._session_cursors[sid] = evt.id
-                latest = getattr(ev_log, "latest_id", 0)
-                if isinstance(latest, int) and self._session_cursors.get(sid, 0) < latest:
+                )
+                if not enqueued:
                     more_pending = True
+                    break
+                self._session_cursors[sid] = evt.id
+            latest = getattr(ev_log, "latest_id", 0)
+            if isinstance(latest, int) and self._session_cursors.get(sid, 0) < latest:
+                more_pending = True
 
         for sid, pending in list(self._ending_live_sessions.items()):
             if pending.get("enqueued_all"):

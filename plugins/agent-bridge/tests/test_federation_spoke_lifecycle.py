@@ -634,3 +634,91 @@ async def test_disconnect_after_enqueue_still_replays_ending_session_and_ws_bloc
         await runtime.stop()
 
 
+@pytest.mark.asyncio
+async def test_managed_session_ended_between_pump_ticks_preserves_final_events_and_reconnect_replay(
+    tmp_path: Path,
+) -> None:
+    """Retiring a managed session between pump ticks must still forward final events and replay on reconnect."""
+    from agent_bridge.federation_wire import SessionEventFrame
+
+    db = Database(tmp_path / "bridge.db")
+    cfg = ServiceConfig(db_path=str(tmp_path / "bridge.db"))
+    mgr = session_manager_from_config(db, cfg)
+    assert isinstance(mgr, CoreV2SessionFacade)
+
+    ev = EventLog(session_id="sess-end-1", worktree_id="wt-end")
+    ev.append("agent_message", {"content": "before-stop"})
+    mgr._event_logs["sess-end-1"] = ev
+
+    app, _ = _make_app(session_manager=mgr)
+    ws1 = _InMemoryWs()
+    ws2 = _InMemoryWs()
+    sockets = [ws1, ws2]
+    idx = {"n": 0}
+
+    @asynccontextmanager
+    async def _connect(_url: str, _headers: dict[str, str]) -> Any:
+        sock = sockets[min(idx["n"], len(sockets) - 1)]
+        idx["n"] += 1
+        yield sock
+
+    runtime = FederationSpokeRuntime(
+        app,
+        app.state.config.federation,
+        ws_connector=_connect,
+        sync_poll_interval_s=60.0,
+        event_poll_interval_s=0.05,
+    )
+    runtime.start()
+    try:
+        # Cycle 1 connects and drains seq=1
+        raw_h1 = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
+        assert isinstance(parse_wire_frame(json.loads(raw_h1)), HelloFrame)
+        await ws1.to_spoke.put(HelloAckFrame(hub_id="hub-1", hub_epoch="he-1").model_dump_json())
+        assert await runtime.client.wait_connected(timeout=3.0)
+        # Drain snapshot + seq=1
+        seen_first = False
+        for _ in range(3):
+            f = parse_wire_frame(json.loads(await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)))
+            if isinstance(f, SessionEventFrame) and f.seq == 1:
+                seen_first = True
+                break
+        assert seen_first
+
+        # End the managed session between pump ticks: append host_child_retired, then retire from _event_logs
+        ev.append("host_child_retired", {"launch_id": "launch-9"})
+        mgr._retire_event_log("sess-end-1")
+        assert "sess-end-1" not in mgr._event_logs
+
+        # Pump forwards seq=2 (host_child_retired) even though active _event_logs no longer has it
+        raw_ev2 = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
+        ev2 = parse_wire_frame(json.loads(raw_ev2))
+        assert isinstance(ev2, SessionEventFrame)
+        assert ev2.session_id == "sess-end-1"
+        assert ev2.seq == 2
+        assert ev2.event == "host_child_retired"
+
+        # If link drops and hub only had cursor=1, reconnect reconciles and replays seq=2
+        ws1.close()
+        raw_h2 = await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)
+        assert isinstance(parse_wire_frame(json.loads(raw_h2)), HelloFrame)
+        await ws2.to_spoke.put(
+            HelloAckFrame(
+                hub_id="hub-1", hub_epoch="he-1", known_cursors={"sess-end-1": 1}
+            ).model_dump_json()
+        )
+        assert await runtime.client.wait_connected(timeout=3.0)
+        replayed = False
+        for _ in range(4):
+            f2 = parse_wire_frame(json.loads(await asyncio.wait_for(ws2.to_hub.get(), timeout=3.0)))
+            if isinstance(f2, SessionEventFrame) and f2.seq == 2 and f2.event == "host_child_retired":
+                replayed = True
+                break
+        assert replayed
+    finally:
+        ws1.close()
+        ws2.close()
+        await runtime.stop()
+        db.close()
+
+
