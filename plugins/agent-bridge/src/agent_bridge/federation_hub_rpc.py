@@ -120,6 +120,9 @@ class FederationRpcRouter:
     def has_active_connection(self, spoke_id: str) -> bool:
         return spoke_id in self._connections
 
+    def is_current_connection(self, spoke_id: str, connection: SpokeConnection) -> bool:
+        return self._connections.get(spoke_id) is connection
+
     def _fail_pending_for_spoke(self, spoke_id: str, detail: str) -> None:
         for rpc_id, (owner, fut) in list(self._pending.items()):
             if owner == spoke_id:

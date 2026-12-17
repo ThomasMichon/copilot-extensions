@@ -231,8 +231,10 @@ def test_spoke_ws_snapshot_deltas_live_sse_two_writer_safety_and_shutdown() -> N
             )
             ws.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
             assert json.loads(ws.receive_text())["type"] == "pong"
-            wts = client.get("/api/v1/worktrees", headers=caller_hdrs).json()["worktrees"]
-            assert {w["id"] for w in wts} == {"wt-1", "wt-2"}
+            wts_payload = client.get("/api/v1/worktrees", headers=caller_hdrs).json()
+            assert "groups" in wts_payload
+            assert {w["id"] for w in wts_payload["groups"]["host-a"]} == {"wt-1", "wt-2"}
+            assert {w["id"] for w in wts_payload["worktrees"]} == {"wt-1", "wt-2"}
 
 
 def test_interactive_rpc_routing_over_spoke_ws_and_disconnect_503() -> None:
@@ -402,6 +404,8 @@ def test_hub_cli_parser_and_dockerfile_present() -> None:
     assert 'ENTRYPOINT ["agent-bridge", "hub"]' in text
     assert "USER 10001:10001" in text
     assert "uv sync --no-dev --no-editable" in text
+    assert 'HOME="/tmp"' in text
+    assert "COPILOT_EXTENSIONS_DAEMON_REGISTRY" in text
 
 
 @pytest.mark.asyncio

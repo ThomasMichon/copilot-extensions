@@ -27,6 +27,8 @@ FROM python:3.12-slim AS runtime
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
+    HOME="/tmp" \
+    COPILOT_EXTENSIONS_DAEMON_REGISTRY="/tmp/hub-instances" \
     PATH="/opt/venv/bin:${PATH}" \
     AGENT_BRIDGE_HUB_HOST="0.0.0.0" \
     AGENT_BRIDGE_HUB_PORT="9285"

@@ -618,7 +618,9 @@ class FederationHubStore:
             )
             return sse_event
 
-    def record_heartbeat(self, spoke_id: str, *, now: float | None = None) -> bool:
+    def record_heartbeat(
+        self, spoke_id: str, *, epoch: str | None = None, now: float | None = None
+    ) -> bool:
         """Refresh a spoke's heartbeat timestamp and heal stale -> connected."""
         ts = time.time() if now is None else now
         with self._acquire_spoke_lock(spoke_id, create=False) as acquired:
@@ -628,6 +630,8 @@ class FederationHubStore:
             with self._lock:
                 spoke = self._spokes.get(spoke_id)
                 if spoke is None:
+                    return False
+                if epoch is not None and spoke.epoch != epoch:
                     return False
                 spoke.last_heartbeat_at = ts
                 if spoke.status == "stale":

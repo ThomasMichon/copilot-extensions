@@ -1,17 +1,15 @@
-"""FastAPI routers for zero-agent federation hub ingress, reads, streams, and RPC."""
+"""FastAPI routers for zero-agent federation hub caller reads, streams, and RPC."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import json
-import logging
 from collections.abc import AsyncIterator, Callable
 from typing import Any, cast
 
-from fastapi import APIRouter, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from pydantic import ValidationError
 
 from . import __version__
 from .events import EventLog, SseEvent
@@ -25,19 +23,9 @@ from .federation_store import AmbiguousTargetError, FederationHubStore
 from .federation_wire import (
     FEDERATION_CAPABILITY,
     FEDERATION_CAPABILITY_VERSION,
-    HelloFrame,
-    LiveSessionEventFrame,
-    PingFrame,
-    PongFrame,
     RpcResponseFrame,
-    SessionEventFrame,
-    SnapshotFrame,
-    StateDeltaFrame,
-    parse_wire_frame,
 )
 from .protocol import HTTP_PROTOCOL_MIN_SUPPORTED, HTTP_PROTOCOL_VERSION
-
-log = logging.getLogger("agent-bridge.hub")
 
 router = APIRouter()
 
@@ -71,17 +59,6 @@ def _require_caller_auth(request: Request) -> None:
         raise HTTPException(status_code=401, detail="Missing Authorization header")
     if not cfg.authorize_caller(token):
         raise HTTPException(status_code=403, detail="Invalid caller token")
-
-
-def _require_spoke_auth(request: Request, spoke_id: str | None = None) -> None:
-    cfg = _hub_cfg(request.app)
-    if cfg.allow_insecure_no_auth:
-        return
-    token = extract_federation_token(request.headers.get("Authorization"))
-    if not token:
-        raise HTTPException(status_code=401, detail="Missing Authorization header")
-    if not cfg.authorize_spoke(token, spoke_id=spoke_id):
-        raise HTTPException(status_code=403, detail="Invalid spoke token")
 
 
 def _format_sse(evt: SseEvent) -> str:
@@ -262,203 +239,6 @@ async def hub_health(request: Request, probe: str | None = None) -> dict[str, An
     }
 
 
-# -- Spoke WebSocket ingress (/api/v1/federation/ws) -------------------------
-
-
-@router.websocket("/api/v1/federation/ws")
-async def spoke_ws_ingress(ws: WebSocket) -> None:
-    cfg = _hub_cfg(ws.app)
-    token = extract_federation_token(ws.headers.get("Authorization"))
-    if not cfg.allow_insecure_no_auth:
-        if not token:
-            await ws.close(code=4401, reason="Missing Authorization header")
-            return
-        if not cfg.authorize_spoke(token):
-            await ws.close(code=4403, reason="Invalid spoke token")
-            return
-
-    await ws.accept()
-    store = _hub_store(ws.app)
-    rpc = _hub_rpc(ws.app)
-    spoke_id: str | None = None
-    epoch: str | None = None
-    conn = None
-    send_lock = asyncio.Lock()
-
-    async def _send_json(payload: dict[str, Any]) -> None:
-        async with send_lock:
-            await ws.send_text(json.dumps(payload, separators=(",", ":"), default=str))
-
-    try:
-        raw_hello = await asyncio.wait_for(ws.receive_text(), timeout=30.0)
-        try:
-            hello_frame = parse_wire_frame(json.loads(raw_hello))
-        except (ValueError, ValidationError):
-            await ws.close(code=4400, reason="Expected valid hello frame")
-            return
-        if not isinstance(hello_frame, HelloFrame):
-            await ws.close(code=4400, reason="First frame must be hello")
-            return
-        # Re-verify spoke-specific token binding so spoke A cannot impersonate spoke B.
-        if not cfg.authorize_spoke(token, spoke_id=hello_frame.spoke_id):
-            await ws.close(code=4403, reason="Token not authorized for spoke_id")
-            return
-
-        spoke_id = hello_frame.spoke_id
-        epoch = hello_frame.epoch
-        ack = store.register_spoke(hello_frame)
-        conn = rpc.register_connection(spoke_id, epoch, _send_json)
-        await _send_json(ack.model_dump(mode="json"))
-
-        while True:
-            raw = await ws.receive_text()
-            try:
-                frame = parse_wire_frame(json.loads(raw))
-            except (ValueError, ValidationError):
-                log.warning("Ignoring malformed federation frame from spoke %s", spoke_id)
-                continue
-            if isinstance(frame, SnapshotFrame):
-                if frame.spoke_id == spoke_id:
-                    store.apply_snapshot(frame)
-            elif isinstance(frame, StateDeltaFrame):
-                if frame.spoke_id == spoke_id:
-                    store.apply_delta(frame)
-            elif isinstance(frame, SessionEventFrame):
-                if frame.spoke_id == spoke_id:
-                    store.ingest_session_event(frame)
-            elif isinstance(frame, LiveSessionEventFrame):
-                if frame.spoke_id == spoke_id:
-                    store.ingest_live_event(frame)
-            elif isinstance(frame, PingFrame):
-                store.record_heartbeat(spoke_id)
-                await _send_json(PongFrame(spoke_id=spoke_id).model_dump(mode="json"))
-            elif isinstance(frame, PongFrame):
-                store.record_heartbeat(spoke_id)
-            elif isinstance(frame, RpcResponseFrame):
-                rpc.complete_rpc(spoke_id, frame)
-    except (WebSocketDisconnect, asyncio.TimeoutError):
-        pass
-    except Exception:
-        log.warning("Spoke WS error for %s", spoke_id, exc_info=True)
-    finally:
-        if spoke_id is not None and conn is not None:
-            if rpc.unregister_connection(spoke_id, connection=conn):
-                store.mark_disconnected(spoke_id, epoch=epoch)
-
-
-# -- Spoke SSE/HTTP fallback ingress -----------------------------------------
-
-
-@router.post("/api/v1/federation/spokes/{spoke_id}/hello")
-async def spoke_http_hello(spoke_id: str, frame: HelloFrame, request: Request) -> dict[str, Any]:
-    _require_spoke_auth(request, spoke_id=spoke_id)
-    if frame.spoke_id != spoke_id:
-        raise HTTPException(status_code=400, detail="spoke_id mismatch")
-    _hub_rpc(request.app).invalidate_stale_epoch(spoke_id, frame.epoch)
-    ack = _hub_store(request.app).register_spoke(frame)
-    return ack.model_dump(mode="json")
-
-
-@router.post("/api/v1/federation/spokes/{spoke_id}/snapshot")
-async def spoke_http_snapshot(
-    spoke_id: str, frame: SnapshotFrame, request: Request
-) -> dict[str, Any]:
-    _require_spoke_auth(request, spoke_id=spoke_id)
-    if frame.spoke_id != spoke_id:
-        raise HTTPException(status_code=400, detail="spoke_id mismatch")
-    accepted = _hub_store(request.app).apply_snapshot(frame)
-    if not accepted:
-        raise HTTPException(status_code=409, detail="Stale or unregistered spoke epoch")
-    return {"ok": True}
-
-
-@router.post("/api/v1/federation/spokes/{spoke_id}/delta")
-async def spoke_http_delta(
-    spoke_id: str, frame: StateDeltaFrame, request: Request
-) -> dict[str, Any]:
-    _require_spoke_auth(request, spoke_id=spoke_id)
-    if frame.spoke_id != spoke_id:
-        raise HTTPException(status_code=400, detail="spoke_id mismatch")
-    accepted = _hub_store(request.app).apply_delta(frame)
-    if not accepted:
-        raise HTTPException(status_code=409, detail="Stale or unregistered spoke epoch")
-    return {"ok": True}
-
-
-@router.post("/api/v1/federation/spokes/{spoke_id}/events")
-async def spoke_http_events(spoke_id: str, request: Request) -> dict[str, Any]:
-    _require_spoke_auth(request, spoke_id=spoke_id)
-    body = await _json_body_optional(request)
-    if body is None:
-        raise HTTPException(status_code=422, detail="Event payload is required")
-    items = body if isinstance(body, list) else [body]
-    store = _hub_store(request.app)
-    ingested = 0
-    for raw in items:
-        try:
-            frame = parse_wire_frame(raw)
-        except ValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        if isinstance(frame, SessionEventFrame) and frame.spoke_id == spoke_id:
-            if store.ingest_session_event(frame) is not None:
-                ingested += 1
-        elif isinstance(frame, LiveSessionEventFrame) and frame.spoke_id == spoke_id:
-            if store.ingest_live_event(frame) is not None:
-                ingested += 1
-    return {"ok": True, "ingested": ingested}
-
-
-@router.get("/api/v1/federation/spokes/{spoke_id}/commands")
-async def spoke_http_commands(
-    spoke_id: str,
-    request: Request,
-    epoch: str = Query(..., min_length=1),
-) -> StreamingResponse:
-    _require_spoke_auth(request, spoke_id=spoke_id)
-    rpc = _hub_rpc(request.app)
-    store = _hub_store(request.app)
-    if not store.has_active_epoch(spoke_id, epoch):
-        raise HTTPException(status_code=409, detail="Spoke epoch is not registered")
-    conn, queue = rpc.open_sse_command_channel(spoke_id, epoch)
-
-    async def _gen() -> AsyncIterator[str]:
-        try:
-            yield ": connected\n\n"
-            while not _is_shutting_down(request.app):
-                if await request.is_disconnected():
-                    return
-                try:
-                    item = await asyncio.wait_for(queue.get(), timeout=0.5)
-                except asyncio.TimeoutError:
-                    continue
-                if item is None:
-                    return
-                yield f"event: rpc_request\ndata: {json.dumps(item, separators=(',', ':'))}\n\n"
-        finally:
-            rpc.close_sse_command_channel(spoke_id, connection=conn, queue=queue)
-            if not rpc.has_active_connection(spoke_id):
-                store.mark_disconnected(spoke_id, epoch=epoch)
-
-    return StreamingResponse(
-        _gen(),
-        media_type="text/event-stream",
-        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
-
-
-@router.post("/api/v1/federation/spokes/{spoke_id}/rpc/{rpc_id}")
-async def spoke_http_rpc_reply(
-    spoke_id: str, rpc_id: str, frame: RpcResponseFrame, request: Request
-) -> dict[str, Any]:
-    _require_spoke_auth(request, spoke_id=spoke_id)
-    if frame.rpc_id != rpc_id:
-        raise HTTPException(status_code=400, detail="rpc_id mismatch")
-    matched = _hub_rpc(request.app).complete_rpc(spoke_id, frame)
-    if not matched:
-        raise HTTPException(status_code=404, detail="Unknown or expired rpc_id")
-    return {"ok": True}
-
-
 # -- Caller federation observability & multiplexed streams -------------------
 
 
@@ -635,7 +415,14 @@ async def get_agent(
 @router.get("/api/v1/worktrees")
 async def list_worktrees(request: Request, agent: str | None = None) -> dict[str, Any]:
     _require_caller_auth(request)
-    return {"worktrees": _hub_store(request.app).list_worktrees(agent=agent)}
+    rows = _hub_store(request.app).list_worktrees(agent=agent)
+    groups: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        group_key = str(
+            row.get("agent_name") or row.get("agent") or row.get("spoke_id") or "unknown"
+        )
+        groups.setdefault(group_key, []).append(row)
+    return {"groups": groups, "worktrees": rows}
 
 
 @router.get("/api/v1/sessions")
@@ -956,13 +743,18 @@ async def lookup_dispatch_task_session(
             f"/api/v1/dispatch-tasks/{task_id}/session",
             query=fwd_query,
         )
-    # Fan out to connected spokes and return the first 200 match.
-    for spoke in store.list_spokes():
-        sid = str(spoke["spoke_id"])
-        if not rpc.has_active_connection(sid):
-            continue
+    # Fan out concurrently to all connected spokes under one shared 10s deadline.
+    active_spokes = [
+        str(spoke["spoke_id"])
+        for spoke in store.list_spokes()
+        if rpc.has_active_connection(str(spoke["spoke_id"]))
+    ]
+    if not active_spokes:
+        raise HTTPException(status_code=404, detail="No session found for dispatch task")
+
+    async def _probe(sid: str) -> RpcResponseFrame | None:
         try:
-            resp = await rpc.dispatch_rpc(
+            return await rpc.dispatch_rpc(
                 sid,
                 "GET",
                 f"/api/v1/dispatch-tasks/{task_id}/session",
@@ -970,7 +762,28 @@ async def lookup_dispatch_task_session(
                 timeout_s=10.0,
             )
         except (SpokeDisconnectedError, FederationRpcTimeoutError):
-            continue
-        if resp.status_code == 200:
-            return _rpc_response_to_http(resp)
+            return None
+
+    pending = {asyncio.create_task(_probe(sid)) for sid in active_spokes}
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + 10.0
+    try:
+        while pending:
+            remaining = max(0.0, deadline - loop.time())
+            if remaining <= 0.0:
+                break
+            done, pending = await asyncio.wait(
+                pending, timeout=remaining, return_when=asyncio.FIRST_COMPLETED
+            )
+            if not done:
+                break
+            for finished in done:
+                resp = finished.result()
+                if resp is not None and resp.status_code == 200:
+                    return _rpc_response_to_http(resp)
+    finally:
+        for task in pending:
+            task.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
     raise HTTPException(status_code=404, detail="No session found for dispatch task")
