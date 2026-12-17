@@ -130,7 +130,7 @@ def _optional_incomplete_warning(report: dict[str, Any]) -> str:
             module = str(outcome.get("module") or "unknown-module")
             if isinstance(installer, dict) and installer.get("reason"):
                 reason = str(installer["reason"])
-            elif installer_failed:
+            elif installer_failed and isinstance(installer, dict):
                 exit_code = installer.get("exitCode")
                 reason = f"installer-{installer.get('status')}" + (
                     f"(exit {exit_code})" if exit_code is not None else ""

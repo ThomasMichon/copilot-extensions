@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_worktrees import config, update_runtime
+from agent_worktrees import config, output, update_runtime
 from agent_worktrees.update_runtime_plan import RuntimeUpdateStep
 
 
@@ -81,7 +81,7 @@ def test_optional_incomplete_ssh_dependency_maintenance_warns_without_failing(
         encoding="utf-8",
     )
     warnings: list[str] = []
-    monkeypatch.setattr(update_runtime.output, "warn", warnings.append)
+    monkeypatch.setattr(output, "warn", warnings.append)
     step = RuntimeUpdateStep(
         name="agent-ssh", phase="runtime_reconcile", payload=payload,
         status="SKIPPED (current)", project_root=tmp_path, environment=dict(os.environ),
