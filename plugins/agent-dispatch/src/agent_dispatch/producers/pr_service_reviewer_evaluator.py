@@ -77,8 +77,12 @@ def parse_task_pr_reference(
             if pr_number is not None and pr_number != ref_num:
                 return None
             pr_number = ref_num
-            if target_repo is None and prefix.strip():
-                target_repo = prefix.strip()
+            clean_prefix = prefix.strip()
+            if clean_prefix:
+                if target_repo is not None and clean_prefix.casefold() != target_repo.casefold():
+                    return None
+                if target_repo is None:
+                    target_repo = clean_prefix
 
     if pr_number is None:
         return None

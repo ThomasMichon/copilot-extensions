@@ -1,0 +1,192 @@
+"""Strictly typed tests for Azure DevOps support in global:pr-reviewer and pr_service_reviewer."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from agent_dispatch.pr_reviewer_loops import synthesize_pr_service_reviewer_loop
+from agent_dispatch.pr_service_client import (
+    PRServiceScope,
+    PRServiceUnavailableError,
+    target_repo_for_identity,
+    validate_identity,
+    validate_repo_slug,
+)
+from agent_dispatch.producers.pr_service_actions import validate_emitter_identity
+from agent_dispatch.producers.pr_service_reviewer import (
+    _build_task_fields,
+    validate_emitter_config,
+    validate_evaluator_config,
+)
+from agent_dispatch.producers.pr_service_reviewer_evaluator import parse_task_pr_reference
+
+REVIEWER_UUID = "11111111-2222-3333-4444-555555555555"
+ADO_ENDPOINT = "https://dev.azure.com/exampleorg"
+ADO_LEGACY_ENDPOINT = "https://exampleorg.visualstudio.com"
+SPACED_REPO = "SharePoint Online/SPO.Core"
+SPACED_LANE = "exampleorg.visualstudio.com/SharePoint%20Online/_git/SPO.Core"
+
+
+@pytest.mark.parametrize(("provider", "repo", "expected"), [
+    ("azure-devops", "SharePoint Online/SPO.Core", True),
+    ("azure-devops", "Project/repo-name", True),
+    ("azure-devops", "Project/repo with spaces", True),
+    ("azure-devops", " Project/repo", False),
+    ("azure-devops", "Project/repo ", False),
+    ("azure-devops", "Project/../repo", False),
+    ("azure-devops", "Project/repo#1", False),
+    ("azure-devops", "Project/repo%20name", False),
+    ("azure-devops", "Project/repo?x=1", False),
+    ("azure-devops", "just-one-segment", False),
+    ("github", "SharePoint Online/SPO.Core", False),
+    ("github", "octocat/hello-world", True),
+])
+def test_validate_repo_slug_handles_ado_spaces_and_rejects_injection(
+    provider: str, repo: str, expected: bool,
+) -> None:
+    assert validate_repo_slug(repo, provider=provider) is expected
+
+
+def test_validate_identity_and_target_repo_for_ado_endpoints() -> None:
+    raw = {
+        "namespace": "pr-master",
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "account": "ado-reader",
+        "repo": SPACED_REPO,
+    }
+    scope = PRServiceScope(
+        expected_provider="azure-devops",
+        expected_endpoint=ADO_LEGACY_ENDPOINT,
+        expected_repo=SPACED_REPO,
+    )
+    identity = validate_identity(raw, scope)
+    assert identity["provider"] == "azure-devops"
+    assert identity["repo"] == SPACED_REPO
+    assert target_repo_for_identity(identity) == f"exampleorg.visualstudio.com/{SPACED_REPO}"
+
+    modern = {**raw, "endpoint": ADO_ENDPOINT}
+    modern_scope = PRServiceScope(
+        expected_provider="azure-devops",
+        expected_endpoint=ADO_ENDPOINT,
+        expected_repo=SPACED_REPO,
+    )
+    modern_id = validate_identity(modern, modern_scope)
+    assert target_repo_for_identity(modern_id) == f"dev.azure.com/exampleorg/{SPACED_REPO}"
+
+
+def test_emitter_identity_allows_git_remote_ado_lane_when_scope_explicitly_pinned() -> None:
+    raw = {
+        "namespace": "pr-master",
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "account": "ado-reader",
+        "repo": SPACED_REPO,
+    }
+    pinned = PRServiceScope(
+        expected_provider="azure-devops",
+        expected_endpoint=ADO_LEGACY_ENDPOINT,
+        expected_repo=SPACED_REPO,
+    )
+    identity = validate_emitter_identity(raw, pinned, SPACED_LANE)
+    assert identity["repo"] == SPACED_REPO
+
+    # Fail closed if ADO scope is not explicitly pinned.
+    unpinned = PRServiceScope(expected_provider="azure-devops")
+    with pytest.raises(PRServiceUnavailableError, match="pr_service_identity_mismatch"):
+        validate_emitter_identity(raw, unpinned, SPACED_LANE)
+
+
+def test_ado_emitter_and_evaluator_config_require_explicit_endpoint_and_expected_repo() -> None:
+    base_cfg: dict[str, Any] = {
+        "target": "spo-core",
+        "reviewer": REVIEWER_UUID,
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "expected_repo": SPACED_REPO,
+    }
+    assert validate_evaluator_config(base_cfg)["provider"] == "azure-devops"
+    emitter_cfg = {**base_cfg, "task_label": "review-ado", "dispatch_repo": SPACED_LANE}
+    assert validate_emitter_config(emitter_cfg)["dispatch_repo"] == SPACED_LANE
+
+    # Missing endpoint or expected_repo fails closed for azure-devops.
+    with pytest.raises(ValueError, match="explicit endpoint and expected_repo"):
+        validate_evaluator_config({k: v for k, v in base_cfg.items() if k != "endpoint"})
+    with pytest.raises(ValueError, match="explicit endpoint and expected_repo"):
+        validate_evaluator_config({k: v for k, v in base_cfg.items() if k != "expected_repo"})
+
+    # Traversal or .git suffix on dispatch_repo rejected.
+    with pytest.raises(ValueError, match="canonical host/owner/repo lane"):
+        validate_emitter_config({**emitter_cfg, "dispatch_repo": SPACED_LANE + ".git"})
+    with pytest.raises(ValueError, match="canonical host/owner/repo lane"):
+        validate_emitter_config({**emitter_cfg, "dispatch_repo": "exampleorg.visualstudio.com/../SPO.Core"})
+
+
+def test_synthesize_pr_service_reviewer_loop_and_task_round_trip_for_ado() -> None:
+    loop_decl: dict[str, Any] = {
+        "name": "review-spo-core",
+        "kind": "reviewer-loop",
+        "repo": SPACED_LANE,
+        "task_label": "review-spo-core",
+        "pr_service": {
+            "target": "spo-core",
+            "reviewer": REVIEWER_UUID,
+            "provider": "azure-devops",
+            "endpoint": ADO_LEGACY_ENDPOINT,
+            "expected_repo": SPACED_REPO,
+        },
+        "pool": {
+            "body": {
+                "type": "headless",
+                "charter": "proxy-code-review:proxy-reviewer",
+            }
+        },
+    }
+    synthesized = synthesize_pr_service_reviewer_loop(loop_decl)
+    emitter_cfg = synthesized["emitter"]["pr_service_reviewer"]
+    assert emitter_cfg["provider"] == "azure-devops"
+    assert emitter_cfg["dispatch_repo"] == SPACED_LANE
+    assert emitter_cfg["expected_repo"] == SPACED_REPO
+
+    identity = {
+        "namespace": "pr-master",
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "account": "ado-reader",
+        "repo": SPACED_REPO,
+    }
+    action = {
+        "pr": 4242,
+        "action": "initial_verdict",
+        "reason": "author_create",
+        "candidate": {"head": "a" * 40, "base": "b" * 40},
+        "cause": {"event_id": "evt-1"},
+        "observed_at": 1700000000,
+        "expires_at": 1700003600,
+    }
+    _dedup, _title, fields, payload = _build_task_fields(
+        identity, emitter_cfg, action, emitter_id="emitter-spo",
+    )
+    assert fields["repo"] == SPACED_LANE
+    assert fields["payload_ref"] == f"exampleorg.visualstudio.com/{SPACED_REPO}#4242"
+    assert payload["repo"] == SPACED_REPO
+
+    scope = PRServiceScope(
+        expected_provider="azure-devops",
+        expected_endpoint=ADO_LEGACY_ENDPOINT,
+        expected_repo=SPACED_REPO,
+    )
+    parsed = parse_task_pr_reference(fields, scope)
+    assert parsed is not None
+    assert parsed.pr_number == 4242
+    assert parsed.repo == SPACED_REPO
+    assert parsed.target_repo == f"exampleorg.visualstudio.com/{SPACED_REPO}"
+
+    # Mismatched payload_ref prefix vs inline target_repo fails closed.
+    tampered = {
+        **fields,
+        "payload_ref": "exampleorg.visualstudio.com/Other Project/OtherRepo#4242",
+    }
+    assert parse_task_pr_reference(tampered, scope) is None

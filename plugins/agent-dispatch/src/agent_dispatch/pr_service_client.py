@@ -35,6 +35,28 @@ DEFAULT_CREDENTIAL_TTL_SECONDS = 300
 _REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 _TARGET_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,63}$")
 _SUBSCRIPTION_OPS = frozenset({"subscribe", "events", "acknowledge"})
+SUPPORTED_PROVIDERS = frozenset({"github", "gitea", "azure-devops"})
+_FORBIDDEN_ADO_CHARS = frozenset("#?%\\")
+
+
+def validate_repo_slug(repo: str, *, provider: str | None = None) -> bool:
+    """Validate repository slug; allow literal spaces in Azure DevOps Project/repo names."""
+    if not isinstance(repo, str) or not repo or len(repo) > 256:
+        return False
+    if provider == "azure-devops":
+        if repo.count("/") != 1:
+            return False
+        project, repository = repo.split("/")
+        for part in (project, repository):
+            if (
+                not part
+                or part != part.strip()
+                or part in (".", "..")
+                or any(ord(ch) < 32 or ord(ch) == 127 or ch in _FORBIDDEN_ADO_CHARS for ch in part)
+            ):
+                return False
+        return True
+    return _REPO_RE.fullmatch(repo) is not None
 
 
 class PRServiceUnavailableError(RuntimeError):
@@ -231,9 +253,9 @@ def validate_identity(raw: object, scope: PRServiceScope) -> dict[str, str]:
         if not isinstance(val, str) or not val.strip() or any(ord(ch) < 32 for ch in val):
             raise PRServiceUnavailableError("feed_unavailable_or_scope_changed")
         identity[key] = val.strip()
-    if identity["provider"] not in {"github", "gitea"}:
+    if identity["provider"] not in SUPPORTED_PROVIDERS:
         raise PRServiceUnavailableError("feed_unavailable_or_scope_changed")
-    if not _REPO_RE.fullmatch(identity["repo"]):
+    if not validate_repo_slug(identity["repo"], provider=identity["provider"]):
         raise PRServiceUnavailableError("feed_unavailable_or_scope_changed")
     parsed_ep = urlsplit(identity["endpoint"])
     if parsed_ep.scheme != "https" or not parsed_ep.hostname or identity["endpoint"].endswith("/"):
