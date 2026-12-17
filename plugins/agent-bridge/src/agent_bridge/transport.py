@@ -568,6 +568,10 @@ async def resolve_local_launch(
         cmd = [copilot]
         work_dir = target.cwd
 
+    if target.subdir and work_dir:
+        from .subtree_targeting import resolve_local_subdir
+
+        work_dir = resolve_local_subdir(work_dir, target.subdir)
     require_path_hosting(work_dir)
     if before_plugin_preparation is not None:
         import inspect

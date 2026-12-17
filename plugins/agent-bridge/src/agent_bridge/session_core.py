@@ -343,28 +343,19 @@ class _SessionCoreMixin(_SessionDrainGateMixin):
                 "configuration and retry"
             ) from exc
         refreshed = replace(
-            resolved,
-            cwd=persisted.cwd,
-            explicit_cwd=persisted.explicit_cwd,
-            project=persisted.project,
-            worktree_id=persisted.worktree_id,
-            caller_worktree=persisted.caller_worktree,
-            caller_owner_ref=persisted.caller_owner_ref,
+            resolved, cwd=persisted.cwd, explicit_cwd=persisted.explicit_cwd,
+            project=persisted.project, worktree_id=persisted.worktree_id,
+            caller_worktree=persisted.caller_worktree, caller_owner_ref=persisted.caller_owner_ref,
             env={**resolved.env, **request_env},
-            copilot_args=[
-                *resolved.copilot_args,
-                *request_copilot_args,
-            ],
+            copilot_args=[*resolved.copilot_args, *request_copilot_args],
             venue={
                 **{key: value for key, value in (resolved.venue or {}).items() if key not in writer_keys},
                 **{key: persisted_venue[key] for key in writer_keys if key in persisted_venue},
-                _REQUEST_OVERRIDES_KEY: {
-                    **overrides,
-                    "env": dict(request_env),
-                    "copilot_args": list(request_copilot_args),
-                },
+                _REQUEST_OVERRIDES_KEY: {**overrides, "env": dict(request_env), "copilot_args": list(request_copilot_args)},
             },
         )
+        from .subtree_targeting import restore_on_refresh
+        restore_on_refresh(refreshed, persisted)
         from .acquisition_worktree_writer import require_target
         from .provider_creation import assert_resume_placement
 

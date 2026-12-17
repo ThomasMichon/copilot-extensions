@@ -737,6 +737,9 @@ def _cmd_create(args: argparse.Namespace) -> None:
         if getattr(args, "require_agent_hosting", False):
             print("[FAIL] --require-agent-hosting is not supported with --cli", file=sys.stderr)
             sys.exit(2)
+        if getattr(args, "subdir", None) or getattr(args, "plugin_policy", None):
+            print("[FAIL] --subdir and --plugin-policy are not supported with --cli", file=sys.stderr)
+            sys.exit(2)
         if getattr(args, "charter", None):
             print(
                 "[FAIL] --charter is not supported with --cli: the CLI-mode "

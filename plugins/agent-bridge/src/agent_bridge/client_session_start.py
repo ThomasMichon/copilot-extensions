@@ -251,6 +251,10 @@ class SessionStartClientMixin(_Base):
             from .dispatch_origin import CAPABILITY as ORIGIN_CAPABILITY
 
             capabilities[ORIGIN_CAPABILITY] = 1
+        if subdir is not None or plugin_policy is not None:
+            from .protocol import SUBTREE_TARGETING_CAPABILITY, SUBTREE_TARGETING_CAPABILITY_VERSION
+
+            capabilities[SUBTREE_TARGETING_CAPABILITY] = SUBTREE_TARGETING_CAPABILITY_VERSION
         if anchor_direct or anchor_break_glass is not None:
             from .placement_admission import CAPABILITY as PLACEMENT_CAPABILITY
 

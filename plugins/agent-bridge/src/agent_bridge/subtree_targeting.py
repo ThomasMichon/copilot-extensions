@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import posixpath
 import re
+import shlex
 from pathlib import Path
 from typing import Any, Literal
 
@@ -131,6 +132,68 @@ def _strip_automatic_plugin_args(target: Any) -> None:
         target.static_plugin_args = {"base": base, "automatic": []}
 
 
+_LEADING_CD_RE = re.compile(
+    r"""^\s*cd\s+(?:'[^']*'|"[^"]*"|\S+)\s*&&\s*""",
+)
+
+
+def retarget_acp_command_cwd(command: str, target_cwd: str | None) -> str:
+    """Ensure a shell *command* enters *target_cwd* before running its ACP child."""
+    if not target_cwd:
+        return command
+    quoted = shlex.quote(target_cwd)
+    if _LEADING_CD_RE.match(command):
+        return _LEADING_CD_RE.sub(f"cd {quoted} && ", command, count=1)
+    return f"cd {quoted} && {command}"
+
+
+def retarget_container_inputs(
+    container_target: dict[str, Any],
+    prepared: dict[str, Any],
+    remote_cwd: str,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Retarget the prepared or target container ACP command to *remote_cwd*."""
+    if prepared.get("acp_command"):
+        prepared = {
+            **prepared,
+            "acp_command": retarget_acp_command_cwd(str(prepared["acp_command"]), remote_cwd),
+        }
+    elif container_target.get("acp_command"):
+        container_target = {
+            **container_target,
+            "acp_command": retarget_acp_command_cwd(str(container_target["acp_command"]), remote_cwd),
+        }
+    return container_target, prepared
+
+
+def apply_codespace_subtree(
+    cs_target: dict[str, Any],
+    base_workspace: str,
+    *,
+    subdir: str | None = None,
+    plugin_policy: str | None = None,
+) -> tuple[str, str]:
+    """Apply subtree targeting & plugin policy to a resolved CodeSpace target."""
+    if plugin_policy is not None:
+        cs_target["plugin_policy"] = plugin_policy
+    effective_cwd = resolve_remote_subdir(base_workspace, subdir) or base_workspace
+    if subdir:
+        cs_target["subdir"] = subdir
+    acp_cmd = str(cs_target.get("acp_command") or "")
+    if subdir and acp_cmd:
+        acp_cmd = retarget_acp_command_cwd(acp_cmd, effective_cwd)
+    return effective_cwd, acp_cmd
+
+
+def restore_on_refresh(refreshed: Any, persisted: Any) -> Any:
+    """Re-apply session-owned subdir/plugin_policy onto a refreshed provider target."""
+    if getattr(persisted, "subdir", None) is not None or getattr(persisted, "plugin_policy", None) is not None:
+        return apply_to_spawn_target(
+            refreshed, subdir=persisted.subdir, plugin_policy=persisted.plugin_policy,
+        )
+    return refreshed
+
+
 def apply_to_spawn_target(
     target: Any,
     *,
@@ -142,19 +205,8 @@ def apply_to_spawn_target(
     norm_policy = normalize_plugin_policy(plugin_policy)
     if norm_subdir is not None:
         target.subdir = norm_subdir
-        if target.type == "local" and target.cwd and target.cwd != ".":
-            target.cwd = resolve_local_subdir(target.cwd, norm_subdir)
-            target.explicit_cwd = True
-        elif isinstance(target.container, dict) and target.container.get("workspace_folder"):
-            target.container = {
-                **target.container,
-                "workspace_folder": resolve_remote_subdir(target.container["workspace_folder"], norm_subdir),
-            }
-        elif isinstance(target.codespace, dict) and target.codespace.get("workspace_folder"):
-            target.codespace = {
-                **target.codespace,
-                "workspace_folder": resolve_remote_subdir(target.codespace["workspace_folder"], norm_subdir),
-            }
+        if target.type == "local" and not target.uses_worktree_owner and target.cwd and target.cwd != ".":
+            resolve_local_subdir(target.cwd, norm_subdir)
     if norm_policy is not None:
         target.plugin_policy = norm_policy
         if norm_policy == "isolated":

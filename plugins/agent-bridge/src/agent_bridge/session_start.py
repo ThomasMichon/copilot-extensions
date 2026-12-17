@@ -565,7 +565,7 @@ class _SessionStartMixin:
                             )
                             return _container_remote_child_argv(
                                 container_target, prepared, plugin_dirs,
-                                copilot_args=target.copilot_args,
+                                copilot_args=target.copilot_args, remote_cwd=remote_cwd if target.subdir else None,
                             )
                         container_spawner.prepare_child = prepare_container_child
                     client, acp_sid = await self._connect_via_session_host(
@@ -585,7 +585,7 @@ class _SessionStartMixin:
                                 if parity_fault
                                 else None
                             ),
-                            copilot_args=target.copilot_args,
+                            copilot_args=target.copilot_args, remote_cwd=remote_cwd if target.subdir else None,
                         ),
                         remote_cwd=remote_cwd,
                         model=model,
@@ -687,11 +687,12 @@ class _SessionStartMixin:
                     # Resolve intent before provisioning; strict Git validation
                     # runs after relay/authenticated hooks in prepare_child.
                     from .session_host.codespace_transport import resolve_execution_workspace
-                    remote_cwd = await resolve_execution_workspace(cs_target, cs_spawner.transport)
+                    from .subtree_targeting import apply_codespace_subtree
+                    base_ws = await resolve_execution_workspace(cs_target, cs_spawner.transport)
+                    remote_cwd, acp_command = apply_codespace_subtree(cs_target, base_ws, subdir=target.subdir, plugin_policy=target.plugin_policy)
                     target.codespace = cs_target
                     target.cwd = remote_cwd
                     self._db.update_session_target(session_id, target.to_json(), remote_cwd)
-                    acp_command = cs_target["acp_command"]
                     if not parity_fault:
                         from .session_host.codespace_transport import codespace_child_preparer
                         cs_spawner.prepare_child = cast(

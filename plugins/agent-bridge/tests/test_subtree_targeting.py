@@ -62,13 +62,20 @@ class TestSpawnTargetSubtreeAndIsolation:
 
         subtree_targeting.apply_to_spawn_target(target, subdir="sub/app", plugin_policy="isolated")
 
-        assert Path(target.cwd or "") == sub.resolve()
-        assert target.explicit_cwd is True
+        # Base cwd stays unchanged so resolve_local_launch applies subdir once (no double-suffixing).
+        assert target.cwd == str(wt)
+        assert Path(subtree_targeting.resolve_local_subdir(target.cwd, target.subdir or "")) == sub.resolve()
         assert target.subdir == "sub/app"
         assert target.plugin_policy == "isolated"
         assert target.local_plugin_preparation is False
         assert target.copilot_args == ["--allow-all", "--model", "fast"]
         assert target.static_plugin_args == {"base": ["--allow-all"], "automatic": []}
+
+    def test_managed_worktree_target_preserves_uses_worktree_owner(self) -> None:
+        target = spawn_target.SpawnTarget(type="local", project="example", cwd=None, explicit_cwd=False)
+        subtree_targeting.apply_to_spawn_target(target, subdir="sub/app", plugin_policy="isolated")
+        assert target.uses_worktree_owner is True
+        assert target.subdir == "sub/app"
 
     def test_local_subdir_rejects_missing_directory(self, tmp_path: Path) -> None:
         wt = tmp_path / "wt"
@@ -77,7 +84,7 @@ class TestSpawnTargetSubtreeAndIsolation:
         with pytest.raises(ValueError, match="does not exist"):
             subtree_targeting.apply_to_spawn_target(target, subdir="sub/missing")
 
-    def test_container_subdir_and_isolated_policy_roundtrip(self) -> None:
+    def test_container_keeps_base_workspace_and_roundtrips_subtree(self) -> None:
         target = spawn_target.SpawnTarget(
             type="command",
             container={"name": "dev-1", "workspace_folder": "/workspaces/repo"},
@@ -85,15 +92,71 @@ class TestSpawnTargetSubtreeAndIsolation:
         subtree_targeting.apply_to_spawn_target(target, subdir="sub/app", plugin_policy="isolated")
 
         assert target.container is not None
-        assert target.container["workspace_folder"] == "/workspaces/repo/sub/app"
+        # Container metadata retains the base root so session_start/recovery suffixes once.
+        assert target.container["workspace_folder"] == "/workspaces/repo"
         assert target.container["plugin_policy"] == "isolated"
+        assert subtree_targeting.resolve_remote_subdir(target.container["workspace_folder"], target.subdir) == "/workspaces/repo/sub/app"
         raw = target.to_json()
         restored = spawn_target.SpawnTarget.from_json(raw)
         assert restored.subdir == "sub/app"
         assert restored.plugin_policy == "isolated"
         assert restored.container is not None
-        assert restored.container["workspace_folder"] == "/workspaces/repo/sub/app"
+        assert restored.container["workspace_folder"] == "/workspaces/repo"
         assert restored.container["plugin_policy"] == "isolated"
+
+    def test_container_child_argv_retargets_cd_to_remote_cwd(self) -> None:
+        from agent_bridge.session_manager import _container_remote_child_argv
+
+        argv = _container_remote_child_argv(
+            {"name": "dev-1", "acp_command": "cd /workspaces/repo && copilot --acp"},
+            {},
+            [],
+            remote_cwd="/workspaces/repo/sub/app",
+        )
+        joined = " ".join(argv)
+        assert "cd /workspaces/repo/sub/app && copilot --acp" in joined
+
+    def test_codespace_subtree_retargets_command_and_propagates_isolated_policy(self) -> None:
+        cs = {"name": "cs-1", "acp_command": "cd /workspaces/repo && copilot --acp"}
+        cwd, cmd = subtree_targeting.apply_codespace_subtree(
+            cs, "/workspaces/repo", subdir="sub/app", plugin_policy="isolated",
+        )
+        assert cwd == "/workspaces/repo/sub/app"
+        assert cmd == "cd /workspaces/repo/sub/app && copilot --acp"
+        assert cs["subdir"] == "sub/app"
+        assert cs["plugin_policy"] == "isolated"
+
+    def test_client_start_session_requires_subtree_capability_on_older_daemon(self) -> None:
+        from agent_bridge.client import BridgeClient, BridgeClientError
+
+        client = BridgeClient("http://127.0.0.1:1", token="test-token")
+        seen_calls: list[tuple[str, str]] = []
+
+        def _fake_request(method: str, path: str, *_args: object, **_kwargs: object) -> dict[str, object]:
+            seen_calls.append((method, path))
+            if path == "/health":
+                return {"protocol_version": 52, "min_protocol_version": 1, "capabilities": {}}
+            raise AssertionError("POST should not be sent to a daemon lacking subtree_targeting")
+
+        client._request = _fake_request  # type: ignore[method-assign]
+        with pytest.raises(BridgeClientError) as exc_info:
+            client.start_session(agent="box", target_dir="/tmp/wt", subdir="sub/app")
+        assert exc_info.value.status == 426
+        assert seen_calls == [("GET", "/health")]
+
+    def test_cli_create_rejects_subdir_and_plugin_policy_with_cli_mode(self) -> None:
+        from agent_bridge import session_targeting_cli
+
+        args = argparse.Namespace(
+            target="codespace:c1", cli=True, detach=False, receiving_support=None,
+            require_agent_hosting=False, charter=None, subdir="sub/app", plugin_policy=None,
+            anchor_direct=False, anchor_break_glass=None,
+            creation_key=None, worktree_writer_file=None, dispatch_origin_file=None,
+            provider_instance=False,
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            session_targeting_cli._cmd_create(args)
+        assert exc_info.value.code == 2
 
     def test_ordinary_spawn_target_omits_subtree_metadata(self) -> None:
         target = spawn_target.SpawnTarget(type="local", cwd="/tmp/wt")
