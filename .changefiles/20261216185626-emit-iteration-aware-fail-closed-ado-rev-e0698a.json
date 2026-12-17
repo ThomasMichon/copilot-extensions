@@ -1,0 +1,9 @@
+{
+  "comment": "Emit iteration-aware, fail-closed ADO reviews and reviews_complete in azure_observation",
+  "changes": [
+    {
+      "plugin": "agent-worktrees",
+      "type": "patch"
+    }
+  ]
+}
