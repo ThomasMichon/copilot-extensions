@@ -79,7 +79,7 @@ def _is_link_or_reparse_point(path: Path) -> bool:
     """True when ``path`` is a POSIX symlink or Windows junction/reparse point."""
     try:
         info = path.lstat()
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return False
     return (
         os.path.islink(path)
