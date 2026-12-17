@@ -1325,3 +1325,63 @@ def test_shell_alias_finds_closures_nested_in_substitutions(tool: str) -> None:
     assert {"number": 203, "repo": "example/project"} in attempts
     assert {"number": 204, "repo": "example/other"} in attempts
     assert incomplete
+
+
+@pytest.mark.parametrize("command,tool", [
+    (
+        'agent-pull-requests create --title "fix" --body "$(cat <<\'EOF\'\n'
+        "Closes #123\nDon't break `close()` or \"quoted\" or (unclosed paren\nEOF\n)\" --json",
+        "bash",
+    ),
+    (
+        'agent-pull-requests create --title "fix" --body "$(cat <<\'EOF\' # note\n'
+        "Closes #123\nFixes gh auth; Don't break (unclosed paren\nEOF\n)\" --json",
+        "bash",
+    ),
+    (
+        "$body = @'\nCloses #123\nDon't break (foo\n"
+        "$(gh pr close 203 --repo example/other)\n'@\n"
+        "agent-pull-requests create --title 'fix' --body $body --json",
+        "powershell",
+    ),
+    (
+        '$body = @"\nCloses #123\nDon\'t break (foo\n"@\n'
+        "agent-pull-requests create --title 'fix' --body $body --json",
+        "powershell",
+    ),
+    ("agent-pull-requests merge --consent --json", "powershell"),
+    ("agent-pull-requests merge --consent --json", "bash"),
+])
+def test_heredocs_here_strings_and_apr_commands_do_not_error(command: str, tool: str) -> None:
+    payload = _shell(command, tool)
+    assert not guard.needs_observations(payload)
+    assert guard.decide(
+        payload, env={"PR_SUPERSEDE_GUARD_MODE": "deny"},
+        pr_lookup=_lookup("alice", "OPEN"), current_login=_whoami("bot"),
+    ) is None
+
+
+@pytest.mark.parametrize("command,tool", [
+    ("cat <<EOF\n$(gh pr close 203 --repo example/other)\nEOF\n", "bash"),
+    ("cat <<EOF | grep ok\n$(gh pr close 203 --repo example/other)\nEOF\n", "bash"),
+    ('$x = @"\n$(gh pr close 203 --repo example/other)\n"@\n', "powershell"),
+    (": <<< close\ngh pr close 203 --repo example/other\n", "bash"),
+    ("(( value = 1 << 2 ))\ngh pr close 203 --repo example/other\n", "bash"),
+    ("cat <<EOF\nhello\nEO\\\nF\ngh pr close 203 --repo example/other\n", "bash"),
+    ("cat <<EOF\n${missing:-$(gh pr close 203 --repo example/other)}\nEOF\n", "bash"),
+    ("bash <<'EOF'\ngh pr close 203 --repo example/other\nEOF\n", "bash"),
+    ("cat <<'EOF' | bash\ngh pr close 203 --repo example/other\nEOF\n", "bash"),
+])
+@pytest.mark.parametrize("mode", ["ask", "deny"])
+def test_expandable_heredoc_and_here_string_substitutions_still_guard_close(
+    command: str, tool: str, mode: str,
+) -> None:
+    payload = _shell(command, tool)
+    assert guard.needs_observations(payload)
+    decision = guard.decide(
+        payload, env={"PR_SUPERSEDE_GUARD_MODE": mode},
+        pr_lookup=_lookup("alice", "OPEN"), current_login=_whoami("bot"),
+    )
+    assert decision and decision["permissionDecision"] in {"ask", "deny"}
+    assert "#203" in decision["permissionDecisionReason"]
+
