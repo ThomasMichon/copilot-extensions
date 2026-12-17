@@ -483,6 +483,25 @@ def _spoke_epoch(store: FederationHubStore, spoke_id: str | None) -> str | None:
     return None
 
 
+def _session_continuity_id(
+    store: FederationHubStore,
+    session_id: str,
+    owner: str | None,
+    *,
+    live: bool = False,
+) -> str | None:
+    row = (
+        store.get_live_session(session_id, spoke_id=owner)
+        if live
+        else store.get_session(session_id, spoke_id=owner)
+    )
+    if isinstance(row, dict):
+        cid = row.get("continuity_id")
+        if isinstance(cid, str) and cid:
+            return cid
+    return _spoke_epoch(store, owner)
+
+
 @router.get("/api/v1/sessions/{session_id}/events")
 async def session_events(
     session_id: str,
@@ -513,10 +532,10 @@ async def session_events(
     ):
         raise HTTPException(status_code=404, detail="Session not found")
     start = _parse_after(request, after)
-    live_epoch = _spoke_epoch(store, owner)
+    live_continuity = _session_continuity_id(store, session_id, owner, live=False)
     headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
-    if live_epoch:
-        headers["X-Agent-Bridge-Continuity"] = live_epoch
+    if live_continuity:
+        headers["X-Agent-Bridge-Continuity"] = live_continuity
     return StreamingResponse(
         _sse_from_log(
             request.app,
@@ -525,7 +544,9 @@ async def session_events(
             is_disconnected=request.is_disconnected,
             use_spoke_seq=True,
             expected_continuity_id=continuity_id,
-            get_continuity_id=lambda: _spoke_epoch(store, owner),
+            get_continuity_id=lambda: _session_continuity_id(
+                store, session_id, owner, live=False
+            ),
         ),
         media_type="text/event-stream",
         headers=headers,
@@ -581,10 +602,10 @@ async def live_session_events(
     ):
         raise HTTPException(status_code=404, detail="Live session not found")
     start = _parse_after(request, after)
-    live_epoch = _spoke_epoch(store, owner)
+    live_continuity = _session_continuity_id(store, session_id, owner, live=True)
     headers = {"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
-    if live_epoch:
-        headers["X-Agent-Bridge-Continuity"] = live_epoch
+    if live_continuity:
+        headers["X-Agent-Bridge-Continuity"] = live_continuity
     return StreamingResponse(
         _sse_from_log(
             request.app,
@@ -594,7 +615,9 @@ async def live_session_events(
             stop_on_event="session_ended",
             use_spoke_seq=True,
             expected_continuity_id=continuity_id,
-            get_continuity_id=lambda: _spoke_epoch(store, owner),
+            get_continuity_id=lambda: _session_continuity_id(
+                store, session_id, owner, live=True
+            ),
         ),
         media_type="text/event-stream",
         headers=headers,

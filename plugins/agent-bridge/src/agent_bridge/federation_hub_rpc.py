@@ -117,7 +117,13 @@ class FederationRpcRouter:
         async def _enqueue(frame: dict[str, Any]) -> None:
             await queue.put(frame)
 
-        conn = self.register_connection(spoke_id, epoch, _enqueue)
+        def _on_drop() -> None:
+            current = self._sse_queues.get(spoke_id)
+            if current is not None and current[1] is queue:
+                self._sse_queues.pop(spoke_id, None)
+            self._signal_queue_close(queue)
+
+        conn = self.register_connection(spoke_id, epoch, _enqueue, on_drop=_on_drop)
         return conn, queue
 
     def is_pending_rpc(self, rpc_id: str) -> bool:
