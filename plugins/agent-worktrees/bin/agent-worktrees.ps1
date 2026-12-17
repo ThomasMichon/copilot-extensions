@@ -76,7 +76,11 @@ function Get-AwTerminalHost {
         if (Test-Path -LiteralPath $hostScript -PathType Leaf) { return $hostScript }
     }
     $runtimeHost = Join-Path $_root 'bin\terminal-launch.ps1'
-    if (Test-Path -LiteralPath $runtimeHost -PathType Leaf) { return $runtimeHost }
+    if ((Test-Path -LiteralPath $runtimeHost -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $_root 'scripts\daemon_instances.ps1') -PathType Leaf) -and
+        (Test-Path -LiteralPath (Join-Path $_root 'scripts\daemon_instance_runtime.pyz') -PathType Leaf)) {
+        return $runtimeHost
+    }
     return $null
 }
 function Test-AwInteractiveConsole {

@@ -2777,6 +2777,12 @@ deploy_runtime_resolvers() {
     done
     if [[ -f "$PLUGIN_DIR/bin/terminal-launch.ps1" ]]; then
         _publish_runtime_file "$PLUGIN_DIR/bin/terminal-launch.ps1" "$BIN_DIR/terminal-launch.ps1" 0 || return 1
+        mkdir -p "$INSTALL_DIR/scripts" || return 1
+        for dep in daemon_instances.ps1 daemon_instance_runtime.pyz; do
+            if [[ -f "$SCRIPT_DIR/$dep" ]]; then
+                _publish_runtime_file "$SCRIPT_DIR/$dep" "$INSTALL_DIR/scripts/$dep" 0 || return 1
+            fi
+        done
         ok "Runtime terminal host: terminal-launch.ps1"
     fi
 }
