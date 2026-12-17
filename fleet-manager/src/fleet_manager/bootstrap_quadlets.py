@@ -56,6 +56,8 @@ def _validate_abs_posix(path: object, label: str) -> str:
         raise PlanError(f"{label} must be an absolute POSIX path")
     if len(path) > 512 or any(ord(ch) < 32 or ch in "$%:\r\n\0" for ch in path):
         raise PlanError(f"{label} contains unsupported characters")
+    if path != "/" and path.endswith("/"):
+        raise PlanError(f"{label} must not end with a trailing slash")
     parts = path.split("/")
     if ".." in parts or "." in parts or "//" in path:
         raise PlanError(f"{label} must be a normalized absolute POSIX path")
@@ -325,6 +327,7 @@ def _render_gateway(spec: BootstrapRingSpec) -> str:
         "NoNewPrivileges=true",
         "Label=io.fleet-manager.ring=bootstrap",
         "Label=io.fleet-manager.role=fleet-gateway",
+        "Label=komodo.skip=true",
         "",
         "[Service]",
         "Restart=always",

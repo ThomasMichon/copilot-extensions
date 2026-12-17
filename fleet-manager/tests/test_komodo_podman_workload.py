@@ -624,6 +624,31 @@ def test_podman_compat_api_fixture_bridge_network_private_pid_and_runtime_env() 
     )
     assert res["effective_cpu_millis"] == 1000
 
+    # Non-default PATH injected when the image omits PATH fails closed (executable search-path drift)
+    for bad_path in ("PATH=/workspaces/bin", "PATH=/usr/bin", "PATH=/tmp:/usr/bin"):
+        drifted = deepcopy(podman_container)
+        drifted["Config"]["Env"] = [
+            "APP_ROLE=worker",
+            "container=podman",
+            "HOSTNAME=ab12cd34ef56",
+            "HOME=/home/svc-example",
+            bad_path,
+        ]
+        with pytest.raises(PlanError, match="image configuration changed"):
+            verify_podman_periphery_readback(
+                drifted,
+                image=image,
+                expected_image=IMAGE,
+                expected_image_id=IMAGE_ID,
+                expected_cpu_millis=1000,
+                expected_memory_bytes=536870912,
+                expected_owner="owner-ref",
+                expected_project="example-stack",
+                expected_service="worker",
+                expected_volumes=expected_vols,
+                podman_socket=PODMAN_SOCK,
+            )
+
     # NetworkMode="bridge" MUST fail closed when NetworkSettings has extra/wrong/missing networks
     bad_network_cases: tuple[dict[str, dict[str, Any]] | None, ...] = (
         None,

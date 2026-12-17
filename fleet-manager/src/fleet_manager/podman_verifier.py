@@ -290,11 +290,11 @@ def _is_valid_posix_path_value(value: str) -> bool:
     return ".." not in parts and "." not in parts
 
 
+_PODMAN_DEFAULT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+
 def _is_valid_default_path_env(value: str) -> bool:
-    if not value or len(value) > 4096 or any(ord(ch) < 32 for ch in value):
-        return False
-    entries = value.split(":")
-    return bool(entries) and all(_is_valid_posix_path_value(entry) for entry in entries)
+    return value == _PODMAN_DEFAULT_PATH
 
 
 def _verify_podman_network(

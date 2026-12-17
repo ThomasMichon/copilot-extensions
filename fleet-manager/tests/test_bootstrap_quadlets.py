@@ -97,7 +97,10 @@ def test_render_bootstrap_ring_quadlets_is_deterministic_and_complete() -> None:
     assert "/run/tls" not in gw
     assert "ReadOnly=true" in gw
     assert "NoNewPrivileges=true" in gw
-    assert "komodo" not in gw.lower()
+    assert "Label=komodo.skip=true" in gw
+    assert "komodo-periphery" not in gw.lower()
+    assert "komodo-core" not in gw.lower()
+    assert "komodo-mongo" not in gw.lower()
 
     # Optional TLS directory mounts read-only at /run/tls
     gw_with_tls = render_bootstrap_ring_quadlets(
@@ -199,6 +202,16 @@ def test_verify_bootstrap_ring_spec_enforces_preconditions() -> None:
     ):
         with pytest.raises(PlanError):
             verify_bootstrap_ring_spec(_spec(**{field_name: bad_path}))
+
+
+    # Trailing slashes cannot bypass directory-overlap protection
+    with pytest.raises(PlanError, match="trailing slash"):
+        verify_bootstrap_ring_spec(_spec(
+            gateway_state_dir="/srv/gateway/",
+            gateway_config_dir="/srv/gateway/config",
+        ))
+    with pytest.raises(PlanError, match="trailing slash"):
+        verify_bootstrap_ring_spec(_spec(state_root="/var/lib/fleet-bootstrap/"))
 
 
 def test_plaintext_secret_env_guard_blocks_leaks_and_allows_file_refs() -> None:
