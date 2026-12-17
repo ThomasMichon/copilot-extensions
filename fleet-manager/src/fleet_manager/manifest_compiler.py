@@ -480,9 +480,11 @@ def build_role_bindings(
         },
     }
     provider_capabilities = KomodoRoleProvider.contract.capabilities
+    name_to_role = {dep_name: str(dep["role"]) for dep_name, dep in service_deployments.items()}
     bindings_dict: dict[str, dict[str, str | list[str]]] = {}
-    for dep_name in sorted(service_deployments):
+    for dep_name in sorted(service_deployments, key=lambda n: name_to_role[n]):
         dep = service_deployments[dep_name]
+        role_id = name_to_role[dep_name]
         template_id = dep["template_id"]
         template = service_template_by_id(template_id) if isinstance(template_id, str) else None
         if template is not None:
@@ -491,8 +493,9 @@ def build_role_bindings(
         else:
             implementation = "container.service"
             artifact_ref = f"{dep_name}-artifact"
+        translated_deps = tuple(sorted(name_to_role[d] for d in dep["depends_on"]))
         binding = RoleBinding(
-            role=dep_name,
+            role=role_id,
             implementation=implementation,
             provider=provider.name,
             target=str(dep["placement"]["machine"]),
@@ -501,7 +504,7 @@ def build_role_bindings(
             configuration_ref=f"{dep_name}-config",
             key_refs=tuple(sorted(str(k) for k in dep["secrets"])),
             requires=provider_capabilities,
-            depends_on=tuple(dep["depends_on"]),
+            depends_on=translated_deps,
         )
         exported = binding.as_dict()
         exported.pop("role")
@@ -529,6 +532,7 @@ def validate_cross_resource_invariants(
         raise PlanError("Fleet.spec.controller references an undeclared Machine")
     _validate_service_dependencies(service_deployments)
 
+    seen_roles: set[str] = set()
     gateway_slots: set[str] = set()
     gateway_prefixes: set[str] = set()
     machine_requested: dict[str, dict[str, int]] = {
@@ -541,6 +545,10 @@ def validate_cross_resource_invariants(
     wsl_workload_hosts: set[str] = set()
 
     for dep in service_deployments.values():
+        role_id = str(dep["role"])
+        if role_id in seen_roles:
+            raise PlanError("duplicate ServiceDeployment spec.role")
+        seen_roles.add(role_id)
         target = str(dep["placement"]["machine"])
         if target not in machines:
             raise PlanError("ServiceDeployment targets an undeclared Machine")

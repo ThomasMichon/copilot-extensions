@@ -280,7 +280,7 @@ def _validate_compiled_services(raw: object, label: str) -> dict[str, Any]:
         validate_credentials(entry["credentials"], f"{label}.service_deployments.credentials")
         if not isinstance(entry["config"], dict):
             raise PlanError(f"{label}.service_deployments.config must be a mapping")
-        check_no_plaintext_secrets(entry["config"])
+        check_no_plaintext_secrets(entry["config"], allow_vault_uri=False)
         if entry["image"] is not None:
             validate_immutable_image(entry["image"], f"{label}.service_deployments.image")
         _validate_compiled_external_exposure(
@@ -333,7 +333,7 @@ def _validate_compiled_containers(raw: object, label: str) -> dict[str, Any]:
         validate_credentials(entry["credentials"], f"{label}.persistent_containers.credentials")
         if not isinstance(entry["config"], dict):
             raise PlanError(f"{label}.persistent_containers.config must be a mapping")
-        check_no_plaintext_secrets(entry["config"])
+        check_no_plaintext_secrets(entry["config"], allow_vault_uri=False)
     return raw
 
 
@@ -382,7 +382,7 @@ def _validate_compiled_federations(raw: object, label: str) -> dict[str, Any]:
             if "config" in c_entry:
                 if not isinstance(c_entry["config"], dict):
                     raise PlanError(f"{label}.host_federations.clients.{c_name}.config must be a mapping")
-                check_no_plaintext_secrets(c_entry["config"])
+                check_no_plaintext_secrets(c_entry["config"], allow_vault_uri=False)
         if "description" in entry:
             if not isinstance(entry["description"], str):
                 raise PlanError(f"{label}.host_federations.description must be a string")
@@ -432,8 +432,12 @@ def _has_new_external_exposure(
 ) -> bool:
     cand_ext = candidate["external_exposure"]
     prev_ext = previous["external_exposure"] if previous is not None else None
+    moved_machine = (
+        previous is not None
+        and previous["placement"]["machine"] != candidate["placement"]["machine"]
+    )
     if cand_ext["enabled"] is True:
-        if prev_ext is None or prev_ext["enabled"] is not True:
+        if prev_ext is None or prev_ext["enabled"] is not True or moved_machine:
             return True
         if set(cand_ext["ports"]) - set(prev_ext["ports"]):
             return True
@@ -442,7 +446,7 @@ def _has_new_external_exposure(
     cand_gw = candidate.get("gateway")
     prev_gw = previous.get("gateway") if previous is not None else None
     if cand_gw is not None:
-        if prev_gw is None:
+        if prev_gw is None or moved_machine:
             return True
         if cand_gw["slot"] != prev_gw["slot"] or cand_gw["path_prefix"] != prev_gw["path_prefix"]:
             return True

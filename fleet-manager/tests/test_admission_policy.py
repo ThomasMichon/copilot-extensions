@@ -302,12 +302,18 @@ def test_tampered_digest_and_malformed_precompiled_types_are_refused() -> None:
     with pytest.raises(PlanError, match="requiresColdBootKeeper"):
         evaluate_admission(None, bad_wsl, source_revision=VALID_REV)
 
-    # Crafted pre-compiled manifest smuggling plaintext secret in config
+    # Crafted pre-compiled manifest smuggling opaque secret key or vault:// ref in config
     bad_secret_cfg = copy.deepcopy(compiled_svc)
-    bad_secret_cfg["service_deployments"]["chat"]["config"]["apiToken"] = "ghp_smuggledPlaintextToken999"
+    bad_secret_cfg["service_deployments"]["chat"]["config"]["apiToken"] = "opaque-private-value"
     bad_secret_cfg = _rehash_compiled(bad_secret_cfg)
-    with pytest.raises(PlanError, match="plaintext secret"):
+    with pytest.raises(PlanError, match="secret fields are prohibited in config"):
         evaluate_admission(None, bad_secret_cfg, source_revision=VALID_REV)
+
+    bad_vault_cfg = copy.deepcopy(compiled_svc)
+    bad_vault_cfg["service_deployments"]["chat"]["config"]["normalKey"] = "vault://example-fleet/smuggled"
+    bad_vault_cfg = _rehash_compiled(bad_vault_cfg)
+    with pytest.raises(PlanError, match="vault:// secret references are prohibited in config"):
+        evaluate_admission(None, bad_vault_cfg, source_revision=VALID_REV)
 
 
 def test_standing_policy_admits_clean_builtin_service_and_approved_container() -> None:
@@ -430,6 +436,39 @@ def test_exact_exposed_endpoints_diff_ports_hostnames_and_gateway_routes() -> No
     ])
     d_slot = evaluate_admission(prev, cand_slot, source_revision=VALID_REV)
     assert d_slot.reason_codes == (REASON_NEW_EXTERNAL_EXPOSURE,)
+
+    # Moving an externally exposed PersistentContainer to a different machine triggers new_external_exposure
+    prev_box = compile_manifest_documents([
+        *baseline_docs(),
+        container_doc("edge-proxy", machine="example-linux1", external_exposure=ext_v1),
+    ])
+    cand_box_moved = compile_manifest_documents([
+        *baseline_docs(),
+        container_doc("edge-proxy", machine="example-mdb2-wsl", external_exposure=ext_v1),
+    ])
+    d_moved_box = evaluate_admission(prev_box, cand_box_moved, source_revision=VALID_REV)
+    assert d_moved_box.reason_codes == (REASON_NEW_EXTERNAL_EXPOSURE,)
+
+    # Moving an externally exposed ServiceDeployment to a different machine triggers new_external_exposure
+    cand_svc_moved = compile_manifest_documents([
+        *baseline_docs(),
+        service_doc("chat", machine="example-mdb2-wsl", gateway=gw_v1, external_exposure=ext_v1),
+    ])
+    d_moved_svc = evaluate_admission(prev, cand_svc_moved, source_revision=VALID_REV)
+    assert d_moved_svc.reason_codes == (REASON_NEW_EXTERNAL_EXPOSURE,)
+
+    # Moving an UNEXPOSED container between enrolled machines stays admitted_standing
+    prev_unexposed = compile_manifest_documents([
+        *baseline_docs(),
+        container_doc("internal-worker", machine="example-linux1", external_exposure=False),
+    ])
+    cand_unexposed_moved = compile_manifest_documents([
+        *baseline_docs(),
+        container_doc("internal-worker", machine="example-mdb2-wsl", external_exposure=False),
+    ])
+    assert evaluate_admission(
+        prev_unexposed, cand_unexposed_moved, source_revision=VALID_REV
+    ).status == "admitted_standing"
 
 
 def test_secrets_and_credentials_deltas_both_trigger_new_credential_grant() -> None:

@@ -44,15 +44,29 @@ _MOUNT_PATH = re.compile(r"^/[A-Za-z0-9._/@+-]{1,511}\Z")
 _LABEL_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}\Z")
 _SCOPE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}\Z")
 
-_SECRET_FIELD_NAMES = frozenset({
-    "password", "passwd", "secret", "secretkey", "secret_key", "token",
-    "accesstoken", "access_token", "apikey", "api_key", "privatekey", "private_key",
-    "clientsecret", "client_secret", "pat", "bearer", "authorization",
-})
+_SECRET_KEY_SUBSTRINGS = (
+    "password",
+    "passwd",
+    "secret",
+    "token",
+    "apikey",
+    "privatekey",
+    "credential",
+    "bearer",
+    "authorization",
+)
+_SECRET_KEY_EXACT = frozenset({"pat"})
 _PLAINTEXT_SECRET_PREFIXES = (
     "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_",
     "glpat-", "sk-", "xoxb-", "xoxp-", "AKIA", "-----BEGIN ",
 )
+
+
+def _is_secret_key(key_name: str) -> bool:
+    normalized = re.sub(r"[^a-z0-9]", "", key_name.lower())
+    if normalized in _SECRET_KEY_EXACT:
+        return True
+    return any(part in normalized for part in _SECRET_KEY_SUBSTRINGS)
 
 
 def _unique_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -195,13 +209,24 @@ def validate_immutable_image(value: object, label: str) -> str:
     return value
 
 
-def check_no_plaintext_secrets(value: object, *, key_name: str | None = None) -> None:
-    if key_name is not None and key_name.lower() in _SECRET_FIELD_NAMES:
+def check_no_plaintext_secrets(
+    value: object,
+    *,
+    key_name: str | None = None,
+    allow_vault_uri: bool = True,
+) -> None:
+    if key_name is not None and _is_secret_key(key_name):
+        if not allow_vault_uri:
+            raise PlanError("secret fields are prohibited in config; declare them under secrets or credentials")
         if isinstance(value, str):
             validate_vault_uri(value, "secret field")
         elif value is not None:
             raise PlanError("secret field must use a vault:// logical secret reference")
     if isinstance(value, str):
+        if not allow_vault_uri and value.startswith("vault://"):
+            raise PlanError(
+                "vault:// secret references are prohibited in config; declare them under secrets or credentials"
+            )
         if any(value.startswith(prefix) for prefix in _PLAINTEXT_SECRET_PREFIXES):
             raise PlanError("plaintext secret material is prohibited in manifests")
         return
@@ -209,11 +234,13 @@ def check_no_plaintext_secrets(value: object, *, key_name: str | None = None) ->
         for child_key, child_val in value.items():
             if not isinstance(child_key, str):
                 raise PlanError("manifest object keys must be strings")
-            check_no_plaintext_secrets(child_val, key_name=child_key)
+            check_no_plaintext_secrets(
+                child_val, key_name=child_key, allow_vault_uri=allow_vault_uri
+            )
         return
     if isinstance(value, list):
         for child in value:
-            check_no_plaintext_secrets(child)
+            check_no_plaintext_secrets(child, allow_vault_uri=allow_vault_uri)
 
 
 def _validate_string_map(value: object, label: str) -> dict[str, str]:
@@ -309,11 +336,16 @@ def validate_credentials(raw: object, label: str) -> dict[str, object]:
     return result
 
 
-def validate_freeform_mapping(raw: object, label: str) -> dict[str, object]:
+def validate_freeform_mapping(
+    raw: object,
+    label: str,
+    *,
+    allow_vault_uri: bool = False,
+) -> dict[str, object]:
     if not isinstance(raw, dict) or len(raw) > MAX_ITEMS:
         raise PlanError(f"{label} must be a bounded mapping")
     canonical(raw)
-    check_no_plaintext_secrets(raw)
+    check_no_plaintext_secrets(raw, allow_vault_uri=allow_vault_uri)
     return copy.deepcopy(raw)
 
 

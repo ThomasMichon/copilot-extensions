@@ -431,17 +431,36 @@ def test_plaintext_secrets_and_mutable_images_are_refused_without_leaking_values
 
     docs = sample_documents()
     gw = next(doc for doc in docs if doc["kind"] == "ServiceDeployment" and doc["metadata"]["name"] == "gateway")
-    gw["spec"]["config"]["apiToken"] = secret_val
+    gw["spec"]["config"]["upstreamSetting"] = secret_val
     with pytest.raises(PlanError, match="plaintext secret") as caught:
         compile_manifest_documents(docs)
     assert secret_val not in str(caught.value)
 
     docs = sample_documents()
     gw = next(doc for doc in docs if doc["kind"] == "ServiceDeployment" and doc["metadata"]["name"] == "gateway")
+    gw["spec"]["config"]["apiToken"] = "opaque-private-value"
+    with pytest.raises(PlanError, match="secret fields are prohibited in config") as caught:
+        compile_manifest_documents(docs)
+    assert "opaque-private-value" not in str(caught.value)
+
+    docs = sample_documents()
+    gw = next(doc for doc in docs if doc["kind"] == "ServiceDeployment" and doc["metadata"]["name"] == "gateway")
     gw["spec"]["config"]["password"] = "raw-password-value"
-    with pytest.raises(PlanError, match="vault://") as caught:
+    with pytest.raises(PlanError, match="secret fields are prohibited in config") as caught:
         compile_manifest_documents(docs)
     assert "raw-password-value" not in str(caught.value)
+
+    docs = sample_documents()
+    gw = next(doc for doc in docs if doc["kind"] == "ServiceDeployment" and doc["metadata"]["name"] == "gateway")
+    gw["spec"]["config"]["indirectSecret"] = "vault://example-fleet/gateway/secret"
+    with pytest.raises(PlanError, match="prohibited in config"):
+        compile_manifest_documents(docs)
+
+    docs = sample_documents()
+    gw = next(doc for doc in docs if doc["kind"] == "ServiceDeployment" and doc["metadata"]["name"] == "gateway")
+    gw["spec"]["config"]["normalKey"] = "vault://example-fleet/gateway/secret"
+    with pytest.raises(PlanError, match="vault:// secret references are prohibited in config"):
+        compile_manifest_documents(docs)
 
     docs = sample_documents()
     container = next(doc for doc in docs if doc["kind"] == "PersistentContainer")
@@ -737,5 +756,88 @@ def test_host_mounts_string_and_mapping_forms_enforce_identical_path_validation(
         compile_manifest_documents(docs_str)["persistent_containers"]["example-cache"]["host_mounts"]
         == compile_manifest_documents(docs_map)["persistent_containers"]["example-cache"]["host_mounts"]
     )
+
+
+def test_role_bindings_use_spec_role_when_deployment_name_differs_and_reject_duplicate_roles() -> None:
+    from fleet_manager.komodo_roles import KomodoRoleProvider
+    from fleet_manager.role_deployment import plan_role_deployment
+
+    docs = sample_documents()
+    gw = next(doc for doc in docs if doc["kind"] == "ServiceDeployment" and doc["metadata"]["name"] == "gateway")
+    chat = next(doc for doc in docs if doc["kind"] == "ServiceDeployment" and doc["metadata"]["name"] == "chat")
+    gw["metadata"]["name"] = "gateway-prod"
+    chat["metadata"]["name"] = "chat-prod"
+    chat["spec"]["dependsOn"] = ["gateway-prod"]
+
+    compiled = compile_manifest_documents(docs)
+    bindings = compiled["role_bindings"]["bindings"]
+    assert set(bindings.keys()) == {"gateway", "chat"}
+    assert bindings["chat"]["resource"] == "chat-prod-stack"
+    assert bindings["chat"]["depends_on"] == ["gateway"]
+
+    template = {
+        "schema": "fleet-manager.template",
+        "version": 1,
+        "id": "example-template",
+        "revision": "r1",
+        "execution_hosts": 0,
+        "roles": {
+            "gateway": {"kind": "service", "required": True, "available": True},
+            "chat": {"kind": "service", "required": True, "available": True},
+        },
+    }
+    config = {
+        "schema": "fleet-manager.config",
+        "version": 1,
+        "fleet_id": "example-fleet",
+        "revision": "c1",
+        "capacity": {"machine_limit": 3, "execution_hosts": 0},
+        "roles": {"gateway": {}, "chat": {}},
+        "extensions": {"role_bindings": compiled["role_bindings"]},
+    }
+    inventory = {
+        "schema": "fleet-manager.inventory",
+        "version": 1,
+        "provider": "static",
+        "revision": "i1",
+        "fleet_id": "example-fleet",
+        "observed_at": 100,
+        "expires_at": 200,
+        "complete": True,
+        "creation_allowed": False,
+        "quota_remaining": 0,
+        "hosts": [
+            {
+                "id": "example-linux1",
+                "owned": True,
+                "ready": True,
+                "roles": {"gateway": "ready", "chat": "ready"},
+            }
+        ],
+    }
+    result = plan_role_deployment(
+        template,
+        config,
+        inventory,
+        providers={"komodo": KomodoRoleProvider()},
+        fleet_id="example-fleet",
+        machine_limit=3,
+        now=150,
+    )
+    assert result["status"] == "review-required"
+    assert result["blockers"] == []
+    assert [item["role"] for item in result["roles"]] == ["gateway", "chat"]
+
+    # Duplicate spec.role across two differently named ServiceDeployments is refused
+    dup_docs = sample_documents()
+    extra = copy.deepcopy(
+        next(doc for doc in dup_docs if doc["kind"] == "ServiceDeployment" and doc["metadata"]["name"] == "chat")
+    )
+    extra["metadata"]["name"] = "chat-secondary"
+    extra["spec"]["gateway"]["slot"] = "chat-route-2"
+    extra["spec"]["gateway"]["pathPrefix"] = "/chat-2"
+    dup_docs.append(extra)
+    with pytest.raises(PlanError, match="duplicate ServiceDeployment spec.role"):
+        compile_manifest_documents(dup_docs)
 
 
