@@ -41,6 +41,7 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Status | Coordination |
 |--------|--------|--------------|
+| [MCP, Vault, and Footprint Convergence](active/mcp-vault-footprint-convergence/README.md) | Active; visions aligned, multi-repo Vault, owner-repo MCP + sanitized `PATH`, and footprint doctor/maintenance queue slices queued | #16619 · #15886 · #15957 · #16008; independent per-slice PRs to `dev`, preserving native custody and fail-closed gates |
 | [Historical Receiving-Proof Reconciliation](active/historical-receiving-proof/README.md) | Active; reviewed receiving and coordinator ownership accepted, historical proof remains open | #15448 from #7556; exact 36 leads and wider closure/procedure proof; source/copy/resource holds retained, no implementation or rollout |
 | [Discoverable Command Errors](active/discoverable-command-errors/README.md) | Active; shared error/trace owners and initial launch/setup scopes merged; complete command-family and launch/resume tracing, release and installed discovery remain open | #14336 under #8377; preserves #8370 installer and #8375 launch-attempt owners |
 | [Origin-Scoped Telemetry Routing](active/origin-scoped-telemetry-routing/README.md) | Active; planning accepted and P1 policy composition implemented in source, origin admission and producer convergence next | #14021/#14277; preserves #13545 predecessor and #7935/#5900/#10873, update and configuration owners; no installed activation or rollout |
