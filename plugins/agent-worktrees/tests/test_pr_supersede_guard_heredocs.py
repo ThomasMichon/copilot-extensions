@@ -169,3 +169,30 @@ def test_unquoted_sub_compact_redirs_continuations_comments_env_and_multiline_pi
         "env GH_HOST=ghe.example bash <<'EOF'\ngh pr close 203 -R example/other\nEOF\n",
     )
     assert attempts_host == [{"number": 203, "repo": "ghe.example/example/other"}]
+
+
+def test_sed_exec_mode_and_consuming_stage_repo_env_cannot_bypass_guard() -> None:
+    # GNU `sed 'e'` executes heredoc lines through a shell and must fail closed.
+    res_sed = _decide("sed 'e' <<'EOF'\ngh pr close 203 --repo example/other\nEOF\n", tool="bash")
+    assert res_sed is not None and res_sed["permissionDecision"] == "deny"
+
+    # Producer GH_REPO (`example/owned`) must not override consuming stage (`example/other`).
+    mixed_cmd = (
+        "GH_REPO=example/owned cat <<'EOF' | GH_REPO=example/other bash\n"
+        "gh pr close 203\nEOF\n"
+    )
+    res_mixed = guard.decide(
+        {"toolName": "bash", "cwd": "C:/repo", "toolArgs": {"command": mixed_cmd}},
+        env={"PR_SUPERSEDE_GUARD_MODE": "deny"},
+        pr_lookup=lambda repo, _num, *_a, **_kw: {
+            "login": "bot" if repo == "example/owned" else "alice",
+            "state": "OPEN",
+        },
+        current_login=lambda *_a, **_kw: "bot",
+    )
+    assert res_mixed is not None and res_mixed["permissionDecision"] == "deny"
+
+    # Producer stage GH_REPO without consumer GH_REPO must not leak producer repo into consumer.
+    producer_only = "GH_REPO=example/owned cat <<'EOF' | bash\ngh pr close 203\nEOF\n"
+    attempts, _ = guard._find_close_attempts(producer_only)
+    assert attempts == [{"number": 203, "repo": guard.UNRESOLVED_REPO}]

@@ -556,7 +556,7 @@ def _split_pipe_stages_with_spans(pipeline: str, base_offset: int) -> list[tuple
 
 _SAFE_NON_INTERPRETER_DATA_EXES = frozenset({
     "cat", "tee", "gh", "agent-pull-requests", "agent-worktrees",
-    "printf", "echo", "head", "tail", "wc", "grep", "rg", "sed", "tr", "sort", "uniq",
+    "printf", "echo", "head", "tail", "wc", "grep", "rg", "tr", "sort", "uniq",
     "cut", "paste", "jq", "base64", "sha256sum", "md5sum", "git", "curl", "http",
     "cp", "mv", "diff", "patch", "true", "false", ":",
 })
@@ -627,7 +627,7 @@ def _is_plain_data_heredoc_pipeline(
     return exe in _SAFE_NON_INTERPRETER_DATA_EXES
 
 
-def _extract_stage_env(
+def _extract_single_stage_env(
     stage_text: str,
     shell: str,
     scan_budget: list[int],
@@ -636,7 +636,7 @@ def _extract_stage_env(
     command_groups: Callable[[str, str], list[str]],
     literal_invocation: Callable[[str, str, list[int], dict[str, str]], list[str]],
 ) -> dict[str, str]:
-    """Collect effective ``GH_REPO``/``GH_HOST`` env assignments from a heredoc header stage."""
+    """Collect effective ``GH_REPO``/``GH_HOST`` env assignments from one pipeline stage."""
     clean = re.sub(r"\\\r?\n", "", _strip_unquoted_comment(stage_text))
     _word = r"""(?:'[^']*'|"[^"]*"|\\.|[^\s;|&()<>]+)+"""
     arg_text = re.sub(
@@ -682,6 +682,51 @@ def _extract_stage_env(
     return merged
 
 
+def _extract_stage_env(
+    pipeline_text: str,
+    heredoc_rel_offset: int,
+    shell: str,
+    scan_budget: list[int],
+    inherited: dict[str, str],
+    *,
+    command_groups: Callable[[str, str], list[str]],
+    literal_invocation: Callable[[str, str, list[int], dict[str, str]], list[str]],
+) -> dict[str, str]:
+    """Resolve effective env from the consuming stage(s) of ``pipeline_text``."""
+    stages = _split_pipe_stages_with_spans(_strip_unquoted_comment(pipeline_text), 0)
+    if len(stages) <= 1:
+        return _extract_single_stage_env(
+            pipeline_text, shell, scan_budget, inherited,
+            command_groups=command_groups, literal_invocation=literal_invocation,
+        )
+    producer_idx = 0
+    for idx, (s_start, s_end, _s_text) in enumerate(stages):
+        if s_start <= heredoc_rel_offset < s_end:
+            producer_idx = idx
+            break
+    consumers = stages[producer_idx + 1:]
+    if not consumers:
+        # Heredoc is on the final stage of a pipeline (e.g. `foo | GH_REPO=x bash <<'EOF'`).
+        return _extract_single_stage_env(
+            stages[producer_idx][2], shell, scan_budget, inherited,
+            command_groups=command_groups, literal_invocation=literal_invocation,
+        )
+    stage_envs = [
+        _extract_single_stage_env(
+            c_text, shell, scan_budget, inherited,
+            command_groups=command_groups, literal_invocation=literal_invocation,
+        )
+        for _cs, _ce, c_text in consumers
+    ]
+    if len(stage_envs) == 1:
+        return stage_envs[0]
+    merged = dict(inherited)
+    for key in {k for env in stage_envs for k in env}:
+        values = {env.get(key, "") for env in stage_envs}
+        merged[key] = next(iter(values)) if len(values) == 1 else ""
+    return merged
+
+
 def process_posix_heredocs(
     command: str,
     shell: str,
@@ -713,9 +758,11 @@ def process_posix_heredocs(
         trimmed = clean_header.rstrip()
         trailing_pipe = trimmed.endswith("|") and not trimmed.endswith("||")
         owning_pipeline = ""
+        pipeline_start = 0
         for p_start, p_end, p_text in split_top_level_pipelines_with_spans(clean_header):
             if p_start <= h_off < p_end:
                 owning_pipeline = p_text
+                pipeline_start = p_start
                 break
         if (
             not trailing_pipe
@@ -729,11 +776,19 @@ def process_posix_heredocs(
             # `gh pr comment --body-file - <<'EOF'`): keep body masked as literal data.
             continue
         # Fail closed for all interpreter/piped/fd-dup/ambiguous heredocs: queue body
-        # with the stage's effective environment assignments so no execution vector bypasses.
-        stage_env = _extract_stage_env(
-            owning_pipeline or clean_header, shell, scan_budget, inherited,
-            command_groups=command_groups, literal_invocation=literal_invocation,
-        )
+        # with the consuming stage's effective environment assignments (never a producer's).
+        if trailing_pipe:
+            stage_env = {
+                k: "" if k.upper() in {"GH_REPO", "GH_HOST"} else v
+                for k, v in inherited.items()
+            }
+        else:
+            stage_env = _extract_stage_env(
+                owning_pipeline or clean_header,
+                max(0, h_off - pipeline_start),
+                shell, scan_budget, inherited,
+                command_groups=command_groups, literal_invocation=literal_invocation,
+            )
         substitutions[0] = True
         pending.append((body, shell, stage_env))
     return stripped
