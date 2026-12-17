@@ -104,9 +104,7 @@ def _run_request(
                         return code
         project, cwd = cfg.active_project(), update_driver_cli._invocation_cwd()
         context = update_driver_cli._request_context()
-        if verb == "launch-update" and (
-            "--auto" in flags or (flags[:1] == ["automatic"] and "--no-update" not in flags)
-        ):
+        if verb == "launch-update" and flags[:1] == ["automatic"] and "--no-update" not in flags and "--auto" not in flags:
             context = update_driver_cli._with_inferred_manager_root(context)
         selected = update_driver_cli._current_authority(
             driver,

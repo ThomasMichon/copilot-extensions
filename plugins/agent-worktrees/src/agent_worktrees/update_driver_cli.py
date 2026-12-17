@@ -162,14 +162,16 @@ def _request_context(
             if root is not None and registered is not None and root.resolve() != registered.resolve():
                 raise ValueError("Manager root disagrees with its registration")
             if root is None and registered is None:
-                if not automatic:
+                profile_home = Path.home()
+                if context.get("COPILOT_EXTENSIONS_CONTEXT"):
+                    root = profile_home / ".worktree-manager"
+                elif not automatic:
                     from .reconcile_application_footprint import (
                         application_runtime_dir,
                         install_footprint,
                     )
 
-                    profile_home = Path.home()
-                    if not context.get("COPILOT_EXTENSIONS_CONTEXT") and install_footprint(profile_home) == "new":
+                    if install_footprint(profile_home) == "new":
                         root = application_runtime_dir("worktree-manager", profile_home)
                     else:
                         root = profile_home / ".worktree-manager"

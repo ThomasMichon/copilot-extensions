@@ -749,6 +749,30 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     assert automatic_updates.automatic_update_refusal(explicit_auto_spec) is None
     _set_selector(profile_home, "new")
 
+    # Inside an installation cell (COPILOT_EXTENSIONS_CONTEXT set), controller update --auto
+    # preserves its legacy Manager binding so legacy maintenance.automatic = false still refuses.
+    cell_receipt = tmp_path / "cell" / "plugins" / "agent-worktrees" / "install.json"
+    cell_receipt.parent.mkdir(parents=True, exist_ok=True)
+    cell_receipt.write_text("{}", encoding="utf-8")
+    monkeypatch.setenv("COPILOT_EXTENSIONS_CONTEXT", str(cell_receipt))
+    try:
+        ctx_cell_auto = dict(
+            update_driver_cli._request_context(controller=True, cwd=tmp_path, automatic=True)
+        )
+        assert Path(ctx_cell_auto["WORKTREE_MANAGER_ROOT"]).resolve() == legacy_mgr.resolve()
+        cell_auto_spec = ud_core.RequestSpec(
+            backend="engine",
+            project="sample-project",
+            argv=("update", "--auto"),
+            cwd=str(tmp_path),
+            context=tuple(ctx_cell_auto.items()),
+            authority="standalone",
+        )
+        cell_refusal = automatic_updates.automatic_update_refusal(cell_auto_spec)
+        assert cell_refusal is not None and "maintenance.automatic is false" in cell_refusal
+    finally:
+        monkeypatch.delenv("COPILOT_EXTENSIONS_CONTEXT", raising=False)
+
     # Executor-side refusal for unpinned launch-update --auto --no-update --with-reconcile
     # when selector=new and unready app Manager disables automatic updates while legacy allows them.
     import argparse as _argparse

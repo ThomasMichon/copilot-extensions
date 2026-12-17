@@ -248,7 +248,7 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                             if _os.name != "nt" and not _os.access(launcher, _os.X_OK):
                                 return False
                         subpaths = (
-                            ("Scripts/python.exe", "bin/python")
+                            ("Scripts/python.exe",)
                             if _os.name == "nt"
                             else ("bin/python", "Scripts/python.exe")
                         )

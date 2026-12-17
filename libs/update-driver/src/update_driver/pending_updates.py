@@ -108,7 +108,7 @@ def staged_app_manager_ready(app_root: Path) -> bool:
             _require_ordinary(launcher, stat.S_ISREG)
             if os.name != "nt" and not os.access(launcher, os.X_OK):
                 return False
-        subpaths = ("Scripts/python.exe", "bin/python") if os.name == "nt" else ("bin/python", "Scripts/python.exe")
+        subpaths = ("Scripts/python.exe",) if os.name == "nt" else ("bin/python", "Scripts/python.exe")
         for sub in subpaths:
             candidate = venv_dir / sub
             if not os.path.lexists(candidate):
