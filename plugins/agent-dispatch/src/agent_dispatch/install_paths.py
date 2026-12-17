@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import stat
 import sys
 from pathlib import Path
 
@@ -59,12 +60,8 @@ def legacy_install_dir() -> Path:
     return Path.home() / LEGACY_INSTALL_DIRNAME
 
 
-def install_dir() -> Path:
-    """The active agent-dispatch install root for this process."""
-    override = os.environ.get(INSTALL_DIR_ENV)
-    if override:
-        return Path(override).expanduser()
-
+def _running_application_install_dir() -> Path | None:
+    """Return this process's ``<suite>/apps/agent-dispatch`` root when running from an app slot."""
     from agent_procutil._daemon_instance_identity import runtime_slot_paths
 
     prefix = Path(sys.prefix).resolve()
@@ -76,6 +73,39 @@ def install_dir() -> Path:
         and Path(__file__).resolve().is_relative_to(prefix)
     ):
         return Path(layout[2])
+    return None
+
+
+def _selector_is_new(suite_root: Path) -> bool:
+    selector = suite_root / "install-footprint"
+    try:
+        info = selector.lstat()
+    except OSError:
+        return False
+    if not stat.S_ISREG(info.st_mode):
+        return False
+    try:
+        return selector.read_text(encoding="ascii", errors="strict").strip() == "new"
+    except (OSError, UnicodeDecodeError):
+        return False
+
+
+def install_dir() -> Path:
+    """The active agent-dispatch install root for this process."""
+    override = os.environ.get(INSTALL_DIR_ENV)
+    if override:
+        override_path = Path(override).expanduser()
+        if (
+            not os.environ.get("COPILOT_EXTENSIONS_CONTEXT")
+            and normalized_path(override_path) == normalized_path(legacy_install_dir())
+        ):
+            app_root = _running_application_install_dir()
+            if app_root is not None and _selector_is_new(app_root.parent.parent):
+                return app_root
+        return override_path
+    app_root = _running_application_install_dir()
+    if app_root is not None:
+        return app_root
     return legacy_install_dir()
 
 
