@@ -77,14 +77,14 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
         fi
 
         copilot_base="$resolved_home/.copilot"
-        if [[ -n "${COPILOT_HOME:-}" ]]; then
+        if [[ -n "${COPILOT_HOME:-}" && "${COPILOT_HOME}" =~ [^[:space:]] ]]; then
             if [[ "$COPILOT_HOME" != /* ]]; then
                 run_python_fallback "$stdin_text"
                 exit 0
             fi
             anc="$COPILOT_HOME"
             while [[ "$anc" != "/" && "$anc" != "." ]]; do
-                if [[ -L "$anc" ]]; then
+                if [[ -L "$anc" || ( -e "$anc" && ! -d "$anc" ) ]]; then
                     run_python_fallback "$stdin_text"
                     exit 0
                 fi
@@ -113,8 +113,10 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
                         if ! printf '%s' "$data" | jq -e \
                             --arg home "$resolved_home" --arg repo "$repo_root" --arg cwd "$(pwd -P)" \
                             --arg dirs "${COPILOT_CUSTOM_INSTRUCTIONS_DIRS:-}" \
+                            --arg copilot_home "${COPILOT_HOME:-}" \
                             --arg xdg "${XDG_CONFIG_HOME:-}" --arg appdata "${APPDATA:-}" \
-                            '.profile_environment.version == 1
+                            '.profile_environment.version == 2
+                             and .profile_environment.copilot_home == $copilot_home
                              and .profile_environment.home_environment == $home
                              and .profile_environment.repo == $repo
                              and .profile_environment.cwd == $cwd
@@ -129,11 +131,13 @@ if [[ -n "$session_id" && "$session_id" =~ $SESSION_ID_PATTERN \
                             && IFS= read -r -d '' expected \
                             && IFS= read -r -d '' kind; do
                             component="$profile_path"
+                            is_leaf=1
                             while [[ "$component" != "/" && "$component" != "." ]]; do
-                                if [[ -L "$component" ]]; then
+                                if [[ -L "$component" ]] || [[ "$is_leaf" -eq 0 && -e "$component" && ! -d "$component" ]]; then
                                     run_python_fallback "$stdin_text"
                                     exit 0
                                 fi
+                                is_leaf=0
                                 case "$component" in
                                     */*) component="${component%/*}"; component="${component:-/}" ;;
                                     *) component="." ;;

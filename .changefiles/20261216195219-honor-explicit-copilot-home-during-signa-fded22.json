@@ -1,0 +1,9 @@
+{
+  "comment": "Honor explicit COPILOT_HOME during signature-profile discovery without weakening unsafe-path checks",
+  "changes": [
+    {
+      "plugin": "ai-attribution",
+      "type": "patch"
+    }
+  ]
+}
