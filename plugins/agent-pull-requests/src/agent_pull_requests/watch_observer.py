@@ -481,6 +481,12 @@ class ReplayObserver:
         prepared.clear()
         prepared_ancestry.clear()
         inventoried = True
+        reconcile_pending_fn = getattr(repositories, "reconcile_pending_keys", None)
+        pending_reconcile_keys: frozenset[TargetKey] = (
+            self._disk_call(lambda: reconcile_pending_fn(**authority), **authority)
+            if callable(reconcile_pending_fn) else frozenset()
+        )
+        seen -= pending_reconcile_keys
         keys = sorted(key for key in repository_targets if key not in seen and key[:2] in qualified)
         retained_hint_keys = sorted(
             key for key in cached_keys

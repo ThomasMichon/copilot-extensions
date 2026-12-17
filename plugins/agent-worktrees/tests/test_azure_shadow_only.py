@@ -389,3 +389,98 @@ def test_shadow_only_error_inherits_permanent_provider_error(
         caught = exc
     assert isinstance(caught, ShadowOnlyMutationBlockedError)
     assert caught.transient is False
+
+
+def test_pr_comment_and_pr_review_block_before_reconcile_with_real_resolver(
+    pr_repo: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from dataclasses import replace
+
+    from agent_worktrees import pr_ops, providers as providers_pkg
+    from agent_worktrees.pr_contract import PRDiff
+    from agent_worktrees.providers.base import PullResult
+
+    config, wid, _wt, _ = pr_repo
+    ado_pr_cfg = replace(
+        config.default_repo.pr,
+        provider="azure-devops",
+        api_base="https://dev.azure.com/example",
+    )
+    ado_repo_cfg = replace(config.default_repo, pr=ado_pr_cfg)
+    repo_key = next(iter(config.repos))
+    ado_config = replace(config, repos={**config.repos, repo_key: ado_repo_cfg})
+    pr_ops.set_pr(wid, number=42, state="open", provider="azure-devops")
+    from agent_worktrees import config as cfg, tracking
+    rec_init = pr_ops._load_record_or_none(wid)
+    assert rec_init is not None
+    active_init = rec_init.active_pr()
+    assert active_init is not None
+    active_init.repo = "Project/repository"
+    tracking.save_record(rec_init, cfg.tracking_dir() / f"{wid}.yaml")
+
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("shadow_only must refuse before reconciliation, credential lookup, or get_pull")
+
+    monkeypatch.setattr(providers_pkg, "get_provider", forbidden)
+    monkeypatch.setattr(providers_pkg, "account_token_for_slug", forbidden)
+    monkeypatch.setattr(AzureDevOpsProvider, "get_pull", forbidden)
+    monkeypatch.setattr(AzureDevOpsProvider, "_auth_header", forbidden)
+
+    # Real _resolve_active_pr() is NOT monkeypatched: both pr_comment and pr_review must refuse
+    # before reconciliation touches credentials or provider.get_pull().
+    c_res = pr_reviewer_ops.pr_comment(wid, "shadow comment", config=ado_config)
+    assert c_res["worktree_id"] == wid
+    assert c_res["has_pr"] is True
+    assert c_res["number"] == 42
+    assert SHADOW_ONLY_ERROR_CODE in c_res["error"]
+
+    for ev in ("APPROVED", "CHANGES_REQUESTED", "COMMENTED", "WAITING_FOR_AUTHOR", "REJECTED"):
+        r_res = pr_reviewer_ops.pr_review(wid, event=ev, body="shadow verdict", config=ado_config)
+        assert r_res["worktree_id"] == wid
+        assert r_res["has_pr"] is True
+        assert r_res["number"] == 42
+        assert r_res["event"] == ev
+        assert SHADOW_ONLY_ERROR_CODE in r_res["error"]
+
+    # Also verify preflight works when PRRecord.provider is unset (inherited from repo config).
+    record = pr_ops._load_record_or_none(wid)
+    assert record is not None
+    active = record.active_pr()
+    assert active is not None
+    active.provider = ""
+    tracking.save_record(record, cfg.tracking_dir() / f"{wid}.yaml")
+    c_inherited = pr_reviewer_ops.pr_comment(wid, "shadow comment", config=ado_config)
+    assert SHADOW_ONLY_ERROR_CODE in c_inherited["error"]
+    r_inherited = pr_reviewer_ops.pr_review(wid, event="APPROVED", config=ado_config)
+    assert SHADOW_ONLY_ERROR_CODE in r_inherited["error"]
+
+    # Read-only pr_diff remains available under shadow_only mode!
+    calls: list[str] = []
+
+    class _ReadOnlyAdoProv:
+        name = "azure-devops"
+
+        def get_pull(
+            self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+        ) -> PullResult:
+            calls.append(f"get_pull:{repo}#{number}")
+            return PullResult(state="open", number=number, url=f"{api_base}/{repo}/pullrequest/{number}")
+
+        def get_diff(
+            self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+        ) -> PRDiff:
+            calls.append(f"get_diff:{repo}#{number}")
+            return PRDiff(diff="diff --git a/a.py b/a.py\n")
+
+    monkeypatch.setattr(providers_pkg, "get_provider", lambda _name: _ReadOnlyAdoProv())
+    monkeypatch.setattr(providers_pkg, "account_token_for_slug", lambda _repo, _prcfg: "read-tok")
+    d_res = pr_reviewer_ops.pr_diff(wid, config=ado_config)
+    assert d_res["has_pr"] is True
+    assert d_res["supported"] is True
+    assert d_res["diff"] == "diff --git a/a.py b/a.py\n"
+    assert "error" not in d_res
+    assert calls == ["get_pull:Project/repository#42", "get_diff:Project/repository#42"]
+

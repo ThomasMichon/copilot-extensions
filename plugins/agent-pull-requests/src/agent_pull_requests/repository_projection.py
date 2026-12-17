@@ -559,6 +559,25 @@ class RepositoryProjection:
             return frozenset(result)
         return self._transaction(selected, **authority)
 
+    def reconcile_pending_keys(self, **authority: Any) -> frozenset[ObservationKey]:
+        """Read pull keys that still require post-scan departure reconciliation."""
+        def selected(state: dict[str, Any]) -> frozenset[ObservationKey]:
+            result: set[ObservationKey] = set()
+            for row in state["repositories"]:
+                identity = RepositoryIdentity.parse(row["identity"])
+                if identity.key in self.identities:
+                    result.update(
+                        (identity.key, identity.repo, pull["number"])
+                        for pull in row["pulls"]
+                        if pull.get("reconcile_pending") is True
+                    )
+                    result.update(
+                        (identity.key, identity.repo, num)
+                        for num in row.get("pending_reconciliations", ())
+                    )
+            return frozenset(result)
+        return self._transaction(selected, **authority)
+
     def apply(
         self, inventories: dict[str, dict[str, Any]],
         snapshots: dict[ObservationKey, PRSnapshot | None], **authority: Any,
@@ -674,8 +693,9 @@ class RepositoryProjection:
                             commit_shas=valid_commits, initial_candidate_facts=initial_facts,
                         )
                     pull.update(facts=facts, observed_at=observed_at, error="")
-                    pull.pop("reconcile_pending", None)
-                pending_numbers = list(row.get("pending_reconciliations", ()))
+                    if scan is None:
+                        pull.pop("reconcile_pending", None)
+                pending_numbers = list(row.get("pending_reconciliations", ())) if scan is None else []
                 if pending_numbers:
                     pending_protected = (
                         frozenset(

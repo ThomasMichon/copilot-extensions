@@ -216,23 +216,7 @@ class _FakeAuditClient:
         return dict(self._doc)
 
 
-@pytest.mark.parametrize("pull_doc", [
-    {
-        "outcome": "observed",
-        "number": 4242,
-        "member": False,
-        "observed_at": 1_700_000_000,
-        "error": "",
-        "facts": {
-            "pr_state": "open",
-            "merged": False,
-            "head_sha": "a" * 40,
-            "base_sha": "b" * 40,
-        },
-    },
-    {"number": 4242, "outcome": "not_observed"},
-])
-def test_evaluator_settles_confirmed_complete_scan_deselection(pull_doc: dict[str, Any]) -> None:
+def test_evaluator_settles_confirmed_complete_scan_deselection() -> None:
     from agent_dispatch.producers.evaluator import Abandon
     from agent_dispatch.producers.pr_service_reviewer_evaluator import (
         PRServiceReviewerEvaluator,
@@ -247,6 +231,19 @@ def test_evaluator_settles_confirmed_complete_scan_deselection(pull_doc: dict[st
         "provider": "azure-devops",
         "endpoint": ADO_LEGACY_ENDPOINT,
         "expected_repo": SPACED_REPO,
+    }
+    pull_doc: dict[str, Any] = {
+        "outcome": "observed",
+        "number": 4242,
+        "member": False,
+        "observed_at": 1_700_000_000,
+        "error": "",
+        "facts": {
+            "pr_state": "open",
+            "merged": False,
+            "head_sha": "a" * 40,
+            "base_sha": "b" * 40,
+        },
     }
     doc = {
         "identity": {
@@ -576,6 +573,202 @@ def test_evaluator_keeps_reconcile_pending_departure_unknown_until_reconciled() 
     assert isinstance(sub_done[0], Abandon)
     assert "deselected" in (sub_done[0].reason or "")
 
+
+def _ado_snapshot(
+    number: int,
+    *,
+    pr_state: str = "open",
+    merged: bool = False,
+) -> Any:
+    from agent_pull_requests.watch_provider import decode_snapshot
+
+    return decode_snapshot({
+        "schema": "agent-worktrees.pr-snapshot",
+        "version": 1,
+        "provider": "azure-devops",
+        "api_base": ADO_LEGACY_ENDPOINT,
+        "repo": SPACED_REPO,
+        "pr": number,
+        "pr_state": pr_state,
+        "merged": merged,
+        "head_sha": f"{number:040x}",
+        "base_ref": "main",
+        "base_sha": "b" * 40,
+        "mergeable": True,
+        "checks_state": "success",
+        "checks_complete": True,
+        "title": f"PR {number}",
+        "draft": False,
+        "author": "44444444-4444-4444-4444-555555555555",
+        "reviews": [],
+        "reviews_complete": True,
+        "check_failures": [],
+        "updated_at": "2026-12-16T10:00:00Z",
+    }, SPACED_REPO, number)
+
+
+def test_evaluator_keeps_evicted_merged_summary_and_failed_refresh_unknown(
+    tmp_path: Any,
+) -> None:
+    from pathlib import Path
+
+    from agent_dispatch.producers.evaluator import Confirm, NoOp
+    from agent_dispatch.producers.pr_service_reviewer_evaluator import (
+        PRServiceReviewerEvaluator,
+        check_retained_tasks,
+    )
+    from agent_dispatch.relevance_evaluation import RelevanceJudgment
+    from agent_pull_requests.repository_audit import audit as repository_audit
+    from agent_pull_requests.repository_contract import RepositoryIdentity
+    from agent_pull_requests.repository_projection import (
+        RepositoryProjection,
+        _evict_departed_tombstone,
+    )
+    from agent_pull_requests.watch_replay_store import ReplayStore
+
+    now = [1_700_000_060]
+    rev = "f" * 64
+    store = ReplayStore(
+        Path(tmp_path) / "store-merged-edge",
+        "pr-master",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity(
+        "pr-master", "azure-devops", ADO_LEGACY_ENDPOINT, "ado-reader", SPACED_REPO,
+    )
+    projection = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: rev},
+    )
+    key = (identity.key, identity.repo, 4242)
+
+    # Admit PR #4242, depart it on a complete scan, then confirm post-scan merge.
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [4242], "pages": 1, "error": "",
+                "filter_revision": rev,
+            }
+        },
+        {key: _ado_snapshot(4242, pr_state="open", merged=False)},
+        expires_at=now[0] + 600,
+    )
+    now[0] += 5
+    projection.apply(
+        {
+            identity.key: {
+                "outcome": "complete", "numbers": [], "pages": 1, "error": "",
+                "filter_revision": rev,
+            }
+        },
+        {},
+        expires_at=now[0] + 600,
+    )
+    now[0] += 5
+    projection.apply(
+        {},
+        {key: _ado_snapshot(4242, pr_state="closed", merged=True)},
+        expires_at=now[0] + 600,
+    )
+
+    cfg: dict[str, Any] = {
+        "target": "spo-core",
+        "reviewer": REVIEWER_UUID,
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "expected_repo": SPACED_REPO,
+    }
+    task: dict[str, Any] = {
+        "task_id": "t-ado-merged",
+        "payload_ref": f"exampleorg.visualstudio.com/{SPACED_REPO}#4242",
+        "payload_inline": (
+            '{"reviewer_loop":{"pr_number":4242,"repo":"SharePoint Online/SPO.Core",'
+            '"provider":"azure-devops","endpoint":"https://exampleorg.visualstudio.com",'
+            '"target_repo":"exampleorg.visualstudio.com/SharePoint Online/SPO.Core"}}'
+        ),
+    }
+
+    # Baseline: confirmed merged summary yields Confirm on task.submitted.
+    state_merged = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=now[0] + 600,
+    )
+    audit_merged = repository_audit(
+        state_merged, identity, "consumer-1", now=now[0], number=4242, activity=True,
+    )
+    ev_merged = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now[0]), pr_client=_FakeAuditClient(audit_merged),  # type: ignore[arg-type]
+    )
+    sub_merged = ev_merged.evaluate({"type": "task.submitted", "task": task})
+    assert len(sub_merged) == 1 and isinstance(sub_merged[0], Confirm)
+
+    # Finding 2 regression: failed refresh hint sets error="snapshot_unavailable" while retaining
+    # merged facts. Evaluator MUST hold as unknown / NoOp rather than abandoning as deselected!
+    now[0] += 5
+    projection.apply({}, {key: None}, expires_at=now[0] + 600)
+    state_err = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=now[0] + 600,
+    )
+    audit_err = repository_audit(
+        state_err, identity, "consumer-1", now=now[0], number=4242, activity=True,
+    )
+    assert audit_err["pull"]["error"] == "snapshot_unavailable"
+    assert audit_err["pull"]["facts"]["merged"] is True
+    assert audit_err["pull"]["member"] is False
+    err_client = _FakeAuditClient(audit_err)
+    retained_err = check_retained_tasks(
+        cfg, [{"snapshot": task}], clock=lambda: float(now[0]), pr_client=err_client,  # type: ignore[arg-type]
+    )
+    assert retained_err["t-ado-merged"]["verdict"] == "unknown"
+    assert "pr_audit_entry_errored" in retained_err["t-ado-merged"]["reason"]
+    ev_err = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now[0]), pr_client=err_client,  # type: ignore[arg-type]
+    )
+    rec_err = ev_err.evaluate({"type": "task.reconsider", "task": task})
+    assert isinstance(rec_err[0], RelevanceJudgment) and rec_err[0].verdict == "unknown"
+    sub_err = ev_err.evaluate({"type": "task.submitted", "task": task})
+    assert len(sub_err) == 1 and isinstance(sub_err[0], NoOp)
+
+    # Finding 1 regression: evict the confirmed merged tombstone via _evict_departed_tombstone().
+    # Audit now reports outcome="not_observed" on a complete filtered inventory; evaluator MUST
+    # treat absent rows as unknown / NoOp rather than abandoning a potentially merged task!
+    now[0] += 5
+    projection.apply(
+        {},
+        {key: _ado_snapshot(4242, pr_state="closed", merged=True)},
+        expires_at=now[0] + 600,
+    )
+
+    def _evict_merged(doc: dict[str, Any]) -> bool:
+        row = doc["repository_cache"]["repositories"][0]
+        return _evict_departed_tombstone(row, allow_deselected_open=True)
+
+    assert store._review_transaction(_evict_merged, expires_at=now[0] + 600, persist=True) is True
+    state_evicted = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=now[0] + 600,
+    )
+    audit_evicted = repository_audit(
+        state_evicted, identity, "consumer-1", now=now[0], number=4242, activity=True,
+    )
+    assert audit_evicted["inventory"]["outcome"] == "complete"
+    assert audit_evicted["inventory"]["filter_revision"] == rev
+    assert audit_evicted["pull"] == {"number": 4242, "outcome": "not_observed"}
+
+    evicted_client = _FakeAuditClient(audit_evicted)
+    retained_evicted = check_retained_tasks(
+        cfg, [{"snapshot": task}], clock=lambda: float(now[0]), pr_client=evicted_client,  # type: ignore[arg-type]
+    )
+    assert retained_evicted["t-ado-merged"]["verdict"] == "unknown"
+    assert "pr_audit_unobserved" in retained_evicted["t-ado-merged"]["reason"]
+    ev_evicted = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now[0]), pr_client=evicted_client,  # type: ignore[arg-type]
+    )
+    rec_evicted = ev_evicted.evaluate({"type": "task.reconsider", "task": task})
+    assert isinstance(rec_evicted[0], RelevanceJudgment) and rec_evicted[0].verdict == "unknown"
+    sub_evicted = ev_evicted.evaluate({"type": "task.submitted", "task": task})
+    assert len(sub_evicted) == 1 and isinstance(sub_evicted[0], NoOp)
 
 
 def test_pr_service_client_capabilities_parses_ado_identity_for_pinned_callers(

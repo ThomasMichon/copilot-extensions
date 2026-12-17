@@ -180,22 +180,6 @@ def _audit_pr_state(
     pull_doc = doc.get("pull")
     if isinstance(pull_doc, Mapping) and pull_doc.get("reconcile_pending") is True:
         raise PRServiceUnavailableError("pr_audit_reconcile_pending")
-    if (
-        has_filtered_inventory
-        and isinstance(pull_doc, Mapping)
-        and pull_doc.get("outcome") == "not_observed"
-    ):
-        state = _AuditPRState(
-            pr_state="deselected",
-            is_merged=False,
-            in_inventory=False,
-            head_sha="",
-            base_sha="",
-            observed_at=inv_observed_at,
-        )
-        cache[ref.pr_number] = (audit_identity, state)
-        _verify_task_identity(audit_identity, ref, scope)
-        return state
     if isinstance(pull_doc, Mapping) and pull_doc.get("outcome") not in (None, "observed"):
         raise PRServiceUnavailableError("pr_audit_unobserved")
     if (
@@ -203,16 +187,19 @@ def _audit_pr_state(
         and isinstance(pull_doc, Mapping)
         and pull_doc.get("member") is False
     ):
-        if pull_doc.get("reconcile_pending") is True:
-            raise PRServiceUnavailableError("pr_audit_reconcile_pending")
-        facts = pull_doc.get("facts")
-        head_sha = str(facts.get("head_sha") or "") if isinstance(facts, Mapping) else ""
-        base_sha = str(facts.get("base_sha") or "") if isinstance(facts, Mapping) else ""
-        try:
-            pr_state, is_merged, head_sha, base_sha, obs_at = validate_audit_pr(
-                pull_doc, now=now, max_age_seconds=max_age,
+        pr_state, is_merged, head_sha, base_sha, obs_at = validate_audit_pr(
+            pull_doc, now=now, max_age_seconds=max_age,
+        )
+        if is_merged or pr_state == "closed":
+            state = _AuditPRState(
+                pr_state=pr_state,
+                is_merged=is_merged,
+                in_inventory=False,
+                head_sha=head_sha,
+                base_sha=base_sha,
+                observed_at=obs_at,
             )
-        except PRServiceUnavailableError:
+        else:
             state = _AuditPRState(
                 pr_state="deselected",
                 is_merged=False,
@@ -221,25 +208,6 @@ def _audit_pr_state(
                 base_sha=base_sha,
                 observed_at=inv_observed_at,
             )
-        else:
-            if is_merged or pr_state == "closed":
-                state = _AuditPRState(
-                    pr_state=pr_state,
-                    is_merged=is_merged,
-                    in_inventory=False,
-                    head_sha=head_sha,
-                    base_sha=base_sha,
-                    observed_at=obs_at,
-                )
-            else:
-                state = _AuditPRState(
-                    pr_state="deselected",
-                    is_merged=False,
-                    in_inventory=False,
-                    head_sha=head_sha,
-                    base_sha=base_sha,
-                    observed_at=inv_observed_at,
-                )
         cache[ref.pr_number] = (audit_identity, state)
         _verify_task_identity(audit_identity, ref, scope)
         return state

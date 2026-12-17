@@ -148,6 +148,19 @@ if args[:2] == ["pr-watch", "population"]:
 if args[:2] == ["pr-watch", "snapshot"]:
     repo = args[2]
     number = int(args[3])
+    scripted = settings.get("snapshot_sequence", {}).get(str(number))
+    if isinstance(scripted, list) and scripted:
+        counter_path = control.with_name(f"snap_counter_{number}.txt")
+        idx = int(counter_path.read_text(encoding="utf-8")) if counter_path.exists() else 0
+        counter_path.write_text(str(idx + 1), encoding="utf-8")
+        step = scripted[min(idx, len(scripted) - 1)]
+        if step.get("fail"):
+            sys.exit(1)
+        pr_state = step.get("pr_state", "open")
+        merged = step.get("merged", False)
+    else:
+        pr_state = settings.get("pr_state", "open")
+        merged = settings.get("merged", False)
     doc = {
         "schema": "agent-worktrees.pr-snapshot",
         "version": 1,
@@ -155,8 +168,8 @@ if args[:2] == ["pr-watch", "snapshot"]:
         "api_base": "https://dev.azure.com/example",
         "repo": repo,
         "pr": number,
-        "pr_state": settings.get("pr_state", "open"),
-        "merged": settings.get("merged", False),
+        "pr_state": pr_state,
+        "merged": merged,
         "head_sha": f"{number:040x}",
         "base_ref": "main",
         "base_sha": "b" * 40,
@@ -1253,10 +1266,14 @@ def test_six_simultaneous_filtered_departures_reconcile_across_cycles_and_cooldo
                 "filter_revision": expr.revision,
             }
         },
-        {
-            **{(identity.key, identity.repo, n): _snapshot(identity, n) for n in old_batch_a},
-            **{(identity.key, identity.repo, n): _snapshot(identity, n) for n in [*old_batch_b, *six]},
-        },
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in [*old_batch_b, *six]},
+        expires_at=int(now[0]) + 600,
+    )
+    # Post-scan reconciliation of departed old_batch_a.
+    now[0] += 5
+    observer.repositories.apply(
+        {},
+        {(identity.key, identity.repo, n): _snapshot(identity, n) for n in old_batch_a},
         expires_at=int(now[0]) + 600,
     )
     # Depart old_batch_b and confirm their post-departure open snapshots so #1..#394 are all
@@ -1269,6 +1286,12 @@ def test_six_simultaneous_filtered_departures_reconcile_across_cycles_and_cooldo
                 "filter_revision": expr.revision,
             }
         },
+        {},
+        expires_at=int(now[0]) + 600,
+    )
+    now[0] += 5
+    observer.repositories.apply(
+        {},
         {(identity.key, identity.repo, n): _snapshot(identity, n) for n in old_batch_b},
         expires_at=int(now[0]) + 600,
     )
@@ -1595,4 +1618,130 @@ def test_filter_revision_invalidation_keeps_open_and_unknown_entries_reconcile_p
     )
     assert (identity.key, identity.repo, 10) not in planned_after
     assert (identity.key, identity.repo, 11) not in planned_after
+
+
+def test_pre_inventory_waiting_read_does_not_clear_reconcile_pending_or_suppress_merge_read(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests.repository_audit import audit as repository_audit
+    from agent_pull_requests.watch_replay import ConsumerScope
+
+    script, log, control = _make_native_script(tmp_path)
+    identity, binding = _binding(tmp_path, script, log, control)
+    now = [1_797_418_800.0]
+    store = ReplayStore(
+        tmp_path / "store-waiting-race",
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    observer = ReplayObserver(store, bindings=(binding,))
+    assert isinstance(observer.repositories, RepositoryProjection)
+
+    # Cycle 1: Complete scan admits PR #42 and PR #43 as open active members.
+    control.write_text(
+        json.dumps({
+            "outcome": "complete",
+            "pulls": [_pull_fact(42, "match"), _pull_fact(43, "match")],
+            "pr_state": "open",
+            "merged": False,
+        }),
+        encoding="utf-8",
+    )
+    observer.cycle(expires_at=int(now[0]) + 600)
+    assert observer.repositories.members(expires_at=int(now[0]) + 600) == frozenset({
+        (identity.key, identity.repo, 42),
+        (identity.key, identity.repo, 43),
+    })
+
+    # Register waiting replay consumers for PR #42 and PR #43 so _observe() executes
+    # pre-inventory waiting reads for both BEFORE population discovery.
+    wait_scope = ConsumerScope("consumer-wait", identity.key, identity.repo)
+    for num in (42, 43):
+        store.execute(
+            wait_scope,
+            "register",
+            {
+                "request_id": f"wait-{num}",
+                "issued_at": now[0],
+                "number": num,
+                "until": ("merged",),
+            },
+            expires_at=int(now[0]) + 600,
+        )
+
+    # Cycle 2: Both PR #42 and PR #43 return open during pre-inventory waiting reads, then both
+    # merge BEFORE population discovery (pulls=[]). Post-scan reconciliation MUST NOT be cleared
+    # by the pre-scan waiting reads and MUST NOT be suppressed by `seen`:
+    # - PR #42's post-scan read succeeds and records merged=True (clearing reconcile_pending).
+    # - PR #43's post-scan read fails, so PR #43 stays reconcile_pending=True and stays in plans().
+    log.write_text("", encoding="utf-8")
+    now[0] += 10
+    control.write_text(
+        json.dumps({
+            "outcome": "complete",
+            "pulls": [],
+            "snapshot_sequence": {
+                "42": [
+                    {"pr_state": "open", "merged": False},
+                    {"pr_state": "closed", "merged": True},
+                ],
+                "43": [
+                    {"pr_state": "open", "merged": False},
+                    {"fail": True},
+                    {"pr_state": "closed", "merged": True},
+                ],
+            },
+        }),
+        encoding="utf-8",
+    )
+    observer.cycle(expires_at=int(now[0]) + 600)
+
+    calls_c2 = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
+    pop_idx = next(
+        i for i, c in enumerate(calls_c2)
+        if c[:2] == ["pr-watch", "population"] and "--contract" not in c
+    )
+    pre_snaps = {int(c[3]) for c in calls_c2[:pop_idx] if c[:2] == ["pr-watch", "snapshot"]}
+    post_snaps = {int(c[3]) for c in calls_c2[pop_idx + 1:] if c[:2] == ["pr-watch", "snapshot"]}
+    assert pre_snaps == {42, 43}
+    assert post_snaps == {42, 43}
+
+    state_c2 = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=int(now[0]) + 600,
+    )
+    audit42 = repository_audit(
+        state_c2, identity, "consumer-1", now=int(now[0]), number=42, activity=True,
+    )["pull"]
+    assert audit42["member"] is False
+    assert audit42["facts"]["merged"] is True
+    assert audit42.get("reconcile_pending") is None
+
+    audit43 = repository_audit(
+        state_c2, identity, "consumer-1", now=int(now[0]), number=43, activity=True,
+    )["pull"]
+    assert audit43["member"] is False
+    assert audit43["reconcile_pending"] is True
+    planned_after_c2 = observer.repositories.plans(
+        {identity.key: {"outcome": "complete", "numbers": []}},
+        expires_at=int(now[0]) + 600,
+    )
+    assert (identity.key, identity.repo, 42) not in planned_after_c2
+    assert (identity.key, identity.repo, 43) in planned_after_c2
+
+    # Cycle 3: PR #43's follow-up post-scan read succeeds and confirms merged=True.
+    now[0] += 10
+    observer.cycle(expires_at=int(now[0]) + 600)
+    state_c3 = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=int(now[0]) + 600,
+    )
+    audit43_c3 = repository_audit(
+        state_c3, identity, "consumer-1", now=int(now[0]), number=43, activity=True,
+    )["pull"]
+    assert audit43_c3["facts"]["merged"] is True
+    assert audit43_c3.get("reconcile_pending") is None
+
 
