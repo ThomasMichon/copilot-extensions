@@ -40,8 +40,12 @@ class ReadSession:
         from . import config
 
         if not self.initialized:
-            # A pinned bootstrap names a vault, not an unrelated configuration owner.
-            if config.PINNED_CONTEXT_ENV not in os.environ or configuration_root() is not None:
+            # A pinned bootstrap or repository-independent/explicit-vault call
+            # must not treat ambient CWD as an explicit repository configuration root.
+            if (
+                not config._bypass_ambient_cwd(None)
+                and (config.PINNED_CONTEXT_ENV not in os.environ or configuration_root() is not None)
+            ):
                 try:
                     root, native_default = config.configuration_selection(strict=True)
                     self.selection = WarmSelection(root or os.getcwd(), native_default)

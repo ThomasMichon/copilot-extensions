@@ -268,6 +268,17 @@ def test_repository_independent_uses_default_vault_and_fails_closed_when_ambiguo
     assert ctx.sources["vault"] == "global"
     assert ctx.group is None
 
+    # ReadSession.activate() (used by has/list/search/show and MutationSession add/remove)
+    # must NOT bind ambient repo-a CWD as configuration_root when repo-independent or --vault is set.
+    from agent_vault.read_client import ReadSession
+
+    session = ReadSession()
+    with session.activate():
+        assert session.context is not None
+        assert session.context.vault_name == "beta"
+        assert session.context.group is None
+        assert invocation.configuration_root() is None
+
 
 def test_review_regressions_non_strict_unknown_vault_group_ownership_colons_rootless_and_json_envelope(
     multi_repo_env: SimpleNamespace,
