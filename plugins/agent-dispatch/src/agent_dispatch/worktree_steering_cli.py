@@ -45,9 +45,28 @@ def _emit_dry_run(
     )
 
 
+def _resolve_machine(args: argparse.Namespace) -> str | None:
+    explicit = (getattr(args, "machine", None) or "").strip()
+    if explicit:
+        return explicit
+    from . import identity
+
+    resolved = identity.resolve_machine()
+    if resolved and resolved.strip():
+        return resolved.strip()
+    print(
+        "agent-dispatch: could not resolve machine identity; pass --machine <name>",
+        file=sys.stderr,
+    )
+    return None
+
+
 def _cmd_worktree_steer_post(args: argparse.Namespace) -> int:
     from . import steering
 
+    machine = _resolve_machine(args)
+    if machine is None:
+        return 2
     try:
         fields = steering.parse_request_input(getattr(args, "request_input", None))
     except steering.SteeringError as exc:
@@ -68,7 +87,7 @@ def _cmd_worktree_steer_post(args: argparse.Namespace) -> int:
             "worktree-steer post",
             args.worktree_id,
             args.repo,
-            args.machine or "",
+            machine,
             {
                 "card": card,
                 "posture": args.posture,
@@ -84,9 +103,9 @@ def _cmd_worktree_steer_post(args: argparse.Namespace) -> int:
                 c.post_worktree_steer(
                     args.worktree_id,
                     repo=args.repo,
+                    machine=machine,
                     card=card,
                     posture=args.posture,
-                    machine=args.machine or "",
                     task_id=args.task_id,
                     sender=args.sender or "",
                     supersede=bool(args.supersede),
@@ -112,13 +131,16 @@ def _cmd_worktree_steer_list(args: argparse.Namespace) -> int:
 
 
 def _cmd_worktree_steer_show(args: argparse.Namespace) -> int:
+    machine = _resolve_machine(args)
+    if machine is None:
+        return 2
     with _core()._client(args) as c:
         return int(
             _core()._emit(
                 c.get_worktree_steer(
                     args.worktree_id,
                     repo=args.repo,
-                    machine=args.machine or "",
+                    machine=machine,
                     steer_id=args.steer_id,
                 )
             )
@@ -126,6 +148,9 @@ def _cmd_worktree_steer_show(args: argparse.Namespace) -> int:
 
 
 def _cmd_worktree_steer_draft_save(args: argparse.Namespace) -> int:
+    machine = _resolve_machine(args)
+    if machine is None:
+        return 2
     fields = _parse_kv_fields(args.field)
     if fields is None:
         return 2
@@ -134,7 +159,7 @@ def _cmd_worktree_steer_draft_save(args: argparse.Namespace) -> int:
             "worktree-steer draft-save",
             args.worktree_id,
             args.repo,
-            args.machine or "",
+            machine,
             {
                 "fields": fields,
                 "expected_revision": args.expected_revision,
@@ -147,22 +172,25 @@ def _cmd_worktree_steer_draft_save(args: argparse.Namespace) -> int:
                 c.save_worktree_steer_draft(
                     args.worktree_id,
                     repo=args.repo,
+                    machine=machine,
                     fields=fields,
                     expected_revision=args.expected_revision,
                     expected_draft_revision=args.expected_draft_revision,
-                    machine=args.machine or "",
                 )
             )
         )
 
 
 def _cmd_worktree_steer_draft_clear(args: argparse.Namespace) -> int:
+    machine = _resolve_machine(args)
+    if machine is None:
+        return 2
     if getattr(args, "dry_run", False):
         return _emit_dry_run(
             "worktree-steer draft-clear",
             args.worktree_id,
             args.repo,
-            args.machine or "",
+            machine,
             {
                 "expected_revision": args.expected_revision,
                 "expected_draft_revision": args.expected_draft_revision,
@@ -174,15 +202,18 @@ def _cmd_worktree_steer_draft_clear(args: argparse.Namespace) -> int:
                 c.clear_worktree_steer_draft(
                     args.worktree_id,
                     repo=args.repo,
+                    machine=machine,
                     expected_revision=args.expected_revision,
                     expected_draft_revision=args.expected_draft_revision,
-                    machine=args.machine or "",
                 )
             )
         )
 
 
 def _cmd_worktree_steer_submit(args: argparse.Namespace) -> int:
+    machine = _resolve_machine(args)
+    if machine is None:
+        return 2
     fields = _parse_kv_fields(args.field)
     if fields is None:
         return 2
@@ -191,7 +222,7 @@ def _cmd_worktree_steer_submit(args: argparse.Namespace) -> int:
             "worktree-steer submit",
             args.worktree_id,
             args.repo,
-            args.machine or "",
+            machine,
             {
                 "fields": fields,
                 "expected_revision": args.expected_revision,
@@ -206,9 +237,9 @@ def _cmd_worktree_steer_submit(args: argparse.Namespace) -> int:
                 c.submit_worktree_steer(
                     args.worktree_id,
                     repo=args.repo,
+                    machine=machine,
                     fields=fields,
                     expected_revision=args.expected_revision,
-                    machine=args.machine or "",
                     sender=args.sender or "",
                     request_id=args.request_id,
                     wake=bool(args.wake),
@@ -218,12 +249,15 @@ def _cmd_worktree_steer_submit(args: argparse.Namespace) -> int:
 
 
 def _cmd_worktree_steer_take(args: argparse.Namespace) -> int:
+    machine = _resolve_machine(args)
+    if machine is None:
+        return 2
     if getattr(args, "dry_run", False):
         return _emit_dry_run(
             "worktree-steer take",
             args.worktree_id,
             args.repo,
-            args.machine or "",
+            machine,
             {
                 "consumer": args.consumer or "",
                 "request_id": args.request_id,
@@ -235,7 +269,7 @@ def _cmd_worktree_steer_take(args: argparse.Namespace) -> int:
                 c.take_worktree_steer(
                     args.worktree_id,
                     repo=args.repo,
-                    machine=args.machine or "",
+                    machine=machine,
                     consumer=args.consumer or "",
                     request_id=args.request_id,
                 )
@@ -244,12 +278,15 @@ def _cmd_worktree_steer_take(args: argparse.Namespace) -> int:
 
 
 def _cmd_worktree_steer_withdraw(args: argparse.Namespace) -> int:
+    machine = _resolve_machine(args)
+    if machine is None:
+        return 2
     if getattr(args, "dry_run", False):
         return _emit_dry_run(
             "worktree-steer withdraw",
             args.worktree_id,
             args.repo,
-            args.machine or "",
+            machine,
             {
                 "expected_revision": args.expected_revision,
                 "reason": args.reason or "",
@@ -262,8 +299,8 @@ def _cmd_worktree_steer_withdraw(args: argparse.Namespace) -> int:
                 c.withdraw_worktree_steer(
                     args.worktree_id,
                     repo=args.repo,
+                    machine=machine,
                     expected_revision=args.expected_revision,
-                    machine=args.machine or "",
                     reason=args.reason or "",
                     request_id=args.request_id,
                 )

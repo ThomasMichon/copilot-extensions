@@ -40,11 +40,15 @@ def test_worktree_steer_cardinality_postures_drafts_cas_and_idempotency(tmp_path
 
     # Invalid posture rejected
     with pytest.raises(TaskError, match="invalid posture"):
-        queue.post_worktree_steer("wt-alpha", repo=repo, card=card, posture="unknown")
+        queue.post_worktree_steer(
+            "wt-alpha", repo=repo, machine="host-a", card=card, posture="unknown"
+        )
 
-    # Missing repo rejected
+    # Missing repo or machine rejected
     with pytest.raises(TaskError, match="repo"):
-        queue.post_worktree_steer("wt-alpha", repo="", card=card)
+        queue.post_worktree_steer("wt-alpha", repo="", machine="host-a", card=card)
+    with pytest.raises(TaskError, match="machine"):
+        queue.post_worktree_steer("wt-alpha", repo=repo, machine="", card=card)
 
     # Post active card with suspended_idle posture
     posted = queue.post_worktree_steer(
@@ -260,7 +264,7 @@ def test_worktree_steer_coordinator_http_client_and_events(tmp_path: Path) -> No
         assert (
             tc.get(
                 "/worktree-steers/missing-wt",
-                params={"repo": "github.com/AcmeOrg/DemoRepo"},
+                params={"repo": "github.com/AcmeOrg/DemoRepo", "machine": "host-1"},
                 headers=auth_headers,
             ).status_code
             == 404
@@ -670,7 +674,7 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
 
     with DispatchClient("http://old-coord", transport=_OldCoordinatorTransport()) as old_client:
         with pytest.raises(DispatchUpgradeRequired, match="worktree_steering"):
-            old_client.post_worktree_steer("wt-old", repo=repo, card=card)
+            old_client.post_worktree_steer("wt-old", repo=repo, machine="m1", card=card)
         with pytest.raises(DispatchUpgradeRequired, match="worktree_steering"):
             old_client.list_worktree_steers()
     assert seen_paths == ["/health", "/health"]
@@ -680,6 +684,9 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
         raise AssertionError("dry-run must not open a client or autostart a coordinator")
 
     monkeypatch.setattr(cli_main, "_client", _forbid_client)
+    from agent_dispatch import identity
+
+    monkeypatch.setattr(identity, "resolve_machine", lambda: "dry-host")
     dry_run_invocations = [
         [
             "worktree-steer", "post", "wt-dry", "--repo", repo, "--title", "Dry",
@@ -710,6 +717,7 @@ def test_worktree_steer_idempotent_post_take_wake_status_list_all_upgrade_and_dr
         assert preview["dry_run"] is True
         assert preview["worktree_id"] == "wt-dry"
         assert preview["repo"] == repo
+        assert preview["machine"] == "dry-host"
 
 
 def test_worktree_steer_project_isolation_and_withdrawal_retry_fencing(tmp_path: Path) -> None:
@@ -807,4 +815,78 @@ def test_worktree_steer_project_isolation_and_withdrawal_retry_fencing(tmp_path:
         )
     active_b3_after = store.get_worktree_steer("wt-shared-1234", repo=repo_b, machine="host-1")
     assert active_b3_after is not None and active_b3_after["status"] == "awaiting_steer"
+
+
+def test_worktree_steer_cli_resolves_machine_identity_for_two_hosts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_dispatch import identity
+
+    queue = TaskQueue(tmp_path / "tasks.db")
+    app = create_app(queue)
+    repo = "github.com/AcmeOrg/DemoRepo"
+
+    with TestClient(app) as tc:
+        class _HostTransport(httpx.BaseTransport):
+            def handle_request(self, request: httpx.Request) -> httpx.Response:
+                r = tc.request(
+                    request.method,
+                    str(request.url.copy_with(scheme="", netloc=b"")),
+                    headers=dict(request.headers),
+                    content=request.content,
+                )
+                return httpx.Response(
+                    status_code=r.status_code,
+                    headers=dict(r.headers),
+                    content=r.content,
+                    request=request,
+                )
+
+        monkeypatch.setattr(
+            cli_main,
+            "_client",
+            lambda _args: DispatchClient("http://testserver", transport=_HostTransport()),
+        )
+
+        # Unresolvable machine fails closed with exit 2 when --machine is omitted
+        monkeypatch.setattr(identity, "resolve_machine", lambda: None)
+        rc_fail = cli_main.main(
+            ["worktree-steer", "post", "wt-same", "--repo", repo, "--title", "Fail closed"]
+        )
+        assert rc_fail == 2
+        assert "resolve machine identity" in capsys.readouterr().err
+
+        # Host alpha posts without --machine -> isolated to host-alpha
+        monkeypatch.setattr(identity, "resolve_machine", lambda: "host-alpha")
+        rc1 = cli_main.main(
+            ["worktree-steer", "post", "wt-same", "--repo", repo, "--title", "Alpha card"]
+        )
+        assert rc1 == 0
+        c_alpha = json.loads(capsys.readouterr().out)
+        assert c_alpha["machine"] == "host-alpha"
+
+        # Host beta posts with --supersede without --machine -> isolated to host-beta;
+        # host-alpha's active card is NOT superseded
+        monkeypatch.setattr(identity, "resolve_machine", lambda: "host-beta")
+        rc2 = cli_main.main(
+            [
+                "worktree-steer", "post", "wt-same", "--repo", repo,
+                "--title", "Beta card", "--supersede",
+            ]
+        )
+        assert rc2 == 0
+        c_beta = json.loads(capsys.readouterr().out)
+        assert c_beta["machine"] == "host-beta"
+        assert c_beta["id"] != c_alpha["id"]
+
+        # Verify host-alpha's card is still awaiting_steer
+        monkeypatch.setattr(identity, "resolve_machine", lambda: "host-alpha")
+        rc_show = cli_main.main(["worktree-steer", "show", "wt-same", "--repo", repo])
+        assert rc_show == 0
+        shown_alpha = json.loads(capsys.readouterr().out)
+        assert shown_alpha["id"] == c_alpha["id"]
+        assert shown_alpha["status"] == "awaiting_steer"
+
 

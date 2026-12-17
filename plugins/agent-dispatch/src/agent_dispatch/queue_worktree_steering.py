@@ -160,8 +160,8 @@ def _clean_worktree_id(raw: str) -> str:
 
 def _clean_machine(raw: str | None) -> str:
     val = (raw or "").strip()
-    if len(val) > _MAX_MACHINE or any(ord(ch) < 32 for ch in val):
-        raise TaskError("machine must be bounded text without control characters")
+    if not val or len(val) > _MAX_MACHINE or any(ord(ch) < 32 for ch in val):
+        raise TaskError("machine is required and must be bounded non-empty text")
     return val
 
 
@@ -359,9 +359,9 @@ class WorktreeSteerStore:
         worktree_id: str,
         *,
         repo: str,
+        machine: str,
         card: dict[str, Any],
         posture: str = "suspended_idle",
-        machine: str = "",
         task_id: str | None = None,
         sender: str = "",
         supersede: bool = False,
@@ -475,7 +475,7 @@ class WorktreeSteerStore:
         worktree_id: str,
         *,
         repo: str,
-        machine: str = "",
+        machine: str,
         steer_id: str | None = None,
     ) -> dict[str, Any] | None:
         """Return the active (or latest, or exact ``steer_id``) card for a project worktree."""
@@ -561,10 +561,10 @@ class WorktreeSteerStore:
         worktree_id: str,
         *,
         repo: str,
+        machine: str,
         fields: dict[str, Any],
         expected_revision: str,
         expected_draft_revision: int,
-        machine: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         """Save an operator's in-progress draft fenced by both revisions."""
@@ -613,9 +613,9 @@ class WorktreeSteerStore:
         worktree_id: str,
         *,
         repo: str,
+        machine: str,
         expected_revision: str,
         expected_draft_revision: int,
-        machine: str = "",
         now: float | None = None,
     ) -> dict[str, Any]:
         """Clear a saved operator draft fenced by both revisions."""
@@ -664,9 +664,9 @@ class WorktreeSteerStore:
         worktree_id: str,
         *,
         repo: str,
+        machine: str,
         fields: dict[str, Any],
         expected_revision: str,
-        machine: str = "",
         sender: str = "",
         request_id: str | None = None,
         wake: bool = True,
@@ -750,7 +750,7 @@ class WorktreeSteerStore:
         worktree_id: str,
         *,
         repo: str,
-        machine: str = "",
+        machine: str,
         consumer: str = "",
         request_id: str | None = None,
         now: float | None = None,
@@ -818,8 +818,8 @@ class WorktreeSteerStore:
         worktree_id: str,
         *,
         repo: str,
+        machine: str,
         expected_revision: str,
-        machine: str = "",
         reason: str = "",
         request_id: str | None = None,
         now: float | None = None,

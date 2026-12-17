@@ -59,14 +59,12 @@ class WorktreeSteeringClientMixin:
         worktree_id: str,
         *,
         repo: str,
-        machine: str = "",
+        machine: str,
         steer_id: str | None = None,
     ) -> dict[str, Any]:
         self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
-        params: dict[str, Any] = {"repo": repo}
-        if machine:
-            params["machine"] = machine
+        params: dict[str, Any] = {"repo": repo, "machine": machine}
         if steer_id:
             params["steer_id"] = steer_id
         return cast(
@@ -79,9 +77,9 @@ class WorktreeSteeringClientMixin:
         worktree_id: str,
         *,
         repo: str,
+        machine: str,
         card: dict[str, Any],
         posture: str = "suspended_idle",
-        machine: str = "",
         task_id: str | None = None,
         sender: str = "",
         supersede: bool = False,
@@ -111,10 +109,10 @@ class WorktreeSteeringClientMixin:
         worktree_id: str,
         *,
         repo: str,
+        machine: str,
         fields: dict[str, Any],
         expected_revision: str,
         expected_draft_revision: int,
-        machine: str = "",
     ) -> dict[str, Any]:
         self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
@@ -139,9 +137,9 @@ class WorktreeSteeringClientMixin:
         worktree_id: str,
         *,
         repo: str,
+        machine: str,
         expected_revision: str,
         expected_draft_revision: int,
-        machine: str = "",
     ) -> dict[str, Any]:
         self._require_worktree_steering()
         encoded = urllib.parse.quote(worktree_id, safe="")
@@ -165,9 +163,9 @@ class WorktreeSteeringClientMixin:
         worktree_id: str,
         *,
         repo: str,
+        machine: str,
         fields: dict[str, Any],
         expected_revision: str,
-        machine: str = "",
         sender: str = "",
         request_id: str | None = None,
         wake: bool = True,
@@ -196,7 +194,7 @@ class WorktreeSteeringClientMixin:
         worktree_id: str,
         *,
         repo: str,
-        machine: str = "",
+        machine: str,
         consumer: str = "",
         request_id: str | None = None,
     ) -> dict[str, Any]:
@@ -220,8 +218,8 @@ class WorktreeSteeringClientMixin:
         worktree_id: str,
         *,
         repo: str,
+        machine: str,
         expected_revision: str,
-        machine: str = "",
         reason: str = "",
         request_id: str | None = None,
     ) -> dict[str, Any]:

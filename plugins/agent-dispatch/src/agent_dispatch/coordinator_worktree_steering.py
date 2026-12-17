@@ -17,9 +17,9 @@ class PostWorktreeSteerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repo: str
+    machine: str
     card: dict[str, Any]
     posture: str = "suspended_idle"
-    machine: str = ""
     task_id: str | None = None
     sender: str = ""
     supersede: bool = False
@@ -30,28 +30,28 @@ class WorktreeSteerDraftBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repo: str
+    machine: str
     fields: dict[str, Any] = Field(default_factory=dict)
     expected_revision: str
     expected_draft_revision: int
-    machine: str = ""
 
 
 class ClearWorktreeSteerDraftBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repo: str
+    machine: str
     expected_revision: str
     expected_draft_revision: int
-    machine: str = ""
 
 
 class SubmitWorktreeSteerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repo: str
+    machine: str
     fields: dict[str, Any] = Field(default_factory=dict)
     expected_revision: str
-    machine: str = ""
     sender: str = ""
     request_id: str | None = None
     wake: bool = True
@@ -61,7 +61,7 @@ class TakeWorktreeSteerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repo: str
-    machine: str = ""
+    machine: str
     consumer: str = ""
     request_id: str | None = None
 
@@ -70,8 +70,8 @@ class WithdrawWorktreeSteerBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     repo: str
+    machine: str
     expected_revision: str
-    machine: str = ""
     reason: str = ""
     request_id: str | None = None
 
@@ -137,7 +137,7 @@ def register_worktree_steering_routes(
     def get_worktree_steer(
         worktree_id: str,
         repo: str,
-        machine: str = "",
+        machine: str,
         steer_id: str | None = None,
     ) -> dict[str, Any]:
         try:
