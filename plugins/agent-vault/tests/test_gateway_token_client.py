@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-import builtins
 import datetime
 import hashlib
+import importlib
 import importlib.util
 import json
 import os
@@ -348,7 +348,8 @@ def test_unattested_expiry_fails_closed_unless_explicitly_opted_in(tmp_path: Pat
         assert cred.expires_at == int(now) + 120
 
         # Out-of-bounds unattested_ttl_seconds is rejected.
-        for bad_ttl in (0, 301, True):
+        bad_ttls: list[Any] = [0, 301, True]
+        for bad_ttl in bad_ttls:
             with pytest.raises(GatewayTokenClientError, match="invalid-unattested-ttl-seconds"):
                 fetch_gateway_forge_credential(
                     gateway_origin="https://example-gateway:8787",
@@ -363,7 +364,7 @@ def test_unattested_expiry_fails_closed_unless_explicitly_opted_in(tmp_path: Pat
                     token_file=str(token_file),
                     resource=EXAMPLE_RESOURCE,
                     tenant=EXAMPLE_TENANT,
-                    unattested_ttl_seconds=bad_ttl,  # type: ignore[arg-type]
+                    unattested_ttl_seconds=bad_ttl,
                     now=now,
                 )
 
@@ -497,7 +498,7 @@ def test_response_scope_verification_enforces_binding_and_host(tmp_path: Path) -
                 now=now,
             )
 
-        # api.github.com <-> github.com is rejected for non-github (generic) provider.
+        # api.github.com <-> github.com is rejected for non-github (gitea) provider.
         payload_box[0]["host"] = "github.com"
         with pytest.raises(GatewayTokenClientError, match="host-mismatch"):
             fetch_gateway_forge_credential(
@@ -507,7 +508,7 @@ def test_response_scope_verification_enforces_binding_and_host(tmp_path: Path) -
                 auth_mode="entra-pumped-token",
                 binding="expected-binding",
                 sources={"example-linux1": CAPABILITY_A},
-                provider="generic",
+                provider="gitea",
                 api_base="https://api.github.com",
                 repository="example-org/example-repo",
                 token_file=str(token_file),
@@ -516,24 +517,144 @@ def test_response_scope_verification_enforces_binding_and_host(tmp_path: Path) -
                 now=now,
             )
 
-        # Exact visualstudio.com host passes for azure-devops, mismatched host fails.
-        payload_box[0]["host"] = "example.visualstudio.com"
-        ok = fetch_gateway_forge_credential(
+        # Uncanonical provider ("generic") is refused.
+        with pytest.raises(GatewayTokenClientError, match="invalid-provider"):
+            fetch_gateway_forge_credential(
+                gateway_origin="https://example-gateway:8787",
+                gateway_ca=str(ca_pem),
+                conduit_file=str(conduit_file),
+                auth_mode="entra-pumped-token",
+                binding="expected-binding",
+                sources={"example-linux1": CAPABILITY_A},
+                provider="generic",
+                api_base="https://gitea.example.test",
+                repository="example-org/example-repo",
+                token_file=str(token_file),
+                resource=EXAMPLE_RESOURCE,
+                tenant=EXAMPLE_TENANT,
+                now=now,
+            )
+
+        # Missing host (even when account is also absent) fails closed unconditionally.
+        payload_box[0] = {
+            "fetch_contract": NORMAL_FETCH_CONTRACT,
+            "state": "fetched",
+            "token": "synthetic-tok-no-host",
+            "token_expires_at": int(now) + 600,
+            "binding": "expected-binding",
+        }
+        with pytest.raises(GatewayTokenClientError, match="invalid-response-host"):
+            fetch_gateway_forge_credential(
+                gateway_origin="https://example-gateway:8787",
+                gateway_ca=str(ca_pem),
+                conduit_file=str(conduit_file),
+                auth_mode="entra-pumped-token",
+                binding="expected-binding",
+                sources={"example-linux1": CAPABILITY_A},
+                provider="github",
+                api_base="https://api.github.com",
+                repository="example-org/example-repo",
+                token_file=str(token_file),
+                resource=EXAMPLE_RESOURCE,
+                tenant=EXAMPLE_TENANT,
+                now=now,
+            )
+
+        # Bounded GitHub Enterprise Cloud .ghe.com <-> api.<sub.ghe.com> mapping.
+        payload_box[0] = {
+            "fetch_contract": NORMAL_FETCH_CONTRACT,
+            "state": "fetched",
+            "token": "synthetic-tok-ghe",
+            "token_expires_at": int(now) + 600,
+            "binding": "expected-binding",
+            "account": "example-user",
+            "host": "example.ghe.com",
+        }
+        ghe_cred = fetch_gateway_forge_credential(
             gateway_origin="https://example-gateway:8787",
             gateway_ca=str(ca_pem),
             conduit_file=str(conduit_file),
             auth_mode="entra-pumped-token",
             binding="expected-binding",
             sources={"example-linux1": CAPABILITY_A},
-            provider="azure-devops",
-            api_base="https://example.visualstudio.com/example-project",
-            repository="example-project/example-repo",
+            provider="github",
+            api_base="https://api.example.ghe.com",
+            repository="example-org/example-repo",
             token_file=str(token_file),
             resource=EXAMPLE_RESOURCE,
             tenant=EXAMPLE_TENANT,
             now=now,
         )
-        assert ok.token == "synthetic-tok-2"
+        assert ghe_cred.token == "synthetic-tok-ghe"
+
+        # Cross-tenant or multi-label .ghe.com mismatch is rejected.
+        for bad_ghe_host in ("other.ghe.com", "a.b.ghe.com"):
+            payload_box[0]["host"] = bad_ghe_host
+            with pytest.raises(GatewayTokenClientError, match="host-mismatch"):
+                fetch_gateway_forge_credential(
+                    gateway_origin="https://example-gateway:8787",
+                    gateway_ca=str(ca_pem),
+                    conduit_file=str(conduit_file),
+                    auth_mode="entra-pumped-token",
+                    binding="expected-binding",
+                    sources={"example-linux1": CAPABILITY_A},
+                    provider="github",
+                    api_base="https://api.example.ghe.com",
+                    repository="example-org/example-repo",
+                    token_file=str(token_file),
+                    resource=EXAMPLE_RESOURCE,
+                    tenant=EXAMPLE_TENANT,
+                    now=now,
+                )
+
+        # Canonical ForgeScope consumer-compatibility check across github, gitea, azure-devops.
+        gateway_contract = importlib.import_module("fleet_manager.gateway_contract")
+        for prov, api_base, host, auth_scheme in (
+            ("github", "https://api.github.com", "github.com", "bearer"),
+            ("gitea", "https://gitea.example.test", "gitea.example.test", "bearer"),
+            (
+                "azure-devops",
+                "https://example.visualstudio.com/example-project",
+                "example.visualstudio.com",
+                "bearer",
+            ),
+            (
+                "azure-devops",
+                "https://dev.azure.com/example-org",
+                "dev.azure.com",
+                "basic",
+            ),
+        ):
+            payload_box[0] = {
+                "fetch_contract": NORMAL_FETCH_CONTRACT,
+                "state": "fetched",
+                "token": f"synthetic-tok-{prov}-{auth_scheme}",
+                "token_expires_at": int(now) + 600,
+                "binding": "expected-binding",
+                "account": "example-user",
+                "host": host,
+            }
+            issued = fetch_gateway_forge_credential(
+                gateway_origin="https://example-gateway:8787",
+                gateway_ca=str(ca_pem),
+                conduit_file=str(conduit_file),
+                auth_mode="entra-pumped-token",
+                binding="expected-binding",
+                sources={"example-linux1": CAPABILITY_A},
+                provider=prov,
+                api_base=api_base,
+                repository="example-project/example-repo",
+                authentication=auth_scheme,
+                token_file=str(token_file),
+                resource=EXAMPLE_RESOURCE,
+                tenant=EXAMPLE_TENANT,
+                now=now,
+            )
+            doc = issued.to_dict()
+            scope = gateway_contract.ForgeScope.load(doc["forge"])
+            assert scope.provider == prov
+            assert scope.api_base == api_base
+            assert scope.authentication == auth_scheme
 
         payload_box[0]["host"] = "other.visualstudio.com"
         with pytest.raises(GatewayTokenClientError, match="host-mismatch"):
@@ -555,15 +676,9 @@ def test_response_scope_verification_enforces_binding_and_host(tmp_path: Path) -
 
 
 def test_machine_proof_flow_verifies_against_machine_identity_verifier(tmp_path: Path) -> None:
-    from fleet_manager.machine_identity import (
-        PROFILE as MACHINE_PROFILE,
-    )
-    from fleet_manager.machine_identity import (
-        MachineBinding,
-        MachineIdentityVerifier,
-    )
-    from fleet_manager.planning import canonical
-    from joserfc.jwk import ECKey
+    machine_identity = importlib.import_module("fleet_manager.machine_identity")
+    planning = importlib.import_module("fleet_manager.planning")
+    jwk_mod = importlib.import_module("joserfc.jwk")
 
     now = int(time.time())
     ca_pem, cert_pem, key_pem = _create_tls_bundle(tmp_path, "example-gateway")
@@ -579,11 +694,13 @@ def test_machine_proof_flow_verifies_against_machine_identity_verifier(tmp_path:
     if os.name == "posix":
         os.chmod(caller_pem, 0o600)
 
-    pub_jwk = canonical(ECKey.import_key(caller_key.public_key()).as_dict(private=False))
-    verifier = MachineIdentityVerifier(
+    pub_jwk = planning.canonical(
+        jwk_mod.ECKey.import_key(caller_key.public_key()).as_dict(private=False),
+    )
+    verifier = machine_identity.MachineIdentityVerifier(
         audience="example-gateway-audience",
         bindings=(
-            MachineBinding(
+            machine_identity.MachineBinding(
                 principal="example-container-1",
                 kind="caller",
                 resource="vault",
@@ -600,7 +717,7 @@ def test_machine_proof_flow_verifies_against_machine_identity_verifier(tmp_path:
         method: str, path: str, headers: dict[str, str], body: bytes,
     ) -> tuple[int, dict[str, Any]]:
         if method == "GET" and path == "/_fleet/machine-challenge":
-            return 200, {"nonce": nonce, "profile": MACHINE_PROFILE}
+            return 200, {"nonce": nonce, "profile": machine_identity.PROFILE}
         assert method == "POST" and path == "/vault/token-fetch"
         auth = headers["authorization"]
         scheme = "Fleet-" + "Machine "
@@ -892,7 +1009,7 @@ def test_declarative_repo_runtime_policy_rejects_invalid_values(
 
 
 def test_conduit_revalidated_before_fetch_and_refuses_rotation_or_expiry(tmp_path: Path) -> None:
-    from fleet_manager.machine_identity import PROFILE as MACHINE_PROFILE
+    machine_identity = importlib.import_module("fleet_manager.machine_identity")
 
     now = 1_700_000_000.0
     ca_pem, cert_pem, key_pem = _create_tls_bundle(tmp_path, "example-gateway")
@@ -923,7 +1040,7 @@ def test_conduit_revalidated_before_fetch_and_refuses_rotation_or_expiry(tmp_pat
             _write_private_json(conduit_path, current)
         else:
             clock_now[0] = now + 9.0
-        return 200, {"nonce": nonce, "profile": MACHINE_PROFILE}
+        return 200, {"nonce": nonce, "profile": machine_identity.PROFILE}
 
     with _tls_gateway_server(cert_pem, key_pem, handle) as (port, recorded):
         _write_private_json(
@@ -1026,20 +1143,14 @@ def test_machine_proof_missing_optional_deps_raises_clear_error(
     if os.name == "posix":
         os.chmod(fake_key, 0o600)
 
-    real_import = builtins.__import__
+    real_import_module = importlib.import_module
 
-    def blocked_import(
-        name: str,
-        globals_: dict[str, Any] | None = None,
-        locals_: dict[str, Any] | None = None,
-        fromlist: tuple[str, ...] = (),
-        level: int = 0,
-    ) -> Any:
+    def blocked_import_module(name: str, package: str | None = None) -> Any:
         if name.startswith(("cryptography", "joserfc", "fleet_manager")):
             raise ModuleNotFoundError(f"No module named {name!r}")
-        return real_import(name, globals_, locals_, fromlist, level)
+        return real_import_module(name, package)
 
-    monkeypatch.setattr(builtins, "__import__", blocked_import)
+    monkeypatch.setattr(importlib, "import_module", blocked_import_module)
     with pytest.raises(GatewayTokenClientError, match="federated-relay-profile-unavailable"):
         fetch_gateway_forge_credential(
             gateway_origin="https://example-gateway:8787",

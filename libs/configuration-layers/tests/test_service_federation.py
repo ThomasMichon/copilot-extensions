@@ -9,11 +9,13 @@ import pytest
 
 from configuration_layers import ConfigurationError
 from configuration_layers.service_federation import (
+    AUTH_KINDS,
     DOMAINS,
     MODES,
     ON_UNAVAILABLE,
     SCHEMA,
     VERSION,
+    FederationAuth,
     GatewayRoute,
     ServiceFederationConfig,
     read_service_federation,
@@ -234,3 +236,70 @@ def test_read_service_federation_from_file(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigurationError, match="absolute"):
         read_service_federation("relative.json")
+
+
+@pytest.mark.parametrize(
+    "auth_doc",
+    [
+        {
+            "kind": "machine-proof",
+            "principal": "example-container-1",
+            "audience": "example-gateway",
+            "resource": "vault",
+            "proof_key_file": "/run/fleet/proof.pem",
+        },
+        {
+            "kind": "az-login",
+            "resource": "api://example-gateway",
+            "tenant": "00000000-0000-0000-0000-000000000001",
+            "token_file": "/run/fleet/entra-token.json",
+        },
+        {
+            "kind": "vault-capability",
+            "binding": "example-binding",
+            "capability_file": "/run/fleet/capability.txt",
+        },
+    ],
+)
+def test_service_federation_auth_round_trip(auth_doc: dict[str, object]) -> None:
+    assert AUTH_KINDS == frozenset({"machine-proof", "az-login", "vault-capability"})
+    cfg = ServiceFederationConfig.parse(_config(auth=auth_doc))
+    assert isinstance(cfg.auth, FederationAuth)
+    assert cfg.auth.kind == auth_doc["kind"]
+    serialized = cfg.to_dict()
+    assert serialized["auth"] == auth_doc
+    assert ServiceFederationConfig.parse(serialized) == cfg
+
+
+@pytest.mark.parametrize(
+    "bad_auth",
+    [
+        {"kind": "cookie"},
+        {"kind": "az-login", "resource": "*", "tenant": "00000000-0000-0000-0000-000000000001"},
+        {"kind": "az-login", "resource": "api://example-gateway", "tenant": "*"},
+        {"kind": "az-login", "resource": "api://example-gateway"},
+        {"kind": "machine-proof", "resource": "*"},
+        {"kind": "machine-proof", "tenant": "00000000-0000-0000-0000-000000000001"},
+        {"kind": "machine-proof", "proof_key_file": "relative/key.pem"},
+        {"kind": "vault-capability", "resource": "*"},
+        {"kind": "vault-capability", "tenant": "*"},
+        {"kind": "vault-capability", "unknown": "x"},
+    ],
+)
+def test_service_federation_auth_rejects_wildcards_and_invalid_fields(
+    bad_auth: dict[str, object],
+) -> None:
+    with pytest.raises(ConfigurationError):
+        ServiceFederationConfig.parse(_config(auth=bad_auth))
+
+
+def test_local_only_forbids_auth_configuration() -> None:
+    with pytest.raises(ConfigurationError, match="local-only mode forbids auth"):
+        ServiceFederationConfig.parse({
+            "schema": SCHEMA,
+            "version": VERSION,
+            "domain": "vault",
+            "mode": "local-only",
+            "on_unavailable": "fail",
+            "auth": {"kind": "machine-proof", "audience": "example-gateway"},
+        })

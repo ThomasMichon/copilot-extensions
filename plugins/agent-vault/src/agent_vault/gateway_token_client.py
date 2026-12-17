@@ -32,11 +32,12 @@ ENV_CA = "FLEET_GATEWAY_CA"
 ENV_CONDUIT = "FLEET_GATEWAY_CONDUIT"
 ENV_AUTH_MODE = "FLEET_GATEWAY_AUTH_MODE"
 
-PROVIDERS: frozenset[str] = frozenset({"github", "azure-devops", "generic"})
+PROVIDERS: frozenset[str] = frozenset({"github", "gitea", "azure-devops"})
 AUTHENTICATION_SCHEMES: frozenset[str] = frozenset({"bearer", "basic"})
 AUTH_MODES: frozenset[str] = frozenset({"machine-proof", "entra-pumped-token"})
 
 _PATH_PREFIX_RE = re.compile(r"^/[A-Za-z0-9._~/-]*$")
+_GHE_LABEL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$")
 _REPARSE_POINT_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
 _MAX_RESPONSE_BYTES = 32768
 _MAX_CHALLENGE_BYTES = 16384
@@ -119,8 +120,12 @@ def _canonical_https_origin(value: object) -> str:
 
 def _canonical_https_url(value: object, *, label: str) -> str:
     text = _printable_token(value, label=label)
-    if not text.startswith("https://") or any(ch in text for ch in ("?", "#", "\\")):
-        raise GatewayTokenError(f"invalid-{label}")
+    if (
+        not text.startswith("https://")
+        or text.endswith("/")
+        or any(ch in text for ch in ("?", "#", "\\"))
+    ):
+        raise GatewayTokenClientError(f"invalid-{label}")
     try:
         parsed = urlsplit(text)
         port = parsed.port
@@ -436,16 +441,12 @@ def _machine_proof_headers(
     now: float | None,
 ) -> dict[str, str]:
     try:
-        from cryptography.hazmat.primitives import serialization
-        from cryptography.hazmat.primitives.asymmetric import ec
-        from fleet_manager.machine_identity import (
-            PROFILE as MACHINE_PROFILE,
-        )
-        from fleet_manager.machine_identity import (
-            machine_headers,
-            make_machine_proof,
-        )
-        from joserfc.jwk import ECKey
+        from importlib import import_module
+
+        serialization = import_module("cryptography.hazmat.primitives.serialization")
+        ec = import_module("cryptography.hazmat.primitives.asymmetric.ec")
+        machine_identity = import_module("fleet_manager.machine_identity")
+        jwk_mod = import_module("joserfc.jwk")
     except ImportError as exc:
         raise GatewayTokenClientError("federated-relay-profile-unavailable") from exc
 
@@ -455,7 +456,7 @@ def _machine_proof_headers(
         loaded.curve, ec.SECP256R1,
     ):
         raise GatewayTokenClientError("invalid-machine-proof-key")
-    jwk_key = ECKey.import_key(loaded)
+    jwk_key = jwk_mod.ECKey.import_key(loaded)
 
     status, raw_challenge = _http_exchange(
         gateway_origin,
@@ -473,13 +474,13 @@ def _machine_proof_headers(
     challenge = _decode_json_object(raw_challenge)
     if (
         set(challenge) != {"nonce", "profile"}
-        or challenge["profile"] != MACHINE_PROFILE
+        or challenge["profile"] != machine_identity.PROFILE
         or type(challenge["nonce"]) is not str
         or re.fullmatch(r"[A-Za-z0-9_-]{43}", challenge["nonce"]) is None
     ):
         raise GatewayTokenClientError("invalid-gateway-challenge")
 
-    proof = make_machine_proof(
+    proof = machine_identity.make_machine_proof(
         jwk_key,
         principal=_printable_token(principal, label="principal"),
         audience=_printable_token(audience, label="audience"),
@@ -491,7 +492,8 @@ def _machine_proof_headers(
         body=body,
         now=None if now is None else int(now),
     )
-    return machine_headers(principal, proof)
+    raw_headers = machine_identity.machine_headers(principal, proof)
+    return {str(key): str(val) for key, val in raw_headers.items()}
 
 
 def _validate_unattested_ttl(provider: str, unattested_ttl_seconds: int | None) -> int | None:
@@ -523,6 +525,13 @@ def _resolve_token_expiry(
     raise GatewayTokenClientError("unattested_token_expiry")
 
 
+def _is_ghe_host(host: str) -> bool:
+    if not host.endswith(".ghe.com"):
+        return False
+    label = host[: -len(".ghe.com")]
+    return _GHE_LABEL_RE.fullmatch(label) is not None
+
+
 def _verify_response_scope(
     response: Mapping[str, Any],
     *,
@@ -534,21 +543,22 @@ def _verify_response_scope(
         raise GatewayTokenClientError("gateway-response-binding-mismatch")
     if "account" in response:
         _printable_token(response["account"], label="response-account")
-    if "host" in response or "account" in response:
-        returned_host = _printable_token(response.get("host"), label="response-host").lower()
-        api_host = urlsplit(api_base).hostname
-        if api_host is None:
-            raise GatewayTokenClientError("invalid-api-base")
-        expected_host = api_host.lower()
-        if provider == "github":
-            allowed = (
-                returned_host == expected_host
-                or {returned_host, expected_host} == {"api.github.com", "github.com"}
-            )
-        else:
-            allowed = returned_host == expected_host
-        if not allowed:
-            raise GatewayTokenClientError("gateway-response-host-mismatch")
+    returned_host = _printable_token(response.get("host"), label="response-host").lower()
+    api_host = urlsplit(api_base).hostname
+    if api_host is None:
+        raise GatewayTokenClientError("invalid-api-base")
+    expected_host = api_host.lower()
+    if provider == "github":
+        allowed = (
+            returned_host == expected_host
+            or {returned_host, expected_host} == {"api.github.com", "github.com"}
+            or (_is_ghe_host(returned_host) and expected_host == f"api.{returned_host}")
+            or (_is_ghe_host(expected_host) and returned_host == f"api.{expected_host}")
+        )
+    else:
+        allowed = returned_host == expected_host
+    if not allowed:
+        raise GatewayTokenClientError("gateway-response-host-mismatch")
 
 
 @dataclass(frozen=True)
@@ -557,7 +567,7 @@ class ForgeCredential:
 
     token: str = field(repr=False)
     expires_at: int
-    provider: Literal["github", "azure-devops", "generic"]
+    provider: Literal["github", "gitea", "azure-devops"]
     api_base: str
     repository: str
     permission: str = "observe"
@@ -612,6 +622,8 @@ def fetch_gateway_forge_credential(
         raise GatewayTokenClientError("invalid-provider")
     if authentication not in AUTHENTICATION_SCHEMES:
         raise GatewayTokenClientError("invalid-authentication")
+    if provider in ("github", "gitea") and authentication != "bearer":
+        raise GatewayTokenClientError("unsupported-forge-authentication")
     validated_unattested_ttl = _validate_unattested_ttl(provider, unattested_ttl_seconds)
     canonical_api_base = _canonical_https_url(api_base, label="api-base")
     checked_repository = _printable_token(repository, label="repository")
@@ -735,7 +747,7 @@ def fetch_gateway_forge_credential(
     return ForgeCredential(
         token=token,
         expires_at=expires_at,
-        provider=cast(Literal["github", "azure-devops", "generic"], provider),
+        provider=cast(Literal["github", "gitea", "azure-devops"], provider),
         api_base=canonical_api_base,
         repository=checked_repository,
         permission=checked_permission,

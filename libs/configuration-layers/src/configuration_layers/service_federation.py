@@ -27,6 +27,7 @@ FederationMode = Literal[
     "credential-custodian",
 ]
 UnavailablePolicy = Literal["pause", "fail", "local-fallback"]
+AuthKind = Literal["machine-proof", "az-login", "vault-capability"]
 
 DOMAINS: frozenset[str] = frozenset({"vault", "pull-requests", "dispatch", "index", "chat"})
 MODES: frozenset[str] = frozenset({
@@ -37,14 +38,21 @@ MODES: frozenset[str] = frozenset({
     "credential-custodian",
 })
 ON_UNAVAILABLE: frozenset[str] = frozenset({"pause", "fail", "local-fallback"})
+AUTH_KINDS: frozenset[str] = frozenset({"machine-proof", "az-login", "vault-capability"})
 
 _GATEWAY_KEYS = frozenset({"origin", "conduit_file", "ca_file", "slot", "path_prefix"})
+_AUTH_KEYS_BY_KIND: dict[str, frozenset[str]] = {
+    "machine-proof": frozenset({"kind", "principal", "audience", "resource", "proof_key_file"}),
+    "az-login": frozenset({"kind", "resource", "tenant", "token_file"}),
+    "vault-capability": frozenset({"kind", "binding", "capability_file", "resource", "tenant"}),
+}
 _CONFIG_KEYS = frozenset({
     "schema",
     "version",
     "domain",
     "mode",
     "gateway",
+    "auth",
     "on_unavailable",
     "post_write_refresh_hint",
 })
@@ -179,6 +187,126 @@ class GatewayRoute:
         }
 
 
+def _printable_field(value: object, *, label: str, max_len: int = 2048) -> str:
+    if (
+        type(value) is not str
+        or not 0 < len(value) <= max_len
+        or any(ord(ch) < 33 or ord(ch) > 126 for ch in value)
+    ):
+        raise ConfigurationError(f"invalid service federation {label}")
+    return value
+
+
+def _nonwildcard_field(value: object, *, label: str) -> str:
+    text = _printable_field(value, label=label)
+    if text == "*":
+        raise ConfigurationError(f"wildcard service federation {label} is forbidden")
+    return text
+
+
+def _optional_printable_field(value: object, *, label: str) -> str | None:
+    if value is None:
+        return None
+    return _printable_field(value, label=label)
+
+
+def _optional_nonwildcard_field(value: object, *, label: str) -> str | None:
+    if value is None:
+        return None
+    return _nonwildcard_field(value, label=label)
+
+
+@dataclass(frozen=True)
+class FederationAuth:
+    """Typed authentication descriptor for a federated service domain."""
+
+    kind: AuthKind
+    principal: str | None = None
+    audience: str | None = None
+    resource: str | None = None
+    tenant: str | None = None
+    proof_key_file: str | None = None
+    token_file: str | None = None
+    binding: str | None = None
+    capability_file: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in AUTH_KINDS:
+            raise ConfigurationError(f"unsupported service federation auth kind: {self.kind!r}")
+        _optional_printable_field(self.principal, label="auth.principal")
+        _optional_printable_field(self.audience, label="auth.audience")
+        _optional_nonwildcard_field(self.resource, label="auth.resource")
+        _optional_nonwildcard_field(self.tenant, label="auth.tenant")
+        _optional_absolute_path(self.proof_key_file, label="auth.proof_key_file")
+        _optional_absolute_path(self.token_file, label="auth.token_file")
+        _optional_printable_field(self.binding, label="auth.binding")
+        _optional_absolute_path(self.capability_file, label="auth.capability_file")
+        if self.kind == "machine-proof":
+            if any(
+                val is not None
+                for val in (self.tenant, self.token_file, self.binding, self.capability_file)
+            ):
+                raise ConfigurationError("machine-proof auth contains unsupported field")
+        elif self.kind == "az-login":
+            if self.resource is None or self.tenant is None:
+                raise ConfigurationError("az-login auth requires non-wildcard resource and tenant")
+            if any(
+                val is not None
+                for val in (self.principal, self.audience, self.proof_key_file, self.binding,
+                            self.capability_file)
+            ):
+                raise ConfigurationError("az-login auth contains unsupported field")
+        else:
+            if any(
+                val is not None
+                for val in (self.principal, self.audience, self.proof_key_file, self.token_file)
+            ):
+                raise ConfigurationError("vault-capability auth contains unsupported field")
+
+    @classmethod
+    def parse(cls, raw: object) -> FederationAuth:
+        if type(raw) is not dict:
+            raise ConfigurationError("service federation auth must be an object")
+        kind = raw.get("kind")
+        if type(kind) is not str or kind not in AUTH_KINDS:
+            raise ConfigurationError("invalid service federation auth kind")
+        unknown = set(raw) - _AUTH_KEYS_BY_KIND[kind]
+        if unknown:
+            raise ConfigurationError("unknown service federation auth field")
+        return cls(
+            kind=cast(AuthKind, kind),
+            principal=_optional_printable_field(raw.get("principal"), label="auth.principal"),
+            audience=_optional_printable_field(raw.get("audience"), label="auth.audience"),
+            resource=_optional_nonwildcard_field(raw.get("resource"), label="auth.resource"),
+            tenant=_optional_nonwildcard_field(raw.get("tenant"), label="auth.tenant"),
+            proof_key_file=_optional_absolute_path(
+                raw.get("proof_key_file"), label="auth.proof_key_file",
+            ),
+            token_file=_optional_absolute_path(raw.get("token_file"), label="auth.token_file"),
+            binding=_optional_printable_field(raw.get("binding"), label="auth.binding"),
+            capability_file=_optional_absolute_path(
+                raw.get("capability_file"), label="auth.capability_file",
+            ),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        payload: dict[str, Any] = {"kind": self.kind}
+        for name in (
+            "principal",
+            "audience",
+            "resource",
+            "tenant",
+            "proof_key_file",
+            "token_file",
+            "binding",
+            "capability_file",
+        ):
+            value = getattr(self, name)
+            if value is not None:
+                payload[name] = value
+        return payload
+
+
 @dataclass(frozen=True)
 class ServiceFederationConfig:
     """Uniform user-space service federation envelope (schema v1)."""
@@ -187,6 +315,7 @@ class ServiceFederationConfig:
     mode: FederationMode
     on_unavailable: UnavailablePolicy
     gateway: GatewayRoute | None = None
+    auth: FederationAuth | None = None
     post_write_refresh_hint: bool | None = None
     schema: Literal["copilot-extensions.service-federation"] = SCHEMA
     version: Literal[1] = VERSION
@@ -205,9 +334,13 @@ class ServiceFederationConfig:
         if self.mode == "local-only":
             if self.gateway is not None:
                 raise ConfigurationError("local-only mode forbids gateway routing")
+            if self.auth is not None:
+                raise ConfigurationError("local-only mode forbids auth configuration")
         else:
             if type(self.gateway) is not GatewayRoute:
                 raise ConfigurationError("federated modes require single-Gateway routing")
+            if self.auth is not None and type(self.auth) is not FederationAuth:
+                raise ConfigurationError("invalid service federation auth")
         if (
             self.domain == "dispatch"
             and self.mode == "federated-central"
@@ -256,6 +389,11 @@ class ServiceFederationConfig:
         if raw_gateway is not None:
             gateway = GatewayRoute.parse(raw_gateway)
 
+        raw_auth = raw.get("auth")
+        auth: FederationAuth | None = None
+        if raw_auth is not None:
+            auth = FederationAuth.parse(raw_auth)
+
         raw_hint = raw.get("post_write_refresh_hint")
         hint: bool | None = None
         if "post_write_refresh_hint" in raw:
@@ -269,6 +407,7 @@ class ServiceFederationConfig:
             domain=cast(FederationDomain, domain),
             mode=cast(FederationMode, mode),
             gateway=gateway,
+            auth=auth,
             on_unavailable=cast(UnavailablePolicy, on_unavailable),
             post_write_refresh_hint=hint,
         )
@@ -283,6 +422,8 @@ class ServiceFederationConfig:
         }
         if self.gateway is not None:
             payload["gateway"] = self.gateway.to_dict()
+        if self.auth is not None:
+            payload["auth"] = self.auth.to_dict()
         if self.post_write_refresh_hint is not None:
             payload["post_write_refresh_hint"] = self.post_write_refresh_hint
         return payload
