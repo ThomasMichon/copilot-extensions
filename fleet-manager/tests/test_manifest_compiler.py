@@ -605,3 +605,137 @@ def test_wsl_machine_with_service_deployment_only_requires_cold_boot_keeper() ->
     compiled = compile_manifest_documents(docs)
     assert compiled["service_deployments"]["chat"]["placement"]["machine"] == "example-mdb2-wsl"
 
+
+def test_role_bindings_plan_cleanly_with_komodo_role_provider() -> None:
+    from fleet_manager.komodo_roles import KomodoRoleProvider
+    from fleet_manager.role_deployment import plan_role_deployment
+
+    compiled = compile_manifest(sample_yaml())
+    template = {
+        "schema": "fleet-manager.template",
+        "version": 1,
+        "id": "example-template",
+        "revision": "r1",
+        "execution_hosts": 0,
+        "roles": {
+            "gateway": {"kind": "service", "required": True, "available": True},
+            "chat": {"kind": "service", "required": True, "available": True},
+        },
+    }
+    config = {
+        "schema": "fleet-manager.config",
+        "version": 1,
+        "fleet_id": "example-fleet",
+        "revision": "c1",
+        "capacity": {"machine_limit": 3, "execution_hosts": 0},
+        "roles": {"gateway": {}, "chat": {}},
+        "extensions": {"role_bindings": compiled["role_bindings"]},
+    }
+    inventory = {
+        "schema": "fleet-manager.inventory",
+        "version": 1,
+        "provider": "static",
+        "revision": "i1",
+        "fleet_id": "example-fleet",
+        "observed_at": 100,
+        "expires_at": 200,
+        "complete": True,
+        "creation_allowed": False,
+        "quota_remaining": 0,
+        "hosts": [
+            {
+                "id": "example-linux1",
+                "owned": True,
+                "ready": True,
+                "roles": {"gateway": "ready", "chat": "ready"},
+            }
+        ],
+    }
+    result = plan_role_deployment(
+        template,
+        config,
+        inventory,
+        providers={"komodo": KomodoRoleProvider()},
+        fleet_id="example-fleet",
+        machine_limit=3,
+        now=150,
+    )
+    assert result["status"] == "review-required"
+    assert result["blockers"] == []
+    projected_roles = [item["role"] for item in result["roles"]]
+    assert projected_roles == ["gateway", "chat"]
+    assert all(item["projection"]["resource_type"] == "Stack" for item in result["roles"])
+
+
+def test_fleet_controller_must_be_a_declared_machine() -> None:
+    docs = sample_documents()
+    fleet = next(doc for doc in docs if doc["kind"] == "Fleet")
+    fleet["spec"]["controller"] = "undeclared-controller-host"
+    with pytest.raises(PlanError, match="Fleet.spec.controller references an undeclared Machine"):
+        compile_manifest_documents(docs)
+
+
+@pytest.mark.parametrize(
+    "image,valid",
+    [
+        (f"registry.example:5000/team/image@{DIGEST_A}", True),
+        (f"registry.example:5000/team/image:v1.2@{DIGEST_A}", True),
+        (f"alpine@{DIGEST_A}", True),
+        ("registry.example:5000/team/image:v1.2", False),
+        (f"registry.example:99999/team/image@{DIGEST_A}", False),
+        (f"registry.example:5000/team/../image@{DIGEST_A}", False),
+    ],
+)
+def test_oci_image_digest_supports_optional_registry_port_and_rejects_invalid_refs(
+    image: str,
+    valid: bool,
+) -> None:
+    docs = sample_documents()
+    container = next(doc for doc in docs if doc["kind"] == "PersistentContainer")
+    container["spec"]["image"] = image
+    if valid:
+        compiled = compile_manifest_documents(docs)
+        assert compiled["persistent_containers"]["example-cache"]["image"] == image
+    else:
+        with pytest.raises(PlanError):
+            compile_manifest_documents(docs)
+
+
+@pytest.mark.parametrize(
+    "bad_mount",
+    [
+        "relative/host:/container:ro",
+        {"hostPath": "relative/host", "mountPath": "/container", "readOnly": True},
+        "/var/data:relative/container:ro",
+        {"hostPath": "/var/data", "mountPath": "relative/container", "readOnly": True},
+        "/var/../etc/shadow:/container:ro",
+        {"hostPath": "/var/../etc/shadow", "mountPath": "/container", "readOnly": True},
+        "/var/data:/app/../etc:rw",
+        {"hostPath": "/var/data", "mountPath": "/app/../etc", "readOnly": False},
+        f"/{'a' * 520}:/container:ro",
+        {"hostPath": f"/{'a' * 520}", "mountPath": "/container", "readOnly": True},
+    ],
+)
+def test_host_mounts_string_and_mapping_forms_enforce_identical_path_validation(
+    bad_mount: object,
+) -> None:
+    docs = sample_documents()
+    container = next(doc for doc in docs if doc["kind"] == "PersistentContainer")
+    container["spec"]["hostMounts"] = [bad_mount]
+    with pytest.raises(PlanError, match="normalized absolute path"):
+        compile_manifest_documents(docs)
+
+    docs_str = sample_documents()
+    c_str = next(doc for doc in docs_str if doc["kind"] == "PersistentContainer")
+    c_str["spec"]["hostMounts"] = ["/var/run/podman:/run/podman:ro"]
+    docs_map = sample_documents()
+    c_map = next(doc for doc in docs_map if doc["kind"] == "PersistentContainer")
+    c_map["spec"]["hostMounts"] = [
+        {"hostPath": "/var/run/podman", "mountPath": "/run/podman", "readOnly": True}
+    ]
+    assert (
+        compile_manifest_documents(docs_str)["persistent_containers"]["example-cache"]["host_mounts"]
+        == compile_manifest_documents(docs_map)["persistent_containers"]["example-cache"]["host_mounts"]
+    )
+
+

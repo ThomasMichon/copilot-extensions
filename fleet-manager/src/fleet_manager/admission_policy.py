@@ -7,6 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
+from .loadout_templates import SERVICE_REF_TO_TEMPLATE_ID
 from .manifest_compiler import (
     ALLOWED_CONTAINER_RUNTIMES,
     ALLOWED_FEDERATION_CLIENTS,
@@ -15,13 +16,17 @@ from .manifest_compiler import (
     COMPILED_SCHEMA,
     COMPILED_VERSION,
     MANIFEST_API_VERSION,
+    build_role_bindings,
     compile_manifest,
+    validate_cross_resource_invariants,
 )
 from .manifest_parser import (
+    check_no_plaintext_secrets,
     validate_capacity_block,
     validate_credentials,
     validate_immutable_image,
     validate_metadata,
+    validate_mount_path,
     validate_resources,
     validate_secrets,
 )
@@ -36,7 +41,7 @@ from .planning import (
     identifier,
     integer,
 )
-from .role_bindings import fields, parse_bindings, reference
+from .role_bindings import fields, reference
 
 ADMISSION_SCHEMA = "fleet-manager.admission-decision"
 ADMISSION_VERSION = 1
@@ -183,8 +188,10 @@ def _validate_compiled_fleet(raw: object, label: str) -> None:
     dm = fields(fleet["deployment_manager"], {"provider", "substrate_ref"})
     reference(dm["provider"], f"{label}.fleet.deployment_manager.provider")
     reference(dm["substrate_ref"], f"{label}.fleet.deployment_manager.substrate_ref")
-    if "description" in fleet and not isinstance(fleet["description"], str):
-        raise PlanError(f"{label}.fleet.description must be a string")
+    if "description" in fleet:
+        if not isinstance(fleet["description"], str):
+            raise PlanError(f"{label}.fleet.description must be a string")
+        check_no_plaintext_secrets(fleet["description"])
 
 
 def _validate_compiled_machines(raw: object, label: str) -> dict[str, Any]:
@@ -245,11 +252,16 @@ def _validate_compiled_services(raw: object, label: str) -> dict[str, Any]:
             raise PlanError(f"{label}.service_deployments name mismatch")
         validate_metadata(entry["metadata"])
         reference(entry["role"], f"{label}.service_deployments.role")
-        if not isinstance(entry["service_ref"], str) or not entry["service_ref"]:
+        service_ref = entry["service_ref"]
+        if not isinstance(service_ref, str) or not service_ref:
             raise PlanError(f"{label}.service_deployments.service_ref must be a string")
         if entry["template_id"] is not None:
             reference(entry["template_id"], f"{label}.service_deployments.template_id")
         boolean(entry["builtin_template"], f"{label}.service_deployments.builtin_template")
+        expected_template_id = SERVICE_REF_TO_TEMPLATE_ID.get(service_ref)
+        expected_builtin = expected_template_id is not None
+        if entry["template_id"] != expected_template_id or entry["builtin_template"] is not expected_builtin:
+            raise PlanError(f"{label}.service_deployments template provenance mismatch")
         placement = fields(entry["placement"], {"machine"})
         reference(placement["machine"], f"{label}.service_deployments.placement.machine")
         gw = entry["gateway"]
@@ -268,6 +280,7 @@ def _validate_compiled_services(raw: object, label: str) -> dict[str, Any]:
         validate_credentials(entry["credentials"], f"{label}.service_deployments.credentials")
         if not isinstance(entry["config"], dict):
             raise PlanError(f"{label}.service_deployments.config must be a mapping")
+        check_no_plaintext_secrets(entry["config"])
         if entry["image"] is not None:
             validate_immutable_image(entry["image"], f"{label}.service_deployments.image")
         _validate_compiled_external_exposure(
@@ -310,10 +323,8 @@ def _validate_compiled_containers(raw: object, label: str) -> dict[str, Any]:
             raise PlanError(f"{label}.persistent_containers.host_mounts must be a bounded list")
         for mount in mounts:
             m_entry = fields(mount, {"host_path", "mount_path", "read_only"})
-            if not isinstance(m_entry["host_path"], str) or not m_entry["host_path"]:
-                raise PlanError(f"{label}.persistent_containers.host_mounts.host_path invalid")
-            if not isinstance(m_entry["mount_path"], str) or not m_entry["mount_path"].startswith("/"):
-                raise PlanError(f"{label}.persistent_containers.host_mounts.mount_path invalid")
+            validate_mount_path(m_entry["host_path"], f"{label}.persistent_containers.host_mounts.host_path")
+            validate_mount_path(m_entry["mount_path"], f"{label}.persistent_containers.host_mounts.mount_path")
             boolean(m_entry["read_only"], f"{label}.persistent_containers.host_mounts.read_only")
         _validate_compiled_external_exposure(
             entry["external_exposure"], f"{label}.persistent_containers.external_exposure"
@@ -322,6 +333,7 @@ def _validate_compiled_containers(raw: object, label: str) -> dict[str, Any]:
         validate_credentials(entry["credentials"], f"{label}.persistent_containers.credentials")
         if not isinstance(entry["config"], dict):
             raise PlanError(f"{label}.persistent_containers.config must be a mapping")
+        check_no_plaintext_secrets(entry["config"])
     return raw
 
 
@@ -367,8 +379,14 @@ def _validate_compiled_federations(raw: object, label: str) -> dict[str, Any]:
                 reference(c_entry["endpoint_ref"], f"{label}.host_federations.clients.{c_name}.endpoint_ref")
             if "gateway_slot" in c_entry:
                 reference(c_entry["gateway_slot"], f"{label}.host_federations.clients.{c_name}.gateway_slot")
-            if "config" in c_entry and not isinstance(c_entry["config"], dict):
-                raise PlanError(f"{label}.host_federations.clients.{c_name}.config must be a mapping")
+            if "config" in c_entry:
+                if not isinstance(c_entry["config"], dict):
+                    raise PlanError(f"{label}.host_federations.clients.{c_name}.config must be a mapping")
+                check_no_plaintext_secrets(c_entry["config"])
+        if "description" in entry:
+            if not isinstance(entry["description"], str):
+                raise PlanError(f"{label}.host_federations.description must be a string")
+            check_no_plaintext_secrets(entry["description"])
     return raw
 
 
@@ -395,12 +413,16 @@ def _validate_compiled_manifest(manifest: object, label: str) -> dict[str, Any]:
     _validate_compiled_fleet(data["fleet"], label)
     machines = _validate_compiled_machines(data["machines"], label)
     services = _validate_compiled_services(data["service_deployments"], label)
-    _validate_compiled_containers(data["persistent_containers"], label)
-    _validate_compiled_federations(data["host_federations"], label)
-    cap_summary = data["capacity_summary"]
-    if not isinstance(cap_summary, dict) or set(cap_summary.keys()) != set(machines.keys()):
-        raise PlanError(f"{label}.capacity_summary does not match machines")
-    parse_bindings(data["role_bindings"], require_assignment=bool(services))
+    containers = _validate_compiled_containers(data["persistent_containers"], label)
+    federations = _validate_compiled_federations(data["host_federations"], label)
+    expected_capacity = validate_cross_resource_invariants(
+        data["fleet"], machines, services, containers, federations
+    )
+    if data["capacity_summary"] != expected_capacity:
+        raise PlanError(f"{label}.capacity_summary does not match re-derived capacity")
+    expected_bindings = build_role_bindings(data["fleet"], services)
+    if data["role_bindings"] != expected_bindings:
+        raise PlanError(f"{label}.role_bindings does not match re-derived role bindings")
     return data
 
 

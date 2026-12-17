@@ -7,6 +7,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from .komodo_roles import KomodoRoleProvider
 from .loadout_templates import (
     SERVICE_REF_TO_TEMPLATE_ID,
     service_template_by_id,
@@ -61,10 +62,12 @@ __all__ = [
     "COMPILED_VERSION",
     "MANIFEST_API_VERSION",
     "SUPPORTED_KINDS",
+    "build_role_bindings",
     "compile_manifest",
     "compile_manifest_documents",
     "compile_manifest_file",
     "parse_manifest_documents",
+    "validate_cross_resource_invariants",
 ]
 
 _RELEASE_LOCK = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}\Z")
@@ -452,7 +455,7 @@ def _validate_service_dependencies(service_deployments: Mapping[str, dict[str, A
         visit(dep_name)
 
 
-def _build_role_bindings(
+def build_role_bindings(
     fleet: Mapping[str, Any],
     service_deployments: Mapping[str, dict[str, Any]],
 ) -> dict[str, object]:
@@ -476,6 +479,7 @@ def _build_role_bindings(
             "bootstrap_ref": provider.bootstrap_ref,
         },
     }
+    provider_capabilities = KomodoRoleProvider.contract.capabilities
     bindings_dict: dict[str, dict[str, str | list[str]]] = {}
     for dep_name in sorted(service_deployments):
         dep = service_deployments[dep_name]
@@ -483,11 +487,9 @@ def _build_role_bindings(
         template = service_template_by_id(template_id) if isinstance(template_id, str) else None
         if template is not None:
             implementation = str(template["configuration"]["adapter"])
-            requires = tuple(sorted(str(cap) for cap in template["requires"]))
             artifact_ref = str(template["id"])
         else:
             implementation = "container.service"
-            requires = ("container.runtime",)
             artifact_ref = f"{dep_name}-artifact"
         binding = RoleBinding(
             role=dep_name,
@@ -498,7 +500,7 @@ def _build_role_bindings(
             artifact_ref=artifact_ref,
             configuration_ref=f"{dep_name}-config",
             key_refs=tuple(sorted(str(k) for k in dep["secrets"])),
-            requires=requires,
+            requires=provider_capabilities,
             depends_on=tuple(dep["depends_on"]),
         )
         exported = binding.as_dict()
@@ -515,49 +517,16 @@ def _build_role_bindings(
     return document
 
 
-def compile_manifest_documents(documents: Sequence[object]) -> dict[str, Any]:
-    """Validate and deterministically compile parsed fleet manifest resource documents."""
-    if not documents or len(documents) > MAX_ITEMS:
-        raise PlanError("manifest must contain between 1 and 256 resource documents")
-
-    seen_ids: set[tuple[str, str]] = set()
-    fleets: dict[str, dict[str, Any]] = {}
-    machines: dict[str, dict[str, Any]] = {}
-    service_deployments: dict[str, dict[str, Any]] = {}
-    persistent_containers: dict[str, dict[str, Any]] = {}
-    host_federations: dict[str, dict[str, Any]] = {}
-
-    for raw_doc in documents:
-        doc = fields(raw_doc, {"apiVersion", "kind", "metadata", "spec"})
-        if doc["apiVersion"] != MANIFEST_API_VERSION:
-            raise PlanError("unsupported manifest apiVersion")
-        kind = doc["kind"]
-        if not isinstance(kind, str) or kind not in SUPPORTED_KINDS:
-            raise PlanError("unsupported manifest resource kind")
-        metadata = validate_metadata(doc["metadata"])
-        name = str(metadata["name"])
-        identity = (kind, name)
-        if identity in seen_ids:
-            raise PlanError("duplicate manifest resource (kind, metadata.name)")
-        seen_ids.add(identity)
-
-        if kind == "Fleet":
-            fleets[name] = _compile_fleet(name, metadata, doc["spec"])
-        elif kind == "Machine":
-            machines[name] = _compile_machine(name, metadata, doc["spec"])
-        elif kind == "ServiceDeployment":
-            service_deployments[name] = _compile_service_deployment(name, metadata, doc["spec"])
-        elif kind == "PersistentContainer":
-            persistent_containers[name] = _compile_persistent_container(name, metadata, doc["spec"])
-        elif kind == "HostFederation":
-            host_federations[name] = _compile_host_federation(name, metadata, doc["spec"])
-
-    if len(fleets) != 1:
-        raise PlanError("manifest must declare exactly one Fleet resource")
-    if not machines:
-        raise PlanError("manifest must declare at least one Machine resource")
-
-    fleet = next(iter(fleets.values()))
+def validate_cross_resource_invariants(
+    fleet: Mapping[str, Any],
+    machines: Mapping[str, dict[str, Any]],
+    service_deployments: Mapping[str, dict[str, Any]],
+    persistent_containers: Mapping[str, dict[str, Any]],
+    host_federations: Mapping[str, dict[str, Any]],
+) -> dict[str, dict[str, object]]:
+    """Enforce cross-resource invariants (controller, placement, WSL keeper, capacity, federation)."""
+    if str(fleet["controller"]) not in machines:
+        raise PlanError("Fleet.spec.controller references an undeclared Machine")
     _validate_service_dependencies(service_deployments)
 
     gateway_slots: set[str] = set()
@@ -649,7 +618,60 @@ def compile_manifest_documents(documents: Sequence[object]) -> dict[str, Any]:
             if m_name not in machines:
                 raise PlanError("HostFederation vault.relayRoles.machines references an undeclared Machine")
 
-    role_bindings = _build_role_bindings(fleet, service_deployments)
+    return capacity_summary
+
+
+def compile_manifest_documents(documents: Sequence[object]) -> dict[str, Any]:
+    """Validate and deterministically compile parsed fleet manifest resource documents."""
+    if not documents or len(documents) > MAX_ITEMS:
+        raise PlanError("manifest must contain between 1 and 256 resource documents")
+
+    seen_ids: set[tuple[str, str]] = set()
+    fleets: dict[str, dict[str, Any]] = {}
+    machines: dict[str, dict[str, Any]] = {}
+    service_deployments: dict[str, dict[str, Any]] = {}
+    persistent_containers: dict[str, dict[str, Any]] = {}
+    host_federations: dict[str, dict[str, Any]] = {}
+
+    for raw_doc in documents:
+        doc = fields(raw_doc, {"apiVersion", "kind", "metadata", "spec"})
+        if doc["apiVersion"] != MANIFEST_API_VERSION:
+            raise PlanError("unsupported manifest apiVersion")
+        kind = doc["kind"]
+        if not isinstance(kind, str) or kind not in SUPPORTED_KINDS:
+            raise PlanError("unsupported manifest resource kind")
+        metadata = validate_metadata(doc["metadata"])
+        name = str(metadata["name"])
+        identity = (kind, name)
+        if identity in seen_ids:
+            raise PlanError("duplicate manifest resource (kind, metadata.name)")
+        seen_ids.add(identity)
+
+        if kind == "Fleet":
+            fleets[name] = _compile_fleet(name, metadata, doc["spec"])
+        elif kind == "Machine":
+            machines[name] = _compile_machine(name, metadata, doc["spec"])
+        elif kind == "ServiceDeployment":
+            service_deployments[name] = _compile_service_deployment(name, metadata, doc["spec"])
+        elif kind == "PersistentContainer":
+            persistent_containers[name] = _compile_persistent_container(name, metadata, doc["spec"])
+        elif kind == "HostFederation":
+            host_federations[name] = _compile_host_federation(name, metadata, doc["spec"])
+
+    if len(fleets) != 1:
+        raise PlanError("manifest must declare exactly one Fleet resource")
+    if not machines:
+        raise PlanError("manifest must declare at least one Machine resource")
+
+    fleet = next(iter(fleets.values()))
+    capacity_summary = validate_cross_resource_invariants(
+        fleet,
+        machines,
+        service_deployments,
+        persistent_containers,
+        host_federations,
+    )
+    role_bindings = build_role_bindings(fleet, service_deployments)
     compiled: dict[str, Any] = {
         "schema": COMPILED_SCHEMA,
         "version": COMPILED_VERSION,

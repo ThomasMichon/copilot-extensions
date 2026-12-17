@@ -268,6 +268,47 @@ def test_tampered_digest_and_malformed_precompiled_types_are_refused() -> None:
     with pytest.raises(PlanError, match="unsupported fields"):
         evaluate_admission(None, bad_cred, source_revision=VALID_REV)
 
+    # Crafted pre-compiled manifest spoofing builtin_template/template_id on a custom service
+    compiled_custom = compile_manifest_documents([
+        *baseline_docs(),
+        service_doc("custom-svc", service_ref="services/custom-thirdparty"),
+    ])
+    spoofed_tpl = copy.deepcopy(compiled_custom)
+    spoofed_tpl["service_deployments"]["custom-svc"]["builtin_template"] = True
+    spoofed_tpl["service_deployments"]["custom-svc"]["template_id"] = "chat.service"
+    spoofed_tpl = _rehash_compiled(spoofed_tpl)
+    with pytest.raises(PlanError, match="template provenance mismatch"):
+        evaluate_admission(None, spoofed_tpl, source_revision=VALID_REV)
+
+    # Crafted pre-compiled manifest with spoofed role_bindings
+    compiled_svc = compile_manifest_documents([*baseline_docs(), service_doc("chat")])
+    spoofed_rb = copy.deepcopy(compiled_svc)
+    spoofed_rb["role_bindings"]["bindings"]["chat"]["resource"] = "spoofed-stack"
+    spoofed_rb = _rehash_compiled(spoofed_rb)
+    with pytest.raises(PlanError, match="re-derived role bindings"):
+        evaluate_admission(None, spoofed_rb, source_revision=VALID_REV)
+
+    # Crafted pre-compiled manifest with spoofed capacity_summary
+    spoofed_cap = copy.deepcopy(compiled_svc)
+    spoofed_cap["capacity_summary"]["example-linux1"]["requested"]["cpuMillis"] = 0
+    spoofed_cap = _rehash_compiled(spoofed_cap)
+    with pytest.raises(PlanError, match="re-derived capacity"):
+        evaluate_admission(None, spoofed_cap, source_revision=VALID_REV)
+
+    # Crafted pre-compiled manifest bypassing podman-wsl requiresColdBootKeeper
+    bad_wsl = copy.deepcopy(compiled)
+    bad_wsl["machines"]["example-mdb2-wsl"]["periphery"]["requires_cold_boot_keeper"] = False
+    bad_wsl = _rehash_compiled(bad_wsl)
+    with pytest.raises(PlanError, match="requiresColdBootKeeper"):
+        evaluate_admission(None, bad_wsl, source_revision=VALID_REV)
+
+    # Crafted pre-compiled manifest smuggling plaintext secret in config
+    bad_secret_cfg = copy.deepcopy(compiled_svc)
+    bad_secret_cfg["service_deployments"]["chat"]["config"]["apiToken"] = "ghp_smuggledPlaintextToken999"
+    bad_secret_cfg = _rehash_compiled(bad_secret_cfg)
+    with pytest.raises(PlanError, match="plaintext secret"):
+        evaluate_admission(None, bad_secret_cfg, source_revision=VALID_REV)
+
 
 def test_standing_policy_admits_clean_builtin_service_and_approved_container() -> None:
     previous = compile_manifest_documents(baseline_docs())

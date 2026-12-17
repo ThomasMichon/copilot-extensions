@@ -36,9 +36,11 @@ CAPACITY_DIMENSIONS = ("cpuMillis", "memoryMiB", "diskGiB")
 
 _VAULT_URI = re.compile(r"^vault://[A-Za-z0-9][A-Za-z0-9._/-]{0,254}\Z")
 _IMMUTABLE_IMAGE = re.compile(
-    r"^[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}\Z"
+    r"^(?:[A-Za-z0-9][A-Za-z0-9.-]*(?::[0-9]{1,5})?/)?"
+    r"[A-Za-z0-9][A-Za-z0-9._/-]*(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}\Z"
 )
 _CONTAINER_PATH = re.compile(r"^/[A-Za-z0-9._/@+-]{1,255}\Z")
+_MOUNT_PATH = re.compile(r"^/[A-Za-z0-9._/@+-]{1,511}\Z")
 _LABEL_KEY = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_./-]{0,127}\Z")
 _SCOPE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}\Z")
 
@@ -180,13 +182,16 @@ def validate_vault_uri(value: object, label: str) -> str:
 
 
 def validate_immutable_image(value: object, label: str) -> str:
-    if (
-        not isinstance(value, str)
-        or len(value) > 512
-        or not _IMMUTABLE_IMAGE.fullmatch(value)
-        or ".." in value.split("/")
-    ):
+    if not isinstance(value, str) or len(value) > 512 or not _IMMUTABLE_IMAGE.fullmatch(value):
         raise PlanError(f"{label} must be pinned by an immutable @sha256 digest")
+    name_part = value.split("@", 1)[0]
+    if "//" in name_part or ".." in name_part.split("/"):
+        raise PlanError(f"{label} must be pinned by an immutable @sha256 digest")
+    first_segment = name_part.split("/", 1)[0]
+    if "/" in name_part and ":" in first_segment:
+        port_text = first_segment.rsplit(":", 1)[1]
+        if not port_text.isdigit() or not 1 <= int(port_text) <= 65535:
+            raise PlanError(f"{label} registry port must be between 1 and 65535")
     return value
 
 
@@ -360,6 +365,18 @@ def validate_volumes(raw: object, *, default_retention: str, label: str) -> list
     return result
 
 
+def validate_mount_path(value: object, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or len(value) > 512
+        or not _MOUNT_PATH.fullmatch(value)
+        or "//" in value
+        or ".." in value.split("/")
+    ):
+        raise PlanError(f"{label} must be a normalized absolute path without traversal")
+    return value
+
+
 def validate_host_mounts(raw: object) -> list[dict[str, object]]:
     if not isinstance(raw, list) or len(raw) > MAX_ITEMS:
         raise PlanError("hostMounts must be a bounded list")
@@ -367,27 +384,18 @@ def validate_host_mounts(raw: object) -> list[dict[str, object]]:
     for item in raw:
         if isinstance(item, str):
             parts = item.split(":")
-            if len(parts) not in (2, 3) or not parts[0] or not parts[1]:
+            if len(parts) not in (2, 3):
                 raise PlanError("hostMount string must be '<hostPath>:<mountPath>[:ro|rw]'")
-            host_path, mount_path = parts[0], parts[1]
+            host_path = validate_mount_path(parts[0], "hostMount hostPath")
+            mount_path = validate_mount_path(parts[1], "hostMount mountPath")
             mode = parts[2] if len(parts) == 3 else "rw"
             if mode not in ("ro", "rw"):
                 raise PlanError("hostMount mode must be 'ro' or 'rw'")
             read_only = mode == "ro"
         else:
             entry = fields(item, {"hostPath", "mountPath"}, {"readOnly"})
-            raw_host_path = entry["hostPath"]
-            raw_mount_path = entry["mountPath"]
-            if not isinstance(raw_host_path, str) or not raw_host_path or len(raw_host_path) > 512:
-                raise PlanError("hostMount hostPath must be a bounded non-empty string")
-            if (
-                not isinstance(raw_mount_path, str)
-                or not raw_mount_path.startswith("/")
-                or len(raw_mount_path) > 512
-            ):
-                raise PlanError("hostMount mountPath must be an absolute path")
-            host_path = raw_host_path
-            mount_path = raw_mount_path
+            host_path = validate_mount_path(entry["hostPath"], "hostMount hostPath")
+            mount_path = validate_mount_path(entry["mountPath"], "hostMount mountPath")
             raw_ro = entry.get("readOnly", False)
             boolean(raw_ro, "hostMount readOnly")
             assert isinstance(raw_ro, bool)
