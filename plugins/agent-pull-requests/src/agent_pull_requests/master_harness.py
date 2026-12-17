@@ -128,15 +128,15 @@ _STDERR_REDACTIONS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"(?i)\b((?:set-)?cookie)\s*:\s*[^\r\n]+"), r"\1: [REDACTED]"),
     (
         re.compile(
-            r"""(?i)(["']?(?:token|secret|password|passwd|api[_-]?key|access[_-]?token"""
-            r"""|refresh[_-]?token|authorization|cookie|credential|pat)["']?\s*[:=]\s*)"""
+            r"""(?i)(["']?(?:token|secret|password|passwd|api[\s_-]?key|access[\s_-]?token"""
+            r"""|refresh[\s_-]?token|authorization|cookie|credential|pat)["']?\s*[:=]\s*)"""
             r"""[^\r\n]+"""
         ),
         r"\1[REDACTED]",
     ),
     (
         re.compile(
-            r"""(?i)(--?(?:password|passwd|token|secret|api[-_]?key|pat|credential)"""
+            r"""(?i)(--?(?:password|passwd|token|secret|api[\s_-]?key|pat|credential)"""
             r"""["']?(?:\s*,\s*|\s+))[^\r\n]+"""
         ),
         r"\1[REDACTED]",
@@ -430,6 +430,8 @@ _HARNESS_CLEARED_ENV: tuple[str, ...] = (
     "AGENT_PULL_REQUESTS_HARNESS_ROLE",
     "AGENT_PULL_REQUESTS_VAULT_ENTRY",
     "AGENT_VAULT",
+    "AGENT_VAULT_CACHE",
+    "AGENT_VAULT_CACHE_DIR",
     "AGENT_VAULT_CONFIG",
     "AGENT_VAULT_PINNED_CONTEXT",
     "AGENT_VAULT_PORT",

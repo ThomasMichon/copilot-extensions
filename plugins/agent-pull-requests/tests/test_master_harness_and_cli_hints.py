@@ -940,6 +940,13 @@ def test_two_harness_subscribe_then_cancel_targets_owning_harness_not_default(
         assert out["ok"] is True
         assert "/v1/subscriptions/retire" in alpha_ops
         assert beta_ops == []
+
+        # Retrying cancel after local retirement/expiry still recovers org/alpha -> alpha harness!
+        alpha_ops.clear()
+        assert _cmd_cancel(cancel_args, no_daemon, lambda: state_dir) == 0
+        capsys.readouterr()
+        assert "/v1/subscriptions/retire" in alpha_ops
+        assert beta_ops == []
     finally:
         srv_a.shutdown()
         srv_a.server_close()
@@ -947,3 +954,41 @@ def test_two_harness_subscribe_then_cancel_targets_owning_harness_not_default(
         srv_b.server_close()
         t_a.join(timeout=2.0)
         t_b.join(timeout=2.0)
+
+
+def test_space_api_key_redaction_cache_env_isolation_and_list_numeric_hints(
+    tmp_path: Path,
+) -> None:
+    from agent_pull_requests import cli_hints, master_harness
+
+    # 1. Space-separated "API key" spelling redacted from credential-helper stderr.
+    sample_val = "opaqueSyntheticCredential927461"
+    redacted = master_harness.redact_credential_stderr(f"invalid API key: {sample_val}")
+    assert sample_val not in redacted
+    assert "[REDACTED]" in redacted
+
+    # 2. Switching harnesses clears inherited AGENT_VAULT_CACHE & AGENT_VAULT_CACHE_DIR.
+    decl = master_harness.HarnessDeclaration(harness_id="beta")
+    env = master_harness.harness_subprocess_env(
+        decl,
+        base_env={
+            "AGENT_VAULT_CACHE": "1",
+            "AGENT_VAULT_CACHE_DIR": str(tmp_path / "alpha-cache"),
+            "PATH": "/usr/bin",
+        },
+    )
+    assert "AGENT_VAULT_CACHE" not in env
+    assert "AGENT_VAULT_CACHE_DIR" not in env
+
+    # 3. `list` does not get invalid `--number` migration hints, while keeping `--repo`.
+    parser = build_parser()
+    assert cli_hints.build_migration_hint(
+        "unrecognized arguments: 42", ["list", "42"], parser=parser,
+    ) is None
+    assert cli_hints.build_migration_hint(
+        "unrecognized arguments: owner/repo 42", ["list", "owner/repo", "42"], parser=parser,
+    ) is None
+    repo_hint = cli_hints.build_migration_hint(
+        "unrecognized arguments: owner/repo", ["list", "owner/repo"], parser=parser,
+    )
+    assert repo_hint is not None and "list --repo owner/repo" in repo_hint

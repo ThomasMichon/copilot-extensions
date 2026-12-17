@@ -415,22 +415,32 @@ def _cmd_cancel(
                 ),
                 None,
             )
+            local_match = local_active
+            if local_match is None:
+                local_match = next(
+                    (
+                        s for s in store.list_subscriptions(include_retired=True)
+                        if s.get("subscription_id") == args.subscription_id
+                        or s.get("master_subscription_id") == args.subscription_id
+                    ),
+                    None,
+                )
             local_repo = (
-                str(local_active.get("repo") or "").strip()
-                if isinstance(local_active, dict)
+                str(local_match.get("repo") or "").strip()
+                if isinstance(local_match, dict)
                 else ""
             )
             if local_repo and hasattr(client, "for_repo"):
                 client = client.for_repo(local_repo)
             if client.supports_dynamic_subscriptions():
                 local_id = (
-                    str(local_active["subscription_id"])
-                    if isinstance(local_active, dict) and local_active.get("subscription_id")
+                    str(local_match["subscription_id"])
+                    if isinstance(local_match, dict) and local_match.get("subscription_id")
                     else args.subscription_id
                 )
                 recorded_master_id = (
-                    str(local_active.get("master_subscription_id") or "")
-                    if isinstance(local_active, dict)
+                    str(local_match.get("master_subscription_id") or "")
+                    if isinstance(local_match, dict)
                     else ""
                 )
                 # Translate strictly via the recorded local<->master incarnation link, NEVER by

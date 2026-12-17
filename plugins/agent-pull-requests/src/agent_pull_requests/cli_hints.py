@@ -10,10 +10,11 @@ from collections.abc import Collection, Sequence
 from typing import NoReturn
 
 _REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-_PR_TARGET_VERBS = frozenset({
+_PR_NUMBER_VERBS = frozenset({
     "status", "wait", "checks", "merge", "diff", "threads", "cursor",
-    "comment", "review", "ready", "nudge", "abandon", "list",
+    "comment", "review", "ready", "nudge", "abandon",
 })
+_PR_TARGET_VERBS = _PR_NUMBER_VERBS | frozenset({"list"})
 _GLOBAL_VALUE_OPTIONS = frozenset({"-p", "--project"})
 _VALUE_OPTIONS = frozenset({
     "-p", "--project", "--repo", "--number", "--timeout", "--interval", "--until", "--since",
@@ -174,7 +175,8 @@ def build_migration_hint(
     # 2. Legacy positional `<owner/repo> <number>` or `<number>` on PR verbs
     if verb in _PR_TARGET_VERBS and "unrecognized arguments" in message:
         if (
-            len(positionals) >= 2
+            verb in _PR_NUMBER_VERBS
+            and len(positionals) >= 2
             and _REPO_SLUG_RE.fullmatch(positionals[0][1])
             and positionals[1][1].isdigit()
             and "--repo" not in seen_options
@@ -187,7 +189,8 @@ def build_migration_hint(
                 f"  {cmd_prefix} {verb} --repo {repo_arg} --number {num_arg}{kept}"
             )
         if (
-            len(positionals) == 1
+            verb in _PR_NUMBER_VERBS
+            and len(positionals) == 1
             and positionals[0][1].isdigit()
             and "--number" not in seen_options
         ):
