@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
 import copy
 import os
 import subprocess
@@ -11,6 +12,24 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import config as cfg, git_ops
+
+_retired_finalized_cleanup: ContextVar[bool] = ContextVar(
+    "retired_finalized_owner_cleanup", default=False,
+)
+
+
+@contextlib.contextmanager
+def retired_finalized_cleanup_scope() -> Iterator[None]:
+    """Scope retired-parent proof strictly to cleanup of already-finalized records."""
+    token = _retired_finalized_cleanup.set(True)
+    try:
+        yield
+    finally:
+        _retired_finalized_cleanup.reset(token)
+
+
+def retired_finalized_cleanup_active() -> bool:
+    return _retired_finalized_cleanup.get()
 
 if TYPE_CHECKING:
     from .tracking import WorktreeRecord
@@ -559,3 +578,80 @@ def resolve_owner(
     except (AttributeError, KeyError, TypeError, OSError, ValueError, RuntimeError, cfg.yaml.YAMLError, git_ops.GitError):
         pass
     return None
+
+
+def resolve_retired_finalized_owner(
+    ref: ClaimRef | None, config: cfg.Config, *, child: WorktreeRecord,
+) -> Path | None:
+    """Resolve a same-host retired parent ledger during cleanup of a finalized child.
+
+    Guards the actual cross-space and live-claim invariants without spawning
+    Git or mux subprocesses on an already-retired parent:
+    - Never applies to active/unfinalized children or paired knowledge companions.
+    - Requires same-host reporter, finalized/archived absent local parent ledger
+      unregistered in Git's worktree inventory, and a unique settled claim.
+    """
+    from . import execution_spaces, tracking
+    from .checkout_hydration_catalog import is_dehydrated
+    from .record_reporting import same_reporter
+
+    if (
+        getattr(child, "status", None) != "finalized"
+        or getattr(child, "receiving_allocation_present", False)
+        or getattr(child, "pair_role", None) == "knowledge"
+        or ref is None or not ref.is_qualified or ref.project is None
+        or child.owner_claim_ref != ref
+    ):
+        return None
+    if (
+        not cfg._PROJECT_NAME_RE.fullmatch(ref.project)
+        or Path(ref.worktree_id).name != ref.worktree_id
+        or ref.worktree_id in {"", ".", "..", "@anchor"}
+        or "/" in ref.worktree_id or "\\" in ref.worktree_id
+    ):
+        return None
+    try:
+        path = cfg.project_dir(ref.project) / "worktrees" / f"{ref.worktree_id}.yaml"
+        if not path.is_file() or path.is_symlink():
+            return None
+        reporting_context = child._reporting_context if ref.project == child.repo else None
+        parent = tracking.load_record(path, copy_result=False, reporting_context=reporting_context)
+        if parent.status not in {"finalized", "archived"} or is_dehydrated(parent):
+            return None
+        if any(
+            getattr(getattr(subject, "_reporting_context", None), "unavailable", False)
+            for subject in (child, parent)
+        ) or not same_reporter(child, parent):
+            return None
+        receiving = config if config.repo_name == ref.project else execution_spaces.project_record_config(parent)
+        parent_repo = _receiving_repo(parent, receiving, retired=True)
+        if parent_repo is None or Path(parent.worktree_path).name != parent.worktree_id:
+            return None
+        target = os.path.normcase(str(Path(parent.worktree_path).resolve()))
+        if target in _registered_checkouts(Path(parent_repo.anchor).expanduser()):
+            return None
+        matching = 0
+        settled = 0
+        for candidate in parent.resources:
+            parsed = tracking.parse_claim_ref(candidate.ref)
+            if parsed is None:
+                continue
+            targets_child = (
+                (parsed.is_qualified and (parsed.project, parsed.worktree_id) == (child.repo, child.worktree_id))
+                or (not parsed.is_qualified and parent.repo == child.repo and parsed.worktree_id == child.worktree_id)
+            )
+            if not targets_child:
+                continue
+            matching += 1
+            if (
+                candidate.kind == "worktree"
+                and not candidate.metadata_opaque and not candidate.has_producer
+                and not candidate.handoff_bundle
+                and parsed.is_qualified and not parsed.session
+                and parsed.machine == ref.machine
+                and candidate.state in {"released", "abandoned", "at-rest"}
+            ):
+                settled += 1
+        return path if matching == 1 and settled == 1 else None
+    except (AttributeError, KeyError, TypeError, OSError, ValueError, RuntimeError, cfg.yaml.YAMLError, git_ops.GitError):
+        return None
