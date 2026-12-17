@@ -54,6 +54,22 @@ class AccountInventory:
     unmapped_owner_fallback: bool = False
     default_account: str | None = None
 
+    def remapped_owner_target(self, name: str) -> str | None:
+        """Mapped login when ``name`` is a repo owner (e.g. org) routed to another login."""
+        if not name:
+            return None
+        key = name.casefold()
+        if any(login.casefold() == key for login in self.accounts):
+            return None
+        mapped = self.owners.get(key)
+        if mapped and mapped.casefold() != key:
+            return mapped
+        return None
+
+    def is_remapped_owner(self, name: str) -> bool:
+        """True when ``name`` is a mapped repo owner routed to a different login."""
+        return self.remapped_owner_target(name) is not None
+
     def account_for(self, target: str) -> str | None:
         key = target.casefold() if "/" in target else target
         if key in self.repositories:
@@ -117,6 +133,61 @@ def token_for_account(login: str | None, *, fresh: bool = False) -> str | None:
     return _token_for_account(login)
 
 
+def _isolated_gh_env() -> dict[str, str]:
+    environment = {
+        key: value for key, value in os.environ.items()
+        if key.upper() not in {
+            "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
+            "GH_DEBUG", "GH_FORCE_TTY",
+        }
+    }
+    environment.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
+    return environment
+
+
+def is_account_confirmed_unauthenticated(login: str | None) -> bool:
+    """True only when ``login`` is affirmatively absent from all local auth stores.
+
+    Timeouts, subprocess launch errors, missing ``gh``, provider-backed tokens,
+    or ambient env tokens return ``False`` (unknown or authenticated, never
+    confirmed absent).
+    """
+    if not login:
+        return False
+    try:
+        from .picker_auth import credential_token
+
+        if credential_token(login) is not None:
+            return False
+    except Exception:
+        return False
+    ambient = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if ambient:
+        try:
+            from .allocation import _environment_context
+
+            ambient_login, _ = _environment_context(ambient, timeout=5)
+        except Exception:
+            return False
+        if ambient_login.casefold() == login.casefold():
+            return False
+    if shutil.which("gh") is None:
+        return False
+    try:
+        result = subprocess.run(
+            ["gh", "auth", "token", "--hostname", "github.com", "--user", login],
+            capture_output=True, text=True, timeout=5,
+            creationflags=_creation_flags(),
+            env=_isolated_gh_env(),
+        )
+    except Exception:
+        return False
+    if result.returncode == 0 and result.stdout.strip():
+        return False
+    combined = f"{result.stdout}\n{result.stderr}".lower()
+    return "no oauth token found" in combined or "not logged in" in combined
+
+
 @functools.lru_cache(maxsize=64)
 def _token_for_account(login: str | None) -> str | None:
     """Mint a GitHub.com token for ``login``, independent of ambient ``GH_HOST``.
@@ -126,20 +197,12 @@ def _token_for_account(login: str | None) -> str | None:
     """
     if not login or shutil.which("gh") is None:
         return None
-    environment = {
-        key: value for key, value in os.environ.items()
-        if key.upper() not in {
-            "GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN",
-            "GH_DEBUG", "GH_FORCE_TTY",
-        }
-    }
-    environment.update(GH_HOST="github.com", GH_PROMPT_DISABLED="1")
     try:
         result = subprocess.run(
             ["gh", "auth", "token", "--hostname", "github.com", "--user", login],
             capture_output=True, text=True, timeout=10,
             creationflags=_creation_flags(),
-            env=environment,
+            env=_isolated_gh_env(),
         )
     except Exception:
         return None

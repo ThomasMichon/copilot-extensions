@@ -3001,10 +3001,13 @@ def _require_codespace_scope(op: str, *, environment: dict[str, Any] | None = No
 
 def _cmd_doctor(*, json_output: bool = False) -> int:
     """Check gh auth, relay credential readiness, and provider hygiene."""
-    auth_findings = _gh_auth_preflight()
-    from .auth_preflight import emit_github_credential_doctor, run_github_credential_doctor_checks
+    from .auth_preflight import (
+        doctor_scope_cache, emit_github_credential_doctor, run_github_credential_doctor_checks,
+    )
 
-    github_credentials = run_github_credential_doctor_checks()
+    with doctor_scope_cache():
+        auth_findings = _gh_auth_preflight()
+        github_credentials = run_github_credential_doctor_checks()
     # Summary entry (back-compat): the first failing account's result, else the first.
     github_credential = next((c for c in github_credentials if not c.ok), github_credentials[0])
     provider_reports = scan_config_providers()
@@ -3753,10 +3756,9 @@ def _cmd_prune(args: argparse.Namespace) -> int:
     # Oldest-first: the box marked prunable longest ago is the safest to reclaim.
     prunable.sort(key=lambda s: s.state_at)
 
-    try:
-        live_names: set[str] | None = {cs.name for cs in list_codespaces()}
-    except RuntimeError:
-        live_names = None  # can't list (auth/network) -> don't gate on existence
+    from . import account_binding
+
+    live_names = account_binding.capture_complete_live_names(list_codespaces)
 
     pruned = 0
     for rec in prunable:
@@ -4398,20 +4400,18 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
     print(f"=== {mode}: pruning stale codespace state ===")
 
     removed = cleanup_stale(dry_run=args.dry_run)
-
-    ssh_count = len(removed["ssh_configs"])
-    socket_count = len(removed["sockets"])
-    total = ssh_count + socket_count
-
-    if ssh_count:
-        print(f"\nSSH configs ({ssh_count}):")
-        for p in removed["ssh_configs"]:
-            print(f"  {'[WOULD REMOVE]' if args.dry_run else '[REMOVED]'} {p}")
-
-    if socket_count:
-        print(f"\nSockets ({socket_count}):")
-        for p in removed["sockets"]:
-            print(f"  {'[WOULD REMOVE]' if args.dry_run else '[REMOVED]'} {p}")
+    tag = "[WOULD REMOVE]" if args.dry_run else "[REMOVED]"
+    sections = (
+        ("SSH configs", removed.get("ssh_configs", [])),
+        ("Sockets", removed.get("sockets", [])),
+        ("Stale account bindings", removed.get("account_bindings", [])),
+    )
+    total = sum(len(items) for _, items in sections)
+    for label, items in sections:
+        if items:
+            print(f"\n{label} ({len(items)}):")
+            for item in items:
+                print(f"  {tag} {item}")
 
     if total == 0:
         print("No stale state found")
