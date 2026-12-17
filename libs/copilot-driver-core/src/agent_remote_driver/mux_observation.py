@@ -266,17 +266,7 @@ def list_psmux(*, timeout: float = 5.0) -> dict[str, Observation] | None:
         prefix = namespace + "__" if namespace else ""
         from agent_remote_driver import mux_inventory
 
-        inventory = None
-        for attempt in range(2):
-            try:
-                inventory = mux_inventory.observe_memberships(
-                    timeout=_remaining(deadline), data_dir=root,
-                )
-                break
-            except ObservationUnavailable as exc:
-                if attempt == 1 or "identity changed" not in str(exc) or deadline - time.monotonic() <= 0.15:
-                    raise
-        assert inventory is not None
+        inventory = mux_inventory.observe_memberships(timeout=_remaining(deadline), data_dir=root)
         return {
             name: Observation("present", clients=clients, incarnation=incarnation)
             for base, (name, clients, incarnation) in inventory.items()

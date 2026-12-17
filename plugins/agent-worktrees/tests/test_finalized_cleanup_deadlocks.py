@@ -29,7 +29,7 @@ import test_creation_tail_repair as fixture_source
 
 from agent_worktrees import cleanup_gc_cli, cleanup_reap, config as cfg, execution_spaces, finalize_lock
 from agent_worktrees import git_ops, launch_seed_state, paired_cleanup, paired_cleanup_bulk
-from agent_worktrees import permissions, procs, psmux_observation, retained_checkout, sessions, tracking
+from agent_worktrees import permissions, procs, psmux_observation, sessions, tracking
 from pr_test_helpers import _git
 from test_local_worktree_authority import local_worktree  # noqa: F401
 
@@ -491,27 +491,24 @@ def test_reap_pair_fast_skips_unfinalized_and_already_retired_without_locks(
 # Windows mux retry/timeout, WinError 5 retry, and Next-step guidance
 # ---------------------------------------------------------------------------
 
-def test_list_psmux_honors_timeout_and_retries_transient_race(
+def test_list_psmux_honors_caller_timeout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_remote_driver import mux_inventory, mux_observation
-    from agent_remote_driver.mux_observation_types import ObservationUnavailable
 
     calls: list[float] = []
 
-    def flaky_observe(*, timeout: float, data_dir: Path | None = None) -> dict[str, tuple[str, int, str]]:
+    def observe(*, timeout: float, data_dir: Path | None = None) -> dict[str, tuple[str, int, str]]:
         calls.append(timeout)
-        if len(calls) == 1:
-            raise ObservationUnavailable("Native mux identity changed during observation")
         return {"sess-a": ("sess-a", 1, "$1:100")}
 
     monkeypatch.setattr(mux_observation, "_data_dir", lambda: tmp_path)
     monkeypatch.setattr(mux_observation, "_namespace", lambda value=None: "")
-    monkeypatch.setattr(mux_inventory, "observe_memberships", flaky_observe)
+    monkeypatch.setattr(mux_inventory, "observe_memberships", observe)
 
     counts = psmux_observation.list_session_counts(timeout=5.0)
     assert counts == {"sess-a": 1}
-    assert len(calls) == 2 and calls[0] > 1.5
+    assert len(calls) == 1 and calls[0] > 1.5
 
 
 def test_atomic_json_write_retries_transient_windows_permission_error(
