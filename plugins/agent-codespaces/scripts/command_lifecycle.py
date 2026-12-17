@@ -224,7 +224,7 @@ def _recovery_commands(binding: Any, primitive: Any, arguments: dict[str, Any]) 
             owned.update(matched)
         except Exception:
             continue
-    if owned < contents.keys():
+    if not (owned >= contents.keys()):
         raise binding.CommandOwnershipConflict(
             "Unrecognized global commands cannot be replaced without incumbent ownership."
         )

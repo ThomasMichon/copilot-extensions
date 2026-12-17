@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import shutil
+import subprocess
 import sys
+import types
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "pre_16686"
 
 
 def _load(path: Path, name: str) -> Any:
@@ -76,33 +80,122 @@ def test_recovery_commands_admits_promoted_installer_payload_binstubs_and_refuse
         lifecycle._recovery_commands(binding._rules(), primitive, arguments)
 
 
+def test_recovery_commands_refuses_incomparable_ownership_sets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When incumbent owns an extra retired command not in incoming contents, unrecognized incoming commands must fail."""
+    binding = _load(ROOT / "libs/payload-invocation/command_binding.py", "_test_cmd_binding_incomp")
+    lifecycle = _load(ROOT / "libs/payload-invocation/command_lifecycle.py", "_test_cmd_lifecycle_incomp")
+
+    home = tmp_path / "home"
+    local_bin = home / ".local" / "bin"
+    local_bin.mkdir(parents=True)
+    legacy_root = home / ".agent-bridge"
+    legacy_root.mkdir(parents=True)
+    (local_bin / "agent-bridge").write_text("#!/usr/bin/env bash\necho owned\n", encoding="utf-8")
+    (local_bin / "agent-bridge.ps1").write_text("Write-Output 'foreign'\n", encoding="utf-8")
+
+    installer_payload = ROOT / "plugins" / "agent-bridge"
+    primitive = binding._load_primitive(installer_payload)
+
+    class _FakeInventory:
+        def _plain(self, path: Path, *, file: bool = False) -> None:
+            return None
+
+        def profile_for(self, *_args: Any, **_kwargs: Any) -> Any:
+            return types.SimpleNamespace(local_bin_entries=("agent-bridge", "agent-bridge.ps1"))
+
+        def _local_bindings(self, *_args: Any, **_kwargs: Any) -> tuple[list[Path], set[str]]:
+            # Incomparable with contents.keys() == {"agent-bridge", "agent-bridge.ps1"}:
+            # recognizes an extra retired command while leaving agent-bridge.ps1 unowned.
+            return [], {"agent-bridge", "retired-legacy-command"}
+
+    monkeypatch.setattr(lifecycle, "_load_recovery_inventory", lambda *_args, **_kwargs: _FakeInventory())
+    arguments: dict[str, Any] = {
+        "payload_root": installer_payload,
+        "installer_payload_root": installer_payload,
+        "plugin_id": "agent-bridge",
+        "legacy_root": legacy_root,
+        "project_root": home,
+        "environment": {"HOME": str(home), "USERPROFILE": str(home)},
+    }
+
+    with pytest.raises(binding.CommandOwnershipConflict, match="Unrecognized global commands"):
+        lifecycle._recovery_commands(binding._rules(), primitive, arguments)
+
+
 @pytest.mark.parametrize(
-    ("plugin", "stub_name", "legacy_marker"),
+    ("plugin", "stub_name", "fixture_name"),
     [
-        ("agent-vault", "agent-vault.ps1", "{ $env:AGENT_RT_ROOT = $_root; . $_resolver -TraceMode $TraceMode }"),
-        ("agent-bridge", "agent-bridge", 'export AGENT_BRIDGE_INSTALL_DIR="$_root"'),
-        ("agent-bridge", "agent-bridge.ps1", "$env:AGENT_BRIDGE_INSTALL_DIR = $_root"),
-        ("agent-containers", "agent-containers", 'export AGENT_CONTAINERS_HOME="$_root"'),
-        ("agent-containers", "agent-containers.ps1", "$env:AGENT_CONTAINERS_HOME = $_root"),
-        ("agent-codespaces", "agent-codespaces", '_python="$(_resolve_python)"'),
-        ("agent-logger", "agent-logger", '[ -n "$AGENT_RT_PY" ] && exec "$AGENT_RT_PY" -m agent_logger "$@"'),
+        ("agent-vault", "agent-vault", "agent-vault.sh"),
+        ("agent-vault", "agent-vault.ps1", "agent-vault.ps1"),
+        ("agent-bridge", "agent-bridge", "agent-bridge.sh"),
+        ("agent-bridge", "agent-bridge.ps1", "agent-bridge.ps1"),
+        ("agent-containers", "agent-containers", "agent-containers.sh"),
+        ("agent-containers", "agent-containers", "agent-containers-ps-bash.sh"),
+        ("agent-containers", "agent-containers.ps1", "agent-containers.ps1"),
+        ("agent-codespaces", "agent-codespaces", "agent-codespaces.sh"),
+        ("agent-codespaces", "agent-codespaces.ps1", "agent-codespaces.ps1"),
+        ("agent-logger", "agent-logger", "agent-logger.sh"),
+        ("agent-logger", "agent-logger.ps1", "agent-logger.ps1"),
     ],
 )
-def test_installer_engine_commands_retains_pre_footprint_follow_predecessors(
-    tmp_path: Path, plugin: str, stub_name: str, legacy_marker: str,
+def test_owned_local_names_accepts_retained_pre_16686_binstubs_and_rejects_edits(
+    tmp_path: Path, plugin: str, stub_name: str, fixture_name: str,
 ) -> None:
     commands = _load(ROOT / "libs/installer-engine/installer_engine_commands.py", "_test_ie_cmds_pre16686")
     payload = ROOT / "plugins" / plugin
     root = tmp_path / f".{plugin}"
-    templates = commands._templates(payload, root, plugin, publisher_root=payload, home=tmp_path)
-    candidates = templates[stub_name]
-    assert any(legacy_marker in candidate for candidate in candidates), (
-        f"Missing pre-#16686 predecessor for {plugin}/{stub_name}"
+    module = plugin.replace("-", "_")
+
+    raw = (FIXTURES / fixture_name).read_text(encoding="utf-8")
+    if stub_name.endswith(".ps1"):
+        root_sub = str(root).replace("'", "''")
+        pub_sub = str(payload).replace("'", "''")
+    else:
+        root_sub = root.as_posix()
+        pub_sub = payload.as_posix()
+    pre_body = raw.replace("__ROOT__", root_sub).replace("__PUBLISHER__", pub_sub)
+
+    # Confirm the retained fixture is genuinely distinct from the current primary template.
+    current_primary = commands._templates(
+        payload, root, plugin, publisher_root=payload, home=tmp_path,
+    )[stub_name][0]
+    assert commands._text(pre_body) != commands._text(current_primary)
+
+    # Exact retained pre-#16686 binstub is recognized as owned.
+    owned = commands.owned_local_names(
+        payload, root, module, {stub_name: pre_body}, publisher_root=payload, home=tmp_path,
     )
+    assert owned == (stub_name,), f"Retained pre-#16686 fixture {fixture_name} was not owned"
+
+    # Edited counterparts must remain unowned.
+    edited = pre_body + "\n# local-user-edit\n"
+    assert commands.owned_local_names(
+        payload, root, module, {stub_name: edited}, publisher_root=payload, home=tmp_path,
+    ) == ()
 
 
 def test_agent_containers_deploy_manifest_records_staged_from_source_path() -> None:
-    init_sh = (ROOT / "plugins/agent-containers/scripts/init.sh").read_text(encoding="utf-8")
-    init_ps1 = (ROOT / "plugins/agent-containers/scripts/init.ps1").read_text(encoding="utf-8")
+    init_sh_path = ROOT / "plugins/agent-containers/scripts/init.sh"
+    init_ps1_path = ROOT / "plugins/agent-containers/scripts/init.ps1"
+    init_sh = init_sh_path.read_text(encoding="utf-8")
+    init_ps1 = init_ps1_path.read_text(encoding="utf-8")
     assert '"path": "${COPILOT_PLUGIN_STAGED_FROM:-$PLUGIN_DIR}"' in init_sh
-    assert "if ($env:COPILOT_PLUGIN_STAGED_FROM) { $env:COPILOT_PLUGIN_STAGED_FROM } else { $PluginDir }" in init_ps1
+    assert "$manifestSourcePath = if ($env:COPILOT_PLUGIN_STAGED_FROM) { $env:COPILOT_PLUGIN_STAGED_FROM } else { $PluginDir }" in init_ps1
+    assert "path    = ($manifestSourcePath -replace '\\\\', '/')" in init_ps1
+    assert "((if (" not in init_ps1
+
+    shell = shutil.which("pwsh") or shutil.which("powershell")
+    if shell:
+        parse_check = (
+            f"$e=$null;$t=$null;"
+            f"[void][System.Management.Automation.Language.Parser]::ParseFile('{str(init_ps1_path).replace(chr(39), chr(39)*2)}',[ref]$t,[ref]$e);"
+            f"if($e.Count -gt 0){{$e|ForEach-Object{{Write-Error $_.Message}};exit 1}}"
+        )
+        res = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-Command", parse_check],
+            capture_output=True, text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        assert res.returncode == 0, res.stdout + res.stderr

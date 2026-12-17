@@ -989,6 +989,7 @@ if ($kind -eq 'local') {
     $git = if ($SourceSelected) { $sourceManifestGit } else { Get-GitInfo -Path $repoRoot }
     $commit = $git.commit; $branch = $git.branch; $dirty = $git.dirty
 }
+$manifestSourcePath = if ($env:COPILOT_PLUGIN_STAGED_FROM) { $env:COPILOT_PLUGIN_STAGED_FROM } else { $PluginDir }
 $manifest = [ordered]@{
     schema_version = 3
     service        = 'agent-containers'
@@ -996,7 +997,7 @@ $manifest = [ordered]@{
     deployed_by    = "$($env:COMPUTERNAME.ToLower())-windows"
     source         = [ordered]@{
         kind    = $kind
-        path    = ((if ($env:COPILOT_PLUGIN_STAGED_FROM) { $env:COPILOT_PLUGIN_STAGED_FROM } else { $PluginDir }) -replace '\\', '/')
+        path    = ($manifestSourcePath -replace '\\', '/')
         repo    = 'copilot-extensions'
         plugin  = 'agent-containers'
         version = $ver
