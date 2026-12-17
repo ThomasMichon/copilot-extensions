@@ -167,15 +167,37 @@ def _dispatch_runtime_gate_ps1_shim(marker: str) -> str:
         f"# {marker}\n"
         "# launcher-capability: pipeline-input/v1\n"
         "$ErrorActionPreference = 'Stop'\n"
+        "$OutputEncoding = [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)\n"
         "$_pipelineInput = $MyInvocation.ExpectingInput\n"
+        "$_arguments = @($args)\n"
+        "$_module = 'agent_dispatch'\n"
+        "if ($env:AGENT_DISPATCH_COMMAND_MODULE) {\n"
+        "    if ($env:AGENT_DISPATCH_COMMAND_MODULE -cnotin @('agent_dispatch', 'agent_dispatch.board_cli')) {\n"
+        "        [Console]::Error.WriteLine('[agent-dispatch] unsupported command module.')\n"
+        "        exit 126\n"
+        "    }\n"
+        "    $_module = $env:AGENT_DISPATCH_COMMAND_MODULE\n"
+        "}\n"
         + _ps1_select_python_block("agent-dispatch", "AGENT_DISPATCH_INSTALL_DIR")
         + "Remove-Item Env:AGENT_DISPATCH_PAYLOAD_ROOT, Env:PYTHONHOME, Env:PYTHONPATH -ErrorAction SilentlyContinue\n"
         "$env:PYTHONUTF8 = '1'\n"
         "$ErrorActionPreference = 'Continue'\n"
-        "if ($_pipelineInput) {\n"
-        "    (Get-Variable input -ValueOnly) | & $py -I -B -X utf8 -m agent_dispatch @args\n"
+        "$_useBootstrap = ($PSVersionTable.PSVersion -lt [version]'7.3') -or\n"
+        "    ((Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue) -eq 'Legacy')\n"
+        "if ($_useBootstrap) {\n"
+        "    $_json = ConvertTo-Json -InputObject $_arguments -Compress\n"
+        "    $_encoded = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($_json))\n"
+        "    $_bootstrap = \"import base64,json,runpy,sys;m=sys.argv[1];sys.argv=[m]+\"\n"
+        "    $_bootstrap += \"json.loads(base64.b64decode(sys.argv[2]));runpy.run_module(m,run_name='__main__',alter_sys=True)\"\n"
+        "    if ($_pipelineInput) {\n"
+        "        (Get-Variable input -ValueOnly) | & $py -I -B -X utf8 -c $_bootstrap $_module $_encoded\n"
+        "    } else {\n"
+        "        & $py -I -B -X utf8 -c $_bootstrap $_module $_encoded\n"
+        "    }\n"
+        "} elseif ($_pipelineInput) {\n"
+        "    (Get-Variable input -ValueOnly) | & $py -I -B -X utf8 -m $_module @_arguments\n"
         "} else {\n"
-        "    & $py -I -B -X utf8 -m agent_dispatch @args\n"
+        "    & $py -I -B -X utf8 -m $_module @_arguments\n"
         "}\n"
         "exit $LASTEXITCODE\n"
     )
@@ -187,6 +209,10 @@ def _dispatch_runtime_gate_sh_shim(marker: str) -> str:
         "#!/bin/sh\n"
         f"# {marker}\n"
         "set -eu\n"
+        'case "${AGENT_DISPATCH_COMMAND_MODULE:-agent_dispatch}" in\n'
+        '    agent_dispatch|agent_dispatch.board_cli) _module="${AGENT_DISPATCH_COMMAND_MODULE:-agent_dispatch}" ;;\n'
+        "    *) printf '[agent-dispatch] unsupported command module.\\n' >&2; exit 126 ;;\n"
+        "esac\n"
         'profile="${HOME:-${USERPROFILE:-}}"\n'
         'new_root="$profile/.copilot-extensions/apps/agent-dispatch"\n'
         'export AGENT_DISPATCH_INSTALL_DIR="$new_root"\n'
@@ -203,7 +229,7 @@ def _dispatch_runtime_gate_sh_shim(marker: str) -> str:
         "fi\n"
         "unset AGENT_DISPATCH_PAYLOAD_ROOT PYTHONHOME PYTHONPATH\n"
         "export PYTHONUTF8=1\n"
-        'exec "$py" -I -B -X utf8 -m agent_dispatch "$@"\n'
+        'exec "$py" -I -B -X utf8 -m "$_module" "$@"\n'
     )
 
 

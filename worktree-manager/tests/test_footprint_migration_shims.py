@@ -1761,9 +1761,16 @@ def test_dispatch_and_index_retained_service_shims_move_interpreter_and_state_ro
                 "agent_dispatch/__init__.py": "",
                 "agent_dispatch/__main__.py": (
                     "import json, os, sys\n"
-                    "print(json.dumps({'argv': sys.argv[1:], "
+                    "stdin = '' if sys.stdin.isatty() else sys.stdin.read()\n"
+                    "print(json.dumps({'module': 'agent_dispatch', 'argv': sys.argv[1:], "
+                    "'stdin': stdin, "
                     "'install_dir': os.environ.get('AGENT_DISPATCH_INSTALL_DIR'), "
                     "'rt': os.environ.get('AGENT_RT_ROOT')}))\n"
+                ),
+                "agent_dispatch/board_cli.py": (
+                    "import json, os, sys\n"
+                    "print(json.dumps({'module': 'agent_dispatch.board_cli', 'argv': sys.argv[1:], "
+                    "'install_dir': os.environ.get('AGENT_DISPATCH_INSTALL_DIR')}))\n"
                 ),
             },
         ),
@@ -1811,8 +1818,42 @@ def test_dispatch_and_index_retained_service_shims_move_interpreter_and_state_ro
         )
         assert r_disp.returncode == 0, r_disp.stderr
         assert json.loads(r_disp.stdout.strip()) == {
-            "argv": ["serve", "--check"], "install_dir": expected_disp, "rt": expected_disp,
+            "module": "agent_dispatch", "argv": ["serve", "--check"], "stdin": "",
+            "install_dir": expected_disp, "rt": expected_disp,
         }
+
+        # Board CLI module selection via AGENT_DISPATCH_COMMAND_MODULE + unsupported module rejection.
+        r_board = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(disp_bin / "runtime-gate.ps1"), "--port", "9090"],
+            env={**env, "AGENT_DISPATCH_COMMAND_MODULE": "agent_dispatch.board_cli"},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_board.returncode == 0, r_board.stderr
+        assert json.loads(r_board.stdout.strip()) == {
+            "module": "agent_dispatch.board_cli", "argv": ["--port", "9090"], "install_dir": expected_disp,
+        }
+        r_bad_mod = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(disp_bin / "runtime-gate.ps1")],
+            env={**env, "AGENT_DISPATCH_COMMAND_MODULE": "os"},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_bad_mod.returncode == 126
+
+        # Legacy argument-passing mode preserves embedded JSON quotes, empty args, and UTF-8 piped input.
+        r_legacy_pipe = subprocess.run(
+            [
+                shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                (
+                    "$PSNativeCommandArgumentPassing = 'Legacy'; "
+                    f"'café — résumé' | & '{disp_bin / 'runtime-gate.ps1'}' --criteria-json '[\"label\"]' ''"
+                ),
+            ],
+            env=env, capture_output=True, text=True, encoding="utf-8", timeout=30, check=False,
+        )
+        assert r_legacy_pipe.returncode == 0, r_legacy_pipe.stderr
+        parsed_pipe = json.loads(r_legacy_pipe.stdout.strip())
+        assert parsed_pipe["argv"] == ["--criteria-json", '["label"]', ""]
+        assert parsed_pipe["stdin"].strip() == "café — résumé"
 
         # Simulate legacy service.ps1 loading legacy service.env first, then dot-sourcing service-runtime.ps1.
         r_idx = subprocess.run(
@@ -1837,8 +1878,25 @@ def test_dispatch_and_index_retained_service_shims_move_interpreter_and_state_ro
         )
         assert r_disp.returncode == 0, r_disp.stderr
         assert json.loads(r_disp.stdout.strip()) == {
-            "argv": ["serve", "--check"], "install_dir": expected_disp, "rt": expected_disp,
+            "module": "agent_dispatch", "argv": ["serve", "--check"], "stdin": "",
+            "install_dir": expected_disp, "rt": expected_disp,
         }
+
+        r_board = subprocess.run(
+            ["/bin/sh", str(disp_bin / "runtime-gate.sh"), "--port", "9090"],
+            env={**env, "AGENT_DISPATCH_COMMAND_MODULE": "agent_dispatch.board_cli"},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_board.returncode == 0, r_board.stderr
+        assert json.loads(r_board.stdout.strip()) == {
+            "module": "agent_dispatch.board_cli", "argv": ["--port", "9090"], "install_dir": expected_disp,
+        }
+        r_bad_mod = subprocess.run(
+            ["/bin/sh", str(disp_bin / "runtime-gate.sh")],
+            env={**env, "AGENT_DISPATCH_COMMAND_MODULE": "os"},
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_bad_mod.returncode == 126
 
         r_idx = subprocess.run(
             ["/bin/bash", str(idx_bin / "service-runtime.sh"), idx_root.as_posix(), "/usr/bin/uv", "service", ""],
