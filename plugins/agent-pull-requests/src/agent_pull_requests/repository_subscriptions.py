@@ -114,6 +114,14 @@ def _page(
         candidate_deselected = {**result, "deselected_reconciliations": deselected}
         if len(json.dumps(candidate_deselected, allow_nan=False).encode()) <= budget:
             result["deselected_reconciliations"] = deselected
+    terminal = [
+        item for item in row.get("terminal_reconciliations", ())
+        if item["number"] > after and (number is None or item["number"] == number)
+    ]
+    if terminal:
+        candidate_terminal = {**result, "terminal_reconciliations": terminal}
+        if len(json.dumps(candidate_terminal, allow_nan=False).encode()) <= budget:
+            result["terminal_reconciliations"] = terminal
     for pull in rows[:limit]:
         candidate = {**result, "pulls": [*result["pulls"], pull]}
         if len(json.dumps(candidate, allow_nan=False).encode()) > budget:

@@ -237,7 +237,8 @@ def _is_confirmed_terminal_pull(pull: Mapping[str, Any]) -> bool:
 
 
 def _add_pending_reconciliation(row: dict[str, Any], number: int) -> None:
-    _remove_deselected_reconciliation(row, number)
+    _remove_overflow_entry(row, "deselected_reconciliations", number)
+    _remove_overflow_entry(row, "terminal_reconciliations", number)
     pending = list(row.get("pending_reconciliations", ()))
     if number not in pending:
         if len(pending) >= MAX_PENDING_RECONCILIATIONS:
@@ -257,46 +258,39 @@ def _remove_pending_reconciliation(row: dict[str, Any], number: int) -> bool:
     return True
 
 
-def _remove_deselected_reconciliation(row: dict[str, Any], number: int) -> bool:
-    entries = row.get("deselected_reconciliations")
+def _remove_overflow_entry(row: dict[str, Any], field: str, number: int) -> bool:
+    entries = row.get(field)
     if not isinstance(entries, list):
         return False
     kept = [item for item in entries if item["number"] != number]
     if len(kept) == len(entries):
         return False
     if kept:
-        row["deselected_reconciliations"] = kept
+        row[field] = kept
     else:
-        row.pop("deselected_reconciliations", None)
+        row.pop(field, None)
     return True
 
 
-def _set_deselected_reconciliation(
-    row: dict[str, Any],
-    number: int,
-    *,
-    observed_at: int,
-    head_sha: str,
-    base_sha: str | None,
-) -> None:
+def _set_overflow_entry(row: dict[str, Any], field: str, item: dict[str, Any]) -> None:
+    head_sha, base_sha = item["head_sha"], item["base_sha"]
     if len(head_sha) > 256 or (base_sha is not None and len(base_sha) > 256):
         return
+    number = item["number"]
     _remove_pending_reconciliation(row, number)
-    entries = [
-        item for item in row.get("deselected_reconciliations", ())
-        if item["number"] != number
-    ]
+    other = (
+        "terminal_reconciliations"
+        if field == "deselected_reconciliations"
+        else "deselected_reconciliations"
+    )
+    _remove_overflow_entry(row, other, number)
+    entries = [existing for existing in row.get(field, ()) if existing["number"] != number]
     if len(entries) >= MAX_PENDING_RECONCILIATIONS:
-        oldest = min(entries, key=lambda item: (item["observed_at"], item["number"]))
+        oldest = min(entries, key=lambda entry: (entry["observed_at"], entry["number"]))
         entries.remove(oldest)
-    entries.append({
-        "number": number,
-        "observed_at": observed_at,
-        "head_sha": head_sha,
-        "base_sha": base_sha,
-    })
-    entries.sort(key=lambda item: item["number"])
-    row["deselected_reconciliations"] = entries
+    entries.append(item)
+    entries.sort(key=lambda entry: entry["number"])
+    row[field] = entries
 
 
 def _evict_departed_tombstone(
@@ -370,13 +364,10 @@ def _evict_departed_tombstone(
             and type(evicted.get("observed_at")) is int
             and evicted["observed_at"] > 0
         ):
-            _set_deselected_reconciliation(
-                row,
-                number,
-                observed_at=evicted["observed_at"],
-                head_sha=evicted["facts"]["head_sha"],
-                base_sha=evicted["facts"]["base_sha"],
-            )
+            _set_overflow_entry(row, "deselected_reconciliations", {
+                "number": number, "observed_at": evicted["observed_at"],
+                "head_sha": evicted["facts"]["head_sha"], "base_sha": evicted["facts"]["base_sha"],
+            })
     return True
 
 
@@ -574,10 +565,7 @@ class RepositoryProjection:
                             or pull.get("error") == "selection_reentry_unconfirmed"
                             or pull["facts"]["pr_state"] == "open" and not pull["facts"]["merged"]
                         ))
-                planned_numbers = (
-                    sorted(scan_numbers)[:MAX_PULLS * 2]
-                    + sorted(reconcile_numbers)[:MAX_PENDING_RECONCILIATIONS]
-                )
+                planned_numbers = sorted(scan_numbers)[:MAX_PULLS * 2] + sorted(reconcile_numbers)
                 for number in sorted(planned_numbers):
                     targets[(key, identity.repo, number)] = ObservationTarget(
                         key, identity.repo, number, frozenset(),
@@ -614,10 +602,11 @@ class RepositoryProjection:
                         (identity.key, identity.repo, num)
                         for num in row.get("pending_reconciliations", ())
                     )
-                    result.update(
-                        (identity.key, identity.repo, item["number"])
-                        for item in row.get("deselected_reconciliations", ())
-                    )
+                    for field in ("deselected_reconciliations", "terminal_reconciliations"):
+                        result.update(
+                            (identity.key, identity.repo, item["number"])
+                            for item in row.get(field, ())
+                        )
             return frozenset(result)
         return self._transaction(selected, **authority)
 
@@ -762,8 +751,13 @@ class RepositoryProjection:
                     [item["number"] for item in row.get("deselected_reconciliations", ())]
                     if scan is None else []
                 )
+                terminal_by_num = (
+                    {item["number"]: item for item in row.get("terminal_reconciliations", ())}
+                    if scan is None else {}
+                )
                 overflow_numbers = pending_numbers + [
-                    num for num in deselected_numbers if num not in pending_numbers
+                    num for num in (*deselected_numbers, *terminal_by_num)
+                    if num not in pending_numbers
                 ]
                 pending_set = frozenset(pending_numbers)
                 if overflow_numbers:
@@ -790,7 +784,11 @@ class RepositoryProjection:
                         facts = None
                     if facts is None:
                         if number not in pending_set:
-                            _remove_deselected_reconciliation(row, number)
+                            term_item = terminal_by_num.get(number)
+                            if term_item is not None and term_item.get("merged") is True:
+                                continue
+                            _remove_overflow_entry(row, "deselected_reconciliations", number)
+                            _remove_overflow_entry(row, "terminal_reconciliations", number)
                             if (
                                 len(row.get("pending_reconciliations", ()))
                                 < MAX_PENDING_RECONCILIATIONS
@@ -799,7 +797,8 @@ class RepositoryProjection:
                         continue
                     if _is_terminal_facts(facts):
                         _remove_pending_reconciliation(row, number)
-                        _remove_deselected_reconciliation(row, number)
+                        _remove_overflow_entry(row, "deselected_reconciliations", number)
+                        _remove_overflow_entry(row, "terminal_reconciliations", number)
                         event_id = _event(state, key, number, "terminal", facts, now)
                         if len(row["pulls"]) >= MAX_PULLS * 2 and not _evict_departed_tombstone(
                             row, known,
@@ -807,6 +806,11 @@ class RepositoryProjection:
                             allow_deselected_open=allow_deselected,
                             prefer_pending_overflow=True,
                         ):
+                            _set_overflow_entry(row, "terminal_reconciliations", {
+                                "number": number, "observed_at": observed_at,
+                                "pr_state": facts["pr_state"], "merged": facts["merged"],
+                                "head_sha": facts["head_sha"], "base_sha": facts["base_sha"],
+                            })
                             continue
                         restored: dict[str, Any] = {
                             "number": number, "member": False, "departed_at": observed_at,
@@ -829,14 +833,10 @@ class RepositoryProjection:
                         row["pulls"].append(restored)
                         known[number] = restored
                     else:
-                        _remove_pending_reconciliation(row, number)
-                        _set_deselected_reconciliation(
-                            row,
-                            number,
-                            observed_at=observed_at,
-                            head_sha=facts["head_sha"],
-                            base_sha=facts["base_sha"],
-                        )
+                        _set_overflow_entry(row, "deselected_reconciliations", {
+                            "number": number, "observed_at": observed_at,
+                            "head_sha": facts["head_sha"], "base_sha": facts["base_sha"],
+                        })
             _trim_bytes(state, now, first_new, 2 if self.store.repository_continuing else 1)
             return {"status": "projected", "cursor": state["next_sequence"] - 1}
         return self.store._review_transaction(apply, persist=True, **authority)
@@ -906,7 +906,8 @@ class RepositoryProjection:
                 ):
                     raise RepositoryBackpressure("retained repository summary capacity reached")
                 _remove_pending_reconciliation(row, number)
-                _remove_deselected_reconciliation(row, number)
+                _remove_overflow_entry(row, "deselected_reconciliations", number)
+                _remove_overflow_entry(row, "terminal_reconciliations", number)
                 new_pull: dict[str, Any] = {
                     "number": number, "member": True, "departed_at": None,
                     "observed_at": None, "error": "", "facts": None,

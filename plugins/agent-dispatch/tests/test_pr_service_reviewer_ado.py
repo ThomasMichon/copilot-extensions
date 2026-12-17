@@ -968,3 +968,145 @@ def test_pr_service_client_capabilities_parses_ado_identity_for_pinned_callers(
     assert validate_emitter_identity(caps.identity, pinned, SPACED_LANE)["repo"] == SPACED_REPO
     with pytest.raises(PRServiceUnavailableError):
         validate_identity(caps.identity, PRServiceScope())
+
+
+def test_evaluator_confirms_full_member_terminal_overflow_and_rejects_malformed_terminal(
+    tmp_path: Any,
+) -> None:
+    from pathlib import Path
+
+    from agent_dispatch.producers.evaluator import Abandon, Confirm, NoOp
+    from agent_dispatch.producers.pr_service_reviewer_evaluator import (
+        PRServiceReviewerEvaluator,
+        check_retained_tasks,
+    )
+    from agent_dispatch.relevance_evaluation import RelevanceJudgment
+    from agent_pull_requests.repository_audit import audit as repository_audit
+    from agent_pull_requests.repository_contract import (
+        MAX_PENDING_RECONCILIATIONS,
+        MAX_PULLS,
+        RepositoryIdentity,
+    )
+    from agent_pull_requests.repository_projection import RepositoryProjection
+    from agent_pull_requests.repository_state import validate as validate_state
+    from agent_pull_requests.watch_replay_store import ReplayStore
+
+    now = [1_700_000_060]
+    rev = "f" * 64
+    store = ReplayStore(
+        Path(tmp_path) / "store-overflow-terminal",
+        "pr-master",
+        clock=lambda: float(now[0]),
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    identity = RepositoryIdentity(
+        "pr-master", "azure-devops", ADO_LEGACY_ENDPOINT, "ado-reader", SPACED_REPO,
+    )
+    projection = RepositoryProjection(
+        store, (identity,), filtered_inventory_revisions={identity.key: rev},
+    )
+
+    # Fill full pending_reconciliations (800 entries: #1..#800) AND all 400 rows in row["pulls"]
+    # with active members (#801..#1200) so no row can be evicted when overflow PRs reconcile!
+    for batch_idx in range(6):
+        start = batch_idx * MAX_PULLS + 1
+        nums = list(range(start, start + MAX_PULLS))
+        outcome = "partial" if batch_idx in (0, 1, 5) else "complete"
+        projection.apply(
+            {
+                identity.key: {
+                    "outcome": outcome,
+                    "numbers": nums,
+                    "pages": 1,
+                    "error": "" if outcome == "complete" else "page_limit",
+                    "filter_revision": rev,
+                }
+            },
+            {(identity.key, identity.repo, n): _ado_snapshot(n) for n in nums},
+            expires_at=now[0] + 600,
+        )
+        now[0] += 5
+    state_full = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    assert len(projection.members(expires_at=now[0] + 600)) == MAX_PULLS * 2
+    assert len(state_full["repositories"][0]["pending_reconciliations"]) == MAX_PENDING_RECONCILIATIONS
+
+    # Reconcile overflow PR #1 as merged and PR #2 as closed-unmerged with 400 active members still full.
+    projection.apply(
+        {},
+        {
+            (identity.key, identity.repo, 1): _ado_snapshot(1, pr_state="closed", merged=True),
+            (identity.key, identity.repo, 2): _ado_snapshot(2, pr_state="closed", merged=False),
+        },
+        expires_at=now[0] + 600,
+    )
+    state = store._review_transaction(lambda d: d["repository_cache"], expires_at=now[0] + 600)
+    validate_state(state, "pr-master", version=2, activity=True)
+    assert len(state["repositories"][0]["pending_reconciliations"]) == MAX_PENDING_RECONCILIATIONS - 2
+    # Mark inventory complete for audit validation while terminal_reconciliations holds #1 and #2.
+    state["repositories"][0]["inventory"].update(outcome="complete", error="", observed_at=now[0])
+
+    audit_merged = repository_audit(state, identity, "consumer-1", now=now[0], number=1, activity=True)
+    assert audit_merged["pull"]["outcome"] == "terminal"
+    assert audit_merged["pull"]["member"] is False
+    assert audit_merged["pull"]["facts"]["merged"] is True
+
+    audit_closed = repository_audit(state, identity, "consumer-1", now=now[0], number=2, activity=True)
+    assert audit_closed["pull"]["outcome"] == "terminal"
+    assert audit_closed["pull"]["member"] is False
+    assert audit_closed["pull"]["facts"]["pr_state"] == "closed"
+    assert audit_closed["pull"]["facts"]["merged"] is False
+
+    cfg: dict[str, Any] = {
+        "target": "spo-core",
+        "reviewer": REVIEWER_UUID,
+        "provider": "azure-devops",
+        "endpoint": ADO_LEGACY_ENDPOINT,
+        "expected_repo": SPACED_REPO,
+    }
+
+    def _task(num: int) -> dict[str, Any]:
+        return {
+            "task_id": f"t-overflow-term-{num}",
+            "payload_ref": f"exampleorg.visualstudio.com/{SPACED_REPO}#{num}",
+            "payload_inline": (
+                f'{{"reviewer_loop":{{"pr_number":{num},"repo":"SharePoint Online/SPO.Core",'
+                '"provider":"azure-devops","endpoint":"https://exampleorg.visualstudio.com",'
+                '"target_repo":"exampleorg.visualstudio.com/SharePoint Online/SPO.Core"}}'
+            ),
+        }
+
+    # Merged terminal overflow -> Confirm & obsolete!
+    sub_merged = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now[0]), pr_client=_FakeAuditClient(audit_merged),  # type: ignore[arg-type]
+    ).evaluate({"type": "task.submitted", "task": _task(1)})
+    assert len(sub_merged) == 1 and isinstance(sub_merged[0], Confirm)
+    ret_merged = check_retained_tasks(
+        cfg, [{"snapshot": _task(1)}], clock=lambda: float(now[0]), pr_client=_FakeAuditClient(audit_merged),  # type: ignore[arg-type]
+    )
+    assert ret_merged["t-overflow-term-1"]["verdict"] == "obsolete"
+
+    # Closed-unmerged terminal overflow -> Abandon & obsolete!
+    sub_closed = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now[0]), pr_client=_FakeAuditClient(audit_closed),  # type: ignore[arg-type]
+    ).evaluate({"type": "task.submitted", "task": _task(2)})
+    assert len(sub_closed) == 1 and isinstance(sub_closed[0], Abandon)
+
+    # Malformed outcome="terminal" with open/unmerged facts MUST fail closed (unknown / NoOp).
+    bad_terminal_doc = {
+        **audit_closed,
+        "pull": {
+            **audit_closed["pull"],
+            "facts": {**audit_closed["pull"]["facts"], "pr_state": "open", "merged": False},
+        },
+    }
+    ev_bad = PRServiceReviewerEvaluator(
+        cfg, clock=lambda: float(now[0]), pr_client=_FakeAuditClient(bad_terminal_doc),  # type: ignore[arg-type]
+    )
+    rec_bad = ev_bad.evaluate({"type": "task.reconsider", "task": _task(2)})
+    assert isinstance(rec_bad[0], RelevanceJudgment) and rec_bad[0].verdict == "unknown"
+    sub_bad = ev_bad.evaluate({"type": "task.submitted", "task": _task(2)})
+    assert len(sub_bad) == 1 and isinstance(sub_bad[0], NoOp)
+

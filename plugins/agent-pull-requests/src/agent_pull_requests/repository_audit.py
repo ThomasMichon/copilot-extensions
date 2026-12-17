@@ -112,8 +112,15 @@ def audit(
         deselected_reconciliations = (
             repository.get("deselected_reconciliations", ()) if repository is not None else ()
         )
+        terminal_reconciliations = (
+            repository.get("terminal_reconciliations", ()) if repository is not None else ()
+        )
         deselected = next(
             (item for item in deselected_reconciliations if item["number"] == number),
+            None,
+        )
+        terminal = next(
+            (item for item in terminal_reconciliations if item["number"] == number),
             None,
         )
         if number in pending_reconciliations:
@@ -122,6 +129,20 @@ def audit(
                 "outcome": "reconcile_pending",
                 "member": False,
                 "reconcile_pending": True,
+            }
+        elif terminal is not None:
+            result["pull"] = {
+                "number": number,
+                "outcome": "terminal",
+                "member": False,
+                "observed_at": terminal["observed_at"],
+                "error": "",
+                "facts": {
+                    "pr_state": terminal["pr_state"],
+                    "merged": terminal["merged"],
+                    "head_sha": terminal["head_sha"],
+                    "base_sha": terminal["base_sha"],
+                },
             }
         elif deselected is not None:
             result["pull"] = {

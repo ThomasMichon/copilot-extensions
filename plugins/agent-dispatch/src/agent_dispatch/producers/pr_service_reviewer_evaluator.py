@@ -181,8 +181,27 @@ def _audit_pr_state(
     if isinstance(pull_doc, Mapping) and pull_doc.get("reconcile_pending") is True:
         raise PRServiceUnavailableError("pr_audit_reconcile_pending")
     outcome = pull_doc.get("outcome") if isinstance(pull_doc, Mapping) else None
-    if outcome not in (None, "observed", "deselected"):
+    if outcome not in (None, "observed", "deselected", "terminal"):
         raise PRServiceUnavailableError("pr_audit_unobserved")
+    if outcome == "terminal":
+        if not isinstance(pull_doc, Mapping) or pull_doc.get("member") is not False:
+            raise PRServiceUnavailableError("pr_audit_unobserved")
+        pr_state, is_merged, head_sha, base_sha, obs_at = validate_audit_pr(
+            pull_doc, now=now, max_age_seconds=max_age,
+        )
+        if not (is_merged or pr_state == "closed"):
+            raise PRServiceUnavailableError("pr_audit_unobserved")
+        state = _AuditPRState(
+            pr_state=pr_state,
+            is_merged=is_merged,
+            in_inventory=False,
+            head_sha=head_sha,
+            base_sha=base_sha,
+            observed_at=obs_at,
+        )
+        cache[ref.pr_number] = (audit_identity, state)
+        _verify_task_identity(audit_identity, ref, scope)
+        return state
     if outcome == "deselected" and (
         not has_filtered_inventory
         or not isinstance(pull_doc, Mapping)

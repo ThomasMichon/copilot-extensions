@@ -591,3 +591,152 @@ def test_historical_ado_association_does_not_block_active_github_pr_in_shadow_on
     assert r_hist["has_pr"] is False
     assert SHADOW_ONLY_ERROR_CODE not in r_hist.get("error", "")
 
+
+def test_pr_author_close_blocks_in_shadow_only_without_consuming_operation_id_and_retries_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+    from agent_worktrees import config as cfg, pr_author_close, providers as providers_pkg
+    from agent_worktrees.providers import pr_close_exec
+
+    ado_repo = "ExampleProject/ExampleRepo"
+    ado_org = "https://dev.azure.com/example-org"
+    head_sha = "a" * 40
+    op_id = "op-ado-shadow-retry-1"
+
+    config = cfg.Config(
+        srcroot="/tmp",
+        machine="host",
+        platform="linux",
+        repo_name="ado",
+        repos={
+            "ado": cfg.RepoConfig(
+                anchor="/tmp/ado",
+                worktree_root="/tmp/ado-wt",
+                default_branch="main",
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="azure-devops",
+                    repository=ado_repo,
+                    api_base=ado_org,
+                ),
+            ),
+        },
+    )
+
+    # Step 1: With SHADOW_ONLY enabled, pr-author-close refuses BEFORE credential acquisition,
+    # HTTP calls, or ledger consumption — leaving state_dir completely untouched.
+    monkeypatch.setenv(SHADOW_ONLY_ENV, "1")
+
+    def forbidden(*_args: Any, **_kwargs: Any) -> Any:
+        pytest.fail("shadow_only must refuse pr-author-close before auth, HTTP, or ledger")
+
+    monkeypatch.setattr(providers_pkg, "account_token_for_slug", forbidden)
+    monkeypatch.setattr(AzureDevOpsProvider, "_auth_header", forbidden)
+    monkeypatch.setattr(AzureDevOpsProvider, "_rest_call", forbidden)
+    monkeypatch.setattr(azure_devops_mod, "run_cli", forbidden)
+
+    refused = pr_author_close.close_pull_request(
+        config,
+        ado_repo,
+        42,
+        expected_head=head_sha,
+        operation_id=op_id,
+        confirm=True,
+        comment="Closing superseded PR.",
+        state_dir=tmp_path,
+    )
+    assert refused["ok"] is False
+    assert refused["provider"] == "azure-devops"
+    assert refused["reason"] == "preflight-refused"
+    assert SHADOW_ONLY_ERROR_CODE in refused["error"]
+    assert refused["actions"] == {
+        "comment": {"status": "not-attempted"},
+        "close": {"status": "not-attempted"},
+    }
+    assert list(tmp_path.iterdir()) == []
+
+    # Direct close_azure_devops entrypoint also preflights before ledger consumption.
+    direct_refused = pr_close_exec.close_azure_devops(
+        AzureDevOpsProvider(),
+        ado_repo,
+        42,
+        expected_head=head_sha,
+        operation_id=op_id,
+        comment="Closing superseded PR.",
+        api_base=ado_org,
+        state_dir=tmp_path,
+    )
+    assert direct_refused["ok"] is False
+    assert direct_refused["reason"] == "preflight-refused"
+    assert SHADOW_ONLY_ERROR_CODE in direct_refused["error"]
+    assert list(tmp_path.iterdir()) == []
+
+    # Step 2: Disable SHADOW_ONLY and retry the EXACT SAME operation_id — close must execute cleanly!
+    monkeypatch.delenv(SHADOW_ONLY_ENV, raising=False)
+    monkeypatch.setattr(providers_pkg, "account_token_for_slug", lambda _repo, _policy: "ado-pat")
+    monkeypatch.setattr(AzureDevOpsProvider, "_auth_header", lambda _self, _tok: ("Authorization: Basic dG9r", ""))
+
+    pr_status = {"status": "active"}
+    writes: list[str] = []
+
+    def fake_rest_call(
+        _self: AzureDevOpsProvider,
+        method: str,
+        url: str,
+        _auth_header: str,
+        payload: str | None = None,
+        **_kwargs: Any,
+    ) -> tuple[int, str]:
+        if method == "GET" and "/_apis/connectionData" in url:
+            return 200, json.dumps({"authorizedUser": {"id": "user-uuid-1"}})
+        if method == "GET" and "/pullRequests/42?" in url:
+            return 200, json.dumps({
+                "pullRequestId": 42,
+                "status": pr_status["status"],
+                "url": f"{ado_org}/ExampleProject/_git/ExampleRepo/pullrequest/42",
+                "repository": {
+                    "id": "repo-uuid-1",
+                    "name": "ExampleRepo",
+                    "project": {"id": "proj-uuid-1", "name": "ExampleProject"},
+                },
+                "lastMergeSourceCommit": {"commitId": head_sha},
+            })
+        if method == "POST" and "/pullRequests/42/threads" in url:
+            writes.append("comment")
+            assert payload is not None
+            return 201, json.dumps({"id": 701})
+        if method == "PATCH" and "/pullRequests/42?" in url:
+            writes.append("close")
+            assert json.loads(payload or "{}") == {"status": "abandoned"}
+            pr_status["status"] = "abandoned"
+            return 200, json.dumps({
+                "status": "abandoned",
+                "url": f"{ado_org}/ExampleProject/_git/ExampleRepo/pullrequest/42",
+            })
+        raise AssertionError(f"unexpected ADO REST call: {method} {url}")
+
+    monkeypatch.setattr(AzureDevOpsProvider, "_rest_call", fake_rest_call)
+
+    retried = pr_author_close.close_pull_request(
+        config,
+        ado_repo,
+        42,
+        expected_head=head_sha,
+        operation_id=op_id,
+        confirm=True,
+        comment="Closing superseded PR.",
+        state_dir=tmp_path,
+    )
+    assert retried["ok"] is True
+    assert retried["reason"] == "confirmed"
+    assert retried["actor"] == "user-uuid-1"
+    assert retried["actions"] == {
+        "comment": {"status": "confirmed"},
+        "close": {"status": "confirmed"},
+    }
+    assert retried["receipt"]["comment"]["thread_id"] == 701
+    assert writes == ["comment", "close"]
+
+

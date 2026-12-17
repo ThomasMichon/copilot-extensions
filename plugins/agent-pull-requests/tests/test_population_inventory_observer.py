@@ -2033,6 +2033,7 @@ def test_inventory_backpressure_recovers_across_multiple_bounded_cycles_for_term
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from agent_pull_requests import watch_observer as observation
+    from agent_pull_requests.repository_audit import audit as repository_audit
     from agent_pull_requests.repository_contract import MAX_PENDING_RECONCILIATIONS
     from agent_pull_requests.repository_state import validate as validate_state
 
@@ -2114,6 +2115,21 @@ def test_inventory_backpressure_recovers_across_multiple_bounded_cycles_for_term
         ev["number"] for ev in state_c1["events"] if ev["kind"] == "terminal"
     }
     assert set(m1_snaps) <= terminal_nums
+    # Even with all 400 active members retained in row["pulls"], drained terminal overflow PRs
+    # preserve audit-readable terminal merge facts instead of auditing as not_observed!
+    first_drained = m1_snaps[0]
+    audit_c1 = repository_audit(
+        state_c1, identity, "consumer-1", now=int(now[0]), number=first_drained, activity=True,
+    )
+    assert audit_c1["pull"]["outcome"] == "terminal"
+    assert audit_c1["pull"]["member"] is False
+    assert audit_c1["pull"]["facts"]["pr_state"] == "closed"
+    assert audit_c1["pull"]["facts"]["merged"] is True
+    q_c1 = observer.repositories.query(
+        identity.key, number=first_drained, expires_at=int(now[0]) + 600,
+    )
+    assert q_c1["terminal_reconciliations"][0]["number"] == first_drained
+    assert q_c1["terminal_reconciliations"][0]["merged"] is True
 
     # Cycle 2 drains 8 more (total 40 >= len(new_forty)), retries admission, and admits all 40!
     snaps_read.clear()
@@ -2135,6 +2151,156 @@ def test_inventory_backpressure_recovers_across_multiple_bounded_cycles_for_term
     # All 400 newly departed old members (#801..#1200) were preserved without dropping any
     # (except any already reconciled during Cycle 2's remaining post-inventory budget).
     assert (set(range(801, 1201)) - set(m2_snaps)) <= pending_c2
+
+    # Audited terminal overflow PR preserves merged=True facts after inventory completes too
+    # (never regresses to not_observed), and re-admission clears terminal_reconciliations.
+    audit_c2 = repository_audit(
+        state_c2, identity, "consumer-1", now=int(now[0]), number=first_drained, activity=True,
+    )
+    assert audit_c2["pull"]["outcome"] == "terminal"
+    assert audit_c2["pull"]["member"] is False
+    assert audit_c2["pull"]["facts"]["pr_state"] == "closed"
+    assert audit_c2["pull"]["facts"]["merged"] is True
+
+    # Schema validation rejects malformed terminal_reconciliations (empty, unsorted, overlapping,
+    # non-terminal state, oversize, invalid sha).
+    pending_overlap = state_c2["repositories"][0]["pending_reconciliations"][0]
+    for bad_terminal in (
+        [],
+        [
+            {"number": 9001, "observed_at": int(now[0]), "pr_state": "closed", "merged": True, "head_sha": "a" * 40, "base_sha": "b" * 40},
+            {"number": 9000, "observed_at": int(now[0]), "pr_state": "closed", "merged": True, "head_sha": "a" * 40, "base_sha": "b" * 40},
+        ],
+        [{"number": new_forty[0], "observed_at": int(now[0]), "pr_state": "closed", "merged": True, "head_sha": "a" * 40, "base_sha": "b" * 40}],
+        [{"number": pending_overlap, "observed_at": int(now[0]), "pr_state": "closed", "merged": True, "head_sha": "a" * 40, "base_sha": "b" * 40}],
+        [{"number": 9000, "observed_at": int(now[0]), "pr_state": "open", "merged": False, "head_sha": "a" * 40, "base_sha": "b" * 40}],
+        [
+            {"number": 10_000 + i, "observed_at": int(now[0]), "pr_state": "closed", "merged": True, "head_sha": "a" * 40, "base_sha": "b" * 40}
+            for i in range(MAX_PENDING_RECONCILIATIONS + 1)
+        ],
+        [{"number": 9000, "observed_at": int(now[0]), "pr_state": "closed", "merged": True, "head_sha": "a" * 257, "base_sha": "b" * 40}],
+    ):
+        corrupted = copy.deepcopy(state_c2)
+        corrupted["repositories"][0]["terminal_reconciliations"] = bad_terminal
+        with pytest.raises(ValueError, match="terminal_reconciliations"):
+            validate_state(corrupted, "ns-ado", version=2, activity=True)
+
+
+def test_plans_retains_full_1200_reconciliation_set_for_fair_cursor_rotation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_pull_requests import watch_observer as observation
+    from agent_pull_requests.repository_audit import audit as repository_audit
+    from agent_pull_requests.repository_contract import MAX_PENDING_RECONCILIATIONS
+    from agent_pull_requests.repository_state import validate as validate_state
+
+    script, log, control = _make_native_script(tmp_path)
+    expr = _ado_filter()
+    identity, binding = _binding(tmp_path, script, log, control, expr=expr)
+    now = [1_797_418_800.0]
+    store = ReplayStore(
+        tmp_path / "store-fair-1200",
+        "ns-ado",
+        clock=lambda: now[0],
+        repository_cache=True,
+        repository_continuing=True,
+        repository_activity=True,
+    )
+    store.provision()
+    observer = ReplayObserver(store, bindings=(binding,))
+    assert isinstance(observer.repositories, RepositoryProjection)
+
+    # Seed 400 retained departures (#801..#1200, all reconcile_pending=True in row["pulls"])
+    # PLUS 800 overflow entries (#1..#800 in pending_reconciliations) = 1,200 reconciliation PRs!
+    for batch_idx in range(6):
+        start = batch_idx * MAX_PULLS + 1
+        nums = list(range(start, start + MAX_PULLS))
+        outcome = "partial" if batch_idx in (0, 1, 5) else "complete"
+        observer.repositories.apply(
+            {
+                identity.key: {
+                    "outcome": outcome,
+                    "numbers": nums,
+                    "pages": 1,
+                    "error": "" if outcome == "complete" else "page_limit",
+                    "filter_revision": expr.revision,
+                }
+            },
+            {(identity.key, identity.repo, n): _snapshot(identity, n) for n in nums},
+            expires_at=int(now[0]) + 600,
+        )
+        now[0] += 5
+    # Complete empty scan departs all 400 retained members (#801..#1200) without inventory backpressure.
+    observer.repositories.apply(
+        {
+            identity.key: {
+                "outcome": "complete",
+                "numbers": [],
+                "pages": 1,
+                "error": "",
+                "filter_revision": expr.revision,
+            }
+        },
+        {},
+        expires_at=int(now[0]) + 600,
+    )
+    state_seeded = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=int(now[0]) + 600,
+    )
+    validate_state(state_seeded, "ns-ado", version=2, activity=True)
+    repo_row = state_seeded["repositories"][0]
+    assert len(repo_row["pulls"]) == MAX_PULLS * 2
+    assert all(p.get("reconcile_pending") is True for p in repo_row["pulls"])
+    assert len(repo_row["pending_reconciliations"]) == MAX_PENDING_RECONCILIATIONS
+
+    # plans() MUST include ALL 1,200 reconciliation entries — including higher-numbered departures > 800!
+    planned = observer.repositories.plans(
+        {identity.key: {"outcome": "complete", "numbers": []}},
+        expires_at=int(now[0]) + 600,
+    )
+    planned_nums = {key[2] for key in planned}
+    assert len(planned_nums) == MAX_PULLS * 2 + MAX_PENDING_RECONCILIATIONS
+    assert 1 in planned_nums and 800 in planned_nums
+    assert 801 in planned_nums and 1200 in planned_nums
+
+    # Even when PRs #1..#800 persistently return unavailable snapshots (None), fair cursor rotation
+    # reaches and reconciles higher-numbered departures (>800) across bounded cycles!
+    control.write_text(json.dumps({"outcome": "complete", "pulls": []}), encoding="utf-8")
+    attempted_high: list[int] = []
+
+    def _failing_low_ok_high(
+        repo: str, number: int, *_args: Any, **_kwargs: Any,
+    ) -> PRSnapshot | None:
+        if number <= MAX_PENDING_RECONCILIATIONS:
+            return None
+        attempted_high.append(number)
+        return _snapshot(identity, number, pr_state="closed", merged=True)
+
+    monkeypatch.setattr(observation, "fetch_snapshot", _failing_low_ok_high)
+    # Place cursor near the 800 boundary and run two bounded cycles: Cycle 1 hits unavailable
+    # snapshots on #797..#800 and advances the cursor, and Cycle 2 rotates cleanly into
+    # higher-numbered retained departures (#801..#804) without truncating >800 out of the ring!
+    observer._repository_reconcile_cursor = MAX_PENDING_RECONCILIATIONS - 4
+    now[0] += 10
+    res1 = observer.cycle(expires_at=int(now[0]) + 600)
+    assert res1["status"] == "observed"
+    assert attempted_high == []
+    now[0] += 10
+    res2 = observer.cycle(expires_at=int(now[0]) + 600)
+    assert res2["status"] == "observed"
+    assert any(num > MAX_PENDING_RECONCILIATIONS for num in attempted_high)
+    assert 801 in attempted_high
+
+    state_after = store._review_transaction(
+        lambda d: d["repository_cache"], expires_at=int(now[0]) + 600,
+    )
+    audit_801 = repository_audit(
+        state_after, identity, "consumer-1", now=int(now[0]), number=801, activity=True,
+    )["pull"]
+    assert audit_801["outcome"] == "observed"
+    assert audit_801["facts"]["merged"] is True
+    assert audit_801.get("reconcile_pending") is None
+
 
 
 

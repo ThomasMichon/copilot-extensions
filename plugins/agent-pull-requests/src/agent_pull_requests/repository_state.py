@@ -138,11 +138,13 @@ def validate(
     for row in value["repositories"]:
         has_pending = isinstance(row, dict) and "pending_reconciliations" in row
         has_deselected = isinstance(row, dict) and "deselected_reconciliations" in row
+        has_terminal = isinstance(row, dict) and "terminal_reconciliations" in row
         _fields(
             row,
             "identity inventory pulls"
             + (" pending_reconciliations" if has_pending else "")
-            + (" deselected_reconciliations" if has_deselected else ""),
+            + (" deselected_reconciliations" if has_deselected else "")
+            + (" terminal_reconciliations" if has_terminal else ""),
         )
         identity = RepositoryIdentity.parse(row["identity"])
         if identity.namespace != namespace or identity.key in targets:
@@ -221,6 +223,7 @@ def validate(
                     raise ValueError("invalid repository pending_reconciliations entry")
                 prev_pending = pending_num
                 pending_set.add(pending_num)
+        deselected_set: set[int] = set()
         if has_deselected:
             deselected_rows = row["deselected_reconciliations"]
             if (
@@ -250,6 +253,43 @@ def validate(
                 ):
                     raise ValueError("invalid repository deselected_reconciliations sha")
                 prev_deselected = item["number"]
+                deselected_set.add(item["number"])
+        if has_terminal:
+            terminal_rows = row["terminal_reconciliations"]
+            if (
+                not isinstance(terminal_rows, list)
+                or not terminal_rows
+                or len(terminal_rows) > MAX_PENDING_RECONCILIATIONS
+            ):
+                raise ValueError("invalid repository terminal_reconciliations")
+            prev_terminal = 0
+            for item in terminal_rows:
+                item = _fields(item, "number observed_at pr_state merged head_sha base_sha")
+                _integer(item["number"], 1)
+                _integer(item["observed_at"])
+                if (
+                    item["number"] <= prev_terminal
+                    or item["number"] in numbers
+                    or item["number"] in pending_set
+                    or item["number"] in deselected_set
+                ):
+                    raise ValueError("invalid repository terminal_reconciliations entry")
+                if (
+                    item["pr_state"] not in ("open", "closed")
+                    or type(item["merged"]) is not bool
+                    or not (item["merged"] is True or item["pr_state"] == "closed")
+                ):
+                    raise ValueError("invalid repository terminal_reconciliations state")
+                if (
+                    not isinstance(item["head_sha"], str)
+                    or len(item["head_sha"]) > 256
+                    or (
+                        item["base_sha"] is not None
+                        and (not isinstance(item["base_sha"], str) or len(item["base_sha"]) > 256)
+                    )
+                ):
+                    raise ValueError("invalid repository terminal_reconciliations sha")
+                prev_terminal = item["number"]
     registrations: set[str] = set()
     for row in value["registrations"]:
         _fields(row, "registration_id request_id consumer target expires_at acknowledged cancelled" + (
