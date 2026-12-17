@@ -664,12 +664,15 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     no_python_refusal = automatic_updates.automatic_update_refusal(auto_spec)
     assert no_python_refusal is not None and "maintenance.automatic is false" in no_python_refusal
 
-    # Add a slot Python interpreter, then verify a hard-linked .install-complete.json is rejected.
+    # Add uv.lock, .venv/pyvenv.cfg, and a .venv Python interpreter (matching runtime_application_binstubs),
+    # then verify a hard-linked .install-complete.json is still rejected.
     import os as _os
 
+    (slot_dir / "uv.lock").write_text("version = 1\n", encoding="utf-8")
     py_rel = Path(".venv") / ("Scripts/python.exe" if _os.name == "nt" else "bin/python")
     py_path = slot_dir / py_rel
     py_path.parent.mkdir(parents=True, exist_ok=True)
+    (slot_dir / ".venv" / "pyvenv.cfg").write_text("home = /tmp\n", encoding="utf-8")
     py_path.write_bytes(b"fixture")
     if _os.name != "nt":
         py_path.chmod(0o755)

@@ -230,27 +230,27 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                             and ("payload_hash" not in marker or isinstance(marker["payload_hash"], str))
                         ):
                             return False
+                        uv_lock = slot_dir / "uv.lock"
+                        _ordinary(uv_lock, _stat.S_ISREG)
                         venv_dir = slot_dir / ".venv"
-                        if _os.path.lexists(venv_dir):
-                            _ordinary(venv_dir, _stat.S_ISDIR)
+                        _ordinary(venv_dir, _stat.S_ISDIR)
+                        pyvenv_cfg = venv_dir / "pyvenv.cfg"
+                        _ordinary(pyvenv_cfg, _stat.S_ISREG)
                         subpaths = (
                             ("Scripts/python.exe", "bin/python")
                             if _os.name == "nt"
                             else ("bin/python", "Scripts/python.exe")
                         )
-                        for env_dir in (venv_dir, slot_dir):
-                            if not env_dir.is_dir():
+                        for sub in subpaths:
+                            candidate = venv_dir / sub
+                            if not _os.path.lexists(candidate):
                                 continue
-                            for sub in subpaths:
-                                candidate = env_dir / sub
-                                if not _os.path.lexists(candidate):
-                                    continue
-                                if _os.name == "nt":
-                                    if candidate.is_file() and not candidate.is_symlink():
-                                        return True
-                                else:
-                                    if candidate.is_file() and _os.access(candidate, _os.X_OK):
-                                        return True
+                            if _os.name == "nt":
+                                if candidate.is_file() and not candidate.is_symlink():
+                                    return True
+                            else:
+                                if candidate.is_file() and _os.access(candidate, _os.X_OK):
+                                    return True
                         return False
                     except (OSError, UnicodeError, ValueError):
                         return False
@@ -303,11 +303,12 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
             if not manager_root and not cell:
                 # Bootstrap writes install-footprint=new before staging succeeds. If an unpinned
                 # automatic request runs while the application Manager does not yet have a
-                # completed staged slot, also honor the legacy Manager's policy so opt-outs are
-                # never bypassed mid-migration.
+                # completed staged slot at the original (unresolved) app path, also honor the
+                # legacy Manager's policy so opt-outs are never bypassed mid-migration.
                 legacy_root = (Path.home() / ".worktree-manager").resolve()
+                raw_app_root = Path.home() / ".copilot-extensions" / "apps" / "worktree-manager"
                 assert ready_fn is not None
-                if root != legacy_root and not ready_fn(root):
+                if root != legacy_root and not ready_fn(raw_app_root):
                     legacy_refusal = _check_manager_policy(legacy_root)
                     if legacy_refusal is not None:
                         return legacy_refusal

@@ -95,23 +95,23 @@ def staged_app_manager_ready(app_root: Path) -> bool:
             and ("payload_hash" not in marker or isinstance(marker["payload_hash"], str))
         ):
             return False
+        uv_lock = slot_dir / "uv.lock"
+        _require_ordinary(uv_lock, stat.S_ISREG)
         venv_dir = slot_dir / ".venv"
-        if os.path.lexists(venv_dir):
-            _require_ordinary(venv_dir, stat.S_ISDIR)
+        _require_ordinary(venv_dir, stat.S_ISDIR)
+        pyvenv_cfg = venv_dir / "pyvenv.cfg"
+        _require_ordinary(pyvenv_cfg, stat.S_ISREG)
         subpaths = ("Scripts/python.exe", "bin/python") if os.name == "nt" else ("bin/python", "Scripts/python.exe")
-        for env_dir in (venv_dir, slot_dir):
-            if not env_dir.is_dir():
+        for sub in subpaths:
+            candidate = venv_dir / sub
+            if not os.path.lexists(candidate):
                 continue
-            for sub in subpaths:
-                candidate = env_dir / sub
-                if not os.path.lexists(candidate):
-                    continue
-                if os.name == "nt":
-                    if candidate.is_file() and not candidate.is_symlink():
-                        return True
-                else:
-                    if candidate.is_file() and os.access(candidate, os.X_OK):
-                        return True
+            if os.name == "nt":
+                if candidate.is_file() and not candidate.is_symlink():
+                    return True
+            else:
+                if candidate.is_file() and os.access(candidate, os.X_OK):
+                    return True
         return False
     except (OSError, UnicodeError, ValueError):
         return False
