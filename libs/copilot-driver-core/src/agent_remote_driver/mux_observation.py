@@ -257,9 +257,9 @@ def observe_psmux_many(sessions: list[str], *, timeout: float = 1.0) -> dict[str
         return dict(zip(names, pool.map(observe, names)))
 
 
-def list_psmux() -> dict[str, Observation] | None:
+def list_psmux(*, timeout: float = 5.0) -> dict[str, Observation] | None:
     """List membership and real client counts; use point reads for pane details."""
-    deadline = time.monotonic() + 1
+    deadline = time.monotonic() + max(0.1, min(timeout, 5.0))
     try:
         root = _data_dir()
         namespace = _namespace()

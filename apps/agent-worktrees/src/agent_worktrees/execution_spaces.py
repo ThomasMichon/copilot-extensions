@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import threading
 from collections.abc import Callable
 from dataclasses import replace
@@ -416,9 +417,31 @@ def require_record_mutation(record: Any, config: Any, *, recover_receiving: bool
             if not has_receiving_allocation and retained_checkout.resolve_owner(owner, config, child=record) is None:
                 from .paired_cleanup_state import authorizes_retired_parent
 
-                if not (retired_owner_authorized or authorizes_retired_parent(record, config)):
+                retired_finalized_parent = (
+                    retained_checkout.retired_finalized_cleanup_active()
+                    and getattr(record, "status", None) == "finalized"
+                    and retained_checkout.resolve_retired_finalized_owner(owner, config, child=record) is not None
+                )
+                if not (retired_owner_authorized or authorizes_retired_parent(record, config) or retired_finalized_parent):
+                    if getattr(record, "is_paired", False):
+                        guidance = (
+                            "Next step: inspect the paired worktree state and run "
+                            "'agent-worktrees --project <harness-repo> cleanup --worktree-id <harness-id> --paired' "
+                            "for joint pair cleanup."
+                        )
+                    elif owner.session:
+                        guidance = (
+                            f"Next step: inspect parent worktree '{owner.project}/{owner.worktree_id}' "
+                            "and confirm it is finalized with its claim settled before retrying cleanup."
+                        )
+                    else:
+                        guidance = (
+                            f"Next step: run 'agent-worktrees finalize {record.worktree_id} --recover-retired-owner "
+                            f"{record.owner_ref}' (archived parent) or 'agent-worktrees -p {record.repo} doctor "
+                            f"--repair-orphaned-owner {record.worktree_id} --fix' (missing parent)."
+                        )
                     raise ExecutionSpaceError(
-                        "owned local record requires its original receiving allocation or proven local parent"
+                        f"owned local record requires its original receiving allocation or proven local parent. {guidance}"
                     )
         return
     if reporting:
@@ -575,7 +598,12 @@ def require_cleanup_identity(record: Any, anchor: str | Path) -> bool:
 
     if record_machine_identity.machine_identity(record) is not None:
         config = project_record_config(record)
-        require_record_mutation(record, config)
+        with (
+            retained_checkout.retired_finalized_cleanup_scope()
+            if getattr(record, "status", None) == "finalized"
+            else contextlib.nullcontext()
+        ):
+            require_record_mutation(record, config)
         root = Path(config.default_repo.worktree_root).expanduser()
         checkout = Path(record.worktree_path)
         current_namespace = (
@@ -604,5 +632,10 @@ def require_cleanup_identity(record: Any, anchor: str | Path) -> bool:
         raise ExecutionSpaceError(f"execution-space registry is invalid: {exc}") from exc
     if not any(entry.execution_platform for entry in entries.values()):
         return False
-    require_project_record_mutation(record)
+    with (
+        retained_checkout.retired_finalized_cleanup_scope()
+        if getattr(record, "status", None) == "finalized"
+        else contextlib.nullcontext()
+    ):
+        require_project_record_mutation(record)
     return False

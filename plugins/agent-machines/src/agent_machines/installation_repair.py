@@ -36,6 +36,7 @@ from .installation_repair_restarts import RestartJournal as RestartJournal
 class OutcomeEvidence(TypedDict):
     module: str
     classification: str
+    configurationEmpty: str
     observedBefore: dict[str, str]
     selected: bool
     attempted: bool
@@ -44,6 +45,7 @@ class OutcomeEvidence(TypedDict):
     blockedBy: list[str]
     restart: str
     restartRequired: bool
+    satisfied: bool
 
 
 class RestartEvidence(TypedDict):
@@ -133,11 +135,18 @@ class Outcome:
         return {
             "module": self.module.qualified_id,
             "classification": self.module.classification.value,
+            "configurationEmpty": self.module.configuration_empty.value,
             "observedBefore": self.before.evidence(), "selected": True,
             "attempted": self.attempted, "installer": self.installer,
             "observedAfter": self.after.evidence() if self.after else None,
             "blockedBy": list(self.blocked_by), "restart": self.module.restart.value,
             "restartRequired": self.restart_required,
+            "satisfied": (
+                _satisfies(self.module, self.observed)
+                and not self.restart_required
+                and not self.blocked_by
+                and self.installer_succeeded
+            ),
         }
 
 

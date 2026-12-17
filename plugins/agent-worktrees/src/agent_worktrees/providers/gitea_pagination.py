@@ -27,6 +27,16 @@ def review_page(method: str, url: str) -> bool:
     ) is not None
 
 
+def pulls_page(method: str, url: str) -> bool:
+    return method == "GET" and re.search(
+        r"/api/v1/repos/[^/]+/[^/]+/pulls$", urlsplit(url).path,
+    ) is not None
+
+
+def counted_page(method: str, url: str) -> bool:
+    return review_page(method, url) or pulls_page(method, url)
+
+
 def counted_response(status: int, body: str) -> CountedResponse:
     """A missing count stays unknown; legacy response doubles retain their body."""
     content, separator, raw_count = body.rpartition("\n")

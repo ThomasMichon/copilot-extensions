@@ -45,6 +45,10 @@ class LocalWebhookUnsupported(LocalClientError):
     """The selected local service does not advertise webhook-ping wake support."""
 
 
+class LocalRefreshHintUnsupported(LocalClientError):
+    """The selected local service does not advertise refresh-hint support."""
+
+
 class _DeadlineSocket(socket.socket):
     deadline: float
 
@@ -108,6 +112,7 @@ class LocalClient:
         self.stale_reminders = False
         self.streaming = False
         self.webhook_ping_supported = False
+        self.refresh_hint_supported = False
         self.author_exclusions = False
 
     def _http(self, method: str, operation: str, value: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -174,6 +179,22 @@ class LocalClient:
             raise LocalClientError("invalid local webhook-ping response")
         return dict(reply["result"])
 
+    def refresh_hint(self, *, number: int) -> dict[str, Any]:
+        """Send a prioritized single-PR refresh hint over the local Unix socket."""
+        if type(number) is not int or not 1 <= number <= 2_147_483_647:
+            raise LocalClientError("invalid_repository_request")
+        self._select()
+        if not self.refresh_hint_supported:
+            raise LocalRefreshHintUnsupported(
+                "selected local service does not advertise refresh-hint support"
+            )
+        assert self.binding is not None
+        reply = self._http("POST", "refresh-hint", {**self.binding, "request": {"number": number}})
+        result = reply.get("result")
+        if reply.get("repository_key") != self.binding["repository_key"] or not isinstance(result, dict):
+            raise LocalClientError("local binding/result differs")
+        return dict(result)
+
     def _accept_selection(self, selected: dict[str, Any]) -> None:
         if selected.get("continuing") is not True or selected.get("storage") != self.storage or (
             selected.get("forge_writes") is not False or selected.get("task_emissions") is not False
@@ -187,6 +208,12 @@ class LocalClient:
             isinstance(wh, dict)
             and wh.get("protocol") == "agent-pull-requests.webhook-ping/v1"
             and wh.get("supported") is True
+        )
+        rh = selected.get("refresh_hint")
+        self.refresh_hint_supported = (
+            isinstance(rh, dict)
+            and rh.get("protocol") == "agent-pull-requests.refresh-hint/v1"
+            and rh.get("supported") is True
         )
         feature = selected.get("reviewer_actions")
         self.reviewer_actions = isinstance(feature, dict) and (

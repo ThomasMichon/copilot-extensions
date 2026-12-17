@@ -6,6 +6,7 @@ import argparse
 import importlib.util
 import json
 import subprocess
+import sys
 from pathlib import Path
 from typing import Any, cast
 
@@ -95,6 +96,116 @@ def repair_command() -> tuple[list[str], dict[str, str]]:
     )
 
 
+_MAX_WARNING_BYTES = driver.MAX_TEXT - 128
+
+
+def _truncate_utf8(text: str, max_bytes: int) -> str:
+    encoded = text.encode("utf-8")
+    if len(encoded) <= max_bytes:
+        return text
+    if max_bytes <= 3:
+        return encoded[:max_bytes].decode("utf-8", errors="ignore")
+    return encoded[: max_bytes - 3].decode("utf-8", errors="ignore") + "..."
+
+
+def _is_optional_incomplete(report: dict[str, Any]) -> bool:
+    return (
+        report.get("status") == "optional-incomplete"
+        and report.get("requiredSatisfied") is True
+        and report.get("interrupted") is not True
+    )
+
+
+def _optional_incomplete_warning(report: dict[str, Any]) -> str:
+    entries: list[str] = []
+    unknown_entries: list[str] = []
+    outcomes = report.get("outcomes")
+    if isinstance(outcomes, list):
+        for outcome in outcomes:
+            if not isinstance(outcome, dict) or outcome.get("classification") == "required":
+                continue
+            owner_satisfied = outcome.get("satisfied")
+            if owner_satisfied is True:
+                continue
+            observed = outcome.get("observedAfter") or outcome.get("observedBefore")
+            obs_state = observed.get("state") if isinstance(observed, dict) else None
+            obs_reason = observed.get("reason") if isinstance(observed, dict) else None
+            installer = outcome.get("installer")
+            installer_failed = isinstance(installer, dict) and not (
+                installer.get("status") == "exited" and installer.get("exitCode") == 0
+            )
+            blocked_by = outcome.get("blockedBy") if isinstance(outcome.get("blockedBy"), list) else []
+            restart_required = bool(outcome.get("restartRequired"))
+            if (
+                owner_satisfied is None
+                and (
+                    obs_state == "ready"
+                    or (
+                        obs_state == "configuration-empty"
+                        and outcome.get("configurationEmpty") == "satisfied"
+                    )
+                )
+                and not installer_failed
+                and not blocked_by
+                and not restart_required
+            ):
+                continue
+            module = str(outcome.get("module") or "unknown-module")
+            if (
+                owner_satisfied is None
+                and obs_state == "configuration-empty"
+                and outcome.get("configurationEmpty") is None
+                and not installer_failed
+                and not blocked_by
+                and not restart_required
+            ):
+                # Older owners omit both satisfied and configurationEmpty; keep
+                # these out of mixed-failure warnings rather than misreporting a
+                # satisfied empty module as skipped/incomplete.
+                unknown_entries.append(f"{module} (configuration-empty; satisfaction policy unknown)")
+                continue
+            if isinstance(installer, dict) and installer.get("reason"):
+                reason = str(installer["reason"])
+            elif installer_failed and isinstance(installer, dict):
+                exit_code = installer.get("exitCode")
+                reason = f"installer-{installer.get('status')}" + (
+                    f"(exit {exit_code})" if exit_code is not None else ""
+                )
+            elif blocked_by:
+                reason = "blocked-by:" + ",".join(str(item) for item in blocked_by)
+            elif restart_required:
+                reason = "restart-required"
+            elif obs_state and obs_reason:
+                reason = f"{obs_state}: {obs_reason}"
+            elif obs_reason:
+                reason = str(obs_reason)
+            elif obs_state:
+                reason = str(obs_state)
+            else:
+                reason = "incomplete"
+            entries.append(f"{module} ({reason})")
+    if not entries and unknown_entries:
+        entries = unknown_entries
+    if not entries:
+        return "optional module(s) incomplete (status: optional-incomplete)"
+    prefix = "skipped/incomplete optional module(s): "
+    kept: list[str] = []
+    used = len(prefix.encode("utf-8"))
+    for index, entry in enumerate(entries):
+        remaining = len(entries) - index - 1
+        reserve = len(f", ... (+{remaining + 1} more)".encode("utf-8")) if remaining >= 0 else 0
+        sep = ", " if kept else ""
+        addition = len((sep + entry).encode("utf-8"))
+        if used + addition + (reserve if remaining > 0 else 0) > _MAX_WARNING_BYTES:
+            if not kept:
+                return _truncate_utf8(prefix + entry, _MAX_WARNING_BYTES)
+            omitted = len(entries) - len(kept)
+            return f"{prefix}{', '.join(kept)}, ... (+{omitted} more)"
+        kept.append(entry)
+        used += addition
+    return prefix + ", ".join(kept)
+
+
 def _request(command: list[str], environment: dict[str, str], cwd: Path, arguments: list[str]) -> dict[str, Any]:
     result = _worktrees.run_caller_owned(
         [*command, *arguments], cwd=cwd, env=environment, timeout=900,
@@ -109,6 +220,13 @@ def _request(command: list[str], environment: dict[str, str], cwd: Path, argumen
         )
         raise driver.DriverError(f"installation owner returned no valid result; {detail}") from error
     if result.returncode or not isinstance(report, dict):
+        if (
+            "--apply" in arguments
+            and result.returncode == 2
+            and isinstance(report, dict)
+            and _is_optional_incomplete(report)
+        ):
+            return report
         failure = report if isinstance(report, dict) else {"status": "invalid-result"}
         raise driver.DriverError(
             "installation owner refused dependency maintenance; inspect before retrying: "
@@ -182,9 +300,22 @@ def _maintain(
             command, environment, cwd,
             [*base, *selection, "--apply", "--refresh", "--expected-plan-digest", plan["planDigest"]],
         )
-        if completed.get("status") != "ready" or completed.get("requiredSatisfied") is not True:
-            raise driver.DriverError("selected driver dependencies did not converge; inspect installation-repair")
-        return driver.make_result("applied", "selected driver runtime dependencies converged"), attempted
+        if (
+            completed.get("status") == "ready"
+            and completed.get("requiredSatisfied") is True
+            and completed.get("interrupted") is not True
+        ):
+            return driver.make_result("applied", "selected driver runtime dependencies converged"), attempted
+        if _is_optional_incomplete(completed):
+            warning = _optional_incomplete_warning(completed)
+            return driver.make_result(
+                "applied",
+                _truncate_utf8(
+                    f"selected required driver runtime dependencies converged; warning: {warning}",
+                    driver.MAX_TEXT,
+                ),
+            ), attempted
+        raise driver.DriverError("selected driver dependencies did not converge; inspect installation-repair")
     except OwnedCleanupError:
         raise
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, driver.DriverError) as error:
@@ -216,6 +347,16 @@ def command(args: argparse.Namespace) -> int:
     else:
         states = {result["state"] for result in results}
         state = "applied" if "applied" in states else "planned" if "planned" in states else "ready"
-        result = driver.make_result(state, f"checked {len(results)} SSH repository context(s)")
+        warnings = [
+            result["detail"].split("; warning: ", 1)[1]
+            for result in results
+            if "; warning: " in result["detail"]
+        ]
+        detail = f"checked {len(results)} SSH repository context(s)"
+        if warnings:
+            bounded_warning = _truncate_utf8(" | ".join(warnings), _MAX_WARNING_BYTES)
+            print(f"agent-ssh driver-dependencies: warning: {bounded_warning}", file=sys.stderr)
+            detail = _truncate_utf8(f"{detail}; warning: {bounded_warning}", driver.MAX_TEXT)
+        result = driver.make_result(state, detail)
     print(json.dumps(result) if args.json else driver.render_human(result, "driver-dependencies"))
     return driver.exit_code(result)

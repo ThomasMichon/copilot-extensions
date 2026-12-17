@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 import warnings
 from functools import wraps
 from pathlib import Path
@@ -110,7 +111,14 @@ def _atomic_json_write(path: Path, data: Any, header: str = "") -> None:
     try:
         with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
             stream.write(header + json.dumps(data, indent=2))
-        os.replace(tmp, path)
+        for attempt in range(5):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if os.name != "nt" or attempt == 4:
+                    raise
+                time.sleep(0.02 * (2 ** attempt))
     except BaseException:
         try:
             os.unlink(tmp)

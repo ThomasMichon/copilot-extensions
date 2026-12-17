@@ -34,6 +34,8 @@ def _integer(value: object, minimum: int = 0) -> None:
 METADATA_RESERVE_BYTES = 1_048_576
 BASELINE_BYTES = 1_000_000
 FACT_FIELDS = "repo from assigned created_at activity_at tags publication"
+FACT_FIELDS_V4 = FACT_FIELDS + " assigned_groups"
+_UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 def release_inactive(state: Document, now: int) -> None:
     for row in state["registrations"]:
@@ -60,16 +62,18 @@ def event_id(value: object) -> None:
         raise ValueError("invalid filtered event identity")
 
 
-def facts(value: Document, identity: RepositoryIdentity) -> None:
-    _fields(value, FACT_FIELDS)
+def facts(value: Document, identity: RepositoryIdentity, *, native_groups: bool = False) -> None:
+    _fields(value, FACT_FIELDS_V4 if native_groups else FACT_FIELDS)
     if value["repo"] != identity.repo:
         raise ValueError("population facts differ from admitted repository")
-    for name in ("from", "assigned", "tags"):
+    list_fields = ("from", "assigned", "assigned_groups", "tags") if native_groups else ("from", "assigned", "tags")
+    for name in list_fields:
         items = value[name]
         if items is not None and (
             not isinstance(items, list) or len(items) > 1000
             or any(not isinstance(item, str) or not item or len(item) > 256 for item in items)
             or len(set(items)) != len(items)
+            or (name == "assigned_groups" and any(_UUID_RE.fullmatch(item) is None for item in items))
         ):
             raise ValueError("invalid population identities/tags")
     for name in ("created_at", "activity_at"):
@@ -89,7 +93,7 @@ def facts(value: Document, identity: RepositoryIdentity) -> None:
         raise ValueError("population facts exceed byte capacity")
 
 
-def coverage(value: Document) -> None:
+def coverage(value: Document, *, max_pages: int = 4) -> None:
     _fields(value, "outcome observed_at last_complete_at error pages")
     if value["outcome"] not in ("unknown", "complete", "partial", "unavailable"):
         raise ValueError("invalid population coverage")
@@ -97,7 +101,7 @@ def coverage(value: Document) -> None:
         if value[name] is not None:
             _integer(value[name])
     _integer(value["pages"])
-    if value["pages"] > 4 or not isinstance(value["error"], str) or len(value["error"]) > 128:
+    if value["pages"] > max_pages or not isinstance(value["error"], str) or len(value["error"]) > 128:
         raise ValueError("invalid population coverage bounds")
 
 
@@ -109,8 +113,10 @@ def _members(value: object) -> None:
 
 
 def validate(value: object, namespace: str, *, version: int = 3) -> None:
-    if version != 3:
+    if version not in (3, 4):
         raise ValueError("filtered storage generation unsupported")
+    native_groups = version == 4
+    max_pages = 20 if native_groups else 4
     _fields(value, "repositories registrations events next_sequence")
     value = cast(Document, value)
     _integer(value["next_sequence"], 1)
@@ -126,7 +132,7 @@ def validate(value: object, namespace: str, *, version: int = 3) -> None:
         if identity.namespace != namespace or identity.key in identities:
             raise ValueError("filtered namespace/repository differs")
         identities[identity.key] = identity
-        coverage(repository["inventory"])
+        coverage(repository["inventory"], max_pages=max_pages)
         if not isinstance(repository["pulls"], list) or len(repository["pulls"]) > MAX_PULLS * 2:
             raise RepositoryBackpressure("filtered current-fact capacity exceeded")
         numbers: list[int] = []
@@ -134,7 +140,7 @@ def validate(value: object, namespace: str, *, version: int = 3) -> None:
             _fields(pull, "number facts observed_at")
             _integer(pull["number"], 1)
             _integer(pull["observed_at"])
-            facts(pull["facts"], identity)
+            facts(pull["facts"], identity, native_groups=native_groups)
             numbers.append(pull["number"])
         if len(set(numbers)) != len(numbers):
             raise ValueError("duplicate population identity")
@@ -177,8 +183,8 @@ def validate(value: object, namespace: str, *, version: int = 3) -> None:
             if type(pull["number"]) is not int or str(pull["number"]) != number:
                 raise ValueError("invalid projected population identity")
             _integer(pull["observed_at"])
-            facts(pull["facts"], identities[row["target"]])
-        coverage(row["coverage"])
+            facts(pull["facts"], identities[row["target"]], native_groups=native_groups)
+        coverage(row["coverage"], max_pages=max_pages)
         _integer(row["generation"], 1)
         _integer(row["projected_sequence"])
         if row["projected_sequence"] >= value["next_sequence"]:
@@ -201,9 +207,9 @@ def validate(value: object, namespace: str, *, version: int = 3) -> None:
         if event["kind"] not in ("entry", "change", "departure", "coverage"):
             raise ValueError("invalid filtered event kind")
         if event["kind"] == "coverage":
-            coverage(event["facts"])
+            coverage(event["facts"], max_pages=max_pages)
         elif event["facts"] is not None:
-            facts(event["facts"], identities[event["target"]])
+            facts(event["facts"], identities[event["target"]], native_groups=native_groups)
     trim(value, new_sequence=value["next_sequence"], now=0, validate_only=True)
 
 
