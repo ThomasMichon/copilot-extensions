@@ -861,7 +861,10 @@ def _cmd_ui(args: argparse.Namespace) -> None:
 
 def register_service_start_commands(sub: argparse._SubParsersAction[Any]) -> None:
     from .diagnostic_logs import register_log_commands
+    from .federation_hub_app import register_hub_command
+
     register_log_commands(sub)
+    register_hub_command(sub)
     core = _core()
 
     sub.add_parser("__source-start", help=argparse.SUPPRESS).set_defaults(func=_cmd_source_start)

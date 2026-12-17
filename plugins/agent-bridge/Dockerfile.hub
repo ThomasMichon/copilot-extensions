@@ -1,0 +1,40 @@
+# Container packaging for agent-bridge zero-agent Federation Hub mode.
+# Build from the repository root so local workspace libs resolve cleanly:
+#   docker build -f plugins/agent-bridge/Dockerfile.hub -t agent-bridge-hub .
+
+FROM python:3.12-slim AS builder
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy
+
+RUN pip install --no-cache-dir uv==0.6.14
+
+WORKDIR /build
+COPY libs/ /build/libs/
+COPY plugins/agent-bridge/ /build/plugins/agent-bridge/
+
+RUN uv venv /opt/venv \
+    && uv pip install --python /opt/venv/bin/python --no-cache /build/plugins/agent-bridge
+
+FROM python:3.12-slim AS runtime
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PATH="/opt/venv/bin:${PATH}" \
+    AGENT_BRIDGE_HUB_HOST="0.0.0.0" \
+    AGENT_BRIDGE_HUB_PORT="9285"
+
+RUN groupadd --gid 10001 hub \
+    && useradd --uid 10001 --gid 10001 --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin hub
+
+COPY --from=builder /opt/venv /opt/venv
+
+USER 10001:10001
+EXPOSE 9285
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD python -c "import os, urllib.request; port = os.environ.get('AGENT_BRIDGE_HUB_PORT', '9285'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health?probe=liveness', timeout=3)"
+
+ENTRYPOINT ["agent-bridge", "hub"]

@@ -1,0 +1,403 @@
+"""Tests for the zero-agent federation Hub ASGI server, WS/SSE ingress, fan-out, and RPC."""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
+
+from agent_bridge.__main__ import build_parser
+from agent_bridge.federation_config import (
+    FederationHubConfig,
+    build_federation_auth_headers,
+)
+from agent_bridge.federation_hub_app import create_hub_app
+from agent_bridge.federation_wire import (
+    FEDERATION_CAPABILITY,
+    HelloFrame,
+    LiveSessionEventFrame,
+    PingFrame,
+    RpcResponseFrame,
+    SessionEventFrame,
+    SnapshotFrame,
+    StateDeltaFrame,
+)
+
+
+def _make_hub_config(**overrides: Any) -> FederationHubConfig:
+    defaults: dict[str, Any] = {
+        "hub_id": "hub-test",
+        "caller_token": "caller-tok-123",
+        "spoke_token": "spoke-shared-456",
+        "spoke_tokens": {"spoke-a": "spoke-a-tok", "spoke-b": "spoke-b-tok"},
+        "heartbeat_timeout_s": 30.0,
+        "disconnect_evict_s": 60.0,
+        "rpc_timeout_s": 5.0,
+    }
+    defaults.update(overrides)
+    return FederationHubConfig(**defaults)
+
+
+def test_hub_fails_closed_without_tokens() -> None:
+    with pytest.raises(ValueError, match="caller_token"):
+        create_hub_app(FederationHubConfig())
+
+
+def test_hub_health_and_caller_auth_boundaries() -> None:
+    app = create_hub_app(_make_hub_config())
+    with TestClient(app) as client:
+        # Unauthenticated liveness & full health
+        live = client.get("/health?probe=liveness")
+        assert live.status_code == 200
+        assert live.json()["mode"] == "hub"
+
+        health = client.get("/health")
+        assert health.status_code == 200
+        body = health.json()
+        assert body["mode"] == "hub"
+        assert body["capabilities"][FEDERATION_CAPABILITY] == 1
+        assert body["federation"]["connected_spokes"] == 0
+
+        # Missing or wrong caller token rejected on API routes
+        assert client.get("/api/v1/agents").status_code == 401
+        assert client.get(
+            "/api/v1/agents", headers=build_federation_auth_headers("wrong-tok")
+        ).status_code == 403
+        # Spoke token cannot access caller routes
+        assert client.get(
+            "/api/v1/agents", headers=build_federation_auth_headers("spoke-a-tok")
+        ).status_code == 403
+
+        ok = client.get(
+            "/api/v1/agents", headers=build_federation_auth_headers("caller-tok-123")
+        )
+        assert ok.status_code == 200
+        assert ok.json()["agents"] == []
+
+
+def test_spoke_ws_auth_and_impersonation_refusal() -> None:
+    app = create_hub_app(_make_hub_config(spoke_token=None))
+    with TestClient(app) as client:
+        # Missing token closes with 4401
+        with pytest.raises(WebSocketDisconnect) as exc:
+            with client.websocket_connect("/api/v1/federation/ws"):
+                pass
+        assert exc.value.code == 4401
+
+        # Token for spoke-a cannot register as spoke-b
+        with client.websocket_connect(
+            "/api/v1/federation/ws",
+            headers=build_federation_auth_headers("spoke-a-tok"),
+        ) as ws:
+            ws.send_text(
+                HelloFrame(spoke_id="spoke-b", epoch="ep-1").model_dump_json()
+            )
+            with pytest.raises(WebSocketDisconnect) as exc2:
+                ws.receive_text()
+            assert exc2.value.code == 4403
+
+
+def test_spoke_ws_snapshot_deltas_live_sse_two_writer_safety_and_shutdown() -> None:
+    app = create_hub_app(_make_hub_config())
+    caller_hdrs = build_federation_auth_headers("caller-tok-123")
+    spoke_hdrs = build_federation_auth_headers("spoke-a-tok")
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/v1/federation/ws", headers=spoke_hdrs) as ws:
+            ws.send_text(
+                HelloFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    machine="host-a",
+                    environment="linux",
+                ).model_dump_json()
+            )
+            ack = json.loads(ws.receive_text())
+            assert ack["type"] == "hello_ack"
+            assert ack["hub_id"] == "hub-test"
+
+            ws.send_text(
+                SnapshotFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    agents=[{"name": "host-a", "project": "demo", "spawnable": True}],
+                    worktrees=[{"id": "wt-1", "agent_name": "host-a"}],
+                    sessions=[{"session_id": "sess-1", "worktree_id": "wt-1", "status": "idle"}],
+                    live_sessions=[
+                        {
+                            "session_id": "live-1",
+                            "worktree_id": "wt-live",
+                            "machine": "host-a",
+                            "status": "live",
+                            "updated_at": 100.0,
+                        }
+                    ],
+                ).model_dump_json()
+            )
+
+            # Ping/pong heartbeat confirms snapshot was processed in order
+            ws.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
+            pong = json.loads(ws.receive_text())
+            assert pong["type"] == "pong"
+
+            # Verify cached reads
+            spokes = client.get("/api/v1/federation/spokes", headers=caller_hdrs).json()
+            assert spokes["summary"]["connected_spokes"] == 1
+            assert spokes["spokes"][0]["spoke_id"] == "spoke-a"
+
+            live_list = client.get(
+                "/api/v1/live-sessions?worktree_id=wt-live", headers=caller_hdrs
+            ).json()
+            assert len(live_list["live_sessions"]) == 1
+            assert live_list["live_sessions"][0]["session_id"] == "live-1"
+
+            resolved = client.get(
+                "/api/v1/live-sessions/resolve?handle=wt-live", headers=caller_hdrs
+            ).json()
+            assert resolved["session_id"] == "live-1"
+
+            # Two-writer safety: permission answers targeting represented sessions refused (409)
+            refused_live = client.post(
+                "/api/v1/live-sessions/live-1/permissions",
+                headers=caller_hdrs,
+                json={"request_id": "r1", "approved": True},
+            )
+            assert refused_live.status_code == 409
+            assert refused_live.json()["detail"]["reason"] == "represented_permission_readonly"
+
+            refused_sess = client.post(
+                "/api/v1/sessions/live-1/permissions",
+                headers=caller_hdrs,
+                json={"request_id": "r1", "approved": True},
+            )
+            assert refused_sess.status_code == 409
+
+            # Push a represented permission event (must strip requestId) + immediate session_ended
+            ws.send_text(
+                LiveSessionEventFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    session_id="live-1",
+                    worktree_id="wt-live",
+                    seq=1,
+                    event="permission_request",
+                    data={"requestId": "secret-req", "tool": "bash"},
+                ).model_dump_json()
+            )
+            ws.send_text(
+                LiveSessionEventFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    session_id="live-1",
+                    worktree_id="wt-live",
+                    seq=2,
+                    event="session_ended",
+                    data={"reason": "cli_exit", "source": "mux_wrapper"},
+                ).model_dump_json()
+            )
+            ws.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "pong"
+
+            # Caller SSE stream replays sanitized permission_request + closes cleanly on session_ended
+            with client.stream(
+                "GET", "/api/v1/live-sessions/live-1/events", headers=caller_hdrs
+            ) as stream_resp:
+                assert stream_resp.status_code == 200
+                text = "".join(stream_resp.iter_text())
+            assert "event: permission_request" in text
+            assert "secret-req" not in text
+            assert '"read_only":true' in text
+            assert "event: session_ended" in text
+
+            # Immediate shutdown removed live-1 from active live-sessions list
+            after_end = client.get("/api/v1/live-sessions", headers=caller_hdrs).json()
+            assert after_end["live_sessions"] == []
+
+            # State delta upsert/remove works
+            ws.send_text(
+                StateDeltaFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    kind="worktree",
+                    action="upsert",
+                    key="wt-2",
+                    item={"id": "wt-2", "agent_name": "host-a"},
+                ).model_dump_json()
+            )
+            ws.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "pong"
+            wts = client.get("/api/v1/worktrees", headers=caller_hdrs).json()["worktrees"]
+            assert {w["id"] for w in wts} == {"wt-1", "wt-2"}
+
+
+def test_interactive_rpc_routing_over_spoke_ws_and_disconnect_503() -> None:
+    app = create_hub_app(_make_hub_config(rpc_timeout_s=2.0))
+    caller_hdrs = build_federation_auth_headers("caller-tok-123")
+    spoke_hdrs = build_federation_auth_headers("spoke-a-tok")
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/api/v1/federation/ws", headers=spoke_hdrs) as ws:
+            ws.send_text(HelloFrame(spoke_id="spoke-a", epoch="ep-1").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "hello_ack"
+            ws.send_text(
+                SnapshotFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    agents=[{"name": "host-a"}],
+                    sessions=[{"session_id": "sess-1", "worktree_id": "wt-1", "status": "idle"}],
+                    live_sessions=[
+                        {"session_id": "live-1", "worktree_id": "wt-live", "status": "live"}
+                    ],
+                    worktrees=[{"id": "wt-1", "agent_name": "host-a"}],
+                ).model_dump_json()
+            )
+            ws.send_text(PingFrame(spoke_id="spoke-a").model_dump_json())
+            assert json.loads(ws.receive_text())["type"] == "pong"
+
+            received_rpcs: list[dict[str, Any]] = []
+
+            def _caller_ops(results: list[tuple[int, Any]]) -> None:
+                r1 = client.post(
+                    "/api/v1/sessions",
+                    headers=caller_hdrs,
+                    json={"agent": "spoke-a:host-a", "name": "new-session"},
+                )
+                results.append((r1.status_code, r1.json()))
+
+                r2 = client.post(
+                    "/api/v1/sessions/sess-1/turns",
+                    headers=caller_hdrs,
+                    json={"prompt": "hello"},
+                )
+                results.append((r2.status_code, r2.json()))
+
+                r3 = client.post(
+                    "/api/v1/live-sessions/live-1/messages",
+                    headers=caller_hdrs,
+                    json={"content": "steer"},
+                )
+                results.append((r3.status_code, r3.json()))
+
+                r4 = client.post(
+                    "/api/v1/worktrees/wt-1/resume",
+                    headers=caller_hdrs,
+                    json={},
+                )
+                results.append((r4.status_code, r4.json()))
+
+            results: list[tuple[int, Any]] = []
+            t = threading.Thread(target=_caller_ops, args=(results,))
+            t.start()
+
+            for _ in range(4):
+                req = json.loads(ws.receive_text())
+                assert req["type"] == "rpc_request"
+                received_rpcs.append(req)
+                ws.send_text(
+                    RpcResponseFrame(
+                        rpc_id=req["rpc_id"],
+                        status_code=200,
+                        body={"handled_path": req["path"], "body": req["body"]},
+                    ).model_dump_json()
+                )
+            t.join(timeout=5.0)
+            assert len(results) == 4
+            assert results[0] == (
+                200,
+                {"handled_path": "/api/v1/sessions", "body": {"agent": "host-a", "name": "new-session"}},
+            )
+            assert results[1][0] == 200 and results[1][1]["handled_path"] == "/api/v1/sessions/sess-1/turns"
+            assert results[2][0] == 200 and results[2][1]["handled_path"] == "/api/v1/live-sessions/live-1/messages"
+            assert results[3][0] == 200 and results[3][1]["handled_path"] == "/api/v1/worktrees/wt-1/resume"
+
+        # After WS closes, spoke is disconnected -> RPC returns 503 spoke_disconnected
+        disconnected_resp = client.post(
+            "/api/v1/sessions/sess-1/turns",
+            headers=caller_hdrs,
+            json={"prompt": "after-disconnect"},
+        )
+        assert disconnected_resp.status_code == 503
+        assert disconnected_resp.json()["detail"]["reason"] == "spoke_disconnected"
+
+
+def test_http_sse_fallback_ingress_and_fleet_ws_stream() -> None:
+    app = create_hub_app(_make_hub_config())
+    caller_hdrs = build_federation_auth_headers("caller-tok-123")
+    spoke_hdrs = build_federation_auth_headers("spoke-b-tok")
+
+    with TestClient(app) as client:
+        # Unregistered epoch rejected on commands SSE
+        bad_cmd = client.get(
+            "/api/v1/federation/spokes/spoke-b/commands?epoch=ep-missing",
+            headers=spoke_hdrs,
+        )
+        assert bad_cmd.status_code == 409
+
+        # Register via HTTP hello + snapshot + events
+        hello_resp = client.post(
+            "/api/v1/federation/spokes/spoke-b/hello",
+            headers=spoke_hdrs,
+            json=HelloFrame(spoke_id="spoke-b", epoch="ep-b1", machine="host-b").model_dump(),
+        )
+        assert hello_resp.status_code == 200
+        assert hello_resp.json()["hub_id"] == "hub-test"
+
+        snap_resp = client.post(
+            "/api/v1/federation/spokes/spoke-b/snapshot",
+            headers=spoke_hdrs,
+            json=SnapshotFrame(
+                spoke_id="spoke-b",
+                epoch="ep-b1",
+                sessions=[{"session_id": "sb-1", "status": "running"}],
+            ).model_dump(),
+        )
+        assert snap_resp.status_code == 200
+
+        ev_resp = client.post(
+            "/api/v1/federation/spokes/spoke-b/events",
+            headers=spoke_hdrs,
+            json=[
+                SessionEventFrame(
+                    spoke_id="spoke-b",
+                    epoch="ep-b1",
+                    session_id="sb-1",
+                    seq=1,
+                    event="agent_message",
+                    data={"content": "via-http-fallback"},
+                ).model_dump()
+            ],
+        )
+        assert ev_resp.status_code == 200
+        assert ev_resp.json()["ingested"] == 1
+
+        # Caller fleet WS stream receives the ingested session_event
+        with client.websocket_connect(
+            "/api/v1/federation/stream?spoke_id=spoke-b&session_id=sb-1",
+            headers=caller_hdrs,
+        ) as caller_ws:
+            msg = json.loads(caller_ws.receive_text())
+            assert msg["event"] == "session_event"
+            assert msg["data"]["session_id"] == "sb-1"
+            assert msg["data"]["data"]["content"] == "via-http-fallback"
+
+
+def test_hub_cli_parser_and_dockerfile_present() -> None:
+    parser = build_parser()
+    args = parser.parse_args(
+        ["hub", "--host", "127.0.0.1", "--port", "9299", "--hub-id", "hub-cli"]
+    )
+    assert args.command == "hub"
+    assert args.host == "127.0.0.1"
+    assert args.port == 9299
+    assert args.hub_id == "hub-cli"
+
+    dockerfile = Path(__file__).resolve().parent.parent / "Dockerfile.hub"
+    assert dockerfile.is_file()
+    text = dockerfile.read_text(encoding="utf-8")
+    assert 'ENTRYPOINT ["agent-bridge", "hub"]' in text
+    assert "USER 10001:10001" in text

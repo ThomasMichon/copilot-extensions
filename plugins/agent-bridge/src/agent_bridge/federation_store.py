@@ -979,3 +979,8 @@ class FederationHubStore:
         with self._lock:
             spoke = self._spokes.get(spoke_id)
             return spoke is not None and spoke.status == "connected"
+
+    def has_active_epoch(self, spoke_id: str, epoch: str) -> bool:
+        with self._lock:
+            spoke = self._spokes.get(spoke_id)
+            return spoke is not None and spoke.epoch == epoch and spoke.status != "disconnected"
