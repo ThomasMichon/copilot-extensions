@@ -177,7 +177,6 @@ def gitea_open_pulls(
     expected_host = expected_address.hostname.lower()
     expected_effective_port = expected_port or (443 if expected_scheme == "https" else 80)
     expected_prefix = expected_address.path.rstrip("/")
-    expected_repo_path = f"{expected_prefix}/{repo}/pulls"
 
     records: dict[int, dict[str, Any]] = {}
     page_size = 50
@@ -231,6 +230,13 @@ def gitea_open_pulls(
                 ) from error
             address_scheme = address.scheme.lower()
             address_effective_port = address_port or (443 if address_scheme == "https" else 80)
+            actual_path = address.path.rstrip("/")
+            if expected_prefix:
+                prefix_matches = actual_path.startswith(expected_prefix + "/")
+                repo_tail = actual_path[len(expected_prefix):] if prefix_matches else ""
+            else:
+                prefix_matches = True
+                repo_tail = actual_path
             if (
                 created.tzinfo is None
                 or address_scheme != expected_scheme
@@ -238,7 +244,8 @@ def gitea_open_pulls(
                 or address_effective_port != expected_effective_port
                 or address.username is not None or address.password is not None
                 or address.query or address.fragment
-                or address.path.rstrip("/").lower() != f"{expected_repo_path}/{number}".lower()
+                or not prefix_matches
+                or repo_tail.lower() != f"/{repo}/pulls/{number}".lower()
             ):
                 raise ProviderError("Open-PR inventory has an invalid PR address or timestamp")
 

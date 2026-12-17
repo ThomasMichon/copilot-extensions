@@ -189,8 +189,85 @@ def test_gitea_pr_merged_spares_unconfigured_host_and_missing_token(
     monkeypatch.setattr(providers, "get_provider", _forbidden)
     assert sweep.pr_merged("https://unconfigured.example.test/owner/repo/pulls/7", conf) is None
     assert sweep.pr_merged(f"{GITEA_BASE}/owner/repo/pulls/7", conf) is None
+    # Deployment prefix comparison must be case-sensitive (/Gitea != /gitea).
+    assert sweep.pr_merged(f"{GITEA_BASE}/Gitea/owner/repo/pulls/7", conf) is None
     monkeypatch.delenv("TEST_GITEA_TOKEN", raising=False)
     assert sweep.pr_merged(f"{GITEA_BASE}/gitea/owner/repo/pulls/7", conf) is None
+
+
+def test_gitea_pr_merged_matches_explicit_default_port_and_rejects_mismatched_port(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    conf = _gitea_config(api_base="https://gitea.example.test:443")
+    monkeypatch.setenv("TEST_GITEA_TOKEN", "synthetic-token")
+
+    class _FakeGitea:
+        def get_pull(
+            self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+        ) -> PullResult:
+            return PullResult(number=number, state="merged", merged=True)
+
+    monkeypatch.setattr(providers, "get_provider", lambda _name: _FakeGitea())
+    assert sweep.pr_merged("https://gitea.example.test/owner/repo/pulls/12", conf) is True
+    assert sweep.pr_merged("https://gitea.example.test:443/owner/repo/pulls/12", conf) is True
+    assert sweep.pr_merged("https://gitea.example.test:8443/owner/repo/pulls/12", conf) is None
+
+
+def test_gitea_pr_merged_disambiguates_shared_slug_across_authorities(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import repos as repos_mod
+
+    github_conf = _gitea_config(api_base="", provider="github")
+    gitea_foreign = cfg.Config(
+        srcroot="/tmp/src",
+        machine="worker-a",
+        platform="linux",
+        repo_name="svc-gitea",
+        repos={
+            "svc-gitea": cfg.RepoConfig(
+                anchor="/tmp/gitea-svc",
+                worktree_root="/tmp/gitea-svc-wt",
+                pr=cfg.PRConfig(
+                    enabled=True,
+                    provider="gitea",
+                    api_base="https://forge.example.test/gitea",
+                    token_env="DISAMBIG_GITEA_TOKEN",
+                ),
+            ),
+        },
+    )
+    monkeypatch.setenv("DISAMBIG_GITEA_TOKEN", "gitea-tok")
+    # Two registered repos share slug team/service on different hosts.
+    monkeypatch.setattr(repos_mod, "list_repos", lambda **_k: [
+        repos_mod.RepoEntry(name="svc-gh", remote="https://github.com/team/service.git"),
+        repos_mod.RepoEntry(name="svc-gitea", remote="https://forge.example.test/gitea/team/service.git"),
+    ])
+    monkeypatch.setattr(cfg, "load_project_config", lambda name: gitea_foreign)
+
+    class _FakeGitea:
+        def get_pull(
+            self, repo: str, number: int, *, api_base: str = "", token: str | None = None,
+        ) -> PullResult:
+            return PullResult(number=number, state="merged", merged=True)
+
+    monkeypatch.setattr(providers, "get_provider", lambda _name: _FakeGitea())
+    assert sweep.pr_merged(
+        "https://forge.example.test/gitea/team/service/pulls/88", github_conf,
+    ) is True
+    # Wrong deployment prefix case is still rejected.
+    assert sweep.pr_merged(
+        "https://forge.example.test/Gitea/team/service/pulls/88", github_conf,
+    ) is None
+
+    # Two registered repos at the SAME authority remain ambiguous and are spared.
+    monkeypatch.setattr(repos_mod, "list_repos", lambda **_k: [
+        repos_mod.RepoEntry(name="svc-a", remote="https://forge.example.test/gitea/team/service.git"),
+        repos_mod.RepoEntry(name="svc-b", remote="https://forge.example.test/gitea/team/service"),
+    ])
+    assert sweep.pr_merged(
+        "https://forge.example.test/gitea/team/service/pulls/88", github_conf,
+    ) is None
 
 
 def test_gitea_pr_merged_uses_foreign_registered_repo_binding(
@@ -360,6 +437,15 @@ def test_gitea_inventory_supports_path_prefixed_api_base(
     )
     assert len(result) == 1 and result[0]["url"] == f"{prefixed}/example/widgets/pulls/5"
     assert calls[0].startswith(f"{prefixed}/api/v1/repos/example/widgets/pulls?")
+
+    # Deployment prefix validation is case-sensitive (/Gitea != /gitea).
+    _mock_gitea_pages(monkeypatch, [
+        (200, [_gitea_row(5, base_url=f"{GITEA_BASE}/Gitea")], 1),
+    ])
+    with pytest.raises(ProviderError, match="address"):
+        GiteaProvider().list_open_pull_records(
+            "example/widgets", api_base=prefixed, token="tok",
+        )
 
 
 def test_gitea_inventory_empty_is_valid(monkeypatch: pytest.MonkeyPatch) -> None:

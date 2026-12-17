@@ -456,6 +456,31 @@ def _gitea_pr_url_parts(
     return (scheme, host, port, prefix_path, repo_slug, number)
 
 
+def _url_authority_matches(
+    parsed_scheme: str,
+    parsed_host: str,
+    parsed_port: int | None,
+    prefix_path: str,
+    *,
+    target_scheme: str,
+    target_host: str,
+    target_port: int | None,
+    target_prefix: str,
+) -> bool:
+    """Compare host (case-insensitive), effective port, and exact case-sensitive prefix."""
+    if parsed_host != target_host:
+        return False
+    parsed_default = 443 if parsed_scheme == "https" else 80
+    target_default = 443 if target_scheme == "https" else 80
+    parsed_effective = parsed_port or parsed_default
+    target_effective = target_port or target_default
+    if parsed_effective != target_effective and not (
+        parsed_effective == parsed_default and target_effective == target_default
+    ):
+        return False
+    return prefix_path == target_prefix
+
+
 def _gitea_binding_matches_url(
     binding: object,
     parsed_scheme: str,
@@ -485,14 +510,61 @@ def _gitea_binding_matches_url(
         or base.fragment
     ):
         return False
-    if parsed_host != base_host:
+    return _url_authority_matches(
+        parsed_scheme, parsed_host, parsed_port, prefix_path,
+        target_scheme=base_scheme,
+        target_host=base_host,
+        target_port=base_port,
+        target_prefix=base.path.rstrip("/"),
+    )
+
+
+def _remote_matches_gitea_authority(
+    remote: str,
+    parsed_scheme: str,
+    parsed_host: str,
+    parsed_port: int | None,
+    prefix_path: str,
+    repo_slug: str,
+) -> bool:
+    """True when an HTTP(S) git remote names ``repo_slug`` at the exact same authority."""
+    if not remote or "://" not in remote:
         return False
-    if base_port is not None:
-        if parsed_port != base_port:
-            return False
-    elif parsed_port is not None and parsed_port != (443 if parsed_scheme == "https" else 80):
+    try:
+        parsed = urlsplit(remote.strip())
+        remote_port = parsed.port
+    except ValueError:
         return False
-    return prefix_path.lower() == base.path.rstrip("/").lower()
+    remote_scheme = parsed.scheme.lower()
+    remote_host = (parsed.hostname or "").lower()
+    if (
+        remote_scheme not in ("http", "https")
+        or not remote_host
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return False
+    raw_path = parsed.path.rstrip("/")
+    if raw_path.endswith(".git"):
+        raw_path = raw_path[:-4]
+    if not raw_path.startswith("/"):
+        return False
+    segments = raw_path[1:].split("/")
+    if len(segments) < 2 or any(seg in ("", ".", "..") for seg in segments):
+        return False
+    remote_slug = f"{segments[-2]}/{segments[-1]}"
+    if remote_slug.lower() != repo_slug.lower():
+        return False
+    remote_prefix = "/" + "/".join(segments[:-2]) if len(segments) > 2 else ""
+    return _url_authority_matches(
+        parsed_scheme, parsed_host, parsed_port, prefix_path,
+        target_scheme=remote_scheme,
+        target_host=remote_host,
+        target_port=remote_port,
+        target_prefix=remote_prefix,
+    )
 
 
 def _gitea_pr_target(
@@ -500,10 +572,11 @@ def _gitea_pr_target(
 ) -> tuple[str, int, cfg.PRConfig] | None:
     """Resolve a configured Gitea ``(repo_slug, number, pr_config)`` for ``ref``.
 
-    Checks the repo-specific registered/related binding first, then the active
-    config's configured repos, and (when ``config`` is absent) registered repos
-    matching ``repo_slug``. Returns ``None`` for any unconfigured host or
-    non-Gitea binding (conservative spare).
+    Disambiguates registered repositories by exact URL authority (host,
+    effective port, and case-sensitive deployment prefix) before falling back
+    to checkout-free/active-config bindings. Refuses ambiguous matches at the
+    same authority and returns ``None`` for any unconfigured host or non-Gitea
+    binding (conservative spare).
     """
     parts = _gitea_pr_url_parts(ref)
     if parts is None:
@@ -516,6 +589,43 @@ def _gitea_pr_target(
             active_cfg = cfg.load_config()
         except Exception:
             active_cfg = None
+
+    try:
+        from . import repos as repos_mod
+        entries = repos_mod.list_repos()
+    except Exception:
+        entries = []
+
+    authority_matches = [
+        entry for entry in entries
+        if _remote_matches_gitea_authority(
+            getattr(entry, "remote", "") or "",
+            scheme, host, port, prefix_path, repo_slug,
+        )
+    ]
+    if len(authority_matches) > 1:
+        return None  # ambiguous registered repository at the same authority
+    if len(authority_matches) == 1:
+        matched_entry = authority_matches[0]
+        if active_cfg is not None and matched_entry.name == getattr(active_cfg, "repo_name", None):
+            try:
+                active_repo = active_cfg.default_repo
+                if _gitea_binding_matches_url(
+                    active_repo.pr, scheme, host, port, prefix_path,
+                ):
+                    return (repo_slug, number, active_repo.pr)
+            except Exception:
+                pass
+        else:
+            try:
+                foreign = cfg.load_project_config(matched_entry.name)
+                resolved = foreign.repos.get(matched_entry.name)
+                if resolved is not None and _gitea_binding_matches_url(
+                    resolved.pr, scheme, host, port, prefix_path,
+                ):
+                    return (repo_slug, number, resolved.pr)
+            except Exception:
+                pass
 
     if active_cfg is not None:
         try:
@@ -546,24 +656,6 @@ def _gitea_pr_target(
                     binding, scheme, host, port, prefix_path,
                 ):
                     return (repo_slug, number, binding)
-        return None
-
-    try:
-        from . import repos as repos_mod
-        for entry in repos_mod.list_repos():
-            if not entry.remote:
-                continue
-            slug = git_ops.slug_from_url(entry.remote)
-            if not slug or slug.lower() != repo_slug.lower():
-                continue
-            foreign = cfg.load_project_config(entry.name)
-            resolved = foreign.repos.get(entry.name)
-            if resolved is not None and _gitea_binding_matches_url(
-                resolved.pr, scheme, host, port, prefix_path,
-            ):
-                return (repo_slug, number, resolved.pr)
-    except Exception:
-        return None
     return None
 
 
