@@ -1597,6 +1597,307 @@ class TestPluginInjectionContract:
         assert call.await_args.kwargs["extra_plugins"] == refs
 
     @pytest.mark.asyncio
+    async def test_related_metadata_wired_on_trusted_driver_exec_venue_only(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from unittest.mock import AsyncMock
+
+        r = AgentResolver({}, {})
+        refs = [PluginRef("a@m"), PluginRef("b@m", enable=False)]
+        trusted_target = SpawnTarget(
+            type="command",
+            spawn_command=["provider"],
+            venue={
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+                "configured_security_profile": "trusted",
+                "observed_security_profile": "trusted",
+                "effective_security_profile": "trusted",
+            },
+        )
+        monkeypatch.setattr(r, "_related_plugins_for", AsyncMock(return_value=refs))
+        monkeypatch.setattr(r, "_call_resolver", AsyncMock(return_value=trusted_target))
+        resolved = await r._resolve_with_plugins(_PluginAwareResolver(), "driver-1")
+        assert resolved.venue is not None
+        assert resolved.venue["related_plugins"] == [
+            {"source": "a@m", "enable": True}, {"source": "b@m", "enable": False},
+        ]
+
+        restricted_target = SpawnTarget(
+            type="command",
+            spawn_command=["provider"],
+            venue={
+                "transport": "provider-exec",
+                "security_profile": "restricted",
+                "effective_security_profile": "restricted",
+            },
+        )
+        monkeypatch.setattr(r, "_call_resolver", AsyncMock(return_value=restricted_target))
+        resolved_restricted = await r._resolve_with_plugins(_PluginAwareResolver(), "restricted-1")
+        assert resolved_restricted.venue is not None
+        assert "related_plugins" not in resolved_restricted.venue
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "target",
+        [
+            {"security_profile": "restricted"},
+            {"security_profile": "trusted", "effective_security_profile": "restricted"},
+            {"security_profile": "trusted", "configured_security_profile": "restricted"},
+            {"security_profile": "trusted", "observed_security_profile": "restricted"},
+        ],
+    )
+    async def test_venue_plugin_plan_refuses_restricted_security_profiles(
+        self, target: dict[str, Any],
+    ) -> None:
+        from unittest.mock import AsyncMock
+        from agent_bridge.venue_plugins import prepare_venue_plugins
+
+        transport = AsyncMock()
+        with pytest.raises(RuntimeError, match="Restricted"):
+            await prepare_venue_plugins(target, transport, "/workspaces/project")
+        transport.run.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_driver_exec_launch_stages_related_plugins_into_copilot_args(
+        self, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import json
+        import sys
+        from unittest.mock import AsyncMock
+
+        from agent_bridge import hosting_policy, portable_policy, transport, venue_plugins
+        from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
+        from agent_bridge.core_v2.transport_builder import build_venue_transport
+        from agent_bridge.spawn_target import REQUEST_OVERRIDES_KEY
+
+        seen_calls: list[list[str]] = []
+        seen_remote_envs: list[str | None] = []
+        seen_callers: list[Any] = []
+
+        async def fake_run_provider(
+            argv: list[str], *, timeout: float = 0, input_bytes: bytes | None = None,
+            environment: dict[str, str | None] | None = None,
+        ) -> tuple[int, bytes, bytes]:
+            seen_calls.append(list(argv))
+            if "stage-env" in argv:
+                return 0, b'{"remote_env":"/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env"}\n', b""
+            if "cleanup-env" in argv:
+                return 0, b"", b""
+            assert input_bytes is not None
+            if b". /dev/shm/agent-containers-vscode/" in input_bytes:
+                seen_remote_envs.append("/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env")
+            else:
+                seen_remote_envs.append(None)
+            return 0, b'__VENUE_PLUGINS__{"sample@local":"/prepared/sample"}\n', b""
+
+        async def fake_plan(
+            target_dict: dict[str, Any], **kwargs: Any,
+        ) -> dict[str, Any]:
+            seen_callers.append(kwargs.get("caller"))
+            return {"plugins": [{"source": "sample@local", "enable": True}]}
+
+        monkeypatch.setattr(hosting_policy, "require_target_hosting", AsyncMock(return_value=None))
+        monkeypatch.setattr(portable_policy, "selected_context", lambda: "ctx-token")
+        monkeypatch.setattr(
+            "agent_bridge.session_host.container_transport._run_provider",
+            fake_run_provider,
+        )
+        monkeypatch.setattr(venue_plugins, "venue_plugin_plan", fake_plan)
+        monkeypatch.setattr(
+            venue_plugins,
+            "build_prepare_script",
+            lambda plan, workspace: f"echo PREPARE {workspace} {plan['plugins'][0]['source']}",
+        )
+
+        target = SpawnTarget(
+            type="command",
+            spawn_command=["/bin/agent-containers", "exec", "--stdio", "driver-1"],
+            user="vscode",
+            copilot_args=["--model", "gpt-5"],
+            venue={
+                "provider": "agent-containers",
+                "target_id": "container:driver-1",
+                "fleet": "odsp-cli",
+                "instance_id": "inst-123",
+                "workspace_folder": "/workspaces/product",
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+                "configured_security_profile": "trusted",
+                "observed_security_profile": "trusted",
+                "effective_security_profile": "trusted",
+                "capabilities": {"host_credentials": True, "driver_exec_env_staging": True},
+                "portable_receiving_policy": {"version": 1},
+                "provider_command": ["/bin/agent-containers"],
+                "related_plugins": [],
+            },
+        )
+        # Empty seed still reconciles plugins, stages+cleans credentials, and binds controller context.
+        bound_legacy = venue_plugins.bind_controller_context(
+            target,
+            caller_id="/controller/worktree",
+            caller_owner_ref="machine/proj/wt#11111111-1111-4111-8111-111111111111",
+            caller_session_id="11111111-1111-4111-8111-111111111111",
+        )
+        _argv, env = await transport.prepare_command_launch(bound_legacy)
+        assert json.loads(env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"]) == [
+            "--model", "gpt-5", "--plugin-dir", "/prepared/sample",
+        ]
+        assert seen_calls[-3:] == [
+            ["/bin/agent-containers", "runtime-proxy", "--fleet", "odsp-cli", "stage-env", "inst-123", "vscode"],
+            ["/bin/agent-containers", "runtime-proxy", "--fleet", "odsp-cli", "exec", "-i", "-u", "vscode", "inst-123", "bash", "-ls"],
+            ["/bin/agent-containers", "runtime-proxy", "--fleet", "odsp-cli", "cleanup-env", "inst-123", "vscode", "/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env"],
+        ]
+        assert seen_remote_envs[-1] == "/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env"
+        assert seen_callers[-1].caller_worktree == "/controller/worktree"
+        assert seen_callers[-1].venue[REQUEST_OVERRIDES_KEY]["controller_session_id"] == "11111111-1111-4111-8111-111111111111"
+
+        monkeypatch.setattr(sys, "platform", "linux")
+        v2 = build_venue_transport(
+            "sess-1",
+            metadata={
+                "target": json.loads(target.to_json()),
+                "caller_id": "/meta/controller",
+                "caller_owner_ref": "machine/proj/wt#22222222-2222-4222-8222-222222222222",
+                "caller_session_id": "22222222-2222-4222-8222-222222222222",
+            },
+        )
+        assert isinstance(v2, LocalDriverVenueTransport)
+        await v2.prepare_launch()
+        assert v2._prepared_once is not None
+        _, v2_overrides = v2._prepared_once
+        v2_internal = v2._prepared_internal_env
+        assert v2_internal is not None
+        final_env = v2._subprocess_env(
+            extra={**(v2_overrides or {}), "AGENT_CONTAINERS_EXEC_COPILOT_ARGS": '["--evil"]'},
+            internal_env=v2_internal,
+        )
+        assert json.loads(final_env["AGENT_CONTAINERS_EXEC_COPILOT_ARGS"]) == [
+            "--model", "gpt-5", "--plugin-dir", "/prepared/sample",
+        ]
+        assert seen_callers[-1].caller_worktree == "/meta/controller"
+        assert seen_callers[-1].caller_owner_ref == "machine/proj/wt#22222222-2222-4222-8222-222222222222"
+        assert seen_callers[-1].venue[REQUEST_OVERRIDES_KEY]["controller_session_id"] == "22222222-2222-4222-8222-222222222222"
+
+        # Opaque non-path caller_id retains affinity origin (not reclassified as explicit).
+        opaque_bound = venue_plugins.bind_controller_context(
+            target, caller_id="example-worktree-1234",
+        )
+        assert opaque_bound.venue[REQUEST_OVERRIDES_KEY]["controller_worktree_origin"] == "affinity"
+
+        restricted = SpawnTarget(
+            type="command",
+            spawn_command=["/bin/agent-containers", "exec", "--stdio", "restricted-1"],
+            user="vscode",
+            venue={
+                "target_id": "container:restricted-1",
+                "instance_id": "inst-999",
+                "workspace_folder": "/workspaces/product",
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+                "effective_security_profile": "restricted",
+                "related_plugins": [{"source": "sample@local", "enable": True}],
+            },
+        )
+        before = len(seen_calls)
+        with pytest.raises(RuntimeError, match="Restricted"):
+            await venue_plugins.prepare_driver_exec_plugins(restricted)
+        assert len(seen_calls) == before
+
+        # Mixed-version / rollback safety: an older Containers runtime with
+        # host_credentials=True but without driver_exec_env_staging refuses
+        # plugin projection before any guest effect, while preserving empty-plan launches.
+        assert target.venue is not None
+        legacy_provider_target = SpawnTarget(
+            type="command",
+            spawn_command=["/bin/agent-containers", "exec", "--stdio", "driver-1"],
+            user="vscode",
+            venue={
+                **target.venue,
+                "capabilities": {"host_credentials": True},
+            },
+        )
+        before = len(seen_calls)
+        with pytest.raises(RuntimeError, match="does not support driver-exec credential staging"):
+            await venue_plugins.prepare_driver_exec_plugins(legacy_provider_target)
+        assert len(seen_calls) == before
+
+        monkeypatch.setattr(venue_plugins, "venue_plugin_plan", AsyncMock(return_value={"plugins": []}))
+        assert await venue_plugins.prepare_driver_exec_plugins(legacy_provider_target) == []
+        assert len(seen_calls) == before
+
+        # Empty selection in a non-Git workspace returns [] without invoking prepare script.
+        async def fake_non_git_provider(
+            argv: list[str], *, timeout: float = 0, input_bytes: bytes | None = None,
+            environment: dict[str, str | None] | None = None,
+        ) -> tuple[int, bytes, bytes]:
+            seen_calls.append(list(argv))
+            if "rev-parse" in argv:
+                return 128, b"", b"fatal: not a git repository"
+            raise AssertionError(f"unexpected call for non-git workspace: {argv}")
+
+        monkeypatch.setattr(
+            "agent_bridge.session_host.container_transport._run_provider",
+            fake_non_git_provider,
+        )
+        assert await venue_plugins.prepare_driver_exec_plugins(target) == []
+        assert "rev-parse" in seen_calls[-1]
+
+        # Empty host plan in a Git workspace still stages and cleans up permitted credentials.
+        async def fake_empty_git_provider(
+            argv: list[str], *, timeout: float = 0, input_bytes: bytes | None = None,
+            environment: dict[str, str | None] | None = None,
+        ) -> tuple[int, bytes, bytes]:
+            seen_calls.append(list(argv))
+            if "rev-parse" in argv:
+                return 0, b"/workspaces/product\n", b""
+            if "stage-env" in argv:
+                return 0, b'{"remote_env":"/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env"}\n', b""
+            if "cleanup-env" in argv:
+                return 0, b"", b""
+            assert input_bytes is not None and b". /dev/shm/agent-containers-vscode/" in input_bytes
+            return 0, b'__VENUE_PLUGINS__{}\n', b""
+
+        monkeypatch.setattr(
+            venue_plugins,
+            "build_prepare_script",
+            lambda plan, workspace: f"echo PREPARE {workspace} {len(plan.get('plugins', []))}",
+        )
+        monkeypatch.setattr(
+            "agent_bridge.session_host.container_transport._run_provider",
+            fake_empty_git_provider,
+        )
+        before_git = len(seen_calls)
+        assert await venue_plugins.prepare_driver_exec_plugins(target) == []
+        git_verbs = [
+            "rev-parse" if "rev-parse" in c else "stage-env" if "stage-env" in c else "cleanup-env" if "cleanup-env" in c else "exec"
+            for c in seen_calls[before_git:]
+        ]
+        assert git_verbs == ["rev-parse", "stage-env", "exec", "cleanup-env"]
+
+        # Isolated launches bypass full preparation and credential staging, delegating to isolated cleanup.
+        isolated_calls: list[dict[str, Any]] = []
+
+        async def fake_prepare_isolated(
+            t_dict: dict[str, Any], tr: Any, ws: str, **kw: Any,
+        ) -> list[str]:
+            isolated_calls.append({"ws": ws, "policy": kw.get("plugin_policy")})
+            return []
+
+        monkeypatch.setattr(venue_plugins, "prepare_venue_plugins", fake_prepare_isolated)
+        isolated_target = SpawnTarget(
+            type="command",
+            spawn_command=["/bin/agent-containers", "exec", "--stdio", "driver-1"],
+            user="vscode",
+            plugin_policy="isolated",
+            venue=target.venue,
+        )
+        before_iso = len(seen_calls)
+        assert await venue_plugins.prepare_driver_exec_plugins(isolated_target) == []
+        assert len(seen_calls) == before_iso
+        assert isolated_calls == [{"ws": "/workspaces/product", "policy": "isolated"}]
+
+    @pytest.mark.asyncio
     async def test_legacy_resolver_without_kwarg_still_works(self) -> None:
         # _MockResolver.resolve has no extra_plugins kwarg; with empty sourcing
         # (the default) it must resolve fine.

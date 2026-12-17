@@ -442,6 +442,7 @@ class _SessionStartMixin:
             if (
                 cs_target is not None or container_target is not None or target.local_plugin_preparation
                 or (target.type == "ssh" and target.static_plugin_args is not None) or privileged_relay
+                or (isinstance(target.venue, dict) and target.venue.get("transport") == "driver-exec")
             ):
                 from .venue_plugins import with_controller_origin
                 target = cast(Callable[..., SpawnTarget], with_controller_origin)(
@@ -752,12 +753,8 @@ class _SessionStartMixin:
                     model=model, effort=effort, custody=hosted,
                 )
             else:
-                # Process-owned (front-owns-stdio) transport, kept only until
-                # each target reaches its own Session Host (#566): an SSH agent
-                # (a Host on its target machine), an elevated agent (an
-                # elevated Host) and an agent-containers member (its agent runs
-                # inside the member). Never reachable for a local target.
-                # Emits per-stage checkpoints (auth-env, ssh-connect, worktree).
+                # Process-owned (front-owns-stdio) transport for SSH, elevated,
+                # and container driver-exec targets (#566).
                 await prepare_session(session, self._db)
                 core = _core()
                 agent_proc = await core.spawn(

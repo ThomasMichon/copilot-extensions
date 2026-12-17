@@ -140,6 +140,49 @@ def test_namespace_resolve_preserves_disabled_and_literal_sources(capsys: pytest
     ]
 
 
+def test_namespace_resolve_stages_related_plugins_on_trusted_driver_exec_venue(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with patch("agent_containers.resolver.ContainerResolver.resolve_spec", return_value={
+        "type": "command",
+        "spawn_command": ["provider", "exec", "--stdio", "driver-1"],
+        "security_profile": "trusted",
+        "venue": {
+            "transport": "driver-exec",
+            "driver": "example-driver",
+            "security_profile": "trusted",
+            "configured_security_profile": "trusted",
+            "observed_security_profile": "trusted",
+            "effective_security_profile": "trusted",
+        },
+    }):
+        assert main(["namespace-resolve", "driver-1", "--stage-plugin", "sample@synthetic"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert "container" not in payload
+    assert payload["venue"]["related_plugins"] == [
+        {"source": "sample@synthetic", "enable": True},
+    ]
+
+
+def test_namespace_resolve_refuses_staging_on_restricted_container(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    with patch("agent_containers.resolver.ContainerResolver.resolve_spec", return_value={
+        "type": "command",
+        "spawn_command": ["provider", "exec", "--stdio", "restricted-1"],
+        "security_profile": "restricted",
+        "venue": {
+            "transport": "provider-exec",
+            "security_profile": "restricted",
+            "configured_security_profile": "restricted",
+            "observed_security_profile": "restricted",
+            "effective_security_profile": "restricted",
+        },
+    }):
+        assert main(["namespace-resolve", "restricted-1", "--stage-plugin", "sample@synthetic"]) == 1
+    assert "Restricted containers cannot receive host plugin projection" in capsys.readouterr().err
+
+
 def test_namespace_ensure_ready_ok_and_fail(capsys: pytest.CaptureFixture[str]) -> None:
     async def _ok(self: object, name: str) -> None:
         return None

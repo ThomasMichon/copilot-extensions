@@ -635,17 +635,165 @@ def test_resolver_routes_driver_member_through_exec_wrapper(
     assert spec["venue"]["provider_command"] == ["/payload/bin/agent-containers"]
     assert member.container_id and spec["venue"]["instance_id"] == member.container_id
     assert spec["venue"]["workspace_folder"] == "/workspaces/example"
+    assert spec["venue"]["repo"] == "example-repo"
     assert spec["user"] == "vscode"
-    with pytest.raises(RuntimeError, match="cannot receive host plugin projection"):
-        resolver.add_related_plugins(spec, ["example-plugin"])
+    resolver.add_related_plugins(spec, ["example-plugin"])
+    assert spec["venue"]["related_plugins"] == [
+        {"source": "example-plugin", "enable": True},
+    ]
     venue = spec["venue"]
     assert venue["transport"] == "driver-exec"
     assert venue["driver"] == "example-driver"
     assert venue["capabilities"]["credential_relay"] is True
     assert venue["capabilities"]["session_host"] is False
+    assert venue["capabilities"]["driver_exec_env_staging"] is True
     assert venue["ready"] is True
     assert asyncio.run(resolver.ContainerResolver().target_repo("example-1")) == "example-repo"
     asyncio.run(resolver.ContainerResolver().ensure_ready("example-1"))
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {
+            "type": "command",
+            "security_profile": "restricted",
+            "venue": {
+                "transport": "provider-exec",
+                "security_profile": "restricted",
+                "configured_security_profile": "restricted",
+                "observed_security_profile": "restricted",
+                "effective_security_profile": "restricted",
+            },
+        },
+        {
+            "type": "command",
+            "security_profile": "trusted",
+            "venue": {
+                "transport": "driver-exec",
+                "security_profile": "restricted",
+                "configured_security_profile": "trusted",
+                "observed_security_profile": "restricted",
+                "effective_security_profile": "restricted",
+            },
+        },
+        {
+            "type": "command",
+            "security_profile": "trusted",
+            "venue": {
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+                "configured_security_profile": "trusted",
+                "observed_security_profile": "trusted",
+                "effective_security_profile": "trusted",
+                "dispatch_only": True,
+            },
+        },
+        {
+            "type": "command",
+            "security_profile": "trusted",
+            "venue": {
+                "transport": "driver-exec",
+                "security_profile": "trusted",
+            },
+        },
+    ],
+    ids=["restricted", "profile-mismatch", "dispatch-only", "missing-effective-profile"],
+)
+def test_add_related_plugins_refuses_non_trusted_or_restricted_specs(
+    spec: dict[str, Any],
+) -> None:
+    with pytest.raises(RuntimeError, match="Restricted containers cannot receive host plugin projection"):
+        resolver.add_related_plugins(spec, ["example-plugin"])
+    assert "related_plugins" not in spec.get("venue", {})
+
+
+def test_runtime_proxy_stage_and_cleanup_env_for_trusted_driver_exec(
+    fake: SimpleNamespace, no_docker: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from agent_containers import driver_exec_env
+    from agent_containers.external_driver import ExternalDriver
+    from agent_containers.runtime_drivers import ExecResult
+
+    config = _write_config(tmp_path, monkeypatch, forward_gh_token=True, relay_enabled=False, size=1)
+    fleet.reconcile_up(config, "example")
+    spec = asyncio.run(resolver.ContainerResolver().resolve_spec("example-1"))
+    binding = spec["venue"]["runtime_proxy"]
+    member_id = fake.state()["members"]["example-1"]["id"]
+    exec_calls: list[dict[str, Any]] = []
+
+    def fake_driver_exec(
+        self: ExternalDriver,
+        name: str,
+        argv: list[str],
+        *,
+        user: str | None = None,
+        env: dict[str, str] | None = None,
+        workdir: str | None = None,
+        stdin: str | None = None,
+        timeout: float = 30.0,
+        instance_id: str | None = None,
+    ) -> ExecResult:
+        exec_calls.append({
+            "name": name, "instance_id": instance_id, "user": user,
+            "argv": list(argv), "stdin": stdin,
+        })
+        if argv and argv[0] == "env":
+            return ExecResult(0, "PATH=/usr/bin\n", "")
+        return ExecResult(0, "", "")
+
+    monkeypatch.setattr(driver_exec_env, "host_gh_token", lambda: "tok-private-market")
+    monkeypatch.setattr(ExternalDriver, "exec", fake_driver_exec)
+
+    # Exercise bound stage-env and bound cleanup-env from an initially empty
+    # routing registry through real write_remote_env / guard_cleanup_path /
+    # cleanup_remote_env -> run_routed -> ExternalDriver.exec (no_docker fails
+    # immediately if any call falls back to Docker).
+    runtime_drivers.clear_bindings()
+    assert cli.main([
+        "runtime-proxy", "--fleet", "example", "--member", "example-1",
+        "--expected-runtime", binding["execution_runtime"],
+        "stage-env", member_id, "vscode",
+    ]) == 0
+    remote_env = json.loads(capsys.readouterr().out)["remote_env"]
+    assert isinstance(remote_env, str) and remote_env.endswith(".env")
+    assert exec_calls and all(
+        call["name"] == "example-1" and call["instance_id"] == member_id
+        for call in exec_calls
+    )
+    assert any("tok-private-market" in (call["stdin"] or "") for call in exec_calls)
+
+    exec_calls.clear()
+    runtime_drivers.clear_bindings()
+    before_cleanup = len(fake.state()["calls"])
+    assert cli.main([
+        "runtime-proxy", "--fleet", "example", "--member", "example-1",
+        "--expected-runtime", binding["execution_runtime"],
+        "cleanup-env", member_id, "vscode", remote_env,
+    ]) == 0
+    driver_calls = fake.state()["calls"][before_cleanup:]
+    assert driver_calls[0]["verb"] == "inspect"
+    assert driver_calls[0]["request"]["name"] == "example-1"
+    assert exec_calls and all(
+        call["name"] == "example-1" and call["instance_id"] == member_id
+        for call in exec_calls
+    )
+    assert any(
+        any(remote_env in str(part) for part in call["argv"])
+        for call in exec_calls
+    )
+
+    # Missing host gh login must not fail stage-env (matches _launch_container_agent).
+    exec_calls.clear()
+    monkeypatch.setattr(driver_exec_env, "host_gh_token", lambda: None)
+    runtime_drivers.clear_bindings()
+    assert cli.main([
+        "runtime-proxy", "--fleet", "example", "--member", "example-1",
+        "--expected-runtime", binding["execution_runtime"],
+        "stage-env", member_id, "vscode",
+    ]) == 0
+    assert not any("GH_TOKEN" in (call["stdin"] or "") for call in exec_calls)
 
 
 def test_namespace_resolve_refuses_conflict_and_invalid_identity(
