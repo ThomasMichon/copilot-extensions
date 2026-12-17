@@ -5,7 +5,7 @@
   how lightweight Copilot plugins reach them over `PATH` and bounded local IPC.
 - **Scope:** branch (links cross-cutting and per-plugin child visions)
 - **Status:** Active
-- **Last revised:** 2026-12-12
+- **Last revised:** 2026-12-17
 - **Reality docs:** [`docs/architecture.md`](../../docs/architecture.md) ·
   [`docs/install-contract.md`](../../docs/install-contract.md) ·
   [`docs/INVARIANTS.md`](../../docs/INVARIANTS.md) ·
@@ -24,11 +24,15 @@ counts proportional to active services rather than open Copilot sessions.
 
 ### Connector-only plugin payloads
 
-Plugins are lightweight connectors and knowledge bundles. Command execution is
-`PATH`-first (`~/.copilot-extensions/bin` and `~/.local/bin`), resolving the
-active promoted runtime slot without per-session command-catalog files or nested
-bootstrap scripts. When a required runtime is absent, the connector fails fast
-with a single setup/update instruction rather than installing inline.
+Plugins are strictly prose and thin-script carriers for Copilot: skills,
+rules, agents, hooks, and minimal `PATH`-first connectors. Tool, CLI, daemon,
+and container service implementation source lives in dedicated first-class
+source homes (`libs/`, `apps/<domain>/`, and `services/<domain>/`) with
+consistent domain naming between user-space apps and containerized fleet
+services. Command execution resolves the active promoted runtime slot without
+per-session command-catalog files or nested bootstrap scripts. When a required
+runtime is absent, the connector fails fast with a single setup/update
+instruction rather than installing inline.
 
 ### Setup-owned Python prerequisite
 
@@ -93,6 +97,10 @@ Two-Tier KillSwitches (`~/.copilot-extensions/killswitches.yaml`).
 
 ## Non-Goals / Boundaries
 
+- **No tool or service source inside `plugins/`:** `plugins/` contains only
+  Copilot prose (`skills/`, `agents/`, `rules/`), manifests, hooks, and thin
+  frontdoor scripts; runtime implementation packages belong in `libs/`,
+  `apps/<domain>/`, and `services/<domain>/`.
 - **No hook or first-use venv builds:** Plugins never run `pip`/`uv sync` during
   `sessionStart`, `preToolUse`, or ordinary CLI reads.
 - **No per-marketplace installation cells:** One OS user account hosts one active

@@ -41,6 +41,7 @@ new behavior, nor permission to resume held implementation or deployment.
 
 | Effort | Status | Coordination |
 |--------|--------|--------------|
+| [Declarative Podman Fleet & Prose-Only Plugins](active/declarative-podman-fleet/README.md) | Active; vision, patterns, and 6 dispatchable sub-efforts (`A`–`F`) authored for review | Independent per-sub-effort PRs to `dev` (Wave 1 parallel: A/B/D/E -> Wave 2: C -> Wave 3: F); composes `linux-role-fleet`, `podman-runtime-and-image-sources`, and `vault-service` without replacing existing owners |
 | [MCP, Vault, and Footprint Convergence](active/mcp-vault-footprint-convergence/README.md) | Active; visions aligned, multi-repo Vault, owner-repo MCP + sanitized `PATH`, and footprint doctor/maintenance queue slices queued | #16619 · #15886 · #15957 · #16008; independent per-slice PRs to `dev`, preserving native custody and fail-closed gates |
 | [Historical Receiving-Proof Reconciliation](active/historical-receiving-proof/README.md) | Active; reviewed receiving and coordinator ownership accepted, historical proof remains open | #15448 from #7556; exact 36 leads and wider closure/procedure proof; source/copy/resource holds retained, no implementation or rollout |
 | [Discoverable Command Errors](active/discoverable-command-errors/README.md) | Active; shared error/trace owners and initial launch/setup scopes merged; complete command-family and launch/resume tracing, release and installed discovery remain open | #14336 under #8377; preserves #8370 installer and #8375 launch-attempt owners |

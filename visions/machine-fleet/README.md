@@ -3,7 +3,7 @@
 - **Subject:** A driver-based fleet of machines and services coordinated through an optional central Gateway controller.
 - **Scope:** branch (cross-cutting child of agent-fabric)
 - **Status:** Active
-- **Last revised:** 2026-11-29
+- **Last revised:** 2026-12-17
 - **Reality docs:** [`docs/architecture.md`](../../docs/architecture.md), [`docs/configuration.md`](../../docs/configuration.md)
 
 ## Purpose & Intent
@@ -38,6 +38,16 @@ inside this fleet.
 The [Gateway child vision](gateway/README.md) defines repository-owned role
 slots and namespaces, authenticated outbound service channels, live desired-state
 reconciliation and reusable container/edge-adapter boundaries.
+
+### Declarative fleet containers and interactive/headless federation
+
+The [declarative fleet containers child vision](declarative-containers/README.md)
+defines the knowledge-repository Kubernetes-style fleet manifest for role
+assignments and persistent containers, license-clean rootless Podman + Komodo
+Periphery execution across Linux and WSL-backed Windows hosts, the
+user-interactive versus non-interactive authentication split (with an
+`agent-vault` Gateway client in every container), uniform container-to-Gateway
+reachability, and the ergonomics-first single-operator container trust posture.
 
 ### Standalone fleet-manager system
 
