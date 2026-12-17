@@ -142,6 +142,13 @@ if [[ "$__legacy_action" == cell-provision ||
       "$__legacy_action" == slot-cutover ]]; then
     cd "$HOME"
 fi
+# agent-index provisions a host server venv (lancedb/pyarrow/numpy/fastapi), so
+# the shared 480s watchdog default can expire during cold wheel builds. Keep any
+# explicit operator override authoritative; supply 900s only as default.
+if [ -z "${AGENT_INDEX_INSTALL_DEADLINE_SEC:-}" ] && [ -z "${COPILOT_PLUGIN_INSTALL_DEADLINE_SEC:-}" ]; then
+    AGENT_INDEX_INSTALL_DEADLINE_SEC=900
+    export AGENT_INDEX_INSTALL_DEADLINE_SEC
+fi
 if [[ "$__skip_self_stage" -eq 0 ]]; then
 # === install-contract:v4 self-stage -- keep byte-identical across plugins ===
 # dotfiles #935: a plugin installer reads its own payload (src/, libs/,
@@ -1117,7 +1124,29 @@ _ensure_uv() {
 }
 
 _uv_pip_install() {
-    invoke_uv_pip_install_resilient "${UV_COMMAND:-uv}" "$@"
+    local out rc=0 delay attempt=0
+    local -a delays=(5 15 30)
+    if [[ -n "${_INDEX_METADATA_404_RETRY_DELAYS+x}" ]]; then
+        delays=("${_INDEX_METADATA_404_RETRY_DELAYS[@]}")
+    fi
+    local max_retries="${#delays[@]}"
+    out="$(invoke_uv_pip_install_resilient "${UV_COMMAND:-uv}" "$@" 2>&1)" || rc=$?
+    for delay in "${delays[@]}"; do
+        if [[ $rc -eq 0 ]] || ! {
+            grep -qiE '\.whl\.metadata([^[:alnum:]_]|$)' <<<"$out" &&
+            grep -qiE 'HTTP[[:space:]]+status([[:space:]]+client[[:space:]]+error)?[[:space:]]*\(?[[:space:]]*404([^0-9]|$)|HTTP[[:space:]]+404([^0-9]|$)|(^|[^0-9])404[[:space:]]+(Not[[:space:]]+Found|Client[[:space:]]+Error)([^[:alnum:]_]|$)|status([[:space:]]+code)?[:=]?[[:space:]]*404([^0-9]|$)' <<<"$out"
+        }; then
+            break
+        fi
+        attempt=$((attempt + 1))
+        local warn_msg="uv resolution hit a transient HTTP 404 on .whl.metadata (feed ingestion lag) -- retrying in ${delay}s (attempt ${attempt}/${max_retries})"
+        if declare -F _warn >/dev/null 2>&1; then _warn "$warn_msg"; else printf '%s\n' "$warn_msg" >&2; fi
+        if [[ "$delay" -gt 0 ]]; then sleep "$delay"; fi
+        rc=0
+        out="$(invoke_uv_pip_install_resilient "${UV_COMMAND:-uv}" "$@" 2>&1)" || rc=$?
+    done
+    printf '%s\n' "$out"
+    return "$rc"
 }
 
 # Mirror pip's configured index to uv on a governed box (public PyPI TLS-blocked):
@@ -1289,11 +1318,13 @@ _install_server_venv() {
     local have_uv=0
     command -v uv >/dev/null 2>&1 && have_uv=1
 
+    if declare -F _step >/dev/null 2>&1; then _step 'Server venv: preparing virtual environment'; fi
     if ! _new_index_venv "$server_venv_dir" "$server_venv_python"; then
             _warn "Server venv creation failed -- $server_venv_python not found"
             return 1
     fi
 
+    if declare -F _step >/dev/null 2>&1; then _step 'Server venv: installing vendored libraries'; fi
     local lib_name lib_dir
     for lib_name in zdd agent-procutil dropin-registry; do
         if ! lib_dir="$(_resolve_vendored_lib "$lib_name")"; then
@@ -1301,7 +1332,7 @@ _install_server_venv() {
             return 1
         fi
         if [[ "$have_uv" -eq 1 ]]; then
-            _uv_pip_install --python "$server_venv_python" "$lib_dir" --quiet >/dev/null 2>&1
+            _uv_pip_install --python "$server_venv_python" "$lib_dir" --quiet >/dev/null
         else
             "$server_venv_python" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$server_venv_python" "$lib_dir" >/dev/null 2>&1
         fi || {
@@ -1310,9 +1341,10 @@ _install_server_venv() {
         }
     done
 
+    if declare -F _step >/dev/null 2>&1; then _step 'Server venv: installing [store,server] dependencies'; fi
     local srv_out srv_rc=0
     if [[ "$have_uv" -eq 1 ]]; then
-        srv_out="$(_uv_pip_install --python "$server_venv_python" "${PLUGIN_DIR}[store,server]" 2>&1)" || srv_rc=$?
+        srv_out="$(_uv_pip_install --python "$server_venv_python" "${PLUGIN_DIR}[store,server]")" || srv_rc=$?
     else
         srv_out="$("$server_venv_python" -I "$SCRIPT_DIR/installer_dependency_policy.py" --uv uv -- --python "$server_venv_python" "${PLUGIN_DIR}[store,server]" 2>&1)" || srv_rc=$?
     fi
@@ -1321,6 +1353,7 @@ _install_server_venv() {
         printf '%s\n' "$srv_out" >&2
         return 1
     fi
+    if declare -F _step >/dev/null 2>&1; then _step 'Server venv: validating host health'; fi
     if ! _test_index_server_venv "$server_venv_dir" "$server_venv_python"; then
         _warn 'Server venv failed complete host health validation'
         return 1
