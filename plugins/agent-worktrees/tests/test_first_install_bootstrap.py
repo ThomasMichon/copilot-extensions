@@ -603,6 +603,11 @@ def test_runtime_install_publication_declares_terminal_launch_host_when_present(
     assert (root / "scripts" / "daemon_instances.ps1").resolve() in targets
     assert (root / "scripts" / "daemon_instance_runtime.pyz").resolve() in targets
 
+    profile = json.loads((scripts_dir / "uninstall-profile.json").read_text(encoding="utf-8"))
+    assert "terminal-launch.ps1" in profile["bin_entries"]
+    assert "daemon_instances.ps1" in profile["script_entries"]
+    assert "daemon_instance_runtime.pyz" in profile["script_entries"]
+
 
 def test_direct_posix_payload_entrypoints_are_tracked_executable() -> None:
     repo = PLUGIN.parents[1]
