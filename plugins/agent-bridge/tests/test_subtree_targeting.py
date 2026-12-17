@@ -608,8 +608,13 @@ class TestCoreV2SubtreeTargeting:
             },
         )
         serialized = serialize_spawn_target(real_target)
-        assert serialized["subdir"] == "sub/app"
-        assert serialized["plugin_policy"] == "isolated"
+        assert "subdir" not in serialized
+        assert "plugin_policy" not in serialized
+        assert serialized["venue"]["_core_v2_owned"] is True
+        assert serialized["venue"][spawn_target.REQUEST_OVERRIDES_KEY]["subtree"] == {
+            "subdir": "sub/app",
+            "plugin_policy": "isolated",
+        }
 
         reg = SessionRegistryStore(tmp_path / "reg.db")
         reg.upsert(
@@ -780,10 +785,12 @@ class TestCoreV2SubtreeTargeting:
         with pytest.raises(RuntimeCustodyError):
             require_child_admission(value, cwd=str(repo), session_id="s1", argv=["copilot", "--acp"])
 
-    def test_privileged_relay_rejects_isolated_policy(self) -> None:
+    def test_privileged_relay_rejects_isolated_policy_and_elevated_subdir(self) -> None:
         elevated_target = spawn_target.SpawnTarget(type="local", cwd="/tmp/wt", elevated=True)
-        with pytest.raises(ValueError, match="privileged relay"):
+        with pytest.raises(ValueError, match="elevated/privileged relay"):
             subtree_targeting.apply_to_spawn_target(elevated_target, plugin_policy="isolated")
+        with pytest.raises(ValueError, match="elevated/privileged relay"):
+            subtree_targeting.apply_to_spawn_target(elevated_target, subdir="sub/app")
 
         relay_target = spawn_target.SpawnTarget(
             type="command",
@@ -791,32 +798,100 @@ class TestCoreV2SubtreeTargeting:
             elevated=True,
             spawn_command=["agent-bridge", "acp-relay", "--agent", "priv-agent"],
         )
-        with pytest.raises(ValueError, match="privileged relay"):
+        with pytest.raises(ValueError, match="elevated/privileged relay"):
             subtree_targeting.apply_to_spawn_target(relay_target, plugin_policy="isolated")
 
-    def test_new_writer_old_reader_fails_closed_for_subtree_and_accepts_ordinary_targets(self) -> None:
+    def test_new_writer_old_reader_hydrates_unrelated_and_skips_subtree_on_rollback(self) -> None:
         from dataclasses import fields
+        from agent_bridge.local_launch_owner import require_local
+        from agent_bridge.runtime_custody import RuntimeCustodyError
 
         legacy_keys = {
             f.name for f in fields(spawn_target.SpawnTarget)
             if f.name not in {"subdir", "plugin_policy"}
         }
 
-        def _old_reader_loads(raw_json: str) -> dict[str, object]:
+        def _old_reader_from_json(raw_json: str) -> spawn_target.SpawnTarget:
             data: dict[str, object] = dict(json.loads(raw_json))
             unexpected = set(data) - legacy_keys
             if unexpected:
                 raise TypeError(f"Old SpawnTarget reader rejected unsupported fields: {sorted(unexpected)}")
-            return data
+            return spawn_target.SpawnTarget(**data)  # type: ignore[arg-type]
 
-        ordinary = spawn_target.SpawnTarget(type="local", cwd="/tmp/wt")
-        assert _old_reader_loads(ordinary.to_json())["cwd"] == "/tmp/wt"
-
-        subtree_target = spawn_target.SpawnTarget(
+        ordinary_raw = spawn_target.SpawnTarget(type="local", cwd="/tmp/wt").to_json()
+        subtree_raw = spawn_target.SpawnTarget(
             type="local", cwd="/tmp/wt", subdir="sub/app", plugin_policy="isolated",
-        )
-        with pytest.raises(TypeError, match="subdir"):
-            _old_reader_loads(subtree_target.to_json())
-        restored = spawn_target.SpawnTarget.from_json(subtree_target.to_json())
+        ).to_json()
+
+        # Simulate older daemon _restore_rows() iterating both rows on rollback:
+        # zero TypeError, ordinary row hydrates, subtree row is skipped & refused.
+        hydrated_on_old: list[str] = []
+        for sid, raw in (("ordinary-1", ordinary_raw), ("subtree-1", subtree_raw)):
+            old_target = _old_reader_from_json(raw)
+            if isinstance(old_target.venue, dict) and old_target.venue.get("_core_v2_owned") is True:
+                with pytest.raises(RuntimeCustodyError):
+                    require_local(old_target)
+                continue
+            hydrated_on_old.append(sid)
+        assert hydrated_on_old == ["ordinary-1"]
+
+        # New reader restores both cleanly and strips the rollback isolation marker.
+        restored = spawn_target.SpawnTarget.from_json(subtree_raw)
         assert restored.subdir == "sub/app"
         assert restored.plugin_policy == "isolated"
+        assert (restored.venue or {}).get("_core_v2_owned") is None
+        require_local(restored)
+
+    def test_remote_subdir_guard_exits_on_missing_root_and_subdir(self, tmp_path: Path) -> None:
+        import shutil
+        import subprocess
+        import sys
+
+        root = tmp_path / "repo"
+        sub = root / "sub" / "app"
+        sub.mkdir(parents=True)
+
+        guard = subtree_targeting.remote_subdir_guard_prelude(root.as_posix(), sub.as_posix())
+        assert "|| { echo" in guard
+        assert "exit 1; } && " in guard
+
+        if sys.platform.startswith("win"):
+            return
+        shell = shutil.which("sh") or shutil.which("bash")
+        if not shell:
+            pytest.skip("POSIX shell unavailable")
+
+        missing_root_script = (
+            subtree_targeting.remote_subdir_guard_prelude((tmp_path / "missing-root").as_posix(), sub.as_posix())
+            + "true\necho REACHED\n"
+        )
+        res_missing_root = subprocess.run([shell, "-c", missing_root_script], capture_output=True, text=True)
+        assert res_missing_root.returncode != 0
+        assert "REACHED" not in res_missing_root.stdout
+
+        missing_sub_script = (
+            subtree_targeting.remote_subdir_guard_prelude(root.as_posix(), (root / "sub" / "nope").as_posix())
+            + "true\necho REACHED\n"
+        )
+        res_missing_sub = subprocess.run([shell, "-c", missing_sub_script], capture_output=True, text=True)
+        assert res_missing_sub.returncode != 0
+        assert "REACHED" not in res_missing_sub.stdout
+
+        valid_script = guard + "true\necho REACHED\n"
+        res_valid = subprocess.run([shell, "-c", valid_script], capture_output=True, text=True)
+        assert res_valid.returncode == 0
+        assert "REACHED" in res_valid.stdout
+
+    @pytest.mark.asyncio
+    async def test_prepare_local_plugins_propagates_git_timeout_on_isolated(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        import subprocess
+
+        def _timed_out(*_a: object, **_kw: object) -> object:
+            raise subprocess.TimeoutExpired(cmd=["git"], timeout=30)
+
+        monkeypatch.setattr(subprocess, "run", _timed_out)
+        target = spawn_target.SpawnTarget(type="local", cwd=str(tmp_path), plugin_policy="isolated")
+        with pytest.raises(subprocess.TimeoutExpired):
+            await venue_plugins.prepare_local_plugins(target, str(tmp_path), {})

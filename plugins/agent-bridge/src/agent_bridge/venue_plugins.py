@@ -92,12 +92,12 @@ def _prune_local_projected_plugins(
             env.pop(selector, None)
         top = subprocess.run(
             ["git", "-C", str(ws), "rev-parse", "--show-toplevel"],
-            env=env, check=True, capture_output=True, text=True, **no_window_kwargs(),
+            env=env, check=True, capture_output=True, text=True, timeout=30, **no_window_kwargs(),
         )
         repo = Path(top.stdout.strip()).resolve(strict=True)
         gd = subprocess.run(
             ["git", "-C", str(repo), "rev-parse", "--absolute-git-dir"],
-            env=env, check=True, capture_output=True, text=True, **no_window_kwargs(),
+            env=env, check=True, capture_output=True, text=True, timeout=30, **no_window_kwargs(),
         )
         git_dir = Path(gd.stdout.strip()).resolve(strict=True)
     except (OSError, subprocess.CalledProcessError):

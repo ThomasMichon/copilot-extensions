@@ -179,18 +179,16 @@ class SpawnTarget:
         return bool(self.native_resume_id and (self.worktree_id or not self.cwd))
 
     def to_json(self) -> str:
-        """Persist preparation provenance; emit top-level subtree fields when set so older readers fail closed."""
+        """Persist preparation provenance; isolate subtree rows from older rollback readers."""
         data = {
             key: value for key, value in asdict(self).items()
             if key not in {
                 "native_resume_id", "static_plugin_args", "local_plugin_preparation",
                 "prepared_plugins", "plugin_preparation_request", "bridge_preapproved",
+                "subdir", "plugin_policy",
             }
             and (
-                key not in {
-                    "execution_space_key", "remote_acp", "remote_acp_capabilities",
-                    "subdir", "plugin_policy",
-                }
+                key not in {"execution_space_key", "remote_acp", "remote_acp_capabilities"}
                 or value is not None
             )
         }
@@ -199,8 +197,8 @@ class SpawnTarget:
             data["copilot_args"] = without_bridge_preapproval(self.copilot_args)
             if plugin_args is not None:
                 plugin_args = {**plugin_args, "base": without_bridge_preapproval(plugin_args["base"])}
-        venue = data["venue"] or {}
-        overrides = venue.get(REQUEST_OVERRIDES_KEY, {})
+        venue = dict(data["venue"] or {})
+        overrides = dict(venue.get(REQUEST_OVERRIDES_KEY, {}))
         overrides.pop("plugin_preparation", None)
         overrides.pop("subtree", None)
         if plugin_args is not None or self.local_plugin_preparation:
@@ -208,6 +206,15 @@ class SpawnTarget:
                 "static_plugin_args": plugin_args,
                 "local_plugin_preparation": self.local_plugin_preparation,
             }
+        if self.subdir is not None or self.plugin_policy is not None:
+            overrides["subtree"] = {
+                **({"subdir": self.subdir} if self.subdir is not None else {}),
+                **({"plugin_policy": self.plugin_policy} if self.plugin_policy is not None else {}),
+            }
+            # Older legacy daemons skip rows with venue._core_v2_owned=True during
+            # _restore_rows() without aborting unrelated session hydration, and
+            # require_local() rejects extra venue keys; new readers strip this marker.
+            venue["_core_v2_owned"] = True
         if overrides or REQUEST_OVERRIDES_KEY in venue:
             venue[REQUEST_OVERRIDES_KEY] = overrides
             data["venue"] = venue
@@ -216,7 +223,8 @@ class SpawnTarget:
     @classmethod
     def from_json(cls, raw: str) -> SpawnTarget:
         data: dict[str, Any] = json.loads(raw)
-        overrides = (data.get("venue") or {}).get(REQUEST_OVERRIDES_KEY, {})
+        venue = data.get("venue")
+        overrides = (venue or {}).get(REQUEST_OVERRIDES_KEY, {})
         preparation = overrides.get("plugin_preparation")
         if preparation is not None:
             if not isinstance(preparation, dict):
@@ -229,4 +237,7 @@ class SpawnTarget:
             for key in ("subdir", "plugin_policy"):
                 if key in subtree:
                     data.setdefault(key, subtree[key])
+            if isinstance(venue, dict) and venue.get("_core_v2_owned") is True:
+                venue = {k: v for k, v in venue.items() if k != "_core_v2_owned"}
+                data["venue"] = venue
         return cls(**data)

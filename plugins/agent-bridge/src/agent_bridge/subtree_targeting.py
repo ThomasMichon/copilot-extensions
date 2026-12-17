@@ -144,9 +144,10 @@ def remote_subdir_guard_prelude(workspace_root: str, target_cwd: str) -> str:
     root_q = shlex.quote(workspace_root)
     sub_q = shlex.quote(target_cwd)
     return (
-        f"_ab_root=$(cd -P -- {root_q} && pwd -P) && "
+        f"(_ab_root=$(cd -P -- {root_q} && pwd -P) && "
         f"_ab_sub=$(cd -P -- {sub_q} && pwd -P) && "
-        'case "$_ab_sub" in "$_ab_root"/*) ;; *) echo "subdir escapes workspace root" >&2; exit 1 ;; esac && '
+        'case "$_ab_sub" in "$_ab_root"/*) ;; *) echo "subdir escapes workspace root" >&2; exit 1 ;; esac) '
+        '|| { echo "subdir resolution failed" >&2; exit 1; } && '
     )
 
 
@@ -277,6 +278,11 @@ def apply_to_spawn_target(
     norm_policy = normalize_plugin_policy(plugin_policy)
     if target.type == "remote-acp" and (norm_subdir is not None or norm_policy is not None):
         raise ValueError("subdir and plugin_policy are not supported for remote-acp targets")
+    if norm_subdir is not None or norm_policy == "isolated":
+        from .privileged_plugins import relay_agent
+
+        if getattr(target, "elevated", False) or relay_agent(target) is not None:
+            raise ValueError("subdir and plugin_policy='isolated' are not supported for elevated/privileged relay targets")
     if norm_subdir is not None:
         has_container = isinstance(target.container, Mapping) and bool(target.container.get("name"))
         has_codespace = isinstance(target.codespace, Mapping) and bool(target.codespace.get("name"))
@@ -291,10 +297,6 @@ def apply_to_spawn_target(
             resolve_local_subdir(target.cwd, norm_subdir)
     if norm_policy is not None:
         if norm_policy == "isolated":
-            from .privileged_plugins import relay_agent
-
-            if getattr(target, "elevated", False) or relay_agent(target) is not None:
-                raise ValueError("plugin_policy='isolated' is not supported for privileged relay targets")
             if target.type == "local":
                 target.local_plugin_preparation = True
             _strip_automatic_plugin_args(target)
