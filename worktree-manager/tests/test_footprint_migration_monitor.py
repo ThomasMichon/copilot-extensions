@@ -499,7 +499,9 @@ def test_ensure_selected_new_monitor_requires_ready_health_after_zero_exit_resta
     assert len(restarts) == 2
 
     # 4. _probe_monitor_ready requires full serving readiness (matching status_monitor_recovery_contract.serving_ready).
-    routed(new_aw, 49123, pid=50001, started="300")
+    import os
+
+    routed(new_aw, 49123, pid=os.getpid(), started="300")
 
     def _make_health(payload: dict[str, Any]) -> monitor.Request:
         def _responder(_h: str, _p: int, _t: str) -> dict[str, Any]:
