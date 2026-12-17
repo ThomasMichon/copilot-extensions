@@ -51,13 +51,17 @@ stutter.** Inside `apps/` and `services/`, use the bare domain name
 containerized service match 1-to-1 by domain ID.
 
 **Migrate source out of `plugins/` last via a dual-layout updater.** Do not
-rename directories before updating the materializer (`tools/materialize_main.py`),
-the update driver (`worktree-manager/scripts/update_entry.py`), and
-self-provisioning shims to resolve both legacy `plugins/*/src` and new
-`apps/<domain>/` + `services/<domain>/` layouts. Keep distribution names, CLI
-commands, and Gateway route IDs stable across the move, and prove clean
-install, binstub repair, update, and rollback on Windows and Linux without a
-sibling checkout before removing legacy plugin source.
+rename directories before updating the materializer (`tools/materialize_main.py`)
+and the explicit setup/update driver (`worktree-manager/scripts/update_entry.py`,
+plus standalone `install/<domain>/bootstrap.{sh,ps1}` entrypoints) to resolve
+both legacy `plugins/*/src` and new `apps/<domain>/` + `services/<domain>/`
+layouts. Keep provisioning exclusively in explicit setup/update flows — plugin
+connectors resolve an installed runtime on `PATH` or fail fast with setup
+guidance rather than self-provisioning on hooks or first use (per
+`docs/COMPATIBILITY.md`). Keep distribution names, CLI commands, and Gateway
+route IDs stable across the move, and prove clean install, binstub repair,
+update, and rollback on Windows and Linux without a sibling checkout before
+removing legacy plugin source.
 
 **Decouple the durable public install surface from internal layout.** A
 standalone service's actual content directory is free to move as the repo

@@ -13,7 +13,7 @@ Back to [master effort](../README.md).
 
 ## Tasks
 - [ ] Add standardized `Containerfile` and `service-contract.json` to each `services/<domain>/` (`dispatch`, `pr`, `index`, `chat`, `ssh`, `gateway`), built with Podman/Buildah and published by immutable `@sha256:...` digest to GHCR during release promotion.
-- [ ] Emit a signed `suite-release.json` tying together promoted `apps/*` wheel versions, `services/*` `@sha256` digests, and compatible protocol versions.
+- [ ] Emit a signed `suite-release.json` tying together promoted host application wheel versions (resolved from their active source locations until Wave 3 moves them to `apps/<domain>/`), `services/*` `@sha256` digests, and compatible protocol versions.
 - [ ] Implement `fleet-manager reconcile` controller loop (watching reviewed `<knowledge-repo>` git revisions + `suite-release.lock.json`):
   1. Run `plan` + `design` + standing-policy admission (fail-closed on any unapproved elevated delta or capacity breach).
   2. Stage **candidate-only** Gateway routes/grants first (`AF-06`).
