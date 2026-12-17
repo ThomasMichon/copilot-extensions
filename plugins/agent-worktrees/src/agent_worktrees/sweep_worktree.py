@@ -64,42 +64,64 @@ class WorktreeHistoryIndex:
         self._offset: int = 0
         self._order: int = 0
         self._latest_by_ref: dict[str, tuple[int, dict[str, Any]]] = {}
+        self._unreadable: bool = False
+
+    def _reset(self, *, unreadable: bool = False) -> None:
+        self._file_id = None
+        self._last_stat = None
+        self._offset = 0
+        self._order = 0
+        self._latest_by_ref.clear()
+        self._unreadable = unreadable
+
+    @property
+    def unreadable(self) -> bool:
+        return self._unreadable
 
     def _refresh(self) -> None:
         path = claim_history.history_path()
         try:
             st = path.stat()
+        except FileNotFoundError:
+            self._reset(unreadable=False)
+            return
         except OSError:
-            self._file_id = None
-            self._last_stat = None
-            self._offset = 0
-            self._order = 0
-            self._latest_by_ref.clear()
+            self._reset(unreadable=True)
             return
 
         file_id = (st.st_dev, st.st_ino)
         stat_sig = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-        if stat_sig == self._last_stat:
+        if not self._unreadable and stat_sig == self._last_stat:
             return
 
         if file_id != self._file_id or st.st_size < self._offset:
+            self._reset(unreadable=False)
             self._file_id = file_id
-            self._offset = 0
-            self._order = 0
-            self._latest_by_ref.clear()
 
         try:
             with open(path, "rb") as handle:
                 handle.seek(self._offset)
                 chunk = handle.read()
-                self._offset = handle.tell()
         except OSError:
+            self._reset(unreadable=True)
             return
 
-        self._last_stat = stat_sig
         if not chunk:
+            self._last_stat = stat_sig
+            self._unreadable = False
             return
-        for raw_bytes in chunk.splitlines():
+
+        last_nl = chunk.rfind(b"\n")
+        if last_nl < 0:
+            # Incomplete trailing line: keep cursor before it and suppress cached proofs.
+            self._last_stat = None
+            self._unreadable = True
+            return
+
+        complete = chunk[:last_nl + 1]
+        has_partial_tail = last_nl < len(chunk) - 1
+        self._offset += len(complete)
+        for raw_bytes in complete.splitlines():
             raw = raw_bytes.decode("utf-8", errors="replace").strip()
             if not raw:
                 continue
@@ -115,11 +137,21 @@ class WorktreeHistoryIndex:
             self._latest_by_ref[entry_ref] = (self._order, entry)
             self._order += 1
 
+        if has_partial_tail:
+            # Trailing fragment still being written: hold cursor before it and fail closed.
+            self._last_stat = None
+            self._unreadable = True
+        else:
+            self._last_stat = stat_sig
+            self._unreadable = False
+
     def latest_for_candidates(
         self, candidates: tuple[str, ...],
     ) -> dict[str, Any] | None:
         if claim_history.history_for_ref is _DEFAULT_HISTORY_FOR_REF:
             self._refresh()
+            if self._unreadable:
+                return None
             best: tuple[int, dict[str, Any]] | None = None
             for candidate in candidates:
                 found = self._latest_by_ref.get(candidate)
@@ -128,6 +160,7 @@ class WorktreeHistoryIndex:
             return best[1] if best is not None else None
 
         # Fallback when a test monkeypatches claim_history.history_for_ref directly.
+        self._unreadable = False
         events: list[tuple[int, dict[str, Any]]] = []
         seen_order = 0
         for candidate in candidates:
@@ -147,23 +180,34 @@ def _history_proves_pruned_child_safe(
     *,
     history_index: WorktreeHistoryIndex | None = None,
 ) -> bool | None:
-    """Return ``True`` if durable ``claim_history`` proves a finalized child."""
+    """Tri-state durable-history verdict for a pruned child worktree.
+
+    - ``True``: latest ``kind='worktree'`` event positively proves finalization.
+    - ``False``: explicit non-finalized lifecycle history exists (e.g.
+      ``reactivated`` / ``claimed`` / ``abandoned`` / ``orphaned``) OR the
+      history ledger is currently unreadable/incomplete; caller must fail
+      closed without falling back to branch containment.
+    - ``None``: no ``kind='worktree'`` lifecycle history exists for ``ref``
+      (caller may consult local upstream branch containment).
+    """
     candidates = _candidate_worktree_refs(ref, config)
     if not candidates:
         return None
     index = history_index if history_index is not None else WorktreeHistoryIndex()
     latest = index.latest_for_candidates(candidates)
+    if index.unreadable:
+        return False
     if latest is None:
         return None
     event = str(latest.get("event") or "").strip().lower()
     note = str(latest.get("note") or "").strip().lower()
     if any(token in note for token in _UNSAFE_HISTORY_NOTE_TOKENS):
-        return None
+        return False
     if event == "finalized":
         return True
     if event == "released" and "finalized" in note:
         return True
-    return None
+    return False
 
 
 def _branch_proves_pruned_child_safe(
@@ -204,10 +248,13 @@ def pruned_child_safe(
     history_index: WorktreeHistoryIndex | None = None,
 ) -> bool | None:
     """Consult durable local evidence for an absent (pruned) same-machine child worktree."""
-    if _history_proves_pruned_child_safe(
+    verdict = _history_proves_pruned_child_safe(
         claim.ref, config, history_index=history_index,
-    ) is True:
+    )
+    if verdict is True:
         return True
+    if verdict is False:
+        return None  # explicit invalidation or unreadable ledger: do not fall back to branch
     return _branch_proves_pruned_child_safe(
         claim.ref, config, repo_for_project=repo_for_project,
     )

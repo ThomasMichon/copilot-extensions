@@ -812,6 +812,84 @@ def test_history_index_refreshes_on_mid_sweep_invalidation_backwards_clock_and_o
     ) is None
 
 
+def test_history_index_handles_partial_append_read_failure_and_blocks_branch_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import builtins
+
+    tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+    # Branch containment WOULD return True if consulted; explicit invalidation or
+    # unreadable/partial history must block that fallback.
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 0, "abc123\n", ""),
+    )
+    monkeypatch.setattr(
+        finalize, "_is_content_on_upstream",
+        lambda branch, upstream, *, cwd: True,
+    )
+
+    # 1) Partial trailing reactivated line suppresses cached proof and is re-read once complete.
+    ref_partial = "worker-a/demo/wt-partial"
+    claim_history.record_worktree_finalized(
+        ref_partial, worktree_id="wt-partial", machine="worker-a", project="demo",
+    )
+    _gone, safe = sweep.make_resolvers(conf)
+    partial_claim = tracking.ResourceClaim(kind="worktree", ref=ref_partial, state="active")
+    assert safe(partial_claim) is True
+
+    reactivated_line = json.dumps({
+        "ts": "2026-01-02T00:00:00+00:00",
+        "kind": "worktree",
+        "ref": ref_partial,
+        "worktree_id": "wt-partial",
+        "machine": "worker-a",
+        "event": "reactivated",
+        "note": "reactivated",
+    })
+    half = len(reactivated_line) // 2
+    with open(history_file, "a", encoding="utf-8") as fh:
+        fh.write(reactivated_line[:half])
+    # Incomplete trailing fragment must suppress stale proof (not advance past it).
+    assert safe(partial_claim) is None
+    with open(history_file, "a", encoding="utf-8") as fh:
+        fh.write(reactivated_line[half:] + "\n")
+    # Once completed, the reactivated entry is parsed AND blocks branch-containment fallback.
+    assert safe(partial_claim) is None
+
+    # 2) Read failure after caching finalized clears cached proof and replays on recovery.
+    ref_readfail = "worker-a/demo/wt-readfail"
+    claim_history.record_worktree_finalized(
+        ref_readfail, worktree_id="wt-readfail", machine="worker-a", project="demo",
+    )
+    readfail_claim = tracking.ResourceClaim(kind="worktree", ref=ref_readfail, state="active")
+    assert safe(readfail_claim) is True
+
+    # Append reactivated, then simulate transient open() failure on the ledger.
+    claim_history.invalidate_worktree_finalized(
+        ref_readfail, worktree_id="wt-readfail", machine="worker-a", project="demo",
+    )
+    real_open = builtins.open
+    fail_reads = True
+
+    def _flaky_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if fail_reads and Path(str(file)) == history_file:
+            raise OSError("transient read failure")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _flaky_open)
+    assert safe(readfail_claim) is None
+    # Recovery replays the ledger from offset 0 and observes the reactivated invalidation.
+    fail_reads = False
+    assert safe(readfail_claim) is None
+
+    # 3) Explicit invalidation blocks branch containment even on a fresh resolver.
+    _gone2, safe2 = sweep.make_resolvers(conf)
+    assert safe2(readfail_claim) is None
+
+
 # ── 3. safe_of() for finalized-then-pruned child worktrees ───────────────────
 
 def test_safe_of_proves_pruned_child_via_durable_claim_history(
