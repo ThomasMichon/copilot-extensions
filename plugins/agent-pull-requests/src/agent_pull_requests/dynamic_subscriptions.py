@@ -174,6 +174,7 @@ class DynamicSubscription:
     state: State = "active"
     retired_at: float | None = None
     last_snapshot: dict[str, Any] | None = None
+    master_subscription_id: str = ""
 
     def identity_key(self) -> tuple[str, str, int, str, str, str, str]:
         return (
@@ -214,7 +215,7 @@ class DynamicSubscription:
         return True
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             "subscription_id": self.subscription_id,
             "scope": self.scope,
             "repo": self.repo,
@@ -235,6 +236,9 @@ class DynamicSubscription:
             "retired_at": self.retired_at,
             "last_snapshot": copy.deepcopy(self.last_snapshot),
         }
+        if self.master_subscription_id:
+            out["master_subscription_id"] = self.master_subscription_id
+        return out
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> DynamicSubscription:
@@ -300,6 +304,9 @@ class DynamicSubscription:
         last_snap = raw.get("last_snapshot")
         if last_snap is not None and not isinstance(last_snap, dict):
             raise ValueError("invalid last_snapshot")
+        raw_master_id = raw.get("master_subscription_id", "")
+        if not isinstance(raw_master_id, str):
+            raise ValueError("invalid master_subscription_id")
         return cls(
             subscription_id=sub_id.strip(),
             scope=scope,
@@ -320,6 +327,7 @@ class DynamicSubscription:
             state=state,
             retired_at=retired_at,
             last_snapshot=copy.deepcopy(last_snap) if last_snap is not None else None,
+            master_subscription_id=raw_master_id.strip(),
         )
 
 
@@ -641,6 +649,13 @@ class DynamicSubscriptionStore:
             effective_sub_id,
         )
 
+        validated_sub_id: str | None = None
+        if subscription_id is not None:
+            cleaned_id = subscription_id.strip()
+            if not cleaned_id or len(cleaned_id) > 128 or not cleaned_id.isascii() or not cleaned_id.isprintable():
+                raise ValueError(f"invalid subscription_id: {subscription_id!r}")
+            validated_sub_id = cleaned_id
+
         with self._transaction():
             self._sweep_locked(ts)
             for existing in self._subscriptions.values():
@@ -650,6 +665,8 @@ class DynamicSubscriptionStore:
                     existing.last_accessed_at = ts
                     existing.idle_ttl_seconds = validated_idle
                     existing.max_staleness_seconds = validated_stale
+                    if validated_sub_id is not None:
+                        existing.master_subscription_id = validated_sub_id
                     if validated_scope == "repo":
                         existing.filter_intent = clean_filter
                         existing.filter_revision = filter_rev
@@ -662,12 +679,12 @@ class DynamicSubscriptionStore:
                 raise RuntimeError(
                     f"active dynamic subscription limit reached ({MAX_ACTIVE_SUBSCRIPTIONS})"
                 )
-            if subscription_id is not None:
-                chosen_id = subscription_id.strip()
-                if not chosen_id or len(chosen_id) > 128 or not chosen_id.isascii() or not chosen_id.isprintable():
-                    raise ValueError(f"invalid subscription_id: {subscription_id!r}")
-                if chosen_id in self._subscriptions and self._subscriptions[chosen_id].state == "active":
-                    chosen_id = uuid.uuid4().hex
+            if validated_sub_id is not None:
+                chosen_id = (
+                    uuid.uuid4().hex
+                    if (validated_sub_id in self._subscriptions and self._subscriptions[validated_sub_id].state == "active")
+                    else validated_sub_id
+                )
             else:
                 chosen_id = uuid.uuid4().hex
             sub = DynamicSubscription(
@@ -687,6 +704,7 @@ class DynamicSubscriptionStore:
                 last_accessed_at=ts,
                 last_activity_at=ts,
                 expires_at=expires_at,
+                master_subscription_id=validated_sub_id or "",
             )
             self._subscriptions[sub.subscription_id] = sub
             self._save_locked()

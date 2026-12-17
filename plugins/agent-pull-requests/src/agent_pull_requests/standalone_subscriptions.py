@@ -236,8 +236,29 @@ def enroll_for_read(
                 "ensure", sync_payload, state_root=root, master_config=master_config, master_client=master_client,
             )
             if federated and master_res is not None:
+                master_sub = master_res.get("subscription")
+                master_sub_id = (
+                    str(master_sub["subscription_id"])
+                    if isinstance(master_sub, dict) and isinstance(master_sub.get("subscription_id"), str) and master_sub["subscription_id"]
+                    else None
+                )
+                if master_sub_id is not None:
+                    store.ensure(
+                        scope="pr",
+                        repo=sync_payload["repo"],
+                        protocol=sync_payload["protocol"],
+                        perspective=sync_payload["perspective"],
+                        number=number,
+                        api_base=sync_payload["api_base"],
+                        subscriber_id=sync_payload["subscriber_id"],
+                        idle_ttl_seconds=sync_payload["idle_ttl_seconds"],
+                        max_staleness_seconds=sync_payload["max_staleness_seconds"],
+                        subscription_id=master_sub_id,
+                    )
                 out["federated"] = True
-                out["master_subscription"] = master_res.get("subscription")
+                out["master_subscription"] = master_sub
+                if isinstance(master_sub, dict):
+                    out["subscription"] = dict(master_sub)
             elif fed_err:
                 out["federated"] = False
                 out["federation_error"] = fed_err

@@ -400,64 +400,46 @@ def _cmd_cancel(
         client = _resolve_master_client(args, root)
         if client is not None:
             if client.supports_dynamic_subscriptions():
-                master_res = client.retire_subscription({"subscription_id": args.subscription_id})
+                store = DynamicSubscriptionStore(state_root=root, persist=True)
+                local_active = next(
+                    (
+                        s for s in store.list_subscriptions(include_retired=False)
+                        if s.get("subscription_id") == args.subscription_id
+                        or s.get("master_subscription_id") == args.subscription_id
+                    ),
+                    None,
+                )
+                local_id = (
+                    str(local_active["subscription_id"])
+                    if isinstance(local_active, dict) and local_active.get("subscription_id")
+                    else args.subscription_id
+                )
+                recorded_master_id = (
+                    str(local_active.get("master_subscription_id") or "")
+                    if isinstance(local_active, dict)
+                    else ""
+                )
+                # Translate strictly via the recorded local<->master incarnation link, NEVER by
+                # selector equality, so retrying cancellation of an old incarnation A can never
+                # retire a newer replacement incarnation B with the same selectors.
+                upstream_id = recorded_master_id or args.subscription_id
+                master_res = client.retire_subscription({"subscription_id": upstream_id})
                 retired = master_res.get("retired") or []
                 local_retired: list[dict[str, Any]] = []
                 if retired:
-                    # Cancel ONLY the exact subscription_id locally (local mirror shares master ID),
-                    # never touching a concurrent replacement incarnation.
-                    local_retired = _retire_matching_local(root, watch_request, [], args.subscription_id)
-                else:
-                    # Case A: args.subscription_id is an offline-created local UUID whose active
-                    # counterpart exists upstream under a different master ID -> translate & cancel
-                    # upstream FIRST before cancelling locally.
-                    store = DynamicSubscriptionStore(state_root=root, persist=True)
-                    local_active = next(
-                        (
-                            s for s in store.list_subscriptions(include_retired=False)
-                            if s.get("subscription_id") == args.subscription_id
-                        ),
-                        None,
-                    )
-                    if local_active is not None:
-                        target_id = _subscription_identity(local_active)
-                        active_up = _list_all_master_subscriptions(
-                            client,
-                            {
-                                "scope": local_active.get("scope"),
-                                "repo": local_active.get("repo"),
-                                "protocol": local_active.get("protocol"),
-                                "api_base": local_active.get("api_base") or "",
-                                "perspective": local_active.get("perspective"),
-                                "include_retired": False,
-                                "include_targets": False,
-                            },
-                        )
-                        for up_sub in active_up.get("subscriptions") or []:
-                            if isinstance(up_sub, dict) and _subscription_identity(up_sub) == target_id:
-                                up_id = str(up_sub.get("subscription_id") or "")
-                                if up_id:
-                                    up_res = client.retire_subscription({"subscription_id": up_id})
-                                    retired.extend(up_res.get("retired") or [])
-                                break
-                        if retired:
-                            local_retired = _retire_matching_local(root, watch_request, [], args.subscription_id)
-                        else:
-                            # Case B: lost-response retry where args.subscription_id was already
-                            # retired upstream and is still lingering locally under that exact ID.
-                            exact = client.list_subscriptions({
-                                "subscription_id": args.subscription_id,
-                                "include_retired": True,
-                                "include_targets": False,
-                                "limit": 1,
-                            })
-                            if any(
-                                isinstance(i, dict)
-                                and i.get("subscription_id") == args.subscription_id
-                                and i.get("state") != "active"
-                                for i in (exact.get("subscriptions") or [])
-                            ):
-                                local_retired = _retire_matching_local(root, watch_request, [], args.subscription_id)
+                    local_retired = _retire_matching_local(root, watch_request, [], local_id)
+                elif local_active is not None and recorded_master_id == upstream_id:
+                    # Lost-response retry: upstream incarnation `upstream_id` is already absent
+                    # from active master subscriptions (retired or pruned), while its exact local
+                    # mirror is still lingering -> clean up only that exact local incarnation.
+                    still_active = client.list_subscriptions({
+                        "subscription_id": upstream_id,
+                        "include_retired": False,
+                        "include_targets": False,
+                        "limit": 1,
+                    })
+                    if not (still_active.get("subscriptions") or []):
+                        local_retired = _retire_matching_local(root, watch_request, [], local_id)
                 return _emit(
                     {
                         "ok": bool(retired or local_retired),

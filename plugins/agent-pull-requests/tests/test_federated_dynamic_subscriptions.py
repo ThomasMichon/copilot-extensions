@@ -406,44 +406,45 @@ def test_federated_round1_fixes_daemon_mirror_identity_cancel_explicit_master_an
         def _binding(self, _target: str) -> Any:
             return SimpleNamespace(provider="github", endpoint="https://api.github.com")
 
-    monkeypatch.setattr(
-        "agent_pull_requests.master_cli.resolve_client_for_args",
-        lambda *_a, **_k: _FakePublicGithubClient(),
-    )
-    refined, _ = refine_config_from_master(
-        SimpleNamespace(protocol=None, api_base=None, master_config=None),
-        "owner/public-repo",
-        ResolvedRepoConfig(repo="owner/public-repo", protocol="github", perspective="author", binding_concrete=False),
-        state_root=local_state,
-    )
-    assert refined.protocol == "github" and refined.api_base == "" and refined.binding_concrete is True
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "agent_pull_requests.master_cli.resolve_client_for_args",
+            lambda *_a, **_k: _FakePublicGithubClient(),
+        )
+        refined, _ = refine_config_from_master(
+            SimpleNamespace(protocol=None, api_base=None, master_config=None),
+            "owner/public-repo",
+            ResolvedRepoConfig(repo="owner/public-repo", protocol="github", perspective="author", binding_concrete=False),
+            state_root=local_state,
+        )
+        assert refined.protocol == "github" and refined.api_base == "" and refined.binding_concrete is True
 
-    # Round 5: refine_config_from_master clears credentials when provider/endpoint changes:
-    class _FakeGiteaMasterClient:
-        def resolve_target(self, _repo: str) -> str:
-            return "gt"
+        # Round 5: refine_config_from_master clears credentials when provider/endpoint changes:
+        class _FakeGiteaMasterClient:
+            def resolve_target(self, _repo: str) -> str:
+                return "gt"
 
-        def supports_dynamic_subscriptions(self) -> bool:
-            return False
+            def supports_dynamic_subscriptions(self) -> bool:
+                return False
 
-        def _binding(self, _target: str) -> Any:
-            return SimpleNamespace(provider="gitea", endpoint="https://forge.example.test")
+            def _binding(self, _target: str) -> Any:
+                return SimpleNamespace(provider="gitea", endpoint="https://forge.example.test")
 
-    monkeypatch.setattr(
-        "agent_pull_requests.master_cli.resolve_client_for_args",
-        lambda *_a, **_k: _FakeGiteaMasterClient(),
-    )
-    refined_gt, _ = refine_config_from_master(
-        SimpleNamespace(protocol=None, api_base=None, master_config=None),
-        "owner/gitea-repo",
-        ResolvedRepoConfig(
-            repo="owner/gitea-repo", protocol="github", perspective="author",
-            token_command="gh auth token", token_env="GH_TOKEN", binding_concrete=False,  # noqa: S106
-        ),
-        state_root=local_state,
-    )
-    assert refined_gt.protocol == "gitea" and refined_gt.api_base == "https://forge.example.test"
-    assert refined_gt.token_command == "" and refined_gt.token_env == ""
+        mp.setattr(
+            "agent_pull_requests.master_cli.resolve_client_for_args",
+            lambda *_a, **_k: _FakeGiteaMasterClient(),
+        )
+        refined_gt, _ = refine_config_from_master(
+            SimpleNamespace(protocol=None, api_base=None, master_config=None),
+            "owner/gitea-repo",
+            ResolvedRepoConfig(
+                repo="owner/gitea-repo", protocol="github", perspective="author",
+                token_command="gh auth token", token_env="GH_TOKEN", binding_concrete=False,  # noqa: S106
+            ),
+            state_root=local_state,
+        )
+        assert refined_gt.protocol == "gitea" and refined_gt.api_base == "https://forge.example.test"
+        assert refined_gt.token_command == "" and refined_gt.token_env == ""
 
     # Round 5: CLI list and cancel replacement check follow has_more / next_offset across multiple pages:
     from agent_pull_requests.dynamic_subscriptions_cli import _list_all_master_subscriptions
@@ -477,20 +478,48 @@ def test_federated_round1_fixes_daemon_mirror_identity_cancel_explicit_master_an
     assert [s["subscription_id"] for s in combined["subscriptions"]] == ["s1", "s2"]
     assert len(combined["active_pr_targets"]) == 2
 
-    # Round 6: cancelling an offline-created local UUID translates to & cancels the active upstream subscription:
+    # Round 6 & 7: offline enrollment -> federated renewal preserves master_subscription_id so
+    # cancelling the reported master ID cancels BOTH upstream and local, AND lost-response retry
+    # of incarnation A while replacement B is active upstream NEVER retires B:
     with _FakeFederatedMaster(tmp_path / "translate-master", advertise_subscriptions=True) as trans_master:
         trans_cfg = _write_master_json(tmp_path / "translate-cfg", trans_master.url)
         offline = local_store.ensure(
             scope="pr", repo="org/offline", protocol="github", perspective="author", number=33, subscriber_id="off",
         )
         offline_local_id = offline["subscription"]["subscription_id"]
-        # Sync upstream (gets a distinct master UUID):
-        up = trans_master.store.ensure(
-            scope="pr", repo="org/offline", protocol="github", perspective="author", number=33, subscriber_id="off",
-        )
-        assert up["subscription"]["subscription_id"] != offline_local_id
-        # Cancelling using the offline local UUID cancels BOTH upstream and local:
-        assert cli.main(["subscriptions", "cancel", offline_local_id, "--master-config", str(trans_cfg), "--json"]) == 0
+        # Federated renewal via `subscribe` associates local offline ID with reported master ID:
+        assert cli.main([
+            "subscribe", "--repo", "org/offline", "--number", "33",
+            "--scope", "pr", "--perspective", "author", "--subscriber-id", "off",
+            "--master-config", str(trans_cfg), "--json",
+        ]) == 0
+        renewed_master_id = json.loads(capsys.readouterr().out)["subscription"]["subscription_id"]
+        assert renewed_master_id != offline_local_id
+        # Cancelling the reported master ID cancels BOTH upstream and the offline-created local entry:
+        assert cli.main(["subscriptions", "cancel", renewed_master_id, "--master-config", str(trans_cfg), "--json"]) == 0
         assert json.loads(capsys.readouterr().out)["ok"] is True
         assert len(trans_master.store.list_subscriptions(repo="org/offline", include_retired=False)) == 0
         assert len(local_store.list_subscriptions(repo="org/offline", include_retired=False)) == 0
+
+        # Lost-response retry safety: A is cancelled upstream (and even pruned!), replacement B
+        # with identical selectors is active upstream, while A's local mirror still lingers:
+        assert cli.main([
+            "subscribe", "--repo", "org/incarn", "--number", "44",
+            "--scope", "pr", "--perspective", "author",
+            "--master-config", str(trans_cfg), "--json",
+        ]) == 0
+        id_a = json.loads(capsys.readouterr().out)["subscription"]["subscription_id"]
+        assert trans_master.store.cancel(id_a) is not None
+        # Prune A's retired record on master AND enroll replacement B with identical selectors:
+        trans_master.store._subscriptions.pop(id_a, None)
+        b_res = trans_master.store.ensure(
+            scope="pr", repo="org/incarn", protocol="github", perspective="author", number=44,
+        )
+        id_b = b_res["subscription"]["subscription_id"]
+        assert id_b != id_a
+        # Retrying `cancel A` cleans up ONLY A's lingering local mirror and leaves B active upstream:
+        assert cli.main(["subscriptions", "cancel", id_a, "--master-config", str(trans_cfg), "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["ok"] is True
+        assert len(local_store.list_subscriptions(repo="org/incarn", include_retired=False)) == 0
+        active_up_b = trans_master.store.list_subscriptions(repo="org/incarn", include_retired=False)
+        assert len(active_up_b) == 1 and active_up_b[0]["subscription_id"] == id_b
