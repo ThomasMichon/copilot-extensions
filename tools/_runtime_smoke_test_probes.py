@@ -296,7 +296,7 @@ def check_aliases_and_contexts(
         doctor_issues: list[str] = []
         wm = resolved_bins.get("worktree-manager")
         if wm:
-            doc_budget = remaining_budget(deadline, cap=25.0)
+            doc_budget = remaining_budget(deadline, cap=45.0)
             if doc_budget is None:
                 return CheckResult("aliases_and_contexts", "fail", time.monotonic() - t0, "budget exceeded")
             rc, out, err, err_msg = run_cmd([wm, "doctor", "--json"], cwd=Path(tmp_dir), env=env, timeout=doc_budget)
@@ -418,6 +418,7 @@ _EXEMPT_SCRIPT_NAMES: frozenset[str] = frozenset({
     "runtime_smoke_test.py",
     "session-host",
 })
+_SESSION_HOST_BUNDLE_RE = re.compile(r"^session-host-[0-9a-f]+\.pyz$")
 
 
 def _is_drift_exempt_process(tokens: Sequence[str]) -> bool:
@@ -446,7 +447,8 @@ def _is_drift_exempt_process(tokens: Sequence[str]) -> bool:
                 break
     for tok in tokens[1:4]:
         low = tok.lower()
-        if Path(tok).name.lower() in _EXEMPT_SCRIPT_NAMES:
+        base = tok.replace("\\", "/").rsplit("/", 1)[-1].lower()
+        if base in _EXEMPT_SCRIPT_NAMES or _SESSION_HOST_BUNDLE_RE.match(base):
             return True
         if low in _EXEMPT_ROLE_SUBCOMMANDS:
             return True

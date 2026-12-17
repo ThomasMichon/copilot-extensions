@@ -137,3 +137,18 @@ def test_installer_engine_wiring_refuses_mixed_layouts(materialized_payload, ext
     )
     with pytest.raises(AssertionError, match="expected local reference"):
         _assert_installer_engine_wiring(materialized_payload)
+
+
+def test_legacy_installers_restart_only_running_watch_daemon_scoped_to_install_dir() -> None:
+    install_sh = (PLUGIN / "scripts" / "install.sh").read_text(encoding="utf-8")
+    install_ps1 = (PLUGIN / "scripts" / "install.ps1").read_text(encoding="utf-8")
+
+    assert '[[ -f "$INSTALL_DIR/watch-daemon.lock" ]]' in install_sh
+    assert 'AGENT_PULL_REQUESTS_HOME="$INSTALL_DIR" "$LINK_PYTHON" -m agent_pull_requests watch health --json' in install_sh
+    assert 'AGENT_PULL_REQUESTS_HOME="$INSTALL_DIR" "$LINK_PYTHON" -m agent_pull_requests restart' in install_sh
+
+    assert "Join-Path $InstallDir 'watch-daemon.lock'" in install_ps1
+    assert "$env:AGENT_PULL_REQUESTS_HOME = $InstallDir" in install_ps1
+    assert "& $LinkPython -m agent_pull_requests watch health --json" in install_ps1
+    assert "& $LinkPython -m agent_pull_requests restart" in install_ps1
+
