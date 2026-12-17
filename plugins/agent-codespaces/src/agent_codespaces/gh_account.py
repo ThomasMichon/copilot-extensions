@@ -161,8 +161,16 @@ def is_account_confirmed_unauthenticated(login: str | None) -> bool:
             return False
     except Exception:
         return False
-    if os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN"):
-        return False
+    ambient = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    if ambient:
+        try:
+            from .allocation import _environment_context
+
+            ambient_login, _ = _environment_context(ambient, timeout=5)
+        except Exception:
+            return False
+        if ambient_login.casefold() == login.casefold():
+            return False
     if shutil.which("gh") is None:
         return False
     try:

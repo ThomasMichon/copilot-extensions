@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -239,14 +239,21 @@ def classify_cleanup_failures(
 
     protected_lower: set[str] = set()
     try:
+        from .config import load_merged_config
+
         inv = gh_account.account_inventory()
         protected_lower.update(a.casefold() for a in inv.accounts if a)
         if inv.default_account:
             protected_lower.add(inv.default_account.casefold())
+        cfg = load_merged_config(include_cwd=False)
+        for repo in cfg.repos:
+            resolved = inv.account_for(repo)
+            if resolved:
+                protected_lower.add(resolved.casefold())
     except ContextRefused:
         raise
     except Exception:
-        # Routing unavailable: cannot prove any failed or excluded account is stale.
+        # Routing or config unavailable: cannot prove any failed or excluded account is stale.
         return frozenset(), dict(failed_accounts)
     active = gh_account.active_account()
     if active:
@@ -350,6 +357,24 @@ def prune_bindings_from_listing(
         expected_records=expected_records,
         dry_run=dry_run,
     )
+
+
+def capture_complete_live_names(list_fn: Callable[[], list[Any]]) -> set[str] | None:
+    """Return live CodeSpace names only when every listed account succeeded completely."""
+    from . import lifecycle
+
+    sink: list[lifecycle._ListProvenance] = []
+    token = lifecycle._LAST_LIST_PROVENANCE.set(sink)
+    try:
+        rows = list_fn()
+    except RuntimeError:
+        return None
+    finally:
+        lifecycle._LAST_LIST_PROVENANCE.reset(token)
+    prov = sink[-1] if sink else None
+    if prov is not None and (prov.failed_accounts or prov.truncated_accounts):
+        return None
+    return {cs.name for cs in rows}
 
 
 def bound_accounts() -> tuple[str, ...]:

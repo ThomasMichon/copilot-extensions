@@ -3756,10 +3756,9 @@ def _cmd_prune(args: argparse.Namespace) -> int:
     # Oldest-first: the box marked prunable longest ago is the safest to reclaim.
     prunable.sort(key=lambda s: s.state_at)
 
-    try:
-        live_names: set[str] | None = {cs.name for cs in list_codespaces()}
-    except RuntimeError:
-        live_names = None  # can't list (auth/network) -> don't gate on existence
+    from . import account_binding
+
+    live_names = account_binding.capture_complete_live_names(list_codespaces)
 
     pruned = 0
     for rec in prunable:

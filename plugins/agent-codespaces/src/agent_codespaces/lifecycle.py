@@ -13,7 +13,7 @@ import subprocess
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable
-from contextvars import ContextVar
+from contextvars import ContextVar, copy_context
 from dataclasses import dataclass
 from enum import Enum
 
@@ -157,7 +157,7 @@ def list_codespaces(*, concurrent: bool = False) -> list[CodespaceInfo]:
             def start(login: str | None) -> None:
                 key = login.casefold() if login else None
                 if key not in pending:
-                    pending[key] = executor.submit(_list_codespaces_under, login)
+                    pending[key] = executor.submit(copy_context().run, _list_codespaces_under, login)
 
             try:
                 for login in candidates(on_account=start, concurrent=True):
