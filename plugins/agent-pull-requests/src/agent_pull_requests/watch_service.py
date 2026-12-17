@@ -137,6 +137,11 @@ class WatchService:
             reports=reports,
             local=local, repositories=self.observer.repositories,
             on_wake=self.notify_refresh,
+            on_refresh_hint=(
+                self.notify_refresh_hint
+                if not store.repository_filtered and store.repository_continuing and self.observer.repositories is not None
+                else None
+            ),
         )
         if store.repository_filtered:
             cast("FilteredProjection", self.observer.repositories).sponsored_requests = frozenset(
@@ -192,6 +197,23 @@ class WatchService:
                 raise RequestDisconnected() from None
         return {"accepted": True, "coalesced": False, "target": target}
 
+    def notify_refresh_hint(
+        self, target: str, repository_key: str, number: int,
+    ) -> Document:
+        """Queue a single-PR refresh hint and schedule an early serialized cycle."""
+        if self._stopping.is_set() or self._closed or not self._started:
+            raise RequestDisconnected()
+        queued = self.observer.enqueue_refresh_hint(repository_key, number)
+        with self._wake_lock:
+            self._wake_pending = True
+            loop = self._loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(self._wake.set)
+            except RuntimeError:
+                raise RequestDisconnected() from None
+        return {**queued, "target": target}
+
     def webhook_status(self) -> Document:
         """Report bounded, non-secret webhook-ping wake counters."""
         with self._wake_lock:
@@ -223,6 +245,7 @@ class WatchService:
                 if self.observer.repositories is None:
                     raise
                 self._check()
+                self.observer.last_cycle_needs_hint_followup = False
                 self._last_cycle = {
                     "status": "observed", "observed": 0, "unavailable": 1, "unbound": 0,
                 }
@@ -232,6 +255,14 @@ class WatchService:
                 raise
             if self._last_cycle is not None and self._last_cycle["status"] != "observed":
                 raise RuntimeError("watch observation outcome uncertain")
+            if (
+                not self._stop.is_set()
+                and self._last_cycle is not None
+                and self.observer.last_cycle_needs_hint_followup
+            ):
+                with self._wake_lock:
+                    self._wake_pending = True
+                self._wake.set()
             if (
                 self._stale_reminders is not None
                 and not self._stop.is_set()

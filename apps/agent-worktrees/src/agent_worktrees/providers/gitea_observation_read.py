@@ -9,7 +9,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from .base import ProviderError
-from .gitea_pagination import COUNT_WRITE_OUT, counted_response, review_page
+from .gitea_pagination import COUNT_WRITE_OUT, counted_page, counted_response
 from .observation_credentials import ObservationCredentialError, ObservationCredentials
 
 
@@ -20,7 +20,7 @@ def read(
 ) -> tuple[int, str]:
     if method != "GET" or payload is not None:
         raise ProviderError("observation credentials permit only native reads")
-    counted = review_page(method, url)
+    counted = counted_page(method, url)
     if getattr(credentials, "http_profile", "legacy") == "direct-v1":
         from .observation_http import read_get
         return read_get(
