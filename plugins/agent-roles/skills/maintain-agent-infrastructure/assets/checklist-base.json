@@ -229,7 +229,7 @@
       "tier": 3,
       "base_interval_s": 43200,
       "min_interval_s": 3600,
-      "max_interval_s": 86400
+      "max_interval_s": 43200
     }
   ]
 }
