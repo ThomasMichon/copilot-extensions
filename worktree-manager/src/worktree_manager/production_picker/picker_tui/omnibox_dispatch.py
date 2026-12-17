@@ -282,7 +282,8 @@ class PickerScreenOmniboxMixin:
         # Retain confirmed prompt up front with a monotonic draft generation so
         # refused routes, async launch-intent persistence failures, and stale
         # background Queue callbacks never clobber a newer draft.
-        draft_gen = int(getattr(picker, "_omnibox_draft_gen", 0)) + 1
+        prev_draft_gen = int(getattr(picker, "_omnibox_draft_gen", 0))
+        draft_gen = prev_draft_gen + 1
         picker._omnibox_draft_gen = draft_gen
         picker._omnibox_last_prompt = prompt
 
@@ -342,11 +343,21 @@ class PickerScreenOmniboxMixin:
                 picker, "_omnibox_pending_dedup", {}
             )
             picker._omnibox_pending_dedup = pending_dedup
+            inflight_slots: dict[tuple[str, str], str] = getattr(
+                picker, "_omnibox_inflight_slots", {}
+            )
+            picker._omnibox_inflight_slots = inflight_slots
             dedup_slot = (scope_key, prompt)
+            if dedup_slot in inflight_slots:
+                picker._omnibox_draft_gen = prev_draft_gen
+                picker.notify("Queue task already in flight for this prompt.")
+                return
             dedup_key = pending_dedup.get(dedup_slot)
             if not dedup_key:
                 dedup_key = f"wm-omnibox-{uuid.uuid4().hex[:16]}"
                 pending_dedup[dedup_slot] = dedup_key
+            submission_id = f"{dedup_key}:{draft_gen}"
+            inflight_slots[dedup_slot] = submission_id
 
             fn = queue_fn or queue_dispatch_task
 
@@ -379,6 +390,8 @@ class PickerScreenOmniboxMixin:
                     return None, str(exc) or type(exc).__name__
 
             def _done(outcome_pair: Any) -> None:
+                if inflight_slots.get(dedup_slot) == submission_id:
+                    inflight_slots.pop(dedup_slot, None)
                 if not isinstance(outcome_pair, tuple) or len(outcome_pair) != 2:
                     picker.notify("Queue task failed: unexpected worker result", severity="error")
                     return
@@ -392,13 +405,19 @@ class PickerScreenOmniboxMixin:
                         severity="error",
                     )
                     return
-                pending_dedup.pop(dedup_slot, None)
+                if pending_dedup.get(dedup_slot) == dedup_key:
+                    pending_dedup.pop(dedup_slot, None)
                 if is_current_draft:
                     picker._omnibox_last_prompt = ""
                 tid = created.get("id") if isinstance(created, dict) else ""
                 picker.notify(f"Queued dispatch task {tid or 'ok'}: {prompt[:60]}")
 
-            picker._run_bg("Queue dispatch task", _work, _done, quiet=True)
+            try:
+                picker._run_bg("Queue dispatch task", _work, _done, quiet=True)
+            except Exception:
+                if inflight_slots.get(dedup_slot) == submission_id:
+                    inflight_slots.pop(dedup_slot, None)
+                raise
             return
 
         # Outcome 3: steward-answer — resolve only by explicit identity/role

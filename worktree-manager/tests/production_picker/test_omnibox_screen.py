@@ -556,9 +556,12 @@ def test_omnibox_invalidation_disambig_guard_offline_route_coalescing_and_picker
             await pilot.pause()  # proves event loop is responsive while blocked
             queue_release.set()
             for _ in range(30):
-                if getattr(picker, "_omnibox_last_prompt", "") == "Nightly audit":
+                if ("demo-repo", "Nightly audit") not in getattr(
+                    picker, "_omnibox_inflight_slots", {}
+                ):
                     break
                 await asyncio.sleep(0.02)
+            assert getattr(picker, "_omnibox_last_prompt", "") == "Nightly audit"
             assert len(queued_calls) == 1
             first_dedup = queued_calls[0][2]
             assert first_dedup != ""
@@ -1045,6 +1048,71 @@ def test_omnibox_footprint_bind_repo_lane_decide_and_draft_generation(
     done_c(work_c())
     assert ("github.com/AcmeOrg/RealRepo", "Task C") in sbp._omnibox_pending_dedup  # type: ignore[attr-defined]
     assert getattr(sbp, "_omnibox_last_prompt", "") == "Newer Draft D"
+
+    # 6. Same-slot coalescing, timeout retry key preservation, and delayed-older-success
+    #    ownership fencing so a stale callback never deletes a newer submission's key.
+    slot_picker = _StagedBgPicker()
+    slot_key = ("github.com/AcmeOrg/RealRepo", "Same Prompt")
+    seen_keys: list[str] = []
+
+    def _record_and_fail(*_a: Any, **kw: Any) -> dict[str, Any]:
+        seen_keys.append(str(kw.get("dedup_key") or ""))
+        raise TimeoutError("timed out")
+
+    def _record_and_ok(*_a: Any, **kw: Any) -> dict[str, Any]:
+        seen_keys.append(str(kw.get("dedup_key") or ""))
+        return {"id": "task-same-ok"}
+
+    # Overlapping second submission for the same slot is coalesced (no duplicate job)
+    slot_picker._handle_omnibox_result(
+        OmniboxResult("queue-task", "Same Prompt", None, None),
+        queue_fn=_record_and_fail,
+    )
+    assert len(slot_picker.jobs) == 1
+    first_key = slot_picker._omnibox_pending_dedup[slot_key]  # type: ignore[attr-defined]
+    slot_picker._handle_omnibox_result(
+        OmniboxResult("queue-task", "Same Prompt", None, None),
+        queue_fn=_record_and_ok,
+    )
+    assert len(slot_picker.jobs) == 1
+    assert any("already in flight" in msg.lower() for msg in slot_picker.notices)
+
+    # First submission times out -> in-flight lock clears, retry key retained
+    w1, d1 = slot_picker.jobs[0]
+    d1(w1())
+    assert slot_key not in slot_picker._omnibox_inflight_slots  # type: ignore[attr-defined]
+    assert slot_picker._omnibox_pending_dedup[slot_key] == first_key  # type: ignore[attr-defined]
+
+    # Retry reuses first_key; succeed and retire first_key
+    slot_picker._handle_omnibox_result(
+        OmniboxResult("queue-task", "Same Prompt", None, None),
+        queue_fn=_record_and_ok,
+    )
+    assert len(slot_picker.jobs) == 2
+    w2, d2 = slot_picker.jobs[1]
+    res2 = w2()
+    assert seen_keys == [first_key, first_key]
+    d2(res2)
+    assert slot_key not in slot_picker._omnibox_pending_dedup  # type: ignore[attr-defined]
+    assert getattr(slot_picker, "_omnibox_last_prompt", "") == ""
+
+    # Delayed older success callback cannot delete a newer submission's key or lock
+    slot_picker._handle_omnibox_result(
+        OmniboxResult("queue-task", "Same Prompt", None, None),
+        queue_fn=_record_and_ok,
+    )
+    newer_key = slot_picker._omnibox_pending_dedup[slot_key]  # type: ignore[attr-defined]
+    assert newer_key != first_key
+    # Replay older callback d2 after newer submission owns slot_key
+    d2(res2)
+    assert slot_picker._omnibox_pending_dedup.get(slot_key) == newer_key  # type: ignore[attr-defined]
+    assert slot_key in slot_picker._omnibox_inflight_slots  # type: ignore[attr-defined]
+    assert getattr(slot_picker, "_omnibox_last_prompt", "") == "Same Prompt"
+    # Newer submission times out -> newer_key still intact for retry
+    w3, d3 = slot_picker.jobs[2]
+    d3((None, "timed out"))
+    assert slot_picker._omnibox_pending_dedup.get(slot_key) == newer_key  # type: ignore[attr-defined]
+    assert slot_key not in slot_picker._omnibox_inflight_slots  # type: ignore[attr-defined]
 
 
 def test_omnibox_client_bypasses_configured_http_proxy(
