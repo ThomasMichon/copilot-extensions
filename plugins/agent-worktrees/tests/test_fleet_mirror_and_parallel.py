@@ -1,0 +1,475 @@
+"""Strictly-typed regression tests for warm FleetMirrorStore reads and parallel fleet probing."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from contextlib import redirect_stdout
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+from unittest.mock import patch
+
+import pytest
+
+from agent_worktrees import config as cfg
+from agent_worktrees import list_views_cli as fleet
+from agent_worktrees import status_monitor_cutover as control
+from agent_worktrees.fleet_mirror_transport import FleetMirrorRuntime, READ_ACTION
+
+
+def _entry(
+    key: str,
+    *,
+    envs: list[tuple[str, str]],
+    ssh_ready: bool = True,
+    copilot: bool = True,
+    alias: str = "",
+) -> cfg.MachineEntry:
+    return cfg.MachineEntry(
+        key=key,
+        display_name=key,
+        environment=envs[0][0] if envs else "",
+        ssh_ready=ssh_ready,
+        copilot=copilot,
+        alias=alias,
+        ssh_environments=[
+            cfg.SSHEnvironment(name=name, alias=alias_) for name, alias_ in envs
+        ],
+    )
+
+
+def _fake_config(
+    tmp_path: Path, *, machine: str = "atlas-core", platform: str = "wsl",
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        machine=machine,
+        platform=platform,
+        default_repo=SimpleNamespace(anchor=str(tmp_path)),
+    )
+
+
+def _three_targets() -> dict[str, cfg.MachineEntry]:
+    return {
+        "atlas-core": _entry("atlas-core", envs=[
+            ("windows", "atlas-core"), ("wsl", "atlas-core-wsl"),
+        ]),
+        "ember": _entry("ember", envs=[("linux", "ember")]),
+    }
+
+
+def _run_json(
+    argv: list[str],
+    entries: dict[str, cfg.MachineEntry],
+    config: SimpleNamespace,
+    *,
+    run_side_effect: Callable[..., Any],
+    project: str = "agent-worktrees",
+) -> dict[str, Any]:
+    buf = io.StringIO()
+    with patch.object(cfg, "load_config", return_value=config), \
+         patch.object(cfg, "load_machines_yaml", return_value=entries), \
+         patch.object(cfg, "project_name", return_value=project), \
+         patch.object(subprocess, "run", side_effect=run_side_effect), \
+         redirect_stdout(buf):
+        rc = fleet.run_fleet(argv)
+    assert rc == 0
+    parsed = json.loads(buf.getvalue())
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def _record_calls(
+    calls: list[tuple[list[str], dict[str, Any]]],
+    stdout: str = '{"worktrees": []}',
+) -> Callable[..., SimpleNamespace]:
+    def _fake_run(cmd: list[str], **kwargs: Any) -> SimpleNamespace:
+        calls.append((cmd, kwargs))
+        return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+    return _fake_run
+
+
+def test_parallel_probes_run_concurrently_preserve_order_and_isolate_failures(
+    tmp_path: Path,
+) -> None:
+    """Direct probes execute concurrently in bounded parallel workers, preserve
+    exact deterministic target order even when completions arrive out of order,
+    and isolate per-host timeouts without failing sibling hosts."""
+    names = ["host-a", "host-b", "host-c", "host-d"]
+    entries = {name: _entry(name, envs=[("linux", name)]) for name in names}
+    config = _fake_config(tmp_path, machine="observer", platform="wsl")
+    barrier = threading.Barrier(len(names), timeout=3.0)
+    delays = {"host-a": 0.06, "host-b": 0.03, "host-c": 0.0, "host-d": 0.01}
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        alias = cmd[-2]
+        barrier.wait()
+        if alias == "host-c":
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=5)
+        time.sleep(delays[alias])
+        payload = json.dumps({"worktrees": [{"id": f"wt-{alias}"}]})
+        return SimpleNamespace(returncode=0, stdout=payload, stderr="")
+
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=None):
+        result = _run_json(["--json"], entries, config, run_side_effect=_fake_run)
+
+    assert [row["machine"] for row in result["hosts"]] == names
+    by_machine = {row["machine"]: row for row in result["hosts"]}
+    for ok_name in ("host-a", "host-b", "host-d"):
+        assert by_machine[ok_name]["reachable"] is True
+        assert [w["id"] for w in by_machine[ok_name]["worktrees"]] == [f"wt-{ok_name}"]
+    assert by_machine["host-c"]["reachable"] is False
+    assert by_machine["host-c"]["worktrees"] == []
+    assert by_machine["host-c"]["error"]
+
+
+def test_warm_fleet_mirror_serves_live_peers_without_ssh_including_windows(
+    tmp_path: Path,
+) -> None:
+    """Warm live peers in the local resident mirror (including Windows ``pwsh``
+    peers keyed as ``<machine>:windows``) are served without SSH while preserving
+    provenance and ``--tracking-status`` filtering; local, stale, and
+    disconnected targets fall back to direct probes."""
+    entries = {
+        "atlas-core": _entry("atlas-core", envs=[
+            ("windows", "atlas-core"), ("wsl", "atlas-core-wsl"),
+        ]),
+        "ember": _entry("ember", envs=[("linux", "ember")]),
+        "borealis": _entry("borealis", envs=[("linux", "borealis")]),
+        "cygnus": _entry("cygnus", envs=[("linux", "cygnus")]),
+    }
+    config = _fake_config(tmp_path, machine="atlas-core", platform="wsl")
+    win_ctx: dict[str, Any] = {
+        "version": 1, "status": "resolved", "hostname": "win-box",
+        "machine": "atlas-core", "environment": "windows", "execution_machine": "atlas-core",
+    }
+    mirror_payload: dict[str, Any] = {
+        "ok": True,
+        "contract_version": 1,
+        "mirror_seq": 17,
+        "peers": [
+            {
+                "origin_env_id": "atlas-core:windows",
+                "project": "demo",
+                "origin_generation": "gen-win",
+                "origin_revision": 4,
+                "conn_state": "live",
+                "observed_at": 1700000100.0,
+                "last_seen_at": 1700000105.0,
+                "last_error": None,
+                "row_count": 2,
+                "reporting_context": win_ctx,
+            },
+            {
+                "origin_env_id": "ember:linux",
+                "project": "demo",
+                "origin_generation": "gen-ember",
+                "origin_revision": 9,
+                "conn_state": "live",
+                "observed_at": 1700000200.0,
+                "last_seen_at": 1700000202.0,
+                "last_error": None,
+                "row_count": 1,
+            },
+            {
+                "origin_env_id": "borealis:linux",
+                "project": "demo",
+                "origin_generation": "gen-bor",
+                "origin_revision": 2,
+                "conn_state": "stale",
+                "observed_at": 1700000010.0,
+                "last_seen_at": 1700000010.0,
+                "last_error": "reconnecting",
+                "row_count": 1,
+            },
+            {
+                "origin_env_id": "cygnus:linux",
+                "project": "demo",
+                "origin_generation": "gen-cyg",
+                "origin_revision": 1,
+                "conn_state": "disconnected",
+                "observed_at": 1700000005.0,
+                "last_seen_at": 1700000005.0,
+                "last_error": "ssh closed",
+                "row_count": 0,
+            },
+        ],
+        "worktrees": [
+            {
+                "origin_env_id": "atlas-core:windows",
+                "project": "demo",
+                "wt": {"id": "win-active", "status": "active", "repo": "demo"},
+            },
+            {
+                "origin_env_id": "atlas-core:windows",
+                "project": "demo",
+                "wt": {"id": "win-done", "status": "finalized", "repo": "demo"},
+            },
+            {
+                "origin_env_id": "ember:linux",
+                "project": "demo",
+                "wt": {"id": "ember-active", "status": "active", "repo": "demo"},
+            },
+            {
+                "origin_env_id": "borealis:linux",
+                "project": "demo",
+                "wt": {"id": "bor-old", "status": "active", "repo": "demo"},
+            },
+        ],
+    }
+    calls: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        calls.append(cmd)
+        wid = "local-wt" if cmd[0] != "ssh" else f"ssh-{cmd[-2]}"
+        return SimpleNamespace(
+            returncode=0,
+            stdout=json.dumps({"worktrees": [{"id": wid, "status": "active"}]}),
+            stderr="",
+        )
+
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=mirror_payload):
+        result = _run_json(
+            ["--json", "--tracking-status", "active"],
+            entries, config, run_side_effect=_fake_run, project="demo",
+        )
+
+    assert [(r["machine"], r["env"]) for r in result["hosts"]] == [
+        ("atlas-core", "windows"),
+        ("atlas-core", "wsl"),
+        ("ember", "linux"),
+        ("borealis", "linux"),
+        ("cygnus", "linux"),
+    ]
+    ssh_aliases = sorted(cmd[-2] for cmd in calls if cmd[0] == "ssh")
+    local_calls = [cmd for cmd in calls if cmd[0] != "ssh"]
+    assert ssh_aliases == ["borealis", "cygnus"]
+    assert len(local_calls) == 1
+
+    by_key = {(r["machine"], r["env"]): r for r in result["hosts"]}
+    win = by_key[("atlas-core", "windows")]
+    assert win["reachable"] is True
+    assert [w["id"] for w in win["worktrees"]] == ["win-active"]
+    assert win["reporting_context"] == win_ctx
+    assert win["projection"]["source"] == "fleet-mirror"
+    assert win["projection"]["conn_state"] == "live"
+    assert win["projection"]["observed_at"] == 1700000100.0
+    assert win["projection"]["roster_count"] == 2
+    assert win["projection"]["selected_count"] == 1
+    assert win["mirror"] == {
+        "origin_env_id": "atlas-core:windows",
+        "conn_state": "live",
+        "observed_at": 1700000100.0,
+        "last_seen_at": 1700000105.0,
+        "mirror_seq": 17,
+    }
+    assert win["availability"]["status"] == "advisory"
+    assert "conn_state=live" in win["availability"]["reason"]
+
+    ember = by_key[("ember", "linux")]
+    assert [w["id"] for w in ember["worktrees"]] == ["ember-active"]
+    assert ember["mirror"]["origin_env_id"] == "ember:linux"
+    assert [w["id"] for w in by_key[("borealis", "linux")]["worktrees"]] == ["ssh-borealis"]
+    assert [w["id"] for w in by_key[("cygnus", "linux")]["worktrees"]] == ["ssh-cygnus"]
+
+
+@pytest.mark.parametrize("flag", ["--refresh", "--live", "--all"])
+def test_refresh_live_and_all_bypass_fleet_mirror(tmp_path: Path, flag: str) -> None:
+    """``--refresh``, ``--live``, and ``--all`` skip the local mirror so every
+    host is probed directly."""
+    config = _fake_config(tmp_path, machine="atlas-core", platform="wsl")
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    with patch.object(
+        fleet, "_read_local_fleet_mirror", side_effect=AssertionError("mirror must be skipped"),
+    ):
+        result = _run_json(
+            ["--json", flag], _three_targets(), config,
+            run_side_effect=_record_calls(calls),
+        )
+    assert len(calls) == 3
+    assert all("mirror" not in row for row in result["hosts"])
+
+
+def test_mirror_malformed_context_or_incomplete_snapshot_falls_back_to_ssh(
+    tmp_path: Path,
+) -> None:
+    """A mirrored peer with malformed ``reporting_context`` or mismatched
+    ``row_count`` is never trusted and falls back to direct SSH probing."""
+    entries = {
+        "bad-ctx": _entry("bad-ctx", envs=[("linux", "bad-ctx")]),
+        "short-snap": _entry("short-snap", envs=[("linux", "short-snap")]),
+    }
+    config = _fake_config(tmp_path, machine="observer", platform="wsl")
+    mirror_payload: dict[str, Any] = {
+        "ok": True,
+        "contract_version": 1,
+        "mirror_seq": 3,
+        "peers": [
+            {
+                "origin_env_id": "bad-ctx:linux",
+                "project": "demo",
+                "origin_generation": "gen-1",
+                "origin_revision": 1,
+                "conn_state": "live",
+                "observed_at": 1700000001.0,
+                "last_seen_at": 1700000002.0,
+                "row_count": 0,
+                "reporting_context": {"version": 1, "status": "resolved"},
+            },
+            {
+                "origin_env_id": "short-snap:linux",
+                "project": "demo",
+                "origin_generation": "gen-2",
+                "origin_revision": 2,
+                "conn_state": "live",
+                "observed_at": 1700000001.0,
+                "last_seen_at": 1700000002.0,
+                "row_count": 2,
+            },
+        ],
+        "worktrees": [
+            {"origin_env_id": "short-snap:linux", "project": "demo", "wt": {"id": "only-one"}},
+        ],
+    }
+    calls: list[tuple[list[str], dict[str, Any]]] = []
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=mirror_payload):
+        result = _run_json(
+            ["--json"], entries, config,
+            run_side_effect=_record_calls(calls, stdout='{"worktrees": [{"id": "direct"}]}'),
+            project="demo",
+        )
+    assert sorted(cmd[-2] for cmd, _ in calls) == ["bad-ctx", "short-snap"]
+    assert all("mirror" not in row for row in result["hosts"])
+
+
+def test_mirror_rows_fail_closed_for_delegate_finalization_and_label_human_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Mirrored rows stay advisory for delegate finalization (never authorizing
+    destructive caller-gone/terminal inference) and print ``(mirrored roster)``
+    in human output."""
+    entries = {
+        "atlas-core": _entry("atlas-core", envs=[("wsl", "atlas-core-wsl")]),
+        "ember": _entry("ember", envs=[("linux", "ember")]),
+    }
+    config = _fake_config(tmp_path, machine="atlas-core", platform="wsl")
+    mirror_payload: dict[str, Any] = {
+        "ok": True,
+        "contract_version": 1,
+        "mirror_seq": 5,
+        "peers": [
+            {
+                "origin_env_id": "ember:linux",
+                "project": "demo",
+                "origin_generation": "gen-e",
+                "origin_revision": 1,
+                "conn_state": "live",
+                "observed_at": 1700000300.0,
+                "last_seen_at": 1700000301.0,
+                "row_count": 1,
+                "reporting_context": {
+                    "version": 1, "status": "resolved", "hostname": "ember-host",
+                    "machine": "ember", "environment": "linux", "execution_machine": "ember",
+                },
+            },
+        ],
+        "worktrees": [
+            {
+                "origin_env_id": "ember:linux",
+                "project": "demo",
+                "wt": {"id": "parent-wt", "status": "finalized", "repo": "demo"},
+            },
+        ],
+    }
+    local_reply = json.dumps({
+        "worktrees": [{
+            "id": "child-wt",
+            "status": "active",
+            "repo": "demo",
+            "caller_worktree": "ember/demo/parent-wt",
+        }],
+        "projection": {
+            "quality": "current", "observed_at": 1700000302.0,
+            "freshness": {"refreshed_age_s": 1.0, "bound_s": 90.0},
+            "roster_count": 1, "selected_count": 1,
+        },
+        "reporting_context": {
+            "version": 1, "status": "resolved", "hostname": "atlas-host",
+            "machine": "atlas-core", "environment": "wsl", "execution_machine": "atlas-core",
+        },
+    })
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        assert cmd[0] != "ssh"
+        return SimpleNamespace(returncode=0, stdout=local_reply, stderr="")
+
+    with patch.object(fleet, "_read_local_fleet_mirror", return_value=mirror_payload):
+        result = _run_json(["--json"], entries, config, run_side_effect=_fake_run, project="demo")
+    child = result["hosts"][0]["worktrees"][0]
+    assert child["caller_state"]["state"] == "resolved"
+    assert child["delegate_finalizable"] is False
+    assert child["delegate_finalizable_reason"] == "host-roster-advisory"
+
+    with patch.object(cfg, "load_config", return_value=config), \
+         patch.object(cfg, "load_machines_yaml", return_value=entries), \
+         patch.object(cfg, "project_name", return_value="demo"), \
+         patch.object(fleet, "_read_local_fleet_mirror", return_value=mirror_payload), \
+         patch.object(subprocess, "run", side_effect=_fake_run):
+        assert fleet.run_fleet([]) == 0
+    out = capsys.readouterr().out
+    assert "ember (linux)" in out and "(mirrored roster)" in out
+
+
+def test_read_local_fleet_mirror_round_trips_real_control_server(tmp_path: Path) -> None:
+    """``_read_local_fleet_mirror`` connects over loopback via ``ControlClient``
+    and decodes a live ``FleetMirrorRuntime`` snapshot."""
+    from zdd import routing
+
+    runtime = FleetMirrorRuntime(tmp_path / "fleet-mirror.sqlite3")
+    assert runtime.activate(generation="gen-host") is True
+    runtime.store.apply_snapshot(
+        "ember:linux",
+        "demo",
+        generation="gen-ember",
+        revision=3,
+        observed_at=1700000500.0,
+        rows=[{"id": "wt-1", "repo": "demo", "status": "active"}],
+        expected_count=1,
+        conn_state="live",
+    )
+
+    token = "test-mirror-token"
+    control.control_token_path(tmp_path).write_text(token, encoding="utf-8")
+    server = control.ControlServer(
+        lambda action, payload: (
+            runtime.handle(action, payload) if action == READ_ACTION
+            else {"ok": False, "error": {"code": "unsupported", "message": action}}
+        ),
+        port=0,
+        token=token,
+    )
+    server.start()
+    try:
+        routing.publish_active(
+            control.routing_dir(tmp_path),
+            bind="127.0.0.1",
+            port=server.port,
+            pid=os.getpid(),
+        )
+        with patch.object(cfg, "install_dir", return_value=tmp_path):
+            data = fleet._read_local_fleet_mirror("demo", timeout=2.0)
+    finally:
+        server.close()
+
+    assert data is not None
+    assert data["ok"] is True
+    assert len(data["peers"]) == 1
+    assert data["peers"][0]["origin_env_id"] == "ember:linux"
+    assert data["peers"][0]["conn_state"] == "live"
+    assert [entry["wt"]["id"] for entry in data["worktrees"]] == ["wt-1"]

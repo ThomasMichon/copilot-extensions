@@ -40,6 +40,7 @@ import shlex
 import subprocess
 import sys
 import time
+from collections.abc import Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -63,12 +64,12 @@ MIRROR_READ_TIMEOUT = 1.0
 PROBE_STARTED_KEY = "_probe_started_monotonic"
 
 
-def public_host_rows(rows: list[dict]) -> list[dict]:
+def public_host_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Fleet host rows without the process-local probe clock."""
     return [{key: value for key, value in row.items() if key != PROBE_STARTED_KEY} for row in rows]
 
 
-def _fleet_targets(config):
+def _fleet_targets(config: Any) -> Iterator[tuple[str, str, str, str, bool]]:
     """Yield ``(machine_key, env_name, alias, shell, is_local)`` for every
     Copilot-enabled, ssh-ready machine x environment in ``machines.yaml``,
     plus the current machine's own environment (``is_local=True``, run
@@ -174,7 +175,7 @@ def _local_project_argv(project: str) -> list[str]:
     return [sys.executable, "-I", "-X", "utf8", "-m", "agent_worktrees", "--project", project]
 
 
-def _parse_list_envelope(raw: str) -> dict | None:
+def _parse_list_envelope(raw: str) -> dict[str, Any] | None:
     """Extract the enveloped ``list --json`` payload (``{"worktrees": [...],
     "projection": {...}, "availability": ...}`` -- see ``emit_current``), or
     None on any parse/shape failure.
@@ -206,16 +207,19 @@ def _parse_list_envelope(raw: str) -> dict | None:
     return data
 
 
-def _parse_list_payload(raw: str) -> list | None:
+def _parse_list_payload(raw: str) -> list[Any] | None:
     """The ``worktrees`` array of :func:`_parse_list_envelope`, or None."""
     envelope = _parse_list_envelope(raw)
-    return None if envelope is None else envelope["worktrees"]
+    if envelope is None:
+        return None
+    worktrees = envelope["worktrees"]
+    return worktrees if isinstance(worktrees, list) else None
 
 
 def _probe_host(
     machine_key: str, env_name: str, alias: str, shell: str, is_local: bool,
     *, project: str, extra_args: list[str], timeout: float,
-) -> dict:
+) -> dict[str, Any]:
     """Run ``list --json`` on one host (locally or over SSH), returning a
     fleet row. Every failure mode (unreachable, timeout, unparseable
     output) degrades to ``reachable: false`` with an ``error`` message --
@@ -224,7 +228,7 @@ def _probe_host(
     ``worktrees`` is always present (``[]`` when unreachable) so a
     consumer never has to special-case a missing key alongside
     ``reachable: false`` (review #3134)."""
-    row: dict = {
+    row: dict[str, Any] = {
         "machine": machine_key, "env": env_name,
         "reachable": False, "worktrees": [],
     }
@@ -449,7 +453,7 @@ def _probe_targets(
     extra_args: list[str],
     timeout: float,
     max_workers: int = DEFAULT_MAX_WORKERS,
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Probe ``targets`` with bounded parallelism while preserving target order."""
     if not targets:
         return []
@@ -462,7 +466,7 @@ def _probe_targets(
             )
         ]
     worker_count = min(len(targets), max(1, int(max_workers)))
-    rows: list[dict | None] = [None] * len(targets)
+    rows: list[dict[str, Any] | None] = [None] * len(targets)
     with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="fleet-probe") as pool:
         futures = [
             (
@@ -572,7 +576,7 @@ def run_fleet(argv: list[str]) -> int:
     if mirror is not None:
         peers_by_origin, rows_by_origin, mirror_seq = _mirror_peer_index(mirror, project=project)
 
-    resolved: list[dict | None] = [None] * len(targets)
+    resolved: list[dict[str, Any] | None] = [None] * len(targets)
     to_probe_indices: list[int] = []
     to_probe: list[tuple[str, str, str, str, bool]] = []
     for idx, target in enumerate(targets):
@@ -634,7 +638,7 @@ def run_fleet(argv: list[str]) -> int:
     return 0
 
 
-def cmd_list_glance(records) -> int:
+def cmd_list_glance(records: Iterable[Any]) -> int:
     """Render a compact "at a glance" digest of ACTIVE worktrees for agent /
     sub-agent consumption (situational awareness).
 
@@ -651,7 +655,7 @@ def cmd_list_glance(records) -> int:
 
     active = [r for r in records if r.status == "active"]
 
-    def _has_disp(r) -> bool:
+    def _has_disp(r: Any) -> bool:
         return bool((r.title and r.title != "null") or r.summary)
 
     disposed = [r for r in active if _has_disp(r)]
