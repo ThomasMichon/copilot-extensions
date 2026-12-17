@@ -29,6 +29,11 @@ from urllib.parse import urlsplit
 
 from agent_procutil.daemon_instances import daemon_entrypoint
 from agent_pull_requests.dynamic_subscriptions import DynamicSubscriptionStore
+from agent_pull_requests.webhook_relay import (
+    WebhookRelayConfig,
+    WebhookRelayDispatcher,
+    load_webhook_relay_config,
+)
 
 from .http_master_subscriptions import (
     MasterSubscriptionsHandler,
@@ -163,6 +168,7 @@ class HttpMasterConfig:
     max_concurrency: int = 4
     read_deadline_seconds: float = DEFAULT_READ_DEADLINE_SECONDS
     webhook_secret: str | None = None
+    webhook_relay_config: WebhookRelayConfig | None = None
     subscriptions_state_root: Path | None = None
 
     def __post_init__(self) -> None:
@@ -188,6 +194,10 @@ class HttpMasterConfig:
             _validate_capability(self.capability)
         if self.webhook_secret is not None:
             _validate_capability(self.webhook_secret)
+        if self.webhook_relay_config is not None and not isinstance(
+            self.webhook_relay_config, WebhookRelayConfig
+        ):
+            raise ValueError("invalid master webhook_relay_config")
         if not isinstance(self.auth_header, str) or not re.fullmatch(
             r"[A-Za-z0-9-]+", self.auth_header
         ):
@@ -344,9 +354,22 @@ class HttpMasterServer:
         *,
         subscription_store: DynamicSubscriptionStore | None = None,
         on_subscription_change: SubscriptionChangeCallback | None = None,
+        webhook_relay: WebhookRelayDispatcher | None = None,
     ) -> None:
         self.config = config
         self._reader_factory = reader_factory
+        self._owns_webhook_relay = (
+            webhook_relay is None and config.webhook_relay_config is not None
+        )
+        self._webhook_relay: WebhookRelayDispatcher | None = (
+            webhook_relay
+            if webhook_relay is not None
+            else (
+                WebhookRelayDispatcher(config.webhook_relay_config)
+                if config.webhook_relay_config is not None
+                else None
+            )
+        )
         effective_store = subscription_store
         if effective_store is None and config.subscriptions_state_root is not None:
             effective_store = DynamicSubscriptionStore(
@@ -376,6 +399,16 @@ class HttpMasterServer:
     @property
     def url(self) -> str:
         return f"http://{self.config.host}:{self.port}"
+
+    def _submit_webhook_relay(
+        self, target: str, event_name: str, delivery_id: str | None, raw_body: bytes,
+    ) -> list[dict[str, Any]]:
+        if self._webhook_relay is None:
+            return []
+        return [
+            item.to_public_dict()
+            for item in self._webhook_relay.submit(target, event_name, delivery_id, raw_body)
+        ]
 
     def _authorized(self, headers: Any) -> bool:
         if headers.get("Origin") is not None:
@@ -586,7 +619,21 @@ class HttpMasterServer:
                         {"protocol": WEBHOOK_PROTOCOL, "target": target, "pong": True},
                     )
                     return
+                relays = owner._submit_webhook_relay(target, event_name, delivery_id, raw_body)
                 if kind == "ignore":
+                    if relays:
+                        self._send_json(
+                            202,
+                            {
+                                "protocol": WEBHOOK_PROTOCOL,
+                                "target": target,
+                                "accepted": True,
+                                "ignored": False,
+                                "event": event_name,
+                                "relays": relays,
+                            },
+                        )
+                        return
                     self._send_json(
                         202,
                         {
@@ -598,28 +645,44 @@ class HttpMasterServer:
                         },
                     )
                     return
+                def _send_relay_or_error(err_status: int, err_code: str) -> None:
+                    if relays:
+                        self._send_json(
+                            202,
+                            {
+                                "protocol": WEBHOOK_PROTOCOL,
+                                "target": target,
+                                "accepted": True,
+                                "event": event_name,
+                                "relays": relays,
+                                "ping_error": err_code,
+                            },
+                        )
+                        return
+                    self._send_json(err_status, {"error": err_code})
+
                 try:
                     reader = owner._reader_factory(target)
                     reader.deadline = deadline
                     ping_fn = getattr(reader, "webhook_ping", None)
                     if not callable(ping_fn):
-                        self._send_json(503, {"error": "webhook_ping_unavailable"})
+                        _send_relay_or_error(503, "webhook_ping_unavailable")
                         return
                     result = ping_fn(event=event_name, delivery_id=delivery_id)
-                    self._send_json(
-                        202,
-                        {
-                            "protocol": WEBHOOK_PROTOCOL,
-                            "target": target,
-                            "accepted": True,
-                            "event": event_name,
-                            "result": result,
-                        },
-                    )
+                    response_doc: dict[str, Any] = {
+                        "protocol": WEBHOOK_PROTOCOL,
+                        "target": target,
+                        "accepted": True,
+                        "event": event_name,
+                        "result": result,
+                    }
+                    if relays:
+                        response_doc["relays"] = relays
+                    self._send_json(202, response_doc)
                 except LocalWebhookUnsupported:
-                    self._send_json(501, {"error": "webhook_ping_unsupported"})
+                    _send_relay_or_error(501, "webhook_ping_unsupported")
                 except (OSError, ValueError, TypeError, KeyError, AttributeError):
-                    self._send_json(503, {"error": "pr_master_read_unavailable"})
+                    _send_relay_or_error(503, "pr_master_read_unavailable")
 
             def do_POST(self) -> None:
                 path = urlsplit(self.path).path
@@ -841,6 +904,8 @@ class HttpMasterServer:
         self._stopping.set()
         self._httpd.shutdown()
         self._httpd.server_close()
+        if self._owns_webhook_relay and self._webhook_relay is not None:
+            self._webhook_relay.close()
 
 
 COMMAND = "serve-master"
@@ -865,6 +930,12 @@ def add_command(commands: Any) -> None:
     wh.add_argument("--webhook-secret-file", type=Path)
     wh.add_argument("--webhook-secret-command-arg", action="append", default=[])
     parser.add_argument(
+        "--webhook-relay-config",
+        type=Path,
+        default=None,
+        help="Optional absolute JSON/YAML file declaring per-target webhook-to-action relay rules",
+    )
+    parser.add_argument(
         "--subscriptions-state-root",
         type=Path,
         default=None,
@@ -887,6 +958,9 @@ def run_command(args: argparse.Namespace) -> int:
         webhook_secret = read_capability_file(args.webhook_secret_file)
     elif args.webhook_secret_command_arg:
         webhook_secret = read_capability_command(args.webhook_secret_command_arg)
+    webhook_relay_config: WebhookRelayConfig | None = None
+    if args.webhook_relay_config is not None:
+        webhook_relay_config = load_webhook_relay_config(args.webhook_relay_config)
     config = HttpMasterConfig(
         namespace=args.namespace,
         targets=tuple(args.target),
@@ -896,6 +970,7 @@ def run_command(args: argparse.Namespace) -> int:
         require_capability=require_capability,
         auth_header=args.auth_header,
         webhook_secret=webhook_secret,
+        webhook_relay_config=webhook_relay_config,
         subscriptions_state_root=args.subscriptions_state_root,
     )
     server = HttpMasterServer(
