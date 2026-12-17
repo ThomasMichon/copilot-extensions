@@ -10,7 +10,6 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -38,11 +37,15 @@ def test_each_enabled_plugin_advertises_its_own_entrypoint(plugin: dict[str, str
         if "alwaysApply: true" in header.splitlines():
             bodies.append(body)
     assert bodies, f"No always-on guidance for {plugin['name']}"
-    project = root / "pyproject.toml"
-    scripts = (
-        tomllib.loads(project.read_text(encoding="utf-8"))["project"].get("scripts", {})
-        if project.is_file() else {}
-    )
+    invocation = root / "payload-invocation.json"
+    scripts: list[str] = []
+    if invocation.is_file():
+        payload = json.loads(invocation.read_text(encoding="utf-8"))
+        scripts = [entry["command"] for entry in payload.get("commands", [payload])]
+        assert scripts
+    elif plugin["name"] == "agent-remote-driver":
+        # The independent Session Host application, not the connector, installs this CLI.
+        scripts = ["agent-remote-driver"]
     if scripts:
         for name in scripts:
             assert any("PATH" in body and re.search(rf"`{re.escape(name)}(?:`| )", body)
