@@ -11,6 +11,23 @@ from .orphanage import OrphanageScreen
 from .styles import canonical_key
 
 class PickerScreenInputMixin:
+    def action_open_omnibox(self):
+        from .omnibox_client import OmniboxResult
+        from .omnibox_screen import OmniboxScreen
+
+        def _done(result: OmniboxResult | None) -> None:
+            if result is None:
+                return
+            short = (
+                result.target_worktree_id.rsplit("-", 1)[-1]
+                if result.target_worktree_id
+                else ""
+            )
+            detail = f" ({short})" if short else ""
+            self.notify(f"Omnibox [{result.outcome}]{detail}: {result.prompt[:60]}")
+
+        self.app.push_screen(OmniboxScreen(), _done)
+
     def action_launch_history(self):
         from .. import context
         from ...launch_history_screen import LaunchHistoryScreen

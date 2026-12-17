@@ -95,6 +95,8 @@ from .engine_worker_actions import PickerScreenWorkerActionsMixin
 from .engine_worktree_actions import PickerScreenWorktreeActionsMixin
 from .create_action_screen import CreateActionScreen  # noqa: F401 -- re-export for tests
 from .listview import ListView
+from .omnibox_client import OmniboxResult  # noqa: F401 -- re-export for tests
+from .omnibox_screen import OmniboxScreen  # noqa: F401 -- re-export for tests
 from .selection import ListSelection
 from ... import picker_review
 from .steering import (
@@ -127,6 +129,8 @@ __all__ = [
     "MAINT_GROUP_ORDER",
     "MaintMenuScreen",
     "MsgViewScreen",
+    "OmniboxResult",
+    "OmniboxScreen",
     "PAD",
     "PIVOT_PLACEMENT",
     "POLL_SECS",
@@ -201,6 +205,7 @@ class PickerScreen(
 ):
     can_focus = True
     BINDINGS = [
+        Binding("ctrl+p", "open_omnibox", "omnibox", show=False),
         Binding("ctrl+shift+h", "launch_history", "launch history", show=False),
         Binding("ctrl+shift+r", "recover_forms", "retained responses", show=False),
         Binding("ctrl+shift+right", "pivot_next", "next pivot", show=False),
@@ -209,6 +214,7 @@ class PickerScreen(
         Binding("ctrl+left", "machine_prev", "prev machine", show=False),
     ]
     BINDING_KEYS = frozenset({
+        "ctrl+p",
         "ctrl+shift+h",
         "ctrl+shift+r",
         "ctrl+shift+right", "ctrl+shift+left", "ctrl+right", "ctrl+left",

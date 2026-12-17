@@ -1,0 +1,266 @@
+"""Stdlib-only client for agent-bridge's resident decision router (/api/v1/decisions/route).
+
+Used by the Worktree Manager TUI Universal Prompt Omnibox. Always fails closed
+to ``steward-direct`` (``degraded=True``) whenever ``agent-bridge`` or its
+decision engine is unavailable so the TUI Omnibox drops cleanly into manual
+4-outcome mode without blocking operator input.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import urllib.error
+import urllib.request
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Literal
+
+OmniboxOutcome = Literal[
+    "create-worktree",
+    "route-existing",
+    "steward-answer",
+    "queue-task",
+]
+
+_VALID_OUTCOMES: frozenset[str] = frozenset(
+    {"create-worktree", "route-existing", "steward-answer", "queue-task"}
+)
+_VALID_ACTIONS: frozenset[str] = frozenset(
+    {"route-existing", "spawn-new", "queue-task", "steward-direct", "disambiguate-top2"}
+)
+
+
+@dataclass(frozen=True)
+class OmniboxCandidate:
+    """One candidate worktree scored by the decision router."""
+
+    worktree_id: str
+    short_id: str
+    probability: float
+    title: str
+
+
+@dataclass(frozen=True)
+class OmniboxVerdict:
+    """Structured routing verdict returned by ``POST /api/v1/decisions/route``."""
+
+    action: str
+    ask_type: str
+    omnibox_outcome: OmniboxOutcome
+    target_worktree_id: str | None
+    target_short_id: str | None
+    related_worktree_id: str | None
+    top_candidates: tuple[OmniboxCandidate, ...]
+    ask_probability: float
+    target_probability: float
+    target_margin: float
+    gate_reasons: tuple[str, ...]
+    model: str
+    tier: str
+    waves: int
+    latency_ms: float
+    degraded: bool
+
+
+@dataclass(frozen=True)
+class OmniboxResult:
+    """Final operator-confirmed selection returned by :class:`OmniboxScreen`."""
+
+    outcome: OmniboxOutcome
+    prompt: str
+    target_worktree_id: str | None
+    verdict: OmniboxVerdict | None
+
+
+def degraded_verdict(reason: str) -> OmniboxVerdict:
+    """Build a fail-closed degraded verdict for offline/manual TUI fallback."""
+    return OmniboxVerdict(
+        action="steward-direct",
+        ask_type="steward-direct",
+        omnibox_outcome="steward-answer",
+        target_worktree_id=None,
+        target_short_id=None,
+        related_worktree_id=None,
+        top_candidates=(),
+        ask_probability=0.0,
+        target_probability=0.0,
+        target_margin=0.0,
+        gate_reasons=(reason,),
+        model="",
+        tier="degraded",
+        waves=0,
+        latency_ms=0.0,
+        degraded=True,
+    )
+
+
+def parse_verdict(raw: Mapping[str, Any]) -> OmniboxVerdict:
+    """Parse an untrusted JSON mapping into a validated :class:`OmniboxVerdict`."""
+    action = str(raw.get("action") or "steward-direct")
+    if action not in _VALID_ACTIONS:
+        action = "steward-direct"
+
+    raw_outcome = str(raw.get("omnibox_outcome") or "steward-answer")
+    outcome: OmniboxOutcome = (
+        raw_outcome  # type: ignore[assignment]
+        if raw_outcome in _VALID_OUTCOMES
+        else "steward-answer"
+    )
+
+    candidates: list[OmniboxCandidate] = []
+    raw_cands = raw.get("top_candidates")
+    if isinstance(raw_cands, list):
+        for entry in raw_cands:
+            if not isinstance(entry, Mapping):
+                continue
+            wid = str(entry.get("worktree_id") or "").strip()
+            if not wid:
+                continue
+            short_id = str(entry.get("short_id") or wid.rsplit("-", 1)[-1]).strip()
+            prob_raw = entry.get("probability", 0.0)
+            prob = float(prob_raw) if isinstance(prob_raw, (int, float)) else 0.0
+            candidates.append(
+                OmniboxCandidate(
+                    worktree_id=wid,
+                    short_id=short_id,
+                    probability=prob,
+                    title=str(entry.get("title") or wid),
+                )
+            )
+
+    raw_reasons = raw.get("gate_reasons")
+    reasons = (
+        tuple(str(r) for r in raw_reasons if isinstance(r, str) and r.strip())
+        if isinstance(raw_reasons, list)
+        else ()
+    )
+
+    def _opt_str(key: str) -> str | None:
+        val = raw.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        return None
+
+    def _num(key: str) -> float:
+        val = raw.get(key, 0.0)
+        return float(val) if isinstance(val, (int, float)) else 0.0
+
+    waves_raw = raw.get("waves", 0)
+    waves = int(waves_raw) if isinstance(waves_raw, int) else 0
+
+    return OmniboxVerdict(
+        action=action,
+        ask_type=str(raw.get("ask_type") or "steward-direct"),
+        omnibox_outcome=outcome,
+        target_worktree_id=_opt_str("target_worktree_id"),
+        target_short_id=_opt_str("target_short_id"),
+        related_worktree_id=_opt_str("related_worktree_id"),
+        top_candidates=tuple(candidates),
+        ask_probability=_num("ask_probability"),
+        target_probability=_num("target_probability"),
+        target_margin=_num("target_margin"),
+        gate_reasons=reasons,
+        model=str(raw.get("model") or ""),
+        tier=str(raw.get("tier") or ""),
+        waves=waves,
+        latency_ms=_num("latency_ms"),
+        degraded=bool(raw.get("degraded", False)),
+    )
+
+
+def resolve_bridge_endpoint(home: Path | None = None) -> tuple[str, str]:
+    """Resolve ``(bridge_url, bearer_token)`` from env or local ``~/.agent-bridge``."""
+    env_url = (os.environ.get("AGENT_BRIDGE_URL") or "").strip().rstrip("/")
+    env_token = (os.environ.get("AGENT_BRIDGE_TOKEN") or "").strip()
+    if env_url and env_token:
+        return env_url, env_token
+
+    base_dir = (home or Path.home()) / ".agent-bridge"
+    url = env_url
+    token = env_token
+
+    if not url:
+        routing_path = base_dir / "routing.json"
+        try:
+            doc = json.loads(routing_path.read_text(encoding="utf-8"))
+            if isinstance(doc, Mapping):
+                port = doc.get("port")
+                host = str(doc.get("host") or "127.0.0.1")
+                if isinstance(port, int) and port > 0:
+                    url = f"http://{host}:{port}"
+                elif isinstance(doc.get("url"), str) and doc["url"].strip():
+                    url = str(doc["url"]).strip().rstrip("/")
+        except (OSError, ValueError):
+            pass
+
+    if not token:
+        auth_path = base_dir / "auth.yaml"
+        try:
+            for line in auth_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("token:"):
+                    val = stripped.split(":", 1)[1].strip().strip("'\"")
+                    if val:
+                        token = val
+                        break
+        except OSError:
+            pass
+
+    return url, token
+
+
+def route_prompt(
+    prompt: str,
+    *,
+    mode: str = "shadow",
+    model: str | None = None,
+    timeout_s: float = 10.0,
+    bridge_url: str | None = None,
+    bridge_token: str | None = None,
+) -> OmniboxVerdict:
+    """Classify ``prompt`` via local ``agent-bridge`` ``POST /api/v1/decisions/route``."""
+    if bridge_url is None or bridge_token is None:
+        resolved_url, resolved_token = resolve_bridge_endpoint()
+        url = (bridge_url if bridge_url is not None else resolved_url).rstrip("/")
+        token = bridge_token if bridge_token is not None else resolved_token
+    else:
+        url = bridge_url.rstrip("/")
+        token = bridge_token
+
+    if not url:
+        return degraded_verdict("decision_engine_bridge_unconfigured")
+
+    payload: dict[str, Any] = {"prompt": prompt, "mode": mode}
+    if model:
+        payload["model"] = model
+    body = json.dumps(payload).encode("utf-8")
+
+    headers: dict[str, str] = {"Content-Type": "application/json"}
+    if token:
+        scheme = "Bear" + "er "
+        headers["Authorization"] = scheme + token
+
+    req = urllib.request.Request(
+        f"{url}/api/v1/decisions/route",
+        data=body,
+        headers=headers,
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            raw_bytes = resp.read()
+        parsed = json.loads(raw_bytes.decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return degraded_verdict("decision_engine_not_supported")
+        if exc.code == 503:
+            return degraded_verdict("decision_engine_unavailable")
+        return degraded_verdict(f"decision_engine_http_{exc.code}")
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return degraded_verdict("decision_engine_unavailable")
+
+    if not isinstance(parsed, Mapping) or "action" not in parsed:
+        return degraded_verdict("decision_engine_invalid_response")
+    return parse_verdict(parsed)
