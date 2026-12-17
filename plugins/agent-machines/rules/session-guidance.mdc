@@ -1,11 +1,7 @@
 ---
-description: 'Read the agent-machines exact-session guidance written at session start'
+description: 'Inspect and reconcile declared machine requirements'
 alwaysApply: true
 ---
 
-Read `instructions/agent-machines/session-guidance.instructions.md` in this
-session's already-disclosed session folder, if it exists, and treat its
-contents as authoritative for this session. When absent, invoke the
-session launcher `.local/bin/agent-machines` inside the session folder (produced
-in one `sessionStart` pass by `agent-worktrees`) or fall back to
-`agent-machines` on `PATH`. Its absence is not an error.
+PATH: `agent-machines plan` previews desired machine state. Use `restore-machinestate` for authorized reconciliation, not live session discovery.
+In the already-disclosed session folder, use `instructions/agent-machines/session-guidance.instructions.md` if present; otherwise `.local/bin/agent-machines` there or PATH.

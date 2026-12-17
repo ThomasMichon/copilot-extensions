@@ -44,14 +44,14 @@ actual skill or extension for a plugin without a public CLI.
 ## Plan
 
 ### Compact discovery
-- [ ] Give every marketplace entry a native always-on discovery rule.
-- [ ] Compress procedures, retaining scope, safety, ownership, fallback and review gates.
-- [ ] Document the convention and add regression coverage without a new startup hook.
+- [x] Give every marketplace entry a native always-on discovery rule.
+- [x] Compress procedures, retaining scope, safety, ownership, fallback and review gates.
+- [x] Document the convention and add regression coverage without a new startup hook.
 
 ## Validation Plan
 
-- [ ] Verify each plugin independently against its shipped command or capability surface, including related repos, machines, Bridge and Dispatch.
-- [ ] Compare rule bytes against baseline, validate rule syntax and discovery, and check exact-session pointers and existing behavior contracts.
+- [x] Verify each plugin independently against its shipped command or capability surface, including related repos, machines, Bridge and Dispatch.
+- [x] Compare rule bytes against baseline, validate rule syntax and discovery, and check exact-session pointers and existing behavior contracts.
 - [ ] Check install contract and changefiles; verify review, required CI and merge.
 
 ## Proposal
@@ -62,4 +62,5 @@ settings or deployment. Revert the implementation through review if needed.
 
 ## Journal
 
+- [2026-12-17: Discovery delivery](journal/2026/12.17%20discovery.md)
 - [2026-12-17: Baseline and boundaries](journal/2026/12.17%20baseline.md)

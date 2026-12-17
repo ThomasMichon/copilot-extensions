@@ -1,8 +1,7 @@
 ---
-description: 'Read the agent-ssh exact-session guidance written at session start'
+description: 'Find SSH profiles and transports'
 alwaysApply: true
 ---
 
-Read `instructions/agent-ssh/session-guidance.instructions.md` in this
-session's already-disclosed session folder, if it exists, and treat its
-contents as authoritative for this session. Its absence is not an error.
+PATH: `agent-ssh` manages machine aliases, SSH profiles and transport verification.
+Read `instructions/agent-ssh/session-guidance.instructions.md` in the already-disclosed session folder if present. Its absence is not an error.

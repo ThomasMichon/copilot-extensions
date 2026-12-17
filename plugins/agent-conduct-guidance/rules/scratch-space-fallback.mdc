@@ -1,51 +1,7 @@
 ---
-description: 'Keep ad hoc working files in scratch or session state, never disorganized notes/ in worktrees'
+description: 'Keep scratch private and attributable'
 alwaysApply: true
 ---
 
-# Scratch-space hygiene fallback
-
-**Fallback policy `[owner: agent-conduct-guidance]`:** Never create
-disorganized ad hoc `notes/` directories or loose untracked working files
-(such as `notes/*.md`, prompt copies, or one-off assignment/handoff briefs)
-inside a git repository or knowledge worktree -- they pollute the tree and
-block `finalize` on dirty untracked files. Route each kind to its real home:
-
-- **Durable notes and artifacts** meant to last in a knowledge repository go
-  in a **timestamped folder** (for example `YYYY-MM-DD-<topic>/` or a dated
-  directory) or a **structured effort folder** (`docs/` or `journal/`),
-  committed and published through that repository's normal flow.
-- **Transient working notes, prompt copies, and assignment briefs** go in
-  **native session state** (`session_artifacts` or the session's private
-  `files/` folder) when its retention and sharing policy permits the content
-  (session sync may archive session `files/`), or in the task's timestamped,
-  worktree-stamped scratch subfolder (`using-scratch-space`) outside any
-  checkout -- never loose inside a worktree. Leave framework-owned handoff
-  briefs where their owning session/handoff framework puts them and under its
-  retention lifecycle.
-
-Any ad hoc working file an agent creates outside a repository checkout -- a
-downloaded artifact, an intermediate log, a draft PR/issue body, a one-off
-JSON/text dump, a captured command's output -- must never be written as a
-loose file directly at a filesystem/drive root or any other shared,
-un-timestamped location. Never stage repository checkouts, builds, or
-PII/secrets in a session-managed state folder either. For ad hoc files routed
-to scratch, resolve a scratch root outside any repository checkout -- an
-explicit override, an operator-configured default, or otherwise the operating
-system's own preferred temporary-folder system (see the paired skill for the
-exact, portable resolution order -- never hardcode one) -- and create one
-freshly-timestamped, worktree-stamped subfolder per task there before writing
-anything. Use a session stamp when no worktree exists; record unavailable
-ownership explicitly rather than inventing it. Add a `scratch-owner.json` breadcrumb with the existing owner references, creation
-time, purpose and retention reason; it is a pointer,
-not a lease or deletion permission. Keep ad hoc outputs and supported
-per-invocation temporary files in that folder, without changing global settings
-or redirecting framework-owned artifacts. Never add loose files beside siblings
-from unrelated tasks. Clean up that subfolder once its content is no longer
-needed, and file anything meant to last (a plan, a decision, a finding) through
-the operator's normal durable channels instead of leaving it in scratch. Age, a
-merged PR or no open process does not prove release: preserve retained evidence
-and existing custody, and follow the operator's deletion-confirmation policy
-for exact paths. Invoke the `using-scratch-space` skill before creating ad hoc
-working files outside a repository or choosing between scratch, session state,
-and durable knowledge placement.
+[owner: agent-conduct-guidance] Use `using-scratch-space` before writing scratch. No disorganized `notes/`, prompt copies or loose files in worktrees (they block finalize) or shared roots. Durable work belongs in a timestamped folder or effort `journal/`. Use `session_artifacts` or private session `files/` only if retention permits; no secrets, checkouts or builds there.
+Create a private timestamped, worktree-stamped task directory outside checkouts with `scratch-owner.json` (existing owner, time, purpose, retention; not a lease or deletion permission). Scope per-invocation temp there; preserve global settings and framework-owned artifacts. Clean up owned scratch under the deletion-confirmation policy; unknown custody stays put.

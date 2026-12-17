@@ -1,8 +1,7 @@
 ---
-description: 'Read the agent-codespaces exact-session guidance written at session start'
+description: 'Find and manage cloud development environments'
 alwaysApply: true
 ---
 
-Read `instructions/agent-codespaces/session-guidance.instructions.md` in this
-session's already-disclosed session folder, if it exists, and treat its
-contents as authoritative for this session. Its absence is not an error.
+PATH: `agent-codespaces` manages Codespaces and leases; see `codespaces-lifecycle`.
+Read `instructions/agent-codespaces/session-guidance.instructions.md` in the already-disclosed session folder if present. Its absence is not an error.

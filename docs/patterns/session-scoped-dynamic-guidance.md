@@ -68,6 +68,15 @@ directed by an always-loaded static instruction, is observed to succeed.
 
 ### 1. Static half: a plugin-rule pointer
 
+Start with the capability, not the location of a catalog. Each plugin names
+its own expected PATH commands and purpose or an on-demand skill in a short
+always-applied rule. This is a discovery hint, not an availability check.
+Use the exact-session selection when provided. For example, distinguish
+`agent-worktrees related list` (repositories), `agent-machines plan`
+(desired state), `agent-bridge list --fleet` (live inventory and coverage)
+and `agent-dispatch list` (queued work). Do not copy that roster into every
+plugin. See [rule conventions](../../plugins/customizing-copilot/skills/authoring-skills/references/plugin-rules.md).
+
 Plugins whose only session-start output is a static command catalog (for
 example `agent-bridge`, `agent-containers`, `agent-logger`, `agent-machines`,
 `agent-mcp`, `agent-pull-requests`, and `agent-vault`) do **not** register

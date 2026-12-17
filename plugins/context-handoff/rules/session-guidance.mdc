@@ -1,9 +1,6 @@
 ---
-description: 'Read the context-handoff exact-session guidance written at session start'
+description: 'Locate current continuity facts'
 alwaysApply: true
 ---
 
-Read `instructions/context-handoff/session-guidance.instructions.md` in this
-session's already-disclosed session folder, if it exists, and treat its
-process-manager-agnostic continuity guidance as authoritative for this
-session. Its absence is not an error.
+Read `instructions/context-handoff/session-guidance.instructions.md` in the already-disclosed session folder if present for authoritative process-manager-agnostic continuity guidance. Its absence is not an error.
