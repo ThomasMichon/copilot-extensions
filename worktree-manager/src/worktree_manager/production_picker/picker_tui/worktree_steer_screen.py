@@ -83,10 +83,12 @@ def inspect_request_input(raw: object) -> tuple[list[dict[str, Any]], str | None
             if (
                 not isinstance(opts, list) or not opts
                 or not all(isinstance(o, str) and o.strip() for o in opts)
-                or len(opts) != len(set(opts))
             ):
                 return [], f"Choice field {name!r} has invalid options."
     normalized = _normalize_form_fields(raw)
+    for field in normalized:
+        if field["type"] in _CHOICE_TYPES:
+            field["options"] = list(dict.fromkeys(field["options"]))
     if len(normalized) != len(raw):
         return [], "Unrecognized request_input schema."
     if any(

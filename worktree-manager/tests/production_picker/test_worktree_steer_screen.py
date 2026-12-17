@@ -236,6 +236,11 @@ def test_client_health_auth_and_conflict_parsing(monkeypatch: pytest.MonkeyPatch
     assert len(steers) == 1
     assert steers[0].worktree_id == "demo-wt-1234"
     assert steers[0].posture_badge == "IDLE"
+    wsc.list_worktree_steers(
+        status=None, repo="github.com/example/demo",
+        dispatch_url="http://127.0.0.1:9999", dispatch_token="tok-xyz",
+    )
+    assert "status=all" in seen_headers[-1][1]
 
     with pytest.raises(wsc.WorktreeSteerError) as exc_info:
         wsc.submit_worktree_steer(
@@ -272,6 +277,10 @@ def test_inspect_request_input_rejects_malformed_specs() -> None:
 
     fields4, err4 = wss.inspect_request_input([{"name": "x", "type": "choice", "options": []}])
     assert fields4 == [] and err4 is not None
+    fields, err = wss.inspect_request_input([
+        {"name": "deployment", "type": "choice", "options": ["staged", "staged", "skip"]},
+    ])
+    assert err is None and fields[0]["options"] == ["staged", "skip"]
 
 
 def test_modal_renders_all_field_types_show_when_and_postures() -> None:
@@ -685,6 +694,25 @@ def test_poll_updates_open_card_without_losing_values_or_replaying_stale_snapsho
             assert not picker._worktree_steer_local_drafts
 
     asyncio.run(run())
+
+
+def test_saturated_list_checks_displayed_missing_targets(monkeypatch: pytest.MonkeyPatch) -> None:
+    expected = _sample_record(machine="hosta-linux")
+    different = _sample_record(worktree_id="unlisted", machine="hostb-linux")
+    calls: list[tuple[str, str]] = []
+
+    def lookup(worktree_id: str, *, machine: str, repo: str, **_: Any) -> WorktreeSteerRecord:
+        assert repo == expected.repo
+        calls.append((machine, worktree_id))
+        return expected
+
+    monkeypatch.setattr(wsd, "get_worktree_steer", lookup)
+    rows = wsd._complete_displayed_scope(
+        [different], ((expected.machine, expected.worktree_id),),
+        expected.repo, "http://127.0.0.1:9999", "",
+    )
+    assert rows == [different, expected]
+    assert calls == [(expected.machine, expected.worktree_id)]
 
 
 def test_superseded_draft_is_readable_but_never_loaded_in_replacement() -> None:

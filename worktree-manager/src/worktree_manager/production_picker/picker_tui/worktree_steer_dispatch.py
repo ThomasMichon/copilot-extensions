@@ -30,6 +30,10 @@ from .worktree_steer_client import (
 )
 from .worktree_steer_screen import WorktreeSteerAction, WorktreeSteerScreen
 
+_PENDING_LIST_LIMIT = 500
+_LOOKUP_BUDGET_SECONDS = 5.0
+_MAX_EXACT_LOOKUPS = 30
+
 
 def match_worktree_steer(
     rec: Mapping[str, Any], steers: list[WorktreeSteerRecord], *, repo: str,
@@ -54,6 +58,29 @@ def _worktree_steer_key(rec: Mapping[str, Any], repo: str) -> tuple[str, str, st
     if identity is None or not isinstance(wid, str) or not wid:
         return None
     return repo, identity.execution_machine, wid
+
+
+def _complete_displayed_scope(
+    rows: list[WorktreeSteerRecord], targets: tuple[tuple[str, str], ...],
+    repo: str, url: str, token: str,
+) -> list[WorktreeSteerRecord]:
+    pending = {(row.machine, row.worktree_id) for row in rows if row.repo == repo}
+    missing = tuple(dict.fromkeys(target for target in targets if target not in pending))
+    if len(missing) > _MAX_EXACT_LOOKUPS:
+        raise WorktreeSteerError("Too many worktrees to verify from a saturated steering list")
+    deadline = time.monotonic() + _LOOKUP_BUDGET_SECONDS
+    resolved = list(rows)
+    for machine, worktree_id in missing:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise WorktreeSteerError("Steering scope verification timed out")
+        card = get_worktree_steer(
+            worktree_id, repo=repo, machine=machine, dispatch_url=url, dispatch_token=token,
+            timeout_s=remaining,
+        )
+        if card is not None and card.key == (repo, machine, worktree_id):
+            resolved.append(card)
+    return resolved
 
 
 class SteerWorktreesView(WorktreesView):
@@ -88,12 +115,12 @@ class PickerScreenWorktreeSteerMixin:
         picker: Any = self
         in_worktrees = not picker.cmd_mode and picker._kind() == "worktrees"
         if in_worktrees and self._worktree_steering_enabled():
+            if key in ("F", "shift+f") or character == "F":
+                picker._wt_remap(self._toggle_steer_filter)
+                return None
             if key in ("S", "shift+s") or character == "S":
                 if picker.sel[0] == "L":
                     self.action_open_worktree_steer(picker._selected_record())
-                return None
-            if key in ("F", "shift+f") or character == "F":
-                picker._wt_remap(self._toggle_steer_filter)
                 return None
             if key == "escape" and self._needs_steer and not picker.list_view.query:
                 picker._wt_remap(self._toggle_steer_filter)
@@ -218,8 +245,12 @@ class PickerScreenWorktreeSteerMixin:
         from .engine import POLL_SECS
 
         now = time.monotonic()
+        scope = (picker.machine_idx, picker._current_tab_key())
         checked_at = getattr(picker, "_worktree_steers_checked_at", None)
-        if not force and (POLL_SECS <= 0 or (checked_at is not None and now - checked_at < POLL_SECS)):
+        same_scope = getattr(picker, "_worktree_steers_poll_scope", None) == scope
+        if not force and (
+            POLL_SECS <= 0 or (same_scope and checked_at is not None and now - checked_at < POLL_SECS)
+        ):
             return
         if getattr(picker, "_worktree_steers_poll_inflight", False):
             return
@@ -228,6 +259,11 @@ class PickerScreenWorktreeSteerMixin:
             return
         epoch = getattr(picker, "_setup_epoch", None)
         generation = getattr(picker, "_steer_mutation_generation", 0)
+        targets = tuple(
+            key[1:] for row in picker._scope_data()
+            if (key := _worktree_steer_key(row, "scope-only")) is not None
+        )
+        picker._worktree_steers_poll_scope = scope
         picker._worktree_steers_checked_at = now
         picker._worktree_steers_poll_inflight = True
 
@@ -242,7 +278,11 @@ class PickerScreenWorktreeSteerMixin:
                 url, token = resolve_dispatch_endpoint()
                 if not check_worktree_steering_supported(dispatch_url=url, dispatch_token=token):
                     return None
-                rows = list_worktree_steers(repo=repo, dispatch_url=url, dispatch_token=token)
+                rows = list_worktree_steers(
+                    repo=repo, limit=_PENDING_LIST_LIMIT, dispatch_url=url, dispatch_token=token,
+                )
+                if len(rows) >= _PENDING_LIST_LIMIT:
+                    rows = _complete_displayed_scope(rows, targets, repo, url, token)
                 return repo, [row for row in rows if row.repo == repo and row.status == "awaiting_steer"]
             except (OSError, RuntimeError, ValueError):
                 return None
@@ -251,10 +291,12 @@ class PickerScreenWorktreeSteerMixin:
             picker._worktree_steers_poll_inflight = False
             if (
                 getattr(picker, "_setup_epoch", None) != epoch
+                or (picker.machine_idx, picker._current_tab_key()) != scope
                 or getattr(picker, "_steer_mutation_generation", 0) != generation
                 or getattr(picker, "_steer_operation_pending", False)
                 or not self._worktree_steering_enabled()
             ):
+                picker._worktree_steers_checked_at = None
                 return
             before = self._worktree_steers_sig()
 
@@ -273,7 +315,6 @@ class PickerScreenWorktreeSteerMixin:
                 self._check_open_card(screen, online=result is not None)
             if self._worktree_steers_sig() != before:
                 picker.refresh()
-
         picker._run_bg("Worktree steering poll", work, done, quiet=True)
 
     def _check_open_card(self, screen: WorktreeSteerScreen, *, online: bool) -> None:

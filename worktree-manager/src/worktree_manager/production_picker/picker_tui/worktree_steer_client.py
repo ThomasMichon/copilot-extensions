@@ -285,7 +285,7 @@ def list_worktree_steers(
         "GET",
         "/worktree-steers",
         query={
-            "status": status,
+            "status": "all" if status is None else status,
             "repo": repo,
             "machine": machine,
             "worktree_id": worktree_id,
