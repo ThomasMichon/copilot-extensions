@@ -945,10 +945,19 @@ class ServiceConfig(ExecutionSpaceConfigFields):
 
     @model_validator(mode="after")
     def _normalize_federation_shorthand(self) -> ServiceConfig:
-        if self.federated_endpoint and self.federation is None:
-            self.federation = FederationSpokeConfig(endpoint=self.federated_endpoint)
-        elif self.federated_endpoint and self.federation is not None and not self.federation.endpoint:
-            self.federation = FederationSpokeConfig.model_validate(
-                {**self.federation.model_dump(), "endpoint": self.federated_endpoint}
-            )
+        if self.federated_endpoint:
+            shorthand_cfg = FederationSpokeConfig(endpoint=self.federated_endpoint)
+            if self.federation is None:
+                self.federation = shorthand_cfg
+            elif not self.federation.endpoint:
+                self.federation = FederationSpokeConfig.model_validate(
+                    {**self.federation.model_dump(), "endpoint": shorthand_cfg.endpoint}
+                )
+            elif self.federation.endpoint != shorthand_cfg.endpoint:
+                raise ValueError(
+                    "Conflicting federated_endpoint and federation.endpoint values"
+                )
+            # Keep federation.endpoint as the sole persisted source so saving
+            # and reloading never leaves a stale duplicate shorthand behind.
+            self.federated_endpoint = None
         return self

@@ -14,7 +14,7 @@ from agent_bridge.federation_config import (
     build_federation_auth_headers,
     extract_federation_token,
 )
-from agent_bridge.federation_store import FederationHubStore
+from agent_bridge.federation_store import AmbiguousTargetError, FederationHubStore
 from agent_bridge.federation_wire import (
     HelloFrame,
     LiveSessionEventFrame,
@@ -40,6 +40,7 @@ class TestFederationConfig:
 
     def test_federated_endpoint_shorthand_normalizes_into_federation(self) -> None:
         cfg = ServiceConfig(federated_endpoint="https://gateway.example.com/agent-bridge-hub/")
+        assert cfg.federated_endpoint is None
         assert cfg.federation is not None
         assert cfg.federation.is_active is True
         assert cfg.federation.http_base_url() == "https://gateway.example.com/agent-bridge-hub"
@@ -47,6 +48,16 @@ class TestFederationConfig:
             cfg.federation.ws_url()
             == "wss://gateway.example.com/agent-bridge-hub/api/v1/federation/ws"
         )
+        # Round-trip dump keeps only federation.endpoint so editing a single source wins
+        dumped = cfg.model_dump()
+        assert dumped["federated_endpoint"] is None
+        assert dumped["federation"]["endpoint"] == "https://gateway.example.com/agent-bridge-hub"
+        # Conflicting shorthand and nested endpoint fail closed
+        with pytest.raises(ValidationError, match="Conflicting"):
+            ServiceConfig(
+                federated_endpoint="https://hub-b.example.com",
+                federation=FederationSpokeConfig(endpoint="https://hub-a.example.com"),
+            )
 
     def test_ws_url_derivation_preserves_scheme_and_avoids_double_suffix(self) -> None:
         http_cfg = FederationSpokeConfig(endpoint="http://192.0.2.10:9285")
@@ -103,12 +114,14 @@ class TestFederationConfig:
         assert env_cfg.resolve_token(env={}) == "inline-secret"
 
     def test_auth_header_roundtrip_unmangled(self) -> None:
-        fake_secret = "tok-regression-check-987654"
+        fake_secret = "Tok-Regression-Check-987654"
         headers = build_federation_auth_headers(fake_secret)
         assert "Authorization" in headers
         assert headers["Authorization"].endswith(fake_secret)
         assert "*" not in headers["Authorization"]
         assert extract_federation_token(headers["Authorization"]) == fake_secret
+        assert extract_federation_token("bear" + "er " + fake_secret) == fake_secret
+        assert extract_federation_token("BEAR" + "ER " + fake_secret) == fake_secret
         assert extract_federation_token("") == ""
 
     def test_hub_config_fail_closed_and_authorization(self) -> None:
@@ -280,10 +293,18 @@ class TestFederationHubStore:
             SnapshotFrame(
                 spoke_id="spoke-a",
                 epoch="ep-1",
+                sessions=[{"session_id": "sess-1", "status": "idle"}],
                 live_sessions=[{"session_id": "live-1", "worktree_id": "wt-1", "status": "live"}],
+                cursors={"sess-1": 10},
+                live_cursors={"live-1": 10},
             ),
             now=100.0,
         )
+
+        # Snapshot watermarks alone must NOT advance hello_ack replay cursors
+        ack_pre = store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-1"), now=100.5)
+        assert ack_pre.known_cursors == {}
+        assert ack_pre.live_cursors == {}
 
         # Ingest managed session event and verify dedup on replay
         ev1 = store.ingest_session_event(
@@ -328,7 +349,7 @@ class TestFederationHubStore:
         assert "requestId" not in live_ev.data
         assert live_ev.data["read_only"] is True
 
-        # Reconnect with same epoch returns cursors for catch-up
+        # Reconnect with same epoch returns only ingested cursors
         ack_same = store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-1"), now=105.0)
         assert ack_same.known_cursors == {"sess-1": 1}
         assert ack_same.live_cursors == {"live-1": 1}
@@ -349,10 +370,12 @@ class TestFederationHubStore:
         assert end_ev is not None
         assert store.list_live_sessions() == []
 
-        # Reconnect with new epoch resets cursors
+        # Reconnect with new epoch resets cursors AND retained logs cleanly
         ack_new = store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-2"), now=110.0)
         assert ack_new.known_cursors == {}
         assert ack_new.live_cursors == {}
+        assert store.get_session_event_log("sess-1", spoke_id="spoke-a") is None
+        assert store.get_live_event_log("live-1", spoke_id="spoke-a") is None
 
     def test_liveness_state_machine_stale_recover_disconnect_evict(self) -> None:
         store = FederationHubStore(heartbeat_timeout_s=30.0, disconnect_evict_s=60.0)
@@ -584,3 +607,148 @@ class TestFederationHubStore:
         assert store.get_session_event_log("s-4") is None
         assert store.get_live_event_log("l-3") is None
         assert store.get_live_event_log("l-4") is None
+
+    def test_retired_watermark_dedup_and_cursor_pruning(self) -> None:
+        store = FederationHubStore(max_retired_logs=0)
+        store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-1"), now=100.0)
+        # Catch-up event for absent session stays retired (evicted immediately when max_retired_logs=0)
+        ev = store.ingest_session_event(
+            SessionEventFrame(
+                spoke_id="spoke-a",
+                epoch="ep-1",
+                session_id="gone-1",
+                seq=1,
+                event="agent_message",
+                data={"content": "first"},
+            ),
+            now=101.0,
+        )
+        assert ev is not None
+        assert store.get_session_event_log("gone-1", spoke_id="spoke-a") is None
+        # Cursor metadata is pruned from hello_ack once retired log is evicted
+        ack = store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-1"), now=102.0)
+        assert "gone-1" not in ack.known_cursors
+        # Replaying seq=1 is STILL deduplicated via retained watermark
+        dup = store.ingest_session_event(
+            SessionEventFrame(
+                spoke_id="spoke-a",
+                epoch="ep-1",
+                session_id="gone-1",
+                seq=1,
+                event="agent_message",
+                data={"content": "first"},
+            ),
+            now=103.0,
+        )
+        assert dup is None
+
+        # Same for live session_ended when max_retired_logs=0
+        end_ev = store.ingest_live_event(
+            LiveSessionEventFrame(
+                spoke_id="spoke-a",
+                epoch="ep-1",
+                session_id="live-gone",
+                seq=1,
+                event="session_ended",
+                data={"reason": "exit"},
+            ),
+            now=104.0,
+        )
+        assert end_ev is not None
+        assert store.get_live_event_log("live-gone", spoke_id="spoke-a") is None
+        assert (
+            store.ingest_live_event(
+                LiveSessionEventFrame(
+                    spoke_id="spoke-a",
+                    epoch="ep-1",
+                    session_id="live-gone",
+                    seq=1,
+                    event="session_ended",
+                    data={"reason": "exit"},
+                ),
+                now=105.0,
+            )
+            is None
+        )
+
+    def test_multi_spoke_isolation_ambiguity_and_consistent_routing(self) -> None:
+        store = FederationHubStore(heartbeat_timeout_s=30.0, disconnect_evict_s=60.0)
+        store.register_spoke(HelloFrame(spoke_id="spoke-a", epoch="ep-a"), now=100.0)
+        store.register_spoke(HelloFrame(spoke_id="spoke-b", epoch="ep-b"), now=100.0)
+        store.apply_snapshot(
+            SnapshotFrame(
+                spoke_id="spoke-a",
+                epoch="ep-a",
+                agents=[{"name": "demo"}],
+                sessions=[{"session_id": "shared-sid", "status": "idle"}],
+                live_sessions=[
+                    {"session_id": "la", "worktree_id": "wt-shared", "status": "live", "updated_at": 10.0}
+                ],
+            ),
+            now=101.0,
+        )
+        store.apply_snapshot(
+            SnapshotFrame(
+                spoke_id="spoke-b",
+                epoch="ep-b",
+                agents=[{"name": "demo"}],
+                sessions=[{"session_id": "shared-sid", "status": "idle"}],
+                live_sessions=[
+                    {"session_id": "lb", "worktree_id": "wt-shared", "status": "live", "updated_at": 50.0}
+                ],
+            ),
+            now=101.0,
+        )
+
+        # Ambiguous unqualified agent lookup raises; spoke-qualified lookup succeeds
+        with pytest.raises(AmbiguousTargetError):
+            store.resolve_spoke_for_agent("demo")
+        assert store.resolve_spoke_for_agent("demo", spoke_id="spoke-b") == "spoke-b"
+        assert store.resolve_spoke_for_agent("spoke-a:demo") == "spoke-a"
+        agent_b = store.get_agent("spoke-b:demo")
+        assert agent_b is not None and agent_b["spoke_id"] == "spoke-b"
+
+        # Worktree-handle live routing matches resolve_live_session (newest wins -> spoke-b)
+        resolved = store.resolve_live_session("wt-shared")
+        assert resolved is not None and resolved["spoke_id"] == "spoke-b"
+        assert store.resolve_spoke_for_live_session("wt-shared") == "spoke-b"
+
+        # Colliding session IDs keep isolated logs per spoke; evicting spoke-a keeps spoke-b's log
+        store.ingest_session_event(
+            SessionEventFrame(
+                spoke_id="spoke-a", epoch="ep-a", session_id="shared-sid", seq=1, event="agent_message", data={"content": "from-a"}
+            ),
+            now=102.0,
+        )
+        store.ingest_session_event(
+            SessionEventFrame(
+                spoke_id="spoke-b", epoch="ep-b", session_id="shared-sid", seq=1, event="agent_message", data={"content": "from-b"}
+            ),
+            now=102.0,
+        )
+        log_a = store.get_session_event_log("shared-sid", spoke_id="spoke-a")
+        log_b = store.get_session_event_log("shared-sid", spoke_id="spoke-b")
+        assert log_a is not None and log_b is not None and log_a is not log_b
+        assert [e.data["content"] for e in log_a.get_events(after=0)] == ["from-a"]
+        assert [e.data["content"] for e in log_b.get_events(after=0)] == ["from-b"]
+
+        store.mark_disconnected("spoke-a", epoch="ep-a", now=110.0)
+        store.reap_liveness(now=200.0)
+        assert store.get_session_event_log("shared-sid", spoke_id="spoke-a") is None
+        assert store.get_session_event_log("shared-sid", spoke_id="spoke-b") is not None
+
+        # Stale recovery via event ingestion rebuilds ownership indexes
+        store.register_spoke(HelloFrame(spoke_id="spoke-c", epoch="ep-c"), now=200.0)
+        store.apply_snapshot(
+            SnapshotFrame(spoke_id="spoke-c", epoch="ep-c", agents=[{"name": "demo"}]),
+            now=200.0,
+        )
+        store.reap_liveness(now=250.0)  # both spoke-b and spoke-c become stale
+        store.ingest_session_event(
+            SessionEventFrame(
+                spoke_id="spoke-b", epoch="ep-b", session_id="shared-sid", seq=2, event="agent_message", data={"content": "healed"}
+            ),
+            now=251.0,
+        )
+        # Now spoke-b is connected while spoke-c is still stale -> resolves uniquely to spoke-b
+        assert store.resolve_spoke_for_agent("demo") == "spoke-b"

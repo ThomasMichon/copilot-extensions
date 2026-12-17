@@ -21,6 +21,18 @@ from .federation_wire import (
 )
 
 SpokeStatus = Literal["connected", "stale", "disconnected"]
+StreamKey = tuple[str, str]
+
+
+class AmbiguousTargetError(ValueError):
+    """Raised when an unqualified agent name matches multiple spokes."""
+
+    def __init__(self, target: str, spokes: list[str]) -> None:
+        self.target = target
+        self.spokes = list(spokes)
+        super().__init__(
+            f"Ambiguous federation target {target!r} across spokes: {', '.join(self.spokes)}"
+        )
 
 
 @dataclass
@@ -87,6 +99,16 @@ def _item_key(item: dict[str, Any], candidates: tuple[str, ...]) -> str | None:
     return None
 
 
+def _split_qualified_agent(agent_name: str, spoke_id: str | None) -> tuple[str | None, str]:
+    if spoke_id is not None:
+        return spoke_id, agent_name
+    if ":" in agent_name:
+        prefix, rest = agent_name.split(":", 1)
+        if prefix and rest:
+            return prefix, rest
+    return None, agent_name
+
+
 class FederationHubStore:
     """Thread-safe in-memory state cache, cursor tracker, and fan-out EventLogs."""
 
@@ -99,6 +121,7 @@ class FederationHubStore:
         max_events_per_session: int = 2000,
         max_fleet_events: int = 2000,
         max_retired_logs: int = 256,
+        max_retired_watermarks: int = 4096,
         heartbeat_interval_s: float = 15.0,
     ) -> None:
         self.hub_id = hub_id
@@ -107,22 +130,29 @@ class FederationHubStore:
         self.disconnect_evict_s = disconnect_evict_s
         self.max_events_per_session = max_events_per_session
         self.max_retired_logs = max(0, max_retired_logs)
+        self.max_retired_watermarks = max(0, max_retired_watermarks)
         self.heartbeat_interval_s = heartbeat_interval_s
 
         self._lock = Lock()
+        self._stream_locks: dict[tuple[str, str, str], Lock] = {}
         self._spokes: dict[str, SpokeRecord] = {}
-        self._session_logs: dict[str, EventLog] = {}
-        self._live_logs: dict[str, EventLog] = {}
-        self._session_log_owner: dict[str, str] = {}
-        self._live_log_owner: dict[str, str] = {}
-        self._retired_session_logs: OrderedDict[str, None] = OrderedDict()
-        self._retired_live_logs: OrderedDict[str, None] = OrderedDict()
+        # Namespaced by (spoke_id, session_id) so colliding IDs never mix histories.
+        self._session_logs: dict[StreamKey, EventLog] = {}
+        self._live_logs: dict[StreamKey, EventLog] = {}
+        self._retired_session_logs: OrderedDict[StreamKey, None] = OrderedDict()
+        self._retired_live_logs: OrderedDict[StreamKey, None] = OrderedDict()
+        # Accepted replay watermarks keyed by (spoke_id, epoch, session_id).
+        # Retired watermarks stay bounded independently of EventLog payloads so
+        # evicted logs still reject duplicate replays.
         self._seen_session_seqs: dict[tuple[str, str, str], int] = {}
         self._seen_live_seqs: dict[tuple[str, str, str], int] = {}
+        self._retired_session_watermarks: OrderedDict[tuple[str, str, str], None] = OrderedDict()
+        self._retired_live_watermarks: OrderedDict[tuple[str, str, str], None] = OrderedDict()
+
         self._session_owner: dict[str, str] = {}
         self._live_owner: dict[str, str] = {}
         self._worktree_owner: dict[str, str] = {}
-        self._agent_owner: dict[str, str] = {}
+        self._agent_owners: dict[str, list[str]] = {}
         self.fleet_event_log = EventLog(
             db=None,
             session_id=f"federation:{hub_id}",
@@ -133,19 +163,30 @@ class FederationHubStore:
     def _emit_fleet(self, event: str, data: dict[str, Any]) -> SseEvent:
         return self.fleet_event_log.append(event, data)
 
+    def _stream_lock(self, kind: str, spoke_id: str, session_id: str) -> Lock:
+        key = (kind, spoke_id, session_id)
+        with self._lock:
+            lock = self._stream_locks.get(key)
+            if lock is None:
+                lock = Lock()
+                self._stream_locks[key] = lock
+            return lock
+
     def _rebuild_indexes_locked(self) -> None:
         self._session_owner.clear()
         self._live_owner.clear()
         self._worktree_owner.clear()
-        self._agent_owner.clear()
-        # Connected spokes take precedence over stale/disconnected spokes on collision.
+        self._agent_owners.clear()
         ordered = sorted(
             self._spokes.values(),
-            key=lambda s: (0 if s.status == "connected" else 1 if s.status == "stale" else 2, s.spoke_id),
+            key=lambda s: (
+                0 if s.status == "connected" else 1 if s.status == "stale" else 2,
+                s.spoke_id,
+            ),
         )
         for spoke in ordered:
             for name in spoke.agents:
-                self._agent_owner.setdefault(name, spoke.spoke_id)
+                self._agent_owners.setdefault(name, []).append(spoke.spoke_id)
             for wt_id in spoke.worktrees:
                 self._worktree_owner.setdefault(wt_id, spoke.spoke_id)
             for sid, row in spoke.sessions.items():
@@ -156,8 +197,80 @@ class FederationHubStore:
             for sid in spoke.live_sessions:
                 self._live_owner.setdefault(sid, spoke.spoke_id)
 
+    def _purge_spoke_streams_locked(self, spoke_id: str) -> None:
+        for stream_key in [k for k in self._session_logs if k[0] == spoke_id]:
+            self._session_logs.pop(stream_key, None)
+            self._retired_session_logs.pop(stream_key, None)
+        for stream_key in [k for k in self._live_logs if k[0] == spoke_id]:
+            self._live_logs.pop(stream_key, None)
+            self._retired_live_logs.pop(stream_key, None)
+        for wm_key in [k for k in self._seen_session_seqs if k[0] == spoke_id]:
+            self._seen_session_seqs.pop(wm_key, None)
+            self._retired_session_watermarks.pop(wm_key, None)
+        for wm_key in [k for k in self._seen_live_seqs if k[0] == spoke_id]:
+            self._seen_live_seqs.pop(wm_key, None)
+            self._retired_live_watermarks.pop(wm_key, None)
+        for lock_key in [k for k in self._stream_locks if k[1] == spoke_id]:
+            self._stream_locks.pop(lock_key, None)
+
+    def _record_retired_watermark_locked(
+        self,
+        watermarks: OrderedDict[tuple[str, str, str], None],
+        seen: dict[tuple[str, str, str], int],
+        wm_key: tuple[str, str, str],
+    ) -> None:
+        if wm_key not in seen:
+            return
+        watermarks.pop(wm_key, None)
+        watermarks[wm_key] = None
+        while len(watermarks) > self.max_retired_watermarks:
+            oldest, _ = watermarks.popitem(last=False)
+            seen.pop(oldest, None)
+
+    def _retire_session_stream_locked(self, spoke_id: str, session_id: str) -> None:
+        stream_key: StreamKey = (spoke_id, session_id)
+        spoke = self._spokes.get(spoke_id)
+        if spoke is not None:
+            wm_key = (spoke_id, spoke.epoch, session_id)
+            self._record_retired_watermark_locked(
+                self._retired_session_watermarks, self._seen_session_seqs, wm_key
+            )
+        if stream_key not in self._session_logs:
+            if spoke is not None:
+                spoke.session_cursors.pop(session_id, None)
+            return
+        self._retired_session_logs.pop(stream_key, None)
+        self._retired_session_logs[stream_key] = None
+        while len(self._retired_session_logs) > self.max_retired_logs:
+            evicted_key, _ = self._retired_session_logs.popitem(last=False)
+            self._session_logs.pop(evicted_key, None)
+            evicted_spoke = self._spokes.get(evicted_key[0])
+            if evicted_spoke is not None:
+                evicted_spoke.session_cursors.pop(evicted_key[1], None)
+
+    def _retire_live_stream_locked(self, spoke_id: str, session_id: str) -> None:
+        stream_key: StreamKey = (spoke_id, session_id)
+        spoke = self._spokes.get(spoke_id)
+        if spoke is not None:
+            wm_key = (spoke_id, spoke.epoch, session_id)
+            self._record_retired_watermark_locked(
+                self._retired_live_watermarks, self._seen_live_seqs, wm_key
+            )
+        if stream_key not in self._live_logs:
+            if spoke is not None:
+                spoke.live_cursors.pop(session_id, None)
+            return
+        self._retired_live_logs.pop(stream_key, None)
+        self._retired_live_logs[stream_key] = None
+        while len(self._retired_live_logs) > self.max_retired_logs:
+            evicted_key, _ = self._retired_live_logs.popitem(last=False)
+            self._live_logs.pop(evicted_key, None)
+            evicted_spoke = self._spokes.get(evicted_key[0])
+            if evicted_spoke is not None:
+                evicted_spoke.live_cursors.pop(evicted_key[1], None)
+
     def register_spoke(self, hello: HelloFrame, *, now: float | None = None) -> HelloAckFrame:
-        """Register or reconnect a spoke and return cursor watermarks for catch-up."""
+        """Register or reconnect a spoke and return ingested cursor watermarks."""
         ts = time.time() if now is None else now
         with self._lock:
             existing = self._spokes.get(hello.spoke_id)
@@ -190,6 +303,7 @@ class FederationHubStore:
                     existing.epoch = hello.epoch
                     existing.session_cursors.clear()
                     existing.live_cursors.clear()
+                    self._purge_spoke_streams_locked(hello.spoke_id)
                 spoke = existing
             known_cursors = dict(spoke.session_cursors) if same_epoch else {}
             live_cursors = dict(spoke.live_cursors) if same_epoch else {}
@@ -204,30 +318,6 @@ class FederationHubStore:
             known_cursors=known_cursors,
             live_cursors=live_cursors,
         )
-
-    def _retire_session_log_locked(self, session_id: str) -> None:
-        if session_id not in self._session_logs:
-            return
-        self._retired_session_logs.pop(session_id, None)
-        self._retired_session_logs[session_id] = None
-        while len(self._retired_session_logs) > self.max_retired_logs:
-            evicted_sid, _ = self._retired_session_logs.popitem(last=False)
-            self._session_logs.pop(evicted_sid, None)
-            self._session_log_owner.pop(evicted_sid, None)
-            for key in [k for k in self._seen_session_seqs if k[2] == evicted_sid]:
-                self._seen_session_seqs.pop(key, None)
-
-    def _retire_live_log_locked(self, session_id: str) -> None:
-        if session_id not in self._live_logs:
-            return
-        self._retired_live_logs.pop(session_id, None)
-        self._retired_live_logs[session_id] = None
-        while len(self._retired_live_logs) > self.max_retired_logs:
-            evicted_sid, _ = self._retired_live_logs.popitem(last=False)
-            self._live_logs.pop(evicted_sid, None)
-            self._live_log_owner.pop(evicted_sid, None)
-            for key in [k for k in self._seen_live_seqs if k[2] == evicted_sid]:
-                self._seen_live_seqs.pop(key, None)
 
     def apply_snapshot(self, frame: SnapshotFrame, *, now: float | None = None) -> bool:
         """Atomically replace a spoke's cached fleet state for its active epoch."""
@@ -264,13 +354,15 @@ class FederationHubStore:
                 if (key := _item_key(row, ("session_id", "id"))) is not None
             }
             for sid in old_sessions - set(spoke.sessions):
-                self._retire_session_log_locked(sid)
+                self._retire_session_stream_locked(frame.spoke_id, sid)
             for sid in spoke.sessions:
-                self._retired_session_logs.pop(sid, None)
+                self._retired_session_logs.pop((frame.spoke_id, sid), None)
+                self._retired_session_watermarks.pop((frame.spoke_id, spoke.epoch, sid), None)
             for sid in old_live_sessions - set(spoke.live_sessions):
-                self._retire_live_log_locked(sid)
+                self._retire_live_stream_locked(frame.spoke_id, sid)
             for sid in spoke.live_sessions:
-                self._retired_live_logs.pop(sid, None)
+                self._retired_live_logs.pop((frame.spoke_id, sid), None)
+                self._retired_live_watermarks.pop((frame.spoke_id, spoke.epoch, sid), None)
             spoke.pending_questions = {
                 sid: [dict(q) for q in items]
                 for sid, items in frame.pending_questions.items()
@@ -279,10 +371,9 @@ class FederationHubStore:
                 sid: [dict(p) for p in items]
                 for sid, items in frame.pending_prompts.items()
             }
-            for sid, seq in frame.cursors.items():
-                spoke.session_cursors[sid] = max(spoke.session_cursors.get(sid, 0), seq)
-            for sid, seq in frame.live_cursors.items():
-                spoke.live_cursors[sid] = max(spoke.live_cursors.get(sid, 0), seq)
+            # Intentionally do NOT advance session_cursors/live_cursors from
+            # snapshot watermarks: replay acknowledgements must reflect only
+            # events actually ingested into the hub's event logs.
             self._rebuild_indexes_locked()
             summary = spoke.to_summary()
 
@@ -312,9 +403,9 @@ class FederationHubStore:
             if frame.action == "remove":
                 bucket.pop(frame.key, None)
                 if frame.kind == "session":
-                    self._retire_session_log_locked(frame.key)
+                    self._retire_session_stream_locked(frame.spoke_id, frame.key)
                 elif frame.kind == "live_session":
-                    self._retire_live_log_locked(frame.key)
+                    self._retire_live_stream_locked(frame.spoke_id, frame.key)
             else:
                 if frame.kind in ("pending_questions", "pending_prompts"):
                     bucket[frame.key] = (
@@ -323,9 +414,15 @@ class FederationHubStore:
                 elif isinstance(frame.item, dict):
                     bucket[frame.key] = dict(frame.item)
                     if frame.kind == "session":
-                        self._retired_session_logs.pop(frame.key, None)
+                        self._retired_session_logs.pop((frame.spoke_id, frame.key), None)
+                        self._retired_session_watermarks.pop(
+                            (frame.spoke_id, spoke.epoch, frame.key), None
+                        )
                     elif frame.kind == "live_session":
-                        self._retired_live_logs.pop(frame.key, None)
+                        self._retired_live_logs.pop((frame.spoke_id, frame.key), None)
+                        self._retired_live_watermarks.pop(
+                            (frame.spoke_id, spoke.epoch, frame.key), None
+                        )
             self._rebuild_indexes_locked()
 
         self._emit_fleet(
@@ -343,111 +440,124 @@ class FederationHubStore:
     def ingest_session_event(
         self, frame: SessionEventFrame, *, now: float | None = None
     ) -> SseEvent | None:
-        """Ingest one managed-session event for the spoke's active epoch."""
+        """Ingest one managed-session event, serialized per (spoke_id, session_id)."""
         ts = time.time() if now is None else now
+        stream_key: StreamKey = (frame.spoke_id, frame.session_id)
         dedup_key = (frame.spoke_id, frame.epoch, frame.session_id)
-        with self._lock:
-            spoke = self._spokes.get(frame.spoke_id)
-            if spoke is None or spoke.epoch != frame.epoch:
-                return None
-            spoke.last_heartbeat_at = ts
-            if spoke.status == "stale":
-                spoke.status = "connected"
-            last_seq = self._seen_session_seqs.get(dedup_key, 0)
-            if frame.seq <= last_seq:
-                return None
-            self._seen_session_seqs[dedup_key] = frame.seq
-            spoke.session_cursors[frame.session_id] = max(
-                spoke.session_cursors.get(frame.session_id, 0), frame.seq
-            )
-            event_log = self._session_logs.get(frame.session_id)
-            if event_log is None:
-                event_log = EventLog(
-                    db=None,
-                    session_id=frame.session_id,
-                    telemetry_source="federated",
-                    max_events=self.max_events_per_session,
-                )
-                self._session_logs[frame.session_id] = event_log
-            self._session_log_owner[frame.session_id] = frame.spoke_id
-            self._retired_session_logs.pop(frame.session_id, None)
-            self._session_owner.setdefault(frame.session_id, frame.spoke_id)
+        stream_lock = self._stream_lock("session", frame.spoke_id, frame.session_id)
+        with stream_lock:
+            with self._lock:
+                spoke = self._spokes.get(frame.spoke_id)
+                if spoke is None or spoke.epoch != frame.epoch:
+                    return None
+                spoke.last_heartbeat_at = ts
+                if spoke.status == "stale":
+                    spoke.status = "connected"
+                    self._rebuild_indexes_locked()
+                if frame.seq <= self._seen_session_seqs.get(dedup_key, 0):
+                    return None
+                event_log = self._session_logs.get(stream_key)
+                if event_log is None:
+                    event_log = EventLog(
+                        db=None,
+                        session_id=frame.session_id,
+                        telemetry_source="federated",
+                        max_events=self.max_events_per_session,
+                    )
+                    self._session_logs[stream_key] = event_log
 
-        payload = {**frame.data, "spoke_id": frame.spoke_id, "spoke_seq": frame.seq}
-        sse_event = event_log.append(frame.event, payload, timestamp=frame.timestamp)
-        self._emit_fleet(
-            "session_event",
-            {
-                "spoke_id": frame.spoke_id,
-                "session_id": frame.session_id,
-                "hub_event_id": sse_event.id,
-                "event": frame.event,
-                "data": payload,
-            },
-        )
-        return sse_event
+            payload = {**frame.data, "spoke_id": frame.spoke_id, "spoke_seq": frame.seq}
+            sse_event = event_log.append(frame.event, payload, timestamp=frame.timestamp)
+
+            with self._lock:
+                spoke = self._spokes.get(frame.spoke_id)
+                if spoke is not None and spoke.epoch == frame.epoch:
+                    self._seen_session_seqs[dedup_key] = frame.seq
+                    if frame.session_id in spoke.sessions:
+                        spoke.session_cursors[frame.session_id] = max(
+                            spoke.session_cursors.get(frame.session_id, 0), frame.seq
+                        )
+                    else:
+                        self._retire_session_stream_locked(frame.spoke_id, frame.session_id)
+
+            self._emit_fleet(
+                "session_event",
+                {
+                    "spoke_id": frame.spoke_id,
+                    "session_id": frame.session_id,
+                    "hub_event_id": sse_event.id,
+                    "event": frame.event,
+                    "data": payload,
+                },
+            )
+            return sse_event
 
     def ingest_live_event(
         self, frame: LiveSessionEventFrame, *, now: float | None = None
     ) -> SseEvent | None:
-        """Ingest one represented live-session event with strict two-writer sanitization."""
+        """Ingest one represented live-session event, serialized per (spoke_id, session_id)."""
         ts = time.time() if now is None else now
         safe_data = sanitize_represented_event(frame.event, frame.data)
+        stream_key: StreamKey = (frame.spoke_id, frame.session_id)
         dedup_key = (frame.spoke_id, frame.epoch, frame.session_id)
-        with self._lock:
-            spoke = self._spokes.get(frame.spoke_id)
-            if spoke is None or spoke.epoch != frame.epoch:
-                return None
-            spoke.last_heartbeat_at = ts
-            if spoke.status == "stale":
-                spoke.status = "connected"
-            last_seq = self._seen_live_seqs.get(dedup_key, 0)
-            if frame.seq <= last_seq:
-                return None
-            self._seen_live_seqs[dedup_key] = frame.seq
-            spoke.live_cursors[frame.session_id] = max(
-                spoke.live_cursors.get(frame.session_id, 0), frame.seq
-            )
-            event_log = self._live_logs.get(frame.session_id)
-            if event_log is None:
-                event_log = EventLog(
-                    db=None,
-                    session_id=frame.session_id,
-                    worktree_id=frame.worktree_id,
-                    telemetry_source="represented",
-                    max_events=self.max_events_per_session,
-                )
-                self._live_logs[frame.session_id] = event_log
-            self._live_log_owner[frame.session_id] = frame.spoke_id
-            if frame.event == "session_ended":
-                spoke.live_sessions.pop(frame.session_id, None)
-                self._rebuild_indexes_locked()
-            else:
-                self._retired_live_logs.pop(frame.session_id, None)
-                self._live_owner.setdefault(frame.session_id, frame.spoke_id)
-
-        payload = {
-            **safe_data,
-            "spoke_id": frame.spoke_id,
-            "spoke_seq": frame.seq,
-            **({"worktree_id": frame.worktree_id} if frame.worktree_id else {}),
-        }
-        sse_event = event_log.append(frame.event, payload, timestamp=frame.timestamp)
-        if frame.event == "session_ended":
+        stream_lock = self._stream_lock("live", frame.spoke_id, frame.session_id)
+        with stream_lock:
             with self._lock:
-                self._retire_live_log_locked(frame.session_id)
-        self._emit_fleet(
-            "live_session_event",
-            {
+                spoke = self._spokes.get(frame.spoke_id)
+                if spoke is None or spoke.epoch != frame.epoch:
+                    return None
+                spoke.last_heartbeat_at = ts
+                if spoke.status == "stale":
+                    spoke.status = "connected"
+                    self._rebuild_indexes_locked()
+                if frame.seq <= self._seen_live_seqs.get(dedup_key, 0):
+                    return None
+                event_log = self._live_logs.get(stream_key)
+                if event_log is None:
+                    event_log = EventLog(
+                        db=None,
+                        session_id=frame.session_id,
+                        worktree_id=frame.worktree_id,
+                        telemetry_source="represented",
+                        max_events=self.max_events_per_session,
+                    )
+                    self._live_logs[stream_key] = event_log
+
+            payload = {
+                **safe_data,
                 "spoke_id": frame.spoke_id,
-                "session_id": frame.session_id,
-                "worktree_id": frame.worktree_id,
-                "hub_event_id": sse_event.id,
-                "event": frame.event,
-                "data": payload,
-            },
-        )
-        return sse_event
+                "spoke_seq": frame.seq,
+                **({"worktree_id": frame.worktree_id} if frame.worktree_id else {}),
+            }
+            sse_event = event_log.append(frame.event, payload, timestamp=frame.timestamp)
+
+            with self._lock:
+                spoke = self._spokes.get(frame.spoke_id)
+                if spoke is not None and spoke.epoch == frame.epoch:
+                    self._seen_live_seqs[dedup_key] = frame.seq
+                    if frame.event == "session_ended":
+                        spoke.live_sessions.pop(frame.session_id, None)
+                        self._rebuild_indexes_locked()
+                        self._retire_live_stream_locked(frame.spoke_id, frame.session_id)
+                    elif frame.session_id in spoke.live_sessions:
+                        spoke.live_cursors[frame.session_id] = max(
+                            spoke.live_cursors.get(frame.session_id, 0), frame.seq
+                        )
+                    else:
+                        self._retire_live_stream_locked(frame.spoke_id, frame.session_id)
+
+            self._emit_fleet(
+                "live_session_event",
+                {
+                    "spoke_id": frame.spoke_id,
+                    "session_id": frame.session_id,
+                    "worktree_id": frame.worktree_id,
+                    "hub_event_id": sse_event.id,
+                    "event": frame.event,
+                    "data": payload,
+                },
+            )
+            return sse_event
 
     def record_heartbeat(self, spoke_id: str, *, now: float | None = None) -> bool:
         """Refresh a spoke's heartbeat timestamp and heal stale -> connected."""
@@ -505,22 +615,7 @@ class FederationHubStore:
                 ):
                     evicted.append(spoke_id)
                     self._spokes.pop(spoke_id, None)
-                    for key in [k for k in self._seen_session_seqs if k[0] == spoke_id]:
-                        self._seen_session_seqs.pop(key, None)
-                    for key in [k for k in self._seen_live_seqs if k[0] == spoke_id]:
-                        self._seen_live_seqs.pop(key, None)
-                    for sid in [
-                        s for s, owner in self._session_log_owner.items() if owner == spoke_id
-                    ]:
-                        self._session_logs.pop(sid, None)
-                        self._session_log_owner.pop(sid, None)
-                        self._retired_session_logs.pop(sid, None)
-                    for sid in [
-                        s for s, owner in self._live_log_owner.items() if owner == spoke_id
-                    ]:
-                        self._live_logs.pop(sid, None)
-                        self._live_log_owner.pop(sid, None)
-                        self._retired_live_logs.pop(sid, None)
+                    self._purge_spoke_streams_locked(spoke_id)
             if staled or evicted:
                 self._rebuild_indexes_locked()
         for spoke_id in staled:
@@ -561,15 +656,36 @@ class FederationHubStore:
                     rows.append(_annotate(item, spoke))
             return rows
 
-    def get_agent(self, agent_name: str) -> dict[str, Any] | None:
+    def get_agent(self, agent_name: str, *, spoke_id: str | None = None) -> dict[str, Any] | None:
+        target_spoke, bare_name = _split_qualified_agent(agent_name, spoke_id)
         with self._lock:
-            spoke_id = self._agent_owner.get(agent_name)
-            if spoke_id is None:
+            resolved_spoke = self._resolve_agent_spoke_locked(bare_name, spoke_id=target_spoke)
+            if resolved_spoke is None:
                 return None
+            spoke = self._spokes.get(resolved_spoke)
+            if spoke is None or bare_name not in spoke.agents:
+                return None
+            return _annotate(spoke.agents[bare_name], spoke)
+
+    def _resolve_agent_spoke_locked(
+        self, agent_name: str, *, spoke_id: str | None = None
+    ) -> str | None:
+        if spoke_id is not None:
             spoke = self._spokes.get(spoke_id)
-            if spoke is None or agent_name not in spoke.agents:
-                return None
-            return _annotate(spoke.agents[agent_name], spoke)
+            if spoke is not None and agent_name in spoke.agents:
+                return spoke_id
+            return None
+        owners = self._agent_owners.get(agent_name, [])
+        if not owners:
+            return None
+        if len(owners) == 1:
+            return owners[0]
+        # Prefer connected spokes when resolving; raise if multiple spokes share the top tier.
+        top_status = self._spokes[owners[0]].status
+        top_owners = [sid for sid in owners if self._spokes[sid].status == top_status]
+        if len(top_owners) == 1:
+            return top_owners[0]
+        raise AmbiguousTargetError(agent_name, top_owners)
 
     def list_worktrees(self, *, agent: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
@@ -577,7 +693,11 @@ class FederationHubStore:
             for spoke in sorted(self._spokes.values(), key=lambda s: s.spoke_id):
                 for wt_id in sorted(spoke.worktrees):
                     item = spoke.worktrees[wt_id]
-                    if agent is not None and item.get("agent_name") != agent and item.get("agent") != agent:
+                    if (
+                        agent is not None
+                        and item.get("agent_name") != agent
+                        and item.get("agent") != agent
+                    ):
                         continue
                     rows.append(_annotate(item, spoke))
             return rows
@@ -597,12 +717,14 @@ class FederationHubStore:
                     rows.append(_annotate(item, spoke))
             return rows
 
-    def get_session(self, session_id: str) -> dict[str, Any] | None:
+    def get_session(
+        self, session_id: str, *, spoke_id: str | None = None
+    ) -> dict[str, Any] | None:
         with self._lock:
-            spoke_id = self._session_owner.get(session_id)
-            if spoke_id is None:
+            target_spoke = spoke_id or self._session_owner.get(session_id)
+            if target_spoke is None:
                 return None
-            spoke = self._spokes.get(spoke_id)
+            spoke = self._spokes.get(target_spoke)
             if spoke is None:
                 return None
             if session_id in spoke.sessions:
@@ -628,12 +750,14 @@ class FederationHubStore:
                     rows.append(_annotate(item, spoke))
             return rows
 
-    def get_live_session(self, session_id: str) -> dict[str, Any] | None:
+    def get_live_session(
+        self, session_id: str, *, spoke_id: str | None = None
+    ) -> dict[str, Any] | None:
         with self._lock:
-            spoke_id = self._live_owner.get(session_id)
-            if spoke_id is None:
+            target_spoke = spoke_id or self._live_owner.get(session_id)
+            if target_spoke is None:
                 return None
-            spoke = self._spokes.get(spoke_id)
+            spoke = self._spokes.get(target_spoke)
             if spoke is None or session_id not in spoke.live_sessions:
                 return None
             return _annotate(spoke.live_sessions[session_id], spoke)
@@ -648,53 +772,84 @@ class FederationHubStore:
             return None
         return max(matches, key=lambda r: float(r.get("updated_at") or 0.0))
 
-    def get_session_event_log(self, session_id: str) -> EventLog | None:
+    def get_session_event_log(
+        self, session_id: str, *, spoke_id: str | None = None
+    ) -> EventLog | None:
         with self._lock:
-            return self._session_logs.get(session_id)
+            target_spoke = spoke_id or self._session_owner.get(session_id)
+            if target_spoke is not None:
+                log = self._session_logs.get((target_spoke, session_id))
+                if log is not None:
+                    return log
+            # Fallback to retired logs when the session is no longer in active state.
+            for (s_id, sid), log in reversed(self._session_logs.items()):
+                if sid == session_id and (spoke_id is None or s_id == spoke_id):
+                    return log
+            return None
 
-    def get_live_event_log(self, session_id: str) -> EventLog | None:
+    def get_live_event_log(
+        self, session_id: str, *, spoke_id: str | None = None
+    ) -> EventLog | None:
         with self._lock:
-            return self._live_logs.get(session_id)
+            target_spoke = spoke_id or self._live_owner.get(session_id)
+            if target_spoke is not None:
+                log = self._live_logs.get((target_spoke, session_id))
+                if log is not None:
+                    return log
+            for (s_id, sid), log in reversed(self._live_logs.items()):
+                if sid == session_id and (spoke_id is None or s_id == spoke_id):
+                    return log
+            return None
 
-    def is_represented_live_session(self, session_id: str) -> bool:
+    def is_represented_live_session(
+        self, session_id: str, *, spoke_id: str | None = None
+    ) -> bool:
         with self._lock:
-            if session_id in self._live_owner:
+            if spoke_id is None and session_id in self._live_owner:
                 return True
-            return session_id in self._live_logs
+            if spoke_id is not None and (spoke_id, session_id) in self._live_logs:
+                return True
+            return any(
+                sid == session_id and (spoke_id is None or s_id == spoke_id)
+                for s_id, sid in self._live_logs
+            )
 
     def resolve_spoke_for_session(self, session_id: str) -> str | None:
         with self._lock:
             return self._session_owner.get(session_id)
 
-    def resolve_spoke_for_live_session(self, session_id: str) -> str | None:
-        with self._lock:
-            owner = self._live_owner.get(session_id)
-            if owner is not None:
+    def resolve_spoke_for_live_session(self, handle: str) -> str | None:
+        """Resolve owning spoke consistently with resolve_live_session()."""
+        resolved = self.resolve_live_session(handle)
+        if resolved is not None:
+            owner = resolved.get("spoke_id")
+            if isinstance(owner, str) and owner:
                 return owner
-            # Also match by worktree_id handle if callers pass a worktree ref.
-            for spoke in self._spokes.values():
-                for row in spoke.live_sessions.values():
-                    if row.get("worktree_id") == session_id:
-                        return spoke.spoke_id
-            return None
+        return None
 
     def resolve_spoke_for_worktree(self, worktree_id: str) -> str | None:
         with self._lock:
             owner = self._worktree_owner.get(worktree_id)
             if owner is not None:
                 return owner
+        resolved_live = self.resolve_live_session(worktree_id)
+        if resolved_live is not None:
+            owner = resolved_live.get("spoke_id")
+            if isinstance(owner, str) and owner:
+                return owner
+        with self._lock:
             for spoke in self._spokes.values():
-                for row in spoke.live_sessions.values():
-                    if row.get("worktree_id") == worktree_id:
-                        return spoke.spoke_id
                 for row in spoke.sessions.values():
                     if row.get("worktree_id") == worktree_id:
                         return spoke.spoke_id
             return None
 
-    def resolve_spoke_for_agent(self, agent_name: str) -> str | None:
+    def resolve_spoke_for_agent(
+        self, agent_name: str, *, spoke_id: str | None = None
+    ) -> str | None:
+        target_spoke, bare_name = _split_qualified_agent(agent_name, spoke_id)
         with self._lock:
-            return self._agent_owner.get(agent_name)
+            return self._resolve_agent_spoke_locked(bare_name, spoke_id=target_spoke)
 
     def is_spoke_connected(self, spoke_id: str) -> bool:
         with self._lock:

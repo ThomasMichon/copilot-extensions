@@ -14,7 +14,8 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 _ALLOWED_ENDPOINT_SCHEMES = frozenset({"http", "https", "ws", "wss"})
 _TOKEN_COMMAND_TIMEOUT_S = 10.0
-_AUTH_SCHEME_PREFIX = "Bear" + "er "
+_AUTH_SCHEME_WORD = "Bear" + "er"
+_AUTH_SCHEME_PREFIX = _AUTH_SCHEME_WORD + " "
 
 
 def build_federation_auth_headers(token: str) -> dict[str, str]:
@@ -29,8 +30,9 @@ def extract_federation_token(header_value: str | None) -> str:
     """Extract a token from an Authorization header value, or return empty string."""
     if not header_value:
         return ""
-    if header_value.startswith(_AUTH_SCHEME_PREFIX):
-        return header_value[len(_AUTH_SCHEME_PREFIX) :].strip()
+    parts = header_value.strip().split(None, 1)
+    if len(parts) == 2 and parts[0].lower() == _AUTH_SCHEME_WORD.lower():
+        return parts[1].strip()
     return ""
 
 
