@@ -677,3 +677,69 @@ def test_claims_adapter_refuses_mutating_combinations_before_dispatch(
     )
     assert claims_cli.cmd_claims(args) == 2
     assert "read-only" in json.loads(capfd.readouterr().out)["error"]
+
+
+def test_gitea_provider_inventory_refreshes_live_prs_and_joins_claims(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    from agent_worktrees.providers import gitea as gitea_mod
+
+    gitea_base = "https://gitea.example.test"
+    binding = cfg.PRConfig(
+        enabled=True, provider="gitea", api_base=gitea_base, token_env="SWEEP_GITEA_TOKEN",
+    )
+    monkeypatch.setenv("SWEEP_GITEA_TOKEN", "gitea-read-token")
+    monkeypatch.setattr(
+        pr_config, "resolve_repo_config_for_slug",
+        lambda *_a: NS(resolved=True, repo_config=NS(pr=binding)),
+    )
+
+    def invoke(argv: list[str], **_options: Any) -> subprocess.CompletedProcess[str]:
+        rows = [{
+            "number": 12,
+            "html_url": f"{gitea_base}/{REPO}/pulls/12",
+            "state": "open",
+            "merged": False,
+            "title": "Gitea change",
+            "created_at": "2026-02-01T00:00:00Z",
+            "user": {"login": "author-g"},
+            "head": {"sha": "c" * 40, "ref": "pr/gitea-change"},
+            "base": {"ref": "master", "sha": "d" * 40, "repo": {"full_name": REPO}},
+            "body": "",
+        }]
+        footer = argv[argv.index("-w") + 1].replace("%header{x-total-count}", "1").replace("%{http_code}", "200")
+        return subprocess.CompletedProcess(argv, 0, json.dumps(rows) + footer, "")
+
+    monkeypatch.setattr(gitea_mod, "run_cli", invoke)
+    inv = pr_sweep.provider_inventory(REPO, config(tmp_path))
+    assert inv["status"] == "ok" and inv["complete"] is True
+    assert inv["provider"] == "gitea" and inv["authority"] == "gitea.example.test"
+    assert [row["number"] for row in inv["prs"]] == [12]
+
+    gitea_claim = claim(
+        12,
+        authority="gitea.example.test",
+        url=f"{gitea_base}/{REPO}/pulls/12",
+    )
+    joined = pr_sweep.join_inventory(REPO, inv, [cell([gitea_claim])])
+    assert joined["complete"] is True
+    assert joined["summary"]["open_count"] == 1
+    assert joined["summary"]["unclaimed_open_count"] == 0
+    assert joined["prs"][0]["claimants"][0]["number"] == 12
+
+
+def test_gitea_provider_inventory_fails_closed_when_token_unavailable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    binding = cfg.PRConfig(
+        enabled=True, provider="gitea", api_base="https://gitea.example.test",
+        token_env="MISSING_GITEA_TOKEN",
+    )
+    monkeypatch.delenv("MISSING_GITEA_TOKEN", raising=False)
+    monkeypatch.setattr(
+        pr_config, "resolve_repo_config_for_slug",
+        lambda *_a: NS(resolved=True, repo_config=NS(pr=binding)),
+    )
+    with pytest.raises(ProviderError, match="credential is unavailable"):
+        pr_sweep.provider_inventory(REPO, config(tmp_path))
+

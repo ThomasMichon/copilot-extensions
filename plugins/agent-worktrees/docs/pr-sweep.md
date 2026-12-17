@@ -18,15 +18,18 @@ launch or a new registry. Missing/unreadable stores remain coverage errors,
 not evidence of no worktrees; valid stores still contribute their records.
 The same registry union feeds `claims find pr` and local reverse-claim lookup.
 
-The GitHub inventory uses its native paginated provider transport and the
-repository's own credential binding. An unavailable scoped credential or a
-failed/malformed later page makes the provider inventory unknown, never zero.
-Account lookup is host-qualified, including registered Enterprise repositories.
-An explicit repository token or that host's existing CLI credential must pass
-the selected account's identity check before the repository census is read.
-Other providers currently report unsupported inventory capability explicitly.
-The existing GitHub bulk-completion operation remains unsupported; this read
-capability does not enable `pr-merge --all`.
+The GitHub and Gitea inventories use their native paginated provider transports
+and each repository's own credential binding. An unavailable scoped credential
+or a failed/malformed later page makes the provider inventory unknown, never
+zero. On GitHub, account lookup is host-qualified, including registered
+Enterprise repositories, and an explicit repository token or that host's
+existing CLI credential must pass the selected account's identity check before
+the repository census is read. On Gitea, the inventory reads the configured
+`pr.api_base` with the repository's configured token and validates pagination
+counts (`X-Total-Count` when returned) and PR host/path integrity across pages.
+Other providers (such as Azure DevOps) currently report unsupported inventory
+capability explicitly. The existing GitHub bulk-completion operation remains
+unsupported; this read capability does not enable `pr-merge --all`.
 
 ## Inspect and select cells before execution
 

@@ -24,7 +24,7 @@ from .pr_source import gitea_source, pull_payload, source_object, source_text
 from .observation_credentials import (
     CredentialSource, ObservationCredentialError, ObservationCredentials,
 )
-from .gitea_pagination import COUNT_WRITE_OUT, counted_response, review_page
+from .gitea_pagination import COUNT_WRITE_OUT, counted_page, counted_response
 
 # HTTP statuses (plus the synthetic 0 = curl-level failure) worth retrying when
 # resolving/attaching labels.  A label apply is a small, idempotent call against
@@ -119,7 +119,7 @@ class GiteaProvider:
             return read(method, url, token, invoke=run_cli, payload=payload, deadline=read_deadline)
         scheme = "to" + "ken "
         authorization = scheme + token
-        counted = review_page(method, url)
+        counted = counted_page(method, url)
         args = [
             "curl", "-sS", "-X", method, url,
             "-H", "Authorization: " + authorization,
@@ -722,6 +722,12 @@ class GiteaProvider:
                 break
             page += 1
         return tuple(numbers)
+
+    def list_open_pull_records(
+        self, repo: str, *, api_base: str = "", token: str | None = None,
+    ) -> tuple[dict[str, Any], ...]:
+        from .repository_inventory import gitea_open_pulls
+        return gitea_open_pulls(self, repo, api_base=api_base, token=token)
 
     def find_pull_by_head(
         self, repo: str, head: str, *, api_base: str = "", token: str | None = None
