@@ -71,15 +71,14 @@ def _parse_venue(raw: Any) -> dict[str, Any]:
     return {}
 
 
-def _is_local_process_exited(pid: int, process_started_at: float | None) -> bool:
-    """Return True only when the local OS process identified by (pid, process_started_at) has exited.
+def _is_local_process_exited(pid: int) -> bool:
+    """Return True only when the local OS process for *pid* has provably exited.
 
-    Works on both POSIX and Windows (where ``db_core.local_pid_alive`` returns ``None``),
-    and treats PID reuse (start-time mismatch) as exited while leaving live or
-    access-denied processes untouched.
+    Works on both POSIX and Windows (where ``db_core.local_pid_alive`` returns ``None``).
+    Does not compare extension-computed ``Date.now()/1000 - process.uptime()`` against
+    ``psutil.Process.create_time()`` so clock/uptime drift never misclassifies a live CLI.
     """
     from ..db_core import local_pid_alive
-    from ..db_live_session_aliases import PROCESS_START_TOLERANCE_SECONDS
 
     posix_alive = local_pid_alive(pid)
     if posix_alive is False:
@@ -95,15 +94,6 @@ def _is_local_process_exited(pid: int, process_started_at: float | None) -> bool
             return True
         except psutil.AccessDenied:
             return False
-        if process_started_at is not None:
-            try:
-                actual_start = float(proc.create_time())
-                if abs(actual_start - process_started_at) >= PROCESS_START_TOLERANCE_SECONDS:
-                    return True
-            except (psutil.NoSuchProcess, psutil.ZombieProcess):
-                return True
-            except (psutil.AccessDenied, OSError, ValueError):
-                return False
         return False
     except Exception as exc:
         # Handle psutil.NoSuchProcess / ZombieProcess without hard-importing psutil at module load.
@@ -177,9 +167,7 @@ def _pane_candidate_matches(
     # unrelated CLI in the same worktree is never touched after the exiting pane deregisters.
     if not pane_associated:
         row_pid = row.get("pid")
-        raw_started = row.get("process_started_at")
-        row_started = float(raw_started) if isinstance(raw_started, (int, float)) else None
-        if not isinstance(row_pid, int) or not _is_local_process_exited(row_pid, row_started):
+        if not isinstance(row_pid, int) or not _is_local_process_exited(row_pid):
             return False
     return True
 

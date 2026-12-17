@@ -126,7 +126,9 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
 
         dead_pid_1 = _dead_pid()
         dead_pid_2 = _dead_pid()
-        live_proc_start = float(psutil.Process(os.getpid()).create_time())
+        # Extension registers Date.now()/1000 - process.uptime(), which drifts from psutil.create_time()
+        # by milliseconds/seconds; verify live CLIs with extension-style drifted start times stay intact.
+        extension_style_live_start = float(psutil.Process(os.getpid()).create_time()) + 0.5
 
         app.state.federation_spoke = _FakeSpoke()
         local_machine = sync_resolver_locality(app.state.db, getattr(app.state, "resolver", None))
@@ -174,7 +176,7 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
                 "cwd": str(wt_dir),
                 "machine": local_machine,
                 "pid": os.getpid(),
-                "process_started_at": live_proc_start,
+                "process_started_at": extension_style_live_start,
             },
         )
         assert unrelated_reg.status_code == 200
@@ -391,7 +393,7 @@ def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: 
                 "cwd": str(win_dir),
                 "machine": os_host,
                 "pid": os.getpid(),
-                "process_started_at": live_proc_start,
+                "process_started_at": extension_style_live_start,
             },
         )
         assert win_live_reg.status_code == 200
