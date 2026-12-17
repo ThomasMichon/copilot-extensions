@@ -19,6 +19,7 @@ import logging
 import re
 import subprocess
 import sys
+from contextvars import ContextVar
 from dataclasses import dataclass
 from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING
@@ -96,6 +97,14 @@ def _live_codespaces() -> list[CodespaceInfo] | None:
         return None
 
 
+_STALE_BINDING_FINDINGS: ContextVar[tuple[str, ...]] = ContextVar(
+    "agent_codespaces_stale_binding_findings", default=(),
+)
+_KNOWN_GH_ACCOUNTS: ContextVar[frozenset[str] | None] = ContextVar(
+    "agent_codespaces_known_gh_accounts", default=None,
+)
+
+
 def codespace_scope_accounts(*, live_only: bool = False) -> tuple[tuple[str, ...], bool]:
     """``(explicit_accounts, uses_ambient)`` for CodeSpace operations.
 
@@ -103,8 +112,10 @@ def codespace_scope_accounts(*, live_only: bool = False) -> tuple[tuple[str, ...
     bindings whose CodeSpace is gone (only ``delete_codespace`` unbinds, so one
     deleted elsewhere leaves its binding behind), and counts a live CodeSpace
     that is neither bound nor owned by a mapped account (an empty ``account``)
-    as ambient ownership. When CodeSpaces can't be listed, every binding is
-    kept and ambient use comes from configured repos alone.
+    as ambient ownership. Stale bindings (remapped repo owners/organizations,
+    live-owner mismatches, or unauthenticated bound-only accounts) are excluded
+    from the returned scope accounts and recorded as repairable stale-binding
+    findings for ``gh_auth_preflight``.
     """
     accounts: list[str] = []
     uses_ambient = False
@@ -115,13 +126,26 @@ def codespace_scope_accounts(*, live_only: bool = False) -> tuple[tuple[str, ...
         bindings = account_binding.list_bindings()
     except Exception:
         log.debug("could not read CodeSpace account bindings", exc_info=True)
+    repos: list[str] = []
     try:
-        from . import gh_account
         from .config import load_merged_config
 
         cfg = load_merged_config(include_cwd=False)
         repos = list(cfg.repos.keys())
-        if repos:
+    except Exception:
+        log.debug("could not load CodeSpace repo config", exc_info=True)
+    live = _live_codespaces() if live_only else None
+    live_by_name = {cs.name: cs for cs in live} if live is not None else None
+    inventory = None
+    need_inventory = bool(repos) or (
+        bool(bindings) and (
+            live_by_name is None or any(b.codespace in live_by_name for b in bindings)
+        )
+    )
+    if need_inventory:
+        try:
+            from . import gh_account
+
             # One routing snapshot serves every configured repo; a per-repo
             # lookup spawns agent-worktrees once per repo and dominates
             # readiness time.
@@ -132,18 +156,57 @@ def codespace_scope_accounts(*, live_only: bool = False) -> tuple[tuple[str, ...
                     accounts.append(account)
                 else:
                     uses_ambient = True
-    except Exception:
-        log.debug("could not resolve configured CodeSpace repo accounts", exc_info=True)
-    live = _live_codespaces() if live_only else None
+        except Exception:
+            log.debug("could not resolve configured CodeSpace repo accounts", exc_info=True)
+    configured_lower = {account.casefold() for account in accounts if account}
+    known_gh = _KNOWN_GH_ACCOUNTS.get()
+    kept_bindings: list[AccountBinding] = []
+    stale_findings: list[str] = []
+    for binding in bindings:
+        if not binding.account:
+            continue
+        mapped = (
+            inventory.remapped_owner_target(binding.account)
+            if inventory is not None else None
+        )
+        if isinstance(mapped, str) and mapped:
+            stale_findings.append(
+                f"stale account binding for CodeSpace '{binding.codespace}': "
+                f"bound to '{binding.account}' (mapped to gh account '{mapped}') "
+                "-- run: agent-codespaces cleanup"
+            )
+            continue
+        if live_by_name is not None:
+            if binding.codespace not in live_by_name:
+                continue
+            live_acct = getattr(live_by_name[binding.codespace], "account", "") or ""
+            if live_acct and live_acct.casefold() != binding.account.casefold():
+                stale_findings.append(
+                    f"stale account binding for CodeSpace '{binding.codespace}': "
+                    f"bound to '{binding.account}' instead of live owner '{live_acct}' "
+                    "-- run: agent-codespaces cleanup"
+                )
+                continue
+        if (
+            known_gh is not None
+            and binding.account.casefold() not in known_gh
+            and binding.account.casefold() not in configured_lower
+        ):
+            stale_findings.append(
+                f"stale account binding for CodeSpace '{binding.codespace}': "
+                f"bound to unauthenticated account '{binding.account}' "
+                "-- run: agent-codespaces cleanup"
+            )
+            continue
+        kept_bindings.append(binding)
     if live is not None:
-        names = {cs.name for cs in live}
-        bindings = [b for b in bindings if b.codespace in names]
-        bound = {b.codespace for b in bindings}
+        bound = {b.codespace for b in kept_bindings}
         unbound = [cs for cs in live if cs.name not in bound]
         uses_ambient = uses_ambient or any(not getattr(cs, "account", "") for cs in unbound)
         accounts.extend(cs.account for cs in unbound if getattr(cs, "account", ""))
+    _STALE_BINDING_FINDINGS.set(tuple(stale_findings))
     seen: list[str] = []
-    for account in [*(b.account for b in bindings if b.account), *accounts]:
+    for account in [*(b.account for b in kept_bindings if b.account), *accounts]:
         if account and account not in seen:
             seen.append(account)
     return tuple(seen), uses_ambient
@@ -197,9 +260,18 @@ def gh_auth_preflight(
         login.casefold(): scopes for login, scopes in per_account.items()
         if login.casefold() not in failures
     }
-    accounts, uses_ambient = codespace_scope_accounts(live_only=True)
+    known_gh = frozenset({login.casefold() for login in per_account} | set(failures))
+    known_token = _KNOWN_GH_ACCOUNTS.set(known_gh)
+    stale_token = _STALE_BINDING_FINDINGS.set(())
+    try:
+        accounts, uses_ambient = codespace_scope_accounts(live_only=True)
+        stale_findings = list(_STALE_BINDING_FINDINGS.get())
+    finally:
+        _KNOWN_GH_ACCOUNTS.reset(known_token)
+        _STALE_BINDING_FINDINGS.reset(stale_token)
     if not accounts:
         msgs.extend(_active_scope_findings(lowered, combined, failures, account_login_remedy))
+        msgs.extend(stale_findings)
         return msgs
     if uses_ambient:
         msgs.extend(_active_scope_findings(lowered, combined, failures, account_login_remedy))
@@ -214,6 +286,7 @@ def gh_auth_preflight(
                 f"CodeSpace gh account '{login}' is missing the 'codespace' scope "
                 f"-- run: gh auth refresh -h github.com -u {login} -s codespace"
             )
+    msgs.extend(stale_findings)
     return msgs
 
 

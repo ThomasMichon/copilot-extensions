@@ -4398,20 +4398,18 @@ def _cmd_cleanup(args: argparse.Namespace) -> int:
     print(f"=== {mode}: pruning stale codespace state ===")
 
     removed = cleanup_stale(dry_run=args.dry_run)
-
-    ssh_count = len(removed["ssh_configs"])
-    socket_count = len(removed["sockets"])
-    total = ssh_count + socket_count
-
-    if ssh_count:
-        print(f"\nSSH configs ({ssh_count}):")
-        for p in removed["ssh_configs"]:
-            print(f"  {'[WOULD REMOVE]' if args.dry_run else '[REMOVED]'} {p}")
-
-    if socket_count:
-        print(f"\nSockets ({socket_count}):")
-        for p in removed["sockets"]:
-            print(f"  {'[WOULD REMOVE]' if args.dry_run else '[REMOVED]'} {p}")
+    tag = "[WOULD REMOVE]" if args.dry_run else "[REMOVED]"
+    sections = (
+        ("SSH configs", removed.get("ssh_configs", [])),
+        ("Sockets", removed.get("sockets", [])),
+        ("Stale account bindings", removed.get("account_bindings", [])),
+    )
+    total = sum(len(items) for _, items in sections)
+    for label, items in sections:
+        if items:
+            print(f"\n{label} ({len(items)}):")
+            for item in items:
+                print(f"  {tag} {item}")
 
     if total == 0:
         print("No stale state found")

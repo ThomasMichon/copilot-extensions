@@ -18,9 +18,10 @@ from enum import Enum
 
 from agent_procutil import no_window_flags
 
+from ._peer_launch import ContextRefused
 from .config import RUNTIME_DIR, CodespacesConfig, RepoConfig
 from .creation import _create_codespace_via_rest, _is_interactive_prompt_failure
-from .worktrees import ContextRefused, validate_context
+from .worktrees import validate_context
 from .owner_inventory import qualified_account_listing as qualified_account_listing
 from .owner_inventory import decode_listing
 
@@ -101,15 +102,25 @@ def list_codespaces(*, concurrent: bool = False) -> list[CodespaceInfo]:
 
     merged: dict[str, CodespaceInfo] = {}
     errors: list[str] = []
+    succeeded = 0
+
     def collect(login: str | None, read: Callable[[], list[CodespaceInfo]]) -> None:
+        nonlocal succeeded
         try:
-            for cs in read():
-                cs.account = login or ""
-                merged.setdefault(cs.name, cs)
+            rows = read()
         except ContextRefused:
             raise
         except RuntimeError as exc:
+            log.warning(
+                "Skipping CodeSpace listing for account %s: %s",
+                login or "(ambient)", exc,
+            )
             errors.append(str(exc))
+            return
+        succeeded += 1
+        for cs in rows:
+            cs.account = login or ""
+            merged.setdefault(cs.name, cs)
 
     if not concurrent:
         for login in candidates():
@@ -132,13 +143,13 @@ def list_codespaces(*, concurrent: bool = False) -> list[CodespaceInfo]:
                 for future in pending.values():
                     future.cancel()
                 raise
-    if not merged and errors:
+    if not succeeded and errors:
         raise RuntimeError("; ".join(dict.fromkeys(errors)))
     return list(merged.values())
 
 
 def _list_codespaces_under(
-    login: str | None, *, qualified: bool = False, environment: dict | None = None,
+    login: str | None, *, qualified: bool = False, environment: dict[str, str] | None = None,
 ) -> list[CodespaceInfo]:
     """Run ``gh codespace list`` under one account (or ambient when None)."""
     from . import gh_account
@@ -149,6 +160,7 @@ def _list_codespaces_under(
         "name,displayName,repository,gitStatus,state,machineName,lastUsedAt",
         "--limit", "50",
     ]
+    env: dict[str, str] | None
     if environment is not None:
         env = environment
     elif qualified:
@@ -172,7 +184,7 @@ def _list_codespaces_under(
             f"gh codespace list failed{who}: {result.stderr.strip()}"
         )
 
-    entries = decode_listing(result.stdout, qualified=qualified)
+    entries = decode_listing(result.stdout, qualified=qualified)  # type: ignore[no-untyped-call]
     codespaces = []
     for e in entries:
         git_status = e.get("gitStatus", {})
@@ -459,8 +471,14 @@ def get_codespace_status_with_account(
         return exists, state, (bound if exists else None)
 
     bound_accounts = account_binding.bound_accounts_or_raise()
+    mapped = gh_account.mapped_accounts()
+    if bound_accounts:
+        inventory = gh_account.account_inventory()
+        bound_accounts = tuple(
+            a for a in bound_accounts if not inventory.is_remapped_owner(a)
+        )
     accounts_seen: list[str] = []
-    for login in (*gh_account.mapped_accounts(), *bound_accounts):
+    for login in (*mapped, *bound_accounts):
         if login and login != bound and login not in accounts_seen:
             accounts_seen.append(login)
 
@@ -493,7 +511,7 @@ def get_codespace_status_with_account(
     return False, None, None
 
 
-def list_devcontainers(repo: str, *, environment: dict | None = None) -> list[str]:
+def list_devcontainers(repo: str, *, environment: dict[str, str] | None = None) -> list[str]:
     """Return the discoverable devcontainer config paths for a repo.
 
     Queries ``gh api repos/{repo}/codespaces/devcontainers`` -- the same set
@@ -526,7 +544,7 @@ def resolve_devcontainer_path(
     repo: str,
     config: CodespacesConfig,
     override: str | None = None,
-    *, environment: dict | None = None,
+    *, environment: dict[str, str] | None = None,
 ) -> str | None:
     """Pick the ``--devcontainer-path`` to pass ``gh codespace create``, or None.
 
@@ -590,7 +608,7 @@ def create_codespace(
     devcontainer_path: str | None = None,
     *,
     account: str | None = None,
-    environment: dict | None = None,
+    environment: dict[str, str] | None = None,
 ) -> CodespaceInfo:
     """Create a CodeSpace for the given repo using config defaults.
 
@@ -678,7 +696,7 @@ def wait_for_codespace(
     name: str,
     timeout: float = 1200.0,
     interval: float = 10.0,
-    on_progress=None,
+    on_progress: Callable[[str, float], None] | None = None,
     *,
     account: str | None = None,
 ) -> tuple[WaitOutcome, str]:
@@ -737,8 +755,10 @@ def wait_for_available(
     also fails fast on genuinely-dead states instead of waiting out the timeout).
     Used after ``create_codespace`` before provisioning over SSH.
     """
-    kwargs = {"account": account} if account is not None else {}
-    outcome, _ = wait_for_codespace(name, timeout=timeout, interval=interval, **kwargs)
+    if account is not None:
+        outcome, _ = wait_for_codespace(name, timeout=timeout, interval=interval, account=account)
+    else:
+        outcome, _ = wait_for_codespace(name, timeout=timeout, interval=interval)
     return outcome == WaitOutcome.AVAILABLE
 
 
@@ -772,6 +792,7 @@ def delete_codespace(
 
     log.info("Deleting codespace: %s", name)
 
+    env: dict[str, str] | None
     if token is not None:
         env = dict(os.environ, GH_HOST="github.com")
         env["GH_TOKEN"] = token
@@ -884,11 +905,13 @@ def cleanup_stale(
         raise
     except RuntimeError:
         log.warning("Cannot list codespaces; skipping cleanup")
-        return {"ssh_configs": [], "sockets": []}
+        return {"ssh_configs": [], "sockets": [], "account_bindings": []}
 
     live_names = {cs.name for cs in live}
 
-    removed: dict[str, list[str]] = {"ssh_configs": [], "sockets": []}
+    removed: dict[str, list[str]] = {
+        "ssh_configs": [], "sockets": [], "account_bindings": [],
+    }
 
     # Prune SSH config files
     if ssh_dir.exists():
@@ -934,5 +957,21 @@ def cleanup_stale(
                             log.warning(
                                 "Could not remove socket: %s", socket_file,
                             )
+
+    from . import account_binding, gh_account
+
+    if (RUNTIME_DIR / "account-bindings.json").exists() and account_binding.BINDINGS_FILE.parent == RUNTIME_DIR:
+        try:
+            inventory = gh_account.account_inventory()
+        except ContextRefused:
+            raise
+        except Exception:
+            inventory = gh_account.AccountInventory()
+        removed["account_bindings"] = account_binding.prune_stale_bindings(
+            {cs.name: cs.account for cs in live},
+            complete_listing=len(live) < 50,
+            is_remapped_owner=inventory.is_remapped_owner,
+            dry_run=dry_run,
+        )
 
     return removed

@@ -12,9 +12,10 @@ import json
 import logging
 import os
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+from typing import Any
 
 from .config import RUNTIME_DIR, ensure_runtime_dir
 
@@ -124,7 +125,7 @@ def _write(records: dict[str, AccountBinding]) -> None:
     _write_payload({name: asdict(rec) for name, rec in records.items()})
 
 
-def _write_payload(payload: dict) -> None:
+def _write_payload(payload: dict[str, Any]) -> None:
     ensure_runtime_dir()
     tmp = BINDINGS_FILE.with_suffix(".json.tmp")
     tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
@@ -221,6 +222,44 @@ def list_bindings(*, strict: bool = False) -> list[AccountBinding]:
         if strict:
             raise RuntimeError("Account binding store is unavailable") from exc
         raise
+
+
+def prune_stale_bindings(
+    live_accounts_by_codespace: Mapping[str, str],
+    *,
+    complete_listing: bool = True,
+    is_remapped_owner: Callable[[str], bool] | None = None,
+    dry_run: bool = False,
+) -> list[str]:
+    """Remove bindings that are stale, owner-mismatched, or remapped owners.
+
+    Returns ``["<codespace> (<account>)", ...]`` for each removed (or would-be
+    removed) entry. When ``complete_listing`` is False (e.g. 50-item listing
+    cap), absent CodeSpaces are preserved while provably stale live-owner
+    mismatches and remapped owner/org bindings are still pruned.
+    """
+    removed: list[str] = []
+    with _binding_lock():
+        records = _read()
+        stale_names: list[str] = []
+        for name, rec in records.items():
+            if is_remapped_owner and rec.account and is_remapped_owner(rec.account):
+                stale_names.append(name)
+            elif name in live_accounts_by_codespace:
+                live_account = live_accounts_by_codespace[name]
+                if live_account and rec.account and live_account.casefold() != rec.account.casefold():
+                    stale_names.append(name)
+            elif complete_listing:
+                stale_names.append(name)
+        for name in stale_names:
+            rec = records[name]
+            removed.append(f"{name} ({rec.account})")
+            if not dry_run:
+                del records[name]
+        if stale_names and not dry_run:
+            _write(records)
+            log.info("Pruned %d stale CodeSpace account binding(s)", len(stale_names))
+    return removed
 
 
 def bound_accounts() -> tuple[str, ...]:

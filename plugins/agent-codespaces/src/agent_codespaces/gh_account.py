@@ -54,6 +54,22 @@ class AccountInventory:
     unmapped_owner_fallback: bool = False
     default_account: str | None = None
 
+    def remapped_owner_target(self, name: str) -> str | None:
+        """Mapped login when ``name`` is a repo owner (e.g. org) routed to another login."""
+        if not name:
+            return None
+        key = name.casefold()
+        if any(login.casefold() == key for login in self.accounts):
+            return None
+        mapped = self.owners.get(key)
+        if mapped and mapped.casefold() != key:
+            return mapped
+        return None
+
+    def is_remapped_owner(self, name: str) -> bool:
+        """True when ``name`` is a mapped repo owner routed to a different login."""
+        return self.remapped_owner_target(name) is not None
+
     def account_for(self, target: str) -> str | None:
         key = target.casefold() if "/" in target else target
         if key in self.repositories:
