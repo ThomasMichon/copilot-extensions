@@ -183,22 +183,28 @@ def test_one_trusted_entry_point_preserves_both_checks(workflow: dict[Any, Any])
     assert "Pull request signal edited" in resolve["if"]
     assert "Pull request signal submitted" not in resolve["if"]
     guard = jobs["workflow-lockdown-guard"]
-    assert guard["name"] == "evaluate-workflow-lockdown (#${{ matrix.pr.number }})"
+    assert guard["name"] == "evaluate-pr-guards (#${{ join(matrix.group.numbers, ', #') }})"
     assert guard["needs"] == "resolve"
     assert guard["if"] == (
-        "needs.resolve.outputs.pulls != '[]' && "
+        "needs.resolve.outputs.head_groups != '[]' && "
         "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')"
     )
     assert guard["concurrency"] == {
-        "group": "workflow-lockdown-guard-${{ github.repository }}-${{ matrix.pr.head_sha }}",
+        "group": "workflow-lockdown-guard-${{ github.repository }}-${{ matrix.group.head }}",
         "cancel-in-progress": False,
     }
+    step_ids = [item.get("id") for item in guard["steps"]]
+    assert step_ids.index("check") < step_ids.index("setup_python")
+    setup_python = next(item for item in guard["steps"] if item.get("id") == "setup_python")
+    assert setup_python["if"] == "always() && steps.checkout.outcome == 'success'"
+    assert "source-attribution" not in jobs
     review = jobs["request-review"]
     assert review["name"] == "request-review-if-collaborator (#${{ matrix.pr.number }})"
     assert review["needs"] == "resolve"
     assert review["if"] == (
-        "github.event_name == 'workflow_run' && needs.resolve.outputs.pulls != '[]'"
+        "github.event_name == 'workflow_run' && needs.resolve.outputs.review_pulls != '[]'"
     )
+    assert review["strategy"]["matrix"]["pr"] == "${{ fromJSON(needs.resolve.outputs.review_pulls) }}"
     assert review["concurrency"]["cancel-in-progress"] is False
     assert "matrix.pr.number" in review["concurrency"]["group"]
     assert review["permissions"] == {
@@ -299,6 +305,12 @@ def test_lockdown_skips_review_status_publishers_while_preserving_review_request
             .replace("github.event.workflow_run.display_title", repr(title))
             .replace("inputs.pull_request_number", repr(pr_number))
             .replace("needs.resolve.outputs.pulls", repr("[1]"))
+            .replace("needs.resolve.outputs.head_groups", repr("[1]"))
+            .replace("needs.resolve.outputs.review_pulls", repr("[1]"))
+            .replace("steps.checkout.outcome", repr("success"))
+            .replace("steps.setup_python.outcome", repr("success"))
+            .replace("steps.install_parser.outcome", repr("success"))
+            .replace("always()", "True")
             .replace("!(", "not (")
             .replace("&&", "and")
             .replace("||", "or")
@@ -310,12 +322,19 @@ def test_lockdown_skips_review_status_publishers_while_preserving_review_request
     for job_name, expected in (
         ("request-review", review_runs),
         ("workflow-lockdown-guard", lockdown_runs),
-        ("source-attribution", attribution_runs),
     ):
         assert workflow["jobs"][job_name]["needs"] == "resolve"
         assert "always()" not in workflow["jobs"][job_name]["if"]
         actual = actual_resolve and eval_if(workflow["jobs"][job_name]["if"])
         assert actual is expected, (job_name, event_name, signal_event, title)
+    guard_job = workflow["jobs"]["workflow-lockdown-guard"]
+    attr_step = step(guard_job, "Require public-safe source metadata")
+    actual_attr = (
+        actual_resolve
+        and eval_if(guard_job["if"])
+        and eval_if(attr_step["if"])
+    )
+    assert actual_attr is attribution_runs, ("source-attribution", event_name, signal_event, title)
     approval = yaml.safe_load(
         (WORKFLOW.parent / "maintainer-approval.yml").read_text(encoding="utf-8")
     )

@@ -40,8 +40,10 @@ class _ReviewIntentAPI(Protocol):
     def validate_operations(
         self, operations: object, *, receipt_bytes: int, review_bytes: int,
         versions: tuple[int, ...] = (1,), selections: bool = False, mappings: bool = False,
-        retained_active: bool = False,
+        retained_active: bool = False, expanded_verdicts: bool = False,
     ) -> None: ...
+    def validate_expanded_verdict_extension(self, document: Document) -> tuple[str, ...]: ...
+    def require_verdict_adoption(self, document: Document, selected: Document) -> None: ...
 
 
 review_intent = cast(_ReviewIntentAPI, _review_intent)
@@ -399,6 +401,7 @@ class ReplayStore:
             names.add("review_intent_version")
             if type(document["review_intent_version"]) is not int or document["review_intent_version"] != 2:
                 raise ReplayStoreInvalid("unsupported prepared review storage contract")
+        names.update(review_intent.validate_expanded_verdict_extension(document))
         if version in (3, 4, 5, 6):
             names.add("conversations")
         if version in (4, 5, 6):
@@ -466,10 +469,8 @@ class ReplayStore:
         review_intent.validate_operations(
             document["reviews"], receipt_bytes=capacities["receipt_bytes"],
             review_bytes=capacities["review_bytes"] - recovery_bytes,
-            versions=(1, 2) if prepared else (1,),
-            selections=selections,
-            mappings=mappings,
-            retained_active=retained_reviews,
+            versions=(1, 2) if prepared else (1,), selections=selections, mappings=mappings,
+            retained_active=retained_reviews, expanded_verdicts="review_verdict_version" in document,
         )
         if version in (3, 4, 5, 6):
             from .conversation_journal import ConversationJournal
@@ -617,6 +618,7 @@ class ReplayStore:
             )
             if selected["version"] == 2 and document.get("review_intent_version") != 2:
                 raise ReplayStoreInvalid("prepared review requires explicit storage adoption")
+            review_intent.require_verdict_adoption(document, selected)
             previous = next((row for row in document["reviews"]
                              if row["intent"]["operation_id"] == selected["operation_id"]), None)
             if previous is not None:

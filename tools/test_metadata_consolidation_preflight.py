@@ -157,22 +157,23 @@ def test_source_keeps_job_permissions_and_promotion_consumer(
     assert {key: value for key, value in current.items() if key != "jobs"} == {
         key: value for key, value in original.items() if key != "jobs"
     }
-    for name, expected_if in (
-        (
-            "workflow-lockdown-guard",
-            "needs.resolve.outputs.pulls != '[]' && "
-            "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')",
-        ),
-        (
-            "source-attribution",
-            "github.event_name == 'workflow_run' && "
-            "github.event.workflow_run.event != 'pull_request_review' && "
-            "needs.resolve.outputs.pulls != '[]'",
-        ),
-    ):
-        expected_job = deepcopy(original["jobs"][name])
-        expected_job["if"] = expected_if
-        assert current["jobs"][name] == expected_job
+    guard = current["jobs"]["workflow-lockdown-guard"]
+    assert guard["permissions"] == {
+        "contents": "read", "pull-requests": "read", "checks": "write", "statuses": "write",
+    }
+    assert guard["if"] == (
+        "needs.resolve.outputs.head_groups != '[]' && "
+        "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')"
+    )
+    assert guard["concurrency"] == {
+        "group": "workflow-lockdown-guard-${{ github.repository }}-${{ matrix.group.head }}",
+        "cancel-in-progress": False,
+    }
+    assert "source-attribution" not in current["jobs"]
+    assert any(
+        step.get("name") == "Require public-safe source metadata"
+        for step in guard["steps"]
+    )
     refresh = current["jobs"]["refresh-source-attribution"]
     expected = deepcopy(original["jobs"]["refresh-source-attribution"])
     expected["steps"][-1]["env"] = {"SOURCE_PULL_REQUEST": "${{ inputs.pull_request_number }}"}

@@ -34,30 +34,44 @@ def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content() -> Non
     assert workflow["on"]["workflow_run"] == {
         "workflows": ["Pull request signal"], "types": ["completed"],
     }
-    source = workflow["jobs"]["source-attribution"]
-    assert source["name"] == "evaluate-source-attribution"
-    assert source["needs"] == "resolve"
-    assert source["if"] == (
-        "github.event_name == 'workflow_run' && "
-        "github.event.workflow_run.event != 'pull_request_review' && "
-        "needs.resolve.outputs.pulls != '[]'"
+    assert "source-attribution" not in workflow["jobs"]
+    guard = workflow["jobs"]["workflow-lockdown-guard"]
+    assert guard["name"] == "evaluate-pr-guards (#${{ join(matrix.group.numbers, ', #') }})"
+    assert guard["needs"] == "resolve"
+    assert guard["if"] == (
+        "needs.resolve.outputs.head_groups != '[]' && "
+        "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')"
     )
-    checkout = source["steps"][0]
+    assert guard["strategy"]["matrix"]["group"] == "${{ fromJSON(needs.resolve.outputs.head_groups) }}"
+    assert guard["concurrency"] == {
+        "group": "workflow-lockdown-guard-${{ github.repository }}-${{ matrix.group.head }}",
+        "cancel-in-progress": "false",
+    }
+    assert workflow["jobs"]["resolve"]["outputs"]["head_groups"] == "${{ steps.resolve.outputs.head_groups }}"
+    assert workflow["jobs"]["resolve"]["outputs"]["review_pulls"] == "${{ steps.resolve.outputs.review_pulls }}"
+    checkout = guard["steps"][0]
     assert checkout["uses"] == "actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
-    assert checkout["with"] == {"ref": "${{ github.workflow_sha }}", "persist-credentials": "false"}
-    install = source["steps"][1]
+    assert checkout["with"] == {
+        "ref": "${{ github.workflow_sha }}", "persist-credentials": "false", "fetch-depth": "0",
+    }
+    install = next(
+        step for step in guard["steps"]
+        if step.get("name") == "Install locked metadata parser without lifecycle scripts"
+    )
     assert install.get("working-directory", ".") == "."
+    assert "always()" in install["if"]
+    assert "github.event_name == 'workflow_run'" in install["if"]
+    assert "github.event.workflow_run.event != 'pull_request_review'" in install["if"]
     assert install["run"] == (
         "python worktree-manager/scripts/picker-snapshot/install.py --directory .github/actions "
         "--health-module commonmark --health-module parse5"
     )
-    assert source["strategy"]["matrix"]["group"] == "${{ fromJSON(needs.resolve.outputs.heads) }}"
-    assert source["concurrency"] == {
-        "group": "source-attribution-${{ github.repository }}-${{ matrix.group.head }}",
-        "cancel-in-progress": "false",
-    }
-    assert workflow["jobs"]["resolve"]["outputs"]["heads"] == "${{ steps.resolve.outputs.heads }}"
-    reconcile = source["steps"][2]
+    reconcile = next(
+        step for step in guard["steps"]
+        if step.get("name") == "Require public-safe source metadata"
+    )
+    assert "always()" in reconcile["if"]
+    assert "steps.install_parser.outcome == 'success'" in reconcile["if"]
     assert reconcile["env"] == {
         "PR_NUMBERS": "${{ toJSON(matrix.group.numbers) }}",
         "BOUND_HEAD": "${{ matrix.group.head }}",
@@ -66,15 +80,9 @@ def test_metadata_events_and_trusted_checkout_do_not_execute_pr_content() -> Non
     assert "required-pr-attribution.cjs" in reconcile["with"]["script"]
     assert ".backfill(" in reconcile["with"]["script"]
     assert reconcile["with"]["retries"] == "0"
-    protected = workflow["jobs"]["workflow-lockdown-guard"]
-    assert protected["needs"] == "resolve"
-    assert protected["if"] == (
-        "needs.resolve.outputs.pulls != '[]' && "
-        "(github.event_name != 'workflow_run' || github.event.workflow_run.event != 'pull_request_review')"
-    )
     assert any(
         "protectedPrefixes" in step.get("with", {}).get("script", "")
-        for step in protected["steps"]
+        for step in guard["steps"]
     )
 
 
@@ -122,7 +130,7 @@ def test_departed_heads_are_signalled_without_a_privileged_departures_workflow()
     assert not (ROOT / ".github" / "workflows" / "source-attribution-departures.yml").exists()
     workflow = load("workflow-lockdown-guard.yml")
     assert "refresh-departed-source-attribution" not in workflow["jobs"]
-    assert "matrix.pr.number" in workflow["jobs"]["workflow-lockdown-guard"]["name"]
+    assert "matrix.group.numbers" in workflow["jobs"]["workflow-lockdown-guard"]["name"]
 
 
 def test_contract_tests_are_wired_and_dev_cleanup_has_a_workflow_origin() -> None:
