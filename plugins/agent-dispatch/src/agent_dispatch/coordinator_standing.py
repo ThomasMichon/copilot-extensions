@@ -2,9 +2,8 @@
 
 from __future__ import annotations
 
-from typing import Any, Literal
-
 from collections.abc import Callable
+from typing import Any, Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt, StrictStr
@@ -102,19 +101,24 @@ class StandingRecoveryBatchBody(_Body):
     limit: StrictInt = Field(default=1, ge=1, le=10)
 
 
-class StandingIdleBody(StandingReserveBody):
+class StandingOwnerFenceBody(StandingReserveBody):
     expected_generation: StrictInt = _Revision
     owner_session_id: StrictStr = _Text
     expected_head_revision: StrictInt = _Revision
+
+
+class StandingIdleBody(StandingOwnerFenceBody):
     posture: Literal["parked", "active"]
 
 
-class StandingSteeringWakeBody(StandingReserveBody):
-    expected_generation: StrictInt = _Revision
-    owner_session_id: StrictStr = _Text
-    expected_head_revision: StrictInt = _Revision
+class StandingSteeringWakeBody(StandingOwnerFenceBody):
     card_id: StrictStr = Field(min_length=1, max_length=128)
     card_revision: StrictStr = Field(min_length=1, max_length=128)
+
+
+class StandingLinkedWakeBody(StandingOwnerFenceBody):
+    child_id: StrictStr = _Text
+    child_updated_at: float = Field(strict=True, gt=0, allow_inf_nan=False)
 
 
 def standing_capability(queue: TaskQueue) -> dict[str, Any]:
@@ -348,4 +352,20 @@ def register_standing_routes(
         )
         return mutate(f"steering_wake_{wake_action}", lambda: retain_steering_event(
             queue, store, task_id, event, action=wake_action,
+        ), task_id)
+
+    @app.post("/tasks/{task_id}/standing/linked-work-wake/record", dependencies=control)
+    def linked_work_wake_event(task_id: str, body: StandingLinkedWakeBody) -> dict[str, Any]:
+        from .standing_idle import StandingIdleFence
+        from .standing_linked_wake import StandingLinkedWorkEvent, retain_linked_work_event
+
+        workspace = _workspace(body.workspace)
+        return mutate("linked_work_wake_recorded", lambda: retain_linked_work_event(
+            queue, task_id, StandingLinkedWorkEvent(
+                workspace, StandingIdleFence(
+                    body.expected_revision, body.expected_generation, body.owner_session_id,
+                    body.expected_head_revision,
+                ),
+                body.child_id, body.child_updated_at,
+            ),
         ), task_id)

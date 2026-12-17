@@ -369,6 +369,24 @@ head and unconsumed answer before applying a separately authorized effect.
 Older coordinators have no event routes; callers must not substitute a generic
 finite-task wake.
 
+## Eligible linked work as a wake event
+
+`POST /tasks/{id}/standing/linked-work-wake/record` is control-only. Send the
+`workspace`, `expected_revision`, `expected_generation`, `owner_session_id`,
+`expected_head_revision`, `child_id`, and `child_updated_at`. The named child
+must be linked to this charter in the same repository lane, eligible for the
+exact logically parked worktree, and not held or reserved. Exclusively keyed
+children remain with the normal queue owner. Dispatch checks
+both tasks in one transaction and retains the child ID, revision, generation
+and latest queue event, not its prompt.
+
+One linked-work record is retained per park. An exact retry returns the
+retained record without changing either task; a different child cannot
+replace it. As with steering, `recorded` does not admit a wake, claim the
+child, or start a process. A delivery owner must recheck all current
+eligibility and ownership before performing any separately authorized
+action. No model recommendation grants that authority.
+
 ## Adoption prerequisites
 
 Merging this source installs and activates nothing. Before an adopter relies on
