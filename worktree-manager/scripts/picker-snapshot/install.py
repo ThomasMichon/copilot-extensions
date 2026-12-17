@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import importlib.util
 import json
 import os
 import re
@@ -19,6 +20,16 @@ from urllib.parse import urlsplit
 MIN_AGE_SECONDS = 604800
 HEADLESS = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
 STRONG_ALGORITHMS = {"sha256", "sha384", "sha512"}
+
+
+def _private_staging_dir(parent: Path, *, prefix: str):
+    identity_path = Path(__file__).resolve().parent.parent / "versioned_runtime_identity.py"
+    spec = importlib.util.spec_from_file_location("_picker_snapshot_vrt_identity", identity_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load {identity_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.private_staging_dir(parent, prefix=prefix)
 
 
 class AdmissionError(RuntimeError):
@@ -187,11 +198,10 @@ def main(argv: list[str] | None = None) -> int:
         }
         config_path = project / ".npmrc"
         config = config_path.read_bytes() if config_path.exists() else None
-        with tempfile.TemporaryDirectory(
+        with _private_staging_dir(
+            project.parent,
             prefix="seasoned-npm-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-"),
-            dir=project.parent,
-        ) as temporary:
-            snapshot = Path(temporary)
+        ) as snapshot:
             for name, body in originals.items():
                 (snapshot / name).write_bytes(body)
             if config is not None:

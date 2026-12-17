@@ -21,6 +21,7 @@ from functools import partial
 from pathlib import Path
 
 from agent_procutil import no_window_kwargs
+from agent_procutil._daemon_instance_owner import PrivateTemporaryDirectory
 from .git_routing import checkout_environment
 
 from .runtime_source_config import RuntimeSource
@@ -246,7 +247,7 @@ def acquire(
         _ordinary(checkout)
         if not checkout.exists():
             checkout.parent.mkdir(parents=True, exist_ok=True)
-            scratch = tempfile.TemporaryDirectory(
+            scratch = PrivateTemporaryDirectory(
                 prefix=".a-" if compact else ".acquire-", dir=checkout.parent,
             )
             active_error = False

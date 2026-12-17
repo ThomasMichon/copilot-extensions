@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path, PureWindowsPath
-import tempfile
 
 import installer_engine as engine
 import versioned_runtime as runtime
@@ -178,10 +177,11 @@ def retain(
         if destination.resolve() != destination:
             raise RuntimeError("Bootstrap snapshot must not be indirect")
         if not destination.exists():
-            with tempfile.TemporaryDirectory(
-                prefix=".prepare-", dir=engine._native_retained_path(directory),
+            construction = runtime._runtime_component("versioned_runtime_construction")
+            with construction.private_staging_dir(
+                Path(engine._native_retained_path(directory)), prefix=".prepare-", runtime=runtime,
             ) as temporary:
-                prepared = Path(runtime._normalize_windows_extended_path(temporary)) / "inputs"
+                prepared = Path(runtime._normalize_windows_extended_path(str(temporary))) / "inputs"
                 frozen = engine.freeze_inputs(
                     payload, prepared, additional_plugins=(sdk,) if include_sdk else (),
                 )
@@ -191,7 +191,7 @@ def retain(
                     target = frozen.plugin / relative_asset
                     Path(engine._native_retained_path(target.parent)).mkdir(parents=True, exist_ok=True)
                     Path(engine._native_retained_path(target)).write_bytes(asset_bytes[source_asset])
-                runtime._runtime_component("versioned_runtime_construction").publish_prepared_snapshot(
+                construction.publish_prepared_snapshot(
                     Path(engine._native_retained_path(prepared)),
                     Path(engine._native_retained_path(destination)),
                     runtime=runtime, verify=verify_prepared,

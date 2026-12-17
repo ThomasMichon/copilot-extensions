@@ -18,6 +18,7 @@ import stat
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
+from agent_procutil._daemon_instance_owner import mkdir_private
 import worktree_manager
 
 from . import self_install_runtime
@@ -326,7 +327,7 @@ def _write_journal(path: Path, record: dict, owner) -> None:
     if len(content) > _MAX_RECORD:
         raise _Preserve("removal-journal-exceeds-bound")
     _plain(path.parent)
-    path.parent.mkdir(mode=0o700, exist_ok=True)
+    mkdir_private(path.parent, exist_ok=True)
     _plain(path.parent)
     _sync_directory(path.parent.parent)
     descriptor = _publication(owner)._created_file(path)

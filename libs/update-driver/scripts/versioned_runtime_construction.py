@@ -9,7 +9,6 @@ import re
 import shutil
 import stat
 import sys
-import tempfile
 import time
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -18,10 +17,43 @@ from types import ModuleType, SimpleNamespace
 from typing import Any, Callable, ContextManager, Iterator
 
 
+_cached_identity_component: ModuleType | None = None
+
+
+def _identity_component(runtime: ModuleType | None = None) -> Any:
+    global _cached_identity_component
+    loader = getattr(runtime, "_runtime_component", None)
+    if callable(loader):
+        return loader("versioned_runtime_identity")
+    if _cached_identity_component is None:
+        source = Path(__file__).with_name("versioned_runtime_identity.py")
+        spec = importlib.util.spec_from_file_location(__name__ + "_identity", source)
+        if spec is None or spec.loader is None:
+            raise FileNotFoundError(f"Runtime identity component is unavailable: {source}")
+        module = importlib.util.module_from_spec(spec)
+        exec(compile(native_path(source).read_bytes(), str(source), "exec"), module.__dict__)
+        _cached_identity_component = module
+    return _cached_identity_component
+
+
+def private_staging_dir(
+    parent: Path, *, prefix: str = ".stage-", runtime: ModuleType | None = None,
+) -> ContextManager[Path]:
+    return _identity_component(runtime).private_staging_dir(parent, prefix=prefix)
+
+
+def pin_and_verify_private_directory_acl(
+    path: Path, *, runtime: ModuleType | None = None,
+) -> None:
+    _identity_component(runtime).pin_and_verify_private_directory_acl(path)
+
+
 def publish_prepared_snapshot(
     candidate: Path, snapshot: Path, *, runtime: ModuleType, verify: Callable[[Path], None],
 ) -> None:
     """Publish a verified candidate, retrying only bounded Windows sharing failures."""
+    if sys.platform == "win32" and native_path(candidate).is_dir():
+        pin_and_verify_private_directory_acl(candidate, runtime=runtime)
     for attempt in range(runtime._AV_RETRY_ATTEMPTS):
         verify(candidate)
         if os.path.lexists(snapshot):
@@ -50,8 +82,8 @@ def publish_source_snapshot(
             verify(snapshot)
             verify(payload)
             return snapshot
-        with tempfile.TemporaryDirectory(prefix=".source-", dir=snapshots) as temporary:
-            candidate = Path(temporary) / "payload"
+        with private_staging_dir(snapshots, prefix=".source-", runtime=runtime) as temporary:
+            candidate = temporary / "payload"
             def copy(origin: str | os.PathLike[str], destination: str | os.PathLike[str]) -> str | os.PathLike[str]:
                 result = shutil.copy2(origin, destination)
                 if on_progress is not None:

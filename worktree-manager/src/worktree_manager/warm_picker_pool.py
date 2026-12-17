@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from agent_procutil import no_window_kwargs
+from agent_procutil._daemon_instance_owner import mkdir_private
 from agent_remote_driver.mux_observation_types import Observation
 from zdd.diagnostics import process_start_time
 
@@ -146,7 +147,7 @@ class WarmPickerPool:
             "worktree_manager.warm_picker_worker", str(directory),
             str(os.getpid()), str(self.owner_start),
         )
-        directory.mkdir(parents=True, mode=0o700)
+        mkdir_private(directory, parents=True)
         slot = Slot(directory, "picker-" + identifier, time.monotonic())
         if os.name == "nt":
             powershell = shutil.which("pwsh")

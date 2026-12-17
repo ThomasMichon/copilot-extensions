@@ -13,7 +13,6 @@ import os
 from pathlib import Path
 import re
 import stat
-import tempfile
 import time
 
 from installer_dependency_policy import _native_retained_path, _private_retained_root
@@ -131,8 +130,9 @@ def cached_source_wheel(
     # The installation owner has already admitted this root. Reject linked
     # cache components before acquiring its canonical per-key kernel lease.
     _directory(owner_root)
+    identity = runtime._runtime_component("versioned_runtime_identity")
     cache = owner_root / ".source-wheel-cache"
-    cache.mkdir(mode=0o700, exist_ok=True)
+    identity.mkdir_private(cache, exist_ok=True)
     _directory(cache)
     with runtime.construction_lease(cache, "cache-root", timeout=current_deadline() - time.monotonic()):
         root = cache / "inputs"
@@ -144,8 +144,8 @@ def cached_source_wheel(
         if os.path.lexists(entry):
             wheel, expected, size = _read_receipt(entry, key, max_archive_bytes)
             return _copy_wheel(wheel, output, expected, size, current_deadline())
-        with tempfile.TemporaryDirectory(prefix=".build-", dir=root) as temporary:
-            candidate = Path(temporary) / "entry"
+        with identity.private_staging_dir(root, prefix=".build-") as temporary:
+            candidate = temporary / "entry"
             candidate.mkdir()
             wheel = build(candidate)
             current_deadline()
@@ -167,6 +167,7 @@ def cached_source_wheel(
                 "schema": _SCHEMA, "version": 1, "key": key, "filename": wheel.name,
                 "sha256": expected, "size": size,
             }, sort_keys=True, separators=(",", ":")) + "\n", encoding="ascii")
+            identity.pin_and_verify_private_directory_acl(Path(_native_retained_path(candidate)))
             for attempt in range(runtime._AV_RETRY_ATTEMPTS):
                 current_deadline()
                 if os.path.lexists(entry):

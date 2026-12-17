@@ -7,6 +7,12 @@ import errno
 from functools import lru_cache
 import os
 from pathlib import Path
+import secrets
+import shutil
+import sys
+import tempfile
+import time
+import weakref
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
 
@@ -163,13 +169,15 @@ def _creation_error(error: int, path: Path) -> OSError:
     return ctypes.WinError(error)
 
 
-def mkdir_private(path: Path, *, exist_ok: bool = False) -> None:
+def mkdir_private(path: Path, *, parents: bool = False, exist_ok: bool = False) -> None:
     if os.name != "nt":
-        path.mkdir(mode=0o700, exist_ok=exist_ok)
+        path.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
         return
     import ctypes
     from ctypes import wintypes
 
+    if parents:
+        path.parent.mkdir(parents=True, exist_ok=True)
     _, kernel = _apis()
     kernel.CreateDirectoryW.argtypes = [wintypes.LPCWSTR, ctypes.c_void_p]
     kernel.CreateDirectoryW.restype = wintypes.BOOL
@@ -178,6 +186,85 @@ def mkdir_private(path: Path, *, exist_ok: bool = False) -> None:
         error = 0 if created else ctypes.get_last_error()
     if not created and not (error in (80, 183) and exist_ok and path.is_dir()):
         raise _creation_error(error, path)
+
+
+def mkdtemp_private(parent: Path, *, prefix: str = "", suffix: str = "") -> Path:
+    """Create a unique private directory pinning explicit TokenUser ACL on Windows."""
+    if os.name != "nt":
+        return Path(tempfile.mkdtemp(suffix=suffix, prefix=prefix, dir=str(parent)))
+    for _ in range(64):
+        candidate = parent / f"{prefix}{secrets.token_hex(8)}{suffix}"
+        try:
+            mkdir_private(candidate, exist_ok=False)
+            return candidate
+        except FileExistsError:
+            continue
+    raise FileExistsError(errno.EEXIST, "private temporary directory could not be allocated", str(parent))
+
+
+class PrivateTemporaryDirectory(tempfile.TemporaryDirectory[str]):
+    """TemporaryDirectory whose Windows root uses explicit TokenUser SDDL."""
+
+    def __init__(
+        self, suffix: str | None = None, prefix: str | None = None,
+        dir: str | os.PathLike[str] | None = None,
+        ignore_cleanup_errors: bool = False, *, delete: bool = True,
+    ) -> None:
+        if os.name != "nt":
+            if sys.version_info >= (3, 12):
+                super().__init__(
+                    suffix=suffix, prefix=prefix, dir=dir,
+                    ignore_cleanup_errors=ignore_cleanup_errors, delete=delete,
+                )
+            else:
+                super().__init__(
+                    suffix=suffix, prefix=prefix, dir=dir,
+                    ignore_cleanup_errors=ignore_cleanup_errors,
+                )
+            return
+        parent = Path(dir) if dir is not None else Path(tempfile.gettempdir())
+        self.name = str(mkdtemp_private(parent, prefix=prefix or "", suffix=suffix or ""))
+        self._ignore_cleanup_errors = ignore_cleanup_errors
+        self._delete = delete
+        cleanup_fn = getattr(self, "_cleanup")
+        if sys.version_info >= (3, 12):
+            self._finalizer = weakref.finalize(
+                self, cleanup_fn, self.name,
+                warn_message=f"Implicitly cleaning up {self!r}",
+                ignore_errors=self._ignore_cleanup_errors,
+                delete=self._delete,
+            )
+        else:
+            self._finalizer = weakref.finalize(
+                self, cleanup_fn, self.name,
+                warn_message=f"Implicitly cleaning up {self!r}",
+                ignore_errors=self._ignore_cleanup_errors,
+            )
+
+
+@contextlib.contextmanager
+def private_temp_dir(parent: Path, *, prefix: str = "") -> Iterator[Path]:
+    """Context manager yielding a private temporary directory with explicit TokenUser ACL."""
+    path = mkdtemp_private(parent, prefix=prefix)
+    try:
+        yield path
+    finally:
+        for attempt in range(5):
+            if not os.path.lexists(path):
+                break
+            try:
+                shutil.rmtree(path)
+                break
+            except FileNotFoundError:
+                break
+            except OSError as error:
+                if (
+                    os.name != "nt"
+                    or getattr(error, "winerror", None) not in (5, 32, 33)
+                    or attempt == 4
+                ):
+                    raise
+                time.sleep(0.05 * (attempt + 1))
 
 
 def open_private(path: Path, flags: int, mode: int = 0o600) -> int:

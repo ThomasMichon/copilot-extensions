@@ -11,6 +11,8 @@ import tempfile
 import time
 import uuid
 
+from agent_procutil._daemon_instance_owner import mkdtemp_private
+
 _PENDING_DIRECTORY = ".worktree-manager-publication-pending"
 _PENDING_CONTENT = b"worktree-manager.directory-publication.v1\n"
 
@@ -94,7 +96,7 @@ def _ensure_directory(path: Path) -> None:
     if path.parent == path:
         raise FileNotFoundError(errno.ENOENT, "Draft directory root is unavailable", str(path))
     _ensure_directory(path.parent)
-    temporary = Path(tempfile.mkdtemp(dir=path.parent))
+    temporary = mkdtemp_private(path.parent)
     pending = temporary / _PENDING_DIRECTORY
     try:
         # Persist uncertainty before the rename: a failed publication barrier

@@ -1,12 +1,20 @@
 """Read-only source identity, assembly inventory and installed-content qualification."""
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
+import errno
+from functools import lru_cache
 import os
 from pathlib import Path
 import re
+import secrets
+import shutil
 import stat
+import sys
+import tempfile
+import time
 
 SOURCE_FILE = "runtime-source.json"
 SOURCE_SCHEMA = "copilot-extensions.runtime-source"
@@ -245,3 +253,237 @@ def require_immutable_environment(
                         raise error_type(f"Unverified executable installed path hook: {path}")
                     if not native_path(site / line).resolve().is_relative_to(base):
                         raise error_type(f"Installed path hook escapes its runtime: {path}")
+
+
+def _windows_native_path(path: Path) -> str:
+    value = os.path.abspath(path)
+    if sys.platform == "win32" and not value.startswith("\\\\?\\"):
+        return "\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value
+    return value
+
+
+@lru_cache(maxsize=1)
+def windows_token_user_sid() -> str:
+    """Return the current process TokenUser SID string on Windows."""
+    if sys.platform != "win32":
+        return ""
+    import ctypes
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.GetCurrentProcess.restype = w.HANDLE
+    kernel.CloseHandle.argtypes = [w.HANDLE]
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    kernel.LocalFree.restype = w.LPVOID
+    advapi.OpenProcessToken.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.HANDLE)]
+    advapi.OpenProcessToken.restype = w.BOOL
+    advapi.GetTokenInformation.argtypes = [
+        w.HANDLE, ctypes.c_int, w.LPVOID, w.DWORD, ctypes.POINTER(w.DWORD),
+    ]
+    advapi.GetTokenInformation.restype = w.BOOL
+    advapi.ConvertSidToStringSidW.argtypes = [w.LPVOID, ctypes.POINTER(w.LPWSTR)]
+    advapi.ConvertSidToStringSidW.restype = w.BOOL
+    token, text, needed = w.HANDLE(), w.LPWSTR(), w.DWORD()
+    if not advapi.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        advapi.GetTokenInformation(token, 1, None, 0, ctypes.byref(needed))
+        if not needed.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi.GetTokenInformation(token, 1, buf, needed, ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        user_ptr = ctypes.cast(buf, ctypes.POINTER(w.LPVOID)).contents.value
+        if not advapi.ConvertSidToStringSidW(user_ptr, ctypes.byref(text)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            return text.value or ""
+        finally:
+            kernel.LocalFree(ctypes.cast(text, w.LPVOID))
+    finally:
+        kernel.CloseHandle(token)
+
+
+def _windows_private_sddl(sid: str) -> str:
+    return f"O:{sid}D:P(A;OICI;FA;;;{sid})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+
+
+def mkdir_private(path: Path, *, parents: bool = False, exist_ok: bool = False) -> Path:
+    """Create a private directory pinning explicit TokenUser ownership/DACL on Windows."""
+    if sys.platform != "win32":
+        path.mkdir(mode=0o700, parents=parents, exist_ok=exist_ok)
+        return path
+    import ctypes
+    from ctypes import wintypes as w
+
+    class _SecurityAttributes(ctypes.Structure):
+        _fields_ = [("length", w.DWORD), ("descriptor", w.LPVOID), ("inherit", w.BOOL)]
+
+    if parents:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    kernel.LocalFree.restype = w.LPVOID
+    kernel.CreateDirectoryW.argtypes = [w.LPCWSTR, ctypes.POINTER(_SecurityAttributes)]
+    kernel.CreateDirectoryW.restype = w.BOOL
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        w.LPCWSTR, w.DWORD, ctypes.POINTER(w.LPVOID), w.LPVOID,
+    ]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = w.BOOL
+    descriptor = w.LPVOID()
+    sddl = _windows_private_sddl(windows_token_user_sid())
+    if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        sddl, 1, ctypes.byref(descriptor), None,
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    native = _windows_native_path(path)
+    try:
+        attrs = _SecurityAttributes(ctypes.sizeof(_SecurityAttributes), descriptor, False)
+        created = kernel.CreateDirectoryW(native, ctypes.byref(attrs))
+        error = 0 if created else ctypes.get_last_error()
+    finally:
+        kernel.LocalFree(descriptor)
+    if not created:
+        if error in (80, 183):
+            if exist_ok:
+                info = os.lstat(native)
+                if (
+                    stat.S_ISDIR(info.st_mode)
+                    and not (getattr(info, "st_file_attributes", 0) & 0x400)
+                ):
+                    return path
+            raise FileExistsError(errno.EEXIST, "Private directory already exists", str(path))
+        if error in (2, 3):
+            raise FileNotFoundError(errno.ENOENT, "Private directory parent is missing", str(path))
+        if error == 5:
+            raise PermissionError(errno.EACCES, "Private directory creation denied", str(path))
+        raise ctypes.WinError(error)
+    return path
+
+
+@contextmanager
+def private_staging_dir(parent: Path, *, prefix: str = ".stage-") -> Iterator[Path]:
+    """Create a private staging directory whose Windows ACL pins explicit TokenUser."""
+    if sys.platform != "win32":
+        with tempfile.TemporaryDirectory(prefix=prefix, dir=parent) as temporary:
+            yield Path(temporary)
+        return
+    staging: Path | None = None
+    for _ in range(64):
+        candidate = parent / f"{prefix}{secrets.token_hex(8)}"
+        try:
+            mkdir_private(candidate, exist_ok=False)
+            staging = candidate
+            break
+        except FileExistsError:
+            continue
+    if staging is None:
+        raise FileExistsError(errno.EEXIST, "Could not allocate private staging directory", str(parent))
+    try:
+        yield staging
+    finally:
+        native = _windows_native_path(staging)
+        for attempt in range(5):
+            if not os.path.lexists(native):
+                break
+            try:
+                shutil.rmtree(native)
+                break
+            except FileNotFoundError:
+                break
+            except OSError as error:
+                if getattr(error, "winerror", None) not in (5, 32, 33) or attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+
+
+def pin_and_verify_private_directory_acl(path: Path) -> None:
+    """Pin explicit TokenUser ownership/DACL on a Windows directory tree and verify it."""
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes as w
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel.LocalFree.argtypes = [w.LPVOID]
+    kernel.LocalFree.restype = w.LPVOID
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        w.LPCWSTR, w.DWORD, ctypes.POINTER(w.LPVOID), ctypes.POINTER(w.DWORD),
+    ]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = w.BOOL
+    advapi.GetSecurityDescriptorOwner.argtypes = [
+        w.LPVOID, ctypes.POINTER(w.LPVOID), ctypes.POINTER(w.BOOL),
+    ]
+    advapi.GetSecurityDescriptorOwner.restype = w.BOOL
+    advapi.GetSecurityDescriptorDacl.argtypes = [
+        w.LPVOID, ctypes.POINTER(w.BOOL), ctypes.POINTER(w.LPVOID), ctypes.POINTER(w.BOOL),
+    ]
+    advapi.GetSecurityDescriptorDacl.restype = w.BOOL
+    advapi.SetNamedSecurityInfoW.argtypes = [
+        w.LPWSTR, ctypes.c_int, w.DWORD, w.LPVOID, w.LPVOID, w.LPVOID, w.LPVOID,
+    ]
+    advapi.SetNamedSecurityInfoW.restype = w.DWORD
+    advapi.GetNamedSecurityInfoW.argtypes = [
+        w.LPWSTR, ctypes.c_int, w.DWORD, w.LPVOID, w.LPVOID, w.LPVOID, w.LPVOID,
+        ctypes.POINTER(w.LPVOID),
+    ]
+    advapi.GetNamedSecurityInfoW.restype = w.DWORD
+    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.argtypes = [
+        w.LPVOID, w.DWORD, w.DWORD, ctypes.POINTER(w.LPWSTR), ctypes.POINTER(w.DWORD),
+    ]
+    advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW.restype = w.BOOL
+
+    sid = windows_token_user_sid()
+    native = _windows_native_path(path)
+    descriptor = w.LPVOID()
+    if not advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        _windows_private_sddl(sid), 1, ctypes.byref(descriptor), None,
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        owner_sid, dacl = w.LPVOID(), w.LPVOID()
+        owner_defaulted, dacl_present, dacl_defaulted = w.BOOL(), w.BOOL(), w.BOOL()
+        if not advapi.GetSecurityDescriptorOwner(
+            descriptor, ctypes.byref(owner_sid), ctypes.byref(owner_defaulted),
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if not advapi.GetSecurityDescriptorDacl(
+            descriptor, ctypes.byref(dacl_present), ctypes.byref(dacl), ctypes.byref(dacl_defaulted),
+        ) or not dacl_present.value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        err = advapi.SetNamedSecurityInfoW(native, 1, 0x80000005, owner_sid, None, dacl, None)
+        if err == 5:
+            err = advapi.SetNamedSecurityInfoW(native, 1, 0x80000004, None, None, dacl, None)
+            if err:
+                raise ctypes.WinError(err)
+            err = advapi.SetNamedSecurityInfoW(native, 1, 0x00000001, owner_sid, None, None, None)
+        if err:
+            raise ctypes.WinError(err)
+    finally:
+        kernel.LocalFree(descriptor)
+
+    observed_sd, observed_text = w.LPVOID(), w.LPWSTR()
+    err = advapi.GetNamedSecurityInfoW(native, 1, 0x5, None, None, None, None, ctypes.byref(observed_sd))
+    if err:
+        raise ctypes.WinError(err)
+    try:
+        if not advapi.ConvertSecurityDescriptorToStringSecurityDescriptorW(
+            observed_sd, 1, 0x5, ctypes.byref(observed_text), None,
+        ):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            sddl = observed_text.value or ""
+        finally:
+            kernel.LocalFree(ctypes.cast(observed_text, w.LPVOID))
+    finally:
+        kernel.LocalFree(observed_sd)
+
+    if (
+        not sddl.startswith(f"O:{sid}D:P")
+        or f"(A;OICI;FA;;;{sid})" not in sddl
+        or ";;;OW)" in sddl
+    ):
+        raise PermissionError(f"Private directory ACL verification failed for {path}: {sddl}")

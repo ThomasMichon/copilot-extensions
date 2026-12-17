@@ -25,6 +25,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ._daemon_instance_owner import mkdtemp_private
+
 BREADCRUMB = "scratch-owner.json"
 SCHEMA = "agent-procutil.scratch-owner/v1"
 ROOT_ENV = "AGENT_SCRATCH_ROOT"
@@ -71,7 +73,7 @@ def create_labeled_scratch(
     base.mkdir(parents=True, exist_ok=True)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     label = prefix if prefix.endswith("-") else prefix + "-"
-    path = Path(tempfile.mkdtemp(prefix=f"{label}{stamp}-", dir=str(base)))
+    path = mkdtemp_private(base, prefix=f"{label}{stamp}-")
     record = {
         "schema": SCHEMA,
         "created_at": datetime.now(timezone.utc).isoformat(),
