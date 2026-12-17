@@ -695,18 +695,6 @@ class CoreV2SessionFacade(
                 return legacy_get(session_id, exact=True)
         return legacy_get(session_id)
 
-    def iter_event_logs(self) -> list[tuple[str, EventLog]]:
-        """Return in-memory ``(session_id, EventLog)`` pairs with zero SQLite queries."""
-        pairs: list[tuple[str, EventLog]] = list(self._event_logs.items())
-        seen = set(self._event_logs)
-        for sess in self._legacy.list_sessions():
-            sid = getattr(sess, "session_id", None)
-            ev_log = getattr(sess, "event_log", None)
-            if isinstance(sid, str) and sid not in seen and ev_log is not None:
-                pairs.append((sid, ev_log))
-                seen.add(sid)
-        return pairs
-
     def list_sessions(self) -> list[Any]:
         v2_records = self._registry.list_all()
         v2_views = [self._view_from_record(rec) for rec in v2_records]

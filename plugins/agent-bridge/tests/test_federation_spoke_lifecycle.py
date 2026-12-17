@@ -368,5 +368,140 @@ async def test_idle_event_pump_ticks_do_zero_db_queries_on_core_v2_facade(
         mgr._event_logs["sess-v2-3"].append("agent_message", {"content": "wake"})
         await runtime._pump_events_once()
         assert runtime._session_cursors["sess-v2-3"] == 2
+
+        # Snapshot enrichment must also use iter_event_logs() without calling get_session()
+        monkeypatch.setattr(mgr, "get_session", _forbid_db)
+        app2, data2 = _make_app(session_manager=mgr)
+        data2["sessions"] = [{"session_id": f"sess-v2-{i}", "status": "idle"} for i in range(10)]
+        rt2 = FederationSpokeRuntime(app2, app2.state.config.federation)
+        try:
+            snap = await rt2.collect_snapshot()
+            assert len(snap.sessions) == 10
+            assert all(row.get("continuity_id") for row in snap.sessions)
+        finally:
+            await rt2.stop()
     finally:
         db.close()
+
+
+@pytest.mark.asyncio
+async def test_queued_mutation_expired_behind_blocked_worker_never_executes() -> None:
+    """A short-timeout mutation waiting behind a blocked worker must return 504 without executing."""
+    app, _ = _make_app()
+    ws = _InMemoryWs()
+    worker_gate = asyncio.Event()
+    executed_paths: list[str] = []
+
+    @asynccontextmanager
+    async def _connect(_url: str, _headers: dict[str, str]) -> Any:
+        yield ws
+
+    async def _handler(req: RpcRequestFrame) -> RpcResponseFrame:
+        executed_paths.append(req.path)
+        if req.rpc_id == "rpc-blocker":
+            await worker_gate.wait()
+        return RpcResponseFrame(rpc_id=req.rpc_id, status_code=200, body={"ok": True})
+
+    client = FederationSpokeClient(
+        app.state.config.federation,
+        spoke_id="spoke-lifecycle",
+        epoch="ep-1",
+        rpc_handler=_handler,
+        ws_connector=_connect,
+        max_concurrent_rpcs=1,
+        rpc_admission_cap=4,
+    )
+    client.start()
+    try:
+        raw_h = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+        assert isinstance(parse_wire_frame(json.loads(raw_h)), HelloFrame)
+        await ws.to_spoke.put(HelloAckFrame(hub_id="hub-1", hub_epoch="he-1").model_dump_json())
+        assert await client.wait_connected(timeout=3.0)
+
+        blocker = RpcRequestFrame(
+            rpc_id="rpc-blocker", method="POST", path="/api/v1/sessions/s1/turns", timeout_s=5.0
+        )
+        short_mut = RpcRequestFrame(
+            rpc_id="rpc-short-mut", method="POST", path="/api/v1/sessions/s2/turns", timeout_s=0.1
+        )
+        await ws.to_spoke.put(blocker.model_dump_json())
+        await asyncio.sleep(0.03)
+        await ws.to_spoke.put(short_mut.model_dump_json())
+        # Wait past short_mut's admission deadline while the sole worker is still blocked
+        await asyncio.sleep(0.18)
+        worker_gate.set()
+
+        replies: dict[str, RpcResponseFrame] = {}
+        for _ in range(2):
+            raw = await asyncio.wait_for(ws.to_hub.get(), timeout=3.0)
+            frame = parse_wire_frame(json.loads(raw))
+            assert isinstance(frame, RpcResponseFrame)
+            replies[frame.rpc_id] = frame
+
+        assert replies["rpc-blocker"].status_code == 200
+        assert replies["rpc-short-mut"].status_code == 504
+        assert executed_paths == ["/api/v1/sessions/s1/turns"]
+    finally:
+        ws.close()
+        await client.stop()
+
+
+@pytest.mark.asyncio
+async def test_demoted_predecessor_stops_reconnecting_after_generation_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When a successor generation takes active.json, a displaced predecessor must not reclaim spoke_id."""
+    from zdd import routing as zdd_routing
+
+    app, _ = _make_app()
+    active_pid = {"pid": os.getpid()}
+
+    def _fake_read_table(_cfg_dir: Any) -> dict[str, Any]:
+        return {
+            "active": {
+                "bind": "127.0.0.1",
+                "pid": active_pid["pid"],
+                "port": 9123,
+                "generation": 2 if active_pid["pid"] != os.getpid() else 1,
+            }
+        }
+
+    monkeypatch.setattr(zdd_routing, "read_table", _fake_read_table)
+
+    connect_count = {"n": 0}
+    ws1 = _InMemoryWs()
+
+    @asynccontextmanager
+    async def _connect(_url: str, _headers: dict[str, str]) -> Any:
+        connect_count["n"] += 1
+        yield ws1
+
+    runtime = FederationSpokeRuntime(
+        app,
+        app.state.config.federation,
+        ws_connector=_connect,
+        enforce_active_routing=True,
+        sync_poll_interval_s=60.0,
+        event_poll_interval_s=60.0,
+    )
+    runtime.start()
+    try:
+        raw_h1 = await asyncio.wait_for(ws1.to_hub.get(), timeout=3.0)
+        assert isinstance(parse_wire_frame(json.loads(raw_h1)), HelloFrame)
+        await ws1.to_spoke.put(HelloAckFrame(hub_id="hub-1", hub_epoch="he-1").model_dump_json())
+        assert await runtime.client.wait_connected(timeout=3.0)
+        assert connect_count["n"] == 1
+
+        # Successor takes over active.json and hub closes the predecessor's WS
+        active_pid["pid"] = os.getpid() + 54321
+        ws1.close()
+
+        # Runner task must exit cleanly instead of reconnecting and displacing successor
+        runner = runtime.client._runner_task
+        assert runner is not None
+        await asyncio.wait_for(runner, timeout=3.0)
+        assert connect_count["n"] == 1
+    finally:
+        ws1.close()
+        await runtime.stop()
+

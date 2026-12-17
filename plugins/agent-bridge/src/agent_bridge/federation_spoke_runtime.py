@@ -116,11 +116,13 @@ class FederationSpokeRuntime:
         max_queue_size: int = 2048,
         max_concurrent_rpcs: int = 32,
         rpc_admission_cap: int = 64,
+        enforce_active_routing: bool = False,
     ) -> None:
         self._app = app
         self.config = config
         self.spoke_id = _resolve_spoke_id(config)
         self.epoch = epoch or f"ep-{uuid.uuid4().hex[:12]}"
+        self._enforce_active_routing = enforce_active_routing
         self._local_token = (
             local_auth_token
             if local_auth_token is not None
@@ -154,12 +156,43 @@ class FederationSpokeRuntime:
             epoch=self.epoch,
             rpc_handler=self.execute_rpc,
             on_connected=self._handle_connected,
+            should_reconnect=self._should_reconnect,
             ws_connector=ws_connector,
             http_client_factory=http_client_factory,
             max_queue_size=max_queue_size,
             max_concurrent_rpcs=max_concurrent_rpcs,
             rpc_admission_cap=rpc_admission_cap,
         )
+
+    async def _should_reconnect(self) -> bool:
+        """Yield spoke ownership once this daemon is draining, shutting down, or superseded."""
+        state = self._app.state
+        if getattr(state, "shutting_down", False) or getattr(state, "draining", False):
+            return False
+        sr_status = getattr(state, "self_retire_status", None)
+        if isinstance(sr_status, dict) and sr_status.get("superseded"):
+            return False
+        if getattr(state, "source_retire_drain", None):
+            return False
+        if self._enforce_active_routing:
+            try:
+                import os as _os
+
+                from zdd import routing
+                from zdd.routing import Endpoint
+
+                from .config import config_dir
+
+                data = await asyncio.to_thread(routing.read_table, config_dir())
+                raw = data.get("active") if isinstance(data, dict) else None
+                ep = Endpoint.from_dict(raw) if isinstance(raw, dict) else None
+                if ep is not None and ep.pid is not None and ep.pid != _os.getpid():
+                    return False
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+        return True
 
     def _get_asgi_client(self) -> httpx.AsyncClient:
         if self._asgi_client is None:
@@ -515,16 +548,26 @@ class FederationSpokeRuntime:
         ):
             raise RuntimeError("Invalid /api/v1/sessions snapshot payload")
         mgr = getattr(self._app.state, "session_manager", None)
+        event_log_map: dict[str, Any] | None = None
+        if mgr is not None:
+            iter_logs = getattr(mgr, "iter_event_logs", None)
+            if callable(iter_logs):
+                event_log_map = dict(iter_logs())
         sessions: list[dict[str, Any]] = []
         for s in sessions_raw["sessions"]:
             if not isinstance(s, dict):
                 continue
             row = dict(s)
             sid = row.get("session_id") or row.get("id")
-            if mgr is not None and isinstance(sid, str):
-                sess_obj = mgr.get_session(sid)
-                if sess_obj is not None and getattr(sess_obj, "event_log", None) is not None:
-                    cid = getattr(sess_obj.event_log, "continuity_id", None)
+            if isinstance(sid, str):
+                ev_log = None
+                if event_log_map is not None:
+                    ev_log = event_log_map.get(sid)
+                elif mgr is not None:
+                    sess_obj = mgr.get_session(sid)
+                    ev_log = getattr(sess_obj, "event_log", None) if sess_obj is not None else None
+                if ev_log is not None:
+                    cid = getattr(ev_log, "continuity_id", None)
                     if isinstance(cid, str) and cid:
                         row["continuity_id"] = cid
             sessions.append(row)
@@ -820,7 +863,11 @@ def start_spoke_federation(
         return None
     if getattr(app.state, "passive", False) and not allow_promoted:
         return None
-    runtime = FederationSpokeRuntime(app, fed_cfg)
+    runtime = FederationSpokeRuntime(
+        app,
+        fed_cfg,
+        enforce_active_routing=getattr(app.state, "bound_port", None) is not None,
+    )
     app.state.federation_spoke = runtime
     runtime.start()
     log.info(

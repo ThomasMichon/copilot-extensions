@@ -92,6 +92,7 @@ class FederationSpokeClient:
         rpc_handler: Callable[[RpcRequestFrame], Awaitable[RpcResponseFrame]],
         on_connected: Callable[[HelloAckFrame], Awaitable[None]] | None = None,
         on_disconnected: Callable[[], Awaitable[None]] | None = None,
+        should_reconnect: Callable[[], Awaitable[bool]] | None = None,
         ws_connector: Callable[..., Any] | None = None,
         http_client_factory: Callable[[dict[str, str]], httpx.AsyncClient] | None = None,
         max_queue_size: int = _OUTBOUND_QUEUE_MAX,
@@ -107,6 +108,7 @@ class FederationSpokeClient:
         self._rpc_handler = rpc_handler
         self._on_connected = on_connected
         self._on_disconnected = on_disconnected
+        self._should_reconnect = should_reconnect
         self._ws_connector = ws_connector
         self._http_client_factory = http_client_factory
         self._max_queue_size = max(16, max_queue_size)
@@ -122,7 +124,7 @@ class FederationSpokeClient:
         self._outbound: asyncio.Queue[dict[str, Any]] = asyncio.Queue(
             maxsize=self._max_queue_size
         )
-        self._rpc_queue: asyncio.Queue[tuple[RpcRequestFrame, str]] = asyncio.Queue(
+        self._rpc_queue: asyncio.Queue[tuple[RpcRequestFrame, str, float]] = asyncio.Queue(
             maxsize=self._rpc_admission_cap
         )
         self._rpc_inflight: dict[str, str] = {}
@@ -312,25 +314,34 @@ class FederationSpokeClient:
 
     async def _rpc_worker_loop(self) -> None:
         while not self._stop_event.is_set():
-            frame, fingerprint = await self._rpc_queue.get()
+            frame, fingerprint, deadline = await self._rpc_queue.get()
             try:
-                try:
-                    resp = await self._rpc_handler(frame)
-                except asyncio.CancelledError:
-                    raise
-                except Exception as exc:
-                    log.warning(
-                        "Inbound RPC %s (%s %s) failed",
-                        frame.rpc_id,
-                        frame.method,
-                        frame.path,
-                        exc_info=True,
-                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
                     resp = RpcResponseFrame(
                         rpc_id=frame.rpc_id,
-                        status_code=500,
-                        error=f"Spoke RPC execution failed: {exc}",
+                        status_code=504,
+                        error="Spoke RPC expired in admission queue before execution",
                     )
+                else:
+                    budgeted_frame = frame.model_copy(update={"timeout_s": remaining})
+                    try:
+                        resp = await self._rpc_handler(budgeted_frame)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as exc:
+                        log.warning(
+                            "Inbound RPC %s (%s %s) failed",
+                            frame.rpc_id,
+                            frame.method,
+                            frame.path,
+                            exc_info=True,
+                        )
+                        resp = RpcResponseFrame(
+                            rpc_id=frame.rpc_id,
+                            status_code=500,
+                            error=f"Spoke RPC execution failed: {exc}",
+                        )
                 self._cache_rpc_result(frame.rpc_id, fingerprint, resp)
                 self._enqueue_reply(resp)
             finally:
@@ -370,8 +381,9 @@ class FederationSpokeClient:
             # Identical duplicate of an in-flight RPC coalesces onto the single worker reply.
             return
 
+        deadline = time.monotonic() + min(frame.timeout_s, self.config.rpc_timeout_s)
         try:
-            self._rpc_queue.put_nowait((frame, fingerprint))
+            self._rpc_queue.put_nowait((frame, fingerprint, deadline))
         except asyncio.QueueFull:
             self._enqueue_reply(
                 RpcResponseFrame(
@@ -417,6 +429,19 @@ class FederationSpokeClient:
     async def _run_loop(self) -> None:
         backoff = self.config.reconnect_min_s
         while not self._stop_event.is_set():
+            if self._should_reconnect is not None:
+                try:
+                    allowed = await self._should_reconnect()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    allowed = True
+                if not allowed:
+                    log.info(
+                        "Federation spoke %s yielded active ownership; stopping reconnect loop",
+                        self.spoke_id,
+                    )
+                    return
             self._reconnect_event.clear()
             cycle_started = time.monotonic()
             immediate_reconnect = False
