@@ -1,0 +1,323 @@
+"""Filesystem safety, reparse-point rejection, hashing, and locking for dual-layout runtimes."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import stat
+import tempfile
+import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
+
+from single_instance_lease import OperationLock, OperationLockedError
+
+_REPARSE_POINT_FLAG = 0x400  # Windows FILE_ATTRIBUTE_REPARSE_POINT
+_OPS_LOCK_NAME = ".runtime-ops.lock"
+LEASE_SCHEMA = "copilot-extensions.dual-layout-lease"
+
+DEFAULT_IGNORE_DIRS: frozenset[str] = frozenset({
+    ".git",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    ".ruff_cache",
+    ".test-runs",
+    "build",
+    "dist",
+})
+DEFAULT_IGNORE_SUFFIXES: tuple[str, ...] = (".pyc", ".pyo")
+
+
+def is_link_or_reparse_point(path: Path) -> bool:
+    """True when ``path`` is a POSIX symlink or Windows junction/reparse point."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        os.path.islink(path)
+        or stat.S_ISLNK(info.st_mode)
+        or bool(getattr(info, "st_file_attributes", 0) & _REPARSE_POINT_FLAG)
+    )
+
+
+def check_ordinary_path(path: Path, *, root: Path | None = None) -> None:
+    """Verify ``path`` has no parent traversal, links/reparse points, or root escape."""
+    if ".." in path.parts:
+        raise ValueError(f"Dual-layout path must not contain parent traversal: {path}")
+    if root is not None:
+        if ".." in root.parts:
+            raise ValueError(f"Dual-layout root must not contain parent traversal: {root}")
+        check_ordinary_path(root)
+        root_resolved = root.resolve()
+        current = path
+        while True:
+            if is_link_or_reparse_point(current):
+                raise ValueError(
+                    f"Dual-layout path must not traverse links or reparse points: {current}"
+                )
+            if current == root or current.parent == current:
+                break
+            current = current.parent
+        resolved = path.resolve()
+        if resolved != root_resolved and root_resolved not in resolved.parents:
+            raise ValueError(f"Dual-layout path escapes root {root}: {path}")
+        return
+    for candidate in reversed((path, *path.parents)):
+        if is_link_or_reparse_point(candidate):
+            raise ValueError(
+                f"Dual-layout path must not traverse links or reparse points: {candidate}"
+            )
+
+
+def _is_ignored_dir(name: str, ignore_dir_names: frozenset[str]) -> bool:
+    return name in ignore_dir_names or name.endswith(".egg-info")
+
+
+def _is_ignored_file(name: str, ignore_suffixes: tuple[str, ...]) -> bool:
+    return name.endswith(ignore_suffixes)
+
+
+def assert_tree_has_no_links(
+    tree: Path,
+    *,
+    ignore_dir_names: frozenset[str] = DEFAULT_IGNORE_DIRS,
+    ignore_suffixes: tuple[str, ...] = DEFAULT_IGNORE_SUFFIXES,
+) -> None:
+    """Walk ``tree`` (without following links) and fail closed on any link or reparse point."""
+    if is_link_or_reparse_point(tree):
+        raise ValueError(f"Dual-layout tree root is a link or reparse point: {tree}")
+    if not tree.is_dir():
+        raise ValueError(f"Dual-layout tree root is not a directory: {tree}")
+    pending = [tree]
+    while pending:
+        current = pending.pop()
+        with os.scandir(current) as entries:
+            for entry in sorted(entries, key=lambda item: item.name):
+                entry_path = Path(entry.path)
+                if is_link_or_reparse_point(entry_path):
+                    raise ValueError(
+                        f"Dual-layout tree contains a link or reparse point: {entry_path}"
+                    )
+                if entry.is_dir(follow_symlinks=False):
+                    if _is_ignored_dir(entry.name, ignore_dir_names):
+                        continue
+                    pending.append(entry_path)
+                else:
+                    if _is_ignored_file(entry.name, ignore_suffixes):
+                        continue
+                    info = entry_path.lstat()
+                    if not stat.S_ISREG(info.st_mode):
+                        raise ValueError(
+                            f"Dual-layout tree contains a non-ordinary entry: {entry_path}"
+                        )
+
+
+def hash_ordinary_tree(
+    tree: Path,
+    *,
+    ignore_dir_names: frozenset[str] = DEFAULT_IGNORE_DIRS,
+    ignore_suffixes: tuple[str, ...] = DEFAULT_IGNORE_SUFFIXES,
+) -> str:
+    """Compute a deterministic SHA-256 digest over every ordinary file in ``tree``."""
+    assert_tree_has_no_links(
+        tree,
+        ignore_dir_names=ignore_dir_names,
+        ignore_suffixes=ignore_suffixes,
+    )
+    hasher = hashlib.sha256()
+    files: list[Path] = []
+    pending = [tree]
+    while pending:
+        current = pending.pop()
+        with os.scandir(current) as entries:
+            for entry in sorted(entries, key=lambda item: item.name):
+                entry_path = Path(entry.path)
+                if entry.is_dir(follow_symlinks=False):
+                    if not _is_ignored_dir(entry.name, ignore_dir_names):
+                        pending.append(entry_path)
+                elif not _is_ignored_file(entry.name, ignore_suffixes):
+                    files.append(entry_path)
+    for file_path in sorted(files, key=lambda p: p.relative_to(tree).as_posix()):
+        rel = file_path.relative_to(tree).as_posix().encode("utf-8")
+        data = file_path.read_bytes()
+        hasher.update(rel)
+        hasher.update(b"\0")
+        hasher.update(str(len(data)).encode("ascii"))
+        hasher.update(b":")
+        hasher.update(data)
+        hasher.update(b"\n")
+    return hasher.hexdigest()
+
+
+def copy_ordinary_tree(
+    source: Path,
+    dest: Path,
+    *,
+    ignore_dir_names: frozenset[str] = DEFAULT_IGNORE_DIRS,
+    ignore_suffixes: tuple[str, ...] = DEFAULT_IGNORE_SUFFIXES,
+) -> None:
+    """Pre-validate zero links/reparse points across ``source``, then copy into ``dest``."""
+    check_ordinary_path(source)
+    check_ordinary_path(dest)
+    assert_tree_has_no_links(
+        source,
+        ignore_dir_names=ignore_dir_names,
+        ignore_suffixes=ignore_suffixes,
+    )
+
+    def _ignore(directory: str, names: list[str]) -> set[str]:
+        ignored: set[str] = set()
+        for name in names:
+            entry = Path(directory) / name
+            if is_link_or_reparse_point(entry):
+                raise ValueError(
+                    f"Dual-layout source mutated to link or reparse point during copy: {entry}"
+                )
+            if entry.is_dir():
+                if _is_ignored_dir(name, ignore_dir_names):
+                    ignored.add(name)
+            elif _is_ignored_file(name, ignore_suffixes):
+                ignored.add(name)
+        return ignored
+
+    shutil.copytree(source, dest, ignore=_ignore, symlinks=False)
+
+
+def remove_ordinary_tree(tree: Path, *, root: Path) -> None:
+    """Verify ``tree`` and every descendant contain no links/reparse points, then remove."""
+    check_ordinary_path(tree, root=root)
+    if not tree.exists():
+        return
+    if tree.is_dir():
+        assert_tree_has_no_links(tree, ignore_dir_names=frozenset(), ignore_suffixes=())
+        shutil.rmtree(tree)
+    else:
+        tree.unlink()
+
+
+def replace_dir_atomic(src: Path, dst: Path, *, timeout: float = 3.0) -> None:
+    """Atomically move directory ``src`` to ``dst``, retrying transient Windows handle locks."""
+    if os.name != "nt":
+        os.replace(src, dst)
+        return
+    deadline = time.monotonic() + max(0.0, timeout)
+    delay = 0.02
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(min(delay, max(0.01, deadline - time.monotonic())))
+            delay = min(delay * 2.0, 0.25)
+
+
+def write_atomic(path: Path, data: bytes, *, executable: bool = False) -> None:
+    """Write ``data`` to ``path`` via sibling temp file + fsync + ``os.replace``."""
+    check_ordinary_path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        if executable and os.name != "nt":
+            tmp_path.chmod(0o755)
+        os.replace(tmp_path, path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _acquire_lock_with_timeout(lock_path: Path, *, timeout: float) -> OperationLock:
+    lock = OperationLock(lock_path.resolve())
+    deadline = time.monotonic() + max(0.0, timeout)
+    delay = 0.01
+    while True:
+        try:
+            lock.acquire()
+            return lock
+        except OperationLockedError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(min(delay, max(0.005, deadline - time.monotonic())))
+            delay = min(delay * 2.0, 0.1)
+
+
+@contextmanager
+def runtime_operation_lock(runtime_root: Path, *, timeout: float = 30.0) -> Iterator[OperationLock]:
+    """Coordinate staging commit, selection, lease acquisition, and pruning under one OS lock."""
+    check_ordinary_path(runtime_root)
+    runtime_root.mkdir(parents=True, exist_ok=True)
+    lock_path = runtime_root.resolve() / _OPS_LOCK_NAME
+    check_ordinary_path(lock_path, root=runtime_root)
+    lock = _acquire_lock_with_timeout(lock_path, timeout=timeout)
+    try:
+        yield lock
+    finally:
+        lock.release()
+
+
+def acquire_stage_lock(staging_root: Path, stage_name: str) -> OperationLock:
+    """Acquire a non-blocking OS lock protecting an active staging directory from pruning."""
+    check_ordinary_path(staging_root)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    lock_path = staging_root.resolve() / f"{stage_name}.lock"
+    check_ordinary_path(lock_path, root=staging_root)
+    lock = OperationLock(lock_path)
+    lock.acquire()
+    return lock
+
+
+def stage_lock_is_active(staging_root: Path, stage_name: str) -> bool:
+    """True when ``stage_name`` has a live OS-locked staging owner."""
+    lock_path = staging_root.resolve() / f"{stage_name}.lock"
+    if not lock_path.exists() and not is_link_or_reparse_point(lock_path):
+        return False
+    check_ordinary_path(lock_path, root=staging_root)
+    probe = OperationLock(lock_path)
+    try:
+        probe.acquire()
+    except OperationLockedError:
+        return True
+    else:
+        probe.release()
+        return False
+
+
+def probe_lease_file(lease_path: Path, *, leases_root: Path) -> tuple[bool, str | None]:
+    """Inspect a lease file under ``leases_root``.
+
+    Returns ``(is_live, slot_id)``:
+    * Fails closed (raises ``ValueError``) if ``lease_path`` is a link/reparse point.
+    * For OS-locked keeper lease files (``LEASE_SCHEMA``), probes ``OperationLock``:
+      returns ``(True, slot_id)`` while held, ``(False, None)`` once dead/unlocked.
+    * For plain-text static lease pins, returns ``(True, text)`` conservatively.
+    """
+    check_ordinary_path(lease_path, root=leases_root)
+    if not lease_path.is_file():
+        return False, None
+    raw = lease_path.read_text(encoding="utf-8").strip()
+    if not raw:
+        return False, None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict) and parsed.get("schema") == LEASE_SCHEMA:
+        slot_id = parsed.get("slot_id")
+        probe = OperationLock(lease_path.resolve())
+        try:
+            probe.acquire()
+        except OperationLockedError:
+            return True, str(slot_id) if isinstance(slot_id, str) and slot_id else None
+        else:
+            probe.release()
+            return False, None
+    return True, raw

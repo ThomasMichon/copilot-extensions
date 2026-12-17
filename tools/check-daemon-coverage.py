@@ -43,7 +43,7 @@ def source_files(root: Path) -> Iterator[Path]:
     import os
 
     for owner in (
-        "plugins", "worktree-manager", "fleet-manager", "services", "tools",
+        "apps", "plugins", "worktree-manager", "fleet-manager", "services", "tools",
         "libs/copilot-driver-core",
     ):
         for directory, dirs, files in os.walk(root / owner):

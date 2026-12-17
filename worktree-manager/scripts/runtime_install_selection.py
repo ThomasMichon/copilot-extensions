@@ -8,16 +8,21 @@ import shutil
 import sys
 import tempfile
 import time
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
 import installer_engine as engine
 import versioned_runtime as runtime
 import versioned_runtime_source as runtime_source
 
+if TYPE_CHECKING:
+    from worktree_manager.self_install import SelfInstallResult
+
 
 @contextmanager
-def selection_workspace(inputs: Path):
+def selection_workspace(inputs: Path) -> Iterator[Path]:
     workspace = Path(tempfile.mkdtemp(prefix="manager-selection-", dir=inputs))
     try:
         yield workspace
@@ -36,11 +41,11 @@ def selector_text(data: bytes) -> str | None:
 
 
 def source_digest(payload: Path) -> str:
-    return runtime.fingerprint_source(engine._source_files(engine._package_roots(payload)))
+    return str(runtime.fingerprint_source(engine._source_files(engine._package_roots(payload))))
 
 
 @contextmanager
-def prepared_manager_inputs(snapshot: Path):
+def prepared_manager_inputs(snapshot: Path) -> Iterator[tuple[Any, dict[str, Any]]]:
     """Retain the complete source/profile through the existing Manager lifecycle."""
     from install_source import _member, manager_inputs
 
@@ -50,7 +55,7 @@ def prepared_manager_inputs(snapshot: Path):
             engine._package_name(path) for path in engine._package_roots(selected.payload)
             if engine._package_name(path) in installed
         ))
-        options = {"wheel_inputs": wheels, "local_packages": local}
+        options: dict[str, Any] = {"wheel_inputs": wheels, "local_packages": local}
         if "application" in selected.project:
             options["application"] = _member(snapshot, selected.project["application"])
         yield selected, options
@@ -73,7 +78,7 @@ def selected_version(root: Path) -> str | None:
 
 def source_install_selection(
     payload: Path, version: str, selected: Path | None,
-    *, wheel_inputs=None, local_packages: tuple[str, ...] | None = None,
+    *, wheel_inputs: Any = None, local_packages: tuple[str, ...] | None = None,
 ) -> tuple[str, bool]:
     """Resolve requested source identity without constructing or publishing."""
     identity = runtime_source.read_source_identity(payload, version, plugin="worktree-manager")
@@ -91,12 +96,12 @@ def source_install_selection(
     if identity is None:
         return version, True
     if _source_profile_reuse(payload, identity, selected) is not None:
-        return identity.runtime_version, True
+        return str(identity.runtime_version), True
     if selected is None or not (
         selected.name == identity.runtime_version
         or selected.name.startswith(identity.runtime_version + ".repair.")
     ):
-        return identity.runtime_version, False
+        return str(identity.runtime_version), False
     matches = not runtime._is_link(selected) and runtime.is_complete(selected.parent.parent, selected.name)
     if matches:
         try:
@@ -105,10 +110,12 @@ def source_install_selection(
             ) == identity
         except (OSError, ValueError, TypeError):
             matches = False
-    return identity.runtime_version, matches
+    return str(identity.runtime_version), bool(matches)
 
 
-def _source_profile_reuse(payload: Path, identity, selected: Path | None):
+def _source_profile_reuse(
+    payload: Path, identity: Any, selected: Path | None,
+) -> tuple[Any, tuple[str, ...]] | None:
     """Qualify an existing closed-wheel generation, never construct from a receipt."""
     if selected is None or re.fullmatch(
         re.escape(identity.runtime_version) + r"\.profile\.[0-9a-f]{16}(?:\.repair\.[0-9a-f]{32})?",
@@ -167,3 +174,72 @@ def _source_profile_reuse(payload: Path, identity, selected: Path | None):
     if not runtime.is_complete(root, selected.name, expect_hash=construction):
         return None
     return reuse, expected_local
+
+
+def stage_application(
+    root: Path, slot: Path, version: str, unchanged: Callable[[], None],
+) -> SelfInstallResult:
+    """Prove readiness while the caller retains qualified application inputs."""
+    from worktree_manager.runtime_stage import probe
+    from worktree_manager.self_install import SelfInstallResult
+
+    probe(root)
+    unchanged()
+    return SelfInstallResult(
+        version=version, action="staged", root=str(root), slot=str(slot), marker=slot.name,
+    )
+
+
+def verify_stage_readiness(
+    root: Path, ready: engine.ReadyCandidate, *,
+    wheel_inputs: Any = None, timeout: float = 60,
+    child_options: dict[str, Any] | None = None,
+) -> None:
+    """Probe the installed app under the candidate's existing retained custody."""
+    from runtime_install_environment import installation_child_options
+
+    root = root.resolve()
+    if ready.slot.parent != root / "versions":
+        raise RuntimeError("Manager staging candidate belongs to another installation")
+    python = runtime.slot_python(root, ready.slot.name)
+    if python is None:
+        raise RuntimeError("Manager staging candidate has no interpreter")
+    inputs = engine.FrozenInputs(
+        ready.frozen_plugin, engine._package_roots(ready.frozen_plugin), ready.payload_hash,
+        wheel_inputs=wheel_inputs,
+    )
+    opts: dict[str, Any] = (
+        dict(installation_child_options()) if child_options is None else child_options
+    )
+    env_val = opts.get("env")
+    env: dict[str, str] | None = env_val if isinstance(env_val, dict) else None
+    result = engine._child(
+        [
+            str(python), "-I", "-S", "-B", "-X", "utf8",
+            str(ready.slot / ".runtime-bootstrap" / "runtime_launcher.py"),
+            "-m", "worktree_manager.runtime_stage", "--root", str(root),
+        ],
+        inputs=inputs, descriptor=ready.descriptor, timeout=timeout,
+        cwd=root, candidate=ready.slot, environment=env,
+    )
+    record = json.loads(result.stdout)
+    if (
+        not isinstance(record, dict) or type(record.get("version")) is not int
+        or record.get("ready") is not True or record != {
+            "schema": "copilot-extensions.manager-stage-readiness", "version": 1,
+            "generation": ready.slot.name, "ready": True,
+        }
+    ):
+        raise RuntimeError("Manager staging candidate returned no exact readiness result")
+
+
+def resolve_repair_engine_source(payload: Path) -> tuple[object | None, Path | None]:
+    """Resolve the sibling dual-layout engine source and entrypoint for ``--repair-update``."""
+    from update_entry import resolve_domain_source, resolve_install_entrypoint
+
+    source_root = payload.parent
+    if not source_root.is_dir():
+        return None, None
+    source = resolve_domain_source(source_root, "agent-worktrees")
+    entrypoint = resolve_install_entrypoint(source_root, "agent-worktrees")
+    return source, entrypoint

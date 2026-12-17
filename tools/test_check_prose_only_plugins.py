@@ -1,0 +1,371 @@
+"""Tests for tools/check-prose-only-plugins.py and dual-layout whole-repo materialization."""
+from __future__ import annotations
+
+import importlib.util
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from types import ModuleType
+
+import pytest
+
+TOOLS = Path(__file__).resolve().parent
+REPO = TOOLS.parent
+sys.path.insert(0, str(TOOLS))
+
+import build_python_artifacts as bpa  # noqa: E402
+import materialize_main as mm  # noqa: E402
+import prepare_runtime_source as prs  # noqa: E402
+import uv_editable_ref as uer  # noqa: E402
+
+
+def _load_guard() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(
+        "check_prose_only_plugins_under_test",
+        TOOLS / "check-prose-only-plugins.py",
+    )
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_prose_only_guard_passes_on_current_repository() -> None:
+    guard = _load_guard()
+    assert guard.main(["--root", str(REPO), "--baseline", str(TOOLS / "prose-only-plugins-baseline.json")]) == 0
+
+
+def test_prose_only_guard_rejects_new_pyproject_and_src(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    guard = _load_guard()
+    (tmp_path / "plugins/existing/src/existing").mkdir(parents=True)
+    (tmp_path / "plugins/existing/pyproject.toml").write_text('[project]\nname = "existing"\n', encoding="utf-8")
+    baseline_path = tmp_path / "baseline.json"
+    guard.write_baseline(baseline_path, {
+        "plugins/existing/pyproject.toml": "pyproject",
+        "plugins/existing/src": "src",
+    })
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path)]) == 0
+
+    # Adding a new pyproject.toml under plugins/ must fail immediately.
+    (tmp_path / "plugins/foo").mkdir(parents=True)
+    (tmp_path / "plugins/foo/pyproject.toml").write_text('[project]\nname = "foo"\n', encoding="utf-8")
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path)]) == 1
+    assert "plugins/foo/pyproject.toml" in capsys.readouterr().err
+
+    # Removing the pyproject.toml and adding a new plugins/bar/src/ must also fail.
+    (tmp_path / "plugins/foo/pyproject.toml").unlink()
+    (tmp_path / "plugins/bar/src/bar").mkdir(parents=True)
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path)]) == 1
+    assert "plugins/bar/src" in capsys.readouterr().err
+
+
+def test_prose_only_guard_detects_stale_baseline_and_shrinks_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    guard = _load_guard()
+    (tmp_path / "plugins/legacy-a/src/a").mkdir(parents=True)
+    (tmp_path / "plugins/legacy-a/pyproject.toml").write_text('[project]\nname = "a"\n', encoding="utf-8")
+    baseline_path = tmp_path / "baseline.json"
+    guard.write_baseline(baseline_path, {
+        "plugins/legacy-a/pyproject.toml": "pyproject",
+        "plugins/legacy-a/src": "src",
+        "plugins/drained/pyproject.toml": "pyproject",
+        "plugins/drained/src": "src",
+    })
+
+    # Stale baseline entries fail normal check to force shrinking the baseline.
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path)]) == 1
+    err = capsys.readouterr().err
+    assert "plugins/drained/pyproject.toml" in err
+    assert "plugins/drained/src" in err
+
+    # --refresh-baseline shrinks cleanly when no new unbaselined artifacts exist.
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--refresh-baseline"]) == 0
+    refreshed = json.loads(baseline_path.read_text(encoding="utf-8"))
+    assert refreshed == {
+        "plugins/legacy-a/pyproject.toml": "pyproject",
+        "plugins/legacy-a/src": "src",
+    }
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path)]) == 0
+
+    # --refresh-baseline refuses to add new unbaselined entries (strictly shrink-only!).
+    (tmp_path / "plugins/sneaky/src").mkdir(parents=True)
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--refresh-baseline"]) == 1
+    assert json.loads(baseline_path.read_text(encoding="utf-8")) == refreshed
+
+
+def test_prose_only_guard_strict_mode_does_not_skip_tests_build_or_dist(tmp_path: Path) -> None:
+    guard = _load_guard()
+    (tmp_path / "plugins/prose-only/skills/demo").mkdir(parents=True)
+    (tmp_path / "plugins/prose-only/skills/demo/SKILL.md").write_text("# Demo\n", encoding="utf-8")
+    assert guard.main(["--root", str(tmp_path), "--strict"]) == 0
+
+    # tests/, build/, and dist/ are NOT blindly skipped.
+    (tmp_path / "plugins/prose-only/tests/fixture/src").mkdir(parents=True)
+    assert guard.main(["--root", str(tmp_path), "--strict"]) == 1
+    shutil.rmtree(tmp_path / "plugins/prose-only/tests")
+
+    (tmp_path / "plugins/prose-only/build").mkdir(parents=True)
+    (tmp_path / "plugins/prose-only/build/pyproject.toml").write_text("", encoding="utf-8")
+    assert guard.main(["--root", str(tmp_path), "--strict"]) == 1
+    shutil.rmtree(tmp_path / "plugins/prose-only/build")
+
+    (tmp_path / "plugins/prose-only/src").mkdir(parents=True)
+    assert guard.main(["--root", str(tmp_path), "--strict"]) == 1
+
+
+def _git(cwd: Path, *args: str) -> None:
+    subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_prose_only_guard_enforces_base_to_head_shrink_only(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    guard = _load_guard()
+    _git(tmp_path, "init")
+    _git(tmp_path, "config", "user.email", "test@example.com")
+    _git(tmp_path, "config", "user.name", "Test")
+
+    (tmp_path / "plugins/legacy-a/src/a").mkdir(parents=True)
+    (tmp_path / "plugins/legacy-a/src/a/__init__.py").write_text("X = 1\n", encoding="utf-8")
+    (tmp_path / "plugins/legacy-a/pyproject.toml").write_text('[project]\nname = "a"\n', encoding="utf-8")
+    (tmp_path / "plugins/legacy-b/src/b").mkdir(parents=True)
+    (tmp_path / "plugins/legacy-b/src/b/__init__.py").write_text("Y = 1\n", encoding="utf-8")
+    (tmp_path / "plugins/legacy-b/pyproject.toml").write_text('[project]\nname = "b"\n', encoding="utf-8")
+
+    baseline_path = tmp_path / "tools/prose-only-plugins-baseline.json"
+    baseline_path.parent.mkdir(parents=True)
+    base_entries = {
+        "plugins/legacy-a/pyproject.toml": "pyproject",
+        "plugins/legacy-a/src": "src",
+        "plugins/legacy-b/pyproject.toml": "pyproject",
+        "plugins/legacy-b/src": "src",
+    }
+    guard.write_baseline(baseline_path, base_entries)
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-m", "base")
+    _git(tmp_path, "branch", "base-ref")
+
+    # Adding a new plugin AND adding it to the candidate baseline MUST FAIL against --base!
+    (tmp_path / "plugins/new-pkg/src/new_pkg").mkdir(parents=True)
+    (tmp_path / "plugins/new-pkg/src/new_pkg/__init__.py").write_text("Z = 1\n", encoding="utf-8")
+    (tmp_path / "plugins/new-pkg/pyproject.toml").write_text('[project]\nname = "new"\n', encoding="utf-8")
+    guard.write_baseline(baseline_path, {
+        **base_entries,
+        "plugins/new-pkg/pyproject.toml": "pyproject",
+        "plugins/new-pkg/src": "src",
+    })
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--base", "base-ref"]) == 1
+    err = capsys.readouterr().err
+    assert "shrink-only violation" in err
+    assert "plugins/new-pkg/pyproject.toml" in err
+
+    # Removing the new plugin and draining legacy-b (shrinking the baseline) PASSES!
+    shutil.rmtree(tmp_path / "plugins/new-pkg")
+    shutil.rmtree(tmp_path / "plugins/legacy-b")
+    guard.write_baseline(baseline_path, {
+        "plugins/legacy-a/pyproject.toml": "pyproject",
+        "plugins/legacy-a/src": "src",
+    })
+    assert guard.main(["--root", str(tmp_path), "--baseline", str(baseline_path), "--base", "base-ref"]) == 0
+
+
+@pytest.mark.parametrize("service_dir", ["services/pr", "services/pull-requests"])
+@pytest.mark.parametrize("target_layout", ["apps/pull-requests", "plugins/agent-pull-requests"])
+def test_paired_service_references_unified_across_validators_and_materializer(
+    tmp_path: Path, service_dir: str, target_layout: str,
+) -> None:
+    repo = tmp_path / "repo"
+    if target_layout.startswith("plugins/"):
+        for lib_rel in ("libs/installer-engine", "libs/agent-procutil/src/agent_procutil"):
+            shutil.copytree(
+                REPO / lib_rel,
+                repo / lib_rel,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "tests"),
+            )
+    shared = repo / "libs/zdd"
+    (shared / "src/zdd").mkdir(parents=True)
+    (shared / "src/zdd/__init__.py").write_text("Z = 1\n", encoding="utf-8")
+    (shared / "pyproject.toml").write_text('[project]\nname = "agent-zdd"\nversion = "0.1.0"\n', encoding="utf-8")
+
+    target = repo / target_layout
+    (target / "src/agent_pull_requests").mkdir(parents=True)
+    (target / "src/agent_pull_requests/__init__.py").write_text("PR = True\n", encoding="utf-8")
+    (target / "pyproject.toml").write_text(
+        '[project]\nname = "agent-pull-requests"\nversion = "0.2.0"\n'
+        '[tool.uv.sources]\nagent-zdd = { path = "../../libs/zdd", editable = true }\n',
+        encoding="utf-8",
+    )
+    if target_layout.startswith("plugins/"):
+        (target / "scripts").mkdir(parents=True, exist_ok=True)
+        (target / "scripts/install.ps1").write_text(
+            ". (Join-Path $PSScriptRoot '..\\..\\..\\libs\\installer-engine\\installer-engine.ps1')\n",
+            encoding="utf-8",
+        )
+        (target / "scripts/install.sh").write_text(
+            '. "$SCRIPT_DIR/../../../libs/installer-engine/installer-engine.sh"\n',
+            encoding="utf-8",
+        )
+
+    svc = repo / service_dir
+    (svc / "src/pr_svc").mkdir(parents=True)
+    (svc / "src/pr_svc/__init__.py").write_text("SVC = True\n", encoding="utf-8")
+    (svc / "pyproject.toml").write_text(
+        '[project]\nname = "agent-pull-requests-service"\nversion = "0.2.0"\n'
+        f'[tool.uv.sources]\nagent-pull-requests = {{ path = "../../{target_layout}", editable = true }}\n',
+        encoding="utf-8",
+    )
+
+    # 1. uv_editable_problems accepts paired service reference.
+    assert uer.uv_editable_problems(service_dir, svc, repo=repo) == []
+
+    # 2. build_python_artifacts.resolve_vendored_libs discovers the full closure.
+    closure = dict(bpa.resolve_vendored_libs(svc, root=repo))
+    expected_lib_name = Path(target_layout).name
+    assert expected_lib_name in closure and closure[expected_lib_name] == target.resolve()
+    assert "zdd" in closure and closure["zdd"] == shared.resolve()
+
+    # 3. Full materialize() succeeds without SKIPs on paired service + app/plugin.
+    dest = tmp_path / "snapshot"
+    shutil.copytree(repo, dest)
+    log = mm.materialize(dest, canonical_root=repo)
+    assert not any(line.startswith("SKIP") for line in log), log
+    assert (dest / service_dir / "libs" / expected_lib_name / "src/agent_pull_requests/__init__.py").is_file()
+    assert (dest / service_dir / "libs/zdd/src/zdd/__init__.py").is_file()
+
+
+def test_full_materialize_deduplicates_declared_apps_services_and_legacy_plugins(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    # Root pyproject.toml declaring apps/dispatch under [tool.copilot-extensions.python-projects].
+    repo.mkdir(parents=True)
+    (repo / "pyproject.toml").write_text(
+        '[tool.copilot-extensions.python-projects]\n'
+        'dispatch-app = "apps/dispatch"\n',
+        encoding="utf-8",
+    )
+    shared = repo / "libs/zdd"
+    (shared / "src/zdd").mkdir(parents=True)
+    (shared / "src/zdd/__init__.py").write_text("SHARED = True\n", encoding="utf-8")
+    (shared / "pyproject.toml").write_text('[project]\nname = "agent-zdd"\nversion = "0.1.0"\n', encoding="utf-8")
+
+    app_dispatch = repo / "apps/dispatch"
+    (app_dispatch / "src/agent_dispatch").mkdir(parents=True)
+    (app_dispatch / "src/agent_dispatch/__init__.py").write_text("APP = True\n", encoding="utf-8")
+    (app_dispatch / "pyproject.toml").write_text(
+        '[project]\nname = "agent-dispatch"\nversion = "0.3.0"\n'
+        '[tool.uv.sources]\nagent-zdd = { path = "../../libs/zdd", editable = true }\n',
+        encoding="utf-8",
+    )
+
+    svc_dispatch = repo / "services/dispatch"
+    (svc_dispatch / "src/dispatch_svc").mkdir(parents=True)
+    (svc_dispatch / "src/dispatch_svc/__init__.py").write_text("SVC = True\n", encoding="utf-8")
+    (svc_dispatch / "pyproject.toml").write_text(
+        '[project]\nname = "agent-dispatch-service"\nversion = "0.3.0"\n'
+        '[tool.uv.sources]\nagent-dispatch = { path = "../../apps/dispatch", editable = true }\n',
+        encoding="utf-8",
+    )
+
+    legacy = repo / "plugins/agent-legacy"
+    (legacy / "src/agent_legacy").mkdir(parents=True)
+    (legacy / "src/agent_legacy/__init__.py").write_text("LEGACY = True\n", encoding="utf-8")
+    (legacy / "pyproject.toml").write_text(
+        '[project]\nname = "agent-legacy"\nversion = "0.1.0"\n'
+        '[tool.uv.sources]\nagent-zdd = { path = "../../libs/zdd", editable = true }\n',
+        encoding="utf-8",
+    )
+
+    dest = tmp_path / "snapshot"
+    shutil.copytree(repo, dest)
+    log = mm.materialize(dest, canonical_root=repo)
+    assert not any(line.startswith("SKIP") for line in log), log
+    # apps/dispatch must be materialized ONCE (no duplicate "already exists" SKIP or double OK).
+    ok_app_zdd = [line for line in log if line.startswith("OK") and "apps" in line and "zdd" in line]
+    assert len(ok_app_zdd) == 1, log
+    assert (dest / "apps/dispatch/libs/zdd/src/zdd/__init__.py").is_file()
+    assert (dest / "services/dispatch/libs/dispatch/src/agent_dispatch/__init__.py").is_file()
+    assert (dest / "plugins/agent-legacy/libs/zdd/src/zdd/__init__.py").is_file()
+
+
+def test_materialize_main_handles_apps_services_and_legacy_plugins_together(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    # Shared lib
+    shared = repo / "libs/zdd"
+    (shared / "src/zdd").mkdir(parents=True)
+    (shared / "src/zdd/__init__.py").write_text("SHARED = True\n", encoding="utf-8")
+    (shared / "pyproject.toml").write_text('[project]\nname = "agent-zdd"\nversion = "0.1.0"\n', encoding="utf-8")
+
+    # New host app: apps/pull-requests
+    app_pr = repo / "apps/pull-requests"
+    (app_pr / "src/agent_pull_requests").mkdir(parents=True)
+    (app_pr / "src/agent_pull_requests/__init__.py").write_text("APP = True\n", encoding="utf-8")
+    (app_pr / "pyproject.toml").write_text(
+        '[project]\nname = "agent-pull-requests"\nversion = "0.2.0"\n'
+        '[tool.uv.sources]\nagent-zdd = { path = "../../libs/zdd", editable = true }\n',
+        encoding="utf-8",
+    )
+
+    # New service directory: services/pull-requests referencing apps/pull-requests
+    svc_pr = repo / "services/pull-requests"
+    (svc_pr / "src/agent_pull_requests_service").mkdir(parents=True)
+    (svc_pr / "src/agent_pull_requests_service/__init__.py").write_text("SVC = True\n", encoding="utf-8")
+    (svc_pr / "pyproject.toml").write_text(
+        '[project]\nname = "agent-pull-requests-service"\nversion = "0.2.0"\n'
+        '[tool.uv.sources]\nagent-pull-requests = { path = "../../apps/pull-requests", editable = true }\n',
+        encoding="utf-8",
+    )
+
+    # Legacy plugin: plugins/agent-legacy
+    legacy = repo / "plugins/agent-legacy"
+    (legacy / "src/agent_legacy").mkdir(parents=True)
+    (legacy / "src/agent_legacy/__init__.py").write_text("LEGACY = True\n", encoding="utf-8")
+    (legacy / "pyproject.toml").write_text(
+        '[project]\nname = "agent-legacy"\nversion = "0.1.0"\n'
+        '[tool.uv.sources]\nagent-zdd = { path = "../../libs/zdd", editable = true }\n',
+        encoding="utf-8",
+    )
+
+    dest = tmp_path / "snapshot"
+    shutil.copytree(repo, dest)
+    log = mm.materialize_uv_editable_refs(dest, canonical_root=repo)
+    assert log and not any(line.startswith("SKIP") for line in log), log
+
+    assert (dest / "apps/pull-requests/libs/zdd/src/zdd/__init__.py").read_text(encoding="utf-8") == "SHARED = True\n"
+    assert 'path = "libs/zdd"' in (dest / "apps/pull-requests/pyproject.toml").read_text(encoding="utf-8")
+    assert (dest / "services/pull-requests/libs/pull-requests/src/agent_pull_requests/__init__.py").is_file()
+    assert (dest / "services/pull-requests/libs/zdd/src/zdd/__init__.py").is_file()
+    assert 'path = "libs/pull-requests"' in (dest / "services/pull-requests/pyproject.toml").read_text(encoding="utf-8")
+    assert (dest / "plugins/agent-legacy/libs/zdd/src/zdd/__init__.py").is_file()
+
+    # Retired directory pointers are detected across apps/, services/, and plugins/.
+    for rel in (
+        "apps/pull-requests/libs/old/VENDOR_POINTER.json",
+        "services/pull-requests/libs/old/VENDOR_POINTER.json",
+        "plugins/agent-legacy/libs/old/VENDOR_POINTER.json",
+    ):
+        marker = dest / rel
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("{}", encoding="utf-8")
+    found_pointers = mm.find_retired_directory_pointers(dest)
+    assert len(found_pointers) == 3
+
+    # Dual-layout consumer lookup prefers apps/<domain> over legacy plugins/<name>.
+    assert uer.resolve_dual_layout_consumer(repo, "agent-pull-requests") == app_pr
+    assert uer.resolve_dual_layout_consumer(repo, "pull-requests") == app_pr
+    assert uer.resolve_dual_layout_consumer(repo, "agent-legacy") == legacy
+
+    # prepare_runtime_source._materialize also resolves apps/<domain> seamlessly.
+    prepared = tmp_path / "prepared-pr"
+    prs._materialize(repo, "agent-pull-requests", prepared)
+    assert (prepared / "libs/zdd/src/zdd/__init__.py").is_file()
+    assert 'path = "libs/zdd"' in (prepared / "pyproject.toml").read_text(encoding="utf-8")

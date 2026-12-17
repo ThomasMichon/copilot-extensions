@@ -120,6 +120,14 @@ def test_independent_driver_library_listener_cannot_escape_the_census(tmp_path: 
     assert any("host.py::serve::create_server" in problem for problem in GUARD.verify(tmp_path))
 
 
+def test_apps_owner_root_launch_site_is_discovered_by_census(tmp_path: Path) -> None:
+    fixture(tmp_path, "pass\n")
+    source = tmp_path / "apps/dispatch/src/agent_dispatch/worker.py"
+    source.parent.mkdir(parents=True)
+    source.write_text("import subprocess\ndef run(argv):\n    return subprocess.Popen(argv)\n", encoding="utf-8")
+    assert any("apps/dispatch/src/agent_dispatch/worker.py::run::Popen" in p for p in GUARD.verify(tmp_path))
+
+
 def test_ssh_source_start_is_resident_with_its_real_admitted_foreground(tmp_path: Path) -> None:
     root = Path(__file__).resolve().parents[1]
     census = json.loads((root / "tools/daemon-coverage.json").read_text())

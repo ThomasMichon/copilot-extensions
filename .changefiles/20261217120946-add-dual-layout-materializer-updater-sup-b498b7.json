@@ -1,0 +1,13 @@
+{
+  "comment": "Add dual-layout materializer/updater support and prose-only plugins CI guard",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "minor"
+    },
+    {
+      "plugin": "agent-worktrees",
+      "type": "minor"
+    }
+  ]
+}
