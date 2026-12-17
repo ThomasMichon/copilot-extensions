@@ -479,6 +479,35 @@ def predelete_blocker(checkout: str | Path) -> str | None:
     return None
 
 
+def remove_checkout_remainder(anchor: str | Path, worktree_path: str | Path, *, prune: bool) -> None:
+    """Finish removing a worktree directory after ``git worktree remove`` ran.
+
+    Assumes ``preservation_reason()`` already cleared before removal started;
+    checks ``preservation_hint()`` (``.effort-agenda``) on every attempt so a
+    partial ``git worktree remove`` that already deleted ``.git`` is never
+    permanently trapped as a missing-Git-root directory.
+    """
+    wt_dir = Path(worktree_path)
+    if not wt_dir.exists():
+        return
+    if reason := checkout_data.preservation_hint(wt_dir):
+        raise ValueError(reason)
+    for attempt in range(4):
+        if reason := checkout_data.preservation_hint(wt_dir):
+            raise ValueError(reason)
+        try:
+            remove_tree(wt_dir)
+        except OSError:
+            pass
+        if not wt_dir.exists():
+            break
+        time.sleep(0.25 * (attempt + 1))
+    if wt_dir.exists():
+        raise ValueError(f"Could not remove worktree directory: {wt_dir}")
+    if prune:
+        git_ops.git("-c", "core.fsmonitor=false", "worktree", "prune", cwd=anchor, check=False)
+
+
 def clear_readonly_and_retry(func: Callable[[str], object], path: str, _exc: object) -> None:
     """``shutil.rmtree`` error handler: clear read-only bits and retry Windows transient locks."""
     try:
