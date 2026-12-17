@@ -361,17 +361,30 @@ export async function activateBridgeExtension({
     { ready: metadataReady, prepare: () => refreshRegistrationMetadata(state, resolveCurrentMachine) },
   );
 
-  async function deregister() {
+  async function deregister(reason = "process_exit") {
     for (const entry of state.readinessTasks.values()) entry.controller.abort();
     // Every id this process registered, once no registration is left in flight
     // (a rename can leave the placeholder's row and the resumed one). An id
-    // folded into its successor is already gone; its DELETE is a no-op. Each
-    // carries this process's identity, so a row another process registered under
-    // the id meanwhile (between these DELETEs) is left alone by the bridge.
+    // folded into its successor is already gone; its shutdown/DELETE is a no-op.
+    // Each carries this process's identity, so a row another process registered
+    // under the id meanwhile is left alone by the bridge.
     const { pid, process_started_at: started } = processIdentity();
     const who = `pid=${encodeURIComponent(pid)}&process_started_at=${encodeURIComponent(started)}`;
     for (const id of await register.close()) {
-      await bridgeFetch("DELETE", `/api/v1/live-sessions/${encodeURIComponent(id)}?${who}`);
+      const encoded = encodeURIComponent(id);
+      const res = await fetchBridge(
+        "POST",
+        `/api/v1/live-sessions/${encoded}/shutdown`,
+        {
+          pid,
+          process_started_at: started,
+          reason,
+          source: "extension",
+        },
+      ).catch(() => null);
+      if (!res || res.status === 404 || res.status === 405) {
+        await bridgeFetch("DELETE", `/api/v1/live-sessions/${encoded}?${who}`);
+      }
     }
   }
 
@@ -672,6 +685,12 @@ export async function activateBridgeExtension({
       // translates) -- so the hot-potato rule holds. Bounded overflow sheds
       // ordinary representation before root-input receipt evidence.
       const type = event?.type;
+      if (type === "session.shutdown" && !isSubAgentEvent(event)) {
+        // Immediate off-loop shutdown notification so bridge/hub/UI drop the
+        // live session without waiting for heartbeat expiry.
+        setTimeout(() => { shutdown("session_shutdown"); }, 0);
+        return;
+      }
       if (type && REPRESENT_TYPES.has(type)) {
         // Redelivery dedup (load-bearing): the CLI runtime delivers each
         // session.event to this handler once per live-session subscription it
@@ -763,8 +782,11 @@ export async function activateBridgeExtension({
     extLog(`init error (degrading, session unaffected): ${e.message}`);
   }
 
-  // --- Best-effort deregister on exit (staleness reaping is the real backstop) ---
-  function shutdown() {
+  // --- Best-effort immediate shutdown notify on exit (staleness reaping is backstop) ---
+  let shutdownStarted = false;
+  function shutdown(reason = "process_exit") {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
     try {
       state.closing = true;
       shutdownController?.abort();
@@ -786,16 +808,17 @@ export async function activateBridgeExtension({
         state.inboxPoll = null;
       }
       // One best-effort final drain so the tail's last events aren't lost, then
-      // deregister (staleness reaping is the real backstop for either failing).
+      // explicit shutdown/deregister (staleness reaping is the secondary backstop).
       flushEvents().catch(() => {});
-      deregister().catch(() => {});
+      deregister(reason).catch(() => {});
     } catch {
       /* ignore */
     }
   }
-  process.once("SIGINT", shutdown);
-  process.once("SIGTERM", shutdown);
-  process.once("beforeExit", shutdown);
+  process.once("SIGINT", () => shutdown("sigint"));
+  process.once("SIGTERM", () => shutdown("sigterm"));
+  process.once("SIGHUP", () => shutdown("sighup"));
+  process.once("beforeExit", () => shutdown("before_exit"));
 
   // Announce once per session, not once per extension-host start (announce.mjs).
   if (firstLoadThisSession(state.sessionId)) {

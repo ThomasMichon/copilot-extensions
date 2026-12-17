@@ -1,0 +1,135 @@
+"""Tests for immediate live-session shutdown signaling and federation notification (Slice 1.4)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from agent_bridge.app import create_app
+from agent_bridge.federation_config import build_federation_auth_headers
+from agent_bridge.models import ServiceConfig
+
+
+def test_shutdown_live_session_emits_session_ended_notifies_federation_and_guards_pid(
+    tmp_path: Any,
+) -> None:
+    token = "test-shutdown-tok"
+    headers = build_federation_auth_headers(token)
+    cfg = ServiceConfig(db_path=str(tmp_path / "bridge.db"))
+    app = create_app(config=cfg, token=token)
+
+    notified: list[dict[str, Any]] = []
+
+    class _FakeSpoke:
+        def notify_live_session_ended(self, session_id: str, **kwargs: Any) -> None:
+            notified.append({"session_id": session_id, **kwargs})
+
+    with TestClient(app) as client:
+        app.state.federation_spoke = _FakeSpoke()
+        reg = client.post(
+            "/api/v1/live-sessions",
+            headers=headers,
+            json={
+                "session_id": "live-s1",
+                "worktree_id": "wt-instant",
+                "machine": "host-a",
+                "pid": 4242,
+                "process_started_at": 1700000000.0,
+            },
+        )
+        assert reg.status_code == 200
+
+        # Ensure live event log exists before shutdown
+        log = app.state.live_event_store.get_or_create("live-s1", worktree_id="wt-instant")
+        log.append("user_message", {"content": "hi"})
+
+        # Wrong PID must NOT terminate the live session or notify federation
+        wrong = client.post(
+            "/api/v1/live-sessions/live-s1/shutdown",
+            headers=headers,
+            json={"pid": 9999, "process_started_at": 1700000000.0, "reason": "stale"},
+        )
+        assert wrong.status_code == 200
+        assert wrong.json()["ended"] is False
+        assert notified == []
+        assert client.get("/api/v1/live-sessions/live-s1", headers=headers).status_code == 200
+
+        # Matching PID terminates immediately, appends terminal session_ended, and notifies spoke
+        ok = client.post(
+            "/api/v1/live-sessions/live-s1/shutdown",
+            headers=headers,
+            json={
+                "pid": 4242,
+                "process_started_at": 1700000000.0,
+                "reason": "session_shutdown",
+                "exit_code": 0,
+                "source": "extension",
+            },
+        )
+        assert ok.status_code == 200
+        assert ok.json() == {"ok": True, "session_id": "live-s1", "ended": True}
+        assert client.get("/api/v1/live-sessions/live-s1", headers=headers).status_code == 404
+        events = log.get_events(after=0)
+        assert events[-1].event == "session_ended"
+        assert events[-1].data["reason"] == "session_shutdown"
+        assert events[-1].data["exit_code"] == 0
+        assert len(notified) == 1
+        assert notified[0]["session_id"] == "live-s1"
+        assert notified[0]["worktree_id"] == "wt-instant"
+        assert notified[0]["seq"] == events[-1].id
+
+        # Duplicate/idempotent shutdown is a safe no-op
+        dup = client.post(
+            "/api/v1/live-sessions/live-s1/shutdown",
+            headers=headers,
+            json={"reason": "duplicate"},
+        )
+        assert dup.status_code == 200
+        assert dup.json()["ended"] is False
+        assert len(notified) == 1
+
+
+def test_shutdown_live_session_by_worktree_handle_from_pane_lifecycle(tmp_path: Any) -> None:
+    token = "test-pane-tok"
+    headers = build_federation_auth_headers(token)
+    cfg = ServiceConfig(db_path=str(tmp_path / "bridge.db"))
+    app = create_app(config=cfg, token=token)
+
+    notified: list[dict[str, Any]] = []
+
+    class _FakeSpoke:
+        def notify_live_session_ended(self, session_id: str, **kwargs: Any) -> None:
+            notified.append({"session_id": session_id, **kwargs})
+
+    with TestClient(app) as client:
+        app.state.federation_spoke = _FakeSpoke()
+        reg = client.post(
+            "/api/v1/live-sessions",
+            headers=headers,
+            json={
+                "session_id": "live-pane-1",
+                "worktree_id": "wt-pane-9",
+                "machine": "host-a",
+                "pid": 5151,
+                "process_started_at": 1700000100.0,
+            },
+        )
+        assert reg.status_code == 200
+
+        resp = client.post(
+            "/api/v1/live-sessions/wt-pane-9/shutdown",
+            headers=headers,
+            json={
+                "worktree_id": "wt-pane-9",
+                "exit_code": 130,
+                "reason": "pane_exited",
+                "source": "pane_lifecycle",
+            },
+        )
+        assert resp.status_code == 200
+        assert resp.json() == {"ok": True, "session_id": "live-pane-1", "ended": True}
+        assert len(notified) == 1
+        assert notified[0]["session_id"] == "live-pane-1"
+        assert notified[0]["exit_code"] == 130
+        assert notified[0]["source"] == "pane_lifecycle"

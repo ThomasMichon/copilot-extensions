@@ -72,6 +72,7 @@ from ..result_snapshot import (
 )
 from .sessions import _sse_event_stream
 from .live_message_receipts import router as receipt_router
+from .live_session_shutdown import finish_live_session, router as shutdown_router
 from .live_result_target import LiveResultTarget, resolve_registration_target
 from .pending_queue import router as pending_queue_router
 from . import live_startup_controls
@@ -85,6 +86,7 @@ if TYPE_CHECKING:
 
 router = APIRouter(prefix="/api/v1/live-sessions", tags=["live-sessions"])
 router.include_router(receipt_router)
+router.include_router(shutdown_router)
 router.include_router(pending_queue_router, prefix="")
 
 
@@ -547,26 +549,15 @@ async def deregister_live_session(
     pid: int | None = Query(default=None),
     process_started_at: float | None = Query(default=None),
 ) -> dict[str, Any]:
-    """Deregister a live interactive CLI session (best-effort on session exit).
-
-    Deleting an unknown session_id is a no-op (idempotent), so a duplicate or
-    late deregister never errors. Also drops any represented event log so the
-    live tail's memory is reclaimed when the session goes away. An extension
-    passes its own ``pid``/``process_started_at``: a row another process has
-    since registered under the id is then left alone.
-    """
-    _require_finite_start(process_started_at)
-    db = _db(request)
-    # Only the call that deletes the exact registration drops the represented
-    # log: a late DELETE through a retired id (or one that lost a race with a
-    # rollover) deletes nothing and must not drop the live successor's log.
-    deleted = db.deregister_live_session(
-        session_id, pid=pid, process_started_at=process_started_at)
-    store = getattr(request.app.state, "live_event_store", None)
-    if store is not None and deleted:
-        for sid in store.ids_of(session_id) or [session_id]:
-            store.drop(sid)
-    return {"ok": True, "session_id": session_id}
+    """Deregister a live interactive CLI session (best-effort on session exit)."""
+    return finish_live_session(
+        request,
+        session_id,
+        pid=pid,
+        process_started_at=process_started_at,
+        reason="deregister",
+        source="extension",
+    )
 
 
 @router.post("/{session_id}/events", response_model=IngestLiveEventsResult, response_model_exclude_none=True)

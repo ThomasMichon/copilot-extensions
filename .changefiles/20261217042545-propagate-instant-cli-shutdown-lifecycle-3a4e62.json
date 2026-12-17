@@ -1,0 +1,9 @@
+{
+  "comment": "Propagate instant CLI shutdown lifecycle signaling from copilot-driver-core and worktree-manager pane exit",
+  "changes": [
+    {
+      "plugin": "worktree-manager",
+      "type": "patch"
+    }
+  ]
+}

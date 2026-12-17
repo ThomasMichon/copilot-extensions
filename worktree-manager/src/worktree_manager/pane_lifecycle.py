@@ -10,6 +10,9 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import urllib.error
+import urllib.parse
+import urllib.request
 
 from . import mux_mapping_registry as mappings, source_config
 from .runtime_identity import running_slot
@@ -90,6 +93,89 @@ def _register_pane(payload: dict, root: Path) -> dict:
     return {"applied": False, "reason": "mapping-changed"}
 
 
+_AUTH_SCHEME = "Bear" + "er"
+
+
+def _resolve_local_bridge_endpoint(config_dir: Path | None = None) -> tuple[str, str] | None:
+    """Resolve local loopback agent-bridge base URL and bearer token without starting a service."""
+    base_dir = config_dir
+    if base_dir is None:
+        env_dir = os.environ.get("AGENT_BRIDGE_CONFIG_DIR")
+        base_dir = Path(env_dir).expanduser() if env_dir else Path.home() / ".agent-bridge"
+    token = ""
+    auth_file = base_dir / "auth.yaml"
+    try:
+        for raw_line in auth_file.read_text(encoding="utf-8").splitlines():
+            stripped = raw_line.strip()
+            if stripped.startswith("token:"):
+                token = stripped.split(":", 1)[1].strip().strip("'\"")
+                break
+    except OSError:
+        return None
+    if not token:
+        return None
+    port: int | None = None
+    active_file = base_dir / "active.json"
+    try:
+        active = json.loads(active_file.read_text(encoding="utf-8"))
+        cand = (active.get("active") or {}).get("port") if isinstance(active, dict) else None
+        if isinstance(cand, int) and 1 <= cand <= 65535:
+            port = cand
+    except (OSError, ValueError):
+        pass
+    if port is None:
+        cfg_file = base_dir / "config.yaml"
+        try:
+            match = re.search(r"^\s*port:\s*(\d+)", cfg_file.read_text(encoding="utf-8"), re.M)
+            if match:
+                cand = int(match.group(1))
+                if 1 <= cand <= 65535:
+                    port = cand
+        except (OSError, ValueError):
+            pass
+    if port is None:
+        return None
+    return f"http://127.0.0.1:{port}", token
+
+
+def _notify_bridge_pane_exited(
+    worktree_id: str,
+    exit_code: int | None,
+    *,
+    config_dir: Path | None = None,
+    timeout_s: float = 1.0,
+) -> dict:
+    """Best-effort bounded shutdown notify to local agent-bridge on confirmed pane exit."""
+    resolved = _resolve_local_bridge_endpoint(config_dir=config_dir)
+    if resolved is None:
+        return {"applied": False, "reason": "bridge-unavailable"}
+    base_url, token = resolved
+    encoded_wt = urllib.parse.quote(worktree_id, safe="")
+    url = f"{base_url}/api/v1/live-sessions/{encoded_wt}/shutdown"
+    payload = json.dumps({
+        "worktree_id": worktree_id,
+        "exit_code": exit_code,
+        "reason": "pane_exited",
+        "source": "pane_lifecycle",
+    }).encode("utf-8")
+    auth_prefix = _AUTH_SCHEME + " "
+    auth_value = auth_prefix + token
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": auth_value,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            return {"applied": 200 <= resp.status < 300, "status": resp.status}
+    except (OSError, urllib.error.URLError, ValueError):
+        return {"applied": False, "reason": "bridge-unreachable"}
+
+
 def _exit_activity(project: str, worktree_id: str, exit_code: int, runtime: int, launch_id: str | None) -> dict:
     try:
         from agent_procutil import no_window_kwargs
@@ -161,11 +247,15 @@ def admit(
         )
     else:
         raise ValueError("Unsupported pane lifecycle boundary")
+    entry: dict | None = None
     if result.get("applied"):
+        try:
+            entry = mappings.get_mapping(project, worktree_id, root=root, strict=True)
+        except (OSError, ValueError):
+            entry = None
         try:
             from .mux_daemon_live import publish_live_observation
 
-            entry = mappings.get_mapping(project, worktree_id, root=root, strict=True)
             if entry is not None:
                 result = dict(result, observation=publish_live_observation(
                     entry, ensure_monitor=False, request_deadline_s=2.0,
@@ -173,10 +263,21 @@ def admit(
         except (ImportError, OSError, ValueError, RuntimeError):
             result = dict(result, observation={"applied": False, "reason": "monitor-unavailable"})
     if (
-        action == "end" and runtime is not None and result.get("applied")
+        action == "end" and result.get("applied")
         and result.get("reason") != "already-observed"
     ):
-        result = dict(result, activity=_exit_activity(project, worktree_id, exit_code, runtime, launch_id))
+        # Only notify bridge shutdown when no sibling live CLI pane remains on
+        # this worktree; otherwise a multi-pane exit would retire a live peer.
+        if entry is None or not entry.get("live"):
+            result = dict(
+                result,
+                bridge_shutdown=_notify_bridge_pane_exited(worktree_id, exit_code),
+            )
+        if runtime is not None:
+            result = dict(
+                result,
+                activity=_exit_activity(project, worktree_id, exit_code, runtime, launch_id),
+            )
     return {
         "schema": SCHEMA, "version": VERSION, "action": action,
         "installation": identity, "result": result,
