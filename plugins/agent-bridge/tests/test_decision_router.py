@@ -745,3 +745,159 @@ async def test_close_decision_runtime_closes_serving_target(tmp_path: Path) -> N
     outer._serving_target = inner  # type: ignore[attr-defined]
     await decisions_route.close_decision_runtime(outer)
     assert closed == ["client"]
+
+
+def test_nested_subagent_events_excluded_and_precedence_and_conservative_completeness() -> None:
+    # 1. Nested subagent messages must not contaminate root conversation excerpts
+    ev = EventLog()
+    ev.append("user_message", {"content": "Root prompt"})
+    ev.append("agent_message", {"text": "Root answer?"})
+    ev.append("agent_message", {"text": "Nested subagent noise", "agent_id": "sub-1"})
+    ev.append("user_message", {"content": "Nested prompt", "parent_tool_call_id": "tc-1"})
+    u, a, _ = extract_turn_excerpts_from_log(ev)
+    assert u == "Root prompt"
+    assert a == "Root answer?"
+
+    # 2. Unobserved app with no cache/hub must report unavailable & incomplete
+    empty_app = FastAPI()
+    empty_snap = FleetSnapshotProvider().build_from_app(empty_app)
+    assert empty_snap.inventory_freshness == "unavailable"
+    assert empty_snap.inventory_complete is False
+
+    # 3. Stale federated spoke is NEVER masked by a fresh local cache; warm_if_stale is called
+    warmed: list[bool] = []
+    app = FastAPI()
+    app.state.federation_store = SimpleNamespace(
+        list_spokes=lambda: [{"spoke_id": "spoke-b", "status": "disconnected"}],
+        list_worktrees=lambda: [],
+    )
+    app.state.worktree_discovery_cache = SimpleNamespace(
+        _cache={},
+        _refresh=SimpleNamespace(last_completed_at=time.time()),
+        warm_if_stale=lambda: warmed.append(True),
+    )
+
+    # Newest managed session wins over older session for same worktree
+    now = time.time()
+    newer_log = EventLog()
+    newer_log.append("agent_message", {"text": "Newer question?"})
+    older_log = EventLog()
+    older_log.append("agent_message", {"text": "Stale question?"})
+    older_log._events[-1].timestamp = now - 3600.0
+    app.state.session_manager = SimpleNamespace(
+        list_sessions=lambda: [
+            SimpleNamespace(
+                session_id="s-new",
+                target=SimpleNamespace(worktree_id="wt-same-1111", host="h1"),
+                status=SimpleNamespace(value="idle"),
+                event_log=newer_log,
+            ),
+            SimpleNamespace(
+                session_id="s-old",
+                target=SimpleNamespace(worktree_id="wt-same-1111", host="h1"),
+                status=SimpleNamespace(value="idle"),
+                event_log=older_log,
+            ),
+        ]
+    )
+
+    # Newest live registration by (registered_at, updated_at) wins over predecessor
+    pred_log = EventLog()
+    pred_log.append("agent_message", {"text": "Predecessor message"})
+    succ_log = EventLog()
+    succ_log.append("agent_message", {"text": "Successor message"})
+    app.state.live_event_store = {"sid-pred": pred_log, "sid-succ": succ_log}
+    app.state.db = SimpleNamespace(
+        list_fresh_live_sessions=lambda now=0: [
+            {
+                "session_id": "sid-succ",
+                "worktree_id": "wt-live-2222",
+                "registered_at": 200.0,
+                "updated_at": 210.0,
+                "turn_state": "running",
+            },
+            {
+                "session_id": "sid-pred",
+                "worktree_id": "wt-live-2222",
+                "registered_at": 100.0,
+                "updated_at": 250.0,
+                "turn_state": "idle",
+            },
+        ]
+    )
+
+    snap = FleetSnapshotProvider().build_from_app(app, now=now)
+    assert warmed == [True]
+    assert snap.inventory_complete is False
+    assert snap.inventory_freshness == "stale"
+    by_id = {ag.worktree_id: ag for ag in snap.agents}
+    assert by_id["wt-same-1111"].last_assistant_message == "Newer question?"
+    assert by_id["wt-live-2222"].last_assistant_message == "Successor message"
+    assert by_id["wt-live-2222"].state == "running"
+
+
+@pytest.mark.asyncio
+async def test_wave2_finalist_truncation_blocks_auto_spawn_and_rpc_deadline_expires(
+    tmp_path: Path,
+) -> None:
+    # 1. Wave 2 finalist-cap truncation blocks auto-spawn when buckets exceed cap
+    snap = _make_snapshot(50)
+    cfg = DecisionRouterConfig(shadow_log_path="", wave2_max_finalists=6)
+
+    def handler(call: dict[str, Any]) -> dict[str, Any]:
+        qnames = [q["name"] for q in call["questions"]]
+        if any(n.startswith("bucket_") for n in qnames):
+            b_ans = [
+                {"name": n, "kind": "boolean", "probability": 0.6}
+                for n in qnames
+                if n.startswith("bucket_")
+            ]
+            return {
+                "model": "microsoft-decision-1-1",
+                "answers": [
+                    _choice_ans("ask_type", [("spawn-new-agent", 0.90), ("steward-direct", 0.10)]),
+                    _choice_ans(
+                        "omnibox_outcome", [("create-worktree", 0.90), ("steward-answer", 0.10)]
+                    ),
+                    *_clean_safety_answers(),
+                    *b_ans,
+                ],
+            }
+        return {
+            "model": "microsoft-decision-1-1",
+            "answers": [{"name": n, "kind": "boolean", "probability": 0.02} for n in qnames],
+        }
+
+    dec = await PromptRouter(FakeAsker(handler), cfg).route("Something new", snap)
+    assert dec.action == "steward-direct"
+    assert any(r.startswith("wave2_finalists_truncated:") for r in dec.gate_reasons)
+
+    # 2. Endless notifications + >64 KiB stderr line must still expire at deadline
+    noisy = tmp_path / "noisy_rpc.py"
+    noisy.write_text(
+        """
+import json, sys, time
+sys.stderr.write(("X" * 80000) + "\\n")
+sys.stderr.flush()
+while True:
+    body = json.dumps({"jsonrpc": "2.0", "method": "notify", "params": {}}).encode("utf-8")
+    sys.stdout.buffer.write(f"Content-Length: {len(body)}\\r\\n\\r\\n".encode("ascii") + body)
+    sys.stdout.buffer.flush()
+    time.sleep(0.02)
+""",
+        encoding="utf-8",
+    )
+    client = PersistentDecisionClient(
+        DecisionRouterConfig(
+            copilot_command=[sys.executable, str(noisy)],
+            rpc_timeout_s=0.35,
+            max_retries=0,
+        )
+    )
+    t0 = time.monotonic()
+    with pytest.raises(DecisionRpcError) as exc_info:
+        await client.call_rpc("models.list", {}, timeout_s=0.35)
+    assert exc_info.value.kind == "timeout"
+    assert (time.monotonic() - t0) < 2.0
+    assert not client.running
+    await client.close()

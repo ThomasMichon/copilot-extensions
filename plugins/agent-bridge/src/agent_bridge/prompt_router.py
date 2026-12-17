@@ -637,23 +637,19 @@ class PromptRouter:
             )
 
         # Wave 2: pins first, then top 1-2 buckets, hard-capped to wave2_max_finalists.
-        finalists: list[WorktreeSnapshotItem] = []
+        all_selected: list[WorktreeSnapshotItem] = []
         seen_ids: set[str] = set()
         for ag in pinned:
-            if (
-                ag.worktree_id not in seen_ids
-                and len(finalists) < self._config.wave2_max_finalists
-            ):
+            if ag.worktree_id not in seen_ids:
                 seen_ids.add(ag.worktree_id)
-                finalists.append(ag)
+                all_selected.append(ag)
         for bname in passing_buckets:
             for ag in buckets[bname]:
-                if (
-                    ag.worktree_id not in seen_ids
-                    and len(finalists) < self._config.wave2_max_finalists
-                ):
+                if ag.worktree_id not in seen_ids:
                     seen_ids.add(ag.worktree_id)
-                    finalists.append(ag)
+                    all_selected.append(ag)
+        finalists = all_selected[: self._config.wave2_max_finalists]
+        finalists_truncated = len(all_selected) > len(finalists)
 
         w2_questions = [
             {
@@ -683,7 +679,7 @@ class PromptRouter:
         )
         w2_ans = {str(a["name"]): a for a in w2_res.get("answers", [])}
         candidates, w2_ref = self._rank_boolean_candidates(w2_ans, finalists)
-        return self._build_from_boolean_candidates(
+        decision = self._build_from_boolean_candidates(
             ans=w1_ans,
             candidates=candidates,
             any_ref=w2_ref,
@@ -691,6 +687,27 @@ class PromptRouter:
             tier="tier3-2wave-tournament",
             waves=2,
         )
+        if finalists_truncated and decision.action in (
+            "spawn-new",
+            "queue-task",
+            "route-existing",
+        ):
+            pinned_ids = {a.worktree_id for a in pinned}
+            if (
+                decision.action != "route-existing"
+                or decision.target_worktree_id not in pinned_ids
+            ):
+                decision.gate_reasons.append(
+                    f"wave2_finalists_truncated:{len(all_selected)}>{len(finalists)}"
+                )
+                decision.related_worktree_id = (
+                    decision.target_worktree_id or decision.related_worktree_id
+                )
+                decision.target_worktree_id = None
+                decision.target_short_id = None
+                decision.action = "steward-direct"
+                decision.omnibox_outcome = "steward-answer"
+        return decision
 
     def _rank_boolean_candidates(
         self,

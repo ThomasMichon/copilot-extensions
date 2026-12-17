@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import time
 from collections import deque
 from typing import Any
@@ -13,6 +14,7 @@ from typing import Any
 from agent_procutil import no_window_kwargs
 
 from .decision_config import DecisionRouterConfig
+from .transport import _wrap_batch_for_windows
 
 log = logging.getLogger("agent-bridge")
 
@@ -76,7 +78,8 @@ class PersistentDecisionClient:
         if self._proc is not None and self._proc.returncode is None:
             return self._proc
         await self._cleanup_process_locked()
-        cmd = self._config.copilot_command
+        env = dict(os.environ)
+        cmd = _wrap_batch_for_windows(list(self._config.copilot_command), env)
         try:
             proc = await asyncio.create_subprocess_exec(
                 cmd[0],
@@ -84,6 +87,7 @@ class PersistentDecisionClient:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=env,
                 **no_window_kwargs(),
             )
         except OSError as exc:
@@ -101,14 +105,25 @@ class PersistentDecisionClient:
         return proc
 
     async def _drain_stderr(self, stream: asyncio.StreamReader) -> None:
+        """Continuously drain stderr in bounded chunks so long lines never stall the pipe."""
+        carry = ""
         try:
             while True:
-                line = await stream.readline()
-                if not line:
+                chunk = await stream.read(4096)
+                if not chunk:
+                    if carry.strip():
+                        self._stderr_tail.append(carry.strip()[:400])
                     break
-                text = line.decode("utf-8", errors="replace").rstrip()
-                if text:
-                    self._stderr_tail.append(text[:400])
+                text = carry + chunk.decode("utf-8", errors="replace")
+                lines = text.splitlines()
+                if text.endswith(("\n", "\r")):
+                    carry = ""
+                else:
+                    carry = lines.pop()[-400:] if lines else text[-400:]
+                for line in lines:
+                    stripped = line.strip()
+                    if stripped:
+                        self._stderr_tail.append(stripped[:400])
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -144,12 +159,15 @@ class PersistentDecisionClient:
         self,
         stdout: asyncio.StreamReader,
         *,
-        timeout_s: float,
+        deadline: float,
     ) -> dict[str, Any]:
         headers: dict[str, str] = {}
-        deadline = time.monotonic() + timeout_s
         while True:
-            remaining = max(0.05, deadline - time.monotonic())
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise DecisionRpcError(
+                    "Decision RPC timed out waiting for headers", kind="timeout"
+                )
             try:
                 line = await asyncio.wait_for(stdout.readline(), timeout=remaining)
             except (asyncio.TimeoutError, TimeoutError) as exc:
@@ -174,7 +192,9 @@ class PersistentDecisionClient:
                 "Malformed Content-Length from decision server", kind="upstreamProtocol"
             )
         length = int(raw_len)
-        remaining = max(0.05, deadline - time.monotonic())
+        remaining = deadline - time.monotonic()
+        if remaining <= 0.0:
+            raise DecisionRpcError("Decision RPC timed out reading body", kind="timeout")
         try:
             body = await asyncio.wait_for(stdout.readexactly(length), timeout=remaining)
         except (asyncio.TimeoutError, TimeoutError) as exc:
@@ -223,8 +243,12 @@ class PersistentDecisionClient:
         deadline = time.monotonic() + timeout_s
         try:
             while True:
-                remaining = max(0.05, deadline - time.monotonic())
-                msg = await self._read_frame_locked(proc.stdout, timeout_s=remaining)
+                if time.monotonic() >= deadline:
+                    raise DecisionRpcError(
+                        "Decision RPC timed out waiting for matching response",
+                        kind="timeout",
+                    )
+                msg = await self._read_frame_locked(proc.stdout, deadline=deadline)
                 if msg.get("id") != req_id:
                     continue
                 if "error" in msg:

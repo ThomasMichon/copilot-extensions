@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
-from .events import EventLog
+from .events import EventLog, is_nested_event_data
 
 if TYPE_CHECKING:
     from fastapi import FastAPI
@@ -199,23 +199,25 @@ def extract_turn_excerpts_from_log(
     *,
     now: float | None = None,
 ) -> tuple[str, str, float | None]:
-    """Scan an EventLog tail for (last_user_prompt, last_assistant_message, age_s).
+    """Scan a bounded EventLog tail for (last_user_prompt, last_assistant_message, age_s).
 
-    Assembles consecutive assistant chunks (`agent_message` / `assistant_message`)
-    from the most recent assistant turn so closing questions survive truncation.
+    Uses ``EventLog.snapshot_window(after=None, limit=120)`` to avoid copying
+    full history, ignores nested sub-agent events via ``is_nested_event_data``,
+    and assembles consecutive assistant chunks from the latest root turn.
     """
     current = now if now is not None else time.time()
-    events = event_log.get_events(after=0)
-    tail = events[-120:]
+    _, _, tail = event_log.snapshot_window(after=None, limit=120)
     last_user = ""
     assistant_chunks: list[str] = []
     collecting_assistant = True
     last_ts: float | None = None
 
     for evt in reversed(tail):
+        data = evt.data if isinstance(evt.data, dict) else {}
+        if is_nested_event_data(data):
+            continue
         if last_ts is None and evt.timestamp:
             last_ts = float(evt.timestamp)
-        data = evt.data if isinstance(evt.data, dict) else {}
         if evt.event in _ASSISTANT_EVENTS:
             if collecting_assistant:
                 text = data.get("text") or data.get("content") or data.get("message")
@@ -333,8 +335,8 @@ class FleetSnapshotProvider:
         items_by_id: dict[str, WorktreeSnapshotItem] = {}
         spoke_health: dict[str, str] = {}
         source = "agent-bridge-local"
-        inventory_freshness = "fresh"
-        inventory_complete = True
+        source_freshness: list[str] = []
+        source_complete: list[bool] = []
         snapshot_age = 0.0
 
         # 1. Optional federated hub store (when running in hub mode)
@@ -345,15 +347,28 @@ class FleetSnapshotProvider:
                 sid = str(spoke.get("spoke_id") or "")
                 if sid:
                     spoke_health[sid] = str(spoke.get("status") or "unknown")
-            if spoke_health and any(st != "connected" for st in spoke_health.values()):
-                inventory_complete = False
+            hub_complete = bool(spoke_health) and all(
+                st == "connected" for st in spoke_health.values()
+            )
+            source_complete.append(hub_complete)
+            source_freshness.append("fresh" if hub_complete else "stale")
             if hasattr(hub_store, "list_worktrees"):
                 for raw_wt in hub_store.list_worktrees():
                     self._merge_worktree_dict(items_by_id, raw_wt)
 
-        # 2. Local cached worktree discovery (zero network crawl on request path)
+        # 2. Local cached worktree discovery (non-blocking warm + conservative metadata)
         wt_cache = getattr(app.state, "worktree_discovery_cache", None)
+        resolver = getattr(app.state, "resolver", None)
+        if getattr(resolver, "repository_inventory_unavailable", False):
+            source_complete.append(False)
+            source_freshness.append("unavailable")
         if wt_cache is not None:
+            warm_fn = getattr(wt_cache, "warm_if_stale", None)
+            if callable(warm_fn):
+                try:
+                    warm_fn()
+                except Exception:
+                    log.debug("Background worktree warm skipped", exc_info=True)
             raw_cache = getattr(wt_cache, "_cache", None)
             if isinstance(raw_cache, dict):
                 for entries in raw_cache.values():
@@ -369,8 +384,10 @@ class FleetSnapshotProvider:
             if callable(meta_fn):
                 meta = meta_fn(max_age=max_age_s)
                 if isinstance(meta, dict):
-                    inventory_freshness = str(meta.get("freshness") or "unknown")
-                    inventory_complete = str(meta.get("completeness") or "unknown") == "complete"
+                    local_fresh = str(meta.get("freshness") or "unknown")
+                    local_complete = str(meta.get("completeness") or "unknown") == "complete"
+                    source_freshness.append(local_fresh)
+                    source_complete.append(local_complete)
                     ages = [
                         float(src_info["age_seconds"])
                         for src_info in (meta.get("sources") or {}).values()
@@ -378,19 +395,33 @@ class FleetSnapshotProvider:
                         and isinstance(src_info.get("age_seconds"), (int, float))
                     ]
                     if ages:
-                        snapshot_age = max(ages)
-                    elif inventory_freshness != "fresh":
-                        snapshot_age = max_age_s + 1.0
+                        snapshot_age = max(snapshot_age, max(ages))
+                    elif local_fresh != "fresh":
+                        snapshot_age = max(snapshot_age, max_age_s + 1.0)
             else:
-                # Unknown refresh interface: fail closed unless explicitly fresh.
                 last_done = getattr(refresh, "last_completed_at", None)
                 if isinstance(last_done, (int, float)) and last_done > 0:
-                    snapshot_age = max(0.0, current - float(last_done))
+                    local_age = max(0.0, current - float(last_done))
+                    snapshot_age = max(snapshot_age, local_age)
+                    source_freshness.append("fresh" if local_age <= max_age_s else "stale")
+                    source_complete.append(local_age <= max_age_s)
                 else:
-                    inventory_freshness = "unknown"
-                    inventory_complete = False
+                    source_freshness.append("unknown")
+                    source_complete.append(False)
 
-        # 3. Enrich with managed ACP sessions & live represented EventLog tails
+        # Fail closed when no inventory source exists or any source is incomplete/stale.
+        fresh_rank = {"unavailable": 3, "unknown": 2, "stale": 1, "fresh": 0}
+        if not source_freshness:
+            inventory_freshness = "unavailable"
+            inventory_complete = False
+        else:
+            inventory_freshness = max(
+                source_freshness,
+                key=lambda f: fresh_rank.get(f, 2),
+            )
+            inventory_complete = all(source_complete)
+
+        # 3. Enrich with managed ACP sessions (keep newest conversation per worktree)
         session_mgr = getattr(app.state, "session_manager", None)
         if session_mgr is not None and hasattr(session_mgr, "list_sessions"):
             for sess in session_mgr.list_sessions():
@@ -415,13 +446,9 @@ class FleetSnapshotProvider:
                         ev_log = get_log(getattr(sess, "session_id", ""))
                 if isinstance(ev_log, EventLog):
                     u, a, age = extract_turn_excerpts_from_log(ev_log, now=current)
-                    if u:
-                        item.last_user_prompt = u
-                    if a:
-                        item.last_assistant_message = a
-                    if age is not None:
-                        item.last_turn_age_s = age
+                    self._apply_newer_excerpts(item, u, a, age)
 
+        # Select one authoritative live registration per worktree by (registered_at, updated_at)
         live_store = getattr(app.state, "live_event_store", None)
         db = getattr(app.state, "db", None)
         if db is not None and hasattr(db, "list_fresh_live_sessions"):
@@ -429,24 +456,45 @@ class FleetSnapshotProvider:
                 live_rows = db.list_fresh_live_sessions(now=current)
             except Exception:
                 live_rows = []
+            best_live_by_wt: dict[str, tuple[tuple[float, float], Any]] = {}
             for row in live_rows:
                 wid = (
                     row.get("worktree_id")
                     if isinstance(row, dict)
                     else getattr(row, "worktree_id", None)
                 )
+                if not wid:
+                    continue
+                reg_raw = (
+                    row.get("registered_at")
+                    if isinstance(row, dict)
+                    else getattr(row, "registered_at", 0.0)
+                )
+                upd_raw = (
+                    row.get("updated_at")
+                    if isinstance(row, dict)
+                    else getattr(row, "updated_at", 0.0)
+                )
+                order_key = (
+                    float(reg_raw) if isinstance(reg_raw, (int, float)) else 0.0,
+                    float(upd_raw) if isinstance(upd_raw, (int, float)) else 0.0,
+                )
+                wid_str = str(wid)
+                prev = best_live_by_wt.get(wid_str)
+                if prev is None or order_key > prev[0]:
+                    best_live_by_wt[wid_str] = (order_key, row)
+
+            for wid_str, (_, row) in best_live_by_wt.items():
                 live_sid = (
                     row.get("session_id")
                     if isinstance(row, dict)
                     else getattr(row, "session_id", None)
                 )
-                if not wid:
-                    continue
                 machine_raw = (
                     row.get("machine") if isinstance(row, dict) else getattr(row, "machine", "")
                 )
                 machine_str = str(machine_raw) if machine_raw is not None else ""
-                item = self._ensure_item(items_by_id, str(wid), machine=machine_str or "local")
+                item = self._ensure_item(items_by_id, wid_str, machine=machine_str or "local")
                 turn_state = (
                     row.get("turn_state")
                     if isinstance(row, dict)
@@ -457,12 +505,7 @@ class FleetSnapshotProvider:
                     ev_log = live_store.get(str(live_sid))
                     if isinstance(ev_log, EventLog):
                         u, a, age = extract_turn_excerpts_from_log(ev_log, now=current)
-                        if u:
-                            item.last_user_prompt = u
-                        if a:
-                            item.last_assistant_message = a
-                        if age is not None:
-                            item.last_turn_age_s = age
+                        self._apply_newer_excerpts(item, u, a, age)
 
         # 4. Apply external programmatic enrichments (effort intents, worktree notes)
         for wid, item in items_by_id.items():
@@ -492,6 +535,31 @@ class FleetSnapshotProvider:
             domain_glossary=enrichment.domain_glossary,
             agents=ordered,
         )
+
+    @staticmethod
+    def _apply_newer_excerpts(
+        item: WorktreeSnapshotItem,
+        user_text: str,
+        assistant_text: str,
+        age_s: float | None,
+    ) -> None:
+        """Update item excerpts only when the candidate log is newer than existing state."""
+        if not user_text and not assistant_text and age_s is None:
+            return
+        if item.last_turn_age_s is not None and age_s is not None and age_s > item.last_turn_age_s:
+            return
+        if (
+            item.last_turn_age_s is not None
+            and age_s is None
+            and (item.last_user_prompt or item.last_assistant_message)
+        ):
+            return
+        if user_text:
+            item.last_user_prompt = user_text
+        if assistant_text:
+            item.last_assistant_message = assistant_text
+        if age_s is not None:
+            item.last_turn_age_s = age_s
 
     def _ensure_item(
         self,
