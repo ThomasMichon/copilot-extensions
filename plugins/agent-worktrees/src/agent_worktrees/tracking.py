@@ -3271,6 +3271,9 @@ def update_status(
     ``save=False`` lets a foreground caller do the whole read-modify-write under
     a single :class:`_RecordLock` (load -> update_status(save=False) -> save),
     keeping the cross-process lock scoped to the RMW window (#4547)."""
+    if new_status == "active" and record.status == "finalized":
+        from . import claim_history as _ch
+        _ch.invalidate_worktree_finalized(format_claim_ref(record.execution_machine, record.repo, record.worktree_id), worktree_id=record.worktree_id, machine=record.execution_machine, project=record.repo)
     record.status = new_status
     if new_status == "active":
         record.completed_at = None

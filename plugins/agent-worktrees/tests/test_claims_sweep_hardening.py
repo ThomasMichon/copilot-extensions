@@ -571,6 +571,162 @@ def test_real_writer_to_reader_child_finalization_and_reactivation_invalidation(
     assert sweep.safe_of(claim, conf) is None
 
 
+def test_failed_invalidation_write_blocks_recreation_and_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import tracking_claims
+
+    tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+    child_ref = "worker-a/demo/wt-unwritable"
+    claim_history.record_worktree_finalized(
+        child_ref, worktree_id="wt-unwritable", machine="worker-a", project="demo",
+    )
+
+    def _boom(**_kwargs: Any) -> None:
+        raise OSError("disk read-only")
+
+    monkeypatch.setattr(claim_history, "_append_entry", _boom)
+    with pytest.raises(OSError, match="read-only"):
+        tracking.create_new_record(
+            "wt-unwritable", "worktree/wt-unwritable", str(tdir.parent / "wt-unwritable"),
+            "demo", "worker-a", cfg.detect_platform(), tdir,
+        )
+    assert not (tdir / "wt-unwritable.yaml").exists()
+
+    # Reopening a finalized record also fails closed when invalidation cannot persist.
+    rec = tracking.WorktreeRecord(
+        worktree_id="wt-unwritable", branch="worktree/wt-unwritable",
+        worktree_path=str(tdir.parent / "wt-unwritable"), repo="demo",
+        machine="worker-a", platform=cfg.detect_platform(),
+        started_at="2026-01-01T00:00:00", last_resumed_at="2026-01-01T00:00:00",
+        resume_count=0, title=None, status="finalized", completed_at="2026-01-01T01:00:00",
+    )
+    with pytest.raises(OSError, match="read-only"):
+        tracking_claims.reopen_finalized_owner(rec, reason="new claim")
+    assert rec.status == "finalized"
+
+
+def test_reopen_and_create_if_absent_invalidate_finalization_proof(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from agent_worktrees import tracking_claims, tracking_lifecycle
+
+    tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
+    )
+
+    # Path A: finalize -> reopen_finalized_owner() -> YAML disappears -> NOT safe.
+    child_a = "worker-a/demo/wt-reopened"
+    claim_history.record_worktree_finalized(
+        child_a, worktree_id="wt-reopened", machine="worker-a", project="demo",
+    )
+    rec = _make_record(tdir, "wt-reopened")
+    rec.status = "finalized"
+    assert tracking_claims.reopen_finalized_owner(rec, reason="reopened") is True
+    (tdir / "wt-reopened.yaml").unlink()
+    assert sweep.safe_of(
+        tracking.ResourceClaim(kind="worktree", ref=child_a, state="active"), conf,
+    ) is None
+
+    # Path B: finalize -> create_new_record_if_absent() -> YAML disappears -> NOT safe.
+    child_b = "worker-a/demo/wt-recreated"
+    claim_history.record_worktree_finalized(
+        child_b, worktree_id="wt-recreated", machine="worker-a", project="demo",
+    )
+    _rec_b, created = tracking_lifecycle.create_new_record_if_absent(
+        "wt-recreated", "worktree/wt-recreated", str(tdir.parent / "wt-recreated"),
+        "demo", "worker-a", cfg.detect_platform(), tdir,
+    )
+    assert created is True
+    (tdir / "wt-recreated.yaml").unlink()
+    assert sweep.safe_of(
+        tracking.ResourceClaim(kind="worktree", ref=child_b, state="active"), conf,
+    ) is None
+
+
+def test_bare_child_ref_matches_qualified_finalization_history_and_batches_ledger_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
+    )
+
+    # Real writer persists qualified machine/project/worktree_id; bare parent claim matches.
+    claim_history.record_worktree_finalized(
+        "worker-a/demo/wt-bare", worktree_id="wt-bare", machine="worker-a", project="demo",
+    )
+    for idx in range(10):
+        claim_history.record_worktree_finalized(
+            f"worker-a/demo/wt-batch-{idx}",
+            worktree_id=f"wt-batch-{idx}", machine="worker-a", project="demo",
+        )
+
+    assert sweep.safe_of(
+        tracking.ResourceClaim(kind="worktree", ref="wt-bare", state="active"), conf,
+    ) is True
+
+    # Single sweep via make_resolvers reads claim-history.jsonl ONCE across 10 pruned children.
+    import builtins
+    real_open = builtins.open
+    history_opens = 0
+
+    def _counting_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal history_opens
+        if Path(str(file)) == history_file:
+            history_opens += 1
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _counting_open)
+    _gone, safe = sweep.make_resolvers(conf)
+    for idx in range(10):
+        assert safe(
+            tracking.ResourceClaim(kind="worktree", ref=f"wt-batch-{idx}", state="active"),
+        ) is True
+    assert history_opens == 1
+
+
+def test_lease_session_reuses_authenticated_store_and_auth_setup_once_per_sweep(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    auth_calls = 0
+    ls_remote_calls = 0
+
+    def _fake_auth(remote: str, *, cwd: Any) -> list[str]:
+        nonlocal auth_calls
+        auth_calls += 1
+        return ["-c", "http.extraheader=Authorization: synthetic"]
+
+    def _fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        nonlocal ls_remote_calls
+        ls_remote_calls += 1
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    fake_settings = lease_config.LeaseSettings(
+        origin="https://store.example.test/leases.git",
+        auth_remote="origin",
+        auth_cwd="/tmp/repo",
+    )
+    monkeypatch.setattr(task_claim_registry, "load_task_claim_settings", lambda: fake_settings)
+    monkeypatch.setattr(git_ops, "_auth_config_args", _fake_auth)
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    session = sweep_lease.LeaseSweepSession(None)
+    for idx in range(20):
+        assert session.lease_disposition("task", f"legacy-{idx}") is None
+    assert auth_calls == 1
+    assert ls_remote_calls == 1
+
+
 # ── 3. safe_of() for finalized-then-pruned child worktrees ───────────────────
 
 def test_safe_of_proves_pruned_child_via_durable_claim_history(

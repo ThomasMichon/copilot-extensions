@@ -88,17 +88,18 @@ def _prefetch_remote_lease_refs(
     origin: str,
     ref_prefix: str,
     *,
+    auth_args: list[str] | None = None,
     auth_remote: str | None = None,
     auth_cwd: str | None = None,
     timeout: float = DEFAULT_PREFETCH_TIMEOUT_SECONDS,
 ) -> set[str]:
     """List existing refs under ``ref_prefix/*`` in one bounded ``git ls-remote`` call."""
-    auth_args: list[str] = []
-    if auth_remote and auth_cwd:
-        auth_args = git_ops._auth_config_args(auth_remote, cwd=auth_cwd)
+    resolved_auth: list[str] = list(auth_args) if auth_args is not None else []
+    if auth_args is None and auth_remote and auth_cwd:
+        resolved_auth = git_ops._auth_config_args(auth_remote, cwd=auth_cwd)
     env = git_ops.repository_identity_env()
     env.update({"GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"})
-    cmd = ["git", *auth_args, "ls-remote", "--refs", origin, f"{ref_prefix}/*"]
+    cmd = ["git", *resolved_auth, "ls-remote", "--refs", origin, f"{ref_prefix}/*"]
     proc = subprocess.run(
         cmd,
         capture_output=True,
@@ -187,6 +188,8 @@ class LeaseSweepSession:
         self._settings_loaded: set[str] = set()
         # (origin, ref_prefix) -> unreachable flag.
         self._unreachable_origins: set[tuple[str, str]] = set()
+        # (origin, ref_prefix) -> cached GitLeaseStore (reuses auth setup per sweep).
+        self._stores: dict[tuple[str, str], Any] = {}
         # (origin, ref_prefix) -> prefetched existing refs set (when real GitLeaseStore).
         self._prefetched_refs: dict[tuple[str, str], set[str] | None] = {}
         # (kind, ref) -> cached disposition verdict.
@@ -257,8 +260,7 @@ class LeaseSweepSession:
             refs = _prefetch_remote_lease_refs(
                 origin,
                 ref_prefix,
-                auth_remote=getattr(settings, "auth_remote", None),
-                auth_cwd=getattr(settings, "auth_cwd", None),
+                auth_args=list(getattr(store, "_auth_args", ()) or ()),
                 timeout=min(self._prefetch_timeout, remaining),
             )
         except Exception as exc:
@@ -268,6 +270,22 @@ class LeaseSweepSession:
             return None
         self._prefetched_refs[origin_key] = refs
         return refs
+
+    def _get_store(self, settings: Any, origin_key: tuple[str, str]) -> Any | None:
+        if origin_key in self._stores:
+            return self._stores[origin_key]
+        if self._lease_budget_remaining() <= 0:
+            self._unreachable_origins.add(origin_key)
+            return None
+        from . import lease_store
+        try:
+            store = lease_store.GitLeaseStore(settings)
+        except (lease_store.GitError, OSError, subprocess.TimeoutExpired) as exc:
+            log.debug("lease store setup for %s degraded: %s", origin_key[0], exc)
+            self._unreachable_origins.add(origin_key)
+            return None
+        self._stores[origin_key] = store
+        return store
 
     def lease_disposition(
         self, kind: str, ref: str,
@@ -291,8 +309,27 @@ class LeaseSweepSession:
 
         from . import lease_protocol, lease_store
 
+        # Fast-path: if we already prefetched refs for this origin, avoid any
+        # further store/network work when the expected ref is absent.
+        if origin_key in self._prefetched_refs:
+            existing = self._prefetched_refs[origin_key]
+            if existing is not None:
+                try:
+                    expected_ref = lease_protocol.ref_for(
+                        ref_prefix, lease_protocol.resource(kind, ref),
+                    )
+                except Exception:
+                    self._disposition_cache[cache_key] = None
+                    return None
+                if expected_ref not in existing:
+                    self._disposition_cache[cache_key] = None
+                    return None
+
         try:
-            store = lease_store.GitLeaseStore(settings)
+            store = self._get_store(settings, origin_key)
+            if store is None or origin_key in self._unreachable_origins:
+                self._disposition_cache[cache_key] = None
+                return None
             existing = self._ensure_prefetched(store, settings, origin_key)
             if origin_key in self._unreachable_origins:
                 self._disposition_cache[cache_key] = None

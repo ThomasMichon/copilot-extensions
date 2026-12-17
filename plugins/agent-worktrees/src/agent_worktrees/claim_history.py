@@ -157,6 +157,7 @@ def _append_entry(
     session_id: str | None = None,
     note: str = "",
     project: str | None = None,
+    raise_on_error: bool = False,
 ) -> None:
     if session_id is None:
         session_id = current_session_id()
@@ -189,6 +190,8 @@ def _append_entry(
         _write_failures += 1
         log.debug("claim_history.record_event(%r, ref=%r) failed to write: %s",
                   event, ref, exc)
+        if raise_on_error:
+            raise
 
 
 def record_event(
@@ -270,22 +273,40 @@ def invalidate_worktree_finalized(
     project: str | None = None,
     session_id: str | None = None,
 ) -> None:
-    """Invalidate prior child-finalization proof if the same worktree ref is reactivated."""
+    """Durably invalidate prior child-finalization proof before worktree reactivation.
+
+    Raises on read/write failure whenever a history ledger exists and
+    invalidation cannot be confirmed, so reactivation/recreation never admits
+    reuse while leaving a stale ``finalized`` proof intact.
+    """
     if not ref:
         return
-    try:
-        if not history_path().exists():
-            return
-    except OSError:
+    path = history_path()
+    if not path.exists():
         return
-    prior = [
-        entry for entry in history_for_ref(ref)
-        if isinstance(entry, dict) and entry.get("kind") == "worktree"
-    ]
+    prior: list[dict[str, Any]] = []
+    with open(path, encoding="utf-8", errors="replace") as handle:
+        for raw in handle:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                entry = json.loads(raw)
+            except Exception:
+                continue
+            if (
+                isinstance(entry, dict)
+                and entry.get("kind") == "worktree"
+                and entry.get("ref") == ref
+            ):
+                prior.append(entry)
     if not prior:
         return
     latest_event = str(prior[-1].get("event") or "").strip().lower()
-    if latest_event != "finalized":
+    latest_note = str(prior[-1].get("note") or "").strip().lower()
+    if latest_event != "finalized" and not (
+        latest_event == "released" and "finalized" in latest_note
+    ):
         return
     _append_entry(
         kind="worktree",
@@ -296,6 +317,7 @@ def invalidate_worktree_finalized(
         session_id=session_id,
         note="reactivated",
         project=project,
+        raise_on_error=True,
     )
 
 

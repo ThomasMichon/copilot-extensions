@@ -15,14 +15,18 @@ Anything that cannot be positively proven returns ``None`` (fail closed).
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from . import claim_history, config as cfg, git_ops, tracking_claims
 
 _UNSAFE_HISTORY_NOTE_TOKENS = ("abandon", "orphan", "fail", "cancel", "error")
+_DEFAULT_HISTORY_FOR_REF = claim_history.history_for_ref
 
 
-def _candidate_worktree_refs(ref: str) -> tuple[str, ...]:
+def _candidate_worktree_refs(
+    ref: str, config: cfg.Config | None = None,
+) -> tuple[str, ...]:
     raw = (ref or "").strip()
     if not raw:
         return ()
@@ -33,32 +37,100 @@ def _candidate_worktree_refs(ref: str) -> tuple[str, ...]:
     if bare and bare not in candidates:
         candidates.append(bare)
     parsed = tracking_claims.parse_claim_ref(bare)
-    if parsed is not None and parsed.is_qualified:
-        qualified = tracking_claims.format_claim_ref(
-            parsed.machine, parsed.project, parsed.worktree_id,
-        )
-        if qualified not in candidates:
-            candidates.append(qualified)
+    if parsed is not None:
+        machine = parsed.machine or (getattr(config, "machine", "") if config is not None else "")
+        project = parsed.project or (getattr(config, "repo_name", "") if config is not None else "")
+        if machine and project and parsed.worktree_id:
+            qualified = tracking_claims.format_claim_ref(
+                machine, project, parsed.worktree_id,
+            )
+            if qualified not in candidates:
+                candidates.append(qualified)
     return tuple(candidates)
 
 
-def _history_proves_pruned_child_safe(ref: str) -> bool | None:
-    """Return ``True`` if durable ``claim_history`` proves a finalized/released child."""
-    events: list[tuple[str, int, dict[str, Any]]] = []
-    seen_order = 0
-    for candidate in _candidate_worktree_refs(ref):
-        for entry in claim_history.history_for_ref(candidate):
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("kind") != "worktree":
-                continue
-            ts = str(entry.get("ts") or "")
-            events.append((ts, seen_order, entry))
-            seen_order += 1
-    if not events:
+class WorktreeHistoryIndex:
+    """Single-pass per-sweep index of ``kind='worktree'`` claim-history entries."""
+
+    def __init__(self) -> None:
+        self._loaded = False
+        self._latest_by_ref: dict[str, tuple[str, int, dict[str, Any]]] = {}
+        self._patched_cache: dict[str, list[dict[str, Any]]] = {}
+
+    def _load_once(self) -> None:
+        if self._loaded:
+            return
+        self._loaded = True
+        path = claim_history.history_path()
+        if not path.exists():
+            return
+        order = 0
+        try:
+            with open(path, encoding="utf-8", errors="replace") as handle:
+                for raw in handle:
+                    raw = raw.strip()
+                    if not raw:
+                        continue
+                    try:
+                        entry = json.loads(raw)
+                    except Exception:
+                        continue
+                    if not isinstance(entry, dict) or entry.get("kind") != "worktree":
+                        continue
+                    entry_ref = entry.get("ref")
+                    if not isinstance(entry_ref, str) or not entry_ref:
+                        continue
+                    ts = str(entry.get("ts") or "")
+                    prev = self._latest_by_ref.get(entry_ref)
+                    if prev is None or (ts, order) >= (prev[0], prev[1]):
+                        self._latest_by_ref[entry_ref] = (ts, order, entry)
+                    order += 1
+        except OSError:
+            return
+
+    def latest_for_candidates(
+        self, candidates: tuple[str, ...],
+    ) -> dict[str, Any] | None:
+        if claim_history.history_for_ref is _DEFAULT_HISTORY_FOR_REF:
+            self._load_once()
+            best: tuple[str, int, dict[str, Any]] | None = None
+            for candidate in candidates:
+                found = self._latest_by_ref.get(candidate)
+                if found is not None and (best is None or (found[0], found[1]) >= (best[0], best[1])):
+                    best = found
+            return best[2] if best is not None else None
+
+        # Fallback when a test monkeypatches claim_history.history_for_ref directly.
+        events: list[tuple[str, int, dict[str, Any]]] = []
+        seen_order = 0
+        for candidate in candidates:
+            if candidate not in self._patched_cache:
+                self._patched_cache[candidate] = list(claim_history.history_for_ref(candidate))
+            for entry in self._patched_cache[candidate]:
+                if not isinstance(entry, dict) or entry.get("kind") != "worktree":
+                    continue
+                events.append((str(entry.get("ts") or ""), seen_order, entry))
+                seen_order += 1
+        if not events:
+            return None
+        events.sort(key=lambda item: (item[0], item[1]))
+        return events[-1][2]
+
+
+def _history_proves_pruned_child_safe(
+    ref: str,
+    config: cfg.Config | None = None,
+    *,
+    history_index: WorktreeHistoryIndex | None = None,
+) -> bool | None:
+    """Return ``True`` if durable ``claim_history`` proves a finalized child."""
+    candidates = _candidate_worktree_refs(ref, config)
+    if not candidates:
         return None
-    events.sort(key=lambda item: (item[0], item[1]))
-    latest = events[-1][2]
+    index = history_index if history_index is not None else WorktreeHistoryIndex()
+    latest = index.latest_for_candidates(candidates)
+    if latest is None:
+        return None
     event = str(latest.get("event") or "").strip().lower()
     note = str(latest.get("note") or "").strip().lower()
     if any(token in note for token in _UNSAFE_HISTORY_NOTE_TOKENS):
@@ -105,9 +177,12 @@ def pruned_child_safe(
     config: cfg.Config,
     *,
     repo_for_project: Any,
+    history_index: WorktreeHistoryIndex | None = None,
 ) -> bool | None:
     """Consult durable local evidence for an absent (pruned) same-machine child worktree."""
-    if _history_proves_pruned_child_safe(claim.ref) is True:
+    if _history_proves_pruned_child_safe(
+        claim.ref, config, history_index=history_index,
+    ) is True:
         return True
     return _branch_proves_pruned_child_safe(
         claim.ref, config, repo_for_project=repo_for_project,

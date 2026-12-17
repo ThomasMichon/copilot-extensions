@@ -188,7 +188,12 @@ def gone_of(ref: str) -> bool | None:
     return None if alive is None else (not alive)
 
 
-def safe_of(claim: tracking_claims.ResourceClaim, config: cfg.Config) -> bool | None:
+def safe_of(
+    claim: tracking_claims.ResourceClaim,
+    config: cfg.Config,
+    *,
+    history_index: object = None,
+) -> bool | None:
     """Is the claim's resource **provably safe**? (tri-state, conservative).
 
     Only a ``worktree`` child is provable within agent-worktrees. A ``finalized``
@@ -205,8 +210,9 @@ def safe_of(claim: tracking_claims.ResourceClaim, config: cfg.Config) -> bool | 
         return None
     if child is None:
         from . import sweep_worktree
+        idx = history_index if isinstance(history_index, sweep_worktree.WorktreeHistoryIndex) else None
         return sweep_worktree.pruned_child_safe(
-            claim, config, repo_for_project=repo_for_project,
+            claim, config, repo_for_project=repo_for_project, history_index=idx,
         )
     from . import checkout_hydration_catalog
 
@@ -217,6 +223,9 @@ def safe_of(claim: tracking_claims.ResourceClaim, config: cfg.Config) -> bool | 
     if child.status == "orphaned":
         return False
     return child_branch_merged(child, claim.ref, config)
+
+
+_DEFAULT_SAFE_OF = safe_of
 
 
 def lease_disposition_of(
@@ -916,14 +925,16 @@ def make_resolvers(config: cfg.Config) -> tuple[
     for leaseable/task claims (preserving test monkeypatches on
     :func:`lease_disposition_of` / :func:`leaseable_settled`).
     """
-    from . import sweep_lease
+    from . import sweep_lease, sweep_worktree
 
     pr_cache: dict[str, bool | None] = {}
     lease_session = sweep_lease.LeaseSweepSession(config)
+    history_index = sweep_worktree.WorktreeHistoryIndex()
     use_session = (
         lease_disposition_of is _DEFAULT_LEASE_DISPOSITION_OF
         and leaseable_settled is _DEFAULT_LEASEABLE_SETTLED
     )
+    use_indexed_safe = safe_of is _DEFAULT_SAFE_OF
 
     def _pr_verdict(ref: str) -> bool | None:
         if ref not in pr_cache:
@@ -947,6 +958,8 @@ def make_resolvers(config: cfg.Config) -> tuple[
             return _pr_verdict(claim.ref)
         if claim.kind in _LEASEABLE_KINDS:
             return _leaseable_verdict(claim)
+        if claim.kind == "worktree" and use_indexed_safe:
+            return safe_of(claim, config, history_index=history_index)
         return claim_safe(claim, config)
 
     return (_gone, _safe)
