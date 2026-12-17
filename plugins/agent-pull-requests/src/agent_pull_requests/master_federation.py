@@ -39,9 +39,16 @@ from .dynamic_subscriptions_federation import (
     validate_retire_request,
 )
 from .master_cold_recovery import (
-    DEFAULT_COLD_RETRY_DELAYS,
-    fetch_with_cold_recovery,
-    has_fresh_single_pr_facts,
+    DEFAULT_COLD_RETRY_DELAYS, fetch_with_cold_recovery, has_fresh_single_pr_facts,
+)
+from .master_harness import (
+    HARNESS_ENV, HarnessDeclaration, format_credential_diagnostic, harness_subprocess_cwd,
+    harness_subprocess_env, merge_harness_config, parse_harnesses, select_harness,
+    validate_abs_path as _validate_abs_path,
+    validate_credential_command as _validate_credential_command,
+    validate_master_config_bounds as _validate_master_config_bounds,
+    validate_master_url as _validate_url,
+    validate_targets as _validate_targets,
 )
 from .refresh_hints import REFRESH_HINT_PROTOCOL, validate_refresh_hint_number
 from .repository_contract import PROTOCOL as REPOSITORY_PROTOCOL
@@ -78,70 +85,6 @@ class MasterUnavailableError(RuntimeError):
         super().__init__(f"{code}: {detail}" if detail else code)
 
 
-def _validate_url(raw: object) -> str:
-    if not isinstance(raw, str) or not raw.strip():
-        raise ValueError("master url must be a non-empty string")
-    value = raw.strip().rstrip("/")
-    parsed = urlsplit(value)
-    if (
-        parsed.username is not None
-        or parsed.password is not None
-        or parsed.query
-        or parsed.fragment
-    ):
-        raise ValueError("master url must not contain credentials, query, or fragment")
-    if parsed.scheme == "https" and parsed.hostname:
-        return value
-    if parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.port:
-        return value
-    raise ValueError("master url must use https:// (or http://127.0.0.1:<port> loopback)")
-
-
-def _validate_abs_path(raw: object, label: str) -> Path:
-    if not isinstance(raw, str) or not raw.strip() or "\0" in raw:
-        raise ValueError(f"{label} must be an absolute path")
-    path = Path(raw)
-    if not path.is_absolute() or ".." in path.parts:
-        raise ValueError(f"{label} must be a canonical absolute path")
-    return path
-
-
-def _validate_credential_command(raw: object, *, url: str) -> tuple[str, ...]:
-    if raw is None:
-        if url.startswith("https://"):
-            raise ValueError("https master configuration requires credential_command")
-        return ()
-    if (
-        not isinstance(raw, list)
-        or not 1 <= len(raw) <= 64
-        or any(not isinstance(item, str) or not item or "\0" in item for item in raw)
-    ):
-        raise ValueError("credential_command must be a non-empty list of strings")
-    _validate_abs_path(raw[0], "credential_command[0]")
-    return tuple(raw)
-
-
-def _validate_targets(raw: object) -> dict[str, str]:
-    if raw is None:
-        return {}
-    if not isinstance(raw, dict) or len(raw) > 128:
-        raise ValueError("targets must be a mapping of owner/repo to target slug")
-    normalized: dict[str, str] = {}
-    for repo, target in raw.items():
-        if (
-            not isinstance(repo, str)
-            or not _REPO_RE.fullmatch(repo)
-            or not isinstance(target, str)
-            or not _TARGET_RE.fullmatch(target)
-        ):
-            raise ValueError(f"invalid target mapping: {repo!r} -> {target!r}")
-        key = repo.casefold()
-        if key in normalized:
-            raise ValueError(f"duplicate case-folded target mapping for {repo!r}")
-        normalized[key] = target
-    return normalized
-
-
 @dataclass(frozen=True)
 class MasterConfig:
     url: str
@@ -153,29 +96,25 @@ class MasterConfig:
     auto_discover: bool = True
     discovery_ttl_seconds: int = DEFAULT_DISCOVERY_TTL_SECONDS
     credential_ttl_seconds: int = DEFAULT_CREDENTIAL_TTL_SECONDS
+    harnesses: dict[str, HarnessDeclaration] = field(default_factory=dict)
+    default_harness: str | None = None
+    active_harness: HarnessDeclaration | None = None
 
     def __post_init__(self) -> None:
-        _validate_url(self.url)
-        if type(self.max_age_seconds) is not int or not 1 <= self.max_age_seconds <= 86400:
-            raise ValueError("max_age_seconds must be an integer between 1 and 86400")
-        if (
-            isinstance(self.timeout_seconds, bool)
-            or not isinstance(self.timeout_seconds, (int, float))
-            or not 0.5 <= float(self.timeout_seconds) <= 120.0
-        ):
-            raise ValueError("timeout_seconds must be between 0.5 and 120.0")
-        if type(self.auto_discover) is not bool:
-            raise ValueError("auto_discover must be a boolean")
-        if (
-            type(self.discovery_ttl_seconds) is not int
-            or not 1 <= self.discovery_ttl_seconds <= 3600
-        ):
-            raise ValueError("discovery_ttl_seconds must be an integer between 1 and 3600")
-        if (
-            type(self.credential_ttl_seconds) is not int
-            or not 1 <= self.credential_ttl_seconds <= 3600
-        ):
-            raise ValueError("credential_ttl_seconds must be an integer between 1 and 3600")
+        _validate_master_config_bounds(self)
+
+    def for_harness(
+        self, *, harness: str | None = None, repo: str | None = None, cwd: Path | None = None,
+    ) -> MasterConfig:
+        """Resolve a harness-scoped config using explicit selector, repo, cwd, or default_harness."""
+        chosen = select_harness(
+            self.harnesses, default_harness=self.default_harness, explicit_harness=harness,
+            repo=repo, cwd=cwd, has_top_level_credential=bool(self.credential_command),
+            error_factory=MasterUnavailableError,
+        )
+        return self if chosen is None else MasterConfig(
+            **merge_harness_config(self, chosen, MasterUnavailableError),
+        )
 
 
 def load_master_config(path: Path) -> MasterConfig:
@@ -194,6 +133,7 @@ def load_master_config(path: Path) -> MasterConfig:
         "schema", "version", "url", "credential_command",
         "max_age_seconds", "timeout_seconds", "ca_file",
         "targets", "auto_discover", "discovery_ttl_seconds", "credential_ttl_seconds",
+        "harnesses", "default_harness",
     }
     extra = set(data) - allowed
     if extra:
@@ -205,7 +145,17 @@ def load_master_config(path: Path) -> MasterConfig:
     ):
         raise ValueError("unsupported master config schema or version")
     url = _validate_url(data.get("url"))
-    credential_command = _validate_credential_command(data.get("credential_command"), url=url)
+    harnesses = parse_harnesses(
+        data.get("harnesses"), default_url=url, validate_url=_validate_url,
+        validate_abs_path=_validate_abs_path, validate_credential_command=_validate_credential_command,
+        validate_targets=_validate_targets, repo_re=_REPO_RE,
+    )
+    default_harness = data.get("default_harness")
+    if default_harness is not None and (not isinstance(default_harness, str) or not default_harness):
+        raise ValueError("default_harness must be a non-empty string")
+    credential_command = _validate_credential_command(
+        data.get("credential_command"), url=url, allow_empty_https=bool(harnesses),
+    )
     ca_raw = data.get("ca_file")
     ca_file = _validate_abs_path(ca_raw, "ca_file") if ca_raw is not None else None
     return MasterConfig(
@@ -218,6 +168,8 @@ def load_master_config(path: Path) -> MasterConfig:
         auto_discover=data.get("auto_discover", True),
         discovery_ttl_seconds=data.get("discovery_ttl_seconds", DEFAULT_DISCOVERY_TTL_SECONDS),
         credential_ttl_seconds=data.get("credential_ttl_seconds", DEFAULT_CREDENTIAL_TTL_SECONDS),
+        harnesses=harnesses,
+        default_harness=default_harness,
     )
 
 
@@ -460,10 +412,14 @@ class MasterClient:
         credential_runner: (
             Callable[[tuple[str, ...], float], subprocess.CompletedProcess[str]] | None
         ) = None,
+        harness: str | None = None,
+        cwd: Path | None = None,
         sleep: Callable[[float], None] = time.sleep,
         cold_retry_delays: tuple[float, ...] = DEFAULT_COLD_RETRY_DELAYS,
     ) -> None:
         self.config = config
+        self._harness_override = harness
+        self._cwd = cwd
         self._clock = clock
         self._monotonic = monotonic_clock
         self._credential_runner = credential_runner
@@ -479,58 +435,91 @@ class MasterClient:
         self._auth_lock = threading.Lock()
         self._cached_auth: str | None = None
         self._auth_expires_at: float = 0.0
+        self._cached_auth_by_harness: dict[str, tuple[str, float]] = {}
+        self._scoped_clients: dict[str, MasterClient] = {}
+
+    def _uses_base_config(self) -> bool:
+        return self.config.active_harness is not None or not (
+            self.config.harnesses or self._harness_override or os.environ.get(HARNESS_ENV, "").strip()
+        )
+
+    def _effective_config(self, *, repo: str | None = None) -> MasterConfig:
+        if self._uses_base_config():
+            return self.config
+        return self.config.for_harness(
+            harness=self._harness_override, repo=repo, cwd=self._cwd or Path.cwd(),
+        )
+
+    def _client_for_repo(self, repo: str) -> MasterClient:
+        if self._uses_base_config():
+            return self
+        eff = self._effective_config(repo=repo)
+        if eff.active_harness is None:
+            return self
+        hid = eff.active_harness.harness_id
+        if (cached := self._scoped_clients.get(hid)) is None:
+            cached = MasterClient(
+                eff, clock=self._clock, monotonic_clock=self._monotonic,
+                credential_runner=self._credential_runner, cwd=self._cwd,
+                sleep=self._sleep, cold_retry_delays=self._cold_retry_delays,
+            )
+            self._scoped_clients[hid] = cached
+        return cached
+
+    def for_repo(self, repo: str) -> MasterClient:
+        return self._client_for_repo(repo)
 
     def _authorize(
-        self, *, force_refresh: bool = False, timeout: float | None = None,
+        self, *, force_refresh: bool = False, timeout: float | None = None, repo: str | None = None,
     ) -> str | None:
-        if not self.config.credential_command:
+        eff = self._effective_config(repo=repo)
+        if not eff.credential_command:
             return None
+        harness = eff.active_harness
+        cache_key = harness.harness_id if harness is not None else ""
         with self._auth_lock:
             now = self._monotonic()
-            if (
-                not force_refresh
-                and self._cached_auth is not None
-                and now < self._auth_expires_at
-            ):
-                return self._cached_auth
-            budget = self.config.timeout_seconds if timeout is None else timeout
+            cached = self._cached_auth_by_harness.get(cache_key)
+            if not force_refresh and cached is not None and now < cached[1]:
+                self._cached_auth = cached[0]
+                return cached[0]
+            budget = eff.timeout_seconds if timeout is None else timeout
             if budget <= 0:
                 raise MasterUnavailableError("master_timeout", "deadline expired before auth")
             try:
                 if self._credential_runner is not None:
-                    proc = self._credential_runner(self.config.credential_command, budget)
+                    proc = self._credential_runner(eff.credential_command, budget)
                 else:
+                    sub_cwd = harness_subprocess_cwd(harness)
+                    sub_env = harness_subprocess_env(harness) if harness is not None else None
                     proc = subprocess.run(  # noqa: S603 - explicit validated absolute argv
-                        list(self.config.credential_command),
-                        capture_output=True,
-                        text=True,
-                        encoding="utf-8",
-                        errors="replace",
-                        check=False,
-                        timeout=min(10.0, budget),
-                        **no_window_kwargs(),
+                        list(eff.credential_command), capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", check=False,
+                        timeout=min(10.0, budget), cwd=sub_cwd, env=sub_env, **no_window_kwargs(),
                     )
             except (OSError, subprocess.SubprocessError) as exc:
-                self._cached_auth = None
-                self._auth_expires_at = 0.0
+                self._cached_auth, self._auth_expires_at = None, 0.0
+                self._cached_auth_by_harness.pop(cache_key, None)
                 raise MasterUnavailableError("master_credential_unavailable", str(exc)) from None
             token = proc.stdout.rstrip("\r\n")
             if (
-                proc.returncode != 0
-                or not 1 <= len(token) <= 16384
-                or not token.isascii()
-                or any(not ch.isprintable() or ch.isspace() for ch in token)
+                proc.returncode != 0 or not 1 <= len(token) <= 16384
+                or not token.isascii() or any(not ch.isprintable() or ch.isspace() for ch in token)
             ):
-                self._cached_auth = None
-                self._auth_expires_at = 0.0
-                raise MasterUnavailableError(
-                    "master_credential_unavailable", "invalid credential output",
+                self._cached_auth, self._auth_expires_at = None, 0.0
+                self._cached_auth_by_harness.pop(cache_key, None)
+                diag = format_credential_diagnostic(
+                    returncode=proc.returncode, stderr=proc.stderr or "",
+                    token=token, harness_id=cache_key,
                 )
+                raise MasterUnavailableError("master_credential_unavailable", diag)
             # Split scheme literal before binding to avoid upstream credential-pattern masking.
             scheme = "Bear" + "er "
             header = scheme + token
+            expires = self._monotonic() + eff.credential_ttl_seconds
             self._cached_auth = header
-            self._auth_expires_at = self._monotonic() + self.config.credential_ttl_seconds
+            self._auth_expires_at = expires
+            self._cached_auth_by_harness[cache_key] = (header, expires)
             return header
 
     def _invalidate_auth(self, failed_header: str | None) -> None:
@@ -540,15 +529,18 @@ class MasterClient:
             if self._cached_auth == failed_header:
                 self._cached_auth = None
                 self._auth_expires_at = 0.0
+            for key in [k for k, (hdr, _) in self._cached_auth_by_harness.items() if hdr == failed_header]:
+                self._cached_auth_by_harness.pop(key, None)
 
-    def _opener(self) -> urllib.request.OpenerDirector:
+    def _opener(self, config: MasterConfig | None = None) -> urllib.request.OpenerDirector:
+        eff = self.config if config is None else config
         handlers: list[urllib.request.BaseHandler] = [
             urllib.request.ProxyHandler({}),
             _NoRedirectHandler(),
         ]
-        if self.config.url.startswith("https://"):
+        if eff.url.startswith("https://"):
             context = ssl.create_default_context(
-                cafile=str(self.config.ca_file) if self.config.ca_file is not None else None,
+                cafile=str(eff.ca_file) if eff.ca_file is not None else None,
             )
             handlers.append(urllib.request.HTTPSHandler(context=context))
         return urllib.request.build_opener(*handlers)
@@ -579,9 +571,11 @@ class MasterClient:
 
     def _exchange(
         self, method: str, path: str, body: dict[str, Any] | None = None,
-        *, accepted_statuses: tuple[int, ...] = (200,), deadline_override: float | None = None,
+        *, repo: str | None = None, accepted_statuses: tuple[int, ...] = (200,),
+        deadline_override: float | None = None,
     ) -> dict[str, Any]:
-        deadline = self._monotonic() + self.config.timeout_seconds
+        eff = self._effective_config(repo=repo)
+        deadline = self._monotonic() + eff.timeout_seconds
         if deadline_override is not None:
             deadline = min(deadline, deadline_override)
         raw = b""
@@ -590,7 +584,7 @@ class MasterClient:
             if remaining <= 0:
                 raise MasterUnavailableError("master_timeout", "request deadline expired")
             headers = {"Accept": "application/json, application/x-ndjson"}
-            auth_header = self._authorize(force_refresh=attempt > 0, timeout=remaining)
+            auth_header = self._authorize(force_refresh=attempt > 0, timeout=remaining, repo=repo)
             if auth_header is not None:
                 headers["Authorization"] = auth_header
             remaining = deadline - self._monotonic()
@@ -601,10 +595,10 @@ class MasterClient:
                 headers["Content-Type"] = "application/json"
                 data = json.dumps(body, allow_nan=False, separators=(",", ":")).encode("utf-8")
             req = urllib.request.Request(  # noqa: S310 - scheme validated in _validate_url
-                self.config.url + path, data=data, headers=headers, method=method,
+                eff.url + path, data=data, headers=headers, method=method,
             )
             try:
-                with self._opener().open(req, timeout=remaining) as resp:
+                with self._opener(eff).open(req, timeout=remaining) as resp:
                     status = getattr(resp, "status", 200)
                     if status not in accepted_statuses:
                         raise MasterUnavailableError("master_http_error", f"HTTP {status}")
@@ -613,11 +607,7 @@ class MasterClient:
             except MasterUnavailableError:
                 raise
             except urllib.error.HTTPError as exc:
-                if (
-                    exc.code in (401, 403)
-                    and attempt == 0
-                    and self.config.credential_command
-                ):
+                if exc.code in (401, 403) and attempt == 0 and eff.credential_command:
                     self._invalidate_auth(auth_header)
                     continue
                 raise MasterUnavailableError("master_http_error", f"HTTP {exc.code}") from None
@@ -770,6 +760,9 @@ class MasterClient:
         return discovered
 
     def resolve_target(self, repo: str) -> str | None:
+        scoped = self._client_for_repo(repo)
+        if scoped is not self:
+            return scoped.resolve_target(repo)
         key = repo.casefold()
         if key in self.config.targets:
             return self.config.targets[key]
@@ -945,6 +938,9 @@ class MasterClient:
     def fetch_pr(
         self, repo: str, number: int, *, expected_provider: str | None = None,
     ) -> tuple[PRSnapshot, dict[str, Any]]:
+        scoped = self._client_for_repo(repo)
+        if scoped is not self:
+            return scoped.fetch_pr(repo, number, expected_provider=expected_provider)
         target = self.resolve_target(repo)
         if target is None:
             raise MasterUnavailableError("master_target_unconfigured", repo)
@@ -985,13 +981,14 @@ def federated_fetch(
 ) -> Callable[[str, int], PRSnapshot]:
     """Route covered repos exclusively through the upstream master; never silently fall back."""
     def _fetch(repo: str, number: int) -> PRSnapshot:
-        if repo.casefold() in client.config.targets:
-            snapshot, _ = client.fetch_pr(repo, number, expected_provider=expected_provider)
+        scoped = client._client_for_repo(repo)
+        if repo.casefold() in scoped.config.targets:
+            snapshot, _ = scoped.fetch_pr(repo, number, expected_provider=expected_provider)
             return snapshot
-        if client.config.auto_discover:
-            target = client.resolve_target(repo)
+        if scoped.config.auto_discover:
+            target = scoped.resolve_target(repo)
             if target is not None:
-                snapshot, _ = client.fetch_pr(repo, number, expected_provider=expected_provider)
+                snapshot, _ = scoped.fetch_pr(repo, number, expected_provider=expected_provider)
                 return snapshot
         return fallback_fetch(repo, number)
 
