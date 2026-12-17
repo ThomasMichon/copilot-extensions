@@ -99,6 +99,12 @@ from .listview import ListView
 from .omnibox_client import OmniboxResult  # noqa: F401 -- re-export for tests
 from .omnibox_dispatch import PickerScreenOmniboxMixin
 from .omnibox_screen import OmniboxScreen  # noqa: F401 -- re-export for tests
+from .worktree_steer_client import WorktreeSteerRecord  # noqa: F401 -- re-export for tests
+from .worktree_steer_dispatch import PickerScreenWorktreeSteerMixin, SteerWorktreesView
+from .worktree_steer_screen import (  # noqa: F401 -- re-export for tests
+    WorktreeSteerAction,
+    WorktreeSteerScreen,
+)
 from .selection import ListSelection
 from ... import picker_review
 from .steering import (  # type: ignore[attr-defined]
@@ -154,6 +160,9 @@ __all__ = [
     "TasksView",
     "VERSION",
     "VRow",
+    "WorktreeSteerAction",
+    "WorktreeSteerRecord",
+    "WorktreeSteerScreen",
     "WorktreesView",
     "WtDetailsScreen",
     "_AutoExpandTextArea",
@@ -190,6 +199,7 @@ from .engine_configuration import PickerConfigurationMixin
 
 
 class PickerScreen(  # type: ignore[misc]
+    PickerScreenWorktreeSteerMixin,
     PickerScreenOmniboxMixin,
     PickerConfigurationMixin,
     PickerScreenPivotsMixin,
@@ -291,6 +301,10 @@ class PickerScreen(  # type: ignore[misc]
         # very first poll as "already fresh" on a just-booted host/container
         # whose monotonic clock hasn't yet reached ``_ORPHAN_POLL_SECS``.
         self._orphans_checked_at: Any = None
+        # Pending worktree-level "slow chat" steering cards polled off-thread
+        # from agent-dispatch's /worktree-steers endpoint (worktree_steer_dispatch.py).
+        self._worktree_steers: list[WorktreeSteerRecord] = []
+        self._worktree_steer_local_drafts: dict[tuple[str, str, str, str], dict[str, Any]] = {}
         # Per-refresh render caches (#169): in the NF compose tree every segment
         # widget (title / pivots / chrome / machine / buttons / footer) renders
         # from this one screen's derived frame in the SAME paint pass. Without a
@@ -340,7 +354,7 @@ class PickerScreen(  # type: ignore[misc]
         # multi-select state (wt_sel / wt_anchor) + its dispatch/range behaviour
         # stay on PickerScreen (shared with the focus machinery), read from the
         # component via ``self._eng``.
-        self.worktrees_view = WorktreesView(self)
+        self.worktrees_view = SteerWorktreesView(self)
         self.htab = 0                 # index into self.pivots (built-ins + registered)
         # Cross-plugin pivot registry (Worktrees/Maintenance/Profiles + any
         # pivot a sibling plugin contributed via a manifest). Built here so the
@@ -551,7 +565,7 @@ class PickerScreen(  # type: ignore[misc]
         event.prevent_default()
         if event.character in ("[", "]"):
             key = event.character
-        self._dispatch_key(key, event.character)  # type: ignore[no-untyped-call]
+        self._dispatch_key(key, event.character)
         self.refresh()
 
 

@@ -708,9 +708,6 @@ INSTALL_DIR_ENV = "AGENT_DISPATCH_INSTALL_DIR"
 
 def install_dir() -> Path:
     """The agent-dispatch install dir (holds ``supervisor.env`` + ``supervisors/``)."""
-    override = os.environ.get(INSTALL_DIR_ENV)
-    if override:
-        return Path(override).expanduser()
     return dispatch_install_dir()
 
 
