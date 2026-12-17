@@ -621,88 +621,110 @@ class FederationHubStore:
     def record_heartbeat(self, spoke_id: str, *, now: float | None = None) -> bool:
         """Refresh a spoke's heartbeat timestamp and heal stale -> connected."""
         ts = time.time() if now is None else now
-        healed = False
-        with self._lock:
-            spoke = self._spokes.get(spoke_id)
-            if spoke is None:
+        with self._acquire_spoke_lock(spoke_id, create=False) as acquired:
+            if not acquired:
                 return False
-            spoke.last_heartbeat_at = ts
-            if spoke.status == "stale":
-                spoke.status = "connected"
-                healed = True
-                self._rebuild_indexes_locked()
-        if healed:
-            self._emit_fleet("spoke_recovered", {"spoke_id": spoke_id})
-        return True
+            healed = False
+            with self._lock:
+                spoke = self._spokes.get(spoke_id)
+                if spoke is None:
+                    return False
+                spoke.last_heartbeat_at = ts
+                if spoke.status == "stale":
+                    spoke.status = "connected"
+                    healed = True
+                    self._rebuild_indexes_locked()
+            if healed:
+                self._emit_fleet("spoke_recovered", {"spoke_id": spoke_id})
+            return True
 
     def mark_disconnected(
         self, spoke_id: str, *, epoch: str | None = None, now: float | None = None
     ) -> bool:
         """Mark a spoke disconnected (ignoring stale disconnect events from an older epoch)."""
         ts = time.time() if now is None else now
-        with self._lock:
-            spoke = self._spokes.get(spoke_id)
-            if spoke is None:
+        with self._acquire_spoke_lock(spoke_id, create=False) as acquired:
+            if not acquired:
                 return False
-            if epoch is not None and spoke.epoch != epoch:
-                return False
-            if spoke.status == "disconnected":
-                return False
-            spoke.status = "disconnected"
-            spoke.disconnected_at = ts
-            self._rebuild_indexes_locked()
-        self._emit_fleet("spoke_disconnected", {"spoke_id": spoke_id, "disconnected_at": ts})
-        return True
+            with self._lock:
+                spoke = self._spokes.get(spoke_id)
+                if spoke is None:
+                    return False
+                if epoch is not None and spoke.epoch != epoch:
+                    return False
+                if spoke.status == "disconnected":
+                    return False
+                spoke.status = "disconnected"
+                spoke.disconnected_at = ts
+                self._rebuild_indexes_locked()
+            self._emit_fleet("spoke_disconnected", {"spoke_id": spoke_id, "disconnected_at": ts})
+            return True
 
     def reap_liveness(self, *, now: float | None = None) -> dict[str, int]:
         """Transition silent spokes to stale and evict expired disconnected spokes."""
         ts = time.time() if now is None else now
-        staled: list[str] = []
+        stale_candidates: list[str] = []
         evict_candidates: list[str] = []
-        evicted: list[str] = []
+        staled = 0
+        evicted = 0
         with self._lock:
             for spoke_id, spoke in list(self._spokes.items()):
                 if (
                     spoke.status == "connected"
                     and ts - spoke.last_heartbeat_at > self.heartbeat_timeout_s
                 ):
-                    spoke.status = "stale"
-                    staled.append(spoke_id)
+                    stale_candidates.append(spoke_id)
                 elif (
                     spoke.status == "disconnected"
                     and spoke.disconnected_at is not None
                     and ts - spoke.disconnected_at > self.disconnect_evict_s
                 ):
                     evict_candidates.append(spoke_id)
-            if staled:
-                self._rebuild_indexes_locked()
 
-        # Coordinate each eviction under its per-spoke lock so eviction never
-        # races an in-flight registration or event ingestion.
+        # Serialize every liveness transition and its fleet notification under
+        # the per-spoke lock so stale/evicted can never publish after recovery.
+        for spoke_id in stale_candidates:
+            with self._acquire_spoke_lock(spoke_id, create=False) as acquired:
+                if not acquired:
+                    continue
+                transitioned = False
+                with self._lock:
+                    candidate = self._spokes.get(spoke_id)
+                    if (
+                        candidate is not None
+                        and candidate.status == "connected"
+                        and ts - candidate.last_heartbeat_at > self.heartbeat_timeout_s
+                    ):
+                        candidate.status = "stale"
+                        self._rebuild_indexes_locked()
+                        transitioned = True
+                if transitioned:
+                    staled += 1
+                    self._emit_fleet("spoke_stale", {"spoke_id": spoke_id})
+
         for spoke_id in evict_candidates:
             with self._acquire_spoke_lock(spoke_id, create=False) as acquired:
                 if not acquired:
                     continue
+                transitioned = False
                 with self._lock:
                     candidate = self._spokes.get(spoke_id)
                     if (
-                        candidate is None
-                        or candidate.status != "disconnected"
-                        or candidate.disconnected_at is None
-                        or ts - candidate.disconnected_at <= self.disconnect_evict_s
+                        candidate is not None
+                        and candidate.status == "disconnected"
+                        and candidate.disconnected_at is not None
+                        and ts - candidate.disconnected_at > self.disconnect_evict_s
                     ):
-                        continue
-                    self._spokes.pop(spoke_id, None)
-                    self._spoke_locks.pop(spoke_id, None)
-                    self._purge_spoke_streams_locked(spoke_id)
-                    self._rebuild_indexes_locked()
-                    evicted.append(spoke_id)
+                        self._spokes.pop(spoke_id, None)
+                        self._spoke_locks.pop(spoke_id, None)
+                        self._purge_spoke_streams_locked(spoke_id)
+                        self._rebuild_indexes_locked()
+                        transitioned = True
+                if transitioned:
+                    evicted += 1
+                    self._emit_fleet("spoke_evicted", {"spoke_id": spoke_id})
 
-        for spoke_id in staled:
-            self._emit_fleet("spoke_stale", {"spoke_id": spoke_id})
-        for spoke_id in evicted:
-            self._emit_fleet("spoke_evicted", {"spoke_id": spoke_id})
-        return {"staled": len(staled), "evicted": len(evicted)}
+        return {"staled": staled, "evicted": evicted}
 
     # -- Read queries --------------------------------------------------------
 
