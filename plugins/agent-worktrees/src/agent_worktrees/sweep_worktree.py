@@ -16,6 +16,7 @@ Anything that cannot be positively proven returns ``None`` (fail closed).
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from . import claim_history, config as cfg, git_ops, tracking_claims
@@ -226,10 +227,37 @@ def _history_proves_pruned_child_safe(
     return False
 
 
+def _checkout_survives_for_pruned_child(
+    worktree_id: str, branch: str, repo: cfg.RepoConfig,
+) -> bool:
+    """True (fail closed) if a checkout directory or linked git worktree still exists."""
+    worktree_root = getattr(repo, "worktree_root", "") or ""
+    if worktree_root:
+        candidate = Path(worktree_root) / worktree_id
+        try:
+            if candidate.exists() or candidate.is_symlink():
+                return True
+        except OSError:
+            return True
+    try:
+        listed = git_ops.git(
+            "worktree", "list", "--porcelain",
+            cwd=repo.anchor, check=False,
+        )
+    except Exception:
+        return True
+    if listed.returncode != 0:
+        return True
+    for line in listed.stdout.splitlines():
+        if line.strip() == f"branch {branch}":
+            return True
+    return False
+
+
 def _branch_proves_pruned_child_safe(
     ref: str, config: cfg.Config, *, repo_for_project: Any,
 ) -> bool | None:
-    """Return ``True`` if the pruned child's local branch ref exists and is on upstream."""
+    """Return ``True`` if the pruned child's checkout is gone and its branch is on upstream."""
     parsed = tracking_claims.parse_claim_ref(ref)
     if parsed is None:
         return None
@@ -237,6 +265,8 @@ def _branch_proves_pruned_child_safe(
     if repo is None:
         return None
     branch = f"refs/heads/worktree/{parsed.worktree_id}"
+    if _checkout_survives_for_pruned_child(parsed.worktree_id, branch, repo):
+        return None
     upstream = f"{repo.remote}/{repo.default_branch}"
     try:
         verify = git_ops.git(

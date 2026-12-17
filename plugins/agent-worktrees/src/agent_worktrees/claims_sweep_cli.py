@@ -31,6 +31,27 @@ from .execution_spaces import (
 _CHILD_SELF_CONTAINED_KINDS: frozenset[str] = frozenset({"pr", "session"})
 
 
+def _history_stat_sig() -> tuple[int, int, int, int] | None:
+    try:
+        st = claim_history.history_path().stat()
+    except OSError:
+        return None
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+
+
+def _local_child_yaml_path(ref: str, config: cfg.Config) -> Path | None:
+    from . import legacy_wsl_record_locality
+
+    parsed = tracking_claims.parse_claim_ref(ref)
+    if parsed is None:
+        return None
+    if parsed.machine and parsed.machine != config.machine:
+        return legacy_wsl_record_locality.resolve_legacy_wsl_owner_ref(parsed, config)
+    if parsed.machine and parsed.project:
+        return cfg.project_dir(parsed.project) / "worktrees" / f"{parsed.worktree_id}.yaml"
+    return cfg.tracking_dir() / f"{parsed.worktree_id}.yaml"
+
+
 def _record_flipped_history(
     rec: tracking.WorktreeRecord,
     flipped: list[tracking_claims.ResourceClaim],
@@ -165,6 +186,10 @@ def claims_sweep(
         # session lease is local, so it is re-judged against the record and
         # activity seen at commit time, never from a stale pre-lock read.
         verdicts: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
+        worktree_guards: dict[
+            tuple[str, str, str],
+            tuple[Path | None, bool, tuple[int, int, int, int] | None],
+        ] = {}
         for claim in rec.resources:
             if (
                 claim.kind == "session"
@@ -175,13 +200,36 @@ def claims_sweep(
                 or tracking_claims.claim_handoff_reservation(rec, claim)
             ):
                 continue
-            verdicts[_key(claim)] = _judge(claim)
+            key = _key(claim)
+            if claim.kind == "worktree":
+                child_path = _local_child_yaml_path(claim.ref, config)
+                child_existed = bool(child_path is not None and child_path.exists())
+                hist_before = _history_stat_sig()
+                verdicts[key] = _judge(claim)
+                worktree_guards[key] = (child_path, child_existed, hist_before)
+            else:
+                verdicts[key] = _judge(claim)
         fresh: dict[tuple[str, str, str], tuple[bool | None, bool | None]] = {}
 
         def _verdict(claim: tracking_claims.ResourceClaim) -> tuple[bool | None, bool | None]:
             key = _key(claim)
             if claim.kind != "session":
-                return verdicts.get(key, (None, None))
+                verdict = verdicts.get(key, (None, None))
+                if apply and claim.kind == "worktree" and verdict == (True, True):
+                    guard = worktree_guards.get(key)
+                    if guard is not None:
+                        child_path, child_existed, hist_before = guard
+                        # Revalidate via stat() only (no Git under the parent lock):
+                        # spare if a pruned child was recreated or the history ledger changed.
+                        if (
+                            not child_existed
+                            and child_path is not None
+                            and child_path.exists()
+                        ):
+                            return (None, None)
+                        if _history_stat_sig() != hist_before:
+                            return (None, None)
+                return verdict
             if key not in fresh:
                 fresh[key] = _judge(claim)
             return fresh[key]
@@ -216,15 +264,19 @@ def claims_sweep(
                     safe_of=_safe,
                     allowed_kinds=allowed_kinds,
                 )
+                has_other = (
+                    child_refusal_reason is not None
+                    and _has_other_sweepable_claims(
+                        rec,
+                        gone_of=_gone,
+                        safe_of=_safe,
+                        excluded_kinds=_CHILD_SELF_CONTAINED_KINDS,
+                    )
+                )
                 if flipped:
                     tracking.save_record(rec, rec_path)
                     _record_flipped_history(rec, flipped)
-                if child_refusal_reason is not None and _has_other_sweepable_claims(
-                    rec,
-                    gone_of=_gone,
-                    safe_of=_safe,
-                    excluded_kinds=_CHILD_SELF_CONTAINED_KINDS,
-                ):
+                if has_other and child_refusal_reason is not None:
                     skipped.append({
                         "worktree_id": rec.worktree_id,
                         "reason": child_refusal_reason,

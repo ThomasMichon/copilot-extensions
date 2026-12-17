@@ -1158,3 +1158,94 @@ def test_safe_of_proves_pruned_child_via_upstream_branch_containment(
         kind="worktree", ref="other-host/demo/wt-merged-branch", state="active",
     )
     assert sweep.safe_of(foreign_claim, conf) is None
+
+    # Missing YAML with a surviving checkout directory must fail closed even
+    # when the branch matches upstream.
+    monkeypatch.setattr(
+        finalize, "_is_content_on_upstream",
+        lambda branch, upstream, *, cwd: True,
+    )
+    surviving_dir = tmp_path / ".demo" / "wt-merged-branch"
+    surviving_dir.mkdir(parents=True)
+    assert sweep.safe_of(claim, conf) is None
+    surviving_dir.rmdir()
+
+    # Surviving linked worktree registered on that branch at another path also fails closed.
+    def _git_with_worktree(*args: Any, **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if args[:2] == ("worktree", "list"):
+            return subprocess.CompletedProcess(
+                list(args), 0,
+                "worktree /other/dirty-checkout\nbranch refs/heads/worktree/wt-merged-branch\n",
+                "",
+            )
+        return subprocess.CompletedProcess(list(args), 0, "abc123\n", "")
+
+    monkeypatch.setattr(git_ops, "git", _git_with_worktree)
+    assert sweep.safe_of(claim, conf) is None
+
+
+def test_claims_sweep_apply_spares_pruned_child_recreated_while_waiting_for_parent_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str],
+) -> None:
+    from contextlib import contextmanager
+
+    tdir, conf = _setup_project(tmp_path, monkeypatch)
+    history_file = tmp_path / "claim-history.jsonl"
+    monkeypatch.setattr(claim_history, "history_path", lambda: history_file)
+    monkeypatch.setattr(
+        git_ops, "git",
+        lambda *_a, **_k: subprocess.CompletedProcess([], 1, "", ""),
+    )
+
+    child_ref = "worker-a/demo/wt-raced-child"
+    claim_history.record_worktree_finalized(
+        child_ref, worktree_id="wt-raced-child", machine="worker-a", project="demo",
+    )
+    _make_record(
+        tdir,
+        "wt-parent",
+        resources=[tracking.ResourceClaim(kind="worktree", ref=child_ref, state="active")],
+    )
+    monkeypatch.setattr(claims_sweep_cli, "require_record_mutation", lambda *_a, **_k: None)
+
+    real_lock = tracking._RecordLock
+    recreated = False
+
+    @contextmanager
+    def _interleaving_lock(path: Path, **kwargs: Any) -> Any:
+        nonlocal recreated
+        if path.name == "wt-parent.yaml" and not recreated:
+            recreated = True
+            # Child is recreated + history invalidated while sweep waits for parent lock.
+            tracking.create_new_record(
+                "wt-raced-child",
+                "worktree/wt-raced-child",
+                str(tdir.parent / "wt-raced-child"),
+                "demo",
+                "worker-a",
+                cfg.detect_platform(),
+                tdir,
+            )
+        with real_lock(path, **kwargs):
+            yield
+
+    monkeypatch.setattr(tracking, "_RecordLock", _interleaving_lock)
+    rc = claims_cli._claims_sweep(argparse.Namespace(apply=True, json=True))
+    assert rc == 0
+    out = json.loads(capfd.readouterr().out)
+    assert out["count"] == 0
+    # Parent's worktree claim was SPARED because child presence/history changed before commit.
+    parent = tracking.load_record(tdir / "wt-parent.yaml")
+    assert parent.resources[0].state == obligations.ACTIVE
+
+
+def test_follow_up_add_and_effort_bind_register_v2_invalidation_capable_writers() -> None:
+    from agent_worktrees import (
+        tracking_effort_binding_write,
+        tracking_followup_write,
+        tracking_write,
+    )
+
+    _ = (tracking_effort_binding_write, tracking_followup_write)
+    assert tracking_write._VERB_VERSIONS["follow_up_add"] >= 2
+    assert tracking_write._VERB_VERSIONS["effort_bind"] >= 2
