@@ -21,11 +21,17 @@ from functools import partial
 from pathlib import Path
 
 from agent_procutil import no_window_kwargs
-from .git_routing import checkout_environment
 
 from .runtime_source_config import RuntimeSource
 from .runtime_identity import running_payload_dir, runtime_scripts
 from .source_config import absolute_local_source, default_root
+
+_GIT_ROUTING_ENV = {
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_PREFIX",
+    "GIT_CEILING_DIRECTORIES", "GIT_DISCOVERY_ACROSS_FILESYSTEM",
+    "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_REPLACE_REF_BASE", "GIT_CONFIG",
+}
 
 GIT_TIMEOUT_ENV = "WORKTREE_MANAGER_RUNTIME_SOURCE_GIT_TIMEOUT_SEC"
 DEFAULT_GIT_TIMEOUT_S: float = 120.0
@@ -139,7 +145,10 @@ def _git(
 ) -> str:
     cap = _git_timeout_cap(arguments, environment)
     timeout = _remaining(deadline, cap=cap)
-    environment = checkout_environment(os.environ if environment is None else environment)
+    environment = {
+        key: value for key, value in (os.environ if environment is None else environment).items()
+        if key.upper() not in _GIT_ROUTING_ENV
+    }
     environment.update(
         GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0",
     )
