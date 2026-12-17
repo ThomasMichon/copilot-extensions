@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from bisect import bisect_right
 import re
 from collections.abc import Iterable, Mapping, Sequence
 from datetime import datetime
@@ -127,19 +128,16 @@ def _validate_iterations(
 
 
 def _attribute_iteration(
-    event_at: datetime, iterations: tuple[tuple[int, datetime, str, bool], ...],
+    event_at: datetime,
+    iterations: tuple[tuple[int, datetime, str, bool], ...],
+    iter_times: tuple[datetime, ...],
 ) -> tuple[int, str]:
-    if event_at < iterations[0][1]:
+    if event_at < iter_times[0]:
         raise ValueError("vote precedes first iteration")
-    chosen_id, chosen_sha = iterations[0][0], iterations[0][2]
-    for iter_id, created_at, sha, _is_retarget in iterations[1:]:
-        if event_at == created_at:
-            raise ValueError("vote timestamp coincides ambiguously with iteration boundary")
-        if event_at > created_at:
-            chosen_id, chosen_sha = iter_id, sha
-        else:
-            break
-    return chosen_id, chosen_sha
+    idx = bisect_right(iter_times, event_at) - 1
+    if idx >= 1 and iter_times[idx] == event_at:
+        raise ValueError("vote timestamp coincides ambiguously with iteration boundary")
+    return iterations[idx][0], iterations[idx][2]
 
 
 def project_ado_reviews(
@@ -186,6 +184,7 @@ def project_ado_reviews(
         by_actor.setdefault(ev.actor_id, []).append(ev)
 
     projected: list[Review] = []
+    iter_times = tuple(item[1] for item in iterations)
     head_lower = head.lower()
     all_actors = sorted(set(human_standing) | set(by_actor))
     for actor_id in all_actors:
@@ -199,7 +198,7 @@ def project_ado_reviews(
                 if ev_at is None or ev_at in seen_instants:
                     raise ValueError("ambiguous vote timestamp")
                 seen_instants.add(ev_at)
-                iter_id, iter_sha = _attribute_iteration(ev_at, iterations)
+                iter_id, iter_sha = _attribute_iteration(ev_at, iterations, iter_times)
                 if ev.vote == 0:
                     # Explicit withdrawal retires prior verdicts without adding a synthetic review.
                     active = None
