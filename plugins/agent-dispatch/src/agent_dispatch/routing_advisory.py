@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import asdict, dataclass
 from typing import TYPE_CHECKING, Literal
 
-from .admission_holds import inhibited
+from .admission_holds import STATE_NAME, inhibited, read_holds
 from .core_v2.bridge_sync import has_retained_core_v2_resources
+from .install_paths import install_dir
 from .queue_common import Task, machine_matches
 from .queue_execution_handoff import closed_execution
 from .queue_pool_placement import (
@@ -58,13 +60,15 @@ def _tags(labels: list[str]) -> tuple[str, ...]:
 
 
 def _finite_available(
-    queue: TaskQueue, conn: sqlite3.Connection, task: Task, now: float,
+    queue: TaskQueue, conn: sqlite3.Connection, task: Task, now: float, holds: frozenset[str],
 ) -> bool:
     if (
         task.kind != "finite" or task.status != Status.QUEUED or task.not_before > now
         or task.hold_reason is not None or task.awaiting_steer or task.source == "ci-repair"
         or task.producer_fence is not None
-        or inhibited(pool=None, instance=None, labels=task.labels, kind=task.kind, agents=())
+        or inhibited(
+            pool=None, instance=None, labels=task.labels, kind=task.kind, agents=(), holds=holds,
+        )
     ):
         return False
     if (
@@ -98,7 +102,7 @@ def _finite_available(
 
 
 def _pool_snapshot(
-    queue: TaskQueue, conn: sqlite3.Connection, task: Task, now: float,
+    queue: TaskQueue, conn: sqlite3.Connection, task: Task, now: float, holds: frozenset[str],
 ) -> CandidateSnapshot:
     catalog = queue._pool_catalog_from_conn(conn, now=now)
 
@@ -110,7 +114,7 @@ def _pool_snapshot(
             _tags(task.labels), candidates, unavailable,
         )
 
-    if task.origin_ref or not _finite_available(queue, conn, task, now):
+    if task.origin_ref or not _finite_available(queue, conn, task, now, holds):
         return snapshot(unavailable="task_not_available")
     try:
         require_spawn_intent(conn, task)
@@ -124,6 +128,7 @@ def _pool_snapshot(
     available = tuple(
         definition for definition in catalog.definitions if not inhibited(
             pool=None, instance=definition.identity, labels=task.labels, kind=task.kind, agents=(),
+            holds=holds,
         )
     )
     if not available:
@@ -141,7 +146,7 @@ def _pool_snapshot(
     return snapshot(tuple(candidates), None if candidates else "no_available_pool")
 
 
-def _standing_scope(task: Task) -> tuple[str, str] | None:
+def _standing_scope(task: Task, holds: frozenset[str]) -> tuple[str, str] | None:
     standing = task.standing_charter or {}
     accepted = standing.get("accepted_materialization")
     declaration = standing.get("declaration")
@@ -155,7 +160,9 @@ def _standing_scope(task: Task) -> tuple[str, str] | None:
         or accepted.get("source_revision") != declaration.get("source_revision")
         or accepted.get("materialization_revision")
         != declaration.get("expected_materialization_revision")
-        or inhibited(pool=None, instance=None, labels=task.labels, kind=task.kind, agents=())
+        or inhibited(
+            pool=None, instance=None, labels=task.labels, kind=task.kind, agents=(), holds=holds,
+        )
     ):
         return None
     head = accepted.get("head")
@@ -166,7 +173,7 @@ def _standing_scope(task: Task) -> tuple[str, str] | None:
 
 
 def _next_snapshot(
-    queue: TaskQueue, conn: sqlite3.Connection, charter: Task, now: float,
+    queue: TaskQueue, conn: sqlite3.Connection, charter: Task, now: float, holds: frozenset[str],
 ) -> CandidateSnapshot:
     def snapshot(
         candidates: tuple[Candidate, ...] = (), unavailable: str | None = None,
@@ -176,7 +183,7 @@ def _next_snapshot(
             _tags(charter.labels), candidates, unavailable,
         )
 
-    scope = _standing_scope(charter)
+    scope = _standing_scope(charter, holds)
     if scope is None:
         return snapshot(unavailable="standing_charter_not_available")
     machine, worktree = scope
@@ -198,7 +205,7 @@ def _next_snapshot(
             or _uncertain_or_matching_exclusion(task.excludes, proven)
             or not machine_matches(task.target_machine, machine)
             or task.target_worktree not in (None, worktree)
-            or not _finite_available(queue, conn, task, now)
+            or not _finite_available(queue, conn, task, now, holds)
         ):
             continue
         candidates.append(Candidate(
@@ -240,6 +247,18 @@ def read_candidates(
         task = queue._fetch(conn, subject_id)
         if task is None or task.repo != lane:
             raise TaskError("no matching task in the repository lane")
+        try:
+            holds = frozenset(read_holds(install_dir() / STATE_NAME))
+            # No launch envelope exists to prove the body or named agent.
+            unqualified = any(json.loads(selector)[0] == "agent" for selector in holds)
+        except (OSError, ValueError, RecursionError, TypeError):
+            unqualified = True
+            holds = frozenset()
+        if unqualified:
+            return CandidateSnapshot(
+                mode, task.id, task.updated_at, 0, _label(task.title), _tags(task.labels),
+                unavailable="agent_hold_unqualified",
+            )
         if mode == "pool":
-            return _pool_snapshot(queue, conn, task, now)
-        return _next_snapshot(queue, conn, task, now)
+            return _pool_snapshot(queue, conn, task, now, holds)
+        return _next_snapshot(queue, conn, task, now, holds)

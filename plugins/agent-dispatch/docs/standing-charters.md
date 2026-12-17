@@ -35,13 +35,20 @@ is never retried against a newer state on the caller's behalf.
 consults the selected local Bridge decision endpoint to suggest a queued
 finite child of the accepted charter. `routing-advisory pool <task-id> --repo
 <lane>` similarly suggests an eligible pool for an unclaimed manual task.
-Both require the existing Dispatch control authority. They do not start
+Both require the selected coordinator's existing Dispatch control credential,
+not its ordinary data token. Configure `AGENT_DISPATCH_CONTROL_TOKEN`
+(or its `_COMMAND` form) for a local coordinator, or the documented
+`AGENT_DISPATCH_SHARED_CONTROL_TOKEN` binding for a selected shared
+coordinator. If no control credential is available, the preview fails
+without making an inference request. Previews do not start
 services, change priority or targeting, place or lease a task, suspend a
 worker, or deliver a wake.
 
 The preview excludes held, unavailable, and out-of-scope work before
 inference. The next-task preview also omits children with exclusive keys:
 custody across cleanup and pending native release stays with the queue owner.
+If any agent-scoped admission hold is active, both previews defer because
+they do not have a qualified launch body or named agent.
 It sends bounded titles and routing labels to the configured
 decision backend, never prompts, payloads, session IDs, or worktree paths;
 use it only in lanes whose metadata is approved for that backend. The

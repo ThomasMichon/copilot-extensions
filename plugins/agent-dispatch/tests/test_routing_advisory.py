@@ -8,13 +8,14 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 import pytest
 
 from agent_dispatch import __main__ as cli
-from agent_dispatch import queue_pool_placement, routing_advisory_cli
+from agent_dispatch import queue_pool_placement, routing_advisory, routing_advisory_cli
+from agent_dispatch.admission_holds import STATE_NAME, selector
 from agent_dispatch.client import DispatchClient
 from agent_dispatch.pool_instances import PoolInstanceDefinition
 from agent_dispatch.queue import TaskQueue
@@ -162,6 +163,22 @@ def test_pool_preview_excludes_tasks_without_worker_allocation_intent(
     snapshot = read_candidates(queue, "pool", task.id, "example/tools")
     assert snapshot.unavailable == "task_not_available"
     assert snapshot.candidates == ()
+    assert queue.get(task.id) == task
+
+
+@pytest.mark.parametrize("mode", ["pool", "next"])
+def test_preview_defers_before_selecting_a_body_covered_by_an_agent_hold(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: Literal["pool", "next"],
+) -> None:
+    queue = TaskQueue(tmp_path / "routing.sqlite")
+    task = queue.create("Review docs", repo="example/tools")
+    assert isinstance(task, Task)
+    monkeypatch.setattr(routing_advisory, "install_dir", lambda: tmp_path)
+    holds = tmp_path / STATE_NAME
+    holds.write_text(json.dumps({selector("agent", ["acp"]): {"reason": "maintenance"}}))
+    assert read_candidates(queue, mode, task.id, "example/tools").unavailable == (
+        "agent_hold_unqualified"
+    )
     assert queue.get(task.id) == task
 
 
