@@ -183,7 +183,7 @@ async def ssh_relay_serving(
     relay_port: int,
     *,
     timeout: float | None = None,
-    poll_interval: float = _RELAY_SERVING_POLL_INTERVAL,
+    poll_interval: float | None = None,
     port_resolver: Callable[[], int | None] | None = None,
 ) -> bool:
     """Wait up to a bounded budget for the expected far-side relay listener."""
@@ -193,6 +193,10 @@ async def ssh_relay_serving(
         min(float(timeout), DEFAULT_RELAY_SERVING_TIMEOUT)
         if timeout is not None and timeout > 0
         else DEFAULT_RELAY_SERVING_TIMEOUT
+    )
+    interval = max(
+        0.0,
+        _RELAY_SERVING_POLL_INTERVAL if poll_interval is None else float(poll_interval),
     )
     loop = asyncio.get_running_loop()
     deadline = loop.time() + budget
@@ -224,7 +228,7 @@ async def ssh_relay_serving(
         remaining = deadline - loop.time()
         if remaining <= 0:
             return False
-        await asyncio.sleep(min(max(0.0, poll_interval), remaining))
+        await asyncio.sleep(min(interval, remaining))
 
 
 def build_relay_portmap_write(relay_port: int) -> str:

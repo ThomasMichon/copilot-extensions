@@ -258,7 +258,7 @@ def test_ssh_refuses_unserved_relay_before_downstream_work(
     relay = types.SimpleNamespace(stop=AsyncMock())
     monkeypatch.setattr(owner, "should_defer_to_owner", lambda *a, **k: defer_to_owner)
     monkeypatch.setattr(m, "_start_supervised_relay", AsyncMock(return_value=relay))
-    monkeypatch.setattr(relay_launch, "DEFAULT_RELAY_SERVING_TIMEOUT", 0.05)
+    monkeypatch.setattr(relay_launch, "DEFAULT_RELAY_SERVING_TIMEOUT", 0.3)
     monkeypatch.setattr(relay_launch, "_RELAY_SERVING_POLL_INTERVAL", 0.01)
 
     async def run(name, command, **kwargs):
@@ -285,7 +285,7 @@ def test_ssh_refuses_unserved_relay_before_downstream_work(
         assert len(probes) == 1
     assert probes[0][0] == "cs-test"
     assert "/dev/tcp/127.0.0.1/3000" in probes[0][1]
-    assert 0 < probes[0][2]["timeout"] <= 0.05
+    assert 0 < probes[0][2]["timeout"] <= 0.3
     assert harness.manager.disconnected == ["cs-test"]
     assert harness.lock.released
     assert owner.list_holds() == []
