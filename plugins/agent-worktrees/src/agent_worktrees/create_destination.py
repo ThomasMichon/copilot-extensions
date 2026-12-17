@@ -214,6 +214,8 @@ def _remote_options(args: argparse.Namespace, dispatch_attempt: dict[str, Any] |
             "remote create does not support --model/--reasoning-effort/--fusion-tier/--context; "
             "pass model options when launching the session"
         )
+    if getattr(args, "sparse_paths", None) or getattr(args, "sparse_mode", None):
+        raise ValueError("remote create does not support --sparse-path/--sparse-mode yet")
     options: dict[str, Any] = {"kind": creation_kind(args), "no_pair": bool(
         getattr(args, "no_pair", False) or os.environ.get("AGENT_WORKTREES_NO_PAIR"),
     )}
@@ -360,6 +362,8 @@ def create(
             caller_worktree=getattr(args, "caller_worktree", None),
             owner_ref=None if standalone else origin_owner, inherit_parent_session=not standalone,
             dispatch_attempt=dispatch_attempt, bound_agent=getattr(args, "bound_agent", None),
+            sparse_paths=getattr(args, "sparse_paths", None),
+            sparse_mode=getattr(args, "sparse_mode", None),
             no_pair=getattr(args, "no_pair", False), pending_seed=getattr(args, "seed", None),
             **({"copilot_args": seed_args} if seed_args else {}),
             creation_key=getattr(args, "creation_key", None),

@@ -1304,6 +1304,10 @@ def _worktree_to_dict(
     d["picker_hidden"] = rec.is_picker_hidden
     if rec.bound_agent:
         d["bound_agent"] = rec.bound_agent
+    if rec.sparse_mode:
+        d["sparse_mode"] = rec.sparse_mode
+    if rec.sparse_paths:
+        d["sparse_paths"] = list(rec.sparse_paths)
     if rec.dispatch_attempt is not None:
         d["dispatch_attempt"] = rec.dispatch_attempt.to_dict()
     # worktree-status-core: the agent-asserted disposition overlay so the Picker
