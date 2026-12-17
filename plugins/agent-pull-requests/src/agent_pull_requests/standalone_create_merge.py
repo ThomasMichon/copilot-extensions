@@ -309,10 +309,11 @@ def _resolve_merge_mode(
             f"repository {config.repo!r} merge policy requires a human merge actor "
             "(merge_actor='human'); refusing automated standalone merge"
         )
-    if config.automerge_label and explicit_now:
+    if config.automerge_label and (explicit_now or explicit_auto):
+        flag = "--now" if explicit_now else "--auto"
         raise ValueError(
             f"repository {config.repo!r} uses consent-label merge policy "
-            f"({config.automerge_label!r}); use --consent instead of --now"
+            f"({config.automerge_label!r}); use --consent instead of {flag}"
         )
     if explicit_auto:
         return True, ""
@@ -361,10 +362,11 @@ def _check_merge_eligibility(
                 f"target base {base_ref!r} differs from configured default branch {config.default_branch!r}",
                 head_sha,
             )
-    if immediate_merge and config.review_blocking:
-        decision = str(status.get("reviewDecision") or "").upper()
-        if decision != "APPROVED":
-            return False, f"review approval required before immediate merge (observed: {decision or 'none'})", head_sha
+    decision = str(status.get("reviewDecision") or "").upper()
+    if decision == "CHANGES_REQUESTED":
+        return False, "blocked by unresolved CHANGES_REQUESTED review", head_sha
+    if immediate_merge and config.review_blocking and decision != "APPROVED":
+        return False, f"review approval required before immediate merge (observed: {decision or 'none'})", head_sha
     return True, "", head_sha
 
 
@@ -564,9 +566,24 @@ def run_create(
             for item in open_pulls:
                 item_head = str(item.get("headRefName") or item.get("head_branch") or "")
                 item_base = str(item.get("baseRefName") or item.get("base_branch") or "")
-                if item_head == head and (not base or not item_base or item_base == base):
-                    existing_pr = item
-                    break
+                item_num = int(item.get("number") or 0)
+                if item_num <= 0 or item_head != head or (base and item_base and item_base != base):
+                    continue
+                # Verify same-repository head so a contributor's fork PR sharing the same
+                # branch name is never adopted as this repository's PR.
+                try:
+                    cand_status: dict[str, Any] | None = driver.get_status(repo, item_num, config=config)
+                except (ProtocolError, RuntimeError, ValueError, OSError):
+                    cand_status = None
+                if cand_status is None:
+                    continue
+                cand_head_repo = str(cand_status.get("headRepository") or "").strip()
+                if cand_status.get("isCrossRepository") is True or (
+                    cand_head_repo and cand_head_repo.casefold() != repo.casefold()
+                ):
+                    continue
+                existing_pr = item
+                break
 
         if existing_pr is None and not getattr(args, "no_open", False):
             try:
@@ -819,7 +836,7 @@ def run_merge(
                 pr_status,
                 config=config,
                 immediate_merge=not eff_auto and not eff_label,
-                consent_mode=bool(eff_label or explicit_consent),
+                consent_mode=bool(eff_auto or eff_label or explicit_consent),
             )
             if not eligible:
                 raise ValueError(f"cannot merge {repo}#{number}: {ineligible_reason}")

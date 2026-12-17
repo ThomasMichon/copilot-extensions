@@ -841,6 +841,41 @@ def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_
         ResolvedRepoConfig(repo="org/app", protocol="github", perspective="author", api_base="https://forge.example.test/api/v3"),
     )
 
+    # 7. CHANGES_REQUESTED is always vetoed (even on --auto/--consent) and --auto is refused on consent-label repos:
+    assert cli.main(["merge", "--repo", "org/consent", "--number", "1", "--auto", "--json"]) == 2
+    assert "--consent" in json.loads(capsys.readouterr().out)["error"]
+
+    class _ChangesReqDriver(_FakeDriver):
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            base = super().get_status(repo, number, config=config, token=token)
+            base["reviewDecision"] = "CHANGES_REQUESTED"
+            return base
+
+    drivers["github"] = _ChangesReqDriver("github")
+    assert cli.main(["merge", "--repo", "org/consent", "--number", "2", "--consent", "--json"]) == 2
+    assert "CHANGES_REQUESTED" in json.loads(capsys.readouterr().out)["error"]
+
+    # 8. `set --url` updates `repo` from the URL:
+    wt_url_dir = tmp_path / "wt-url"
+    wt_url_dir.mkdir()
+    wt_store = home / ".agent-worktrees" / "worktrees"
+    wt_store.mkdir(parents=True, exist_ok=True)
+    rec = wt_store / "url-wt.yaml"
+    rec.write_text(
+        yaml.safe_dump({
+            "worktree_id": "url-wt",
+            "worktree_path": str(wt_url_dir),
+            "prs": [{"repo": "org/a", "number": 10, "state": "open"}],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(wt_url_dir)
+    assert cli.main([
+        "set", "--pr", "10", "--number", "20", "--url", "https://github.com/org/b/pull/20", "--json",
+    ]) == 0
+    capsys.readouterr()
+    assert yaml.safe_load(rec.read_text(encoding="utf-8"))["pr"]["repo"] == "org/b"
+
 
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
     """Static guard: standalone CLI modules must never shell out to agent-worktrees PR subcommands."""

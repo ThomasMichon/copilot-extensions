@@ -13,6 +13,7 @@ import tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 import yaml
 from agent_procutil import no_window_kwargs
@@ -275,6 +276,24 @@ def resolve_active_tracked_pr(
     return None
 
 
+def _repo_from_pr_url(url: str) -> str | None:
+    """Extract ``owner/repo`` (or ADO ``project/repo``) from a GitHub/Gitea/ADO PR URL."""
+    stripped = url.strip()
+    if "://" not in stripped:
+        return None
+    segments = [seg for seg in urlsplit(stripped).path.split("/") if seg]
+    if "_git" in segments:
+        git_idx = segments.index("_git")
+        if git_idx >= 1 and git_idx + 1 < len(segments):
+            return f"{segments[git_idx - 1]}/{segments[git_idx + 1]}"
+    for marker in ("pull", "pulls"):
+        if marker in segments:
+            idx = segments.index(marker)
+            if idx >= 2:
+                return f"{segments[idx - 2]}/{segments[idx - 1]}"
+    return None
+
+
 def update_local_tracked_pr(
     cwd: Path | None = None,
     *,
@@ -346,8 +365,15 @@ def update_local_tracked_pr(
             target_idx = _select_active_pr_index(prs)
 
         entry = dict(prs[target_idx]) if target_idx is not None else {}
+        url_repo = _repo_from_pr_url(url) if url is not None else None
+        if repo is not None and url_repo is not None and url_repo.casefold() != repo.casefold():
+            raise ValueError(
+                f"inconsistent PR URL {url!r} (repo {url_repo!r}) for explicit repo {repo!r}"
+            )
         if repo is not None:
             entry["repo"] = repo
+        elif url_repo is not None:
+            entry["repo"] = url_repo
         if url is not None:
             entry["url"] = url
         if number is not None:
@@ -438,12 +464,14 @@ def git_push_branch(
 ) -> dict[str, Any]:
     """Push current HEAD to ``<remote>/<branch>`` directly via fast-forward Git with isolated env."""
     root = (cwd or Path.cwd()).resolve()
+    push_oid = ""
     if expected_head:
         observed_head = current_git_head_sha(root)
         if not observed_head or observed_head.lower() != expected_head.strip().lower():
             raise ValueError(
                 f"local HEAD mismatch in {root}: expected {expected_head}, observed {observed_head or '<none>'}"
             )
+        push_oid = observed_head
     if expected_remote_head is not None:
         # Distinguish omitted (None) from "" (remote branch must be absent).
         # Verify the remote tip read-only without enabling force-pushing so fast-forward
@@ -458,10 +486,13 @@ def git_push_branch(
                 f"remote head mismatch on {remote}/{branch}: "
                 f"expected {expected_remote_head or '<absent>'}, observed {remote_sha or '<absent>'}"
             )
+    if not push_oid:
+        push_oid = current_git_head_sha(root)
+    refspec = f"{push_oid}:refs/heads/{branch}" if push_oid else f"HEAD:refs/heads/{branch}"
     git_bin = shutil.which("git") or "git"
-    argv = [git_bin, "-C", str(root), "push", "-u", remote, f"HEAD:{branch}"]
+    argv = [git_bin, "-C", str(root), "push", "-u", remote, refspec]
     if dry_run:
-        return {"pushed": False, "dry_run": True, "remote": remote, "branch": branch, "argv": argv}
+        return {"pushed": False, "dry_run": True, "remote": remote, "branch": branch, "head_sha": push_oid, "argv": argv}
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ISOLATION_DROP}
     proc = subprocess.run(  # noqa: S603 - fixed fast-forward git push command with isolated env
         argv,
@@ -477,10 +508,9 @@ def git_push_branch(
     if proc.returncode != 0:
         detail = (proc.stderr or proc.stdout).strip() or f"git push to {remote}/{branch} failed"
         raise RuntimeError(detail)
-    head_sha = current_git_head_sha(root)
     return {
         "pushed": True,
         "remote": remote,
         "branch": branch,
-        "head_sha": head_sha,
+        "head_sha": push_oid or current_git_head_sha(root),
     }
