@@ -220,6 +220,7 @@ def begin_constant_target_mirror(
 ) -> ConstantTargetTransaction:
     """Mirror verified ``staged`` directories and receipts into constant ``target`` transactionally."""
     preparation._remaining(deadline)
+    _publish._ensure_windows_explicit_user_dir_acl(target)
     nonce = uuid.uuid4().hex[:12]
     backup_staging = target.parent / f".{target.name}.backup-{nonce}"
     procutil_module("_daemon_instance_owner").mkdir_private(backup_staging)

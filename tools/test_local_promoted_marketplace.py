@@ -821,3 +821,145 @@ def test_parse_marketplace_plugins_refuses_overlapping_sources(tmp_path: Path) -
     commit = base_tests._commit(repo, "Overlapping plugin sources")
     with pytest.raises(marketplace.LocalPromotionError, match="overlapping plugin source"):
         marketplace.discover_expected_plugins(repo, commit, deadline=time.monotonic() + 30.0)
+
+
+def test_sddl_explicit_user_access_detects_owner_rights_and_admin_owner() -> None:
+    import _local_promoted_marketplace_publish as _publish
+
+    user_sid = "S-1-5-21-100-200-300-1001"
+    # Legacy OWNER RIGHTS-only protected DACL lacks an explicit TokenUser ACE.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)",
+        user_sid, directory=True,
+    )
+    # S4U-created file/dir owned by BUILTIN\Administrators (BA or S-1-5-32-544) must fail check.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:S-1-5-32-544D:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;{user_sid})",
+        user_sid, directory=False,
+    )
+    # Explicit deny ACE for TokenUser must fail check even when an allow ACE exists.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(D;;FA;;;{user_sid})(A;;FA;;;{user_sid})",
+        user_sid, directory=False,
+    )
+    # Directory allow ACE without OI+CI inheritance flags must fail directory check.
+    assert not _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    # Canonical explicit TokenUser SDDL (protected and inherited) passes.
+    assert _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    assert _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;FA;;;{user_sid})",
+        user_sid, directory=True,
+    )
+    assert _publish._sddl_has_explicit_user_access(
+        f"O:{user_sid}D:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;FA;;;{user_sid})",
+        user_sid, directory=False,
+    )
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows ACL repair regression test")
+def test_windows_inplace_sync_repairs_legacy_owner_rights_dacl_and_pins_token_user(
+    tmp_path: Path,
+) -> None:
+    import ctypes
+    from ctypes import wintypes
+
+    import _local_promoted_footprint_fs as _fs
+    import _local_promoted_marketplace_publish as _publish
+    from source_preparation_process import procutil_module
+
+    owner_mod = procutil_module("_daemon_instance_owner")
+    user_sid = owner_mod._current_sids(os.getpid())[0]
+
+    src = tmp_path / "src-marketplace"
+    dst = tmp_path / "dst-marketplace"
+    (src / ".github" / "plugin").mkdir(parents=True)
+    (src / "plugins" / "demo" / "skills" / "sub").mkdir(parents=True)
+    catalog_bytes = b'{"name":"demo","plugins":[{"name":"demo","source":"plugins/demo"}]}\n'
+    (src / ".github" / "plugin" / "marketplace.json").write_bytes(catalog_bytes)
+    (src / "plugins" / "demo" / "plugin.json").write_bytes(b'{"name":"demo","version":"1.0.0"}\n')
+    (src / "plugins" / "demo" / "skills" / "sub" / "SKILL.md").write_bytes(b"# Updated skill\n")
+
+    # Seed existing destination with unchanged marketplace.json and legacy OWNER RIGHTS-only DACL.
+    (dst / ".github" / "plugin").mkdir(parents=True)
+    (dst / ".github" / "plugin" / "marketplace.json").write_bytes(catalog_bytes)
+
+    advapi, kernel = owner_mod._apis()
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.argtypes = [
+        wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p),
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW.restype = wintypes.BOOL
+    advapi.GetSecurityDescriptorDacl.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(wintypes.BOOL),
+        ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(wintypes.BOOL),
+    ]
+    advapi.GetSecurityDescriptorDacl.restype = wintypes.BOOL
+    advapi.SetNamedSecurityInfoW.argtypes = [
+        wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD,
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+    ]
+    advapi.SetNamedSecurityInfoW.restype = wintypes.DWORD
+
+    legacy_sddl = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)"
+    sd = ctypes.c_void_p()
+    assert advapi.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        legacy_sddl, 1, ctypes.byref(sd), None,
+    )
+    try:
+        present, dacl, defaulted = wintypes.BOOL(), ctypes.c_void_p(), wintypes.BOOL()
+        assert advapi.GetSecurityDescriptorDacl(
+            sd, ctypes.byref(present), ctypes.byref(dacl), ctypes.byref(defaulted),
+        )
+        assert present.value
+        assert advapi.SetNamedSecurityInfoW(
+            str(dst), 1, _publish._SDDL_PROTECTED_DACL_INFO, None, None, dacl, None,
+        ) == 0
+    finally:
+        kernel.LocalFree(sd)
+
+    # Confirm preconditions: legacy dst lacks an explicit TokenUser ACE.
+    assert not _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(dst), user_sid, directory=True,
+    )
+
+    _publish._sync_directory_in_place(src, dst, deadline=time.monotonic() + 30.0)
+
+    # Repaired dst, new nested subdir, unchanged marketplace.json, and new payload files
+    # all pin Owner=TokenUser and carry an explicit TokenUser allow ACE.
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(dst), user_sid, directory=True,
+    )
+    assert _publish._sddl_has_explicit_user_access(
+        _publish._read_windows_sddl(dst / "plugins" / "demo" / "skills" / "sub"),
+        user_sid, directory=True,
+    )
+    for rel in (
+        ".github/plugin/marketplace.json",
+        "plugins/demo/plugin.json",
+        "plugins/demo/skills/sub/SKILL.md",
+    ):
+        written = dst / rel
+        assert _publish._sddl_has_explicit_user_access(
+            _publish._read_windows_sddl(written), user_sid, directory=False,
+        ), f"Expected explicit TokenUser access on {written}"
+        assert written.read_bytes() == (src / rel).read_bytes()
+
+    # Selector temp file also pins Owner=TokenUser + explicit TokenUser allow ACE.
+    selector_tmp = _fs.write_selector_temp(dst, {"schema": "test", "version": 1})
+    try:
+        assert _publish._sddl_has_explicit_user_access(
+            _publish._read_windows_sddl(selector_tmp), user_sid, directory=False,
+        )
+    finally:
+        selector_tmp.unlink(missing_ok=True)
+
