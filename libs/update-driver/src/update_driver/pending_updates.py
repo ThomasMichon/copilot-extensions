@@ -357,15 +357,21 @@ def supersede_waiting(
 
 def peek_next_request(root: Path, request_id: str | None) -> Any:
     """Read the next pending/selected request outside SQLite's write transaction."""
-    from .core import _database, _request
+    from .core import HotJournalRecoveryError, _database, _request
 
     if not (root / "queue.sqlite3").is_file():
         return None
-    with _database(root, create=False) as db:
-        row = (
-            db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
-            if request_id is not None else db.execute(
-                "SELECT * FROM requests WHERE state='pending' ORDER BY rowid LIMIT 1",
-            ).fetchone()
-        )
-    return None if row is None else _request(row, root)
+    for create in (False, True):
+        try:
+            with _database(root, create=create) as db:
+                row = (
+                    db.execute("SELECT * FROM requests WHERE id=?", (request_id,)).fetchone()
+                    if request_id is not None else db.execute(
+                        "SELECT * FROM requests WHERE state='pending' ORDER BY rowid LIMIT 1",
+                    ).fetchone()
+                )
+            return None if row is None else _request(row, root)
+        except HotJournalRecoveryError:
+            if create:
+                raise
+    return None

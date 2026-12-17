@@ -725,6 +725,13 @@ def test_update_driver_request_context_uses_app_footprint_manager_root_on_select
     )
     assert automatic_updates.automatic_update_refusal(pinned_auto_spec) is None
 
+    # If the profile rolls back from selector=new to legacy while that automatic request is
+    # pending, automatic_update_refusal must recheck the live legacy Manager policy so opt-out holds.
+    _set_selector(profile_home, "legacy")
+    rollback_refusal = automatic_updates.automatic_update_refusal(pinned_auto_spec)
+    assert rollback_refusal is not None and "maintenance.automatic is false" in rollback_refusal
+    _set_selector(profile_home, "new")
+
     # Executor-side refusal for unpinned launch-update --auto --no-update --with-reconcile
     # when selector=new and unready app Manager disables automatic updates while legacy allows them.
     import argparse as _argparse
