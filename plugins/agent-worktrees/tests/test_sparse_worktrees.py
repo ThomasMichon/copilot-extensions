@@ -320,3 +320,33 @@ class TestSparseRecordPersistenceAndCli:
             mode="no-cone", paths=(), raw_patterns=("/sub/", "!/sub/b/", "/root-only.txt"),
         )
         monkeypatch.setattr(worktree_creation, "_create_worktree_core", orig_core)
+
+    def test_worktrees_projection_accepts_sparse_mode_and_sparse_paths(self) -> None:
+        import json
+        from agent_worktrees import worktrees_projection
+        from agent_worktrees.worktrees_projection_index import ProjectionError
+
+        row: dict[str, object] = {
+            "id": "sample-sparse-1234",
+            "branch": "worktree/sample-sparse-1234",
+            "path": "/tmp/sample-sparse-1234",
+            "repo": "example",
+            "machine": "host-a",
+            "platform": "linux",
+            "machine_identity_version": 1,
+            "environment": "linux",
+            "execution_machine": "host-a",
+            "status": "active",
+            "started_at": "2026-12-17T00:00:00",
+            "sparse_mode": "cone",
+            "sparse_paths": ["apps/a", "docs/apps/a"],
+        }
+        wid, encoded = worktrees_projection._encode_row(row)
+        assert wid == "sample-sparse-1234"
+        decoded = json.loads(encoded)
+        assert decoded["sparse_mode"] == "cone"
+        assert decoded["sparse_paths"] == ["apps/a", "docs/apps/a"]
+
+        bad_row: dict[str, object] = {**row, "sparse_paths": "apps/a"}
+        with pytest.raises(ProjectionError):
+            worktrees_projection._encode_row(bad_row)
