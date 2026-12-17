@@ -432,27 +432,31 @@ def update_local_tracked_pr(
         elif not entry.get("state"):
             entry["state"] = "open"
 
+        # Stamp monotonic opened_at on newly appended OR reassigned entries that cleared opened_at
+        # so active-PR ranking never regresses to an older open PR.
+        if not entry.get("opened_at"):
+            now_dt = datetime.now(timezone.utc)
+            latest_dt: datetime | None = None
+            for idx_ex, existing in enumerate(prs):
+                if target_idx is not None and idx_ex == target_idx:
+                    continue
+                raw_ts = existing.get("opened_at")
+                if isinstance(raw_ts, str) and raw_ts.strip():
+                    try:
+                        parsed_dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+                        if parsed_dt.tzinfo is None:
+                            parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
+                        if latest_dt is None or parsed_dt > latest_dt:
+                            latest_dt = parsed_dt
+                    except ValueError:
+                        pass
+            if latest_dt is not None and now_dt <= latest_dt:
+                now_dt = latest_dt + timedelta(seconds=1)
+            entry["opened_at"] = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
         if target_idx is not None:
             prs[target_idx] = entry
         else:
-            # Stamp monotonic opened_at so newly appended PRs rank above older open PRs.
-            if not entry.get("opened_at"):
-                now_dt = datetime.now(timezone.utc)
-                latest_dt: datetime | None = None
-                for existing in prs:
-                    raw_ts = existing.get("opened_at")
-                    if isinstance(raw_ts, str) and raw_ts.strip():
-                        try:
-                            parsed_dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
-                            if parsed_dt.tzinfo is None:
-                                parsed_dt = parsed_dt.replace(tzinfo=timezone.utc)
-                            if latest_dt is None or parsed_dt > latest_dt:
-                                latest_dt = parsed_dt
-                        except ValueError:
-                            pass
-                if latest_dt is not None and now_dt <= latest_dt:
-                    now_dt = latest_dt + timedelta(seconds=1)
-                entry["opened_at"] = now_dt.replace(microsecond=0).isoformat().replace("+00:00", "Z")
             prs.append(entry)
         record["prs"] = prs
         record["pr"] = dict(entry)
@@ -474,6 +478,68 @@ def update_local_tracked_pr(
     return {"ok": True, "worktree_record": str(path), "pr": entry}
 
 
+def canonical_provider_authority(protocol: str, api_base: str) -> str:
+    """Return canonical provider endpoint authority (including port, subpath, and ADO org)."""
+    proto = normalize_protocol(protocol) or ""
+    norm = _normalize_api_base(api_base) if api_base else ""
+    if proto == "github":
+        if not norm or norm in {"https://github.com", "https://api.github.com"}:
+            return "https://github.com"
+        return norm[:-7] if norm.endswith("/api/v3") else norm
+    if proto == "azure-devops" and norm:
+        parsed = urlsplit(norm)
+        host = (parsed.hostname or "").lower()
+        port = f":{parsed.port}" if parsed.port else ""
+        segs = [s for s in parsed.path.split("/") if s]
+        if host.endswith(".visualstudio.com"):
+            return f"https://dev.azure.com/{host.split('.', 1)[0].lower()}"
+        if segs:
+            return f"{parsed.scheme.lower()}://{host}{port}/{segs[0].lower()}"
+        return f"{parsed.scheme.lower()}://{host}{port}"
+    return norm.lower()
+
+
+def extract_tracked_pr_binding(entry: dict[str, Any]) -> tuple[str, str]:
+    """Extract ``(protocol, api_base)`` from a local tracked PR entry."""
+    entry_proto = normalize_protocol(entry.get("provider")) or ""
+    obs_api = str(entry.get("head_observed_api_base") or "").strip()
+    if obs_api:
+        norm_obs = _normalize_api_base(obs_api)
+        if not entry_proto:
+            host = (urlsplit(norm_obs).hostname or "").lower()
+            if host in {"github.com", "api.github.com"} or host.endswith(".github.com"):
+                entry_proto = "github"
+            elif host == "dev.azure.com" or host.endswith(".visualstudio.com"):
+                entry_proto = "azure-devops"
+        return entry_proto, norm_obs
+    raw_url = str(entry.get("url") or "").strip()
+    if raw_url and "://" in raw_url:
+        parsed = urlsplit(raw_url)
+        scheme = parsed.scheme.lower()
+        host = (parsed.hostname or "").lower()
+        port = f":{parsed.port}" if parsed.port else ""
+        netloc = f"{host}{port}"
+        segs = [s for s in parsed.path.split("/") if s]
+        if host == "dev.azure.com" and segs:
+            return entry_proto or "azure-devops", f"https://dev.azure.com/{segs[0]}"
+        if host.endswith(".visualstudio.com"):
+            return entry_proto or "azure-devops", f"https://dev.azure.com/{host.split('.', 1)[0]}"
+        if host == "github.com":
+            return entry_proto or "github", ""
+        if entry_proto == "github" or host.endswith(".github.com"):
+            return entry_proto or "github", f"{scheme}://{netloc}/api/v3"
+        prefix = ""
+        for marker in ("pulls", "pull"):
+            if marker in segs:
+                idx = segs.index(marker)
+                if idx >= 2:
+                    prefix_segs = segs[: idx - 2]
+                    prefix = "/" + "/".join(prefix_segs) if prefix_segs else ""
+                break
+        return entry_proto, f"{scheme}://{netloc}{prefix}"
+    return entry_proto, ""
+
+
 def _entry_matches_binding(
     entry: dict[str, Any],
     *,
@@ -482,32 +548,17 @@ def _entry_matches_binding(
     inherited_protocol: str = "",
     inherited_api_base: str = "",
 ) -> bool:
-    """Return True iff tracked PR entry matches the closed PR's provider and endpoint."""
+    """Return True iff tracked PR entry matches the closed PR's provider and full endpoint."""
     want_proto = normalize_protocol(protocol) or ""
-    want_api = _normalize_api_base(api_base) if api_base else ""
-    want_host = (urlsplit(want_api).hostname or "").lower() if want_api else (
-        "github.com" if want_proto == "github" else ""
-    )
-    entry_proto = normalize_protocol(entry.get("provider")) or normalize_protocol(inherited_protocol) or ""
-    if want_proto and entry_proto and entry_proto != want_proto:
+    entry_proto, entry_api = extract_tracked_pr_binding(entry)
+    eff_proto = entry_proto or normalize_protocol(inherited_protocol) or ""
+    if want_proto and eff_proto and eff_proto != want_proto:
         return False
-    obs_api = str(entry.get("head_observed_api_base") or "").strip()
-    if obs_api:
-        norm_obs = _normalize_api_base(obs_api)
-        if want_api and norm_obs != want_api:
-            return False
-        if want_proto == "github" and not want_api and norm_obs not in {"", "https://github.com", "https://api.github.com"}:
-            return False
-    raw_url = str(entry.get("url") or "").strip()
-    if raw_url and "://" in raw_url:
-        entry_host = (urlsplit(raw_url).hostname or "").lower()
-        if want_host and entry_host and entry_host != want_host:
-            return False
-    elif not obs_api and inherited_api_base:
-        norm_inh = _normalize_api_base(inherited_api_base)
-        inh_host = (urlsplit(norm_inh).hostname or "").lower()
-        if want_host and inh_host and inh_host != want_host:
-            return False
+    eff_api = entry_api or inherited_api_base
+    want_auth = canonical_provider_authority(want_proto, api_base)
+    entry_auth = canonical_provider_authority(eff_proto or want_proto, eff_api)
+    if want_auth and entry_auth and want_auth != entry_auth:
+        return False
     return True
 
 

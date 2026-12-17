@@ -38,8 +38,11 @@ from .standalone_subscriptions import (
     resolve_state_root,
 )
 from .standalone_worktree import (
+    canonical_provider_authority,
+    extract_tracked_pr_binding,
     list_tracked_prs,
     resolve_active_tracked_pr,
+    resolve_active_tracked_pr_entry,
 )
 from .watch_contract import ALL_TRANSITIONS as _WATCH_CONTRACT_TRANSITIONS
 from .watch_contract import Baseline, PRSnapshot, compute_transitions
@@ -120,6 +123,24 @@ def resolve_target(
             resolved_number = resolved_number if resolved_number is not None else active_number
             if type(resolved_number) is not int or resolved_number < 1:
                 raise ValueError("--number must be positive")
+            tracked_entry = resolve_active_tracked_pr_entry(cwd, project=project)
+            if isinstance(tracked_entry, dict):
+                t_proto, t_api = extract_tracked_pr_binding(tracked_entry)
+                if t_proto:
+                    if protocol and protocol.strip().lower() != t_proto:
+                        raise ValueError(
+                            f"active tracked PR {active_repo}#{active_number} belongs to {t_proto!r}, "
+                            f"not {protocol!r}; pass --repo and --number explicitly"
+                        )
+                    protocol = protocol or t_proto
+                if t_api:
+                    eff_p = protocol or t_proto or "github"
+                    if api_base and canonical_provider_authority(eff_p, api_base) != canonical_provider_authority(eff_p, t_api):
+                        raise ValueError(
+                            f"active tracked PR {active_repo}#{active_number} belongs to {t_api!r}, "
+                            f"not {api_base!r}; pass --repo and --number explicitly"
+                        )
+                    api_base = api_base or t_api
 
     _driver, config = resolve_driver_and_config(
         repo=resolved_repo,
@@ -214,8 +235,8 @@ _ALL_TRANSITIONS = frozenset(_WATCH_CONTRACT_TRANSITIONS) | frozenset({
     "merged", "closed", "pushed", "review_changed", "updated", "any",
 })
 _OBSERVATION_TRANSITIONS = frozenset({
-    "commented", "review_changed", "votes_changed", "approvals_changed",
-    "threads_changed", "policies_changed", "gates_changed", "ready_for_human",
+    "approved", "changes_requested", "commented", "review_changed", "votes_changed",
+    "approvals_changed", "threads_changed", "policies_changed", "gates_changed", "ready_for_human",
 })
 
 
@@ -316,14 +337,24 @@ def _matched_transitions(
         matched.append("closed")
     if ("pushed" in until_tokens or "any" in until_tokens) and head_changed:
         matched.append("pushed")
-    if ("approved" in until_tokens or "any" in until_tokens) and cur_review == "APPROVED" and (
-        base_review != "APPROVED" or head_changed
-    ):
-        matched.append("approved")
-    if ("changes_requested" in until_tokens or "any" in until_tokens) and (
-        cur_review == "CHANGES_REQUESTED"
-    ) and (base_review != "CHANGES_REQUESTED" or head_changed):
-        matched.append("changes_requested")
+    b_obs = baseline.observation if baseline is not None and isinstance(baseline.observation, dict) else None
+    c_obs = current.observation if isinstance(current.observation, dict) else None
+    b_app = b_obs.get("approved_review_ids") if b_obs is not None else None
+    c_app = c_obs.get("approved_review_ids") if c_obs is not None else None
+    if "approved" in until_tokens or "any" in until_tokens:
+        if isinstance(b_app, list) and isinstance(c_app, list):
+            if set(c_app) - set(b_app):
+                matched.append("approved")
+        elif cur_review == "APPROVED" and base_review != "APPROVED":
+            matched.append("approved")
+    b_chg = b_obs.get("changes_requested_review_ids") if b_obs is not None else None
+    c_chg = c_obs.get("changes_requested_review_ids") if c_obs is not None else None
+    if "changes_requested" in until_tokens or "any" in until_tokens:
+        if isinstance(b_chg, list) and isinstance(c_chg, list):
+            if set(c_chg) - set(b_chg):
+                matched.append("changes_requested")
+        elif cur_review == "CHANGES_REQUESTED" and base_review != "CHANGES_REQUESTED":
+            matched.append("changes_requested")
     if ("approval_dismissed" in until_tokens or "any" in until_tokens) and (
         base_review == "APPROVED" and cur_review != "APPROVED"
     ):
@@ -866,18 +897,14 @@ def run_cursor(
 
 
 def run_diff(
-    args: argparse.Namespace,
-    *,
-    watch_request: WatchRequest | None = None,
-    state_root: Path | None = None,
+    args: argparse.Namespace, *, watch_request: WatchRequest | None = None, state_root: Path | None = None,
 ) -> int:
     json_mode = bool(getattr(args, "json", False))
     root = resolve_state_root(explicit=state_root)
     try:
         repo, number, config = resolve_pr_target(args, verb="diff")
         enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
-        driver = get_protocol_driver(config.protocol)
-        payload = driver.get_diff(repo, number, config=config)
+        payload = get_protocol_driver(config.protocol).get_diff(repo, number, config=config)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
         return 2 if isinstance(exc, ValueError) else 1
@@ -885,71 +912,53 @@ def run_diff(
     if json_mode:
         print(json.dumps(payload, indent=2, sort_keys=True))
     elif unsupported:
-        detail = str(payload.get("error") or f"diff acquisition is not supported for {config.protocol}")
-        print(f"agent-pull-requests: {detail}", file=sys.stderr)
+        print(f"agent-pull-requests: {payload.get('error') or f'diff acquisition is not supported for {config.protocol}'}", file=sys.stderr)
     else:
         print(str(payload.get("diff") or ""))
     return 1 if unsupported else 0
 
 
 def run_threads(
-    args: argparse.Namespace,
-    *,
-    watch_request: WatchRequest | None = None,
-    state_root: Path | None = None,
+    args: argparse.Namespace, *, watch_request: WatchRequest | None = None, state_root: Path | None = None,
 ) -> int:
     json_mode = bool(getattr(args, "json", False))
     root = resolve_state_root(explicit=state_root)
     try:
         repo, number, config = resolve_pr_target(args, verb="threads")
-        enroll_for_review_lifecycle(
-            repo, number, config=config, watch_request=watch_request, state_root=root,
-        )
-        driver = get_protocol_driver(config.protocol)
-        payload = driver.get_threads(repo, number, config=config)
+        enroll_for_review_lifecycle(repo, number, config=config, watch_request=watch_request, state_root=root)
+        payload = get_protocol_driver(config.protocol).get_threads(repo, number, config=config)
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
         return 2 if isinstance(exc, ValueError) else 1
     if json_mode:
         print(json.dumps(payload, indent=2, sort_keys=True))
     else:
-        threads = payload.get("threads") or []
-        print(f"{len(threads)} thread(s) on {repo}#{number}")
+        print(f"{len(payload.get('threads') or [])} thread(s) on {repo}#{number}")
     return 0
 
 
 def run_bar(
-    args: argparse.Namespace,
-    *,
-    watch_request: WatchRequest | None = None,
-    state_root: Path | None = None,
+    args: argparse.Namespace, *, watch_request: WatchRequest | None = None, state_root: Path | None = None,
 ) -> int:
     """Fail closed rather than substituting a partial readiness check without current-head reviewer clauses."""
     del watch_request, state_root
     emit_error(
         "standalone merge-bar evaluation requires current-head reviewer-evidence and finding clauses "
         "(--worktrees-command); refusing to report a partial check as PASS",
-        json_mode=bool(getattr(args, "json", False)),
-        repo=getattr(args, "repo", None),
-        number=getattr(args, "number", None),
+        json_mode=bool(getattr(args, "json", False)), repo=getattr(args, "repo", None), number=getattr(args, "number", None),
     )
     return 2
 
 
 def run_rounds(
-    args: argparse.Namespace,
-    *,
-    watch_request: WatchRequest | None = None,
-    state_root: Path | None = None,
+    args: argparse.Namespace, *, watch_request: WatchRequest | None = None, state_root: Path | None = None,
 ) -> int:
     """Fail closed rather than substituting thread counts for review-round convergence telemetry."""
     del watch_request, state_root
     emit_error(
         "standalone rounds convergence evaluation is not supported without --worktrees-command; "
         "refusing to report unrelated thread counts as round convergence",
-        json_mode=bool(getattr(args, "json", False)),
-        repo=getattr(args, "repo", None),
-        number=getattr(args, "number", None),
+        json_mode=bool(getattr(args, "json", False)), repo=getattr(args, "repo", None), number=getattr(args, "number", None),
     )
     return 2
 
@@ -959,8 +968,7 @@ def run_research(args: argparse.Namespace) -> int:
     emit_error(
         "standalone live provider branch-protection research is not supported without --worktrees-command; "
         "use `agent-pull-requests subscriptions resolve-config` to inspect resolved local PR configuration",
-        json_mode=bool(getattr(args, "json", False)),
-        repo=getattr(args, "repo", None),
+        json_mode=bool(getattr(args, "json", False)), repo=getattr(args, "repo", None),
     )
     return 2
 
@@ -970,24 +978,14 @@ def run_author_capabilities(args: argparse.Namespace) -> int:
     try:
         repo, _, config = resolve_target(args, verb="author-capabilities", require_number=False)
         payload = {
-            "schema": "agent-pull-requests.standalone-capabilities",
-            "version": 1,
-            "standalone": True,
-            "repo": repo,
-            "provider": config.protocol,
-            "api_base": config.api_base,
-            "perspective": config.perspective,
+            "schema": "agent-pull-requests.standalone-capabilities", "version": 1, "standalone": True,
+            "repo": repo, "provider": config.protocol, "api_base": config.api_base, "perspective": config.perspective,
             "operations": {
-                "qualified-create": True,
-                "metadata-update": True,
-                "draft-ready": True,
-                "reviewer-request": True,
-                "comment-post": True,
-                "review-submit": True,
+                "qualified-create": True, "metadata-update": True, "draft-ready": True, "reviewer-request": True,
+                "comment-post": True, "review-submit": True,
                 "thread-resolve": config.protocol in {"github", "azure-devops"},
                 "thread-reopen": config.protocol in {"github", "azure-devops"},
-                "pr-close": True,
-                "source-push": True,
+                "pr-close": True, "source-push": True,
             },
         }
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:

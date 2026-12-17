@@ -89,14 +89,16 @@ def _review_fingerprint_observation(reviews: list[dict[str, Any]]) -> dict[str, 
         for r in reviews
         if isinstance(r, dict)
     ]
-    digest = hashlib.sha256(
-        json.dumps(summary, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
+    digest = hashlib.sha256(json.dumps(summary, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
     commented = [r for r in summary if str(r.get("state") or "").upper() == "COMMENT"]
-    comment_digest = hashlib.sha256(
-        json.dumps(commented, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    ).hexdigest()
-    return {"fingerprints": {"approvals": digest, "comments": comment_digest}}
+    comment_digest = hashlib.sha256(json.dumps(commented, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+    approved_ids = sorted(str(r["id"]) for r in summary if str(r.get("state") or "").upper() == "APPROVED" and not r.get("dismissed") and r.get("id"))
+    changes_ids = sorted(str(r["id"]) for r in summary if str(r.get("state") or "").upper() == "REQUEST_CHANGES" and not r.get("dismissed") and r.get("id"))
+    return {
+        "fingerprints": {"approvals": digest, "comments": comment_digest},
+        "approved_review_ids": approved_ids,
+        "changes_requested_review_ids": changes_ids,
+    }
 
 
 class GiteaProtocolDriver:

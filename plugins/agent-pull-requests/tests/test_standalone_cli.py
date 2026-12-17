@@ -1427,6 +1427,138 @@ def test_round11_new_absent_branch_fail_closed_push_abandon_local_and_set_active
     assert closed_rec["state"] == "closed" and closed_rec["provider_confirmed_terminal"] is True
 
 
+def test_round13_implicit_binding_review_id_approvals_opened_at_and_ado_org_match(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify implicit tracked provider/endpoint binding, review-ID approval wait, monotonic opened_at on set, and ADO org matching."""
+    class _ApprovalDriver(_FakeDriver):
+        def __init__(self, proto: str) -> None:
+            super().__init__(proto)
+            self.seq: list[PRSnapshot] = []
+
+        def get_snapshot(self, repo: str, number: int, *, config: Any, token: Any = None) -> PRSnapshot:
+            return self.seq.pop(0) if self.seq else self.snapshot
+
+    gh_drv = _ApprovalDriver("github")
+    gt_drv = _ApprovalDriver("gitea")
+    ado_drv = _ApprovalDriver("azure-devops")
+    _isolate_env(tmp_path, monkeypatch, {"github": gh_drv, "gitea": gt_drv, "azure-devops": ado_drv})
+    home = tmp_path / "home"
+    (home / ".agent-worktrees").mkdir(parents=True, exist_ok=True)
+    git_bin = shutil.which("git") or "git"
+
+    wt = tmp_path / "wt-r13"
+    wt.mkdir()
+    subprocess.run([git_bin, "init", "-b", "feat/r13"], cwd=wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.name", "Test"], cwd=wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "config", "user.email", "t@example.test"], cwd=wt, check=True, capture_output=True)  # noqa: S603
+    subprocess.run([git_bin, "remote", "add", "origin", "https://github.com/org/app.git"], cwd=wt, check=True, capture_output=True)  # noqa: S603
+    (home / ".agent-worktrees" / "repos.yaml").write_text(
+        yaml.safe_dump({"repos": {"r13proj": {"remote": "https://github.com/org/app.git"}}}),
+        encoding="utf-8",
+    )
+    wt_meta = home / ".r13proj" / "worktrees"
+    wt_meta.mkdir(parents=True)
+    rec = wt_meta / "wt-r13.yaml"
+    monkeypatch.chdir(wt)
+
+    # 1. Implicit close --confirm preserves tracked Gitea provider+endpoint instead of falling through to GitHub origin:
+    rec.write_text(
+        yaml.safe_dump({
+            "worktree_id": "wt-r13",
+            "worktree_path": str(wt),
+            "prs": [{
+                "repo": "org/app",
+                "number": 15,
+                "state": "open",
+                "provider": "gitea",
+                "url": "https://forge.example.test/org/app/pulls/15",
+            }],
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main(["close", "--confirm", "--json"]) == 0
+    capsys.readouterr()
+    assert any(call[0] == "close_pull" and call[1]["number"] == 15 for call in gt_drv.calls)
+    assert not any(call[0] == "close_pull" for call in gh_drv.calls)
+
+    # 2. Reassigning the newer of two open PRs via `set --number` keeps it active by restoring monotonic opened_at:
+    rec.write_text(
+        yaml.safe_dump({
+            "worktree_id": "wt-r13",
+            "worktree_path": str(wt),
+            "prs": [
+                {"repo": "org/app", "number": 1, "state": "open", "opened_at": "2026-12-16T01:00:00Z"},
+                {"repo": "org/app", "number": 2, "state": "open", "opened_at": "2026-12-16T02:00:00Z"},
+            ],
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main(["set", "--number", "3", "--url", "https://github.com/org/app/pull/3", "--json"]) == 0
+    capsys.readouterr()
+    saved = yaml.safe_load(rec.read_text(encoding="utf-8"))["prs"]
+    assert saved[1]["number"] == 3 and saved[1]["opened_at"] > saved[0]["opened_at"]
+    from agent_pull_requests.standalone_worktree import resolve_active_tracked_pr
+    assert resolve_active_tracked_pr(wt, home=home) == ("org/app", 3)
+
+    # 3. Full ADO organization endpoint check: abandoning org-b does NOT close org-a's tracked PR:
+    rec.write_text(
+        yaml.safe_dump({
+            "worktree_id": "wt-r13",
+            "worktree_path": str(wt),
+            "prs": [{
+                "repo": "Proj/App",
+                "number": 7,
+                "state": "open",
+                "provider": "azure-devops",
+                "url": "https://dev.azure.com/org-a/Proj/_git/App/pullrequest/7",
+            }],
+        }),
+        encoding="utf-8",
+    )
+    assert cli.main([
+        "abandon", "--repo", "Proj/App", "--number", "7",
+        "--protocol", "azure-devops", "--api-base", "https://dev.azure.com/org-b",
+        "--confirm", "--reason", "other org", "--json",
+    ]) == 0
+    assert json.loads(capsys.readouterr().out).get("local_tracked_pr_closed") is not True
+    assert yaml.safe_load(rec.read_text(encoding="utf-8"))["prs"][0]["state"] == "open"
+
+    # 4. Approval wait: head change alone with retained APPROVED does NOT fire `approved`;
+    #    a second approving review ID on the same head DOES fire `approved`:
+    base_snap = PRSnapshot(
+        pr_state="open", merged=False, head_sha="a" * 40, mergeable="MERGEABLE",
+        review_decision="APPROVED", provider="github",
+        observation={"fingerprints": {"approvals": "f1", "comments": "c1"}, "approved_review_ids": ["r1"], "changes_requested_review_ids": []},
+    )
+    base_cur = standalone_cli.snapshot_cursor(base_snap)
+    gh_drv.seq = [
+        PRSnapshot(
+            pr_state="open", merged=False, head_sha="b" * 40, mergeable="MERGEABLE",
+            review_decision="APPROVED", provider="github",
+            observation={"fingerprints": {"approvals": "f1", "comments": "c1"}, "approved_review_ids": ["r1"], "changes_requested_review_ids": []},
+        ),
+    ]
+    assert cli.main([
+        "wait", "--repo", "org/app", "--number", "50", "--since", base_cur,
+        "--until", "approved", "--interval", "0", "--timeout", "0", "--json",
+    ]) == 3
+    capsys.readouterr()
+
+    gh_drv.seq = [
+        PRSnapshot(
+            pr_state="open", merged=False, head_sha="a" * 40, mergeable="MERGEABLE",
+            review_decision="APPROVED", provider="github",
+            observation={"fingerprints": {"approvals": "f2", "comments": "c1"}, "approved_review_ids": ["r1", "r2"], "changes_requested_review_ids": []},
+        ),
+    ]
+    assert cli.main([
+        "wait", "--repo", "org/app", "--number", "50", "--since", base_cur,
+        "--until", "approved", "--interval", "0", "--timeout", "5", "--json",
+    ]) == 0
+    assert "approved" in json.loads(capsys.readouterr().out)["transitions"]
+
+
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
     """Static guard: standalone CLI modules must never shell out to agent-worktrees PR subcommands."""
     src_dir = Path(__file__).resolve().parents[1] / "src" / "agent_pull_requests"
