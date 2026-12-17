@@ -17,6 +17,7 @@ if ! . "$root/bin/resolve-runtime.sh"; then
     printf '[agent-logger] sync runtime resolver failed.\n' >&2
     exit 126
 fi
+selected_root="${AGENT_RT_ROOT:-$root}"
 [[ -n "$AGENT_RT_PY" ]] || {
     printf '[agent-logger] sync runtime unavailable; use explicit installation management.\n' >&2
     exit 126
@@ -48,7 +49,7 @@ python="$(cat <&"$_selection_result")"
 exec {_selection_result}>&- {_selection_log}>&-
 [[ "$python" == "$AGENT_RT_PY" ]] || exit 1
 unset PYTHONHOME PYTHONPATH
-export AGENT_LOGGER_HOME="$root"
+export AGENT_LOGGER_HOME="$selected_root"
 exec "$python" -I -B -X utf8 -c '
 import os
 import sys

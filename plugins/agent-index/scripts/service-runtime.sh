@@ -15,12 +15,32 @@ for support in resolve-runtime.sh bootstrap-uv.sh native_owned.sh daemon_instanc
     }
 done
 export PYTHONUTF8=1
+AGENT_RT_PY=""
+app_root="$root"
+if [[ "$mode" == engine && ! -e "$root/current-version" &&
+      ! -L "$root/current-version" && ! -e "$root/last-known-good" &&
+      ! -L "$root/last-known-good" ]]; then
+    AGENT_RT_PY="$legacy_python"
+else
+    AGENT_RT_ROOT="$root"
+    AGENT_RT_RESOLVE_TRACE_MODE=read-only
+    if ! . "$root/bin/resolve-runtime.sh"; then
+        printf '[agent-index] service runtime resolver failed.\n' >&2
+        exit 126
+    fi
+    app_root="${AGENT_RT_ROOT:-$root}"
+fi
+[[ -n "$AGENT_RT_PY" ]] || {
+    printf '[agent-index] no completed service runtime is selectable.\n' >&2
+    exit 126
+}
 # Match _default_engine_port() and docs/configuration.md across launchers.
 if [[ "$mode" == engine ]]; then
-    export AGENT_INDEX_ENGINE_HOME="$root"
-    env_file="$root/engine.env"
+    export AGENT_INDEX_ENGINE_HOME="$app_root"
+    env_file="$app_root/engine.env"
 else
-    env_file="$root/service.env"
+    export AGENT_INDEX_HOME="$app_root"
+    env_file="$app_root/service.env"
 fi
 if [[ -f "$env_file" ]]; then
     set -a
@@ -49,23 +69,6 @@ if [[ "$mode" == engine ]]; then
     fi
     export AGENT_INDEX_ENGINE_PORT AGENT_INDEX_PORT="$AGENT_INDEX_ENGINE_PORT"
 fi
-AGENT_RT_PY=""
-if [[ "$mode" == engine && ! -e "$root/current-version" &&
-      ! -L "$root/current-version" && ! -e "$root/last-known-good" &&
-      ! -L "$root/last-known-good" ]]; then
-    AGENT_RT_PY="$legacy_python"
-else
-    AGENT_RT_ROOT="$root"
-    AGENT_RT_RESOLVE_TRACE_MODE=read-only
-    if ! . "$root/bin/resolve-runtime.sh"; then
-        printf '[agent-index] service runtime resolver failed.\n' >&2
-        exit 126
-    fi
-fi
-[[ -n "$AGENT_RT_PY" ]] || {
-    printf '[agent-index] no completed service runtime is selectable.\n' >&2
-    exit 126
-}
 . "$root/bin/native_owned.sh"
 selection="$(mktemp -d -t agent-index-selector.XXXXXXXX)" || exit 1
 _selection_owner=$BASHPID
@@ -93,7 +96,7 @@ exec {_selection_result}>&- {_selection_log}>&-
 [[ "$python" == "$AGENT_RT_PY" ]] || exit 1
 unset PYTHONHOME PYTHONPATH
 export AGENT_INDEX_UV="$uv"
-cd -- "$root"
+cd -- "$app_root"
 if [[ "$mode" == engine ]]; then
     set -- engine run "$@"
 else

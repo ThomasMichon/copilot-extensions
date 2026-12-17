@@ -17,6 +17,7 @@ if ! . "$root/bin/resolve-runtime.sh"; then
     printf '[agent-codespaces] owner runtime resolver failed.\n' >&2
     exit 126
 fi
+selected_root="${AGENT_RT_ROOT:-$root}"
 [[ -n "$AGENT_RT_PY" ]] || {
     printf '[agent-codespaces] owner runtime unavailable; use explicit installation management.\n' >&2
     exit 126
@@ -49,8 +50,8 @@ exec {_selection_result}>&- {_selection_log}>&-
 [[ "$python" == "$AGENT_RT_PY" ]] || exit 1
 unset PYTHONHOME PYTHONPATH
 export PYTHONUTF8=1
-export AGENT_CODESPACES_HOME="$root"
-cd -- "$root"
+export AGENT_CODESPACES_HOME="$selected_root"
+cd -- "$selected_root"
 exec "$python" -I -B -c '
 import os
 import sys

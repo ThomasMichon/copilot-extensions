@@ -259,6 +259,7 @@ function Resolve-RuntimePython([string]$TraceMode = 'ready') {
     $env:AGENT_RT_ROOT = $runtimeRoot
     try {
         . $runtimeResolver -TraceMode $TraceMode
+        if ($env:AGENT_RT_ROOT) { $script:runtimeRoot = $env:AGENT_RT_ROOT }
     } catch {
         [Console]::Error.WriteLine("[agent-containers] runtime resolver failed; update the owning installation: $($_.Exception.Message)")
         Exit-Entry 126
