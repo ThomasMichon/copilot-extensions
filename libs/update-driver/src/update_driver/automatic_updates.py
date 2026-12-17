@@ -169,6 +169,7 @@ def automatic_update_refusal(spec: RequestSpec) -> str | None:
                 def _ready(app_root: Path) -> bool:
                     try:
                         current = app_root / "current-version"
+                        _ordinary(app_root.parent, _stat.S_ISDIR)
                         _ordinary(app_root, _stat.S_ISDIR)
                         current_info = current.lstat()
                         if (

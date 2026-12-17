@@ -33,6 +33,7 @@ def staged_app_manager_ready(app_root: Path) -> bool:
     """Return True only when ``app_root`` selects a completed, single-link staged Manager slot with an interpreter."""
     try:
         current = app_root / "current-version"
+        _require_ordinary(app_root.parent, stat.S_ISDIR)
         _require_ordinary(app_root, stat.S_ISDIR)
         current_info = current.lstat()
         if (
