@@ -149,7 +149,8 @@ def _check_bridge_state_owner(repo_root: Path) -> list[str]:
             continue
         assert tree is not None
         rel = path.relative_to(repo_root).as_posix()
-        if path.name not in BRIDGE_STATE_OWNERS:
+        rel_in_core = path.relative_to(base).as_posix()
+        if rel_in_core not in BRIDGE_STATE_OWNERS:
             for node in ast.walk(tree):
                 if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
                     for target in _iter_assignment_targets(node):
@@ -186,13 +187,24 @@ def _dynamic_update_tasks_lines(tree: ast.AST) -> list[int]:
                         dynamic_in_set = True
             if dynamic_in_set:
                 lines.append(getattr(node, "lineno", 0))
-        elif isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
             if any(
                 isinstance(sub, ast.Constant)
                 and isinstance(sub.value, str)
                 and _SQL_UPDATE_TASKS_SET_RE.search(sub.value)
                 and not re.search(r"\bUPDATE\s+tasks\s+SET\b.*\bWHERE\b", sub.value, re.IGNORECASE | re.DOTALL)
                 for sub in (node.left, node.right)
+            ):
+                lines.append(getattr(node, "lineno", 0))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            if (
+                isinstance(node.left, ast.Constant)
+                and isinstance(node.left.value, str)
+                and re.search(
+                    r"\bUPDATE\s+tasks\s+SET\b(?:(?!\bWHERE\b).)*%",
+                    node.left.value,
+                    re.IGNORECASE | re.DOTALL,
+                )
             ):
                 lines.append(getattr(node, "lineno", 0))
         elif (
@@ -224,7 +236,8 @@ def _check_dispatch_boundaries(repo_root: Path) -> list[str]:
             continue
         assert tree is not None
         rel = path.relative_to(repo_root).as_posix()
-        if path.name not in DISPATCH_STATUS_OWNERS:
+        rel_in_core = path.relative_to(base).as_posix()
+        if rel_in_core not in DISPATCH_STATUS_OWNERS:
             seen_lines: set[int] = set()
             for lineno, text in _extract_string_fragments(tree):
                 if _SQL_STATUS_UPDATE_RE.search(text):

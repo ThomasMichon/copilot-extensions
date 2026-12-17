@@ -94,8 +94,13 @@ def test_bridge_state_assignment_outside_actor_modules_fails(tmp_path: Path) -> 
         tmp_path / BRIDGE_CORE_V2 / "facade.py",
         "def force_idle(actor) -> None:\n    actor._state = 'idle'\n",
     )
+    _write(
+        tmp_path / BRIDGE_CORE_V2 / "subpkg" / "actor.py",
+        "def shadow(actor) -> None:\n    actor._state = 'stopped'\n",
+    )
     violations = check(tmp_path)
     assert any("[bridge-state-owner]" in v and "facade.py" in v for v in violations)
+    assert any("[bridge-state-owner]" in v and "subpkg/actor.py" in v for v in violations)
 
 
 def test_dispatch_raw_sql_status_update_outside_store_modules_fails(tmp_path: Path) -> None:
@@ -119,8 +124,18 @@ def test_dispatch_dynamic_sql_update_tasks_outside_store_modules_fails(tmp_path:
         tmp_path / DISPATCH_CORE_V2 / "lane_runner.py",
         "def sneak(conn, updates, tid):\n    conn.execute(f\"UPDATE tasks SET {', '.join(updates)} WHERE id = ?\", [tid])\n",
     )
+    _write(
+        tmp_path / DISPATCH_CORE_V2 / "admission.py",
+        'def pct(conn, cols, tid):\n    conn.execute("UPDATE tasks SET %s WHERE id = ?" % cols, [tid])\n',
+    )
+    _write(
+        tmp_path / DISPATCH_CORE_V2 / "subpkg" / "store.py",
+        'SQL = "UPDATE tasks SET status = \'started\' WHERE id = ?"\n',
+    )
     violations = check(tmp_path)
     assert any("[dispatch-status-owner]" in v and "lane_runner.py" in v for v in violations)
+    assert any("[dispatch-status-owner]" in v and "admission.py" in v for v in violations)
+    assert any("[dispatch-status-owner]" in v and "subpkg/store.py" in v for v in violations)
 
 
 def test_park_session_with_force_true_or_missing_if_quiescent_fails(tmp_path: Path) -> None:
