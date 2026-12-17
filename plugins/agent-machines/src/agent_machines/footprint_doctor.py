@@ -103,7 +103,7 @@ def _check_env_pins(
     home: Path,
 ) -> None:
     bind_port = env.get("AGENT_VAULT_BIND_PORT")
-    if bind_port is not None and bind_port.strip() not in {"", "0"}:
+    if bind_port is not None and bind_port != "0":
         findings.append(
             FootprintFinding(
                 rule_id="FP-ENV-001",
@@ -111,8 +111,8 @@ def _check_env_pins(
                 severity="error",
                 authority="operator-ceremony",
                 target="AGENT_VAULT_BIND_PORT",
-                summary=f"Retired static AGENT_VAULT_BIND_PORT={bind_port!r} blocks dynamic loopback vault startup.",
-                remediation="Remove AGENT_VAULT_BIND_PORT (or set it to '0') from persistent user/shell environment.",
+                summary=f"Retired or invalid AGENT_VAULT_BIND_PORT={bind_port!r} blocks dynamic loopback vault startup.",
+                remediation="Remove AGENT_VAULT_BIND_PORT (or set it to exact '0') from persistent user/shell environment.",
                 evidence={"var": "AGENT_VAULT_BIND_PORT", "value": bind_port},
             )
         )
@@ -226,7 +226,9 @@ def _check_command_doors(
             continue
         door = local_bin / f"{app_dir.name}{ext}"
         app_door = app_dir / "bin" / f"{app_dir.name}{ext}"
-        if not door.is_file() and not app_door.is_file():
+        door_ok = door.is_file() and (sys.platform == "win32" or os.access(door, os.X_OK))
+        app_door_ok = app_door.is_file() and (sys.platform == "win32" or os.access(app_door, os.X_OK))
+        if not door_ok and not app_door_ok:
             findings.append(
                 FootprintFinding(
                     rule_id="FP-DOOR-001",

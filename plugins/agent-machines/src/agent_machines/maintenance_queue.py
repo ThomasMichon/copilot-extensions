@@ -15,10 +15,10 @@ import time
 from collections.abc import Iterator, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any
 
-from agent_procutil import no_window_kwargs
+from agent_procutil import owned_process
 
 BUNDLE_SCHEMA = "agent-machines.maintenance-bundle"
 RECEIPT_SCHEMA = "agent-machines.maintenance-receipt"
@@ -94,12 +94,57 @@ def _validate_identifier(value: str, label: str) -> str:
 
 
 def _validate_relpath(relpath: str) -> Path:
-    if not isinstance(relpath, str) or not relpath or relpath.startswith(("/", "\\")) or "\x00" in relpath:
+    if (
+        not isinstance(relpath, str)
+        or not relpath
+        or relpath.startswith(("/", "\\"))
+        or "\x00" in relpath
+        or ":" in relpath
+    ):
         raise MaintenanceQueueError(f"invalid bundle relative path: {relpath!r}")
+    win = PureWindowsPath(relpath)
+    if win.is_absolute() or win.drive or ".." in win.parts:
+        raise MaintenanceQueueError(f"disallowed bundle relative path: {relpath!r}")
     path = Path(relpath)
     if path.is_absolute() or ".." in path.parts or path.name == MANIFEST_NAME:
         raise MaintenanceQueueError(f"disallowed bundle relative path: {relpath!r}")
     return path
+
+
+def _validate_expires_at(expires_at: str | None) -> str | None:
+    if expires_at is None:
+        return None
+    if not isinstance(expires_at, str) or not expires_at.strip():
+        raise MaintenanceQueueError("expires_at must be an ISO-8601 timestamp string")
+    try:
+        datetime.fromisoformat(expires_at.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise MaintenanceQueueError(f"invalid expires_at timestamp: {expires_at!r}") from exc
+    return expires_at
+
+
+def _validate_terminal_receipt(
+    receipt_path: Path, *, expected_task_id: str, expected_machine: str,
+) -> dict[str, Any]:
+    """Confirm an existing receipt is valid, terminal, and belongs to this task and machine."""
+    if receipt_path.is_symlink() or not receipt_path.is_file():
+        raise MaintenanceQueueError(f"receipt is not a regular file: {receipt_path.name}")
+    try:
+        data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise MaintenanceQueueError(f"unreadable or malformed receipt: {exc}") from exc
+    if (
+        not isinstance(data, dict)
+        or data.get("schema") != RECEIPT_SCHEMA
+        or data.get("version") != SCHEMA_VERSION
+        or data.get("task_id") != expected_task_id
+        or str(data.get("target_machine", "")).casefold() != expected_machine.casefold()
+        or data.get("status") not in {"completed", "failed", "expired", "skipped-precondition"}
+    ):
+        raise MaintenanceQueueError(
+            f"existing receipt {receipt_path.name!r} failed terminal identity verification"
+        )
+    return data
 
 
 def _sha256_file(path: Path) -> str:
@@ -120,26 +165,24 @@ def _ensure_plain_child(root: Path, child: Path) -> None:
 
 
 def _write_once_json(path: Path, payload: Mapping[str, Any]) -> None:
-    """Create a write-once JSON file atomically; refuse if destination already exists."""
+    """Create a write-once JSON file atomically via O_CREAT|O_EXCL; never overwrites."""
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() or path.is_symlink():
         raise MaintenanceQueueError(f"write-once artifact already exists: {path}")
     encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
-    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
-    tmp = Path(tmp_name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(path, flags, 0o600)
+    except FileExistsError as exc:
+        raise MaintenanceQueueError(f"write-once artifact already exists: {path}") from exc
     try:
         with os.fdopen(fd, "wb") as stream:
             stream.write(encoded)
             stream.flush()
             os.fsync(stream.fileno())
-        try:
-            os.link(tmp, path)
-        except OSError:
-            if path.exists() or path.is_symlink():
-                raise MaintenanceQueueError(f"write-once artifact already exists: {path}")
-            os.replace(tmp, path)
-    finally:
-        tmp.unlink(missing_ok=True)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
 
 
 def enqueue_bundle(
@@ -164,9 +207,15 @@ def enqueue_bundle(
     if platform not in {"windows", "linux", "wsl", "darwin", "any"}:
         raise MaintenanceQueueError(f"unsupported platform: {platform!r}")
     entry_rel = _validate_relpath(entrypoint).as_posix()
+    validated_expiry = _validate_expires_at(expires_at)
     normalized_files: dict[str, bytes] = {}
+    seen_folded: set[str] = set()
     for rel, content in files.items():
         norm_rel = _validate_relpath(rel).as_posix()
+        folded = norm_rel.casefold()
+        if folded in seen_folded:
+            raise MaintenanceQueueError(f"duplicate or case-colliding bundle file: {norm_rel!r}")
+        seen_folded.add(folded)
         normalized_files[norm_rel] = content
     if entry_rel not in normalized_files:
         raise MaintenanceQueueError(f"entrypoint {entry_rel!r} is missing from bundle files")
@@ -195,7 +244,7 @@ def enqueue_bundle(
         requires_elevation=requires_elevation,
         created_at=_utc_now(),
         summary=summary,
-        expires_at=expires_at,
+        expires_at=validated_expiry,
     )
     # Write manifest LAST so half-synced bundles are ignored until complete.
     _write_once_json(bundle_dir / MANIFEST_NAME, manifest.to_dict())
@@ -231,11 +280,20 @@ def verify_bundle(bundle_dir: Path, *, expected_machine: str) -> BundleManifest:
     if not isinstance(raw_files, dict) or not raw_files:
         raise MaintenanceQueueError("bundle manifest must declare at least one file")
     expected_files: dict[str, str] = {}
+    seen_folded: set[str] = set()
     for rel, digest in raw_files.items():
         norm_rel = _validate_relpath(str(rel)).as_posix()
+        folded = norm_rel.casefold()
+        if folded in seen_folded:
+            raise MaintenanceQueueError(f"duplicate or case-colliding manifest file: {norm_rel!r}")
+        seen_folded.add(folded)
         if not isinstance(digest, str) or len(digest) != 64:
             raise MaintenanceQueueError(f"invalid sha256 digest for {norm_rel!r}")
         expected_files[norm_rel] = digest.lower()
+
+    validated_expiry = _validate_expires_at(
+        str(raw["expires_at"]) if raw.get("expires_at") is not None else None
+    )
 
     entrypoint = _validate_relpath(str(raw.get("entrypoint", ""))).as_posix()
     if entrypoint not in expected_files:
@@ -273,7 +331,7 @@ def verify_bundle(bundle_dir: Path, *, expected_machine: str) -> BundleManifest:
         requires_elevation=bool(raw.get("requires_elevation", False)),
         created_at=str(raw.get("created_at", "")),
         summary=str(raw.get("summary", "")),
-        expires_at=str(raw["expires_at"]) if raw.get("expires_at") is not None else None,
+        expires_at=validated_expiry,
     )
 
 
@@ -374,6 +432,10 @@ def run_maintain(
 ) -> dict[str, Any]:
     """Preview (``apply=False``) or execute (``apply=True``) pending bundles for ``machine``."""
     clean_machine = _validate_identifier(machine, "machine")
+    if reconcile_interrupted and not task_filter:
+        raise MaintenanceQueueError(
+            "--reconcile-interrupted requires an explicit --task <task_id> selector"
+        )
     outcomes: list[dict[str, Any]] = []
     with _local_maintain_lock(state_dir):
         bundles = list_pending_bundles(carrier_root, clean_machine)
@@ -382,7 +444,20 @@ def run_maintain(
                 continue
             receipt_path = carrier_root / "receipts" / clean_machine / f"{bundle_dir.name}.receipt.json"
             in_progress = state_dir / f"{bundle_dir.name}.in-progress.json"
-            if receipt_path.exists():
+            if receipt_path.exists() or receipt_path.is_symlink():
+                try:
+                    _validate_terminal_receipt(
+                        receipt_path,
+                        expected_task_id=bundle_dir.name,
+                        expected_machine=clean_machine,
+                    )
+                except MaintenanceQueueError as exc:
+                    outcomes.append({
+                        "task_id": bundle_dir.name,
+                        "status": "invalid-receipt",
+                        "detail": str(exc),
+                    })
+                    continue
                 if apply:
                     shutil.rmtree(bundle_dir, ignore_errors=True)
                     in_progress.unlink(missing_ok=True)
@@ -446,40 +521,57 @@ def run_maintain(
                 continue
 
             started = _utc_now()
-            in_progress.write_text(
-                json.dumps({"task_id": manifest.task_id, "started_at": started}) + "\n",
-                encoding="utf-8",
-            )
-            argv = _entrypoint_argv(bundle_dir / manifest.entrypoint)
+            staging_root = state_dir / "staging"
+            staging_root.mkdir(parents=True, exist_ok=True)
+            staging_parent = Path(tempfile.mkdtemp(prefix=f"{manifest.task_id}-", dir=staging_root))
+            staged_bundle = staging_parent / manifest.task_id
             try:
-                proc = subprocess.run(
-                    argv,
-                    cwd=str(bundle_dir),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    **no_window_kwargs(),
-                )
-                receipt = ExecutionReceipt(
-                    task_id=manifest.task_id,
-                    target_machine=clean_machine,
-                    status="completed" if proc.returncode == 0 else "failed",
-                    exit_code=proc.returncode,
-                    started_at=started,
-                    finished_at=_utc_now(),
-                    stdout_tail=(proc.stdout or "")[-_MAX_OUTPUT_TAIL:],
-                    stderr_tail=(proc.stderr or "")[-_MAX_OUTPUT_TAIL:],
-                )
-            except (OSError, subprocess.SubprocessError) as exc:
-                receipt = ExecutionReceipt(
-                    task_id=manifest.task_id,
-                    target_machine=clean_machine,
-                    status="failed",
-                    exit_code=None,
-                    started_at=started,
-                    finished_at=_utc_now(),
-                    detail=str(exc),
-                )
+                # Stage an immutable local copy outside the live sync carrier and
+                # re-verify SHA-256 on the staged snapshot before executing.
+                shutil.copytree(bundle_dir, staged_bundle, symlinks=False)
+                staged_manifest = verify_bundle(staged_bundle, expected_machine=clean_machine)
+                if staged_manifest.files != manifest.files:
+                    raise MaintenanceQueueError("bundle changed on carrier during staging")
+
+                fd = os.open(in_progress, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w", encoding="utf-8") as journal:
+                    journal.write(json.dumps({"task_id": manifest.task_id, "started_at": started}) + "\n")
+                    journal.flush()
+                    os.fsync(journal.fileno())
+
+                argv = _entrypoint_argv(staged_bundle / staged_manifest.entrypoint)
+                try:
+                    proc = owned_process.run_caller_owned(
+                        argv,
+                        cwd=staged_bundle,
+                        timeout=timeout_seconds,
+                        max_stdout_bytes=_MAX_OUTPUT_TAIL * 4,
+                        max_stderr_bytes=_MAX_OUTPUT_TAIL * 4,
+                    )
+                    stdout_text = proc.stdout.decode("utf-8", errors="replace") if isinstance(proc.stdout, bytes) else (proc.stdout or "")
+                    stderr_text = proc.stderr.decode("utf-8", errors="replace") if isinstance(proc.stderr, bytes) else (proc.stderr or "")
+                    receipt = ExecutionReceipt(
+                        task_id=manifest.task_id,
+                        target_machine=clean_machine,
+                        status="completed" if proc.returncode == 0 else "failed",
+                        exit_code=proc.returncode,
+                        started_at=started,
+                        finished_at=_utc_now(),
+                        stdout_tail=stdout_text[-_MAX_OUTPUT_TAIL:],
+                        stderr_tail=stderr_text[-_MAX_OUTPUT_TAIL:],
+                    )
+                except (OSError, subprocess.SubprocessError, TimeoutError, RuntimeError) as exc:
+                    receipt = ExecutionReceipt(
+                        task_id=manifest.task_id,
+                        target_machine=clean_machine,
+                        status="failed",
+                        exit_code=None,
+                        started_at=started,
+                        finished_at=_utc_now(),
+                        detail=str(exc),
+                    )
+            finally:
+                shutil.rmtree(staging_parent, ignore_errors=True)
             _write_once_json(receipt_path, receipt.to_dict())
             # Clear pending bundle ONLY after durable write-once receipt succeeds.
             shutil.rmtree(bundle_dir, ignore_errors=True)

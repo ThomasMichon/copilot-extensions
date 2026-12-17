@@ -134,13 +134,26 @@ def test_maintenance_queue_integrity_execution_interrupted_reconcile_and_expiry(
     assert blocked["outcomes"][0]["status"] == "interrupted-reconcile-required"
     assert not marker.exists()
 
-    # Explicit --reconcile-interrupted runs the verified bundle, writes receipt, clears pending.
+    # --reconcile-interrupted without explicit --task is refused fail-closed.
+    with pytest.raises(maintenance_queue.MaintenanceQueueError, match="--task"):
+        maintenance_queue.run_maintain(
+            carrier,
+            machine="host-a",
+            platform="windows",
+            state_dir=state_dir,
+            apply=True,
+            reconcile_interrupted=True,
+        )
+
+    # Explicit --reconcile-interrupted + --task runs from immutable staging snapshot,
+    # writes write-once receipt, and clears pending.
     applied = maintenance_queue.run_maintain(
         carrier,
         machine="host-a",
         platform="windows",
         state_dir=state_dir,
         apply=True,
+        task_filter="repair-001",
         reconcile_interrupted=True,
     )
     assert applied["ok"] is True
@@ -191,6 +204,50 @@ def test_maintenance_queue_integrity_execution_interrupted_reconcile_and_expiry(
     assert exp_res["ok"] is True
     assert exp_res["outcomes"][0]["status"] == "expired"
     assert not (carrier / "pending" / "host-a" / "expired-003").exists()
+
+    # Case-colliding or drive-qualified file names are refused on enqueue.
+    with pytest.raises(maintenance_queue.MaintenanceQueueError, match="case-colliding"):
+        maintenance_queue.enqueue_bundle(
+            carrier,
+            task_id="case-004",
+            target_machine="host-a",
+            platform="any",
+            entrypoint="run.py",
+            files={"run.py": b"1", "Run.py": b"2"},
+        )
+    with pytest.raises(maintenance_queue.MaintenanceQueueError, match="bundle relative path"):
+        maintenance_queue.enqueue_bundle(
+            carrier,
+            task_id="drive-005",
+            target_machine="host-a",
+            platform="any",
+            entrypoint="C:run.py",
+            files={"C:run.py": b"1"},
+        )
+
+    # Corrupt/mismatched existing receipt refuses to clear pending work.
+    maintenance_queue.enqueue_bundle(
+        carrier,
+        task_id="bad-rec-006",
+        target_machine="host-a",
+        platform="any",
+        entrypoint="run.py",
+        files={"run.py": b"print(1)\n"},
+    )
+    bad_receipt = carrier / "receipts" / "host-a" / "bad-rec-006.receipt.json"
+    bad_receipt.parent.mkdir(parents=True, exist_ok=True)
+    bad_receipt.write_text('{"schema":"wrong","task_id":"other"}\n', encoding="utf-8")
+    bad_res = maintenance_queue.run_maintain(
+        carrier,
+        machine="host-a",
+        platform="windows",
+        state_dir=state_dir,
+        apply=True,
+        task_filter="bad-rec-006",
+    )
+    assert bad_res["ok"] is False
+    assert bad_res["outcomes"][0]["status"] == "invalid-receipt"
+    assert (carrier / "pending" / "host-a" / "bad-rec-006").is_dir()
 
 
 def test_cli_doctor_footprint_queue_and_maintain_roundtrip(
