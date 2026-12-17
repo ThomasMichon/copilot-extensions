@@ -578,6 +578,27 @@ def _run_child_keepalive(cmd: list[str], spawn_kwargs: dict[str, Any]) -> int:
         _terminate_child(proc)
 
 
+def _admit_and_run_keeper(
+    cmd: list[str],
+    spawn_kwargs: dict[str, Any],
+    *,
+    runner: Callable[[list[str], dict[str, Any]], int] | None = None,
+    runtime_root: str | os.PathLike[str] | None = None,
+    registry_root: str | os.PathLike[str] | None = None,
+) -> int:
+    """Shared daemon-instance admission entrypoint for the resident WSL Podman keeper."""
+    with admit_daemon_instance(
+        "fleet-manager-wsl-podman-keeper",
+        source=__file__,
+        purpose="production",
+        runtime_root=runtime_root,
+        registry_root=registry_root,
+    ):
+        if runner is not None:
+            return int(runner(cmd, spawn_kwargs))
+        return _run_child_keepalive(cmd, spawn_kwargs)
+
+
 def run_keeper(
     *,
     distro: str,
@@ -611,16 +632,13 @@ def run_keeper(
             "headless": True,
         }, sort_keys=True))
         return 0
-    with admit_daemon_instance(
-        KEEPER_DAEMON_SERVICE,
-        source=__file__,
-        purpose="production",
+    return _admit_and_run_keeper(
+        cmd,
+        spawn_kwargs,
+        runner=runner,
         runtime_root=runtime_root,
         registry_root=registry_root,
-    ):
-        if runner is not None:
-            return int(runner(cmd, spawn_kwargs))
-        return _run_child_keepalive(cmd, spawn_kwargs)
+    )
 
 
 def main(
