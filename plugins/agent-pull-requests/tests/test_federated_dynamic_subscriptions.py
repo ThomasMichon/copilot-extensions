@@ -523,3 +523,67 @@ def test_federated_round1_fixes_daemon_mirror_identity_cancel_explicit_master_an
         assert len(local_store.list_subscriptions(repo="org/incarn", include_retired=False)) == 0
         active_up_b = trans_master.store.list_subscriptions(repo="org/incarn", include_retired=False)
         assert len(active_up_b) == 1 and active_up_b[0]["subscription_id"] == id_b
+
+        # Round 8 (1): lost-response cancel A -> renewal creates B (retiring local A) -> retry cancel A leaves B active on BOTH sides:
+        assert cli.main([
+            "subscribe", "--repo", "org/rebind", "--number", "66",
+            "--scope", "pr", "--perspective", "author",
+            "--master-config", str(trans_cfg), "--json",
+        ]) == 0
+        rb_a = json.loads(capsys.readouterr().out)["subscription"]["subscription_id"]
+        assert trans_master.store.cancel(rb_a) is not None
+        # Renew while old local mirror A is still active -> master issues B, local retires A and creates distinct B:
+        assert cli.main([
+            "subscribe", "--repo", "org/rebind", "--number", "66",
+            "--scope", "pr", "--perspective", "author",
+            "--master-config", str(trans_cfg), "--json",
+        ]) == 0
+        rb_b = json.loads(capsys.readouterr().out)["subscription"]["subscription_id"]
+        assert rb_b != rb_a
+        # Retrying `cancel A` MUST NOT cancel B upstream or locally:
+        assert cli.main(["subscriptions", "cancel", rb_a, "--master-config", str(trans_cfg), "--json"]) == 1
+        capsys.readouterr()
+        assert len(trans_master.store.list_subscriptions(repo="org/rebind", include_retired=False)) == 1
+        assert len(local_store.list_subscriptions(repo="org/rebind", include_retired=False)) == 1
+        assert local_store.list_subscriptions(repo="org/rebind", include_retired=False)[0]["subscription_id"] == rb_b
+
+        # Round 8 (2): older WatchDaemon ignoring subscription_id still gets master_subscription_id persisted
+        # on disk and cancelled cleanly by its own local ID when cancelling the reported master ID:
+        old_daemon_retired: list[str] = []
+
+        def _older_daemon(kind: str, payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+            if kind == "ensure_subscription":
+                # Simulate older daemon ignoring payload["subscription_id"] and minting its own UUID:
+                return {"ok": True, **local_store.ensure(
+                    scope=payload["scope"], repo=payload["repo"], protocol=payload["protocol"],
+                    perspective=payload["perspective"], number=payload.get("number"),
+                    api_base=payload.get("api_base", ""), subscriber_id=payload.get("subscriber_id", ""),
+                    filter_intent=payload.get("filter_intent"),
+                )}
+            if kind == "retire_subscription" and payload.get("subscription_id"):
+                sid = str(payload["subscription_id"])
+                old_daemon_retired.append(sid)
+                cancelled = local_store.cancel(sid)
+                return {"ok": cancelled is not None, "retired": [cancelled] if cancelled else []}
+            return {"error": "unsupported"}
+
+        with monkeypatch.context() as mp_old:
+            mp_old.setattr(cli, "_watch_request", _older_daemon)
+            assert cli.main([
+                "subscribe", "--repo", "org/old-daemon", "--number", "99",
+                "--scope", "pr", "--perspective", "author",
+                "--master-config", str(trans_cfg), "--json",
+            ]) == 0
+            old_master_id = json.loads(capsys.readouterr().out)["subscription"]["subscription_id"]
+            local_store.reload()
+            local_entries = local_store.list_subscriptions(repo="org/old-daemon", include_retired=False)
+            assert len(local_entries) == 1
+            old_local_id = local_entries[0]["subscription_id"]
+            assert old_local_id != old_master_id
+            assert local_entries[0]["master_subscription_id"] == old_master_id
+            # Cancelling by reported master ID retires upstream AND instructs older daemon to stop old_local_id:
+            assert cli.main(["subscriptions", "cancel", old_master_id, "--master-config", str(trans_cfg), "--json"]) == 0
+            assert json.loads(capsys.readouterr().out)["ok"] is True
+            assert old_local_id in old_daemon_retired
+            assert len(trans_master.store.list_subscriptions(repo="org/old-daemon", include_retired=False)) == 0
+            assert len(local_store.list_subscriptions(repo="org/old-daemon", include_retired=False)) == 0

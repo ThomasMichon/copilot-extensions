@@ -35,6 +35,21 @@ def resolve_state_root(invocation: Any = None, explicit: Path | None = None) -> 
     return installation_state_root(invocation) or state_dir()
 
 
+def daemon_recorded_master_id(resp: Any, master_sub_id: str | None) -> bool:
+    """Return True iff daemon response succeeded and recorded ``master_sub_id`` when provided."""
+    if not isinstance(resp, dict) or resp.get("error"):
+        return False
+    if master_sub_id is None:
+        return True
+    sub = resp.get("subscription")
+    if not isinstance(sub, dict):
+        return False
+    return (
+        sub.get("subscription_id") == master_sub_id
+        or sub.get("master_subscription_id") == master_sub_id
+    )
+
+
 def _try_daemon(
     watch_request: WatchRequest | None,
     kind: str,
@@ -153,7 +168,7 @@ def ensure_subscription_for_verb(
     )
     local_payload = {**payload, **({"subscription_id": master_sub_id} if master_sub_id else {})}
     daemon_resp = _try_daemon(watch_request, "ensure_subscription", local_payload)
-    if daemon_resp is not None:
+    if daemon_resp is not None and daemon_recorded_master_id(daemon_resp, master_sub_id):
         local_resp = dict(daemon_resp)
     else:
         store = DynamicSubscriptionStore(state_root=root, persist=True)

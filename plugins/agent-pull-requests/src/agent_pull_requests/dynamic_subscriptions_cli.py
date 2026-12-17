@@ -212,9 +212,11 @@ def _cmd_subscribe(
                     if isinstance(master_sub, dict) and isinstance(master_sub.get("subscription_id"), str)
                     else None
                 )
+                from .standalone_subscriptions import daemon_recorded_master_id
+
                 local_payload = {**payload, **({"subscription_id": master_sub_id} if master_sub_id else {})}
                 daemon_res = watch_request("ensure_subscription", local_payload, boot_wait_s=0.0, boot=False)
-                if not isinstance(daemon_res, dict) or daemon_res.get("error"):
+                if not daemon_recorded_master_id(daemon_res, master_sub_id):
                     store = DynamicSubscriptionStore(state_root=root, persist=True)
                     store.ensure(
                         scope=scope,

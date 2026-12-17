@@ -660,6 +660,17 @@ class DynamicSubscriptionStore:
             self._sweep_locked(ts)
             for existing in self._subscriptions.values():
                 if existing.state == "active" and existing.identity_key() == target_key:
+                    if (
+                        validated_sub_id is not None
+                        and existing.master_subscription_id
+                        and existing.master_subscription_id != validated_sub_id
+                    ):
+                        # Upstream retired the prior incarnation and issued a replacement ID;
+                        # retire the stale local mirror so retrying cancel on the old ID cannot
+                        # redirect to the replacement.
+                        existing.state = "cancelled"
+                        existing.retired_at = ts
+                        break
                     existing.protocol = validated_proto
                     existing.api_base = norm_api
                     existing.last_accessed_at = ts
