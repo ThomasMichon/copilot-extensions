@@ -622,3 +622,75 @@ def test_picker_auth_probe_excludes_confirmed_unauthenticated_remapped_org(
     assert isinstance(rows, list)
     probed_accounts = [row["account"] for row in rows]
     assert probed_accounts == ["alice", "bob"]
+
+
+def test_serial_candidate_read_checks_retained_remapped_binding_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    routing = gh_account.AccountInventory(
+        accounts=("alice",),
+        owners={"bob": "alice"},
+    )
+    reports = SimpleNamespace(active_plugins=SimpleNamespace(), config_d=SimpleNamespace())
+    checks: list[str] = []
+
+    def check_unauth(acct: str | None) -> bool:
+        checks.append(acct or "")
+        return False
+
+    monkeypatch.setattr(picker_auth, "authorized_configs", lambda: {})
+    monkeypatch.setattr(account_binding, "bound_accounts_or_raise", lambda: ("bob",))
+    monkeypatch.setattr(gh_account, "account_inventory", lambda: routing)
+    monkeypatch.setattr(gh_account, "is_account_confirmed_unauthenticated", check_unauth)
+    monkeypatch.setattr(config_mod, "scan_config_providers", lambda **_kw: reports)
+    monkeypatch.setattr(
+        config_mod, "load_merged_config", lambda **_kw: SimpleNamespace(repos={}),
+    )
+    monkeypatch.setattr(gh_account, "active_account", lambda: "alice")
+
+    read = account_candidates.read_candidates(concurrent=False)
+    assert read.accounts == ("alice", "bob")
+    assert checks == ["bob"]
+
+
+def test_cleanup_stale_with_real_candidate_reader_prunes_excluded_remapped_org(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+) -> None:
+    _redirect_binding_store(monkeypatch, tmp_path)
+    monkeypatch.setattr(lifecycle, "RUNTIME_DIR", tmp_path)
+    account_binding.bind("cs-live", "alice", "contoso-org/app")
+    account_binding.bind("cs-org-excluded", "contoso-org", "contoso-org/app")
+
+    routing = gh_account.AccountInventory(
+        accounts=("alice",),
+        owners={"contoso-org": "alice"},
+    )
+    reports = SimpleNamespace(active_plugins=SimpleNamespace(), config_d=SimpleNamespace())
+    monkeypatch.setattr(picker_auth, "authorized_configs", lambda: {})
+    monkeypatch.setattr(gh_account, "account_inventory", lambda: routing)
+    monkeypatch.setattr(
+        gh_account, "is_account_confirmed_unauthenticated",
+        lambda acct: acct == "contoso-org",
+    )
+    monkeypatch.setattr(config_mod, "scan_config_providers", lambda **_kw: reports)
+    monkeypatch.setattr(
+        config_mod, "load_merged_config", lambda **_kw: SimpleNamespace(repos={}),
+    )
+    monkeypatch.setattr(gh_account, "active_account", lambda **_kw: "alice")
+
+    listed_accounts: list[str | None] = []
+
+    def fake_under(login: str | None) -> list[lifecycle.CodespaceInfo]:
+        listed_accounts.append(login)
+        assert login != "contoso-org", "real candidate reader must exclude confirmed-unauth org"
+        return [lifecycle.CodespaceInfo(
+            name="cs-live", display_name="live", repository="contoso-org/app",
+            branch="main", state="Available", machine="large", account="alice",
+        )]
+
+    monkeypatch.setattr(lifecycle, "_list_codespaces_under", fake_under)
+    removed = lifecycle.cleanup_stale()
+    assert listed_accounts == ["alice"]
+    assert removed["account_bindings"] == ["cs-org-excluded (contoso-org)"]
+    assert account_binding.bound_account("cs-org-excluded") is None
+    assert account_binding.bound_account("cs-live") == "alice"

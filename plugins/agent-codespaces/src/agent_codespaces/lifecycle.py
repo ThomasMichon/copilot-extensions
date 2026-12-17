@@ -130,10 +130,7 @@ def list_codespaces(*, concurrent: bool = False) -> list[CodespaceInfo]:
         except ContextRefused:
             raise
         except RuntimeError as exc:
-            log.warning(
-                "Skipping CodeSpace listing for account %s: %s",
-                login or "(ambient)", exc,
-            )
+            log.warning("Skipping CodeSpace listing for account %s: %s", login or "(ambient)", exc)
             msg = str(exc)
             errors.append(msg)
             failed_accounts[acct_key] = msg
@@ -942,9 +939,7 @@ def cleanup_stale(
         (RUNTIME_DIR / "account-bindings.json").exists()
         and account_binding.BINDINGS_FILE.parent == RUNTIME_DIR
     )
-    initial_bindings = (
-        {b.codespace: b for b in account_binding.list_bindings()} if has_bindings else {}
-    )
+    initial_bindings = {b.codespace: b for b in account_binding.list_bindings()} if has_bindings else {}
 
     sink: list[_ListProvenance] = []
     token = _LAST_LIST_PROVENANCE.set(sink)
@@ -961,10 +956,12 @@ def cleanup_stale(
     prov = sink[-1] if sink else None
     live_names = {cs.name for cs in live}
     removed: dict[str, list[str]] = {"ssh_configs": [], "sockets": [], "account_bindings": []}
-    unauth_stale: frozenset[str] = frozenset()
-    can_prune_files = True
+    unauth_stale, can_prune_files = frozenset[str](), True
     if prov is not None:
-        unauth_stale, non_stale = account_binding.classify_cleanup_failures(prov.failed_accounts)
+        unauth_stale, non_stale = account_binding.classify_cleanup_failures(
+            prov.failed_accounts, candidate_bindings=initial_bindings.values(),
+            complete_accounts=prov.complete_accounts,
+        )
         can_prune_files = not non_stale and not prov.truncated_accounts
 
     if can_prune_files and ssh_dir.exists():

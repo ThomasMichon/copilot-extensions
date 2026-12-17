@@ -116,7 +116,7 @@ def read_candidates(
     seen = set()
     for rank in sorted(groups):
         for account in groups[rank]:
-            if rank == 1 and not keep_bound(account, routing):
+            if concurrent and rank == 1 and not keep_bound(account, routing):
                 continue
             if account.casefold() in seen:
                 continue

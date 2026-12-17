@@ -12,7 +12,7 @@ import json
 import logging
 import os
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from typing import Any
@@ -226,9 +226,13 @@ def list_bindings(*, strict: bool = False) -> list[AccountBinding]:
 
 def classify_cleanup_failures(
     failed_accounts: Mapping[str, str],
+    *,
+    candidate_bindings: Iterable[AccountBinding] = (),
+    complete_accounts: frozenset[str] = frozenset(),
 ) -> tuple[frozenset[str], dict[str, str]]:
-    """Split listing failures into confirmed-unauthenticated stale bound accounts vs real failures."""
-    if not failed_accounts:
+    """Split listing failures and excluded bindings into confirmed-stale vs real failures."""
+    candidates_list = [b for b in candidate_bindings if b.account and b.account.casefold() not in complete_accounts]
+    if not failed_accounts and not candidates_list:
         return frozenset(), {}
     from ._peer_launch import ContextRefused
     from . import gh_account
@@ -242,17 +246,26 @@ def classify_cleanup_failures(
     except ContextRefused:
         raise
     except Exception:
-        # Routing unavailable: cannot prove any failed account is unmapped/stale.
+        # Routing unavailable: cannot prove any failed or excluded account is stale.
         return frozenset(), dict(failed_accounts)
     active = gh_account.active_account()
     if active:
         protected_lower.add(active.casefold())
-    unauth_stale = frozenset(
+    stale_set: set[str] = {
         acct for acct, err in failed_accounts.items()
         if acct and acct not in protected_lower
         and "credential" in err.lower() and "unavailable" in err.lower()
         and gh_account.is_account_confirmed_unauthenticated(acct)
-    )
+    }
+    checked: set[str] = set(stale_set)
+    for binding in candidates_list:
+        acct = binding.account.casefold()
+        if acct in checked or acct in protected_lower or acct in failed_accounts:
+            continue
+        checked.add(acct)
+        if inv.is_remapped_owner(binding.account) and gh_account.is_account_confirmed_unauthenticated(binding.account):
+            stale_set.add(acct)
+    unauth_stale = frozenset(stale_set)
     non_stale = {
         acct: err for acct, err in failed_accounts.items()
         if acct not in unauth_stale
