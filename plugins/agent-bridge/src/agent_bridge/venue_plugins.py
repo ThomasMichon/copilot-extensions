@@ -796,6 +796,15 @@ async def prepare_driver_exec_plugins(target: Any) -> list[str]:
             *provider, "runtime-proxy",
             *(["--fleet", fleet] if isinstance(fleet, str) and fleet else []),
         ]
+    transport = _DriverExecPluginTransport(
+        [*runtime, "exec", "-i", "-u", user, instance],
+        environment,
+    )
+    effective_policy = venue.get("plugin_policy") or getattr(target, "plugin_policy", None)
+    if effective_policy == "isolated":
+        return await prepare_venue_plugins(
+            venue, transport, workspace, caller=target, plugin_policy="isolated",
+        )
     capabilities = venue.get("capabilities")
     stage_credentials = isinstance(capabilities, dict) and bool(capabilities.get("host_credentials"))
     supports_env_staging = isinstance(capabilities, dict) and bool(
@@ -812,13 +821,9 @@ async def prepare_driver_exec_plugins(target: Any) -> list[str]:
                 "for host plugin projection"
             )
         return []
-    transport = _DriverExecPluginTransport(
-        [*runtime, "exec", "-i", "-u", user, instance],
-        environment,
-    )
     if not has_plugins:
         # Preserve empty-selection launches in ordinary non-Git workspaces;
-        # only run owned-registration cleanup inside an actual Git checkout.
+        # only run full preparation / reconciliation inside an actual Git checkout.
         git_rc, _git_out, _git_err = await transport.run(
             f"git -C {shlex.quote(workspace)} rev-parse --show-toplevel",
             timeout=30,
@@ -826,7 +831,7 @@ async def prepare_driver_exec_plugins(target: Any) -> list[str]:
         if git_rc:
             return []
     remote_env: str | None = None
-    if has_plugins and stage_credentials and supports_env_staging:
+    if stage_credentials and supports_env_staging:
         rc, out, err = await (
             _run_provider([*runtime, "stage-env", instance, user], timeout=90, environment=environment)
             if environment is not None

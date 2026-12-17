@@ -1843,6 +1843,60 @@ class TestPluginInjectionContract:
         assert await venue_plugins.prepare_driver_exec_plugins(target) == []
         assert "rev-parse" in seen_calls[-1]
 
+        # Empty host plan in a Git workspace still stages and cleans up permitted credentials.
+        async def fake_empty_git_provider(
+            argv: list[str], *, timeout: float = 0, input_bytes: bytes | None = None,
+            environment: dict[str, str | None] | None = None,
+        ) -> tuple[int, bytes, bytes]:
+            seen_calls.append(list(argv))
+            if "rev-parse" in argv:
+                return 0, b"/workspaces/product\n", b""
+            if "stage-env" in argv:
+                return 0, b'{"remote_env":"/dev/shm/agent-containers-vscode/0123456789abcdef0123456789abcdef.env"}\n', b""
+            if "cleanup-env" in argv:
+                return 0, b"", b""
+            assert input_bytes is not None and b". /dev/shm/agent-containers-vscode/" in input_bytes
+            return 0, b'__VENUE_PLUGINS__{}\n', b""
+
+        monkeypatch.setattr(
+            venue_plugins,
+            "build_prepare_script",
+            lambda plan, workspace: f"echo PREPARE {workspace} {len(plan.get('plugins', []))}",
+        )
+        monkeypatch.setattr(
+            "agent_bridge.session_host.container_transport._run_provider",
+            fake_empty_git_provider,
+        )
+        before_git = len(seen_calls)
+        assert await venue_plugins.prepare_driver_exec_plugins(target) == []
+        git_verbs = [
+            "rev-parse" if "rev-parse" in c else "stage-env" if "stage-env" in c else "cleanup-env" if "cleanup-env" in c else "exec"
+            for c in seen_calls[before_git:]
+        ]
+        assert git_verbs == ["rev-parse", "stage-env", "exec", "cleanup-env"]
+
+        # Isolated launches bypass full preparation and credential staging, delegating to isolated cleanup.
+        isolated_calls: list[dict[str, Any]] = []
+
+        async def fake_prepare_isolated(
+            t_dict: dict[str, Any], tr: Any, ws: str, **kw: Any,
+        ) -> list[str]:
+            isolated_calls.append({"ws": ws, "policy": kw.get("plugin_policy")})
+            return []
+
+        monkeypatch.setattr(venue_plugins, "prepare_venue_plugins", fake_prepare_isolated)
+        isolated_target = SpawnTarget(
+            type="command",
+            spawn_command=["/bin/agent-containers", "exec", "--stdio", "driver-1"],
+            user="vscode",
+            plugin_policy="isolated",
+            venue=target.venue,
+        )
+        before_iso = len(seen_calls)
+        assert await venue_plugins.prepare_driver_exec_plugins(isolated_target) == []
+        assert len(seen_calls) == before_iso
+        assert isolated_calls == [{"ws": "/workspaces/product", "policy": "isolated"}]
+
     @pytest.mark.asyncio
     async def test_legacy_resolver_without_kwarg_still_works(self) -> None:
         # _MockResolver.resolve has no extra_plugins kwarg; with empty sourcing
