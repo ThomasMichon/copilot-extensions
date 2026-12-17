@@ -1022,6 +1022,33 @@ def test_review_round3_sha_gated_checks_human_merge_marker_preservation_and_ghe_
     assert reassigned["rewrite_owner"] == "" and reassigned["attribution_head"] == ""
     assert reassigned["pr_revision"] == 3
 
+    # 12. Round 8 guards: stale Gitea approval veto, human-merge strategy veto, fork creation/push refusal:
+    class _StaleGiteaDriver(_FakeDriver):
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            base = super().get_status(repo, number, config=config, token=token)
+            base["reviewDecision"] = "APPROVED"
+            base["approval_head_verified"] = False
+            base["approval_stale"] = True
+            return base
+
+    drivers["gitea"] = _StaleGiteaDriver("gitea")
+    assert cli.main([
+        "merge", "--repo", "org/consent", "--number", "5", "--consent",
+        "--protocol", "gitea", "--api-base", "https://forge-a.example.test", "--json",
+    ]) == 2
+    assert "stale" in json.loads(capsys.readouterr().out)["error"]
+
+    (home / ".agent-worktrees" / "config.yaml").write_text(
+        yaml.safe_dump({"pr": {"provider": "github", "strategy": "pr-human-merge", "fork": {"enabled": True}}}),
+        encoding="utf-8",
+    )
+    assert cli.main(["merge", "--repo", "org/human", "--number", "6", "--json"]) == 2
+    assert "human" in json.loads(capsys.readouterr().out)["error"]
+
+    monkeypatch.chdir(ghe_repo)
+    assert cli.main(["create", "--repo", "org/app", "--title", "Fork PR", "--json"]) == 2
+    assert "fork" in json.loads(capsys.readouterr().out)["error"].lower()
+
 
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:
     """Static guard: standalone CLI modules must never shell out to agent-worktrees PR subcommands."""

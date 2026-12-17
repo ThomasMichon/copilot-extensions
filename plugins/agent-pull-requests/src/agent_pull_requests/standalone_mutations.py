@@ -202,6 +202,19 @@ def run_push(args: argparse.Namespace) -> int:
         cwd = Path(str(args.workspace)).resolve() if getattr(args, "workspace", None) else resolve_cwd(args)
         explicit_head = str(getattr(args, "head", None) or "").strip()
         tracked = resolve_active_tracked_pr_entry(cwd, project=resolve_project(args))
+        if isinstance(tracked, dict):
+            tracked_remote = str(tracked.get("remote") or "").strip()
+            tracked_head_repo = str(tracked.get("head_repo") or "").strip()
+            tracked_base_repo = str(tracked.get("repo") or "").strip()
+            if (tracked_remote and tracked_remote != "origin") or (
+                tracked_head_repo and tracked_base_repo
+                and tracked_head_repo.casefold() != tracked_base_repo.casefold()
+            ):
+                raise ValueError(
+                    f"refusing standalone push for fork-headed tracked PR "
+                    f"(remote={tracked_remote!r}, head_repo={tracked_head_repo!r}); "
+                    "push directly to the fork remote or pass an explicit --worktrees-command"
+                )
         has_explicit_target = any(
             getattr(args, attr, None) is not None
             for attr in ("repo", "protocol", "api_base")

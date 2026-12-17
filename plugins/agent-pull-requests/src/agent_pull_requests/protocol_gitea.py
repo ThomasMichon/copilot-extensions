@@ -48,9 +48,9 @@ def _error_detail(payload: Any) -> str:
     return str(payload)[:300]
 
 
-def _derive_gitea_review_decision(reviews: list[dict[str, Any]]) -> str:
-    """Reduce non-dismissed Gitea reviews to latest decisive state per reviewer."""
-    latest_by_user: dict[str, tuple[int, str]] = {}
+def _derive_gitea_review_summary(reviews: list[dict[str, Any]], head_sha: str = "") -> tuple[str, bool]:
+    """Reduce non-dismissed Gitea reviews to ``(decision, head_approved)``."""
+    latest_by_user: dict[str, tuple[int, str, str]] = {}
     for review in reviews:
         if not isinstance(review, dict) or review.get("dismissed"):
             continue
@@ -60,15 +60,21 @@ def _derive_gitea_review_decision(reviews: list[dict[str, Any]]) -> str:
         user_obj = review.get("user")
         login = str(user_obj.get("login") or "").casefold() if isinstance(user_obj, dict) else ""
         rid = int(review.get("id") or 0)
+        cid = str(review.get("commit_id") or "").strip().lower()
         prev = latest_by_user.get(login)
         if prev is None or rid >= prev[0]:
-            latest_by_user[login] = (rid, state)
-    states = {st for _, st in latest_by_user.values()}
+            latest_by_user[login] = (rid, state, cid)
+    states = {st for _, st, _ in latest_by_user.values()}
     if "REQUEST_CHANGES" in states or "CHANGES_REQUESTED" in states:
-        return "CHANGES_REQUESTED"
+        return "CHANGES_REQUESTED", False
     if "APPROVED" in states:
-        return "APPROVED"
-    return ""
+        target = head_sha.strip().lower()
+        return "APPROVED", bool(target) and any(st == "APPROVED" and cid == target for _, st, cid in latest_by_user.values())
+    return "", False
+
+
+def _derive_gitea_review_decision(reviews: list[dict[str, Any]]) -> str:
+    return _derive_gitea_review_summary(reviews)[0]
 
 
 def _review_fingerprint_observation(reviews: list[dict[str, Any]]) -> dict[str, Any]:
@@ -357,44 +363,27 @@ class GiteaProtocolDriver:
         return data
 
     def get_snapshot(
-        self,
-        repo: str,
-        number: int,
-        *,
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        self, repo: str, number: int, *, config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> PRSnapshot:
         tok = self._token(config, token)
         pr = self._fetch_pr_raw(repo, number, config=config, token=tok)
         head = pr.get("head") or {}
         head_sha = str(head.get("sha") or "") if isinstance(head, dict) else ""
         merged = bool(pr.get("merged", False))
-        raw_state = str(pr.get("state") or "open").lower()
-        pr_state = "closed" if merged or raw_state == "closed" else "open"
+        pr_state = "closed" if merged or str(pr.get("state") or "open").lower() == "closed" else "open"
         mergeable_raw = pr.get("mergeable")
         mergeable = "" if mergeable_raw is None else ("MERGEABLE" if mergeable_raw else "CONFLICTING")
         reviews = self._all_reviews(repo, number, config=config, token=tok)
-        review_decision = _derive_gitea_review_decision(reviews)
         checks_state, _ = self._commit_status(repo, head_sha, config=config, token=tok)
         return PRSnapshot(
-            pr_state=pr_state,
-            merged=merged,
-            head_sha=head_sha,
-            mergeable=mergeable,
-            review_decision=review_decision,
-            checks_state=checks_state,
-            updated_at=str(pr.get("updated_at") or ""),
-            provider="gitea",
+            pr_state=pr_state, merged=merged, head_sha=head_sha, mergeable=mergeable,
+            review_decision=_derive_gitea_review_decision(reviews), checks_state=checks_state,
+            updated_at=str(pr.get("updated_at") or ""), provider="gitea",
             observation=_review_fingerprint_observation(reviews),
         )
 
     def get_status(
-        self,
-        repo: str,
-        number: int,
-        *,
-        config: ResolvedRepoConfig,
-        token: ResolvedToken | None = None,
+        self, repo: str, number: int, *, config: ResolvedRepoConfig, token: ResolvedToken | None = None,
     ) -> dict[str, Any]:
         tok = self._token(config, token)
         pr = self._fetch_pr_raw(repo, number, config=config, token=tok)
@@ -409,6 +398,8 @@ class GiteaProtocolDriver:
         _, is_wip = strip_wip_title(str(pr.get("title") or ""), config.wip_title_prefixes)
         head_repo = head.get("repo") if isinstance(head, dict) else None
         head_full_name = str(head_repo.get("full_name") or "") if isinstance(head_repo, dict) else ""
+        head_sha = str(head.get("sha") or "") if isinstance(head, dict) else ""
+        decision, head_approved = _derive_gitea_review_summary(reviews, head_sha)
         return {
             "repo": repo,
             "number": int(pr.get("number", number)),
@@ -420,10 +411,12 @@ class GiteaProtocolDriver:
             "isCrossRepository": bool(head_full_name and head_full_name.casefold() != repo.casefold()),
             "headRepository": head_full_name,
             "mergeable": mergeable,
-            "reviewDecision": _derive_gitea_review_decision(reviews),
+            "reviewDecision": decision,
+            "approval_head_verified": head_approved,
+            "approval_stale": bool(decision == "APPROVED" and not head_approved),
             "headRefName": str(head.get("ref") or "") if isinstance(head, dict) else "",
             "baseRefName": str(base.get("ref") or "") if isinstance(base, dict) else "",
-            "headRefOid": str(head.get("sha") or "") if isinstance(head, dict) else "",
+            "headRefOid": head_sha,
             "updatedAt": str(pr.get("updated_at") or ""),
             "author": str(user.get("login") or "") if isinstance(user, dict) else "",
             "labels": labels,

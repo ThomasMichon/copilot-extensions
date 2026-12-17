@@ -65,6 +65,8 @@ class ResolvedRepoConfig:
     hold_labels: tuple[str, ...] = ()
     wip_title_prefixes: tuple[str, ...] = ()
     merge_actor: str = ""
+    strategy: str = ""
+    fork_enabled: bool = False
     required_body_sections: tuple[str, ...] = ()
     publication_checks: tuple[str, ...] = ()
     source_attribution: bool | str = "codename"
@@ -899,6 +901,10 @@ def resolve_repo_config(
     token_command = "" if override_mismatches_binding else str(merged_pr.get("token_command") or "").strip()
     token_env = "" if override_mismatches_binding else str(merged_pr.get("token_env") or "").strip()
 
+    raw_fork = merged_pr.get("fork")
+    fork_enabled = bool(raw_fork.get("enabled", False)) if isinstance(raw_fork, dict) else bool(raw_fork)
+    strategy = str(merged_pr.get("strategy") or "").strip()
+
     return ResolvedRepoConfig(
         repo=effective_repo,
         protocol=resolved_protocol,
@@ -914,6 +920,8 @@ def resolve_repo_config(
         hold_labels=_as_str_tuple(merged_pr.get("hold_labels")),
         wip_title_prefixes=_as_str_tuple(merged_pr.get("wip_title_prefixes")),
         merge_actor=str(merged_pr.get("merge_actor") or "").strip(),
+        strategy=strategy,
+        fork_enabled=fork_enabled,
         required_body_sections=_as_str_tuple(merged_pr.get("required_body_sections")),
         publication_checks=pub_checks,
         source_attribution=source_attribution,

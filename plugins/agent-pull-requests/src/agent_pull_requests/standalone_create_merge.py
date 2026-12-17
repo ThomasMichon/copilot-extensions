@@ -343,16 +343,17 @@ def _resolve_merge_mode(
 ) -> tuple[bool, str]:
     """Resolve ``(auto, automerge_label)`` honoring human-merge and consent-label policy."""
     merge_actor = config.merge_actor.strip().lower()
-    if merge_actor == "human":
+    strategy = config.strategy.strip().lower()
+    if merge_actor == "human" or strategy in {"pr-human-merge", "human-merge", "human"}:
         raise ValueError(
             f"repository {config.repo!r} merge policy requires a human merge actor "
-            "(merge_actor='human'); refusing automated standalone merge"
+            "(merge_actor='human' / human-merge strategy); refusing automated standalone merge"
         )
-    if config.automerge_label and (explicit_now or explicit_auto):
+    if (config.automerge_label or strategy in {"pr-consent", "consent"}) and (explicit_now or explicit_auto):
         flag = "--now" if explicit_now else "--auto"
         raise ValueError(
-            f"repository {config.repo!r} uses consent-label merge policy "
-            f"({config.automerge_label!r}); use --consent instead of {flag}"
+            f"repository {config.repo!r} uses consent merge policy "
+            f"({config.automerge_label or strategy!r}); use --consent instead of {flag}"
         )
     if explicit_auto:
         return True, ""
@@ -411,8 +412,13 @@ def _check_merge_eligibility(
         (immediate_merge and config.review_blocking)
         or (consent_mode and (config.approval_required or config.review_blocking))
     )
-    if need_approval and decision != "APPROVED":
-        return False, f"review approval required before merge/consent (observed: {decision or 'none'})", head_sha
+    if need_approval:
+        if decision != "APPROVED":
+            return False, f"review approval required before merge/consent (observed: {decision or 'none'})", head_sha
+        if status.get("approval_stale") is True:
+            return False, "approval is stale for the current head commit", head_sha
+        if config.protocol == "gitea" and status.get("approval_head_verified") is not True:
+            return False, "head-qualified approval evidence is required for Gitea merge/consent", head_sha
     return True, "", head_sha
 
 
@@ -523,6 +529,11 @@ def run_create(
             if not raw_title:
                 raise ValueError("creating a pull request with --head requires --title")
         else:
+            if config.fork_enabled or getattr(args, "confirm_fork", False):
+                raise ValueError(
+                    "fork-based PR creation (pr.fork.enabled / --confirm-fork) requires "
+                    "an explicit --worktrees-command; refusing upstream origin push"
+                )
             validate_checkout_push_binding(cwd, repo, config)
             branch_override = getattr(args, "branch", None)
             tracked_entry = (
