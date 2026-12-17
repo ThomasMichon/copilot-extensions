@@ -209,3 +209,181 @@ class TestCliArgs:
         parsed = parser.parse_args(["--subdir", "sub/app", "--plugin-policy", "isolated"])
         assert parsed.subdir == "sub/app"
         assert parsed.plugin_policy == "isolated"
+
+
+class TestCoreV2SubtreeTargeting:
+    def test_acp_session_cwd_applies_subdir_without_mutating_checkout_root(self, tmp_path: Path) -> None:
+        from agent_bridge.core_v2.transport_builder import acp_session_cwd
+
+        host_cwd = "/home/example/.agent-bridge"
+        driver_exec_meta: dict[str, object] = {
+            "target": {
+                "type": "command",
+                "cwd": None,
+                "explicit_cwd": False,
+                "subdir": "sub/app",
+                "venue": {
+                    "provider": "agent-containers",
+                    "transport": "driver-exec",
+                    "workspace_folder": "/workspaces/project",
+                },
+            },
+        }
+        assert acp_session_cwd(driver_exec_meta, host_cwd) == "/workspaces/project/sub/app"
+        assert driver_exec_meta["target"]["venue"]["workspace_folder"] == "/workspaces/project"  # type: ignore[index]
+
+        container_meta: dict[str, object] = {
+            "target": {
+                "type": "command",
+                "cwd": None,
+                "explicit_cwd": False,
+                "subdir": "sub/app",
+                "container": {"name": "demo-1", "workspace_folder": "/workspaces/container-repo"},
+            },
+        }
+        assert acp_session_cwd(container_meta, host_cwd) == "/workspaces/container-repo/sub/app"
+        assert container_meta["target"]["container"]["workspace_folder"] == "/workspaces/container-repo"  # type: ignore[index]
+
+        explicit_meta: dict[str, object] = {
+            "target": {
+                "type": "command",
+                "cwd": "/workspaces/project/base",
+                "explicit_cwd": True,
+                "subdir": "sub/app",
+                "venue": {"workspace_folder": "/workspaces/project"},
+            },
+        }
+        assert acp_session_cwd(explicit_meta, host_cwd) == "/workspaces/project/base/sub/app"
+
+        sub = tmp_path / "sub" / "app"
+        sub.mkdir(parents=True)
+        local_meta: dict[str, object] = {
+            "target": {
+                "type": "local",
+                "cwd": str(tmp_path),
+                "explicit_cwd": False,
+                "subdir": "sub/app",
+            },
+        }
+        assert acp_session_cwd(local_meta, str(tmp_path)) == str(sub.resolve())
+
+    def test_build_venue_transport_applies_subdir_for_ssh_container_and_local(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        from agent_bridge.core_v2.driver_transport import DriverRemoteVenueTransport
+        from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
+        from agent_bridge.core_v2.transport_builder import build_venue_transport
+
+        monkeypatch.setattr("agent_bridge.portable_policy.selected_context", lambda: "ctx-1")
+
+        plain_meta: dict[str, object] = {
+            "cwd": "/home/example/.agent-bridge",
+            "target": {
+                "type": "command",
+                "cwd": "/home/example/.agent-bridge",
+                "subdir": "sub/app",
+                "plugin_policy": "isolated",
+                "venue": {"workspace_folder": "/workspaces/project"},
+                "container": {
+                    "name": "demo-1",
+                    "workspace_folder": "/workspaces/project",
+                    "acp_command": "copilot --acp",
+                    "ssh": {"host": "127.0.0.1", "port": 2222, "user": "vscode"},
+                },
+            },
+        }
+        tr = build_venue_transport("v2-c1", plain_meta)
+        assert isinstance(tr, DriverRemoteVenueTransport)
+        assert tr._cwd == "/workspaces/project/sub/app"
+        assert tr._child_argv == ("copilot", "--acp")
+        assert plain_meta["target"]["venue"]["workspace_folder"] == "/workspaces/project"  # type: ignore[index]
+
+        shell_meta: dict[str, object] = {
+            "cwd": "/home/example/.agent-bridge",
+            "target": {
+                "type": "command",
+                "cwd": "/home/example/.agent-bridge",
+                "subdir": "sub/app",
+                "venue": {"workspace_folder": "/workspaces/project"},
+                "container": {
+                    "name": "demo-2",
+                    "workspace_folder": "/workspaces/project",
+                    "acp_command": ["bash", "-lc", "cd /workspaces/project && copilot --acp"],
+                    "ssh": {"host": "127.0.0.1", "port": 2222, "user": "vscode"},
+                },
+            },
+        }
+        shell_tr = build_venue_transport("v2-c2", shell_meta)
+        assert isinstance(shell_tr, DriverRemoteVenueTransport)
+        assert shell_tr._cwd == "/workspaces/project/sub/app"
+        assert shell_tr._child_argv[:2] == ("bash", "-lc")
+        assert "cd /workspaces/project/sub/app && copilot --acp" in shell_tr._child_argv[2]
+
+        sub = tmp_path / "sub" / "app"
+        sub.mkdir(parents=True)
+        monkeypatch.setattr("agent_bridge.core_v2.transport_builder.sys.platform", "linux")
+        local_meta: dict[str, object] = {
+            "cwd": str(tmp_path),
+            "target": {
+                "type": "local",
+                "cwd": str(tmp_path),
+                "subdir": "sub/app",
+                "plugin_policy": "isolated",
+                "local_plugin_preparation": False,
+            },
+        }
+        local_tr = build_venue_transport("v2-local", local_meta)
+        assert isinstance(local_tr, LocalDriverVenueTransport)
+        assert local_tr._cwd == str(sub.resolve())
+        assert local_tr._prepare_target is None
+
+    def test_facade_acp_driver_config_container_create_and_resume_with_subdir(self, tmp_path: Path) -> None:
+        from agent_bridge.core_v2.engine import SessionEngine
+        from agent_bridge.core_v2.facade import CoreV2SessionFacade
+        from agent_bridge.core_v2.session_view import SessionRegistryStore
+        from agent_bridge.core_v2.transport_builder import build_venue_transport
+
+        reg = SessionRegistryStore(tmp_path / "reg.db")
+        reg.upsert(
+            session_id="v2-container-sub",
+            venue_id="container:demo-1",
+            secret_hex="cd" * 32,
+            cwd="/home/example/.agent-bridge",
+            metadata={
+                "target": {
+                    "type": "command",
+                    "cwd": None,
+                    "explicit_cwd": False,
+                    "subdir": "sub/app",
+                    "plugin_policy": "isolated",
+                    "venue": {
+                        "provider": "agent-containers",
+                        "transport": "driver-exec",
+                        "workspace_folder": "/workspaces/project",
+                    },
+                    "container": {
+                        "name": "demo-1",
+                        "workspace_folder": "/workspaces/project",
+                    },
+                },
+            },
+        )
+        facade = CoreV2SessionFacade(
+            legacy_manager=object(),
+            engine=SessionEngine(tmp_path / "ops.db", driver_factory=lambda _connected: object()),  # type: ignore[arg-type,return-value]
+            registry=reg,
+            transport_factory=build_venue_transport,
+            enabled=True,
+        )
+        create_cfg = facade._acp_driver_config_for("v2-container-sub")
+        assert create_cfg.cwd == "/workspaces/project/sub/app"
+        assert create_cfg.acp_session_id is None
+
+        reg.update_acp_session_id("v2-container-sub", "acp-resumed-1")
+        resume_cfg = facade._acp_driver_config_for("v2-container-sub", default_adopt=True)
+        assert resume_cfg.cwd == "/workspaces/project/sub/app"
+        assert resume_cfg.acp_session_id == "acp-resumed-1"
+        assert resume_cfg.default_adopt is True
+        persisted = reg.get("v2-container-sub")
+        assert persisted is not None
+        assert persisted.metadata["target"]["venue"]["workspace_folder"] == "/workspaces/project"

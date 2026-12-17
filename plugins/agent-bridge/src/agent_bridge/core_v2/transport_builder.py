@@ -147,21 +147,45 @@ def acp_session_cwd(metadata: Mapping[str, Any], fallback_cwd: str) -> str:
     ``container`` / ``codespace`` ``workspace_folder``). Prefer that guest path
     for ACP RPCs unless the caller supplied an explicit ``target.cwd``; keep
     ``fallback_cwd`` (the host spawn cwd) for local targets and venues without
-    a declared workspace folder.
+    a declared workspace folder. When ``target.subdir`` is set, apply it on top
+    of the selected checkout root without mutating provider metadata.
     """
     raw_target = metadata.get("target")
     if isinstance(raw_target, Mapping):
+        from agent_bridge.subtree_targeting import (
+            normalize_subdir,
+            resolve_guest_workspace_folder,
+            resolve_local_subdir,
+            resolve_remote_subdir,
+        )
+
+        raw_subdir = raw_target.get("subdir")
+        subdir = (
+            normalize_subdir(raw_subdir)
+            if isinstance(raw_subdir, str) and raw_subdir.strip()
+            else None
+        )
         raw_cwd = raw_target.get("cwd")
         explicit_cwd = bool(raw_target.get("explicit_cwd"))
+        is_local = raw_target.get("type") == "local"
         if explicit_cwd and isinstance(raw_cwd, str) and raw_cwd.strip():
-            return raw_cwd.strip()
-        if raw_target.get("type") != "local":
-            for key in ("venue", "container", "codespace"):
-                block = raw_target.get(key)
-                if isinstance(block, Mapping):
-                    ws = block.get("workspace_folder")
-                    if isinstance(ws, str) and ws.strip():
-                        return ws.strip()
+            base = raw_cwd.strip()
+            if subdir:
+                return (
+                    resolve_local_subdir(base, subdir)
+                    if is_local
+                    else (resolve_remote_subdir(base, subdir) or base)
+                )
+            return base
+        if not is_local:
+            ws = resolve_guest_workspace_folder(raw_target)
+            if ws:
+                return (resolve_remote_subdir(ws, subdir) or ws) if subdir else ws
+            if subdir:
+                return resolve_remote_subdir(fallback_cwd, subdir) or fallback_cwd
+        elif subdir:
+            base = raw_cwd.strip() if isinstance(raw_cwd, str) and raw_cwd.strip() else fallback_cwd
+            return resolve_local_subdir(base, subdir)
     return fallback_cwd
 
 
@@ -181,6 +205,12 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
         )
     merged_env = _merged_env(target, metadata)
     from agent_bridge.portable_policy import selected_context
+    from agent_bridge.subtree_targeting import (
+        resolve_guest_workspace_folder,
+        resolve_local_subdir,
+        resolve_remote_subdir,
+        retarget_guest_shell_argv,
+    )
 
     policy_context = selected_context()
 
@@ -209,11 +239,17 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             state_command=state_cmd,
             reverse_forwards=reverse_forwards,
         )
+        container_cwd = target.cwd
+        guest_argv = _remote_guest_argv(target, metadata, provider_meta=target.container)
+        if target.subdir:
+            guest_root = resolve_guest_workspace_folder(target) or target.cwd
+            container_cwd = resolve_remote_subdir(guest_root, target.subdir) or target.cwd
+            guest_argv = retarget_guest_shell_argv(guest_argv, container_cwd)
         return DriverRemoteVenueTransport(
             remote_c,
             venue_id=f"container:{c_name}",
-            child_argv=_remote_guest_argv(target, metadata, provider_meta=target.container),
-            cwd=target.cwd,
+            child_argv=guest_argv,
+            cwd=container_cwd,
             policy_context=policy_context,
             base_env=merged_env or None,
             capabilities=VenueCapabilities(
@@ -232,11 +268,16 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             if isinstance(raw_shell, str) and raw_shell.strip()
             else "bash"
         )
+        ssh_cwd = (
+            resolve_remote_subdir(target.cwd, target.subdir) or target.cwd
+            if target.subdir
+            else target.cwd
+        )
         return DriverRemoteVenueTransport(
             remote_ssh,
             venue_id=f"ssh:{target.host}",
             child_argv=_remote_guest_argv(target, metadata),
-            cwd=target.cwd,
+            cwd=ssh_cwd,
             policy_context=policy_context,
             login_shell=login_shell,
             base_env=merged_env or None,
@@ -308,10 +349,17 @@ def build_venue_transport(session_id: str, metadata: Mapping[str, Any]) -> Venue
             merged_env[_CONTAINERS_COPILOT_ARGS_ENV] = json.dumps(extra_args)
         if _declares_driver_exec_policy(target):
             merged_env[_CONTAINERS_POLICY_CONTEXT_ENV] = policy_context
+    local_cwd = (
+        resolve_local_subdir(target.cwd, target.subdir)
+        if target.type == "local"
+        and target.subdir
+        and not (target.spawn_command and _is_agent_containers_target(target))
+        else target.cwd
+    )
     return LocalDriverVenueTransport(
         child_argv=_local_child_argv(target, metadata),
         venue_id="local",
-        cwd=target.cwd,
+        cwd=local_cwd,
         policy_context=policy_context,
         base_env=merged_env or None,
         prepare_target=prepare_target,

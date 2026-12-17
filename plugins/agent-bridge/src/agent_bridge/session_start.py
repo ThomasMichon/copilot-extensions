@@ -555,8 +555,8 @@ class _SessionStartMixin:
                             is not None
                         ),
                     )
-                    from .subtree_targeting import resolve_remote_subdir
-                    remote_cwd = resolve_remote_subdir(prepared.get("workspace_folder") or container_target.get("workspace_folder") or None, target.subdir)
+                    from .subtree_targeting import resolve_guest_workspace_folder, resolve_remote_subdir
+                    remote_cwd = resolve_remote_subdir(prepared.get("workspace_folder") or resolve_guest_workspace_folder(target), target.subdir)
                     if not parity_fault:
                         async def prepare_container_child(argv: list[str]) -> list[str]:
                             plugin_dirs = await prepare_venue_plugins(

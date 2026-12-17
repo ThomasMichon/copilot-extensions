@@ -166,6 +166,31 @@ def retarget_container_inputs(
     return container_target, prepared
 
 
+def resolve_guest_workspace_folder(target_or_mapping: Any) -> str | None:
+    """Return the first non-empty guest ``workspace_folder`` without mutating metadata."""
+    for key in ("venue", "container", "codespace"):
+        block = (
+            target_or_mapping.get(key)
+            if isinstance(target_or_mapping, dict) or hasattr(target_or_mapping, "get")
+            else getattr(target_or_mapping, key, None)
+        )
+        if isinstance(block, dict) or hasattr(block, "get"):
+            ws = block.get("workspace_folder")
+            if isinstance(ws, str) and ws.strip():
+                return ws.strip()
+    return None
+
+
+def retarget_guest_shell_argv(argv: list[str], target_cwd: str | None) -> list[str]:
+    """Retarget a shell-wrapped guest argv (e.g. ``bash -lc 'cd ... && ...'``) to *target_cwd*."""
+    if not target_cwd or len(argv) < 3:
+        return argv
+    shell_name = posixpath.basename(argv[0])
+    if shell_name in {"sh", "bash", "zsh", "dash"} and argv[1] in {"-c", "-lc"}:
+        return [argv[0], argv[1], retarget_acp_command_cwd(argv[2], target_cwd), *argv[3:]]
+    return argv
+
+
 def apply_codespace_subtree(
     cs_target: dict[str, Any],
     base_workspace: str,
