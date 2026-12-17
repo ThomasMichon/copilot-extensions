@@ -341,12 +341,37 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+_LOCK_DEADLINE = threading.local()
+
+
+@contextmanager
+def subscription_lock_deadline(deadline: float | None) -> Iterator[None]:
+    """Bind a monotonic request deadline to in-process and file-lock waits on the current thread."""
+    prev = getattr(_LOCK_DEADLINE, "value", None)
+    _LOCK_DEADLINE.value = deadline
+    try:
+        yield
+    finally:
+        _LOCK_DEADLINE.value = prev
+
+
+def _remaining_lock_budget(default: float = 5.0) -> float:
+    deadline = getattr(_LOCK_DEADLINE, "value", None)
+    if deadline is None:
+        return default
+    remaining = float(deadline) - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("dynamic subscription request deadline expired")
+    return min(default, remaining)
+
+
 @contextmanager
 def _interprocess_lock(lock_path: Path, *, timeout: float = 5.0) -> Iterator[None]:
     """Cross-platform inter-process lock guarding read-modify-write ledger updates."""
+    effective_timeout = _remaining_lock_budget(timeout)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + effective_timeout
     locked = False
     try:
         while True:
@@ -417,7 +442,14 @@ class DynamicSubscriptionStore:
     def _transaction(self) -> Iterator[None]:
         """Serialize in-process and cross-process mutations with reload and rollback on failure."""
         lock_path = self._lock_path() if self._persist else None
-        with self._lock:
+        deadline = getattr(_LOCK_DEADLINE, "value", None)
+        if deadline is not None:
+            remaining = float(deadline) - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise TimeoutError("dynamic subscription store lock timed out")
+        else:
+            self._lock.acquire()
+        try:
             if lock_path is not None:
                 with _interprocess_lock(lock_path):
                     self._load_locked()
@@ -434,6 +466,8 @@ class DynamicSubscriptionStore:
                 except BaseException:
                     self._subscriptions = rollback
                     raise
+        finally:
+            self._lock.release()
 
     def reload(self) -> None:
         """Reload persisted state from disk (used on governed ownership transfer)."""

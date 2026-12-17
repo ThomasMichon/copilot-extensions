@@ -512,7 +512,8 @@ class HttpMasterServer:
                     if owner._subscriptions is None:
                         self._send_json(404, {"error": "dynamic_subscriptions_unsupported"})
                         return
-                    status, payload = owner._subscriptions.handle_get_list()
+                    sub_deadline = time.monotonic() + owner.config.read_deadline_seconds
+                    status, payload = owner._subscriptions.handle_get_list(deadline=sub_deadline)
                     self._send_json(status, payload)
                     return
                 parts = [p for p in path.split("/") if p]
@@ -667,7 +668,9 @@ class HttpMasterServer:
                     except (UnicodeDecodeError, ValueError):
                         self._send_json(400, {"error": "invalid_subscription_request"})
                         return
-                    status, payload = owner._subscriptions.handle_post(parts[2], sub_body)
+                    status, payload = owner._subscriptions.handle_post(
+                        parts[2], sub_body, deadline=deadline,
+                    )
                     self._send_json(status, payload)
                     return
                 if len(parts) != 4 or parts[:2] != ["v1", "repositories"]:

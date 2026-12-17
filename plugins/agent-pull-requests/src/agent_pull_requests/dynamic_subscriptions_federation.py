@@ -82,6 +82,7 @@ def supports_advertisement(raw: object) -> bool:
     return (
         raw.get("protocol") == DYNAMIC_SUBSCRIPTIONS_PROTOCOL
         and isinstance(ops, list)
+        and all(isinstance(op, str) for op in ops)
         and DYNAMIC_SUBSCRIPTIONS_OPERATIONS <= set(ops)
     )
 

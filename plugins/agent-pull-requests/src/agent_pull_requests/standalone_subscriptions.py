@@ -9,6 +9,7 @@ one-off invocations and never falling back to ``agent-worktrees``).
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -396,3 +397,53 @@ def read_cached_snapshot(
             store.touch_temp(repo, number, protocol=config.protocol, api_base=norm_api)
         return {"ok": True, "hit": True, **cached}
     return None
+
+
+def refine_config_from_master(
+    args: Any, repo: str, config: ResolvedRepoConfig, *, state_root: Path,
+) -> tuple[ResolvedRepoConfig, Any]:
+    """Adopt an unbound target's authoritative provider/endpoint from a covering federated master."""
+    from .master_cli import resolve_client_for_args
+    from .repo_config import normalize_protocol
+
+    client = resolve_client_for_args(args, state_root=state_root)
+    if client is None or config.binding_concrete or getattr(args, "protocol", None) or getattr(args, "api_base", None):
+        return config, client
+    target = client.resolve_target(repo)
+    if target is None:
+        return config, client
+    from contextlib import suppress
+
+    from .master_federation import MasterUnavailableError
+
+    # Prime discovery metadata before caching per-target capabilities so subsequent
+    # supports_dynamic_subscriptions() checks do not clear client._bindings.
+    with suppress(MasterUnavailableError, ValueError, OSError):
+        client.supports_dynamic_subscriptions()
+    binding = client._binding(target)
+    proto = normalize_protocol(binding.provider)
+    if proto is None:
+        return config, client
+    return replace(
+        config, protocol=proto, api_base=_normalize_api_base(binding.endpoint), binding_concrete=True,
+    ), client
+
+
+def fetch_from_master_if_covered(
+    args: Any, repo: str, number: int, config: ResolvedRepoConfig,
+    *, state_root: Path, client: Any = None,
+) -> tuple[PRSnapshot, dict[str, Any]] | None:
+    """Fetch PR state from the configured federated master when it covers ``repo``."""
+    from .master_cli import _master_binding_matches, resolve_client_for_args
+
+    active = client if client is not None else resolve_client_for_args(args, state_root=state_root)
+    if active is None:
+        return None
+    has_binding = config.binding_concrete or bool(getattr(args, "protocol", None) or getattr(args, "api_base", None))
+    if has_binding:
+        if not _master_binding_matches(active, repo, config.protocol, config.api_base):
+            return None
+        return active.fetch_pr(repo, number, expected_provider=config.protocol)
+    if not active.covers(repo):
+        return None
+    return active.fetch_pr(repo, number, expected_provider=None)

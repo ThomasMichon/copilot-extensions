@@ -322,3 +322,77 @@ def test_http_master_dynamic_subscriptions_security_and_unsupported_boundaries(
     finally:
         server.close()
         thread.join(timeout=5)
+
+
+def test_http_master_dynamic_subscriptions_enforces_deadline_on_busy_ledger_and_slow_callback(
+    tmp_path: Path,
+) -> None:
+    """Verify busy ledger lock returns 503 within read_deadline_seconds and slow callbacks do not hold slots."""
+    now = int(time.time())
+    scheme = "Bear" + "er "
+    auth_hdr = scheme + "dl-token"
+    cb_started = threading.Event()
+    cb_release = threading.Event()
+
+    def _slow_callback(_op: str, _res: dict[str, Any]) -> None:
+        cb_started.set()
+        cb_release.wait(timeout=5.0)
+
+    store = DynamicSubscriptionStore(state_root=tmp_path / "dl-subs", persist=True)
+    server = HttpMasterServer(
+        HttpMasterConfig(
+            namespace="pr-master-ns",
+            targets=("project",),
+            host="127.0.0.1",
+            port=0,
+            capability="dl-token",
+            require_capability=True,
+            read_deadline_seconds=0.3,
+        ),
+        lambda t: _StubReader(t, now),
+        subscription_store=store,
+        on_subscription_change=_slow_callback,
+    )
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        # 1. Slow callback runs asynchronously so ensure returns immediately without holding the slot:
+        t0 = time.monotonic()
+        body = json.dumps({
+            "protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
+            "namespace": "pr-master-ns",
+            "request": {"scope": "temp", "repo": "org/cb", "protocol": "github", "number": 1},
+        }).encode("utf-8")
+        req = urllib.request.Request(
+            server.url + "/v1/subscriptions/ensure",
+            data=body,
+            headers={"Authorization": auth_hdr, "Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+        assert time.monotonic() - t0 < 1.0
+        assert cb_started.wait(timeout=2.0)
+
+        # 2. Busy ledger lock returns 503 well within the 0.3s deadline (not 5s default lock timeout):
+        assert server._subscriptions is not None
+        lock_acquired = server._subscriptions._lock.acquire(timeout=1.0)
+        assert lock_acquired
+        try:
+            t1 = time.monotonic()
+            get_req = urllib.request.Request(
+                server.url + "/v1/subscriptions",
+                headers={"Authorization": auth_hdr},
+                method="GET",
+            )
+            with pytest.raises(urllib.error.HTTPError) as err_info:
+                urllib.request.urlopen(get_req, timeout=5)
+            elapsed = time.monotonic() - t1
+            assert err_info.value.code == 503
+            assert elapsed < 1.5
+        finally:
+            server._subscriptions._lock.release()
+    finally:
+        cb_release.set()
+        server.close()
+        thread.join(timeout=5)

@@ -37,6 +37,12 @@ from .standalone_subscriptions import (
     read_cached_snapshot,
     resolve_state_root,
 )
+from .standalone_subscriptions import (
+    fetch_from_master_if_covered as _fetch_from_master_if_covered,
+)
+from .standalone_subscriptions import (
+    refine_config_from_master as _refine_config_from_master,
+)
 from .standalone_worktree import (
     canonical_provider_authority,
     extract_tracked_pr_binding,
@@ -461,25 +467,6 @@ def normalize_check_rows(repo: str, number: int, payload: dict[str, Any]) -> lis
     return rows
 
 
-def _fetch_from_master_if_covered(
-    args: argparse.Namespace, repo: str, number: int, config: ResolvedRepoConfig,
-    *, state_root: Path, client: Any = None,
-) -> tuple[PRSnapshot, dict[str, Any]] | None:
-    from .master_cli import _master_binding_matches, resolve_client_for_args
-
-    active = client if client is not None else resolve_client_for_args(args, state_root=state_root)
-    if active is None:
-        return None
-    has_binding = config.binding_concrete or bool(getattr(args, "protocol", None) or getattr(args, "api_base", None))
-    if has_binding:
-        if not _master_binding_matches(active, repo, config.protocol, config.api_base):
-            return None
-        return active.fetch_pr(repo, number, expected_provider=config.protocol)
-    if not active.covers(repo):
-        return None
-    return active.fetch_pr(repo, number, expected_provider=None)
-
-
 def _cached_checks_state(
     repo: str, number: int, *, expected_head_sha: str, config: ResolvedRepoConfig,
     watch_request: WatchRequest | None, state_root: Path,
@@ -573,12 +560,19 @@ def run_status(
         repo, number, config = resolve_pr_target(args, verb="status")
         m_cfg = getattr(args, "master_config", None)
         want_threads = bool(getattr(args, "threads", False) or getattr(args, "resolve_threads", False))
+        master_client: Any = None
+        if not getattr(args, "no_live", False) and not want_threads:
+            config, master_client = _refine_config_from_master(args, repo, config, state_root=root)
         if getattr(args, "resolve_threads", False):
             enroll_for_review_lifecycle(
-                repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg,
+                repo, number, config=config, watch_request=watch_request, state_root=root,
+                master_config=m_cfg, master_client=master_client,
             )
         else:
-            enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root, master_config=m_cfg)
+            enroll_for_read(
+                repo, number, config=config, watch_request=watch_request, state_root=root,
+                master_config=m_cfg, master_client=master_client,
+            )
 
         if getattr(args, "no_live", False):
             cached = read_cached_snapshot(
@@ -606,15 +600,15 @@ def run_status(
                 }
         else:
             master_result = (
-                None
-                if want_threads
-                else _fetch_from_master_if_covered(args, repo, number, config, state_root=root)
+                None if want_threads
+                else _fetch_from_master_if_covered(args, repo, number, config, state_root=root, client=master_client)
             )
             if master_result is not None:
                 master_snap, status = master_result
                 observe_snapshot(
                     repo, number, master_snap,
-                    config=config, watch_request=watch_request, state_root=root, master_config=m_cfg,
+                    config=config, watch_request=watch_request, state_root=root,
+                    master_config=m_cfg, master_client=master_client,
                 )
             else:
                 if status_override is not None:
@@ -727,10 +721,8 @@ def run_wait(
         if not math.isfinite(interval) or interval < 0 or not math.isfinite(timeout) or timeout < 0:
             raise ValueError("wait --interval and --timeout must be finite and non-negative")
         repo, number, config = resolve_pr_target(args, verb="wait")
-        from .master_cli import resolve_client_for_args
-
         m_cfg = getattr(args, "master_config", None)
-        master_client = resolve_client_for_args(args, state_root=root)
+        config, master_client = _refine_config_from_master(args, repo, config, state_root=root)
         enroll_for_read(
             repo, number, config=config, watch_request=watch_request, state_root=root,
             master_config=m_cfg, master_client=master_client,

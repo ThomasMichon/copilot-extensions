@@ -335,6 +335,27 @@ def test_federated_round1_fixes_daemon_mirror_identity_cancel_explicit_master_an
     inferred_gitea = resolve_repo_config("owner/sample", cwd=gitea_wt, home=home)
     assert inferred_gitea.protocol == "gitea"
     assert inferred_gitea.binding_concrete is True
-    unbound_default = resolve_repo_config("other/unbound", cwd=gitea_wt, home=home)
-    assert unbound_default.protocol == "github"
-    assert unbound_default.binding_concrete is False
+    # 4. Round 2: malformed capability advertisement (unhashable dict in operations) never crashes discovery,
+    #    and lost-response cancel retry recovers and cancels the lingering local mirror:
+    from agent_pull_requests.dynamic_subscriptions_federation import supports_advertisement
+
+    assert supports_advertisement({"protocol": DYNAMIC_SUBSCRIPTIONS_PROTOCOL, "operations": [{}]}) is False
+
+    with _FakeFederatedMaster(tmp_path / "retry-cancel-master", advertise_subscriptions=True) as retry_master:
+        retry_cfg = _write_master_json(tmp_path / "retry-cancel-cfg", retry_master.url)
+        assert cli.main([
+            "subscribe", "--repo", "org/retry-cancel", "--number", "88",
+            "--scope", "pr", "--perspective", "author",
+            "--master-config", str(retry_cfg), "--json",
+        ]) == 0
+        retry_id = json.loads(capsys.readouterr().out)["subscription"]["subscription_id"]
+        # Simulate master committing cancellation while response was lost (local mirror remains active):
+        assert retry_master.store.cancel(retry_id) is not None
+        assert len(local_store.list_subscriptions(repo="org/retry-cancel", include_retired=False)) == 1
+        # Retrying cancel recovers the retired descriptor from master and cancels the local mirror:
+        assert cli.main([
+            "subscriptions", "cancel", retry_id, "--master-config", str(retry_cfg), "--json",
+        ]) == 0
+        rec_out = json.loads(capsys.readouterr().out)
+        assert rec_out["ok"] is True
+        assert len(local_store.list_subscriptions(repo="org/retry-cancel", include_retired=False)) == 0

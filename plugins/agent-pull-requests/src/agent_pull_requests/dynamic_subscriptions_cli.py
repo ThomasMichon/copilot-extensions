@@ -135,7 +135,7 @@ def _subscription_identity(item: dict[str, Any]) -> tuple[str, str, int, str, st
 
 def _retire_matching_local(
     root: Path, watch_request: WatchRequest, retired_items: list[Any], fallback_sub_id: str,
-) -> None:
+) -> list[dict[str, Any]]:
     """Retire local mirror subscriptions matching master-retired entries by full identity."""
     target_keys = {
         _subscription_identity(item)
@@ -148,10 +148,18 @@ def _retire_matching_local(
         sid = str(sub.get("subscription_id") or "")
         if sid and (sid == fallback_sub_id or _subscription_identity(sub) in target_keys):
             local_ids.append(sid)
+    retired_local: list[dict[str, Any]] = []
     for sid in local_ids:
         resp = watch_request("retire_subscription", {"subscription_id": sid}, boot_wait_s=0.0, boot=False)
-        if not isinstance(resp, dict) or resp.get("error"):
-            store.cancel(sid)
+        if isinstance(resp, dict) and not resp.get("error"):
+            items = resp.get("retired")
+            if isinstance(items, list):
+                retired_local.extend(i for i in items if isinstance(i, dict))
+        else:
+            cancelled = store.cancel(sid)
+            if cancelled is not None:
+                retired_local.append(cancelled)
+    return retired_local
 
 
 def _cmd_subscribe(
@@ -320,13 +328,27 @@ def _cmd_cancel(
             if client.supports_dynamic_subscriptions():
                 master_res = client.retire_subscription({"subscription_id": args.subscription_id})
                 retired = master_res.get("retired") or []
-                _retire_matching_local(root, watch_request, retired, args.subscription_id)
+                recovered: list[Any] = list(retired)
+                if not recovered:
+                    # Retry recovery after lost master response or partial local cleanup:
+                    # locate the already-retired descriptor on master to cancel any lingering local mirror.
+                    listed = client.list_subscriptions({"include_retired": True})
+                    for item in listed.get("subscriptions") or []:
+                        if (
+                            isinstance(item, dict)
+                            and item.get("subscription_id") == args.subscription_id
+                            and item.get("state") != "active"
+                        ):
+                            recovered.append(item)
+                            break
+                local_retired = _retire_matching_local(root, watch_request, recovered, args.subscription_id)
                 return _emit(
                     {
-                        "ok": bool(retired),
+                        "ok": bool(retired or local_retired),
                         "source": "master",
                         "federated": True,
                         "retired": retired,
+                        **({"local_recovered": local_retired} if local_retired and not retired else {}),
                     },
                     json_mode=bool(args.json),
                 )

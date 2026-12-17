@@ -9,10 +9,15 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from collections.abc import Callable
+from contextlib import contextmanager
 from typing import Any
 
-from agent_pull_requests.dynamic_subscriptions import DynamicSubscriptionStore
+from agent_pull_requests.dynamic_subscriptions import (
+    DynamicSubscriptionStore,
+    subscription_lock_deadline,
+)
 from agent_pull_requests.dynamic_subscriptions_federation import (
     DYNAMIC_SUBSCRIPTIONS_OPERATIONS,
     DYNAMIC_SUBSCRIPTIONS_PROTOCOL,
@@ -40,6 +45,7 @@ class MasterSubscriptionsHandler:
         self.store = store
         self._on_change = on_change
         self._lock = threading.Lock()
+        self._callback_slots = threading.BoundedSemaphore(4)
 
     def capability(self) -> dict[str, Any]:
         return capability_advertisement()
@@ -51,8 +57,42 @@ class MasterSubscriptionsHandler:
             "result": result,
         }
 
-    def _list_result(self, validated: dict[str, Any]) -> dict[str, Any]:
-        with self._lock:
+    @contextmanager
+    def _bounded_lock(self, deadline: float | None) -> Any:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not self._lock.acquire(timeout=remaining):
+                raise TimeoutError("subscription handler lock timed out")
+        else:
+            self._lock.acquire()
+        try:
+            with subscription_lock_deadline(deadline):
+                yield
+        finally:
+            self._lock.release()
+
+    def _notify_async(self, operation: str, result: dict[str, Any]) -> None:
+        callback = self._on_change
+        if callback is None:
+            return
+        if not self._callback_slots.acquire(blocking=False):
+            _LOG.warning("subscription %s callback skipped: callback queue full", operation)
+            return
+
+        def _run() -> None:
+            try:
+                callback(operation, result)
+            except Exception:
+                _LOG.warning("subscription %s callback failed", operation, exc_info=True)
+            finally:
+                self._callback_slots.release()
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _list_result(
+        self, validated: dict[str, Any], *, deadline: float | None = None,
+    ) -> dict[str, Any]:
+        with self._bounded_lock(deadline):
             subs = self.store.list_subscriptions(
                 scope=validated.get("scope"),
                 perspective=validated.get("perspective"),
@@ -72,13 +112,17 @@ class MasterSubscriptionsHandler:
             "active_repo_targets": active_repo,
         }
 
-    def handle_get_list(self) -> tuple[int, dict[str, Any]]:
+    def handle_get_list(self, *, deadline: float | None = None) -> tuple[int, dict[str, Any]]:
         try:
-            return 200, self._envelope(self._list_result({"include_retired": False}))
+            return 200, self._envelope(self._list_result({"include_retired": False}, deadline=deadline))
+        except TimeoutError:
+            return 503, {"error": "subscription_store_timeout"}
         except (OSError, ValueError, RuntimeError):
             return 503, {"error": "subscription_store_unavailable"}
 
-    def handle_post(self, operation: str, body: object) -> tuple[int, dict[str, Any]]:
+    def handle_post(
+        self, operation: str, body: object, *, deadline: float | None = None,
+    ) -> tuple[int, dict[str, Any]]:
         if operation not in DYNAMIC_SUBSCRIPTIONS_OPERATIONS:
             return 405, {"error": "subscription_operation_refused"}
         if (
@@ -99,7 +143,9 @@ class MasterSubscriptionsHandler:
             except ValueError:
                 return 400, {"error": "invalid_subscription_request"}
             try:
-                return 200, self._envelope(self._list_result(validated))
+                return 200, self._envelope(self._list_result(validated, deadline=deadline))
+            except TimeoutError:
+                return 503, {"error": "subscription_store_timeout"}
             except (OSError, RuntimeError):
                 return 503, {"error": "subscription_store_unavailable"}
 
@@ -109,7 +155,7 @@ class MasterSubscriptionsHandler:
             except ValueError:
                 return 400, {"error": "invalid_subscription_request"}
             try:
-                with self._lock:
+                with self._bounded_lock(deadline):
                     result = self.store.ensure(
                         scope=validated["scope"],
                         repo=validated["repo"],
@@ -125,15 +171,13 @@ class MasterSubscriptionsHandler:
                     )
             except ValueError:
                 return 400, {"error": "invalid_subscription_request"}
+            except TimeoutError:
+                return 503, {"error": "subscription_store_timeout"}
             except RuntimeError:
                 return 429, {"error": "subscription_limit_reached"}
             except OSError:
                 return 503, {"error": "subscription_store_unavailable"}
-            if self._on_change is not None:
-                try:
-                    self._on_change("ensure", result)
-                except Exception:
-                    _LOG.warning("subscription ensure callback failed", exc_info=True)
+            self._notify_async("ensure", result)
             return 200, self._envelope(result)
 
         # operation == "retire"
@@ -142,7 +186,7 @@ class MasterSubscriptionsHandler:
         except ValueError:
             return 400, {"error": "invalid_subscription_request"}
         try:
-            with self._lock:
+            with self._bounded_lock(deadline):
                 if "subscription_id" in validated:
                     cancelled = self.store.cancel(validated["subscription_id"])
                     retired = [cancelled] if cancelled is not None else []
@@ -156,12 +200,11 @@ class MasterSubscriptionsHandler:
                     )
         except ValueError:
             return 400, {"error": "invalid_subscription_request"}
+        except TimeoutError:
+            return 503, {"error": "subscription_store_timeout"}
         except (OSError, RuntimeError):
             return 503, {"error": "subscription_store_unavailable"}
         result = {"retired": retired, "retired_count": len(retired)}
-        if self._on_change is not None and retired:
-            try:
-                self._on_change("retire", result)
-            except Exception:
-                _LOG.warning("subscription retire callback failed", exc_info=True)
+        if retired:
+            self._notify_async("retire", result)
         return 200, self._envelope(result)
