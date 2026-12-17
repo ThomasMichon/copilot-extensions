@@ -61,6 +61,8 @@ def supports_core_v2_target(
         return eff_platform.startswith("linux")
     if target.type == "remote-acp" or target.elevated:
         return False
+    if target.subdir is not None or target.plugin_policy is not None:
+        return False
     if target.uses_worktree_owner:
         return False
     if target.type == "ssh" and not target.host:

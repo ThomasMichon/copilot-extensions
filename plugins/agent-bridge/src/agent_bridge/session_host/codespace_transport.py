@@ -490,7 +490,7 @@ def codespace_child_preparer(
         if rc:
             raise RuntimeError("Required execution checkout is missing or invalid after provisioning")
         directories = await prepare_plugins(
-            target, transport, workspace or None,
+            target, transport, effective_cwd or None,
             prelude=prelude, controller_cwd=controller_cwd, plugin_policy=target.get("plugin_policy"),
         )
         cmd = (

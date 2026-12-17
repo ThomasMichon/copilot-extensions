@@ -477,7 +477,6 @@ class TestCoreV2SubtreeTargeting:
     def test_build_venue_transport_applies_subdir_for_ssh_container_and_local(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        from agent_bridge.core_v2.local_driver_transport import LocalDriverVenueTransport
         from agent_bridge.core_v2.transport_builder import (
             build_venue_transport,
             supports_core_v2_target,
@@ -520,7 +519,20 @@ class TestCoreV2SubtreeTargeting:
         )
         subtree_targeting.apply_to_spawn_target(direct_local, subdir="sub/app", plugin_policy="isolated")
         assert direct_local.local_plugin_preparation is True
+        # Subtree/isolated local targets also stay on legacy SessionManager so older
+        # core_v2 rollback readers never silently fall back to a plain root target.
+        assert supports_core_v2_target(direct_local) is False
+        assert supports_core_v2_target(
+            spawn_target.SpawnTarget(type="local", cwd=str(tmp_path), subdir="sub/app"),
+        ) is False
+        assert supports_core_v2_target(
+            spawn_target.SpawnTarget(type="local", cwd=str(tmp_path), plugin_policy="isolated"),
+        ) is False
+        assert supports_core_v2_target(
+            spawn_target.SpawnTarget(type="local", cwd=str(tmp_path)),
+        ) is True
 
+        # build_venue_transport still rejects unsupported subtree targets cleanly.
         local_meta: dict[str, object] = {
             "cwd": str(tmp_path),
             "target": {
@@ -531,11 +543,44 @@ class TestCoreV2SubtreeTargeting:
                 "local_plugin_preparation": True,
             },
         }
-        local_tr = build_venue_transport("v2-local", local_meta)
-        assert isinstance(local_tr, LocalDriverVenueTransport)
-        assert local_tr._cwd == str(sub.resolve())
-        assert local_tr._prepare_target is not None
-        assert local_tr._prepare_target.plugin_policy == "isolated"
+        with pytest.raises(ValueError, match="Unsupported core_v2 target shape"):
+            build_venue_transport("v2-local", local_meta)
+
+    @pytest.mark.asyncio
+    async def test_codespace_child_preparer_passes_effective_subdir_to_prepare_plugins(self) -> None:
+        from agent_bridge.session_host.codespace_transport import codespace_child_preparer
+
+        seen_workspaces: list[str | None] = []
+
+        class _OkTransport:
+            async def run(self, *_a: object, **_kw: object) -> tuple[int, str, str]:
+                return 0, "", ""
+
+        async def _fake_prepare(
+            _target: dict[str, object], _transport: object, ws: str | None, **_kw: object,
+        ) -> list[str]:
+            seen_workspaces.append(ws)
+            return []
+
+        cs_target: dict[str, object] = {
+            "name": "cs-1",
+            "workspace_folder": "/workspaces/repo",
+            "subdir": "sub/app",
+            "plugin_policy": "isolated",
+            "acp_command": "cd /workspaces/repo && copilot --acp",
+        }
+        preparer = codespace_child_preparer(
+            cs_target,
+            _OkTransport(),
+            prelude="",
+            controller_cwd=None,
+            prepare_plugins=_fake_prepare,
+            append_plugin_dirs=lambda cmd, _dirs: cmd,
+        )
+        argv = await preparer(["copilot", "--acp"])
+        assert seen_workspaces == ["/workspaces/repo/sub/app"]
+        assert "_ab_root=$(cd -P -- /workspaces/repo && pwd -P)" in argv[-1]
+        assert "cd /workspaces/repo/sub/app && copilot --acp" in argv[-1]
 
     def test_facade_acp_driver_config_container_create_and_resume_with_subdir(self, tmp_path: Path) -> None:
         from agent_bridge.core_v2.actor_types import serialize_spawn_target
