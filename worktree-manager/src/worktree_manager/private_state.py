@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import os
 from pathlib import Path
 
@@ -11,6 +12,7 @@ DACL_SECURITY_INFORMATION = 0x00000004
 PROTECTED_DACL_SECURITY_INFORMATION = 0x80000000
 
 
+@lru_cache(maxsize=1)
 def _windows_token_user_sid() -> str:
     import ctypes
     from ctypes import wintypes
@@ -118,9 +120,15 @@ def protect(path: Path, *, directory: bool = False) -> None:
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
         )
         if not apply(str(path), owner_dacl_info, descriptor):
-            if ctypes.get_last_error() != 5 or not apply(
+            if ctypes.get_last_error() != 5:
+                raise ctypes.WinError(ctypes.get_last_error())
+            # Grant TokenUser full access (including WRITE_OWNER) first, then retry
+            # pinning Owner=TokenUser; fail closed if ownership still cannot be pinned.
+            if not apply(
                 str(path), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor,
             ):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not apply(str(path), OWNER_SECURITY_INFORMATION, descriptor):
                 raise ctypes.WinError(ctypes.get_last_error())
     finally:
         kernel.LocalFree(descriptor)
