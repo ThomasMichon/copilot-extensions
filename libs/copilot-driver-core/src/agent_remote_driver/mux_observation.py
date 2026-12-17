@@ -257,16 +257,27 @@ def observe_psmux_many(sessions: list[str], *, timeout: float = 1.0) -> dict[str
         return dict(zip(names, pool.map(observe, names)))
 
 
-def list_psmux() -> dict[str, Observation] | None:
+def list_psmux(*, timeout: float = 5.0) -> dict[str, Observation] | None:
     """List membership and real client counts; use point reads for pane details."""
-    deadline = time.monotonic() + 1
+    deadline = time.monotonic() + max(0.1, min(timeout, 5.0))
     try:
         root = _data_dir()
         namespace = _namespace()
         prefix = namespace + "__" if namespace else ""
         from agent_remote_driver import mux_inventory
 
-        inventory = mux_inventory.observe_memberships(timeout=_remaining(deadline), data_dir=root)
+        inventory = None
+        for attempt in range(2):
+            try:
+                inventory = mux_inventory.observe_memberships(
+                    timeout=_remaining(deadline), data_dir=root,
+                )
+                break
+            except ObservationUnavailable:
+                if attempt == 1 or deadline - time.monotonic() <= 0.15:
+                    raise
+                time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+        assert inventory is not None
         return {
             name: Observation("present", clients=clients, incarnation=incarnation)
             for base, (name, clients, incarnation) in inventory.items()

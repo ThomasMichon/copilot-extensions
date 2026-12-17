@@ -220,10 +220,10 @@ def session_status(
     return result
 
 
-def list_session_counts() -> dict[str, int] | None:
+def list_session_counts(*, timeout: float = 5.0) -> dict[str, int] | None:
     from agent_remote_driver.mux_observation import list_psmux
 
-    observed = list_psmux()
+    observed = list_psmux(timeout=timeout) if list_psmux is _DEFAULT_LIST_PSMUX else list_psmux()
     if observed is None or any(o.status not in {"present", "absent"} for o in observed.values()):
         return None
     result: dict[str, int] = {}
