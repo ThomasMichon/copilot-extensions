@@ -389,9 +389,9 @@ def test_paired_cleanup_refuses_legacy_retired_primary_on_safety_violations(
     elif fault == "companion-unmerged":
         p = Path(child.worktree_path) / "unmerged.txt"
         p.write_text("keep\n", encoding="utf-8")
-        _git("add", "unmerged.txt", cwd=child.worktree_path)
+        _git("add", "unmerged.txt", cwd=Path(child.worktree_path))
         _git("-c", "user.name=Fixture", "-c", "user.email=f@example.invalid",
-             "-c", "commit.gpgsign=false", "commit", "-m", "unmerged", cwd=child.worktree_path)
+             "-c", "commit.gpgsign=false", "commit", "-m", "unmerged", cwd=Path(child.worktree_path))
     elif fault == "companion-dirty":
         (Path(child.worktree_path) / "dirty.txt").write_text("keep\n", encoding="utf-8")
     elif fault == "companion-effort-agenda":
