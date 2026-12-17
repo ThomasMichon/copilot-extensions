@@ -112,3 +112,70 @@ def test_worktree_manager_verify_windows_sddl_handles_s4u_sidecar_owner() -> Non
         wm_private._verify_windows_sddl(
             f"O:SYD:AI(A;ID;FA;;;{sid})(A;ID;FA;;;SY)", sid, directory=False, allow_inherited=True,
         )
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows SetFileSecurityW retry test")
+def test_windows_private_state_protect_retries_dacl_then_owner_and_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import ctypes
+    from types import SimpleNamespace
+
+    target = tmp_path / "journal.db"
+    target.write_bytes(b"data")
+
+    def _run_case(outcomes: list[tuple[bool, int]]) -> list[int]:
+        calls: list[int] = []
+        last_err = [0]
+
+        class _Fn:
+            def __init__(self, impl: Any) -> None:
+                self._impl = impl
+                self.argtypes: Any = None
+                self.restype: Any = None
+
+            def __call__(self, *args: Any) -> Any:
+                return self._impl(*args)
+
+        def _convert(_sddl: Any, _rev: Any, sd_out: Any, _size: Any) -> bool:
+            sd_out._obj.value = 1234
+            return True
+
+        def _set_sec(_path: Any, info: int, _sd: Any) -> bool:
+            calls.append(info)
+            ok, err = outcomes[len(calls) - 1]
+            last_err[0] = err
+            return ok
+
+        advapi = SimpleNamespace(
+            ConvertStringSecurityDescriptorToSecurityDescriptorW=_Fn(_convert),
+            SetFileSecurityW=_Fn(_set_sec),
+        )
+        kernel = SimpleNamespace(LocalFree=_Fn(lambda _ptr: None))
+        monkeypatch.setattr(wm_private, "_windows_token_user_sid", lambda: "S-1-5-21-1-2-3-1001")
+        monkeypatch.setattr(
+            ctypes, "WinDLL",
+            lambda name, **_kw: advapi if name == "advapi32" else kernel,
+        )
+        monkeypatch.setattr(ctypes, "get_last_error", lambda: last_err[0])
+        wm_private.protect(target, directory=False)
+        return calls
+
+    owner_dacl = (
+        wm_private.OWNER_SECURITY_INFORMATION
+        | wm_private.DACL_SECURITY_INFORMATION
+        | wm_private.PROTECTED_DACL_SECURITY_INFORMATION
+    )
+    dacl_only = wm_private.DACL_SECURITY_INFORMATION | wm_private.PROTECTED_DACL_SECURITY_INFORMATION
+    owner_only = wm_private.OWNER_SECURITY_INFORMATION
+
+    # Case 1: initial OWNER|DACL returns ERROR_ACCESS_DENIED (5) -> DACL-only then OWNER-only succeeds.
+    assert _run_case([(False, 5), (True, 0), (True, 0)]) == [owner_dacl, dacl_only, owner_only]
+
+    # Case 2: DACL-only repair step fails -> error propagates without retrying owner.
+    with pytest.raises(OSError):
+        _run_case([(False, 5), (False, 5)])
+
+    # Case 3: owner-only retry fails after DACL-only succeeds -> fails closed.
+    with pytest.raises(OSError):
+        _run_case([(False, 5), (True, 0), (False, 5)])
