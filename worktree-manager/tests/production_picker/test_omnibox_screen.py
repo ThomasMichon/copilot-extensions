@@ -138,7 +138,7 @@ def test_omnibox_client_resolves_local_bridge_and_degrades_fail_closed(
             fp=None,
         )
 
-    monkeypatch.setattr(urllib.request, "urlopen", _fail_503)
+    monkeypatch.setattr(oc, "_open_direct", _fail_503)
     v503 = oc.route_prompt("hi", bridge_url=url, bridge_token=tok)
     assert v503.degraded is True
     assert "decision_engine_unavailable" in v503.gate_reasons
@@ -185,7 +185,7 @@ def test_omnibox_client_resolves_local_bridge_and_degrades_fail_closed(
         seen_auth.append(req.get_header("Authorization") or "")
         return _FakeResp()
 
-    monkeypatch.setattr(urllib.request, "urlopen", _ok)
+    monkeypatch.setattr(oc, "_open_direct", _ok)
     ok_v = oc.route_prompt("check alpha", bridge_url=url, bridge_token=tok)
     assert ok_v.degraded is False
     assert ok_v.target_worktree_id == "wt-alpha-4321"
@@ -664,7 +664,7 @@ def test_dispatch_endpoint_discovery_repo_lane_and_review_mode_refusal(
         posted.append(json.loads(raw.decode("utf-8")))
         return _FakeDispResp()
 
-    monkeypatch.setattr(urllib.request, "urlopen", _capture_post)
+    monkeypatch.setattr(oc, "_open_direct", _capture_post)
     res = oc.queue_dispatch_task(
         "Check logs",
         repo="my-repo",
@@ -722,9 +722,14 @@ def test_dispatch_endpoint_discovery_repo_lane_and_review_mode_refusal(
         # Read-only review mode in PickerApp forces offline classification (no live bridge POST)
         bridge_posts: list[str] = []
         monkeypatch.setattr(
-            urllib.request,
-            "urlopen",
+            oc,
+            "_open_direct",
             lambda req, **_kw: bridge_posts.append(str(req.full_url)),
+        )
+        monkeypatch.setattr(
+            urllib.request.OpenerDirector,
+            "open",
+            lambda _self, req, *_a, **_kw: bridge_posts.append(str(getattr(req, "full_url", req))),
         )
         monkeypatch.setattr(picker_review, "active", lambda: True)
         from types import SimpleNamespace
@@ -1040,4 +1045,102 @@ def test_omnibox_footprint_bind_repo_lane_decide_and_draft_generation(
     done_c(work_c())
     assert ("github.com/AcmeOrg/RealRepo", "Task C") in sbp._omnibox_pending_dedup  # type: ignore[attr-defined]
     assert getattr(sbp, "_omnibox_last_prompt", "") == "Newer Draft D"
+
+
+def test_omnibox_client_bypasses_configured_http_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    proxy_hits: list[str] = []
+    direct_hits: list[tuple[str, str, dict[str, Any]]] = []
+
+    class _ProxyHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            proxy_hits.append(self.path)
+            self.send_response(403)
+            self.end_headers()
+
+        def log_message(self, *_args: Any) -> None:
+            return None
+
+    class _DirectHandler(BaseHTTPRequestHandler):
+        def do_POST(self) -> None:  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            direct_hits.append((self.path, self.headers.get("Authorization") or "", body))
+            if self.path == "/api/v1/decisions/route":
+                resp_payload: dict[str, Any] = {
+                    "action": "route-existing",
+                    "ask_type": "route-verbatim",
+                    "omnibox_outcome": "route-existing",
+                    "target_worktree_id": "wt-direct-1",
+                    "target_short_id": "1",
+                    "top_candidates": [],
+                    "ask_probability": 0.9,
+                    "target_probability": 0.9,
+                    "target_margin": 0.8,
+                    "gate_reasons": [],
+                    "model": "microsoft-decision-1-1",
+                    "tier": "tier1-choice",
+                    "waves": 1,
+                    "latency_ms": 12.0,
+                    "degraded": False,
+                }
+            else:
+                resp_payload = {"id": "task-direct-1", "status": "queued"}
+            encoded = json.dumps(resp_payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def log_message(self, *_args: Any) -> None:
+            return None
+
+    proxy_srv = HTTPServer(("127.0.0.1", 0), _ProxyHandler)
+    direct_srv = HTTPServer(("127.0.0.1", 0), _DirectHandler)
+    proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+    direct_thread = threading.Thread(target=direct_srv.serve_forever, daemon=True)
+    proxy_thread.start()
+    direct_thread.start()
+    try:
+        proxy_url = f"http://127.0.0.1:{proxy_srv.server_address[1]}"
+        direct_url = f"http://127.0.0.1:{direct_srv.server_address[1]}"
+        monkeypatch.setenv("http_proxy", proxy_url)
+        monkeypatch.setenv("HTTP_PROXY", proxy_url)
+        monkeypatch.setenv("no_proxy", "")
+        monkeypatch.setenv("NO_PROXY", "")
+
+        verdict = oc.route_prompt(
+            "Sensitive local prompt",
+            bridge_url=direct_url,
+            bridge_token="bridge-secret",
+        )
+        assert verdict.degraded is False
+        assert verdict.target_worktree_id == "wt-direct-1"
+
+        queued = oc.queue_dispatch_task(
+            "Sensitive local task",
+            repo="github.com/AcmeOrg/RealRepo",
+            dedup_key="dk-direct-1",
+            dispatch_url=direct_url,
+            dispatch_token="dispatch-secret",
+        )
+        assert queued["id"] == "task-direct-1"
+        assert proxy_hits == []
+        assert len(direct_hits) == 2
+        assert direct_hits[0][0] == "/api/v1/decisions/route"
+        assert direct_hits[0][1] == "Bear" + "er " + "bridge-secret"
+        assert direct_hits[1][0] == "/tasks"
+        assert direct_hits[1][1] == "Bear" + "er " + "dispatch-secret"
+    finally:
+        proxy_srv.shutdown()
+        direct_srv.shutdown()
+        proxy_srv.server_close()
+        direct_srv.server_close()
+        proxy_thread.join(timeout=2.0)
+        direct_thread.join(timeout=2.0)
+
 

@@ -205,6 +205,12 @@ def resolve_bridge_endpoint(config_dir: Path | None = None) -> tuple[str, str]:
     return env_url, env_token
 
 
+def _open_direct(req: urllib.request.Request, *, timeout: float) -> Any:
+    """Open a local HTTP request with environment proxies explicitly disabled."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return opener.open(req, timeout=timeout)
+
+
 def route_prompt(
     prompt: str,
     *,
@@ -243,7 +249,7 @@ def route_prompt(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+        with _open_direct(req, timeout=timeout_s) as resp:
             raw_bytes = resp.read()
         parsed = json.loads(raw_bytes.decode("utf-8"))
     except urllib.error.HTTPError as exc:
@@ -494,7 +500,7 @@ def queue_dispatch_task(
         headers=headers,
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+    with _open_direct(req, timeout=timeout_s) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     if not isinstance(data, dict):
         raise RuntimeError("Unexpected response from agent-dispatch coordinator")
