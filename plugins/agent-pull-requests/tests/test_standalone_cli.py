@@ -418,8 +418,8 @@ def test_wait_cursor_merge_auto_and_all_author_verbs_standalone(
     capsys.readouterr()
     assert cli.main(["diff", "--repo", "org/app", "--number", "5", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["diff"] == "+line\n"
-    assert cli.main(["bar", "--repo", "org/app", "--number", "5", "--json"]) == 1  # 1 unresolved thread
-    assert json.loads(capsys.readouterr().out)["unresolved_threads"] == 1
+    assert cli.main(["bar", "--repo", "org/app", "--number", "5", "--json"]) == 2
+    capsys.readouterr()
     assert cli.main(["rounds", "--repo", "org/app", "--number", "5", "--json"]) == 2
     capsys.readouterr()
     assert cli.main(["research", "--repo", "org/app", "--json"]) == 2
@@ -658,6 +658,101 @@ def test_review_round1_guards_holds_consent_label_selectors_and_terminal_snapsho
         "--protocol", "azure-devops", "--api-base", "https://dev.azure.com/demo", "--json",
     ]) == 1
     assert json.loads(capsys.readouterr().out)["supported"] is False
+
+
+def test_review_round2_wait_edge_cases_merge_policy_work_item_and_nudge_outcomes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Regression coverage for Copilot Round 2 review findings on CE#16623."""
+    drivers = {"github": _FakeDriver("github"), "gitea": _FakeDriver("gitea"), "azure-devops": _FakeDriver("azure-devops")}
+    state_root = _isolate_env(tmp_path, monkeypatch, drivers)
+    gh = drivers["github"]
+    monkeypatch.setattr("agent_pull_requests.__main__.time.sleep", lambda _s: None)
+
+    # 1. Without --since, wait --until merged succeeds immediately on an already-merged PR:
+    gh.snapshots_queue = [
+        PRSnapshot("closed", True, HEAD_SHA, "MERGEABLE", "APPROVED", "success", "2026-12-16T12:00:00Z", "github"),
+    ]
+    assert cli.main([
+        "wait", "--repo", "org/fast", "--number", "2", "--until", "merged", "--interval", "0", "--timeout", "1", "--json",
+    ]) == 0
+    fast_out = json.loads(capsys.readouterr().out)
+    assert "merged" in fast_out["transitions"]
+
+    # 2. Checks transition success -> pending -> success on same head still fires checks_succeeded:
+    base_snap = PRSnapshot("open", False, HEAD_SHA, "MERGEABLE", "APPROVED", "success", "2026-12-16T12:00:00Z", "github")
+    since_cur = standalone_cli.snapshot_cursor(base_snap)
+    gh.snapshots_queue = [
+        PRSnapshot("open", False, HEAD_SHA, "MERGEABLE", "APPROVED", "pending", "2026-12-16T12:01:00Z", "github"),
+        PRSnapshot("open", False, HEAD_SHA, "MERGEABLE", "APPROVED", "success", "2026-12-16T12:02:00Z", "github"),
+    ]
+    assert cli.main([
+        "wait", "--repo", "org/checks", "--number", "3",
+        "--since", since_cur, "--until", "checks_succeeded", "--interval", "0", "--timeout", "5", "--json",
+    ]) == 0
+    chk_out = json.loads(capsys.readouterr().out)
+    assert "checks_succeeded" in chk_out["transitions"]
+
+    # 3. Cached checks_state is preserved across partial get_status() reads:
+    assert cli.main(["status", "--repo", "org/checks", "--number", "3", "--json"]) == 0
+    capsys.readouterr()
+    cached = DynamicSubscriptionStore(state_root=state_root, persist=True).cached_snapshot("org/checks", 3, protocol="github")
+    assert cached is not None and cached["snapshot"]["checks_state"] == "success"
+
+    # 4. Unsupported --work-item on update and unsupported nudge/reviewer fail closed:
+    assert cli.main(["update", "--repo", "org/app", "--number", "5", "--title", "Fix", "--work-item", "P/1", "--json"]) == 2
+    capsys.readouterr()
+
+    class _UnsupportedReviewDriver(_FakeDriver):
+        def request_review(self, repo: str, number: int, *, reviewer: str = "", config: Any, token: Any = None) -> dict[str, Any]:
+            return {"repo": repo, "number": number, "supported": False, "requested": False, "error": "not supported"}
+
+    drivers["gitea"] = _UnsupportedReviewDriver("gitea")
+    assert cli.main([
+        "nudge", "--repo", "org/app", "--number", "5",
+        "--protocol", "gitea", "--api-base", "https://gitea.example.test", "--json",
+    ]) == 1
+    assert json.loads(capsys.readouterr().out)["ok"] is False
+
+    # 5. Merge --key replays stored success even after the PR is merged:
+    gh.snapshot = PRSnapshot("open", False, HEAD_SHA, "MERGEABLE", "APPROVED", "success", "2026-12-16T12:00:00Z", "github")
+    gh.merged_on_merge = True
+    assert cli.main(["merge", "--repo", "org/app", "--number", "19", "--key", "m-key-1", "--json"]) == 0
+    capsys.readouterr()
+    gh.snapshot = PRSnapshot("closed", True, HEAD_SHA, "MERGEABLE", "APPROVED", "success", "2026-12-16T12:05:00Z", "github")
+    assert cli.main(["merge", "--repo", "org/app", "--number", "19", "--key", "m-key-1", "--json"]) == 0
+    replay = json.loads(capsys.readouterr().out)
+    assert replay["replayed"] is True and replay["merged"] is True
+
+    # 6. Consent refuses WIP-prefixed title and non-default base branch:
+    class _WipDriver(_FakeDriver):
+        def get_status(self, repo: str, number: int, *, config: Any, token: Any = None) -> dict[str, Any]:
+            base = super().get_status(repo, number, config=config, token=token)
+            base["title"] = "WIP: still cooking"
+            return base
+
+    drivers["github"] = _WipDriver("github")
+    assert cli.main(["merge", "--repo", "org/app", "--number", "20", "--consent", "--json"]) == 2
+    assert "WIP" in json.loads(capsys.readouterr().out)["error"]
+
+    # 7. Unrelated repo --no-live status does not leak another repo's tracked PR with the same number:
+    home = tmp_path / "home"
+    wt_checkout = tmp_path / "wt-isolated"
+    wt_checkout.mkdir()
+    wt_dir = home / ".agent-worktrees" / "worktrees"
+    wt_dir.mkdir(parents=True, exist_ok=True)
+    (wt_dir / "iso.yaml").write_text(
+        yaml.safe_dump({
+            "worktree_id": "iso",
+            "worktree_path": str(wt_checkout),
+            "prs": [{"repo": "org/a", "number": 7, "state": "open", "url": "https://example.invalid/a/7"}],
+        }),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(wt_checkout)
+    assert cli.main(["status", "--repo", "org/b", "--number", "7", "--no-live", "--json"]) == 0
+    no_live = json.loads(capsys.readouterr().out)
+    assert no_live["has_pr"] is False and no_live["url"] == ""
 
 
 def test_static_guard_standalone_modules_never_invoke_agent_worktrees_pr_commands() -> None:

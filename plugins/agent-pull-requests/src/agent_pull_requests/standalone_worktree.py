@@ -227,15 +227,8 @@ def list_tracked_prs(
     return _normalized_pr_entries(record, default_repo=default_repo)
 
 
-def resolve_active_tracked_pr(
-    cwd: Path | None = None,
-    *,
-    project: str | None = None,
-    home: Path | None = None,
-    worktrees_home: Path | None = None,
-) -> tuple[str, int] | None:
-    """Resolve the active tracked ``(repo, number)`` using canonical non-terminal ordering."""
-    prs = list_tracked_prs(cwd, project=project, home=home, worktrees_home=worktrees_home)
+def _select_active_pr_index(prs: list[dict[str, Any]]) -> int | None:
+    """Select the canonical active PR index: newest non-terminal by ``(opened_at, idx)``."""
     if not prs:
         return None
     indexed = list(enumerate(prs))
@@ -244,8 +237,36 @@ def resolve_active_tracked_pr(
         if str(item.get("state") or "open").strip().lower() not in _TERMINAL_TRACKING_STATES
     ]
     pool = active if active else indexed
-    # Match tracking.active_pr(): prefer latest opened_at, breaking ties by list position.
-    _, chosen = max(pool, key=lambda pair: (str(pair[1].get("opened_at") or ""), pair[0]))
+    chosen_idx, _ = max(pool, key=lambda pair: (str(pair[1].get("opened_at") or ""), pair[0]))
+    return chosen_idx
+
+
+def resolve_active_tracked_pr_entry(
+    cwd: Path | None = None,
+    *,
+    project: str | None = None,
+    home: Path | None = None,
+    worktrees_home: Path | None = None,
+) -> dict[str, Any] | None:
+    """Resolve the active tracked PR mapping using canonical non-terminal ordering."""
+    prs = list_tracked_prs(cwd, project=project, home=home, worktrees_home=worktrees_home)
+    idx = _select_active_pr_index(prs)
+    return prs[idx] if idx is not None else None
+
+
+def resolve_active_tracked_pr(
+    cwd: Path | None = None,
+    *,
+    project: str | None = None,
+    home: Path | None = None,
+    worktrees_home: Path | None = None,
+) -> tuple[str, int] | None:
+    """Resolve the active tracked ``(repo, number)`` using canonical non-terminal ordering."""
+    chosen = resolve_active_tracked_pr_entry(
+        cwd, project=project, home=home, worktrees_home=worktrees_home,
+    )
+    if chosen is None:
+        return None
     repo = chosen.get("repo")
     number = chosen.get("number")
     if isinstance(repo, str) and repo.strip() and type(number) is int and number > 0:
@@ -268,7 +289,7 @@ def update_local_tracked_pr(
     home: Path | None = None,
     worktrees_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Atomically update PR tracking metadata under the canonical per-record ``.lock`` sidecar."""
+    """Atomically update PR tracking metadata under Worktrees' canonical ``<id>.lock`` sidecar."""
     found = find_local_worktree_record(
         cwd, project=project, home=home, worktrees_home=worktrees_home,
     )
@@ -278,12 +299,16 @@ def update_local_tracked_pr(
             "run from a tracked worktree or pass --claimant-dir"
         )
     path, _ = found
-    lock_path = path.with_suffix(path.suffix + ".lock")
+    # Match agent_worktrees.tracking._RecordLock sidecar path (<id>.lock, not <id>.yaml.lock).
+    lock_path = path.with_suffix(".lock")
     with _interprocess_lock(lock_path):
         loaded = yaml.safe_load(path.read_text(encoding="utf-8"))
         if not isinstance(loaded, dict):
             raise ValueError(f"worktree tracking record {path} is malformed")
         record: dict[str, Any] = loaded
+        default_repo = _default_repo_for_record(
+            record, cwd=cwd, project=project, home=home, worktrees_home=worktrees_home,
+        )
         prs = [dict(item) for item in record.get("prs", []) if isinstance(item, dict)]
         # Seed from legacy single-PR mapping when `prs` list is absent/empty.
         if not prs and isinstance(record.get("pr"), dict) and record["pr"]:
@@ -294,7 +319,10 @@ def update_local_tracked_pr(
             for idx, entry in enumerate(prs):
                 pr_ok = pr is None or entry.get("number") == pr
                 br_ok = select_branch is None or str(entry.get("branch") or "") == select_branch
-                if pr_ok and br_ok:
+                repo_ok = repo is None or (
+                    str(entry.get("repo") or default_repo).casefold() == repo.casefold()
+                )
+                if pr_ok and br_ok and repo_ok:
                     target_idx = idx
                     break
             if target_idx is None:
@@ -304,11 +332,17 @@ def update_local_tracked_pr(
                 )
         elif number is not None:
             for idx, entry in enumerate(prs):
-                if entry.get("number") == number:
-                    target_idx = idx
-                    break
+                if entry.get("number") != number:
+                    continue
+                if repo is not None:
+                    entry_repo = str(entry.get("repo") or default_repo)
+                    if entry_repo and entry_repo.casefold() != repo.casefold():
+                        continue
+                target_idx = idx
+                break
         elif prs:
-            target_idx = len(prs) - 1
+            # Match resolve_active_tracked_pr(): target the active non-terminal PR, not blindly the last item.
+            target_idx = _select_active_pr_index(prs)
 
         entry = dict(prs[target_idx]) if target_idx is not None else {}
         if repo is not None:
@@ -383,7 +417,7 @@ def git_push_branch(
     expected_head: str | None = None,
     expected_remote_head: str | None = None,
 ) -> dict[str, Any]:
-    """Push current HEAD to ``<remote>/<branch>`` directly via Git with isolated Git env."""
+    """Push current HEAD to ``<remote>/<branch>`` directly via fast-forward Git with isolated env."""
     root = (cwd or Path.cwd()).resolve()
     if expected_head:
         observed_head = current_git_head_sha(root)
@@ -391,15 +425,24 @@ def git_push_branch(
             raise ValueError(
                 f"local HEAD mismatch in {root}: expected {expected_head}, observed {observed_head or '<none>'}"
             )
-    git_bin = shutil.which("git") or "git"
-    argv = [git_bin, "-C", str(root), "push", "-u"]
     if expected_remote_head:
-        argv.append(f"--force-with-lease=refs/heads/{branch}:{expected_remote_head.strip()}")
-    argv.extend([remote, f"HEAD:{branch}"])
+        # Verify the remote tip read-only without enabling force-pushing so fast-forward
+        # protection is always preserved (never discarding published commits).
+        ls_out = _git_output(root, "ls-remote", remote, f"refs/heads/{branch}")
+        if ls_out is None:
+            raise RuntimeError(f"failed to observe remote tip for {remote}/{branch}")
+        remote_sha = ls_out.strip().split()[0] if ls_out.strip() else ""
+        if remote_sha.lower() != expected_remote_head.strip().lower():
+            raise ValueError(
+                f"remote head mismatch on {remote}/{branch}: "
+                f"expected {expected_remote_head}, observed {remote_sha or '<absent>'}"
+            )
+    git_bin = shutil.which("git") or "git"
+    argv = [git_bin, "-C", str(root), "push", "-u", remote, f"HEAD:{branch}"]
     if dry_run:
         return {"pushed": False, "dry_run": True, "remote": remote, "branch": branch, "argv": argv}
     clean_env = {k: v for k, v in os.environ.items() if k not in _GIT_ISOLATION_DROP}
-    proc = subprocess.run(  # noqa: S603 - fixed git push command with isolated env
+    proc = subprocess.run(  # noqa: S603 - fixed fast-forward git push command with isolated env
         argv,
         capture_output=True,
         text=True,

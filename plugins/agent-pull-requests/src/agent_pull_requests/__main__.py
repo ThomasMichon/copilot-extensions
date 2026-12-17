@@ -136,9 +136,14 @@ def _state_root() -> Path:
 def _best_effort_journal_pr_claim(
     worktree_id: str, url: str, *, note: str, claimant_dir: Path | None = None,
 ) -> str | None:
-    """Journal a PR claim onto ``worktree_id`` only when ``agent-worktrees`` is installed."""
+    """Journal a PR claim onto ``worktree_id`` when ``agent-worktrees`` is installed.
+
+    Returns a diagnostic string (not ``None``) when ``agent-worktrees`` is absent
+    so standalone callers surface ``claim_warning`` instead of falsely reporting
+    ``claimed_by`` without having written a Worktrees claim.
+    """
     if _WATCH_INVOCATION is None and shutil.which("agent-worktrees") is None:
-        return None
+        return "agent-worktrees command not found on PATH"
     return _journal_pr_claim(worktree_id, url, note=note, claimant_dir=claimant_dir)
 
 

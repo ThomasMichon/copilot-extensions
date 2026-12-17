@@ -16,6 +16,7 @@ import os
 import sys
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -143,17 +144,30 @@ def resolve_pr_target(
     return repo, number, config
 
 
-def snapshot_from_status(status: dict[str, Any], *, provider: str) -> PRSnapshot:
+def snapshot_from_status(
+    status: dict[str, Any],
+    *,
+    provider: str,
+    fallback_checks_state: str = "",
+) -> PRSnapshot:
     raw_state = str(status.get("state") or "OPEN").upper()
     merged = bool(status.get("merged", False)) or raw_state == "MERGED"
     pr_state = "closed" if merged or raw_state == "CLOSED" else "open"
+    raw_checks = status.get("checks_state")
+    if raw_checks is None:
+        raw_checks = status.get("checksState")
+    checks_state = (
+        str(raw_checks).lower()
+        if raw_checks is not None and str(raw_checks).strip()
+        else fallback_checks_state.lower()
+    )
     return PRSnapshot(
         pr_state=pr_state,
         merged=merged,
-        head_sha=str(status.get("headRefOid") or status.get("head_sha") or ""),
+        head_sha=str(status.get("headRefOid") or status.get("headSha") or status.get("head_sha") or ""),
         mergeable=str(status.get("mergeable") or ""),
         review_decision=str(status.get("reviewDecision") or status.get("review_decision") or ""),
-        checks_state=str(status.get("checks_state") or "").lower(),
+        checks_state=checks_state,
         updated_at=str(status.get("updatedAt") or status.get("updated_at") or ""),
         provider=str(status.get("provider") or provider),
     )
@@ -194,7 +208,6 @@ def status_from_snapshot(
 _ALL_TRANSITIONS = frozenset({
     "approved",
     "changes_requested",
-    "commented",
     "conflict",
     "mergeable",
     "checks_failed",
@@ -205,24 +218,27 @@ _ALL_TRANSITIONS = frozenset({
     "closed",
     "pushed",
     "review_changed",
-    "threads_changed",
     "updated",
     "any",
 })
 
 
+def _cursor_fields(snap: PRSnapshot) -> dict[str, Any]:
+    return {
+        "pr_state": snap.pr_state,
+        "merged": snap.merged,
+        "head_sha": snap.head_sha,
+        "mergeable": snap.mergeable,
+        "review_decision": snap.review_decision,
+        "checks_state": snap.checks_state,
+        "updated_at": snap.updated_at,
+    }
+
+
 def snapshot_cursor(snap: PRSnapshot) -> str:
     """Encode an acknowledged baseline ``PRSnapshot`` into an opaque cursor token."""
     canonical = json.dumps(
-        {
-            "pr_state": snap.pr_state,
-            "merged": snap.merged,
-            "head_sha": snap.head_sha,
-            "mergeable": snap.mergeable,
-            "review_decision": snap.review_decision,
-            "checks_state": snap.checks_state,
-            "updated_at": snap.updated_at,
-        },
+        _cursor_fields(snap),
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -277,8 +293,9 @@ def _matched_transitions(
     """Return transitions that actually occurred relative to ``baseline``."""
     matched: list[str] = []
     cur_cursor = snapshot_cursor(current)
+    # Compare ONLY the serialized cursor fields (never unserialized provider observations).
     changed = (baseline_cursor != "" and cur_cursor != baseline_cursor) or (
-        baseline is not None and current != baseline
+        baseline is not None and _cursor_fields(current) != _cursor_fields(baseline)
     )
     head_changed = baseline is not None and current.head_sha != baseline.head_sha
     base_review = baseline.review_decision.upper() if baseline is not None else ""
@@ -329,15 +346,6 @@ def _matched_transitions(
         cur_mergeable == "MERGEABLE"
     ) and base_mergeable != "MERGEABLE":
         matched.append("mergeable")
-    if ("commented" in until_tokens or "threads_changed" in until_tokens) and (
-        baseline is not None
-        and current.updated_at != baseline.updated_at
-        and not head_changed
-    ):
-        if "commented" in until_tokens:
-            matched.append("commented")
-        if "threads_changed" in until_tokens:
-            matched.append("threads_changed")
     if "updated" in until_tokens and changed:
         matched.append("updated")
     if "any" in until_tokens and changed and not matched:
@@ -400,14 +408,14 @@ def normalize_check_rows(repo: str, number: int, payload: dict[str, Any]) -> lis
     return rows
 
 
-def _status_from_master_if_covered(
+def _fetch_from_master_if_covered(
     args: argparse.Namespace,
     repo: str,
     number: int,
     config: ResolvedRepoConfig,
     *,
     state_root: Path,
-) -> dict[str, Any] | None:
+) -> tuple[PRSnapshot, dict[str, Any]] | None:
     from .master_cli import _master_binding_matches, resolve_client_for_args
 
     client = resolve_client_for_args(args, state_root=state_root)
@@ -415,8 +423,24 @@ def _status_from_master_if_covered(
         return None
     if not _master_binding_matches(client, repo, config.protocol, config.api_base):
         return None
-    _snap, status = client.fetch_pr(repo, number, expected_provider=config.protocol)
-    return status
+    return client.fetch_pr(repo, number, expected_provider=config.protocol)
+
+
+def _cached_checks_state(
+    repo: str,
+    number: int,
+    *,
+    config: ResolvedRepoConfig,
+    watch_request: WatchRequest | None,
+    state_root: Path,
+) -> str:
+    cached = read_cached_snapshot(
+        repo, number, config=config, ensure_temp=False, fetch_on_miss=False,
+        watch_request=watch_request, state_root=state_root,
+    )
+    if cached is not None and isinstance(cached.get("snapshot"), dict):
+        return str(cached["snapshot"].get("checks_state") or "").lower()
+    return ""
 
 
 def fetch_status_standalone(
@@ -444,9 +468,16 @@ def fetch_status_standalone(
     root = resolve_state_root(explicit=state_root)
     enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
     status = driver.get_status(repo, number, config=config)
+    prior_checks = _cached_checks_state(
+        repo, number, config=config, watch_request=watch_request, state_root=root,
+    )
     observe_snapshot(
-        repo, number, snapshot_from_status(status, provider=config.protocol),
-        config=config, watch_request=watch_request, state_root=root,
+        repo,
+        number,
+        snapshot_from_status(status, provider=config.protocol, fallback_checks_state=prior_checks),
+        config=config,
+        watch_request=watch_request,
+        state_root=root,
     )
     return status
 
@@ -499,6 +530,7 @@ def run_status(
                 tracked = [
                     p for p in list_tracked_prs(cwd, project=resolve_project(args))
                     if p.get("number") == number
+                    and str(p.get("repo") or "").casefold() == repo.casefold()
                 ]
                 status = {
                     "repo": repo,
@@ -510,13 +542,17 @@ def run_status(
                     "transport": "local-tracking",
                 }
         else:
-            master_status = (
+            master_result = (
                 None
                 if want_threads
-                else _status_from_master_if_covered(args, repo, number, config, state_root=root)
+                else _fetch_from_master_if_covered(args, repo, number, config, state_root=root)
             )
-            if master_status is not None:
-                status = master_status
+            if master_result is not None:
+                master_snap, status = master_result
+                observe_snapshot(
+                    repo, number, master_snap,
+                    config=config, watch_request=watch_request, state_root=root,
+                )
             else:
                 if status_override is not None:
                     status = status_override(repo, number)
@@ -536,9 +572,16 @@ def run_status(
                                     )
                                     resolved_ids.append(tid)
                             status["resolved_thread_ids"] = resolved_ids
+                prior_checks = _cached_checks_state(
+                    repo, number, config=config, watch_request=watch_request, state_root=root,
+                )
                 observe_snapshot(
-                    repo, number, snapshot_from_status(status, provider=config.protocol),
-                    config=config, watch_request=watch_request, state_root=root,
+                    repo,
+                    number,
+                    snapshot_from_status(status, provider=config.protocol, fallback_checks_state=prior_checks),
+                    config=config,
+                    watch_request=watch_request,
+                    state_root=root,
                 )
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=want_json, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
@@ -636,9 +679,9 @@ def run_wait(
         timed_out = False
 
         while True:
-            status = _status_from_master_if_covered(args, repo, number, config, state_root=root)
-            if status is not None:
-                snap = snapshot_from_status(status, provider=config.protocol)
+            master_result = _fetch_from_master_if_covered(args, repo, number, config, state_root=root)
+            if master_result is not None:
+                snap, status = master_result
             elif status_override is not None:
                 status = status_override(repo, number)
                 snap = snapshot_from_status(status, provider=config.protocol)
@@ -674,6 +717,18 @@ def run_wait(
 
             if until_tokens:
                 if baseline_snap is None and not baseline_cursor:
+                    # Without --since, recognize already-terminal requested states immediately
+                    # rather than adopting them as baseline and timing out.
+                    if (snap.merged and ("merged" in until_tokens or "any" in until_tokens)):
+                        matched = ["merged"]
+                        break
+                    if (
+                        snap.pr_state == "closed"
+                        and not snap.merged
+                        and ("closed" in until_tokens or "any" in until_tokens)
+                    ):
+                        matched = ["closed"]
+                        break
                     baseline_snap = snap
                     baseline_cursor = snapshot_cursor(snap)
                 matched = _matched_transitions(
@@ -681,6 +736,14 @@ def run_wait(
                 )
                 if matched:
                     break
+                # Advance checks baseline when a new run becomes pending so a subsequent
+                # success on the same head still fires checks_succeeded/checks_passed.
+                if (
+                    baseline_snap is not None
+                    and snap.checks_state.lower() in {"pending", "in_progress", "queued"}
+                    and baseline_snap.checks_state.lower() != snap.checks_state.lower()
+                ):
+                    baseline_snap = replace(baseline_snap, checks_state=snap.checks_state.lower())
             else:
                 if str(status.get("state") or "").upper() in _WAIT_TERMINAL_STATES or snap.merged:
                     break
@@ -805,51 +868,16 @@ def run_bar(
     watch_request: WatchRequest | None = None,
     state_root: Path | None = None,
 ) -> int:
-    json_mode = bool(getattr(args, "json", False))
-    root = resolve_state_root(explicit=state_root)
-    try:
-        repo, number, config = resolve_pr_target(args, verb="bar")
-        enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
-        driver = get_protocol_driver(config.protocol)
-        status = driver.get_status(repo, number, config=config)
-        checks = driver.get_checks(repo, number, config=config)
-        threads_data = driver.get_threads(repo, number, config=config)
-        labels = {str(lbl).lower() for lbl in status.get("labels") or [] if isinstance(lbl, str)}
-        active_holds = [lbl for lbl in config.hold_labels if lbl.lower() in labels]
-        unresolved = [
-            t for t in threads_data.get("threads") or []
-            if isinstance(t, dict) and not t.get("is_resolved")
-        ]
-        clauses = {
-            "open": str(status.get("state") or "").upper() == "OPEN",
-            "ready": not bool(status.get("isDraft", False)),
-            "mergeable": str(status.get("mergeable") or "").upper() == "MERGEABLE",
-            "checks": str(checks.get("state") or "").lower() == "success",
-            "review": (
-                not config.review_blocking
-                or str(status.get("reviewDecision") or "").upper() == "APPROVED"
-            ),
-            "threads_resolved": len(unresolved) == 0,
-            "no_hold_labels": len(active_holds) == 0,
-        }
-        payload = {
-            "repo": repo,
-            "number": number,
-            "provider": config.protocol,
-            "ready_to_merge": all(clauses.values()),
-            "clauses": clauses,
-            "unresolved_threads": len(unresolved),
-            "hold_labels": active_holds,
-        }
-    except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
-        emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
-        return 2 if isinstance(exc, ValueError) else 1
-    if json_mode:
-        print(json.dumps(payload, indent=2, sort_keys=True))
-    else:
-        verdict = "PASS" if payload["ready_to_merge"] else "BLOCKED"
-        print(f"merge bar for {repo}#{number}: {verdict}")
-    return 0 if payload["ready_to_merge"] else 1
+    """Fail closed rather than substituting a partial readiness check without current-head reviewer clauses."""
+    del watch_request, state_root
+    emit_error(
+        "standalone merge-bar evaluation requires current-head reviewer-evidence and finding clauses "
+        "(--worktrees-command); refusing to report a partial check as PASS",
+        json_mode=bool(getattr(args, "json", False)),
+        repo=getattr(args, "repo", None),
+        number=getattr(args, "number", None),
+    )
+    return 2
 
 
 def run_rounds(

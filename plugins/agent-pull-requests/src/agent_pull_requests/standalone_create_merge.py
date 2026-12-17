@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -23,9 +24,13 @@ from .cli_convergence import (
 )
 from .cli_idempotency import IdempotencyLedger, ReconcileResult
 from .dynamic_subscriptions import _normalize_api_base
-from .protocol_base import ProtocolError
+from .protocol_base import ProtocolError, strip_wip_title
 from .protocol_drivers import get_protocol_driver, resolve_driver_and_config
-from .repo_config import ResolvedRepoConfig
+from .repo_config import (
+    ResolvedRepoConfig,
+    _read_git_origin_url,
+    parse_remote_slug_and_protocol,
+)
 from .standalone_cli import (
     emit_error,
     resolve_cwd,
@@ -44,6 +49,7 @@ from .standalone_worktree import (
     current_git_head_sha,
     git_push_branch,
     latest_git_commit_subject,
+    resolve_active_tracked_pr_entry,
     resolve_local_worktree_id,
     update_local_tracked_pr,
 )
@@ -72,6 +78,52 @@ def read_text_input(
     return sanitize_outbound_mentions(text)
 
 
+def _validate_required_body_sections(body: str, required_sections: tuple[str, ...]) -> None:
+    """Validate that every configured required PR body section has non-empty content."""
+    if not required_sections:
+        return
+    missing: list[str] = []
+    for section in required_sections:
+        pattern = re.compile(
+            rf"(?im)^\s*#{{1,6}}\s+{re.escape(section)}\s*$\n(.*?)(?=^\s*#{{1,6}}\s+|\Z)",
+            re.DOTALL,
+        )
+        match = pattern.search(body)
+        if match is None or not match.group(1).strip():
+            missing.append(section)
+    if missing:
+        raise ValueError(
+            f"PR body is missing required non-empty section(s): {', '.join(missing)}"
+        )
+
+
+def _validate_checkout_push_binding(cwd: Path, repo: str, config: ResolvedRepoConfig) -> None:
+    """Confirm the local checkout's origin remote matches the resolved target repo/protocol/endpoint."""
+    origin_url = _read_git_origin_url(cwd)
+    if not origin_url:
+        raise ValueError(
+            f"local checkout {cwd} has no origin remote; refusing to push for target {repo!r}"
+        )
+    origin_slug, origin_proto, origin_api = parse_remote_slug_and_protocol(origin_url)
+    if not origin_slug or origin_slug.casefold() != repo.casefold():
+        raise ValueError(
+            f"refusing local push: checkout origin {origin_slug or origin_url!r} "
+            f"does not match target repository {repo!r}"
+        )
+    if origin_proto is not None and origin_proto != config.protocol:
+        raise ValueError(
+            f"refusing local push: checkout origin protocol {origin_proto!r} "
+            f"does not match target protocol {config.protocol!r}"
+        )
+    norm_origin_api = _normalize_api_base(origin_api) if origin_api else ""
+    norm_cfg_api = _normalize_api_base(config.api_base) if config.api_base else ""
+    if norm_origin_api and norm_cfg_api and norm_origin_api != norm_cfg_api:
+        raise ValueError(
+            f"refusing local push: checkout origin endpoint {norm_origin_api!r} "
+            f"does not match target endpoint {norm_cfg_api!r}"
+        )
+
+
 def _reconcile_standalone_create(
     driver: Any,
     repo: str,
@@ -82,8 +134,11 @@ def _reconcile_standalone_create(
     config: ResolvedRepoConfig,
     raw_key: str,
 ) -> ReconcileResult:
+    limit = 100
     try:
-        pulls = driver.list_pulls(repo, state="open", limit=30, config=config)
+        # Search across ALL states (open, closed, merged) so a created-then-closed PR
+        # is never misclassified as not_applied and reopened as a duplicate.
+        pulls = driver.list_pulls(repo, state="all", limit=limit, config=config)
     except Exception as exc:
         return (
             "uncertain",
@@ -103,9 +158,16 @@ def _reconcile_standalone_create(
                     "title": item_title,
                     "head": item_head,
                     "base": item_base,
+                    "state": str(item.get("state") or "").lower(),
                     "created": True,
                 },
             )
+    if len(pulls) >= limit:
+        return (
+            "uncertain",
+            f"previous create with --key {raw_key!r} could not prove non-application "
+            f"from a truncated listing ({len(pulls)} PRs); reconcile manually",
+        )
     return ("not_applied", None)
 
 
@@ -206,8 +268,9 @@ def _check_merge_eligibility(
     *,
     config: ResolvedRepoConfig,
     immediate_merge: bool,
+    consent_mode: bool = False,
 ) -> tuple[bool, str, str]:
-    """Verify current-head merge eligibility against holds, draft state, and review policy.
+    """Verify current-head merge eligibility against holds, draft/WIP, base branch, and review policy.
 
     Returns ``(eligible, reason, head_sha)``.
     """
@@ -217,11 +280,24 @@ def _check_merge_eligibility(
         return False, f"pull request state is {state}", head_sha
     if bool(status.get("isDraft", False)):
         return False, "pull request is still a draft", head_sha
+    title = str(status.get("title") or "")
+    if title:
+        _, is_wip = strip_wip_title(title, config.wip_title_prefixes)
+        if is_wip:
+            return False, f"pull request title carries a WIP prefix ({title!r})", head_sha
     raw_labels = status.get("labels")
     labels = {str(lbl).lower() for lbl in raw_labels if isinstance(lbl, str)} if isinstance(raw_labels, list) else set()
     active_holds = [lbl for lbl in config.hold_labels if lbl.lower() in labels]
     if active_holds:
         return False, f"blocked by hold label(s): {', '.join(active_holds)}", head_sha
+    if consent_mode and config.default_branch:
+        base_ref = str(status.get("baseRefName") or status.get("base_branch") or "").strip()
+        if base_ref and base_ref != config.default_branch:
+            return (
+                False,
+                f"target base {base_ref!r} differs from configured default branch {config.default_branch!r}",
+                head_sha,
+            )
     if immediate_merge and config.review_blocking:
         decision = str(status.get("reviewDecision") or "").upper()
         if decision != "APPROVED":
@@ -336,8 +412,25 @@ def run_create(
             if not raw_title:
                 raise ValueError("creating a pull request with --head requires --title")
         else:
+            _validate_checkout_push_binding(cwd, repo, config)
             branch_override = getattr(args, "branch", None)
-            head = str(branch_override).strip() if branch_override else current_git_branch(cwd)
+            tracked_entry = (
+                None
+                if getattr(args, "new", False)
+                else resolve_active_tracked_pr_entry(cwd, project=project)
+            )
+            tracked_branch = (
+                str(tracked_entry.get("branch") or "").strip()
+                if isinstance(tracked_entry, dict)
+                and str(tracked_entry.get("repo") or "").casefold() == repo.casefold()
+                and str(tracked_entry.get("state") or "open").lower() not in {"merged", "closed", "abandoned"}
+                else ""
+            )
+            head = (
+                str(branch_override).strip()
+                if branch_override
+                else (tracked_branch or current_git_branch(cwd))
+            )
             if head == base:
                 raise ValueError(f"refusing to open a pull request from base branch {base!r} to itself")
             raw_title = str(getattr(args, "title", None) or "").strip() or latest_git_commit_subject(cwd)
@@ -391,11 +484,35 @@ def run_create(
                     print(f"replayed: {cached.get('url', '')}")
                 return 0
 
+        # Reconcile an existing open PR on the target head branch unless --new is set.
+        existing_pr: dict[str, Any] | None = None
+        if not getattr(args, "new", False) and not getattr(args, "no_open", False):
+            try:
+                open_pulls = driver.list_pulls(repo, state="open", limit=100, config=config)
+            except Exception:
+                open_pulls = []
+            for item in open_pulls:
+                item_head = str(item.get("headRefName") or item.get("head_branch") or "")
+                item_base = str(item.get("baseRefName") or item.get("base_branch") or "")
+                if item_head == head and (not base or not item_base or item_base == base):
+                    existing_pr = item
+                    break
+
+        if existing_pr is None and not getattr(args, "no_open", False):
+            try:
+                _validate_required_body_sections(eff_body, config.required_body_sections)
+            except ValueError:
+                if ledger is not None:
+                    ledger.release_not_attempted(scope, raw_key, token)
+                raise
+
         if explicit_head is None:
             push_info = git_push_branch(
                 head, cwd=cwd, dry_run=False, expected_head=source_head_sha or None,
             )
             if getattr(args, "no_open", False):
+                if ledger is not None:
+                    ledger.release_not_attempted(scope, raw_key, token)
                 out = {"repo": repo, "pr_opened": False, **push_info}
                 if json_mode:
                     print(json.dumps(out, indent=2, sort_keys=True))
@@ -403,22 +520,39 @@ def run_create(
                     print(f"pushed {head} ({push_info.get('head_sha', '')[:12]}) without opening PR")
                 return 0
 
-        try:
-            if ledger is not None:
-                ledger.mark_dispatched(scope, raw_key, token)
-            result = driver.create_pull(
-                repo,
-                head=head,
-                base=base,
-                title=eff_title,
-                body=eff_body,
-                draft=bool(getattr(args, "draft", False)),
-                config=config,
-            )
-        except Exception as exc:
-            if ledger is not None:
-                ledger.mark_uncertain(scope, raw_key, token, str(exc))
-            raise
+        if existing_pr is not None:
+            pr_number = int(existing_pr.get("number") or 0)
+            pr_url = str(existing_pr.get("url") or "")
+            result: dict[str, Any] = {
+                "repo": repo,
+                "number": pr_number,
+                "url": pr_url,
+                "title": str(existing_pr.get("title") or eff_title),
+                "head": head,
+                "base": base,
+                "pr_opened": False,
+                "reused": True,
+                "provider": config.protocol,
+            }
+        else:
+            try:
+                if ledger is not None:
+                    ledger.mark_dispatched(scope, raw_key, token)
+                result = driver.create_pull(
+                    repo,
+                    head=head,
+                    base=base,
+                    title=eff_title,
+                    body=eff_body,
+                    draft=bool(getattr(args, "draft", False)),
+                    config=config,
+                )
+            except Exception as exc:
+                if ledger is not None:
+                    ledger.mark_uncertain(scope, raw_key, token, str(exc))
+                raise
+            result["pr_opened"] = True
+            result["reused"] = False
 
         pr_number = int(result.get("number") or 0)
         pr_url = str(result.get("url") or "")
@@ -426,7 +560,6 @@ def run_create(
         result.setdefault("head", head)
         result.setdefault("base", base)
         result.setdefault("title", eff_title)
-        result["pr_opened"] = True
 
         # Automatically subscribe to the created PR for its full author lifetime.
         if pr_number > 0:
@@ -514,7 +647,10 @@ def run_merge(
                     continue
                 pr_status = driver.get_status(repo, num, config=config)
                 eligible, reason, head_sha = _check_merge_eligibility(
-                    pr_status, config=config, immediate_merge=not eff_auto and not eff_label,
+                    pr_status,
+                    config=config,
+                    immediate_merge=not eff_auto and not eff_label,
+                    consent_mode=True,
                 )
                 if not eligible:
                     decisions.append({"pr": num, "action": "skip", "applied": False, "reason": reason})
@@ -584,14 +720,8 @@ def run_merge(
             print(json.dumps(plan.to_dict(), indent=2, sort_keys=True))
             return 0
 
-        # Policy-aware, current-head eligibility check before mutating.
-        pr_status = driver.get_status(repo, number, config=config)
-        eligible, ineligible_reason, head_sha = _check_merge_eligibility(
-            pr_status, config=config, immediate_merge=not eff_auto and not eff_label,
-        )
-        if not eligible:
-            raise ValueError(f"cannot merge {repo}#{number}: {ineligible_reason}")
-
+        # Resolve keyed replay / reconciliation BEFORE live eligibility checks so
+        # retrying a completed or remotely-merged key returns its stored success.
         token = ""
         if ledger is not None:
             token, cached = ledger.acquire_or_wait(
@@ -608,6 +738,22 @@ def run_merge(
                 else:
                     print(cached.get("message", "replayed"))
                 return 0
+
+        # Policy-aware, current-head eligibility check before mutating.
+        try:
+            pr_status = driver.get_status(repo, number, config=config)
+            eligible, ineligible_reason, head_sha = _check_merge_eligibility(
+                pr_status,
+                config=config,
+                immediate_merge=not eff_auto and not eff_label,
+                consent_mode=bool(eff_label or explicit_consent),
+            )
+            if not eligible:
+                raise ValueError(f"cannot merge {repo}#{number}: {ineligible_reason}")
+        except Exception:
+            if ledger is not None:
+                ledger.release_not_attempted(scope, raw_key, token)
+            raise
 
         try:
             if ledger is not None:

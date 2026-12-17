@@ -60,6 +60,7 @@ from .standalone_subscriptions import (
 from .standalone_worktree import (
     current_git_branch,
     git_push_branch,
+    resolve_active_tracked_pr_entry,
     update_local_tracked_pr,
 )
 
@@ -159,7 +160,30 @@ def run_push(args: argparse.Namespace) -> int:
             print(json.dumps(build_mutation_dry_run(args).to_dict(), indent=2, sort_keys=True))
             return 0
         cwd = Path(str(args.workspace)).resolve() if getattr(args, "workspace", None) else resolve_cwd(args)
-        branch = str(getattr(args, "head", None) or "").strip() or current_git_branch(cwd)
+        explicit_head = str(getattr(args, "head", None) or "").strip()
+        if explicit_head:
+            branch = explicit_head
+        else:
+            tracked = resolve_active_tracked_pr_entry(cwd, project=resolve_project(args))
+            tracked_branch = (
+                str(tracked.get("branch") or "").strip()
+                if isinstance(tracked, dict)
+                and str(tracked.get("state") or "open").lower() not in {"merged", "closed", "abandoned"}
+                else ""
+            )
+            if tracked_branch:
+                tracked_repo = str(tracked.get("repo") or "").strip() if isinstance(tracked, dict) else ""
+                origin_url = _read_git_origin_url(cwd)
+                if tracked_repo and origin_url:
+                    origin_slug, _, _ = parse_remote_slug_and_protocol(origin_url)
+                    if origin_slug and origin_slug.casefold() != tracked_repo.casefold():
+                        raise ValueError(
+                            f"refusing push: checkout origin {origin_slug!r} does not match "
+                            f"tracked PR repository {tracked_repo!r}"
+                        )
+                branch = tracked_branch
+            else:
+                branch = current_git_branch(cwd)
         result = git_push_branch(
             branch,
             cwd=cwd,
@@ -188,6 +212,11 @@ def run_update(
     push_result: dict[str, Any] | None = None
     try:
         _reject_unsupported_config(args)
+        if getattr(args, "work_item", None):
+            raise ValueError(
+                "--work-item links are not supported on standalone update; "
+                "pass an explicit --worktrees-command"
+            )
         if getattr(args, "dry_run", False):
             if not convergence_enabled():
                 raise ValueError("--dry-run is disabled for update")
@@ -206,6 +235,7 @@ def run_update(
 
         # Validate target PR, checkout remote binding, and metadata inputs BEFORE pushing.
         repo, number, config = resolve_pr_target(args, verb="update")
+        driver = get_protocol_driver(config.protocol)
         allow_mentions = bool(getattr(args, "allow_mentions", False))
         raw_title = getattr(args, "title", None)
         title = (
@@ -226,7 +256,12 @@ def run_update(
                     raise ValueError(
                         f"refusing update --push: checkout origin {origin_slug!r} does not match target PR repo {repo!r}"
                     )
-            push_result = git_push_branch(current_git_branch(cwd), cwd=cwd, dry_run=False)
+            pr_status = driver.get_status(repo, number, config=config)
+            target_branch = (
+                str(pr_status.get("headRefName") or pr_status.get("head_branch") or "").strip()
+                or current_git_branch(cwd)
+            )
+            push_result = git_push_branch(target_branch, cwd=cwd, dry_run=False)
 
         if not has_metadata:
             if push_result is None:
@@ -238,20 +273,34 @@ def run_update(
                 print(f"pushed {push_result['branch']}")
             return 0
 
-        driver = get_protocol_driver(config.protocol)
         result: dict[str, Any] = {"ok": True, "repo": repo, "number": number, "provider": config.protocol}
         if title is not None or body is not None:
             updated = driver.update_pull(repo, number, title=title, body=body, config=config)
             result.update(updated)
         reviewers = list(getattr(args, "reviewer", None) or ())
+        reviewer_failed = False
         if reviewers:
             requested: list[dict[str, Any]] = []
+            errors: list[str] = []
             for rev in reviewers:
-                requested.append(driver.request_review(repo, number, reviewer=str(rev), config=config))
+                req_res = driver.request_review(repo, number, reviewer=str(rev), config=config)
+                requested.append(req_res)
+                if req_res.get("supported") is False or req_res.get("requested") is False:
+                    reviewer_failed = True
+                    errors.append(str(req_res.get("error") or req_res.get("detail") or f"failed to request reviewer {rev!r}"))
             result["reviewers_requested"] = requested
+            if reviewer_failed:
+                result["ok"] = False
+                result["error"] = "; ".join(errors)
         if push_result is not None:
             result["push"] = push_result
         enroll_for_read(repo, number, config=config, watch_request=watch_request, state_root=root)
+        if reviewer_failed:
+            if json_mode:
+                print(json.dumps(result, indent=2, sort_keys=True))
+            else:
+                emit_error(str(result.get("error") or "reviewer request failed"), json_mode=False, repo=repo, number=number)
+            return 1
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         if json_mode and push_result is not None:
             print(json.dumps({
@@ -323,21 +372,26 @@ def run_nudge(
         repo, number, config = resolve_pr_target(args, verb="nudge")
         driver = get_protocol_driver(config.protocol)
         result = driver.request_review(repo, number, reviewer=config.reviewer, config=config)
-        result.setdefault("ok", True)
-        sub_res = enroll_for_author_lifecycle(
-            repo, number, config=config, watch_request=watch_request, state_root=root,
-        )
-        sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
-        if isinstance(sub_obj, dict):
-            result["subscription_id"] = sub_obj.get("subscription_id")
+        nudge_failed = result.get("supported") is False or result.get("requested") is False
+        result["ok"] = not nudge_failed
+        if not nudge_failed:
+            sub_res = enroll_for_author_lifecycle(
+                repo, number, config=config, watch_request=watch_request, state_root=root,
+            )
+            sub_obj = sub_res.get("subscription") if isinstance(sub_res, dict) else None
+            if isinstance(sub_obj, dict):
+                result["subscription_id"] = sub_obj.get("subscription_id")
     except (ValueError, RuntimeError, ProtocolError, OSError) as exc:
         emit_error(str(exc), json_mode=json_mode, repo=getattr(args, "repo", None), number=getattr(args, "number", None))
         return 2 if isinstance(exc, ValueError) else 1
     if json_mode:
         print(json.dumps(result, indent=2, sort_keys=True))
+    elif nudge_failed:
+        detail = str(result.get("error") or result.get("detail") or f"review request unsupported for {repo}#{number}")
+        emit_error(detail, json_mode=False, repo=repo, number=number)
     else:
         print(f"requested review on {repo}#{number}")
-    return 0
+    return 1 if nudge_failed else 0
 
 
 def run_comment(
