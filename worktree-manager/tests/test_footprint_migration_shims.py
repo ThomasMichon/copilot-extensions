@@ -1710,6 +1710,154 @@ def test_onboarding_overlay_refresh_cli_overrides_inherited_promoted_footprint(
     assert "--checkout" in captured["argv"] and str(anchor) in captured["argv"]
 
 
+def test_dispatch_and_index_retained_service_shims_move_interpreter_and_state_roots_with_rollback(
+    tmp_path: Path,
+) -> None:
+    """Dispatch runtime-gate.{ps1,sh} and Index service-runtime.{ps1,sh} move code+state roots together and roll back cleanly."""
+    import venv
+
+    home = tmp_path
+    suite = home / ".copilot-extensions"
+    (suite / "install-footprint").parent.mkdir(parents=True, exist_ok=True)
+    (suite / "install-footprint").write_text("new\n", encoding="utf-8")
+
+    disp_slot = _seed_new_app(home, "agent-dispatch", "0.28.0")
+    idx_slot = _seed_new_app(home, "agent-index", "0.9.0")
+
+    disp_bin = home / ".agent-dispatch" / "bin"
+    disp_bin.mkdir(parents=True, exist_ok=True)
+    orig_disp_ps1 = "# original dispatch runtime-gate.ps1\n"
+    orig_disp_sh = "#!/bin/sh\necho original-dispatch\n"
+    (disp_bin / "runtime-gate.ps1").write_text(orig_disp_ps1, encoding="utf-8")
+    (disp_bin / "runtime-gate.sh").write_text(orig_disp_sh, encoding="utf-8")
+
+    idx_root = home / ".agent-index"
+    idx_bin = idx_root / "bin"
+    idx_bin.mkdir(parents=True, exist_ok=True)
+    orig_idx_ps1 = "# original index service-runtime.ps1\n"
+    orig_idx_sh = "#!/bin/bash\necho original-index\n"
+    (idx_bin / "service-runtime.ps1").write_text(orig_idx_ps1, encoding="utf-8")
+    (idx_bin / "service-runtime.sh").write_text(orig_idx_sh, encoding="utf-8")
+    (idx_root / "service.env").write_text("AGENT_INDEX_MARKER=legacy\n", encoding="utf-8")
+    (suite / "apps" / "agent-index" / "service.env").write_text(
+        "AGENT_INDEX_MARKER=incoming\n", encoding="utf-8",
+    )
+
+    assert shims.install(home)["status"] == "installed"
+    assert shims.install(home)["installed"] == 0
+
+    assert shims.SHIM_MARKER in (disp_bin / "runtime-gate.ps1").read_text(encoding="utf-8")
+    assert 'export AGENT_DISPATCH_INSTALL_DIR="$new_root"' in (disp_bin / "runtime-gate.sh").read_text(encoding="utf-8")
+    assert shims.SHIM_MARKER in (idx_bin / "service-runtime.ps1").read_text(encoding="utf-8")
+    assert 'export AGENT_INDEX_HOME="$app_root"' in (idx_bin / "service-runtime.sh").read_text(encoding="utf-8")
+
+    expected_disp = str(suite / "apps" / "agent-dispatch")
+    expected_idx = str(suite / "apps" / "agent-index")
+
+    for slot, mod_files in (
+        (
+            disp_slot,
+            {
+                "agent_dispatch/__init__.py": "",
+                "agent_dispatch/__main__.py": (
+                    "import json, os, sys\n"
+                    "print(json.dumps({'argv': sys.argv[1:], "
+                    "'install_dir': os.environ.get('AGENT_DISPATCH_INSTALL_DIR'), "
+                    "'rt': os.environ.get('AGENT_RT_ROOT')}))\n"
+                ),
+            },
+        ),
+        (
+            idx_slot,
+            {
+                "agent_index/__init__.py": "",
+                "agent_index/__main__.py": (
+                    "import json, os, sys\n"
+                    "print(json.dumps({'argv': sys.argv[1:], "
+                    "'home': os.environ.get('AGENT_INDEX_HOME'), "
+                    "'marker': os.environ.get('AGENT_INDEX_MARKER'), "
+                    "'uv': os.environ.get('AGENT_INDEX_UV')}))\n"
+                ),
+            },
+        ),
+    ):
+        venv_dir = slot / ".venv"
+        shutil.rmtree(venv_dir, ignore_errors=True)
+        venv.create(venv_dir, with_pip=False, symlinks=(os.name != "nt"))
+        site_dir = (
+            venv_dir / "Lib" / "site-packages"
+            if os.name == "nt"
+            else next((venv_dir / "lib").glob("python*/site-packages"))
+        )
+        for rel, code in mod_files.items():
+            dest = site_dir / rel
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(code, encoding="utf-8")
+
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in {"AGENT_DISPATCH_INSTALL_DIR", "AGENT_INDEX_HOME", "AGENT_INDEX_MARKER", "AGENT_RT_ROOT"}
+    }
+    env["HOME"] = str(home) if os.name == "nt" else home.as_posix()
+    env["USERPROFILE"] = str(home)
+
+    if os.name == "nt":
+        shell = shutil.which("pwsh") or shutil.which("powershell")
+        assert shell is not None
+        r_disp = subprocess.run(
+            [shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(disp_bin / "runtime-gate.ps1"), "serve", "--check"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_disp.returncode == 0, r_disp.stderr
+        assert json.loads(r_disp.stdout.strip()) == {
+            "argv": ["serve", "--check"], "install_dir": expected_disp, "rt": expected_disp,
+        }
+
+        # Simulate legacy service.ps1 loading legacy service.env first, then dot-sourcing service-runtime.ps1.
+        r_idx = subprocess.run(
+            [
+                shell, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command",
+                (
+                    "$env:AGENT_INDEX_MARKER = 'legacy'; "
+                    f". '{idx_bin / 'service-runtime.ps1'}' -Root '{idx_root}' -Uv 'C:\\uv.exe'; "
+                    "& $IndexServicePython -I -B -X utf8 -m agent_index start"
+                ),
+            ],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_idx.returncode == 0, r_idx.stderr
+        assert json.loads(r_idx.stdout.strip()) == {
+            "argv": ["start"], "home": expected_idx, "marker": "incoming", "uv": "C:\\uv.exe",
+        }
+    else:
+        r_disp = subprocess.run(
+            ["/bin/sh", str(disp_bin / "runtime-gate.sh"), "serve", "--check"],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_disp.returncode == 0, r_disp.stderr
+        assert json.loads(r_disp.stdout.strip()) == {
+            "argv": ["serve", "--check"], "install_dir": expected_disp, "rt": expected_disp,
+        }
+
+        r_idx = subprocess.run(
+            ["/bin/bash", str(idx_bin / "service-runtime.sh"), idx_root.as_posix(), "/usr/bin/uv", "service", ""],
+            env=env, capture_output=True, text=True, timeout=30, check=False,
+        )
+        assert r_idx.returncode == 0, r_idx.stderr
+        assert json.loads(r_idx.stdout.strip()) == {
+            "argv": ["start"], "home": expected_idx, "marker": "incoming", "uv": "/usr/bin/uv",
+        }
+
+    # Rollback restores all four Dispatch and Index service files byte-for-byte.
+    assert shims.remove(home)["status"] == "removed"
+    assert (disp_bin / "runtime-gate.ps1").read_text(encoding="utf-8") == orig_disp_ps1
+    assert (disp_bin / "runtime-gate.sh").read_text(encoding="utf-8") == orig_disp_sh
+    assert (idx_bin / "service-runtime.ps1").read_text(encoding="utf-8") == orig_idx_ps1
+    assert (idx_bin / "service-runtime.sh").read_text(encoding="utf-8") == orig_idx_sh
+
+
+
 
 
 

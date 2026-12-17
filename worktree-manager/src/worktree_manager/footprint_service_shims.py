@@ -161,6 +161,168 @@ def _sh_service_entrypoint_shim(
     )
 
 
+def _dispatch_runtime_gate_ps1_shim(marker: str) -> str:
+    """PowerShell shim for retained ``~/.agent-dispatch/bin/runtime-gate.ps1``."""
+    return (
+        f"# {marker}\n"
+        "# launcher-capability: pipeline-input/v1\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "$_pipelineInput = $MyInvocation.ExpectingInput\n"
+        + _ps1_select_python_block("agent-dispatch", "AGENT_DISPATCH_INSTALL_DIR")
+        + "Remove-Item Env:AGENT_DISPATCH_PAYLOAD_ROOT, Env:PYTHONHOME, Env:PYTHONPATH -ErrorAction SilentlyContinue\n"
+        "$env:PYTHONUTF8 = '1'\n"
+        "$ErrorActionPreference = 'Continue'\n"
+        "if ($_pipelineInput) {\n"
+        "    (Get-Variable input -ValueOnly) | & $py -I -B -X utf8 -m agent_dispatch @args\n"
+        "} else {\n"
+        "    & $py -I -B -X utf8 -m agent_dispatch @args\n"
+        "}\n"
+        "exit $LASTEXITCODE\n"
+    )
+
+
+def _dispatch_runtime_gate_sh_shim(marker: str) -> str:
+    """POSIX shim for retained ``~/.agent-dispatch/bin/runtime-gate.sh``."""
+    return (
+        "#!/bin/sh\n"
+        f"# {marker}\n"
+        "set -eu\n"
+        'profile="${HOME:-${USERPROFILE:-}}"\n'
+        'new_root="$profile/.copilot-extensions/apps/agent-dispatch"\n'
+        'export AGENT_DISPATCH_INSTALL_DIR="$new_root"\n'
+        'export AGENT_RT_ROOT="$new_root"\n'
+        'ver="$(tr -d \' \\t\\r\\n\' < "$new_root/current-version")"\n'
+        'slot="$new_root/versions/$ver"\n'
+        'if [ -x "$slot/.venv/bin/python" ]; then\n'
+        '    py="$slot/.venv/bin/python"\n'
+        'elif [ -f "$slot/.venv/Scripts/python.exe" ]; then\n'
+        '    py="$slot/.venv/Scripts/python.exe"\n'
+        "else\n"
+        '    echo "Selected application interpreter not found under $slot" >&2\n'
+        "    exit 126\n"
+        "fi\n"
+        "unset AGENT_DISPATCH_PAYLOAD_ROOT PYTHONHOME PYTHONPATH\n"
+        "export PYTHONUTF8=1\n"
+        'exec "$py" -I -B -X utf8 -m agent_dispatch "$@"\n'
+    )
+
+
+def _index_service_runtime_ps1_shim(marker: str) -> str:
+    """PowerShell dot-sourced shim for retained ``~/.agent-index/bin/service-runtime.ps1``."""
+    return (
+        "param(\n"
+        "    [Parameter(Mandatory)][string]$Root,\n"
+        "    [Parameter(Mandatory)][string]$Uv,\n"
+        "    [string]$LegacyPython = ''\n"
+        ")\n"
+        f"# {marker}\n"
+        "$ErrorActionPreference = 'Stop'\n"
+        "$IndexServicePython = $null\n"
+        "$IndexServiceRoot = $Root\n"
+        "$profileRoot = if ($env:USERPROFILE) { $env:USERPROFILE } else { $HOME }\n"
+        "$legacyIndex = Join-Path $profileRoot '.agent-index'\n"
+        "$isService = (-not $LegacyPython) -and [string]::Equals(\n"
+        "    $Root.TrimEnd('\\', '/').Replace('/', '\\'),\n"
+        "    $legacyIndex.TrimEnd('\\', '/').Replace('/', '\\'),\n"
+        "    [System.StringComparison]::OrdinalIgnoreCase\n"
+        ")\n"
+        "$targetRoot = if ($isService) {\n"
+        "    Join-Path (Join-Path (Join-Path $profileRoot '.copilot-extensions') 'apps') 'agent-index'\n"
+        "} else {\n"
+        "    $Root\n"
+        "}\n"
+        "$py = $null\n"
+        "$verFile = Join-Path $targetRoot 'current-version'\n"
+        "if (Test-Path -LiteralPath $verFile -PathType Leaf) {\n"
+        "    $ver = (Get-Content -LiteralPath $verFile -Raw).Trim()\n"
+        "    $slot = Join-Path (Join-Path $targetRoot 'versions') $ver\n"
+        "    foreach ($rel in @('.venv\\Scripts\\python.exe', '.venv\\bin\\python', 'Scripts\\python.exe', 'bin\\python')) {\n"
+        "        $cand = Join-Path $slot $rel\n"
+        "        if (Test-Path -LiteralPath $cand -PathType Leaf) { $py = $cand; break }\n"
+        "    }\n"
+        "}\n"
+        "if (-not $py -and $LegacyPython -and (Test-Path -LiteralPath $LegacyPython -PathType Leaf)) {\n"
+        "    $py = $LegacyPython\n"
+        "}\n"
+        "if (-not $py) { throw \"Selected application interpreter not found under $targetRoot\" }\n"
+        "Remove-Item Env:PYTHONPATH, Env:PYTHONHOME -ErrorAction SilentlyContinue\n"
+        "$env:AGENT_INDEX_UV = $Uv\n"
+        "$IndexServiceRoot = $targetRoot\n"
+        "$IndexServicePython = $py\n"
+        "if ($isService) {\n"
+        "    $env:AGENT_INDEX_HOME = $targetRoot\n"
+        "    $env:AGENT_RT_ROOT = $targetRoot\n"
+        "    $svcEnv = Join-Path $targetRoot 'service.env'\n"
+        "    if (Test-Path -LiteralPath $svcEnv -PathType Leaf) {\n"
+        "        Get-Content -LiteralPath $svcEnv | ForEach-Object {\n"
+        "            $line = $_.Trim()\n"
+        "            if ($line -and -not $line.StartsWith('#') -and $line.Contains('=')) {\n"
+        "                $k, $v = $line.Split('=', 2)\n"
+        "                [Environment]::SetEnvironmentVariable($k.Trim(), $v.Trim(), 'Process')\n"
+        "            }\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
+
+
+def _index_service_runtime_sh_shim(marker: str) -> str:
+    """POSIX shim for retained ``~/.agent-index/bin/service-runtime.sh``."""
+    return (
+        "#!/bin/bash\n"
+        f"# {marker}\n"
+        "set -euo pipefail\n"
+        'root="${1:?runtime root required}"\n'
+        'uv="${2:?prepared uv required}"\n'
+        'mode="${3:?service or engine required}"\n'
+        'legacy_python="${4:-}"\n'
+        "shift 4\n"
+        '[[ "$root" == /* && ( "$mode" == service || "$mode" == engine ) ]] || exit 126\n'
+        'profile="${HOME:-${USERPROFILE:-}}"\n'
+        'if [[ "$mode" == service ]]; then\n'
+        '    app_root="$profile/.copilot-extensions/apps/agent-index"\n'
+        '    export AGENT_INDEX_HOME="$app_root"\n'
+        '    export AGENT_RT_ROOT="$app_root"\n'
+        '    env_file="$app_root/service.env"\n'
+        "else\n"
+        '    app_root="$root"\n'
+        '    export AGENT_INDEX_ENGINE_HOME="$app_root"\n'
+        '    env_file="$app_root/engine.env"\n'
+        "fi\n"
+        'py=""\n'
+        'if [[ -f "$app_root/current-version" ]]; then\n'
+        '    ver="$(tr -d \' \\t\\r\\n\' < "$app_root/current-version")"\n'
+        '    slot="$app_root/versions/$ver"\n'
+        '    if [[ -x "$slot/.venv/bin/python" ]]; then\n'
+        '        py="$slot/.venv/bin/python"\n'
+        '    elif [[ -x "$slot/bin/python" ]]; then\n'
+        '        py="$slot/bin/python"\n'
+        '    elif [[ -f "$slot/.venv/Scripts/python.exe" ]]; then\n'
+        '        py="$slot/.venv/Scripts/python.exe"\n'
+        "    fi\n"
+        "fi\n"
+        'if [[ -z "$py" && "$mode" == engine && -n "$legacy_python" ]]; then\n'
+        '    py="$legacy_python"\n'
+        "fi\n"
+        '[[ -n "$py" ]] || { echo "[agent-index] selected runtime unavailable under $app_root" >&2; exit 126; }\n'
+        'if [[ -f "$env_file" ]]; then\n'
+        "    set -a\n"
+        '    . "$env_file"\n'
+        "    set +a\n"
+        "fi\n"
+        "unset PYTHONHOME PYTHONPATH\n"
+        "export PYTHONUTF8=1\n"
+        'export AGENT_INDEX_UV="$uv"\n'
+        'cd -- "$app_root"\n'
+        'if [[ "$mode" == engine ]]; then\n'
+        '    set -- engine run "$@"\n'
+        "else\n"
+        '    set -- start "$@"\n'
+        "fi\n"
+        'exec "$py" -I -B -X utf8 -m agent_index "$@"\n'
+    )
+
+
 def collect_service_targets(
     legacy_bin: Path, app: str, *, marker: str,
 ) -> list[tuple[Path, bytes, bool]]:
@@ -200,4 +362,18 @@ def collect_service_targets(
                 ).encode("utf-8"),
                 True,
             ))
+    elif app == "agent-dispatch":
+        ps1_dest = legacy_bin / "runtime-gate.ps1"
+        if ps1_dest.is_file() and not ps1_dest.is_symlink():
+            targets.append((ps1_dest, _dispatch_runtime_gate_ps1_shim(marker).encode("utf-8"), False))
+        sh_dest = legacy_bin / "runtime-gate.sh"
+        if sh_dest.is_file() and not sh_dest.is_symlink():
+            targets.append((sh_dest, _dispatch_runtime_gate_sh_shim(marker).encode("utf-8"), True))
+    elif app == "agent-index":
+        ps1_dest = legacy_bin / "service-runtime.ps1"
+        if ps1_dest.is_file() and not ps1_dest.is_symlink():
+            targets.append((ps1_dest, _index_service_runtime_ps1_shim(marker).encode("utf-8"), False))
+        sh_dest = legacy_bin / "service-runtime.sh"
+        if sh_dest.is_file() and not sh_dest.is_symlink():
+            targets.append((sh_dest, _index_service_runtime_sh_shim(marker).encode("utf-8"), True))
     return targets
