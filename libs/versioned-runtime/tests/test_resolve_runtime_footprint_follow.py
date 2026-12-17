@@ -155,10 +155,11 @@ def test_resolve_runtime_ps1_follows_new_footprint_and_protects_carriers(tmp_pat
     assert Path(py) == legacy_ssh_py
     assert Path(rt) == legacy_ssh
 
-    mixed_ssh = home / ".Agent-SSH"
-    py_mix, rt_mix = _run_ps1(home, mixed_ssh)
-    assert Path(py_mix).resolve() == legacy_ssh_py.resolve()
-    assert rt_mix.casefold() == str(mixed_ssh).casefold()
+    if sys.platform == "win32":
+        mixed_ssh = home / ".Agent-SSH"
+        py_mix, rt_mix = _run_ps1(home, mixed_ssh)
+        assert Path(py_mix).resolve() == legacy_ssh_py.resolve()
+        assert rt_mix.casefold() == str(mixed_ssh).casefold()
 
     legacy_ssh_svc = home / ".AGENT-SSH-SERVICE"
     new_ssh_svc = suite / "apps" / "agent-ssh-service"

@@ -557,6 +557,7 @@ _resolve_ready_runtime() {
         . "$RESOLVER"
         if [ -n "${AGENT_RT_ROOT:-}" ]; then
             ROOT="$AGENT_RT_ROOT"
+            export AGENT_INDEX_HOME="$AGENT_RT_ROOT"
         fi
     fi
     if [ -n "${AGENT_RT_PY:-}" ]; then

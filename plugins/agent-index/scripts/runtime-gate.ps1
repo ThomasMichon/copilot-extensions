@@ -746,7 +746,10 @@ function Resolve-ReadyRuntime {
     if (Test-Path -LiteralPath $Resolver -PathType Leaf) {
         $env:AGENT_RT_ROOT = $Root
         . $Resolver
-        if ($env:AGENT_RT_ROOT) { $Root = $env:AGENT_RT_ROOT }
+        if ($env:AGENT_RT_ROOT) {
+            $script:Root = $env:AGENT_RT_ROOT
+            $env:AGENT_INDEX_HOME = $env:AGENT_RT_ROOT
+        }
     }
     if ($AgentRtPy) {
         $AgentRtPy = Get-AdmittedRuntimePython $AgentRtPy
