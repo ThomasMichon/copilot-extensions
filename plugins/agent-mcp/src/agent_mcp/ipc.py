@@ -99,7 +99,8 @@ async def _connect(
     """
     options = {} if limit is None else {"limit": limit}
     if _HAS_AF_UNIX:
-        reader, writer = await asyncio.open_unix_connection(str(socket_path), **options)
+        open_unix = getattr(asyncio, "open_unix_connection")
+        reader, writer = await open_unix(str(socket_path), **options)
         return reader, writer, None
     ep = _read_endpoint(socket_path)
     if ep is None:
